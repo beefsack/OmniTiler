@@ -496,6 +496,8 @@ impl WorldTransaction<'_> {
                                 pending_member: None,
                                 member_predecessors: Vec::new(),
                                 predecessor_overflowed: false,
+                                view_predecessors: Vec::new(),
+                                view_predecessor_overflowed: false,
                                 pending_members: BTreeMap::new(),
                                 pending_view: None,
                                 detached_destination: None,
@@ -527,6 +529,8 @@ impl WorldTransaction<'_> {
                                 pending_member: None,
                                 member_predecessors: Vec::new(),
                                 predecessor_overflowed: false,
+                                view_predecessors: Vec::new(),
+                                view_predecessor_overflowed: false,
                                 pending_members: BTreeMap::new(),
                                 pending_view: None,
                                 detached_destination: None,
@@ -603,7 +607,7 @@ impl WorldTransaction<'_> {
                     let ctx = crate::world_engine::RawRouting::from_staged(&self.world.staged);
                     self.resolve_selection_output(&ctx, output.as_ref())
                         .and_then(|resolved| {
-                            let current = self.effective_view(&resolved).unwrap_or_default();
+                            let current = self.logical_command_view(&resolved).unwrap_or_default();
                             self.materialize_next_shared_slot(&resolved, &current)
                                 .map(|target| (resolved, target))
                         })
@@ -1558,6 +1562,30 @@ impl WorldTransaction<'_> {
                 .views
                 .insert(source_output.0.clone(), source_view.clone());
         }
+        // D9: previous ids leaving the source scope clear in both history
+        // pairs. The refill above already read the pre-move remembered
+        // entry; from here the migrated id is out of the source scope and
+        // must never resolve as a toggle target there. Shared mode keeps
+        // both entries while the id lives in the unified order.
+        if self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
+        {
+            let live = self
+                .world
+                .workspace
+                .mapping
+                .get(&target_output.0)
+                .cloned()
+                .unwrap_or_default();
+            self.world
+                .workspace
+                .history
+                .clear_shared_previous_id_leaving_scope(workspace, &live);
+        } else {
+            self.world
+                .workspace
+                .history
+                .clear_previous_ids_leaving_scope(&source_output.0, workspace);
+        }
         // The actual source view is frozen here (before any retained
         // settlement reads it): the selection pending below carries it
         // and settlement never recomputes it per report.
@@ -1678,6 +1706,8 @@ impl WorldTransaction<'_> {
                 pending_member: None,
                 member_predecessors: Vec::new(),
                 predecessor_overflowed: false,
+                view_predecessors: Vec::new(),
+                view_predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
@@ -1718,6 +1748,8 @@ impl WorldTransaction<'_> {
                 pending_member: None,
                 member_predecessors: Vec::new(),
                 predecessor_overflowed: false,
+                view_predecessors: Vec::new(),
+                view_predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
@@ -1776,7 +1808,7 @@ impl WorldTransaction<'_> {
                 let Some(resolved) = self.resolve_selection_output(&ctx, output.as_ref()) else {
                     return SelectionTarget::Unknown { output: None };
                 };
-                let current = self.effective_view(&resolved).unwrap_or_default();
+                let current = self.logical_command_view(&resolved).unwrap_or_default();
                 match self
                     .resolve_selection_ring(&ctx, &resolved)
                     .and_then(|ring| resolve_relative_step(&ring, &current, *delta))
@@ -1794,23 +1826,27 @@ impl WorldTransaction<'_> {
                 let Some(resolved) = self.resolve_selection_output(&ctx, output.as_ref()) else {
                     return SelectionTarget::Unknown { output: None };
                 };
-                // Shared mode walks the one shared history over the unified
-                // order; scoped modes use the per-output entry. Both reads are
-                // read-only; the stale bit is what dispatch later clears.
+                // Shared mode walks the one shared logical history over the
+                // unified order; scoped modes use the per-output logical
+                // entry. Resolution runs against the logical command view
+                // and its execution-time toggle, so Previous never waits
+                // for a native write to land. Both reads are read-only; the
+                // stale bit is what dispatch later clears.
                 let live: Vec<String> = self.selection_ring(&ctx, &resolved);
-                let current = self.effective_view(&resolved).unwrap_or_default();
+                let current = self.logical_command_view(&resolved).unwrap_or_default();
                 let decision = if self.connection.workspace_mode_setting()
                     == crate::workspace_scope::WorkspaceMode::Shared
                 {
                     self.world
                         .workspace
                         .history
-                        .peek_shared_for(&live, &current)
+                        .peek_shared_logical_for(&live, &current)
                 } else {
-                    self.world
-                        .workspace
-                        .history
-                        .peek_previous_for(&resolved.0, &live, &current)
+                    self.world.workspace.history.peek_logical_previous_for(
+                        &resolved.0,
+                        &live,
+                        &current,
+                    )
                 };
                 match decision.target {
                     PreviousTarget::Select(workspace) => SelectionTarget::Existing {
@@ -1846,16 +1882,23 @@ impl WorldTransaction<'_> {
     }
 
     /// Dispatch-only companion to read-only previous resolution: drop the
-    /// retained entry that resolution reported stale (outside the consulted
-    /// scope), exactly as the mutating history resolvers did before. Previews
-    /// never call this, so a stale entry survives a preview and is cleared on
-    /// execution.
+    /// retained logical entry that resolution reported stale (outside the
+    /// consulted scope), exactly as the mutating history resolvers did
+    /// before. Previews never call this, so a stale entry survives a preview
+    /// and is cleared on execution. The observed pair validates on its own
+    /// observation paths and is untouched here.
     pub(crate) fn forget_stale_previous(&mut self, output: &OutputId) {
         if self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
         {
-            self.world.workspace.history.forget_shared_previous();
+            self.world
+                .workspace
+                .history
+                .forget_shared_logical_previous();
         } else {
-            self.world.workspace.history.forget_previous(&output.0);
+            self.world
+                .workspace
+                .history
+                .forget_logical_previous(&output.0);
         }
     }
 }

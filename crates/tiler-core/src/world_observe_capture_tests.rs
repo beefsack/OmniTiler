@@ -4629,6 +4629,8 @@ fn seed_window_transfer_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4665,6 +4667,8 @@ fn seed_view_transfer_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4714,6 +4718,8 @@ fn seed_migration_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -4747,6 +4753,8 @@ fn seed_migration_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
@@ -6940,6 +6948,1709 @@ fn settle_views_pre_refused_reads_staged_screens_not_passed_report() {
     );
 }
 
+fn view_pred_attempt_4b2d(
+    operation: &str,
+    target_workspace: &str,
+    disposition: FrameSetter,
+    pre_native: Option<&str>,
+    post_native: Option<&str>,
+) -> ViewAttempt {
+    ViewAttempt {
+        operation_id: operation.to_owned(),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition,
+        pre: pre_native.map(native_ref_4b2d),
+        post: post_native.map(native_ref_4b2d),
+        baseline: None,
+        attempt_ms: 7,
+        post_member: None,
+    }
+}
+
+fn view_pred_4b2d(
+    operation: &str,
+    target_workspace: &str,
+    attempt: Option<ViewAttempt>,
+) -> crate::world_settlement_state::ViewPredecessor {
+    crate::world_settlement_state::ViewPredecessor {
+        target: TransferTarget {
+            operation_id: operation.to_owned(),
+            kind: TransferKind::View,
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: target_workspace.to_owned(),
+            follow: false,
+            held: false,
+        },
+        detached_destination: None,
+        attempt: attempt.map(|row| crate::world_attempts::PropertyAttempt::from_view_attempt(&row)),
+    }
+}
+
+/// Three-workspace host-owned world for predecessor settlement: ring
+/// ws-9/ws-1/ws-5 over natives n9/n1/n5, retained logical view ws-9 and
+/// typed last view n9 unless a test removes it (the gap case).
+fn seed_view_pred_world_4b2d(engine: &mut WorldEngine) {
+    engine.world.workspace.mapping.insert(
+        "out-a".to_owned(),
+        vec!["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()],
+    );
+    engine
+        .world
+        .workspace
+        .views
+        .insert("out-a".to_owned(), "ws-9".to_owned());
+    for (native, logical) in [("n9", "ws-9"), ("n1", "ws-1"), ("n5", "ws-5")] {
+        engine
+            .world
+            .settlement
+            .native_map
+            .insert(("out-a".to_owned(), native.to_owned()), logical.to_owned());
+    }
+    engine
+        .world
+        .settlement
+        .last_views
+        .insert(OutputId("out-a".to_owned()), native_ref_4b2d("n9"));
+}
+
+fn stage_view_pred_4b2d(
+    engine: &mut WorldEngine,
+    seq: u64,
+    current: Option<&str>,
+    current_known: bool,
+    attempts: Vec<ViewAttempt>,
+) {
+    let native = vec![NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["n9".to_owned(), "n1".to_owned(), "n5".to_owned()],
+        current_native: current.map(str::to_owned),
+        occupancy: vec![
+            NativeOccupancy {
+                native: "n9".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "n1".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "n5".to_owned(),
+                count: None,
+            },
+        ],
+        current_known,
+        detached_current: None,
+    }];
+    let mut report = report_v4_simple(
+        seq,
+        vec![screen("out-a", 0)],
+        Vec::new(),
+        vec![fact("win-a", "out-a", 0)],
+        Vec::new(),
+        Vec::new(),
+    );
+    report.focused_global = "win-a".to_owned();
+    report.foreground_known = true;
+    report.inventory_complete = true;
+    report.view_attempts = attempts;
+    report.native = native;
+    stage_v4_ingested(engine, &report);
+}
+
+fn seed_view_successor_4b2d(
+    engine: &mut WorldEngine,
+    operation: &str,
+    target_workspace: &str,
+    predecessors: Vec<crate::world_settlement_state::ViewPredecessor>,
+) {
+    seed_view_transfer_4b2d(engine, operation);
+    let retained = &mut engine.world.settlement.retained[0];
+    retained.target.target_workspace = target_workspace.to_owned();
+    retained.migration_parent_op = None;
+    retained.view_predecessors = predecessors;
+}
+
+fn view_pred_flight_4b2d(engine: &WorldEngine) -> &RetainedTransfer {
+    &engine.world.settlement.retained[0]
+}
+
+#[test]
+fn view_predecessor_proved_arrival_rebases_detached_successor() {
+    // Proved own arrival at the predecessor destination must rebase the
+    // surviving detached successor's preimage and last_views BEFORE the
+    // pre-attempt departure check: the coherent current at the arrived
+    // destination is the successor's baseline, never external input.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    let destination = crate::world_report::DetachedDestination {
+        surface: crate::world_report::DetachedRef {
+            output: OutputId("out-a".to_owned()),
+            surface: crate::ids::DetachedSurfaceId::parse("surf-1").expect("surface id"),
+        },
+        member: WindowId("win-a".to_owned()),
+    };
+    seed_view_successor_4b2d(
+        &mut engine,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Accepted,
+                Some("n1"),
+                Some("n5"),
+            )),
+        )],
+    );
+    engine.world.settlement.retained[0].detached_destination = Some(destination.clone());
+    seed_selection_binding(&mut engine, "op-2", false, &["out-a"]);
+    {
+        let binding = engine
+            .world
+            .settlement
+            .retained_selection
+            .get_mut(&OutputId("out-a".to_owned()))
+            .expect("seeded binding");
+        let target = binding
+            .view_targets
+            .get_mut(&OutputId("out-a".to_owned()))
+            .expect("seeded target");
+        target.preimage = Some(native_ref_4b2d("n1"));
+        target.detached_destination = Some(destination);
+    }
+    // Executed logical toggle stands through predecessor proof.
+    engine.world.workspace.history.record_logical_change(
+        "out-a",
+        "ws-1",
+        "ws-9",
+        &["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()],
+    );
+    stage_view_pred_4b2d(&mut engine, 1, Some("n5"), true, Vec::new());
+    engine.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        engine.world.settlement.retained.len(),
+        1,
+        "successor survives"
+    );
+    let flight = view_pred_flight_4b2d(&engine);
+    assert_eq!(flight.target.operation_id, "op-2");
+    assert!(
+        flight.view_predecessors.is_empty(),
+        "proved arrival consumed"
+    );
+    assert!(!flight.target.held, "rebased baseline is a pending grant");
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref_4b2d("n5")),
+        "last_views rebased to the arrived destination"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-a".to_owned()))
+        .expect("binding survives");
+    assert_eq!(
+        binding.view_targets[&OutputId("out-a".to_owned())].preimage,
+        Some(native_ref_4b2d("n5")),
+        "surviving preimage rebased before departure classification"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "no external adoption of the arrived destination"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some("ws-1".to_owned()),
+        "predecessor arrival never reconciles the logical pair"
+    );
+}
+
+#[test]
+fn view_predecessor_matched_echo_holds_fenced_until_proved() {
+    // A readable echo matching an unexplained published predecessor
+    // destination holds fenced (published held) across identical
+    // reports; only the genuine issued receipt plus fresh matching
+    // current resolves it and clears the fence.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    seed_view_successor_4b2d(
+        &mut engine,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d("op-1", "ws-5", None)],
+    );
+    for seq in [1, 2] {
+        stage_view_pred_4b2d(&mut engine, seq, Some("n5"), true, Vec::new());
+        engine.tx(|tx| tx.settle_views_pre());
+        let flight = view_pred_flight_4b2d(&engine);
+        assert_eq!(
+            flight.view_predecessors.len(),
+            1,
+            "report {seq}: unexplained"
+        );
+        assert!(
+            !flight.target.held,
+            "report {seq}: matched predecessor fences settlement only, never held"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get("out-a"),
+            Some(&"ws-9".to_owned()),
+            "report {seq}: echo not adopted as external"
+        );
+    }
+    // Independent evidence: the genuine predecessor receipt arrives.
+    stage_view_pred_4b2d(
+        &mut engine,
+        3,
+        Some("n5"),
+        true,
+        vec![view_pred_attempt_4b2d(
+            "op-1",
+            "ws-5",
+            FrameSetter::Accepted,
+            Some("n1"),
+            Some("n5"),
+        )],
+    );
+    engine.tx(|tx| tx.settle_views_pre());
+    let flight = view_pred_flight_4b2d(&engine);
+    assert!(
+        flight.view_predecessors.is_empty(),
+        "proved arrival consumes the predecessor"
+    );
+    assert!(
+        !flight.target.held,
+        "proved resolution leaves the survivor unheld"
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref_4b2d("n5")),
+        "baseline rebased to the arrived destination"
+    );
+}
+
+#[test]
+fn view_predecessor_exact_current_blocked_by_positive_evidence() {
+    // Unresolved positive predecessor evidence blocks the exact-current
+    // shortcut: the flight is kept fenced and no successor attempt is
+    // fabricated. A merely published predecessor never blocks.
+    let mut blocked = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut blocked);
+    seed_view_successor_4b2d(
+        &mut blocked,
+        "op-2",
+        "ws-1",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    stage_view_pred_4b2d(&mut blocked, 1, Some("n1"), true, Vec::new());
+    blocked.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        blocked.world.settlement.retained.len(),
+        1,
+        "exact current blocked"
+    );
+    let flight = view_pred_flight_4b2d(&blocked);
+    assert!(
+        !flight.target.held,
+        "blocked exact current stays pending but unheld (behind busy actuator)"
+    );
+    assert!(
+        flight.pending_view.is_none(),
+        "no fabricated successor attempt"
+    );
+    assert_eq!(
+        flight.view_predecessors.len(),
+        1,
+        "unresolved predecessor kept"
+    );
+
+    let mut published = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut published);
+    seed_view_successor_4b2d(
+        &mut published,
+        "op-2",
+        "ws-1",
+        vec![view_pred_4b2d("op-1", "ws-5", None)],
+    );
+    stage_view_pred_4b2d(&mut published, 1, Some("n1"), true, Vec::new());
+    published.tx(|tx| tx.settle_views_pre());
+    assert!(
+        published.world.settlement.retained.is_empty(),
+        "published-only predecessor does not block exact current"
+    );
+    assert_eq!(
+        published.world.workspace.views.get("out-a"),
+        Some(&"ws-1".to_owned())
+    );
+}
+
+#[test]
+fn view_predecessor_refusal_rebases_then_latest_refusal_settles() {
+    // A proved predecessor refusal rebases baseline and preimage without
+    // touching the logical pair or the retained view; the successor's
+    // own genuine refusal then settles the flight back to the observed
+    // source, reconciles the toggle, and latches the selection verdict.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    engine
+        .world
+        .settlement
+        .last_views
+        .remove(&OutputId("out-a".to_owned()));
+    seed_view_successor_4b2d(
+        &mut engine,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Refused,
+                Some("n1"),
+                Some("n1"),
+            )),
+        )],
+    );
+    seed_selection_binding(&mut engine, "op-2", false, &["out-a"]);
+    engine
+        .world
+        .settlement
+        .retained_selection
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("binding")
+        .view_targets
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("target")
+        .preimage = Some(native_ref_4b2d("n5"));
+    let ring = vec!["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()];
+    engine
+        .world
+        .workspace
+        .history
+        .observe("out-a", "ws-9", &ring);
+    engine
+        .world
+        .workspace
+        .history
+        .observe("out-a", "ws-1", &ring);
+    engine
+        .world
+        .workspace
+        .history
+        .record_logical_change("out-a", "ws-1", "ws-9", &ring);
+    stage_view_pred_4b2d(&mut engine, 1, Some("n1"), true, Vec::new());
+    engine.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        engine.world.settlement.retained.len(),
+        1,
+        "rebased successor pending"
+    );
+    let flight = view_pred_flight_4b2d(&engine);
+    assert!(
+        flight.view_predecessors.is_empty(),
+        "proved refusal consumed"
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref_4b2d("n1")),
+        "baseline rebased to the refused source"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "predecessor refusal never changes the retained view"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some("ws-1".to_owned()),
+        "predecessor refusal never reconciles the logical pair"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-a".to_owned()))
+        .expect("binding survives rebase");
+    assert_eq!(
+        binding.view_targets[&OutputId("out-a".to_owned())].preimage,
+        Some(native_ref_4b2d("n1")),
+        "stale preimage rebased to the refusal source"
+    );
+    // The successor's own genuine refusal now settles it.
+    stage_view_pred_4b2d(
+        &mut engine,
+        2,
+        Some("n1"),
+        true,
+        vec![view_pred_attempt_4b2d(
+            "op-2",
+            "ws-9",
+            FrameSetter::Refused,
+            Some("n1"),
+            Some("n1"),
+        )],
+    );
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "latest refusal settles the flight"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-1".to_owned()),
+        "retained view settles back to the observed source"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some("ws-9".to_owned()),
+        "genuine latest refusal reconciles logical previous from observed"
+    );
+    engine.tx(|tx| tx.settle_selection_switch(None, None));
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "rebased preimage lets the refusal verdict latch and terminate the switch"
+    );
+}
+
+#[test]
+fn settle_views_pre_absent_baseline_never_external() {
+    // With no typed last_views baseline the readable echo is unknown, not
+    // external input: the flight holds unchanged. The known-baseline
+    // control adopts the echo as proved external input.
+    let mut gapped = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut gapped);
+    gapped
+        .world
+        .settlement
+        .last_views
+        .remove(&OutputId("out-a".to_owned()));
+    seed_view_successor_4b2d(&mut gapped, "op-2", "ws-5", Vec::new());
+    stage_view_pred_4b2d(&mut gapped, 1, Some("n1"), true, Vec::new());
+    gapped.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        gapped.world.settlement.retained.len(),
+        1,
+        "absent baseline holds"
+    );
+    assert_eq!(
+        gapped.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "no adoption without a known prior baseline"
+    );
+
+    let mut known = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut known);
+    seed_view_successor_4b2d(&mut known, "op-2", "ws-5", Vec::new());
+    stage_view_pred_4b2d(&mut known, 1, Some("n1"), true, Vec::new());
+    known.tx(|tx| tx.settle_views_pre());
+    assert!(
+        known.world.settlement.retained.is_empty(),
+        "known changed baseline settles as external"
+    );
+    assert_eq!(
+        known.world.workspace.views.get("out-a"),
+        Some(&"ws-1".to_owned()),
+        "external echo adopted over the known baseline"
+    );
+}
+
+#[test]
+fn settle_views_pre_external_requires_physically_coherent_echo() {
+    // A cached echo (current unknown) or a held native row is not proved
+    // external input even with a known changed baseline: both hold.
+    let mut cached = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut cached);
+    seed_view_successor_4b2d(&mut cached, "op-2", "ws-5", Vec::new());
+    stage_view_pred_4b2d(&mut cached, 1, Some("n1"), false, Vec::new());
+    cached.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        cached.world.settlement.retained.len(),
+        1,
+        "cached echo holds"
+    );
+    assert_eq!(
+        cached.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned())
+    );
+
+    let mut held = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut held);
+    seed_view_successor_4b2d(&mut held, "op-2", "ws-5", Vec::new());
+    stage_view_pred_4b2d(&mut held, 1, Some("n1"), true, Vec::new());
+    held.world.staged.held_attempts = vec![HeldAttemptRow {
+        lane: AttemptLaneV4::View,
+        ordinal: 0,
+        identity: vec!["op-2".to_owned()],
+        has_native_ref: false,
+        diagnostic: Some(diag("out-a", RowDiagnosticLane::Attempt, Some("op-2"))),
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    held.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        held.world.settlement.retained.len(),
+        1,
+        "held native row holds"
+    );
+    assert_eq!(
+        held.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned())
+    );
+}
+
+#[test]
+fn retain_view_absorbs_published_predecessor_only() {
+    use crate::world_report::TransferTargetV4;
+    let published_target = |operation: &str| TransferTargetV4 {
+        operation_id: operation.to_owned(),
+        kind: TransferKind::View,
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: "ws-5".to_owned(),
+        follow: false,
+        held: false,
+        command_seq: None,
+        parent: None,
+        detached_destination: None,
+    };
+    // Same-batch unpublished predecessor is not absorbed.
+    let mut unpublished = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut unpublished);
+    seed_view_transfer_4b2d(&mut unpublished, "op-1");
+    {
+        let mut tx = WorldTransaction::new(&unpublished.connection, &[], &mut unpublished.world);
+        tx.retain_view_inner_with_destination(
+            &OutputId("out-a".to_owned()),
+            "ws-9",
+            "op-2".to_owned(),
+            Some(2),
+            None,
+        );
+    }
+    assert_eq!(unpublished.world.settlement.retained.len(), 1);
+    assert!(
+        unpublished.world.settlement.retained[0]
+            .view_predecessors
+            .is_empty(),
+        "unpublished same-batch predecessor is not absorbed"
+    );
+    // Published predecessor is absorbed; cap 8 evicts the oldest
+    // unevidenced entry and latches sticky overflow.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    seed_view_transfer_4b2d(&mut engine, "op-1");
+    engine.world.settlement.retained[0].target.target_workspace = "ws-5".to_owned();
+    engine.world.settlement.retained[0].view_predecessors = (1..=8)
+        .map(|index| view_pred_4b2d(&format!("p-{index}"), "ws-1", None))
+        .collect();
+    let prev_reply = vec![published_target("op-1")];
+    {
+        let mut tx = WorldTransaction::new(&engine.connection, &prev_reply, &mut engine.world);
+        tx.retain_view_inner_with_destination(
+            &OutputId("out-a".to_owned()),
+            "ws-9",
+            "op-2".to_owned(),
+            Some(2),
+            None,
+        );
+    }
+    let flight = &engine.world.settlement.retained[0];
+    assert_eq!(flight.target.operation_id, "op-2");
+    assert_eq!(
+        flight.view_predecessors.len(),
+        8,
+        "predecessor cap holds at 8"
+    );
+    assert!(
+        flight.view_predecessor_overflowed,
+        "eviction latches overflow"
+    );
+    assert!(
+        flight
+            .view_predecessors
+            .iter()
+            .any(|pred| pred.target.operation_id == "op-1"),
+        "published predecessor absorbed"
+    );
+    assert!(
+        flight
+            .view_predecessors
+            .iter()
+            .any(|pred| pred.target.operation_id == "p-1"),
+        "oldest predecessor preserved on eviction"
+    );
+    assert!(
+        !flight
+            .view_predecessors
+            .iter()
+            .any(|pred| pred.target.operation_id == "p-2"),
+        "oldest unevidenced entry after index 0 evicted first"
+    );
+}
+
+#[test]
+fn proved_external_reconciles_logical_but_confirmation_does_not() {
+    // Observed history 9 -> 1 underlies executed logical steps 1 -> 9 -> 5:
+    // Previous must keep answering the observed predecessor (ws-9) until a
+    // proved external echo replaces it. Confirmation records observed
+    // history only and never rewrites the logical pair.
+    let seed_history = |engine: &mut WorldEngine| {
+        let ring = vec!["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()];
+        engine
+            .world
+            .workspace
+            .history
+            .observe("out-a", "ws-9", &ring);
+        engine
+            .world
+            .workspace
+            .history
+            .observe("out-a", "ws-1", &ring);
+        engine
+            .world
+            .workspace
+            .history
+            .record_logical_change("out-a", "ws-1", "ws-9", &ring);
+        engine
+            .world
+            .workspace
+            .history
+            .record_logical_change("out-a", "ws-9", "ws-5", &ring);
+    };
+    let mut external = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut external);
+    seed_history(&mut external);
+    external
+        .world
+        .settlement
+        .last_views
+        .insert(OutputId("out-a".to_owned()), native_ref_4b2d("n1"));
+    seed_view_successor_4b2d(&mut external, "op-2", "ws-5", Vec::new());
+    stage_view_pred_4b2d(&mut external, 1, Some("n9"), true, Vec::new());
+    external.tx(|tx| tx.settle_views_pre());
+    assert!(external.world.settlement.retained.is_empty());
+    assert_eq!(
+        external.world.workspace.history.logical_previous("out-a"),
+        Some("ws-1".to_owned()),
+        "proved external input reconciles logical previous from observed"
+    );
+
+    let mut confirmed = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut confirmed);
+    seed_history(&mut confirmed);
+    confirmed
+        .world
+        .settlement
+        .last_views
+        .insert(OutputId("out-a".to_owned()), native_ref_4b2d("n1"));
+    seed_view_successor_4b2d(&mut confirmed, "op-2", "ws-5", Vec::new());
+    stage_view_pred_4b2d(&mut confirmed, 1, Some("n5"), true, Vec::new());
+    confirmed.tx(|tx| tx.settle_views_pre());
+    assert!(confirmed.world.settlement.retained.is_empty());
+    assert_eq!(
+        confirmed.world.workspace.history.logical_previous("out-a"),
+        Some("ws-9".to_owned()),
+        "confirmation leaves the executed logical pair untouched"
+    );
+}
+
+#[test]
+fn migrate_target_absent_baseline_holds_parent() {
+    // Migration target-side external exit requires a known prior target
+    // baseline: with no last_views entry the parent holds instead of
+    // settling as external input. The known-baseline control settles.
+    let stage_two_output = |engine: &mut WorldEngine| {
+        let native = vec![
+            NativeObservation {
+                output: OutputId("out-a".to_owned()),
+                native_order: vec!["n9".to_owned(), "n1".to_owned()],
+                current_native: Some("n9".to_owned()),
+                occupancy: vec![
+                    NativeOccupancy {
+                        native: "n9".to_owned(),
+                        count: None,
+                    },
+                    NativeOccupancy {
+                        native: "n1".to_owned(),
+                        count: None,
+                    },
+                ],
+                current_known: true,
+                detached_current: None,
+            },
+            NativeObservation {
+                output: OutputId("out-b".to_owned()),
+                native_order: vec!["n8".to_owned(), "n1".to_owned()],
+                current_native: Some("n8".to_owned()),
+                occupancy: vec![
+                    NativeOccupancy {
+                        native: "n8".to_owned(),
+                        count: None,
+                    },
+                    NativeOccupancy {
+                        native: "n1".to_owned(),
+                        count: None,
+                    },
+                ],
+                current_known: true,
+                detached_current: None,
+            },
+        ];
+        let homed = WindowFact {
+            native_workspace: crate::world_report::NativeWorkspaceFact::Value("n1".to_owned()),
+            ..fact("win-a", "out-b", 800)
+        };
+        let mut report = report_v4_simple(
+            1,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            Vec::new(),
+            vec![homed],
+            Vec::new(),
+            Vec::new(),
+        );
+        report.focused_global = "win-a".to_owned();
+        report.foreground_known = true;
+        report.inventory_complete = true;
+        report.native = native;
+        stage_v4_ingested(engine, &report);
+        // build_staged derivations seeded directly: per-output echoes
+        // and the member's target homing (staging resets homing).
+        engine
+            .world
+            .staged
+            .echoes
+            .insert("out-a".to_owned(), "ws-9".to_owned());
+        engine
+            .world
+            .staged
+            .echoes
+            .insert("out-b".to_owned(), "ws-8".to_owned());
+        home_migration_4b2d(engine, "out-b", "ws-1");
+        report
+    };
+    let seed_maps = |engine: &mut WorldEngine| {
+        for (output, native, logical) in [
+            ("out-a", "n1", "ws-1"),
+            ("out-a", "n9", "ws-9"),
+            ("out-b", "n1", "ws-1"),
+            ("out-b", "n8", "ws-8"),
+        ] {
+            engine
+                .world
+                .settlement
+                .native_map
+                .insert((output.to_owned(), native.to_owned()), logical.to_owned());
+        }
+    };
+    let mut gapped = settle_engine_4b2d_host();
+    seed_migration_4b2d(&mut gapped, "op-m");
+    seed_maps(&mut gapped);
+    home_migration_4b2d(&mut gapped, "out-b", "ws-1");
+    let report = stage_two_output(&mut gapped);
+    gapped.tx(|tx| tx.settle_rest(None, &test_issue(&report), false));
+    assert!(
+        gapped
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|retained| retained.target.operation_id == "op-m"),
+        "absent target baseline holds the migration parent"
+    );
+
+    let mut known = settle_engine_4b2d_host();
+    seed_migration_4b2d(&mut known, "op-m");
+    seed_maps(&mut known);
+    known
+        .world
+        .settlement
+        .last_views
+        .insert(OutputId("out-b".to_owned()), native_ref_4b2d("n1"));
+    home_migration_4b2d(&mut known, "out-b", "ws-1");
+    let report = stage_two_output(&mut known);
+    known.tx(|tx| tx.settle_rest(None, &test_issue(&report), false));
+    assert!(
+        !known
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|retained| retained.target.operation_id == "op-m"),
+        "known changed target baseline settles externally"
+    );
+}
+
+fn stage_view_pred_detached_4b2d(engine: &mut WorldEngine, seq: u64, surface: &str) {
+    let native = vec![NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["n9".to_owned(), "n1".to_owned(), "n5".to_owned()],
+        current_native: None,
+        occupancy: vec![
+            NativeOccupancy {
+                native: "n9".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "n1".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "n5".to_owned(),
+                count: None,
+            },
+        ],
+        current_known: true,
+        detached_current: Some(crate::world_report::DetachedRef {
+            output: OutputId("out-a".to_owned()),
+            surface: crate::ids::DetachedSurfaceId::parse(surface).expect("surface id"),
+        }),
+    }];
+    let detached_fact = WindowFact {
+        native_workspace: crate::world_report::NativeWorkspaceFact::Null,
+        detached_surface: Some(crate::world_report::DetachedRef {
+            output: OutputId("out-a".to_owned()),
+            surface: crate::ids::DetachedSurfaceId::parse(surface).expect("surface id"),
+        }),
+        ..fact("win-a", "out-a", 0)
+    };
+    let mut report = report_v4_simple(
+        seq,
+        vec![screen("out-a", 0)],
+        Vec::new(),
+        vec![detached_fact],
+        Vec::new(),
+        Vec::new(),
+    );
+    report.focused_global = "win-a".to_owned();
+    report.foreground_known = true;
+    report.inventory_complete = true;
+    report.native = native;
+    stage_v4_ingested(engine, &report);
+}
+
+#[test]
+fn view_predecessor_threw_fences_third_location_echo() {
+    // A threw predecessor can explain a third current it never named
+    // (partial swipe): baseline change alone must neither adopt the
+    // echo as external input nor grant newer writes, in either the
+    // ordinary or the detached-departure lane.
+    let threw = || {
+        view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )
+    };
+    let mut ordinary = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut ordinary);
+    seed_view_successor_4b2d(&mut ordinary, "op-2", "ws-9", vec![threw()]);
+    stage_view_pred_4b2d(&mut ordinary, 1, Some("n1"), true, Vec::new());
+    ordinary.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        ordinary.world.settlement.retained.len(),
+        1,
+        "third location holds"
+    );
+    let flight = view_pred_flight_4b2d(&ordinary);
+    assert!(
+        !flight.target.held,
+        "unexplained positive evidence fences settlement only, never held"
+    );
+    assert_eq!(flight.view_predecessors.len(), 1);
+    assert_eq!(
+        ordinary.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "baseline change alone never adopts as external"
+    );
+
+    let mut detached = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut detached);
+    seed_view_successor_4b2d(&mut detached, "op-2", "ws-9", vec![threw()]);
+    detached.world.settlement.retained[0].detached_destination =
+        Some(crate::world_report::DetachedDestination {
+            surface: crate::world_report::DetachedRef {
+                output: OutputId("out-a".to_owned()),
+                surface: crate::ids::DetachedSurfaceId::parse("surf-2").expect("surface id"),
+            },
+            member: WindowId("win-a".to_owned()),
+        });
+    seed_selection_binding(&mut detached, "op-2", false, &["out-a"]);
+    detached
+        .world
+        .settlement
+        .retained_selection
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("binding")
+        .view_targets
+        .get_mut(&OutputId("out-a".to_owned()))
+        .expect("target")
+        .preimage = Some(native_ref_4b2d("n9"));
+    stage_view_pred_4b2d(&mut detached, 1, Some("n1"), true, Vec::new());
+    detached.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        detached.world.settlement.retained.len(),
+        1,
+        "departure fenced"
+    );
+    assert!(!view_pred_flight_4b2d(&detached).target.held);
+    assert_eq!(
+        detached.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "departure echo not adopted while predecessor unexplained"
+    );
+    assert!(
+        detached
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "binding target survives the fenced departure"
+    );
+}
+
+#[test]
+fn view_predecessor_coherent_detached_current_is_not_a_gap() {
+    // A coherent typed detached current is known, not a read gap: only
+    // a predecessor naming that detached surface fences the flight;
+    // unrelated receipt-less predecessors hold unfenced forever-free.
+    let detached_host = || {
+        WorldEngine::new_test_bound_with_capabilities(
+            "gen-1",
+            "adapter-1",
+            HostCapabilities {
+                host_owned: true,
+                native_sticky: true,
+                maximize: true,
+                fullscreen: true,
+                detached_fullscreen_view: true,
+                ..HostCapabilities::default()
+            },
+        )
+        .expect("generation")
+    };
+    let mut unrelated = detached_host();
+    seed_view_pred_world_4b2d(&mut unrelated);
+    seed_view_successor_4b2d(
+        &mut unrelated,
+        "op-2",
+        "ws-5",
+        vec![view_pred_4b2d("op-1", "ws-1", None)],
+    );
+    stage_view_pred_detached_4b2d(&mut unrelated, 1, "surf-x");
+    unrelated.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        unrelated.world.settlement.retained.len(),
+        1,
+        "detached current holds"
+    );
+    assert!(
+        !view_pred_flight_4b2d(&unrelated).target.held,
+        "known detached current without a naming predecessor never fences"
+    );
+
+    let mut matched = detached_host();
+    seed_view_pred_world_4b2d(&mut matched);
+    let mut predecessor = view_pred_4b2d("op-1", "ws-1", None);
+    predecessor.detached_destination = Some(crate::world_report::DetachedDestination {
+        surface: crate::world_report::DetachedRef {
+            output: OutputId("out-a".to_owned()),
+            surface: crate::ids::DetachedSurfaceId::parse("surf-x").expect("surface id"),
+        },
+        member: WindowId("win-a".to_owned()),
+    });
+    seed_view_successor_4b2d(&mut matched, "op-2", "ws-5", vec![predecessor]);
+    stage_view_pred_detached_4b2d(&mut matched, 1, "surf-x");
+    matched.tx(|tx| tx.settle_views_pre());
+    assert_eq!(matched.world.settlement.retained.len(), 1);
+    assert!(
+        !view_pred_flight_4b2d(&matched).target.held,
+        "predecessor naming the detached surface fences settlement only, never held"
+    );
+}
+
+#[test]
+fn view_predecessor_proven_then_abandoned_fenced_on_pred_match() {
+    // Survivor's own post proves its target, but the echo names an
+    // ambiguous predecessor's destination: the predecessor's landing
+    // can explain the current, so the flight holds fenced — never
+    // adopted as external input, never reconciled, never retired.
+    // The published-only control (no positive evidence) proceeds.
+    let survivor = || {
+        view_pred_attempt_4b2d(
+            "op-2",
+            "ws-9",
+            FrameSetter::Accepted,
+            Some("n1"),
+            Some("n9"),
+        )
+    };
+    let ring = vec!["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()];
+    let mut fenced = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut fenced);
+    seed_view_successor_4b2d(
+        &mut fenced,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    fenced
+        .world
+        .workspace
+        .history
+        .record_logical_change("out-a", "ws-1", "ws-9", &ring);
+    stage_view_pred_4b2d(&mut fenced, 1, Some("n5"), true, vec![survivor()]);
+    fenced.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        fenced.world.settlement.retained.len(),
+        1,
+        "pred-matched echo holds"
+    );
+    assert!(
+        view_pred_flight_4b2d(&fenced).target.held,
+        "a latest View with its own ambiguous call cannot replay"
+    );
+    assert_eq!(
+        fenced.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "predecessor landing never adopted as external"
+    );
+    assert_eq!(
+        fenced.world.workspace.history.logical_previous("out-a"),
+        Some("ws-1".to_owned()),
+        "fenced branch never reconciles"
+    );
+
+    let mut control = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut control);
+    seed_view_successor_4b2d(
+        &mut control,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d("op-1", "ws-5", None)],
+    );
+    control
+        .world
+        .workspace
+        .history
+        .record_logical_change("out-a", "ws-1", "ws-9", &ring);
+    stage_view_pred_4b2d(&mut control, 1, Some("n5"), true, vec![survivor()]);
+    control.tx(|tx| tx.settle_views_pre());
+    assert!(
+        control.world.settlement.retained.is_empty(),
+        "published-only predecessor never fences proven-then-abandoned"
+    );
+    assert_eq!(
+        control.world.workspace.views.get("out-a"),
+        Some(&"ws-5".to_owned()),
+        "unmatched proven abandonment adopts the echo"
+    );
+}
+
+#[test]
+fn view_predecessor_third_location_fenced_on_post_match() {
+    // Survivor's proved post lands at a third location naming an
+    // ambiguous predecessor's destination: ownership is unresolved, so
+    // the flight holds instead of retiring as external input. The
+    // publication-only control retires normally.
+    let survivor = || {
+        let mut attempt = view_pred_attempt_4b2d(
+            "op-2",
+            "ws-9",
+            FrameSetter::Accepted,
+            Some("n1"),
+            Some("n5"),
+        );
+        attempt.baseline = Some(native_ref_4b2d("n1"));
+        attempt
+    };
+    let mut fenced = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut fenced);
+    seed_view_successor_4b2d(
+        &mut fenced,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    stage_view_pred_4b2d(&mut fenced, 1, Some("n1"), true, vec![survivor()]);
+    fenced.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        fenced.world.settlement.retained.len(),
+        1,
+        "pred-matched post holds"
+    );
+    assert!(
+        view_pred_flight_4b2d(&fenced).target.held,
+        "a latest View with its own ambiguous call cannot replay"
+    );
+
+    let mut control = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut control);
+    seed_view_successor_4b2d(
+        &mut control,
+        "op-2",
+        "ws-9",
+        vec![view_pred_4b2d("op-1", "ws-5", None)],
+    );
+    stage_view_pred_4b2d(&mut control, 1, Some("n1"), true, vec![survivor()]);
+    control.tx(|tx| tx.settle_views_pre());
+    assert!(
+        control.world.settlement.retained.is_empty(),
+        "published-only predecessor never fences third-location retirement"
+    );
+}
+
+#[test]
+fn shared_ordinary_external_reconciles_canonical_same_report() {
+    // Shared mode (host-owned, non-roster): one coherent all-output
+    // external proof adopts canonically and reconciles the shared
+    // logical pair in the same report — sibling views move together
+    // and the shared observed pair rotates at most once.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    seed_view_transfer_4b2d(&mut engine, "op-2");
+    engine.world.settlement.retained[0].target.target_workspace = "ws-5".to_owned();
+    engine.world.settlement.retained[0].migration_parent_op = None;
+    let ring = vec!["ws-9".to_owned(), "ws-1".to_owned(), "ws-5".to_owned()];
+    for output in ["out-a", "out-b"] {
+        engine
+            .world
+            .workspace
+            .mapping
+            .insert(output.to_owned(), ring.clone());
+        engine
+            .world
+            .workspace
+            .views
+            .insert(output.to_owned(), "ws-5".to_owned());
+        engine
+            .world
+            .settlement
+            .last_views
+            .insert(OutputId(output.to_owned()), native_ref_4b2d("n9"));
+        for (native, logical) in [("n9", "ws-9"), ("n1", "ws-1"), ("n5", "ws-5")] {
+            engine
+                .world
+                .settlement
+                .native_map
+                .insert((output.to_owned(), native.to_owned()), logical.to_owned());
+        }
+    }
+    engine.world.workspace.history.observe_shared(&ring, "ws-9");
+    engine.world.workspace.history.observe_shared(&ring, "ws-1");
+    engine
+        .world
+        .workspace
+        .history
+        .record_shared_logical_change("ws-1", "ws-5", &ring);
+    let native_row = |output: &str| NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: vec!["n9".to_owned(), "n1".to_owned(), "n5".to_owned()],
+        current_native: Some("n1".to_owned()),
+        occupancy: vec![
+            NativeOccupancy {
+                native: "n9".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "n1".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "n5".to_owned(),
+                count: None,
+            },
+        ],
+        current_known: true,
+        detached_current: None,
+    };
+    let mut report = report_v4_simple(
+        1,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        Vec::new(),
+        vec![fact("win-a", "out-a", 0)],
+        Vec::new(),
+        Vec::new(),
+    );
+    report.focused_global = "win-a".to_owned();
+    report.foreground_known = true;
+    report.inventory_complete = true;
+    report.native = vec![native_row("out-a"), native_row("out-b")];
+    stage_v4_ingested(&mut engine, &report);
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "external settles"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-b"),
+        Some(&"ws-1".to_owned()),
+        "canonical adoption moves sibling views in the same report"
+    );
+    assert_eq!(
+        engine.world.workspace.history.shared_logical_previous(),
+        Some("ws-9".to_owned()),
+        "shared logical previous reconciled from the shared observed pair"
+    );
+    assert_eq!(
+        engine.world.workspace.history.shared_previous(),
+        Some("ws-9".to_owned()),
+        "shared observed pair never rotates per sibling"
+    );
+}
+
+#[test]
+fn view_predecessor_overflow_clears_on_positive_termination() {
+    // Positive termination (verified arrival) with no remaining
+    // attempt-bearing predecessor clears the overflow latch alongside
+    // the rebase; a remaining Threw predecessor keeps it latched.
+    let build = |with_threw: bool| {
+        let mut engine = settle_engine_4b2d_host();
+        seed_view_pred_world_4b2d(&mut engine);
+        let mut predecessors = vec![
+            view_pred_4b2d(
+                "op-1",
+                "ws-5",
+                Some(view_pred_attempt_4b2d(
+                    "op-1",
+                    "ws-5",
+                    FrameSetter::Accepted,
+                    Some("n1"),
+                    Some("n5"),
+                )),
+            ),
+            view_pred_4b2d("op-0", "ws-1", None),
+        ];
+        if with_threw {
+            predecessors.push(view_pred_4b2d(
+                "op-9",
+                "ws-2",
+                Some(view_pred_attempt_4b2d(
+                    "op-9",
+                    "ws-2",
+                    FrameSetter::Threw,
+                    Some("n1"),
+                    None,
+                )),
+            ));
+        }
+        seed_view_successor_4b2d(&mut engine, "op-2", "ws-9", predecessors);
+        engine.world.settlement.retained[0].view_predecessor_overflowed = true;
+        engine
+    };
+    let mut cleared = build(false);
+    stage_view_pred_4b2d(&mut cleared, 1, Some("n5"), true, Vec::new());
+    cleared.tx(|tx| tx.settle_views_pre());
+    let flight = view_pred_flight_4b2d(&cleared);
+    assert!(
+        !flight
+            .view_predecessors
+            .iter()
+            .any(|pred| pred.target.operation_id == "op-1"),
+        "verified arrival consumed"
+    );
+    assert!(
+        !flight.view_predecessor_overflowed,
+        "positive termination with no attempt-bearing remainder clears overflow"
+    );
+    assert!(!flight.target.held);
+
+    let mut latched = build(true);
+    stage_view_pred_4b2d(&mut latched, 1, Some("n5"), true, Vec::new());
+    latched.tx(|tx| tx.settle_views_pre());
+    assert!(
+        view_pred_flight_4b2d(&latched).view_predecessor_overflowed,
+        "remaining Threw predecessor keeps overflow latched"
+    );
+}
+
+#[test]
+fn view_predecessor_eviction_preserves_evidenced_oldest() {
+    use crate::world_report::TransferTargetV4;
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    seed_view_transfer_4b2d(&mut engine, "op-1");
+    engine.world.settlement.retained[0].target.target_workspace = "ws-5".to_owned();
+    let mut predecessors = vec![view_pred_4b2d(
+        "p-1",
+        "ws-5",
+        Some(view_pred_attempt_4b2d(
+            "p-1",
+            "ws-5",
+            FrameSetter::Threw,
+            Some("n1"),
+            None,
+        )),
+    )];
+    predecessors.extend((2..=8).map(|index| view_pred_4b2d(&format!("p-{index}"), "ws-1", None)));
+    engine.world.settlement.retained[0].view_predecessors = predecessors;
+    let prev_reply = vec![TransferTargetV4 {
+        operation_id: "op-1".to_owned(),
+        kind: TransferKind::View,
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: "ws-5".to_owned(),
+        follow: false,
+        held: false,
+        command_seq: None,
+        parent: None,
+        detached_destination: None,
+    }];
+    {
+        let mut tx = WorldTransaction::new(&engine.connection, &prev_reply, &mut engine.world);
+        tx.retain_view_inner_with_destination(
+            &OutputId("out-a".to_owned()),
+            "ws-9",
+            "op-2".to_owned(),
+            Some(2),
+            None,
+        );
+    }
+    let flight = &engine.world.settlement.retained[0];
+    assert_eq!(flight.view_predecessors.len(), 8);
+    assert!(flight.view_predecessor_overflowed);
+    assert_eq!(
+        flight.view_predecessors[0].target.operation_id, "p-1",
+        "oldest (evidenced) predecessor preserved at index 0"
+    );
+    assert!(
+        flight.view_predecessors[0].attempt.is_some(),
+        "preserved oldest keeps its evidence"
+    );
+    assert!(
+        !flight
+            .view_predecessors
+            .iter()
+            .any(|pred| pred.target.operation_id == "p-2"),
+        "first unevidenced entry after index 0 evicted"
+    );
+}
+
+#[test]
+fn view_predecessor_successor_after_terminal_ambiguity_unheld() {
+    // Reference outcome 2: 1->5 ends unverified (Threw), press 2 issues
+    // from a fresh read — the successor is never held by the ambiguous
+    // predecessor, and 1->5 is never replayed (no fabricated attempt).
+    // Corner (b): successor target already matching current behind the
+    // predecessor stays pending but unheld.
+    let threw = || {
+        view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )
+    };
+    let mut successor = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut successor);
+    successor
+        .world
+        .settlement
+        .last_views
+        .insert(OutputId("out-a".to_owned()), native_ref_4b2d("n1"));
+    seed_view_successor_4b2d(&mut successor, "op-2", "ws-5", vec![threw()]);
+    stage_view_pred_4b2d(&mut successor, 1, Some("n1"), true, Vec::new());
+    successor.tx(|tx| tx.settle_views_pre());
+    let flight = view_pred_flight_4b2d(&successor);
+    assert_eq!(flight.target.operation_id, "op-2");
+    assert!(!flight.target.held, "successor issuable from a fresh read");
+    assert!(
+        flight.pending_view.is_none(),
+        "1->5 never replayed/fabricated"
+    );
+    assert_eq!(
+        flight.view_predecessors.len(),
+        1,
+        "ambiguity retained as fence only"
+    );
+
+    let mut exact = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut exact);
+    exact
+        .world
+        .settlement
+        .last_views
+        .insert(OutputId("out-a".to_owned()), native_ref_4b2d("n1"));
+    seed_view_successor_4b2d(&mut exact, "op-2", "ws-1", vec![threw()]);
+    stage_view_pred_4b2d(&mut exact, 1, Some("n1"), true, Vec::new());
+    exact.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        exact.world.settlement.retained.len(),
+        1,
+        "exact echo stays pending"
+    );
+    assert!(
+        !view_pred_flight_4b2d(&exact).target.held,
+        "pending exact echo behind a busy actuator is unheld"
+    );
+    assert!(view_pred_flight_4b2d(&exact).pending_view.is_none());
+}
+
+#[test]
+fn view_predecessor_thirteen_press_pressure_both_arrivals() {
+    // Reference outcome 1: issue 1->5, 12 further distinct presses
+    // ending on 4 (13 ops, capped predecessor pressure, oldest kept,
+    // overflow latched, latest never held). Variant A: proved arrival
+    // at 5 consumes op-1 and clears overflow (no attempt-bearing
+    // remainder), latest target 4 stays pending unheld for exactly one
+    // post 5->4 at the publish seam. Variant B: that post lands current
+    // already 4 — exact echo settles with no further post.
+    use crate::world_report::TransferTargetV4;
+    let build = |first: &str, latest: &str| {
+        let mut engine = settle_engine_4b2d_host();
+        let ring: Vec<String> = (1..=5).map(|index| format!("ws-{index}")).collect();
+        engine
+            .world
+            .workspace
+            .mapping
+            .insert("out-a".to_owned(), ring);
+        engine
+            .world
+            .workspace
+            .views
+            .insert("out-a".to_owned(), "ws-1".to_owned());
+        for index in 1..=5 {
+            engine.world.settlement.native_map.insert(
+                ("out-a".to_owned(), format!("n{index}")),
+                format!("ws-{index}"),
+            );
+        }
+        engine
+            .world
+            .settlement
+            .last_views
+            .insert(OutputId("out-a".to_owned()), native_ref_4b2d("n1"));
+        seed_view_transfer_4b2d(&mut engine, "op-1");
+        engine.world.settlement.retained[0].target.target_workspace = first.to_owned();
+        let presses: [(&str, &str); 12] = [
+            ("op-2", "ws-2"),
+            ("op-3", "ws-3"),
+            ("op-4", "ws-4"),
+            ("op-5", "ws-5"),
+            ("op-6", "ws-2"),
+            ("op-7", "ws-3"),
+            ("op-8", "ws-4"),
+            ("op-9", "ws-5"),
+            ("op-10", "ws-2"),
+            ("op-11", "ws-3"),
+            ("op-12", "ws-5"),
+            ("op-13", latest),
+        ];
+        let (mut prev_op, mut prev_ws) = ("op-1", first);
+        for (index, (operation, workspace)) in presses.iter().enumerate() {
+            let prev_reply = vec![TransferTargetV4 {
+                operation_id: prev_op.to_owned(),
+                kind: TransferKind::View,
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: prev_ws.to_owned(),
+                follow: false,
+                held: false,
+                command_seq: None,
+                parent: None,
+                detached_destination: None,
+            }];
+            {
+                let mut tx =
+                    WorldTransaction::new(&engine.connection, &prev_reply, &mut engine.world);
+                tx.retain_view_inner_with_destination(
+                    &OutputId("out-a".to_owned()),
+                    workspace,
+                    (*operation).to_owned(),
+                    Some((index + 2) as u64),
+                    None,
+                );
+            }
+            prev_op = operation;
+            prev_ws = workspace;
+        }
+        engine
+    };
+    let stage_press =
+        |engine: &mut WorldEngine, seq: u64, current: &str, attempts: Vec<ViewAttempt>| {
+            let native_order: Vec<String> = (1..=5).map(|index| format!("n{index}")).collect();
+            let native = vec![NativeObservation {
+                output: OutputId("out-a".to_owned()),
+                occupancy: native_order
+                    .iter()
+                    .map(|native| NativeOccupancy {
+                        native: native.clone(),
+                        count: None,
+                    })
+                    .collect(),
+                native_order,
+                current_native: Some(current.to_owned()),
+                current_known: true,
+                detached_current: None,
+            }];
+            let mut report = report_v4_simple(
+                seq,
+                vec![screen("out-a", 0)],
+                Vec::new(),
+                vec![fact("win-a", "out-a", 0)],
+                Vec::new(),
+                Vec::new(),
+            );
+            report.focused_global = "win-a".to_owned();
+            report.foreground_known = true;
+            report.inventory_complete = true;
+            report.view_attempts = attempts;
+            report.native = native;
+            stage_v4_ingested(engine, &report);
+        };
+    let arrival = view_pred_attempt_4b2d(
+        "op-1",
+        "ws-5",
+        FrameSetter::Accepted,
+        Some("n1"),
+        Some("n5"),
+    );
+
+    let mut variant_a = build("ws-5", "ws-4");
+    {
+        let flight = &variant_a.world.settlement.retained[0];
+        assert_eq!(flight.target.operation_id, "op-13");
+        assert_eq!(flight.target.target_workspace, "ws-4");
+        assert_eq!(flight.view_predecessors.len(), 8, "cap holds at 8");
+        assert!(
+            flight.view_predecessor_overflowed,
+            "pressure latches overflow"
+        );
+        assert_eq!(
+            flight.view_predecessors[0].target.operation_id, "op-1",
+            "oldest in-flight predecessor preserved"
+        );
+        assert!(!flight.target.held, "latest never held under pressure");
+    }
+    stage_press(&mut variant_a, 1, "n5", vec![arrival]);
+    variant_a.tx(|tx| tx.settle_views_pre());
+    let flight = view_pred_flight_4b2d(&variant_a);
+    assert_eq!(
+        flight.target.operation_id, "op-13",
+        "latest survives arrival proof"
+    );
+    assert!(
+        !flight
+            .view_predecessors
+            .iter()
+            .any(|pred| pred.target.operation_id == "op-1"),
+        "proved arrival at 5 consumes op-1"
+    );
+    assert!(
+        !flight.view_predecessor_overflowed,
+        "positive termination with publication-only remainder clears overflow"
+    );
+    assert!(!flight.target.held, "only the latest 5->4 remains issuable");
+    let latest_arrival = view_pred_attempt_4b2d(
+        "op-13",
+        "ws-4",
+        FrameSetter::Accepted,
+        Some("n5"),
+        Some("n4"),
+    );
+    stage_press(&mut variant_a, 2, "n4", vec![latest_arrival]);
+    variant_a.tx(|tx| tx.settle_views_pre());
+    assert!(variant_a.world.settlement.retained.is_empty());
+
+    let mut variant_b = build("ws-4", "ws-4");
+    let arrival_at_latest = view_pred_attempt_4b2d(
+        "op-1",
+        "ws-4",
+        FrameSetter::Accepted,
+        Some("n1"),
+        Some("n4"),
+    );
+    stage_press(&mut variant_b, 1, "n4", vec![arrival_at_latest]);
+    variant_b.tx(|tx| tx.settle_views_pre());
+    assert!(
+        variant_b.world.settlement.retained.is_empty(),
+        "arrival already 4: exact echo settles, no further post"
+    );
+
+    // No select issued behind the send barrier. A return to the starting
+    // Desktop leaves overflow unresolved without holding the output.
+    let mut behind_send = build("ws-5", "ws-1");
+    stage_press(&mut behind_send, 1, "n1", Vec::new());
+    behind_send.tx(|tx| tx.settle_views_pre());
+    let pending = view_pred_flight_4b2d(&behind_send);
+    assert_eq!(pending.target.operation_id, "op-13");
+    assert!(pending.view_predecessor_overflowed);
+    assert!(!pending.target.held);
+}
+
 #[test]
 fn settle_clear_focus_view_home_read_staged_not_passed_report() {
     use crate::world_report::OperationOutcome;
@@ -7839,6 +9550,8 @@ fn touching_migration() -> RetainedTransfer {
         pending_member: None,
         member_predecessors: Vec::new(),
         predecessor_overflowed: false,
+        view_predecessors: Vec::new(),
+        view_predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
@@ -14244,6 +15957,8 @@ fn settle_policy_hold_ignores_value_without_capability() {
         pending_member: None,
         member_predecessors: Vec::new(),
         predecessor_overflowed: false,
+        view_predecessors: Vec::new(),
+        view_predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
@@ -14819,6 +16534,8 @@ fn publish_v4_projects_explicit_refill_parent_for_unrelated_opaque_ids() {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,

@@ -368,6 +368,11 @@ impl WorldTransaction<'_> {
                     let current = self.effective_view(&retained.target.target_output);
                     let changed =
                         current.as_deref() != Some(retained.target.target_workspace.as_str());
+                    // Departing logical view, captured before the follow
+                    // move below: the toggle rotation after the move reads
+                    // this, never the post-move views.
+                    let logical_departing =
+                        self.logical_command_view(&retained.target.target_output);
                     // Latest-follow intent wins: the no-flight logical view
                     // move mints no View flight of its own, so older
                     // retained View flights on the target output are pruned
@@ -417,6 +422,53 @@ impl WorldTransaction<'_> {
                             retained.target.target_output.0.clone(),
                             retained.target.target_workspace.clone(),
                         );
+                    }
+                    // Logical toggle rotation at execution, exactly once,
+                    // mirroring retain_view_planned: follow moves the
+                    // retained logical view under logical authority, so
+                    // the departing logical id becomes the toggle previous
+                    // now. The tiler-owned follow confirmation above still
+                    // observes history where it did (shared lane); this
+                    // adds no second logical rotation and no observed
+                    // recording of its own.
+                    if logical_departing.as_deref()
+                        != Some(retained.target.target_workspace.as_str())
+                        && let Some(departing) = logical_departing.as_deref()
+                    {
+                        if self.connection.workspace_mode_setting()
+                            == crate::workspace_scope::WorkspaceMode::Shared
+                        {
+                            let canonical = self
+                                .world
+                                .workspace
+                                .mapping
+                                .get(&retained.target.target_output.0)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.world.workspace.history.record_shared_logical_change(
+                                departing,
+                                &retained.target.target_workspace,
+                                &canonical,
+                            );
+                        } else {
+                            let ring = self
+                                .world
+                                .workspace
+                                .mapping
+                                .get(&retained.target.target_output.0)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.world.workspace.history.record_logical_change(
+                                &retained.target.target_output.0,
+                                departing,
+                                &retained.target.target_workspace,
+                                &ring,
+                            );
+                            self.world.workspace.views.insert(
+                                retained.target.target_output.0.clone(),
+                                retained.target.target_workspace.clone(),
+                            );
+                        }
                     }
                     self.prune_selection_for_outputs(&affected);
                     // A follow transfer supersedes each affected output's
@@ -739,6 +791,8 @@ impl WorldTransaction<'_> {
                     pending_member: None,
                     member_predecessors: Vec::new(),
                     predecessor_overflowed: false,
+                    view_predecessors: Vec::new(),
+                    view_predecessor_overflowed: false,
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
@@ -849,6 +903,8 @@ impl WorldTransaction<'_> {
                         pending_member: None,
                         member_predecessors: Vec::new(),
                         predecessor_overflowed: false,
+                        view_predecessors: Vec::new(),
+                        view_predecessor_overflowed: false,
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,

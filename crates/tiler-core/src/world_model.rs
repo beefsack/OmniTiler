@@ -550,17 +550,27 @@ impl WorldTransaction<'_> {
                         .mapping
                         .insert(output.clone(), canonical.clone());
                 }
-                if let Some(current) = self.effective_view(&OutputId(first.clone())) {
+                if let Some(observed) = self.effective_view(&OutputId(first.clone())) {
+                    self.world
+                        .workspace
+                        .history
+                        .observe_shared(&canonical, &observed);
+                }
+                // The shared logical view fans out from the retained
+                // logical current, never from the echo: an executed but
+                // unapplied select owns `views` until proof settles it, so
+                // a stale echo (or a published-but-never-applied view)
+                // must not reset the logical current -- or the toggle
+                // resolved against it -- before the next command. At
+                // bootstrap the logical view falls back to the effective
+                // view, preserving the initial mirror.
+                if let Some(logical) = self.logical_command_view(&OutputId(first.clone())) {
                     for output in &ordered {
                         self.world
                             .workspace
                             .views
-                            .insert(output.clone(), current.clone());
+                            .insert(output.clone(), logical.clone());
                     }
-                    self.world
-                        .workspace
-                        .history
-                        .observe_shared(&canonical, &current);
                 }
             }
         } else {
@@ -1385,6 +1395,8 @@ impl WorldTransaction<'_> {
                 pending_member: None,
                 member_predecessors: Vec::new(),
                 predecessor_overflowed: false,
+                view_predecessors: Vec::new(),
+                view_predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,

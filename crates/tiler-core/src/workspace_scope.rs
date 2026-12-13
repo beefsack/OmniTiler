@@ -517,12 +517,23 @@ pub struct PreviousDecision {
 /// Scoped previous-view history: per-output entries for local/global-unique
 /// plus one shared entry. Baselines prime without recording; only completed
 /// observed changes record.
+///
+/// Two pairs track the toggle: the observed pair (`previous`/`baseline`,
+/// shared twins) records only proved completed transitions, while the
+/// logical pair (`logical_previous`, shared twin) rotates at accepted
+/// command execution. The logical current is deliberately not stored here:
+/// the retained logical view (`workspace.views`) is that current, read by
+/// callers when resolving, so history carries only the departing logical
+/// id. The pairs diverge while a select is unissued or unconfirmed and
+/// converge on proved arrival, external selection, or genuine refusal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeHistory {
     previous: BTreeMap<String, String>,
     baseline: BTreeMap<String, String>,
     shared_previous: Option<String>,
     shared_baseline: Option<String>,
+    logical_previous: BTreeMap<String, String>,
+    shared_logical_previous: Option<String>,
 }
 
 /// One recorded observation: the output whose view changed, its new
@@ -622,12 +633,14 @@ impl ScopeHistory {
             .previous
             .keys()
             .chain(self.baseline.keys())
+            .chain(self.logical_previous.keys())
             .cloned()
             .collect::<Vec<_>>()
         {
             if !live_keys.contains(key.as_str()) {
                 self.previous.remove(&key);
                 self.baseline.remove(&key);
+                self.logical_previous.remove(&key);
             }
         }
         recorded
@@ -687,12 +700,6 @@ impl ScopeHistory {
         }
     }
 
-    /// Drop one output's retained previous entry (dispatch clearing a stale
-    /// entry that read-only resolution already reported; baseline untouched).
-    pub(crate) fn forget_previous(&mut self, output: &str) {
-        self.previous.remove(output);
-    }
-
     /// Prime a baseline without recording (output creation, enable, or
     /// reconnect return). Reconnect selection never consults history; it
     /// only re-primes, so later changes record anew.
@@ -700,19 +707,24 @@ impl ScopeHistory {
         self.baseline.insert(output.to_owned(), current.to_owned());
     }
 
-    /// Discard one output's history (disconnect handling). Never consulted
-    /// for reconnect selection.
+    /// Discard one output's history (disconnect handling), both pairs:
+    /// observed previous/baseline and logical previous. The one shared
+    /// pair is untouched: a surviving sibling keeps the shared history.
+    /// Never consulted for reconnect selection.
     pub fn discard_output(&mut self, output: &str) {
         self.previous.remove(output);
         self.baseline.remove(output);
+        self.logical_previous.remove(output);
     }
 
-    /// Outputs with any retained history entry (previous or baseline).
+    /// Outputs with any retained history entry (observed previous,
+    /// baseline, or logical previous).
     #[must_use]
     pub fn history_outputs(&self) -> Vec<String> {
         let mut outputs: BTreeSet<String> = BTreeSet::new();
         outputs.extend(self.previous.keys().cloned());
         outputs.extend(self.baseline.keys().cloned());
+        outputs.extend(self.logical_previous.keys().cloned());
         outputs.into_iter().collect()
     }
 
@@ -786,12 +798,6 @@ impl ScopeHistory {
         }
     }
 
-    /// Drop the shared retained previous entry (dispatch clearing a stale
-    /// entry that read-only resolution already reported; baseline untouched).
-    pub(crate) fn forget_shared_previous(&mut self) {
-        self.shared_previous = None;
-    }
-
     /// Prime the shared baseline without recording.
     pub fn prime_shared(&mut self, current: &str) {
         self.shared_baseline = Some(current.to_owned());
@@ -803,11 +809,236 @@ impl ScopeHistory {
         self.shared_previous.clone()
     }
 
+    /// Record one accepted logical change at command execution: the
+    /// departing logical id becomes the toggle's previous, immediately,
+    /// without waiting for any native application or later observation.
+    /// The caller moves the retained logical view to `target` as the
+    /// other half of the same accepted change; this history stores no
+    /// logical current. A departing id outside the consulted scope (or a
+    /// same-id no-op) never retains: the entry clears instead, matching
+    /// the observed pairs' out-of-scope pruning.
+    pub fn record_logical_change(
+        &mut self,
+        output: &str,
+        departing: &str,
+        target: &str,
+        scope: &[String],
+    ) {
+        if departing == target || !scope.iter().any(|id| id == departing) {
+            self.logical_previous.remove(output);
+            return;
+        }
+        self.logical_previous
+            .insert(output.to_owned(), departing.to_owned());
+    }
+
+    /// Shared twin of [`Self::record_logical_change`] over the unified
+    /// order: one canonical logical previous for every live output.
+    pub fn record_shared_logical_change(&mut self, departing: &str, target: &str, live: &[String]) {
+        if departing == target || !live.iter().any(|id| id == departing) {
+            self.shared_logical_previous = None;
+            return;
+        }
+        self.shared_logical_previous = Some(departing.to_owned());
+    }
+
+    /// Previously recorded departing logical id for one output, if any.
+    #[must_use]
+    pub fn logical_previous(&self, output: &str) -> Option<String> {
+        self.logical_previous.get(output).cloned()
+    }
+
+    /// Previously recorded departing shared logical id, if any.
+    #[must_use]
+    pub fn shared_logical_previous(&self) -> Option<String> {
+        self.shared_logical_previous.clone()
+    }
+
+    /// Read-only logical previous decision, the twin of
+    /// [`Self::peek_previous_for`] over the logical pair: same scope
+    /// validation and stale reporting, resolved against the caller's
+    /// logical current (the retained logical view), never the observed
+    /// baseline or a native echo.
+    #[must_use]
+    pub fn peek_logical_previous_for(
+        &self,
+        output: &str,
+        scope: &[String],
+        logical_current: &str,
+    ) -> PreviousDecision {
+        let Some(id) = self.logical_previous.get(output) else {
+            return PreviousDecision {
+                target: PreviousTarget::NoHistory,
+                stale: false,
+            };
+        };
+        if !scope.iter().any(|kept| kept == id) {
+            return PreviousDecision {
+                target: PreviousTarget::NoHistory,
+                stale: true,
+            };
+        }
+        let target = if id == logical_current {
+            PreviousTarget::AlreadyThere(id.clone())
+        } else {
+            PreviousTarget::Select(id.clone())
+        };
+        PreviousDecision {
+            target,
+            stale: false,
+        }
+    }
+
+    /// Read-only shared logical decision, the twin of
+    /// [`Self::peek_shared_for`] over the shared logical pair.
+    #[must_use]
+    pub fn peek_shared_logical_for(
+        &self,
+        live: &[String],
+        logical_current: &str,
+    ) -> PreviousDecision {
+        let Some(id) = self.shared_logical_previous.as_ref() else {
+            return PreviousDecision {
+                target: PreviousTarget::NoHistory,
+                stale: false,
+            };
+        };
+        if !live.iter().any(|kept| kept == id) {
+            return PreviousDecision {
+                target: PreviousTarget::NoHistory,
+                stale: true,
+            };
+        }
+        let target = if id == logical_current {
+            PreviousTarget::AlreadyThere(id.clone())
+        } else {
+            PreviousTarget::Select(id.clone())
+        };
+        PreviousDecision {
+            target,
+            stale: false,
+        }
+    }
+
+    /// Resolve the logical toggle with validation: clears exactly a stale
+    /// entry the read-only peek reported.
+    pub fn resolve_logical_previous_for(
+        &mut self,
+        output: &str,
+        scope: &[String],
+        logical_current: &str,
+    ) -> PreviousTarget {
+        let decision = self.peek_logical_previous_for(output, scope, logical_current);
+        if decision.stale {
+            self.logical_previous.remove(output);
+        }
+        decision.target
+    }
+
+    /// Shared twin of [`Self::resolve_logical_previous_for`].
+    pub fn resolve_shared_logical_for(
+        &mut self,
+        live: &[String],
+        logical_current: &str,
+    ) -> PreviousTarget {
+        let decision = self.peek_shared_logical_for(live, logical_current);
+        if decision.stale {
+            self.shared_logical_previous = None;
+        }
+        decision.target
+    }
+
+    /// Drop one output's retained logical previous entry (dispatch
+    /// clearing a stale entry read-only resolution already reported;
+    /// observed pair untouched).
+    pub(crate) fn forget_logical_previous(&mut self, output: &str) {
+        self.logical_previous.remove(output);
+    }
+
+    /// Drop the shared retained logical previous entry (dispatch clearing
+    /// a stale entry; observed shared pair untouched).
+    pub(crate) fn forget_shared_logical_previous(&mut self) {
+        self.shared_logical_previous = None;
+    }
+
+    /// Reconcile the logical toggle from reconciled observed history:
+    /// logical previous becomes the observed previous, validated against
+    /// the consulted scope (absent or out-of-scope clears). Never rotates:
+    /// an unchanged observed source restores the same observed previous.
+    ///
+    /// Settlement seam, called only on proof: a proved external selection
+    /// (after the observed change recorded and the retained logical view
+    /// moved to the observed current) and a genuine refusal of the latest
+    /// selection (after the unchanged source was restored/recorded).
+    /// Predecessor arrival/refusal and latest confirmation never call
+    /// this: they record observed history only and the logical pair
+    /// stands as executed.
+    pub fn reconcile_logical_from_observed(&mut self, output: &str, scope: &[String]) {
+        match self.previous.get(output).cloned() {
+            Some(prev) if scope.iter().any(|id| id == &prev) => {
+                self.logical_previous.insert(output.to_owned(), prev);
+            }
+            _ => {
+                self.logical_previous.remove(output);
+            }
+        }
+    }
+
+    /// Shared twin of [`Self::reconcile_logical_from_observed`]: the one
+    /// canonical logical previous reconciles once from the shared
+    /// observed previous, never once per sibling output.
+    pub fn reconcile_shared_logical_from_observed(&mut self, live: &[String]) {
+        self.shared_logical_previous = match self.shared_previous.clone() {
+            Some(prev) if live.iter().any(|id| id == &prev) => Some(prev),
+            _ => None,
+        };
+    }
+
+    /// D9: clear previous ids leaving one output's scope (migration moves
+    /// the id to another scope), in both pairs. Only entries naming the
+    /// leaving id drop; a sibling output's history is untouched.
+    pub fn clear_previous_ids_leaving_scope(&mut self, output: &str, leaving: &str) {
+        if self
+            .previous
+            .get(output)
+            .is_some_and(|prev| prev == leaving)
+        {
+            self.previous.remove(output);
+        }
+        if self
+            .logical_previous
+            .get(output)
+            .is_some_and(|prev| prev == leaving)
+        {
+            self.logical_previous.remove(output);
+        }
+    }
+
+    /// Shared D9: clear shared previous ids that have left the unified
+    /// order, in both pairs. An id still live in the shared order keeps
+    /// both entries.
+    pub fn clear_shared_previous_id_leaving_scope(&mut self, leaving: &str, live: &[String]) {
+        if live.iter().any(|id| id == leaving) {
+            return;
+        }
+        if self.shared_previous.as_deref() == Some(leaving) {
+            self.shared_previous = None;
+        }
+        if self.shared_logical_previous.as_deref() == Some(leaving) {
+            self.shared_logical_previous = None;
+        }
+    }
+
     fn validate_output(&mut self, output: &str, scope: &[String]) {
         if let Some(prev) = self.previous.get(output).cloned()
             && !scope.iter().any(|id| id == &prev)
         {
             self.previous.remove(output);
+        }
+        if let Some(prev) = self.logical_previous.get(output).cloned()
+            && !scope.iter().any(|id| id == &prev)
+        {
+            self.logical_previous.remove(output);
         }
     }
 
@@ -816,6 +1047,11 @@ impl ScopeHistory {
             && !live.iter().any(|id| id == &prev)
         {
             self.shared_previous = None;
+        }
+        if let Some(prev) = self.shared_logical_previous.clone()
+            && !live.iter().any(|id| id == &prev)
+        {
+            self.shared_logical_previous = None;
         }
     }
 }

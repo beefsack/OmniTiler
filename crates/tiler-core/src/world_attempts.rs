@@ -681,6 +681,30 @@ impl crate::world_transaction::WorldTransaction<'_> {
                 &mut retained.pending_view,
                 RetentionPolicy::ReplacePending,
             );
+            // Superseded published predecessors correlate by their exact
+            // identities into their own slots, never into the survivor's
+            // pending evidence: a predecessor receipt must not be copied
+            // into the successor's proof lane.
+            for predecessor in retained.view_predecessors.iter_mut() {
+                let pred_operation = predecessor.target.operation_id.clone();
+                let pred_output = predecessor.target.target_output.clone();
+                let pred_workspace = predecessor.target.target_workspace.clone();
+                retain_matching_attempt(
+                    attempts,
+                    |attempt| {
+                        attempt.as_view().is_some_and(|evidence| {
+                            view_evidence_matches(
+                                evidence,
+                                &pred_operation,
+                                &pred_output,
+                                &pred_workspace,
+                            )
+                        })
+                    },
+                    &mut predecessor.attempt,
+                    RetentionPolicy::ReplacePending,
+                );
+            }
         }
     }
 

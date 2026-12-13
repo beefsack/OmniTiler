@@ -8,7 +8,7 @@
 use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
-use crate::world_engine::{WorldEngine, WorldOutcome};
+use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_report::{
     CommandRejectKind, CommandResult, FrameSetter, HoldReason, LastWritePath, MemberAttempt,
     PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport, SendSource,
@@ -6697,5 +6697,705 @@ fn focused_mode_and_explicit_selection_survive_disagreeing_cursor() {
     assert_eq!(
         output_view(&fifth, "out-b").as_deref(),
         Some(moved_b.as_str())
+    );
+}
+
+#[test]
+fn logical_previous_and_relative_resolve_before_native_arrival() {
+    // Host-owned echo divergence: the select executes (logical view moves)
+    // while the native current still names the departing workspace.
+    // Previous and relative resolution must follow the logical pair, not
+    // the echo, and the toggle must rotate at execution time.
+    let mut engine =
+        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("valid generation");
+    let first = accepted(
+        &mut engine,
+        &with_native_context(
+            report(
+                1,
+                1,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                vec![],
+                "",
+                None,
+                None,
+                true,
+                false,
+            ),
+            "native-a-0",
+            "native-b-0",
+        ),
+    );
+    let mut ring_a: Vec<String> = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    ring_a.sort_by_key(|id| {
+        first
+            .workspaces
+            .iter()
+            .find(|row| row.id == *id)
+            .map(|row| row.order)
+    });
+    assert!(ring_a.len() >= 2, "ring: {ring_a:?}");
+    let initial = output_view(&first, "out-a").expect("initial view");
+    let target = ring_a[1].clone();
+    // Execute the select; the native echo deliberately stays on the
+    // departing workspace (issued select has not arrived).
+    accepted(
+        &mut engine,
+        &with_native_context(
+            report(
+                2,
+                2,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                vec![],
+                "",
+                Some(11),
+                Some(WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(target.clone()),
+                }),
+                true,
+                false,
+            ),
+            "native-a-0",
+            "native-b-0",
+        ),
+    );
+    // No observed change has been recorded yet: Previous still targets
+    // the departing logical workspace from execution-time history.
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-a".to_owned()),
+            workspace: initial.clone(),
+        },
+        "previous resolves the departing logical workspace before arrival"
+    );
+    // Relative +1 resolves from the logical target (wrapping the ring),
+    // not from the echo-named departing workspace.
+    let expected_next = ring_a[(ring_a.iter().position(|id| id == &target).expect("target"))
+        .wrapping_add(1)
+        % ring_a.len()]
+    .clone();
+    assert_ne!(expected_next, target);
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectRelative {
+            output: Some(OutputId("out-a".to_owned())),
+            delta: 1,
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-a".to_owned()),
+            workspace: expected_next,
+        },
+        "relative resolves from the logical current before arrival"
+    );
+    // Executing Previous pre-arrival moves the logical view back with no
+    // intervening observation, and rotates the toggle at execution.
+    let back = accepted(
+        &mut engine,
+        &with_native_context(
+            report(
+                3,
+                3,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                vec![],
+                "",
+                Some(12),
+                Some(WorldCommand::SelectPrevious {
+                    output: Some(OutputId("out-a".to_owned())),
+                }),
+                true,
+                false,
+            ),
+            "native-a-0",
+            "native-b-0",
+        ),
+    );
+    assert_eq!(
+        output_view(&back, "out-a").as_deref(),
+        Some(initial.as_str()),
+        "pre-arrival previous moves the logical view back"
+    );
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-a".to_owned()),
+            workspace: target,
+        },
+        "the toggle rotated at execution, before any arrival"
+    );
+    // The never-applied predecessor was merely published (no attempt
+    // ever rides the wire), so it must not block exact-current settlement
+    // of the return: the next commandless report settles the Previous
+    // view exactly once, under its own operation.
+    let settled = accepted(
+        &mut engine,
+        &with_native_context(
+            report(
+                4,
+                4,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                vec![],
+                "",
+                None,
+                None,
+                true,
+                false,
+            ),
+            "native-a-0",
+            "native-b-0",
+        ),
+    );
+    assert_eq!(
+        settled.switch_settled.len(),
+        1,
+        "published-only predecessor does not wedge the exact-current return: {:?}",
+        settled.switch_settled
+    );
+    assert_eq!(settled.switch_settled[0].operation_id, "op-12");
+}
+
+#[test]
+fn shared_logical_previous_resolves_at_execution() {
+    // Shared mode rotates the one logical toggle at execution exactly like
+    // the independent lane; no observed shared change is needed first.
+    let mut engine = engine_with_mode(crate::workspace_scope::WorkspaceMode::Shared);
+    let _first = accepted(
+        &mut engine,
+        &report_mode(
+            1,
+            1,
+            two_screens(),
+            vec![],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+            crate::workspace_scope::WorkspaceMode::Shared,
+        ),
+    );
+    // A second fact-bearing report populates the shared ring rows.
+    let second_boot = accepted(
+        &mut engine,
+        &report_mode(
+            2,
+            2,
+            two_screens(),
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+            crate::workspace_scope::WorkspaceMode::Shared,
+        ),
+    );
+    let initial = output_view(&second_boot, "out-a").expect("initial view");
+    let ring: Vec<String> = second_boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let second = ring
+        .iter()
+        .find(|id| **id != initial)
+        .expect("a second shared workspace")
+        .clone();
+    let second_reply = accepted(
+        &mut engine,
+        &report_mode(
+            3,
+            3,
+            two_screens(),
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            vec![],
+            vec![],
+            "",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(second.clone()),
+            }),
+            true,
+            false,
+            crate::workspace_scope::WorkspaceMode::Shared,
+        ),
+    );
+    assert_eq!(
+        output_view(&second_reply, "out-a").as_deref(),
+        Some(second.as_str()),
+        "shared explicit select moves the shared view"
+    );
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-a".to_owned()),
+            workspace: initial.clone(),
+        },
+        "shared previous resolves from execution-time logical history"
+    );
+    let back = accepted(
+        &mut engine,
+        &report_mode(
+            4,
+            4,
+            two_screens(),
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            vec![],
+            vec![],
+            "",
+            Some(12),
+            Some(WorldCommand::SelectPrevious {
+                output: Some(OutputId("out-a".to_owned())),
+            }),
+            true,
+            false,
+            crate::workspace_scope::WorkspaceMode::Shared,
+        ),
+    );
+    assert_eq!(
+        output_view(&back, "out-a").as_deref(),
+        Some(initial.as_str())
+    );
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-a".to_owned()),
+            workspace: second,
+        },
+        "shared toggle rotated at execution"
+    );
+}
+
+#[test]
+fn disconnect_discards_logical_history_and_reconnect_never_restores_it() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("valid generation");
+    let _first = accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            two_screens(),
+            vec![],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    // A fact-bearing report populates both rings (bootstrap alone mints
+    // only the trailing row per screen).
+    let second = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            vec![
+                minimized_fact("win-a", "out-a"),
+                minimized_fact("win-b", "out-b"),
+            ],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    let initial_a = output_view(&second, "out-a").expect("view a");
+    let initial_b = output_view(&second, "out-b").expect("view b");
+    let target_of = |reply: &crate::world_report::WorldReplyV4, output: &str, initial: &str| {
+        reply
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == output)
+            .map(|row| row.id.clone())
+            .find(|id| id != initial)
+            .expect("a second workspace")
+    };
+    let target_a = target_of(&second, "out-a", &initial_a);
+    let target_b = target_of(&second, "out-b", &initial_b);
+    let moved_a = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            vec![
+                minimized_fact("win-a", "out-a"),
+                minimized_fact("win-b", "out-b"),
+            ],
+            vec![],
+            vec![],
+            "",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(target_a),
+            }),
+            true,
+            false,
+        ),
+    );
+    assert_ne!(output_view(&moved_a, "out-a"), Some(initial_a.clone()));
+    let moved_b = accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            two_screens(),
+            vec![
+                minimized_fact("win-a", "out-a"),
+                minimized_fact("win-b", "out-b"),
+            ],
+            vec![],
+            vec![],
+            "",
+            Some(12),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(target_b),
+            }),
+            true,
+            false,
+        ),
+    );
+    assert_ne!(output_view(&moved_b, "out-b"), Some(initial_b.clone()));
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-a".to_owned()),
+            workspace: initial_a,
+        },
+        "logical history exists before disconnect"
+    );
+    // Disconnect out-a: its history (both pairs) discards with the output;
+    // the surviving sibling keeps its own.
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            vec![screen("out-b", 800)],
+            vec![minimized_fact("win-b", "out-b")],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-b".to_owned())),
+        }),
+        SelectionResolution::Existing {
+            output: OutputId("out-b".to_owned()),
+            workspace: initial_b.clone(),
+        },
+        "sibling logical history survives the disconnect"
+    );
+    // Reconnect primes without restoring history.
+    accepted(
+        &mut engine,
+        &report(
+            6,
+            6,
+            two_screens(),
+            vec![
+                minimized_fact("win-a", "out-a"),
+                minimized_fact("win-b", "out-b"),
+            ],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        }),
+        SelectionResolution::NoEffect {
+            output: OutputId("out-a".to_owned()),
+        },
+        "reconnect never restores discarded logical history"
+    );
+}
+
+#[test]
+fn scope_history_logical_pair_seams_and_lifecycle() {
+    use crate::workspace_scope::{PreviousTarget, ScopeHistory};
+    let scope: Vec<String> = ["ws-1", "ws-2", "ws-3"]
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect();
+    let mut history = ScopeHistory::new();
+    // Observed pair: prime, then one proved change ws-1 -> ws-2.
+    assert!(!history.observe("out-a", "ws-1", &scope));
+    assert!(history.observe("out-a", "ws-2", &scope));
+    assert_eq!(history.previous("out-a").as_deref(), Some("ws-1"));
+    // Executed logical change ws-2 -> ws-3 rotates only the logical pair.
+    history.record_logical_change("out-a", "ws-2", "ws-3", &scope);
+    assert_eq!(
+        history
+            .peek_logical_previous_for("out-a", &scope, "ws-3")
+            .target,
+        PreviousTarget::Select("ws-2".to_owned())
+    );
+    // A later executed logical change ws-3 -> ws-1 rotates again, while the
+    // observed pair still names ws-1 as its previous until proof records.
+    history.record_logical_change("out-a", "ws-3", "ws-1", &scope);
+    assert_eq!(history.logical_previous("out-a").as_deref(), Some("ws-3"));
+    assert_eq!(history.previous("out-a").as_deref(), Some("ws-1"));
+    // Proved predecessor/later confirmation records observed history once
+    // (ws-2 -> ws-3 observed) and never rotates or rolls back the logical
+    // pair: logical previous stays ws-3.
+    assert!(history.observe("out-a", "ws-3", &scope));
+    assert_eq!(history.previous("out-a").as_deref(), Some("ws-2"));
+    assert_eq!(
+        history.logical_previous("out-a").as_deref(),
+        Some("ws-3"),
+        "confirmation does not rotate the logical pair"
+    );
+    // External/refusal seam: reconcile discards the unconfirmed logical
+    // entry and restores the observed toggle without rotating it.
+    history.reconcile_logical_from_observed("out-a", &scope);
+    assert_eq!(history.logical_previous("out-a").as_deref(), Some("ws-2"));
+    // An unchanged-source refusal records nothing new; reconciling again
+    // keeps ws-2 (no rotation from the unchanged source).
+    assert!(!history.observe("out-a", "ws-3", &scope));
+    history.reconcile_logical_from_observed("out-a", &scope);
+    assert_eq!(history.logical_previous("out-a").as_deref(), Some("ws-2"));
+    // Stale logical entries resolve as no-history and clear on resolve.
+    let narrow: Vec<String> = ["ws-3"].iter().map(|id| (*id).to_owned()).collect();
+    let decision = history.peek_logical_previous_for("out-a", &narrow, "ws-3");
+    assert_eq!(decision.target, PreviousTarget::NoHistory);
+    assert!(decision.stale);
+    assert_eq!(
+        history.resolve_logical_previous_for("out-a", &narrow, "ws-3"),
+        PreviousTarget::NoHistory
+    );
+    assert_eq!(history.logical_previous("out-a"), None);
+    // History outputs still list the output through its observed entries.
+    assert_eq!(history.history_outputs(), vec!["out-a".to_owned()]);
+
+    // D9: clearing an id leaving the scope drops both pairs for that
+    // output only; a sibling naming the same id keeps its entries.
+    history.record_logical_change("out-a", "ws-2", "ws-3", &scope);
+    history.record_logical_change("out-b", "ws-2", "ws-1", &scope);
+    history.clear_previous_ids_leaving_scope("out-a", "ws-2");
+    assert_eq!(history.logical_previous("out-a"), None);
+    assert_eq!(
+        history.previous("out-a"),
+        None,
+        "both pairs clear the leaving id"
+    );
+    history.clear_previous_ids_leaving_scope("out-b", "ws-1");
+    assert_eq!(
+        history.logical_previous("out-b").as_deref(),
+        Some("ws-2"),
+        "only the leaving id clears"
+    );
+    // Observation validation prunes both pairs against a narrowed scope.
+    history.record_logical_change("out-a", "ws-3", "ws-1", &scope);
+    let only_first: Vec<String> = ["ws-1"].iter().map(|id| (*id).to_owned()).collect();
+    assert!(!history.observe("out-a", "ws-1", &only_first));
+    assert_eq!(
+        history.logical_previous("out-a"),
+        None,
+        "out-of-scope logical previous prunes on observation"
+    );
+
+    // Shared pair: execution rotation, canonical reconcile once, D9 only
+    // when the id leaves the unified order, and disconnect discard never
+    // clears the shared pair.
+    let mut shared = ScopeHistory::new();
+    assert!(!shared.observe_shared(&scope, "ws-1"));
+    assert!(shared.observe_shared(&scope, "ws-2"));
+    shared.record_shared_logical_change("ws-2", "ws-3", &scope);
+    assert_eq!(shared.shared_logical_previous().as_deref(), Some("ws-2"));
+    shared.record_shared_logical_change("ws-3", "ws-1", &scope);
+    shared.reconcile_shared_logical_from_observed(&scope);
+    assert_eq!(
+        shared.shared_logical_previous().as_deref(),
+        Some("ws-1"),
+        "shared reconcile restores the observed toggle once"
+    );
+    shared.clear_shared_previous_id_leaving_scope("ws-1", &scope);
+    assert_eq!(
+        shared.shared_logical_previous().as_deref(),
+        Some("ws-1"),
+        "an id still in the shared order keeps its entries"
+    );
+    shared.clear_shared_previous_id_leaving_scope("ws-1", &narrow);
+    assert_eq!(shared.shared_logical_previous(), None);
+    assert_eq!(shared.shared_previous(), None);
+    shared.record_shared_logical_change("ws-2", "ws-3", &scope);
+    shared.discard_output("out-a");
+    assert_eq!(
+        shared.shared_logical_previous().as_deref(),
+        Some("ws-2"),
+        "per-output discard never clears the shared pair"
+    );
+}
+
+#[test]
+fn live_view_ambiguity_guard_separates_published_from_unresolved() {
+    use crate::world_attempts::{AttemptDisposition, PropertyAttempt, ViewAttemptEvidence};
+    use crate::world_engine::RetainedTransfer;
+    use crate::world_report::{TransferKind, TransferTarget, ViewRef};
+    use std::collections::BTreeMap;
+
+    fn view_flight(pending_view: Option<PropertyAttempt>, overflowed: bool) -> RetainedTransfer {
+        RetainedTransfer {
+            target: TransferTarget {
+                operation_id: "op-11".to_owned(),
+                kind: TransferKind::View,
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: "ws-2".to_owned(),
+                follow: false,
+                held: false,
+            },
+            policy: false,
+            command_seq: Some(11),
+            source_output: OutputId("out-a".to_owned()),
+            source_workspace: String::new(),
+            members: Vec::new(),
+            migration_refill: None,
+            migration_parent_op: None,
+            migration_initial_empty: false,
+            migration_source_index: None,
+            migration_source_view: None,
+            migration_target_view: None,
+            migration_terminal: None,
+            migration_selection_rev: None,
+            pending_member: None,
+            member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: overflowed,
+            pending_members: BTreeMap::new(),
+            pending_view,
+            detached_destination: None,
+        }
+    }
+    fn attempt(disposition: AttemptDisposition, post: Option<ViewRef>) -> PropertyAttempt {
+        PropertyAttempt::View(ViewAttemptEvidence {
+            operation_id: "op-11".to_owned(),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: "ws-2".to_owned(),
+            disposition,
+            pre: Some(ViewRef::Native {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::ids::NativeWorkspaceId::parse("native-a-0").unwrap(),
+            }),
+            post,
+            baseline: None,
+            attempt_ms: 1,
+            post_member: None,
+        })
+    }
+    let post_target = Some(ViewRef::Native {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse("native-a-1").unwrap(),
+    });
+
+    let mut engine =
+        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("valid generation");
+    let out_a = OutputId("out-a".to_owned());
+    // Merely published: no attempt, no fence — exact optimization stands.
+    engine
+        .world
+        .settlement
+        .retained
+        .push(view_flight(None, false));
+    assert!(
+        !engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "published-only flight is not ambiguous"
+    );
+    // Threw evidence blocks retirement at command time.
+    engine.world.settlement.retained[0].pending_view =
+        Some(attempt(AttemptDisposition::Threw, None));
+    assert!(
+        engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "threw evidence is unresolved"
+    );
+    // Called without a typed post is unverified.
+    engine.world.settlement.retained[0].pending_view =
+        Some(attempt(AttemptDisposition::Accepted, None));
+    assert!(
+        engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "called without post is unverified"
+    );
+    // A typed post still requires independent coherent current proof.
+    engine.world.settlement.retained[0].pending_view =
+        Some(attempt(AttemptDisposition::Accepted, post_target));
+    assert!(
+        engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "unconsumed called evidence with a typed post blocks a bare echo"
+    );
+    // An unchanged pair still requires independent coherent source proof.
+    let pre = Some(ViewRef::Native {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse("native-a-0").unwrap(),
+    });
+    engine.world.settlement.retained[0].pending_view =
+        Some(attempt(AttemptDisposition::Refused, pre));
+    assert!(
+        engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "unconsumed refusal evidence with an unchanged pair blocks a bare echo"
+    );
+    // The overflow fence alone blocks, even with no attempt evidence.
+    engine.world.settlement.retained[0].pending_view = None;
+    engine.world.settlement.retained[0].view_predecessor_overflowed = true;
+    assert!(
+        engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "overflowed predecessor fence is unresolved"
+    );
+    // Evidence on another output never blocks this one.
+    engine.world.settlement.retained[0].view_predecessor_overflowed = false;
+    engine.world.settlement.retained[0].target.target_output = OutputId("out-b".to_owned());
+    assert!(
+        !engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "sibling evidence does not block"
     );
 }

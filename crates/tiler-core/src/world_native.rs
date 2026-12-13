@@ -477,6 +477,14 @@ impl WorldTransaction<'_> {
                 .workspace
                 .history
                 .observe(output, &candidate, &ring);
+            // Idle adoption is proved external selection (no flight owns
+            // the output, coherent inventory): discard any unconfirmed
+            // logical toggle and reconcile it from the observed pair the
+            // adoption just recorded, before the next command resolves.
+            self.world
+                .workspace
+                .history
+                .reconcile_logical_from_observed(output, &ring);
         }
     }
 
@@ -573,6 +581,12 @@ impl WorldTransaction<'_> {
                 .workspace
                 .history
                 .observe_shared(&ring, &candidate);
+            // Canonical proved external selection: reconcile the one
+            // shared logical toggle from observed history, once.
+            self.world
+                .workspace
+                .history
+                .reconcile_shared_logical_from_observed(&ring);
         }
     }
 

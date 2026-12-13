@@ -283,8 +283,12 @@ impl WorldTransaction<'_> {
         command_seq: Option<u64>,
         detached_destination: Option<crate::world_report::DetachedDestination>,
     ) {
-        let _ = self.retire_view_on(output);
-        self.world.settlement.retained.push(RetainedTransfer {
+        // Latest view command wins per output, but a published superseded
+        // flight retires into bounded predecessors on the survivor (exact
+        // identities plus correlated evidence) instead of being discarded:
+        // its genuine receipt must still correlate after replacement.
+        // Unpublished same-batch flights absorb nothing.
+        let mut next = RetainedTransfer {
             target: TransferTarget {
                 operation_id,
                 kind: TransferKind::View,
@@ -309,14 +313,42 @@ impl WorldTransaction<'_> {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination,
-        });
+        };
+        self.absorb_superseded_view_predecessors(&mut next);
+        self.world.settlement.retained.push(next);
         self.world
             .workspace
             .views
             .insert(output.0.clone(), workspace.to_owned());
+    }
+
+    /// An exact-current return cannot retire a live View's remaining
+    /// attempt evidence or overflow at command time. Settlement consumes
+    /// proved evidence before commands; a typed post or unchanged pair
+    /// alone does not prove termination against the current observation.
+    /// Publication without any attempt evidence is not such a blocker.
+    pub(crate) fn live_view_ambiguously_evidenced(&self, output: &OutputId) -> bool {
+        self.world
+            .settlement
+            .retained
+            .iter()
+            .filter(|retained| {
+                matches!(retained.target.kind, TransferKind::View)
+                    && retained.target.target_output == *output
+            })
+            .any(|retained| {
+                retained.view_predecessor_overflowed
+                    || retained.pending_view.is_some()
+                    || retained
+                        .view_predecessors
+                        .iter()
+                        .any(|predecessor| predecessor.attempt.is_some())
+            })
     }
 
     /// Retire every view flight on `output`, returning the superseded
@@ -514,14 +546,17 @@ impl WorldTransaction<'_> {
             };
         }
         let output = surface.output.clone();
-        if fresh.current {
+        // An ambiguously evidenced live flight is never retired here:
+        // fall through and retain the new view under this command so
+        // ordinary settlement proof handles the evidence.
+        if fresh.current && !self.live_view_ambiguously_evidenced(&output) {
             self.note_command(command_seq);
             if let Some(parent) = self.retire_view_on(&output) {
                 self.retire_exact_superseded_selection(&[(output.clone(), parent)]);
             }
             return CommandApplied::RedundantDetached(fresh.destination);
         }
-        let Some(anchor) = self.effective_view(&output) else {
+        let Some(anchor) = self.logical_command_view(&output) else {
             return CommandApplied::Rejected {
                 kind: KIND_VIEW_OUTPUT,
                 message: MSG_VIEW_OUTPUT,
@@ -651,11 +686,35 @@ impl WorldTransaction<'_> {
                 message: MSG_VIEW_TARGET,
             };
         }
-        // View-change gate: a redundant select (already showing the
-        // target) keeps the prior no-effect behavior and never invents
-        // focus.
-        let current = self.effective_view(output);
-        let changed = current.as_deref() != Some(workspace);
+        // View-change gate on the logical command view: a redundant
+        // select (the logical current already names the target) keeps the
+        // prior no-effect behavior and never invents focus. A native echo
+        // already naming the target does not make the select redundant
+        // while the retained logical view still names the departing
+        // workspace: the logical change (and its toggle rotation below)
+        // runs on the logical pair, not the echo.
+        let logical_departing = self.logical_command_view(output);
+        let changed = logical_departing.as_deref() != Some(workspace);
+        // Whether the live view flight being superseded was published by
+        // an earlier reply (cross-report predecessor) or minted earlier
+        // in this same batch (unpublished): captured before retention
+        // replaces the flight. Only the unpublished same-batch shape
+        // keeps the no-binding exact-return optimization below.
+        let predecessor_published = self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .filter(|retained| {
+                matches!(retained.target.kind, TransferKind::View)
+                    && retained.target.target_output == *output
+            })
+            .any(|retained| {
+                self.prev_reply_transfers.iter().any(|previous| {
+                    previous.operation_id == retained.target.operation_id
+                        && previous.target_output == retained.target.target_output
+                })
+            });
         // Affected outputs for selection authorization: shared mode fans
         // out to every live output, otherwise just the target output.
         // Departing views are captured before retention moves them.
@@ -677,7 +736,7 @@ impl WorldTransaction<'_> {
         let departing: Vec<DomainKey> = affected
             .iter()
             .filter_map(|out| {
-                self.effective_view(out).map(|view| DomainKey {
+                self.logical_command_view(out).map(|view| DomainKey {
                     output: out.clone(),
                     workspace: crate::directional::WorkspaceId(view),
                 })
@@ -740,7 +799,7 @@ impl WorldTransaction<'_> {
             // with a detached obligation while keeping the read-gap rule
             // per output (never a Desktop fallback write).
             for out in &affected {
-                if plan.is_exact(out) {
+                if plan.is_exact(out) && !self.live_view_ambiguously_evidenced(out) {
                     if let Some(parent) = self.retire_view_on(out) {
                         retired.push((out.clone(), parent));
                     }
@@ -773,7 +832,7 @@ impl WorldTransaction<'_> {
             }
         } else if detached_capable {
             if changed {
-                if !plan.is_exact(output) {
+                if !plan.is_exact(output) || self.live_view_ambiguously_evidenced(output) {
                     self.retain_view_inner_with_destination(
                         output,
                         workspace,
@@ -801,8 +860,9 @@ impl WorldTransaction<'_> {
                 // Same-home return to a detached scene: dispatch to the
                 // exact surface instead of a Desktop write. Already exact
                 // current is a proven redundant no-op (no View, no focus):
-                // the fresh current is the proof.
-                if !plan.is_exact(output) {
+                // the fresh current is the proof, unless the live flight
+                // carries ambiguous evidence (then retain instead).
+                if !plan.is_exact(output) || self.live_view_ambiguously_evidenced(output) {
                     self.retain_view_inner_with_destination(
                         output,
                         workspace,
@@ -880,17 +940,67 @@ impl WorldTransaction<'_> {
                     .views
                     .insert(out.clone(), workspace.to_owned());
             }
-            self.world
-                .workspace
-                .history
-                .observe_shared(&canonical, workspace);
+            // Shared execution-time history is logical, exactly like the
+            // independent lane below: the toggle rotates now, the observed
+            // pair records only on proved arrival/external/refusal proof.
+            // A redundant shared select rotates nothing.
+            if changed && let Some(departing) = logical_departing.as_deref() {
+                self.world
+                    .workspace
+                    .history
+                    .record_shared_logical_change(departing, workspace, &canonical);
+            }
+        } else if changed {
+            // Independent logical rotation at execution, atomically with
+            // the retained logical view move above: the departing logical
+            // id becomes the toggle previous before any native write can
+            // land or be observed. Rejected and redundant commands never
+            // reach here (changed is false, or they returned earlier).
+            if let Some(departing) = logical_departing.as_deref() {
+                let ring = self
+                    .world
+                    .workspace
+                    .mapping
+                    .get(&output.0)
+                    .cloned()
+                    .unwrap_or_default();
+                self.world
+                    .workspace
+                    .history
+                    .record_logical_change(&output.0, departing, workspace, &ring);
+                self.world
+                    .workspace
+                    .views
+                    .insert(output.0.clone(), workspace.to_owned());
+            }
         }
         // A same-home selection without a detached destination, or a
         // changed selection whose detached destinations are all
         // exact-current, needs no binding or effect. Host-owned redundant
         // Desktop selects land here even though they retain their staged
         // native flight: they must never invent focus or a selection.
-        if (!changed && !detached_any) || admitted.is_empty() {
+        // A logical return whose predecessor was minted in this same
+        // batch (never published by an earlier reply, no attempt
+        // evidence) and whose fresh echo already names the target is
+        // the same exact return: the retained flight above settles
+        // ordinarily with no post, and no binding is frozen. A
+        // cross-report published predecessor, an issued-and-masked or
+        // landed-elsewhere predecessor, or ambiguously evidenced
+        // predecessor evidence keeps the binding freeze below so the
+        // latest command settles under its own operation.
+        let redundant_exact_return = changed
+            && !detached_any
+            && !predecessor_published
+            && self.known_echo(output).as_deref() == Some(workspace)
+            && !self.live_view_ambiguously_evidenced(output);
+        if (!changed && !detached_any) || admitted.is_empty() || redundant_exact_return {
+            if changed {
+                // An exact logical return that needs no post still
+                // displaces the departing selection: prune its retained
+                // authorization and unissued focus instead of leaving
+                // stale focus work owed to the departing workspace.
+                self.prune_selection_for_outputs(&affected);
+            }
             if !retired.is_empty() {
                 // An exact detached target superseded a live flight without
                 // minting one of its own: latest intent wins on that output.
@@ -945,7 +1055,17 @@ impl WorldTransaction<'_> {
         } else {
             self.remembered_view_focus(&target_key, held_scopes, by_id)
         };
-        let Some(window) = resolved else {
+        // Exact coherent return with no focus change mints no focus: when
+        // the staged native current already names the target workspace
+        // and the resolved window is already the foreground window, the
+        // return needs its (focusless) binding but no FocusRequest and no
+        // focus effect. A return whose predecessor was issued and masked,
+        // or landed elsewhere, keeps the ordinary focus grant below.
+        let focus_suppressed = resolved.as_ref().is_some_and(|window| {
+            self.known_echo(&target_key.output).as_deref() == Some(workspace)
+                && self.world.staged.observation.focused_global == window.0
+        });
+        let Some(window) = resolved.filter(|_| !focus_suppressed) else {
             let rev = self.world.state_revision + 1;
             let selected: Vec<DomainKey> = affected
                 .iter()

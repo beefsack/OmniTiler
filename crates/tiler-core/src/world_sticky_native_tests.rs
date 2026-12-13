@@ -4156,6 +4156,8 @@ fn pending_window_transfer_holds_sticky_publication() {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
+            view_predecessors: Vec::new(),
+            view_predecessor_overflowed: false,
             pending_members: std::collections::BTreeMap::new(),
             pending_view: None,
             detached_destination: None,

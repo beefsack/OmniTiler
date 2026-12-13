@@ -26,6 +26,66 @@ use crate::world_state::RetainedStateBinding;
 /// and its immediate call source or arrival is established.
 pub(crate) const MAX_MEMBER_PREDECESSORS: usize = 8;
 
+/// Maximum superseded published predecessors retained per surviving
+/// host-owned view flight, mirroring [`MAX_MEMBER_PREDECESSORS`]. The cap
+/// is per output (the surviving flight owns one output); overflow latches
+/// a sticky fence on the flight until the latest view settles or its
+/// authority is torn down, never by timeout.
+pub(crate) const MAX_VIEW_PREDECESSORS: usize = 8;
+
+/// One superseded published view flight carried on the surviving flight
+/// for the same output: the exact `(operation, output, workspace)`
+/// identity, its frozen detached destination when it had one, and the
+/// latest exact-correlated canonical view evidence staged for it (if
+/// any). Correlation-only state, never native authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewPredecessor {
+    pub(crate) target: TransferTarget,
+    pub(crate) detached_destination: Option<crate::world_report::DetachedDestination>,
+    pub(crate) attempt: Option<PropertyAttempt>,
+}
+
+/// Retain one published view predecessor without ever discarding an
+/// issued identity because a different operation names the same
+/// destination: deduplication is by exact identity, and an exact repeat
+/// replaces an unevidenced row (evidence is never lost to a newer
+/// unevidenced row). Past [`MAX_VIEW_PREDECESSORS`] distinct identities
+/// the oldest unevidenced row (else the oldest row) is evicted and the
+/// sticky overflow latch is reported. Returns whether overflow latched.
+pub(crate) fn push_view_predecessor(
+    predecessors: &mut Vec<ViewPredecessor>,
+    predecessor: ViewPredecessor,
+) -> bool {
+    if let Some(index) = predecessors.iter().position(|held| {
+        held.target.operation_id == predecessor.target.operation_id
+            && held.target.target_output == predecessor.target.target_output
+            && held.target.target_workspace == predecessor.target.target_workspace
+    }) {
+        if predecessors[index].attempt.is_none() || predecessor.attempt.is_some() {
+            predecessors.remove(index);
+            predecessors.push(predecessor);
+        }
+        return false;
+    }
+    let mut overflowed = false;
+    while predecessors.len() >= MAX_VIEW_PREDECESSORS {
+        // Preserve the oldest predecessor (index 0: the in-flight op on
+        // a serialized actuator): evict the oldest unevidenced entry
+        // after it, falling back to index 1, then index 0.
+        let evict = predecessors
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, held)| held.attempt.is_none())
+            .map(|(index, _)| index)
+            .unwrap_or(if predecessors.len() > 1 { 1 } else { 0 });
+        predecessors.remove(evict);
+        overflowed = true;
+    }
+    predecessors.push(predecessor);
+    overflowed
+}
+
 /// At most three retries across distinct recovery edges per lifetime or
 /// identical refused roster baseline. A permanently refusing host is not
 /// fought indefinitely, and a steady capture never authorizes a retry.
@@ -85,6 +145,15 @@ pub(crate) struct RetainedTransfer {
     /// execution is still unknown: the A->B->A fence must outlive the bounded
     /// list until the latest transfer is consumed.
     pub(crate) predecessor_overflowed: bool,
+    /// Superseded published view predecessors for this host-owned view
+    /// flight (exact identities plus correlated evidence), carried so a
+    /// genuine receipt for an older operation still correlates after
+    /// replacement. Empty on every non-View flight.
+    pub(crate) view_predecessors: Vec<ViewPredecessor>,
+    /// Latched when [`MAX_VIEW_PREDECESSORS`] evicts a view predecessor
+    /// whose execution is still unknown: the fence must outlive the
+    /// bounded list until the surviving flight settles.
+    pub(crate) view_predecessor_overflowed: bool,
     /// Per-member latest canonical evidence for a migration parent, keyed by
     /// member window.
     pub(crate) pending_members: BTreeMap<WindowId, PropertyAttempt>,

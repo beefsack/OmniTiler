@@ -17,8 +17,9 @@
 // singleton-move refusal
 // terminal, populated-to-populated selection through the production numbered
 // route with continued tiling on the selection, empty-workspace selection
-// with admission onto it, and rapid-return supersession with no native view
-// write. Fractional-scale legs (opt-in `fractionalScale: 1.25` on the shared
+// with admission onto it, rapid-return supersession with no native view
+// write, and a cross-capture return whose first published view is fenced
+// before apply. Fractional-scale legs (opt-in `fractionalScale: 1.25` on the shared
 // harness: the fake output carries devicePixelRatio 1.25 and fractional
 // logical window readbacks as real KWin reports them; logical bounds stay
 // identical) prove the adapter ordinary-fact normalization end to end:
@@ -1186,6 +1187,293 @@ describe("world genuine-producer workspace selection journeys", () => {
         } finally {
             await h.stop();
         }
+    });
+
+    it("returns by Previous on the next capture when the Select 2 view was published but never applied", async () => {
+        // Cross-capture unissued view: the broker genuinely executes
+        // Select 2 and publishes the ws2 view, but a native invalidation
+        // lands during that flight, so the freshness fence supersedes the
+        // reply before any setter runs (no view write, no focus, no raw
+        // ViewAttempt on the next wire). Previous then rides its own
+        // capture and returns the readable current to 1 with the latest
+        // ordinary (focusless) settlement. Windows home to ws2 so the
+        // Previous target (ws1) is the focusless leg, mirroring the
+        // empty-selection settlement shape above. The production-shaped
+        // shared selector runs here: per-output desktops disabled in the
+        // entry options, so the handshake negotiates the all-outputs
+        // selector with the shared native roster and the effective mode
+        // resolves shared — the ordinary transfer route, never the
+        // shared-roster plan barrier (changes_roster). The harness opt
+        // only spells the off value; omitting it keeps
+        // sharedNativeRoster true in the entry default.
+        const h = await makeHarness("win-a", ["win-a", "win-b"], {
+            desktops: ["ws1", "ws2", "ws3"],
+            options: { perOutputVirtualDesktops: false },
+        });
+        try {
+            winById(h, "win-a").desktops = [deskById(h, "ws2")];
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
+            await discover(h);
+            await h.settle();
+            const handshakeCall = h.calls.find(
+                (call) => call.method === "DiscoverWorld" && call.payload.includes('"type":"handshake"'),
+            );
+            assert.ok(handshakeCall !== undefined, "entry dispatched a handshake");
+            const handshakeCaps = (JSON.parse(handshakeCall.payload) as Record<string, unknown>)["capabilities"] as Record<string, unknown>;
+            assert.equal(handshakeCaps["nativeSelectorScope"], "all-outputs", "handshake negotiates the shared selector");
+            assert.equal(handshakeCaps["sharedNativeRoster"], true, "handshake keeps the shared native roster");
+            assert.equal(nativeCurrent(h), "ws1", "startup stays on the origin");
+            const geometry0 = h.geometryWrites.length;
+            const focused0 = h.focused.length;
+            const shared0 = h.sharedViewWrites.length;
+            h.handle.requestWorkspaceSelect(2);
+            const first = await awaitDispatch(h);
+            const filedSelect = inlineCommandRecords(h, "select-numbered");
+            assert.equal(filedSelect.length, 1, "Select 2 sends exactly one inline command");
+            assert.deepEqual(
+                filedSelect[0]?.command,
+                { op: "select-numbered", out: null, index: 2 },
+                "Select 2 carries the neutral cursor-first numbered command",
+            );
+            assert.equal(filedSelect[0]?.index, first, "Select 2 rides the first capture");
+            // Genuine broker publication, withheld from the entry: the
+            // envelope runs through the real broker (which executes the
+            // command and publishes the view) while the entry callback
+            // stays uninvoked, exactly like a reply still in transport.
+            const firstCall = h.calls[first];
+            assert.ok(firstCall !== undefined, "Select 2 capture dispatched");
+            const firstReplyText = await h.bridge.send("DescribeWorld", firstCall.payload);
+            const firstReply = JSON.parse(firstReplyText) as Record<string, unknown>;
+            assert.equal(firstReply["ready"], true, "broker reply for Select 2 is ready");
+            assert.equal(firstReply["rosterPlan"], undefined, "shared route publishes no roster plan on the Select 2 drain");
+            const logical2 = selectedLogical(firstReply, "ws2");
+            const firstView = ((firstReply["transfers"] as Array<Record<string, unknown>>) ?? [])
+                .find((row) => row["kind"] === "view" && row["out"] === "out");
+            assert.ok(firstView !== undefined, "broker genuinely publishes a view transfer on the first capture");
+            assert.equal(firstView["ws"], logical2, "the published view targets logical ws2");
+            const firstViewOp = firstView["op"] as string;
+            assert.ok(firstViewOp.length > 0, "published view names its operation");
+            h.answered.add(first);
+            h.replies.set(first, firstReplyText);
+            // Previous parks behind the in-flight Select 2 capture, then a
+            // native invalidation lands during that flight: the genuine
+            // reply arrives fenced (superseded during flight) and no
+            // setter, focus actuation, or raw view attempt may issue.
+            const parked = describeCount(h);
+            h.handle.requestWorkspacePrevious();
+            assert.equal(describeCount(h), parked, "Previous stays parked behind the Select 2 flight");
+            h.fire("windowActivated");
+            firstCall.callback(firstReplyText);
+            assert.deepEqual(h.viewWrites, [], "fenced Select 2 view issues no native view write");
+            assert.equal(h.sharedViewWrites.length, shared0, "fenced Select 2 view issues no shared-selector write");
+            assert.equal(nativeCurrent(h), "ws1", "native current never leaves the origin");
+            assert.equal(h.focused.length, focused0, "fenced view files no focus actuation");
+            assert.equal(h.geometryWrites.length, geometry0, "fenced reply runs no geometry setter");
+            // Previous executes on its own later capture.
+            const second = await awaitDescribeFrom(h, first + 1);
+            assert.ok(second > first, "Previous rides a separate capture");
+            const filedPrevious = inlineCommandRecords(h, "select-previous");
+            assert.equal(filedPrevious.length, 1, "Previous sends exactly one inline command");
+            assert.deepEqual(
+                filedPrevious[0]?.command,
+                { op: "select-previous", out: null },
+                "Previous carries the neutral select-previous command",
+            );
+            assert.equal(filedPrevious[0]?.index, second, "Previous rides the second capture");
+            const reportSecond = describeEnvelopeAt(h, second)["report"] as Record<string, unknown>;
+            const attemptsSecond = (reportSecond["propertyAttempts"] as Array<Record<string, unknown>>) ?? [];
+            assert.deepEqual(
+                attemptsSecond.filter((row) => row["kind"] === "view"),
+                [],
+                "the never-applied view leaves no raw ViewAttempt on the next wire",
+            );
+            await h.flushAt(second);
+            const secondReply = JSON.parse(h.replies.get(second) as string) as Record<string, unknown>;
+            assert.equal(secondReply["rosterPlan"], undefined, "shared route publishes no roster plan on the Previous drain");
+            const secondViewOp = ((secondReply["transfers"] as Array<Record<string, unknown>>) ?? [])
+                .find((row) => row["kind"] === "view")?.["op"] as string | undefined;
+            h.runTimers();
+            await h.settle();
+            assert.deepEqual(h.viewWrites, [], "return to the already-current origin writes no native view");
+            assert.equal(h.sharedViewWrites.length, shared0, "return writes no shared-selector view either");
+            assert.equal(nativeCurrent(h), "ws1", "readable current is 1 after Previous");
+            assert.equal(h.focused.length, focused0, "no focus actuation across either capture");
+            assert.equal(h.geometryWrites.length, geometry0, "no geometry setter across either capture");
+            const takes = inlineReadys(h).filter((t) => t.capture === first || t.capture === second);
+            assert.equal(takes.length, 2, "both commands settle their own inline outcomes on separate captures");
+            assert.deepEqual(
+                takes.map((t) => [t.capture, t.position]),
+                [[first, filedSelect[0]?.position], [second, filedPrevious[0]?.position]],
+                "each outcome is positional on the capture that carried its command",
+            );
+            assert.ok(takes.every((t) => t.result === null), "selection outcomes resolve null, never a switch receipt");
+            // The exact no-call return leaves native state unchanged, so
+            // no third report auto-dispatches; trigger one normal
+            // commandless publication and read the settlement there.
+            h.fire("windowActivated");
+            await h.settle();
+            assert.equal(nativeCurrent(h), "ws1", "readable current stays 1 on the triggered publication");
+            const dispatched = h.calls.flatMap((call, at) => call.method === "DescribeWorld" ? [at] : []);
+            const triggered = dispatched[dispatched.length - 1] as number;
+            assert.ok(triggered > second, "triggered publication rides a capture after Previous");
+            assert.equal(
+                describeEnvelopeAt(h, triggered)["inlineCommands"],
+                undefined,
+                "triggered publication is commandless",
+            );
+            const viewAttemptsAfterFirst = dispatched
+                .filter((at) => at > first)
+                .flatMap((at) => {
+                    const report = describeEnvelopeAt(h, at)["report"] as Record<string, unknown>;
+                    const attempts = (report["propertyAttempts"] as Array<Record<string, unknown>>) ?? [];
+                    return attempts.filter((row) => row["kind"] === "view");
+                });
+            assert.deepEqual(
+                viewAttemptsAfterFirst,
+                [],
+                "no raw ViewAttempt rides any capture after the fenced Select 2",
+            );
+            const reply = lastDescribeReply(h);
+            assert.equal("result" in reply, false, "actuator lane never carries the selection terminal");
+            assert.equal("effects" in reply, false, "retired effects key omitted on the v4 wire");
+            const settled = reply["switchSettled"] as Array<Record<string, unknown>>;
+            assert.equal(settled.length, 1, "the latest command settles exactly once");
+            assert.equal(settled[0]?.["out"], "out", "settlement names the output");
+            assert.equal(typeof settled[0]?.["op"], "string", "settlement names its operation");
+            assert.ok((settled[0]?.["op"] as string).length > 0, "settlement operation is non-empty");
+            if (secondViewOp !== undefined) {
+                assert.equal(settled[0]?.["op"], secondViewOp, "the ordinary settlement is the Previous view, not the fenced Select 2 view");
+            }
+            if (firstViewOp !== undefined) {
+                assert.notEqual(settled[0]?.["op"], firstViewOp, "the fenced first view never settles ordinarily");
+            }
+            assert.equal(settled[0]?.["outcome"], "complete", "latest settlement completes ordinarily");
+            assert.equal(settled[0]?.["focus"], "unproven", "focusless Previous settlement is unproven");
+            assert.deepEqual(settled[0]?.["failed"], [], "ordinary settlement carries no failures");
+            assert.equal(settled[0]?.["fallback"], false, "ordinary settlement is no fallback");
+            const outputsLast = reply["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(
+                outputsLast.find((row) => row["out"] === "out")?.["view"],
+                selectedLogical(reply, "ws1"),
+                "published current is logical 1",
+            );
+            appliedMatchesReply(h, reply);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Truthful called receipts: the fake native setter is parameterized
+    // after settlement (throwing = explicit refusal, silent no-op =
+    // unverified), so the real apply loop records the receipt it actually
+    // earned and the next genuine capture carries it raw on the wire. No
+    // terminal shape is asserted here (core verdicts own that lane); the
+    // receipt, the unmoved readable current, and the single setter call
+    // are the producer contract.
+    async function exerciseViewReceipt(mode: "refused" | "unverified"): Promise<void> {
+        // The shared-roster opt stays off (the existing standalone-lane
+        // fixture), so the mechanical disposition rides the raw
+        // ViewAttempt lane instead of roster feedback steps.
+        const h = await makeHarness("win-a", ["win-a", "win-b"], {
+            desktops: ["ws1", "ws2", "ws3"],
+            sharedNativeRoster: false,
+        });
+        try {
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
+            await discover(h);
+            await h.settle();
+            assert.equal(lastDescribeReply(h)["rosterPlan"], undefined, "startup roster is settled before selection");
+            assert.equal(nativeCurrent(h), "ws1", "startup stays on the origin");
+            let setterCalls = 0;
+            h.workspace["setCurrentDesktopForScreen"] = (): void => {
+                setterCalls += 1;
+                if (mode === "refused") {
+                    throw new Error("native view setter refused");
+                }
+            };
+            h.handle.requestWorkspaceSelect(2);
+            const drainIdx = await h.flush();
+            assert.equal(setterCalls, 1, "the view setter is called exactly once for the grant");
+            assert.equal(nativeCurrent(h), "ws1", "readable current never fabricated to the target");
+            const drainReply = JSON.parse(h.replies.get(drainIdx) as string) as Record<string, unknown>;
+            assert.equal(drainReply["rosterPlan"], undefined, "drain carries no roster plan: standalone view lane");
+            const grant = ((drainReply["transfers"] as Array<Record<string, unknown>>) ?? [])
+                .find((row) => row["kind"] === "view" && row["out"] === "out");
+            assert.ok(grant !== undefined, "grant publishes a view transfer");
+            const grantOp = grant["op"] as string;
+            assert.equal(grant["ws"], selectedLogical(drainReply, "ws2"), "grant targets logical ws2");
+            const viewRowsOnWire = (from: number): Array<{ index: number; row: Record<string, unknown> }> => {
+                const rows: Array<{ index: number; row: Record<string, unknown> }> = [];
+                for (let at = from; at < h.calls.length; at += 1) {
+                    const call = h.calls[at];
+                    if (call?.method !== "DescribeWorld") {
+                        continue;
+                    }
+                    const report = describeEnvelopeAt(h, at)["report"] as Record<string, unknown>;
+                    const attempts = (report["propertyAttempts"] as Array<Record<string, unknown>>) ?? [];
+                    for (const row of attempts) {
+                        if (row["kind"] === "view") {
+                            rows.push({ index: at, row });
+                        }
+                    }
+                }
+                return rows;
+            };
+            // The retained receipt rides the next genuine observation:
+            // trigger one boundedly and scan captures until it rides,
+            // flushing only empty predecessors.
+            h.fire("windowActivated");
+            let receiptIdx = -1;
+            let receipt: Record<string, unknown> | undefined;
+            let cursor = drainIdx + 1;
+            for (let round = 0; round < 4 && receipt === undefined; round += 1) {
+                const at = await awaitDescribeFrom(h, cursor);
+                const rows = viewRowsOnWire(at).filter((entry) => entry.index === at);
+                if (rows.length > 0) {
+                    receiptIdx = at;
+                    receipt = rows[0]?.row as Record<string, unknown>;
+                } else {
+                    await h.flushAt(at);
+                }
+                cursor = at + 1;
+            }
+            assert.ok(receipt !== undefined, "exactly one raw ViewAttempt rides a later capture");
+            assert.equal(receipt["op"], grantOp, "receipt names the granted operation, never a fabricated one");
+            assert.equal(receipt["out"], "out", "receipt names the output");
+            assert.equal(receipt["ws"], grant["ws"], "receipt targets the granted logical workspace");
+            assert.deepEqual(
+                receipt["disposition"],
+                mode === "refused"
+                    ? { kind: "called", setter: "refused" }
+                    : { kind: "called", setter: "accepted" },
+                mode === "refused"
+                    ? "explicit refusal records a called/refused receipt"
+                    : "a silent no-op records called/accepted, proven unverified by its post readback",
+            );
+            const post = receipt["post"] as Record<string, unknown>;
+            assert.equal(post["kind"], "native", "post readback is a native ref");
+            assert.equal(post["ws"], "ws1", "post readback truthfully stays on the unmoved current");
+            const pre = receipt["pre"] as Record<string, unknown>;
+            assert.equal(pre["ws"], "ws1", "pre readback names the origin current");
+            if (!h.answered.has(receiptIdx)) {
+                await h.flushAt(receiptIdx);
+            }
+            h.runTimers();
+            assert.equal(setterCalls, 1, "no re-call after the truthful receipt is incorporated");
+            assert.equal(nativeCurrent(h), "ws1", "readable current remains the origin");
+            const allRows = viewRowsOnWire(drainIdx + 1);
+            assert.equal(allRows.length, 1, "no fabricated or duplicate receipt rides any later capture");
+        } finally {
+            await h.stop();
+        }
+    }
+
+    it("records a truthful called-refused ViewAttempt when the native view setter throws", async () => {
+        await exerciseViewReceipt("refused");
+    });
+
+    it("records a truthful called-unverified ViewAttempt when the native view setter does not move", async () => {
+        await exerciseViewReceipt("unverified");
     });
 });
 

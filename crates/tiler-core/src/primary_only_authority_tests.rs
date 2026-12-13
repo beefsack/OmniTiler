@@ -499,6 +499,51 @@ fn primary_only_authority_implicit_numbered_and_relative_redirect() {
 }
 
 #[test]
+fn primary_only_previous_returns_before_native_arrival_without_authorizing_secondary() {
+    let mut engine = primary_only_engine();
+    let base = boot_report();
+    let boot = accepted(&mut engine, &base);
+    let primary = OutputId("out-a".to_owned());
+    let origin = view(&boot, "out-a").unwrap();
+    let secondary = view(&boot, "out-b").unwrap();
+    let select = command_report_at(
+        &base,
+        2,
+        WorldCommand::SelectNumbered {
+            output: Some(primary.clone()),
+            index: 1,
+        },
+    );
+    let selected = accepted(&mut engine, &select);
+    let away = view(&selected, "out-a").unwrap();
+    assert_ne!(away, origin);
+
+    let mut previous = command_report_at(&base, 3, WorldCommand::SelectPrevious { output: None });
+    steer_focus_to_secondary(&mut previous);
+    let returned = accepted(&mut engine, &previous);
+    assert_eq!(view(&returned, "out-a").as_deref(), Some(origin.as_str()));
+    assert_eq!(
+        view(&returned, "out-b").as_deref(),
+        Some(secondary.as_str())
+    );
+    assert!(
+        returned
+            .transfers
+            .iter()
+            .all(|target| target.target_output == primary && target.target_workspace == origin)
+    );
+
+    // The first target was published, but neither target required a call.
+    // Confirmation must remove the return without erasing logical Previous.
+    let confirmed = accepted(&mut engine, &report_at(&base, 4));
+    assert!(confirmed.transfers.is_empty());
+    assert_eq!(
+        selected_target(engine.preview_selection(&WorldCommand::SelectPrevious { output: None })),
+        (primary, away)
+    );
+}
+
+#[test]
 fn primary_only_authority_implicit_previous_and_trailing_redirect() {
     let mut engine = primary_only_engine();
     let base = boot_report();

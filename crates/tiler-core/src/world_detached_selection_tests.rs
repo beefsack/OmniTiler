@@ -1993,6 +1993,26 @@ fn preview_previous_selection_resolves_the_dispatched_target_without_mutation() 
         // One real observed change records ws-a as the previous view.
         view(&mut engine, "out-a", "ws-b");
         accepted(&mut engine, &ring_observation(11, "ws-b", None));
+        // Genuine logical history for the same executed change: departing
+        // ws-a became the logical toggle previous at execution, which is
+        // the pair Previous resolution now consults.
+        let scope: Vec<String> = ["ws-a", "ws-b", "ws-c"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        if shared {
+            engine
+                .world
+                .workspace
+                .history
+                .record_shared_logical_change("ws-a", "ws-b", &scope);
+        } else {
+            engine
+                .world
+                .workspace
+                .history
+                .record_logical_change("out-a", "ws-a", "ws-b", &scope);
+        }
         let command = WorldCommand::SelectPrevious {
             output: Some(out("out-a")),
         };
@@ -2108,9 +2128,11 @@ fn canonical_remembered_selection_identity_uses_only_memory_and_retained_home() 
     );
 }
 
-/// Seed a retained previous view that has since left the ring: `previous`
-/// was recorded while in scope, and the retained ring now keeps only
-/// `ws-a`. Covers both history lanes.
+/// Seed a retained previous view that has since left the ring: both the
+/// observed and logical previous entries were recorded while in scope
+/// (an executed change departing `ws-gone` to `ws-a`), and the retained
+/// ring now keeps only `ws-a`. Covers both history lanes; Previous
+/// resolution and dispatch clearing consult the logical pair.
 fn seed_stale_previous(engine: &mut WorldEngine, shared: bool) {
     let scope: Vec<String> = ["ws-gone", "ws-a"]
         .iter()
@@ -2127,6 +2149,11 @@ fn seed_stale_previous(engine: &mut WorldEngine, shared: bool) {
             .workspace
             .history
             .observe_shared(&scope, "ws-a");
+        engine
+            .world
+            .workspace
+            .history
+            .record_shared_logical_change("ws-gone", "ws-a", &scope);
     } else {
         engine
             .world
@@ -2138,6 +2165,11 @@ fn seed_stale_previous(engine: &mut WorldEngine, shared: bool) {
             .workspace
             .history
             .observe("out-a", "ws-a", &scope);
+        engine
+            .world
+            .workspace
+            .history
+            .record_logical_change("out-a", "ws-gone", "ws-a", &scope);
     }
     ring(engine, "out-a", &["ws-a"]);
     view(engine, "out-a", "ws-a");
@@ -2164,14 +2196,14 @@ fn stale_previous_survives_preview_and_dispatch_clears_it() {
                 .world
                 .workspace
                 .history
-                .peek_shared_for(&restored, "ws-a")
+                .peek_shared_logical_for(&restored, "ws-a")
                 .target
         } else {
             engine
                 .world
                 .workspace
                 .history
-                .peek_previous_for("out-a", &restored, "ws-a")
+                .peek_logical_previous_for("out-a", &restored, "ws-a")
                 .target
         };
         assert_eq!(
@@ -2212,14 +2244,14 @@ fn stale_previous_survives_preview_and_dispatch_clears_it() {
                 .world
                 .workspace
                 .history
-                .peek_shared_for(&restored, "ws-a")
+                .peek_shared_logical_for(&restored, "ws-a")
                 .target
         } else {
             engine
                 .world
                 .workspace
                 .history
-                .peek_previous_for("out-a", &restored, "ws-a")
+                .peek_logical_previous_for("out-a", &restored, "ws-a")
                 .target
         };
         assert_eq!(

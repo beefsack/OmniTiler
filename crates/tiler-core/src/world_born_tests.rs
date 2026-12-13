@@ -2570,6 +2570,8 @@ fn empty_native_free_migration_retires_echoless_born_clear_proceeds() {
         pending_member: None,
         member_predecessors: Vec::new(),
         predecessor_overflowed: false,
+        view_predecessors: Vec::new(),
+        view_predecessor_overflowed: false,
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,

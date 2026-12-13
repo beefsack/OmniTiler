@@ -2311,7 +2311,35 @@ impl WorldTransaction<'_> {
         if targets.is_empty() {
             return;
         }
+        // Predecessor proof for each pending obligation runs before its
+        // verdict (settle_views_pre already ran it this report on the
+        // independent path; this covers flights it did not reach and is
+        // idempotent): a proved predecessor rebases the frozen preimage
+        // the verdicts below read, and unresolved positive predecessor
+        // evidence blocks the exact-current shortcut without blocking a
+        // genuine accepted-post proof.
         let latched: BTreeMap<OutputId, PropertyAttempt> = binding.view_raw.clone();
+        let mut exact_blocked: BTreeMap<OutputId, bool> = BTreeMap::new();
+        for (out, _) in &targets {
+            let blocked = self.process_view_predecessors_for(&parent_op, out);
+            exact_blocked.insert(out.clone(), blocked);
+        }
+        // Re-read the targets so verdicts see any predecessor-rebased
+        // preimage rather than the pre-proof snapshot cloned above.
+        let targets: Vec<(OutputId, SelectionViewTarget)> = self
+            .world
+            .settlement
+            .retained_selection
+            .get(output)
+            .map(|binding| {
+                binding
+                    .view_targets
+                    .iter()
+                    .filter(|(_, target)| target.is_pending())
+                    .map(|(out, target)| (out.clone(), target.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let verdicts: BTreeMap<OutputId, ViewTargetVerdict> = targets
             .into_iter()
             .filter_map(|(out, target)| {
@@ -2321,7 +2349,12 @@ impl WorldTransaction<'_> {
                     .or_else(|| {
                         self.fresh_view_attempt(&parent_op, &out, &target.home.workspace.0)
                     });
-                let verdict = self.selection_view_verdict(&out, &target, attempt);
+                let verdict = self.selection_view_verdict(
+                    &out,
+                    &target,
+                    attempt,
+                    exact_blocked.get(&out).copied().unwrap_or(false),
+                );
                 (verdict != ViewTargetVerdict::Pending).then_some((out, verdict))
             })
             .collect();
@@ -2341,8 +2374,22 @@ impl WorldTransaction<'_> {
                 }
             }
         }
-        for (out, pre) in refusals {
-            self.note_detached_cursor_refusal(&out, &pre);
+        for (out, pre) in &refusals {
+            self.note_detached_cursor_refusal(out, pre);
+        }
+        // Genuine latest refusal with a readable Desktop preimage: the
+        // retained view settles to the observed source and the logical
+        // toggle reconciles from observed history. A detached-surface
+        // preimage creates no Desktop history entry (unhomed source).
+        // Idempotent with the ordinary refusal exit in settle_views_pre,
+        // which runs earlier in the same report when a flight survives.
+        for (out, pre) in &refusals {
+            if let crate::world_report::ViewRef::Native { workspace, .. } = pre
+                && let Some(logical) = self.native_logical(out, workspace.as_str())
+                && self.known_workspace(out, &logical)
+            {
+                self.record_proved_observed_view_and_reconcile_logical(out, &logical);
+            }
         }
     }
 
@@ -2379,12 +2426,17 @@ impl WorldTransaction<'_> {
         output: &OutputId,
         target: &SelectionViewTarget,
         attempt: Option<&crate::world_attempts::ViewAttemptEvidence>,
+        exact_blocked: bool,
     ) -> ViewTargetVerdict {
         match target.detached_destination.as_ref() {
-            Some(destination) => {
-                self.detached_view_verdict(output, destination, target.preimage.as_ref(), attempt)
-            }
-            None => self.native_view_verdict(output, target, attempt),
+            Some(destination) => self.detached_view_verdict(
+                output,
+                destination,
+                target.preimage.as_ref(),
+                attempt,
+                exact_blocked,
+            ),
+            None => self.native_view_verdict(output, target, attempt, exact_blocked),
         }
     }
 
@@ -2397,9 +2449,10 @@ impl WorldTransaction<'_> {
         destination: &DetachedDestination,
         preimage: Option<&ViewRef>,
         attempt: Option<&crate::world_attempts::ViewAttemptEvidence>,
+        exact_blocked: bool,
     ) -> ViewTargetVerdict {
         let frozen = ViewRef::Detached(destination.surface.clone());
-        if self.detached_current_proves(output, destination) {
+        if !exact_blocked && self.detached_current_proves(output, destination) {
             return ViewTargetVerdict::Settled;
         }
         let Some(evidence) = attempt else {
@@ -2434,13 +2487,17 @@ impl WorldTransaction<'_> {
         output: &OutputId,
         target: &SelectionViewTarget,
         attempt: Option<&crate::world_attempts::ViewAttemptEvidence>,
+        exact_blocked: bool,
     ) -> ViewTargetVerdict {
         let host_owned = self.connection.host_owned_workspace_domains();
         let workspace = target.home.workspace.0.as_str();
         // Production view_targets freeze host-owned only: native proof
         // only, never logical echoes.
         let echo = self.native_echo_for(output);
-        if echo.as_deref() == Some(workspace) {
+        // The exact-current shortcut yields to unresolved positive
+        // predecessor evidence or sticky overflow; a genuine accepted
+        // post proof below still settles.
+        if !exact_blocked && echo.as_deref() == Some(workspace) {
             return ViewTargetVerdict::Settled;
         }
         let Some(evidence) = attempt else {

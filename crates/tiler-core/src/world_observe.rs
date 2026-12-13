@@ -184,6 +184,29 @@ impl WorldTransaction<'_> {
         ring.first().cloned()
     }
 
+    /// Logical command view for one output: the retained logical current
+    /// (`workspace.views`) when it names a ring member, else the
+    /// [`Self::effective_view`] fallback. Positional command resolution
+    /// (`SelectRelative` including shared-roster padding, `SelectPrevious`),
+    /// selection retention's changed/departing checks, and the unhomed
+    /// detached correlation anchor resolve against this view so user intent
+    /// follows the preceding commands, never a native echo that has not
+    /// arrived (or has arrived from an older intent). This is command
+    /// resolution only: it is never physical proof, and `effective_view`
+    /// keeps serving membership, homing, and other physical reads.
+    pub(crate) fn logical_command_view(&self, output: &OutputId) -> Option<String> {
+        let ring = self.world.workspace.mapping.get(&output.0)?;
+        if ring.is_empty() {
+            return None;
+        }
+        if let Some(view) = self.world.workspace.views.get(&output.0)
+            && ring.iter().any(|id| id == view)
+        {
+            return Some(view.clone());
+        }
+        self.effective_view(output)
+    }
+
     /// Reported echo for one screen, when the adapter names a known ring
     /// member. Unknown echoes never authorize homing or views.
     pub(crate) fn known_echo(&self, output: &OutputId) -> Option<String> {

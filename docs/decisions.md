@@ -102,6 +102,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-13: Record the ratified [member-only `refused-before-call` disposition](decisions/contract.md#state-centric-contract): fresh home evidence, no retry or view change, and correlated follow retirement after proof.
 - 2026-12-13: User decision: grant [one-off live fixture size exceptions](decisions/development.md#macos-live-fixture-harness-cost) for the D3.1 born-fullscreen and D2 composite readback arms; reassess at D3.4 without changing the cap for future arms.
 - 2026-12-13: User decision: enable [`CompositeReadback` for macOS 27+ WindowManager-owned trailing selection](decisions/macos.md#managed-native-spaces-input-and-transfers); keep Dock `AXExposeExit` elsewhere (review 4, Decision 1 Option A).
+- 2026-12-13: [Logical workspace selection and external adoption](decisions/workspaces.md#idle-external-native-selection), [execution-time Previous history](decisions/workspaces.md#workspace-history-and-scoped-rings), [bounded View predecessor correlation](decisions/contract.md#state-centric-contract), and [macOS latest-world native selection](decisions/macos.md#trailing-creation-and-presentation-settlement) - ordered core input, latest unissued select per output, retained issued evidence and a native send barrier; no v4 wire change.
 
 ## Tentative decisions
 
