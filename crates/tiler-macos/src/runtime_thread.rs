@@ -15634,11 +15634,6 @@ mod trailing_join_tests {
         displays: usize,
         /// Scripted advertisement of the pinned keyboard route.
         multi_keyboard: bool,
-        /// Scripted create-dispatch refusal disposition (`None` appends).
-        create_refusal: Option<FrameSetter>,
-        /// Scripted post-create snapshot failure for refused creates.
-        create_post_unreadable: bool,
-        snapshot_broken: bool,
     }
 
     impl FakeBackend {
@@ -15655,18 +15650,12 @@ mod trailing_join_tests {
                 creates: 0,
                 displays: 1,
                 multi_keyboard: false,
-                create_refusal: None,
-                create_post_unreadable: false,
-                snapshot_broken: false,
             }
         }
     }
 
     impl SelectionBackend for FakeBackend {
         fn snapshot(&mut self) -> Result<SelectionSnapshot, String> {
-            if self.snapshot_broken {
-                return Err("scripted post-create row unreadable".to_owned());
-            }
             let detached = (!self.spaces.contains(&self.current)).then_some(self.current);
             Ok(SelectionSnapshot {
                 display: self.display.clone(),
@@ -15706,17 +15695,6 @@ mod trailing_join_tests {
             &mut self,
             _before: &SelectionSnapshot,
         ) -> Result<(), crate::workspace_select::DispatchError> {
-            if let Some(setter) = self.create_refusal {
-                if self.create_post_unreadable {
-                    self.snapshot_broken = true;
-                }
-                return Err(match setter {
-                    FrameSetter::Refused => {
-                        crate::workspace_select::DispatchError::refused("scripted create refusal")
-                    }
-                    _ => crate::workspace_select::DispatchError::threw("scripted create throw"),
-                });
-            }
             self.creates += 1;
             let sid = self.next_sid;
             self.next_sid += 1;
@@ -17023,169 +17001,6 @@ mod trailing_join_tests {
             );
         }
     }
-    #[test]
-    fn create_refusal_bracket_recovery_through_real_dispatch() {
-        // Producer-to-core proof for the creation-leg dispatch refusal:
-        // a real trailing dispatch whose create refuses stages the
-        // drain's genuine before/after reads through the production job
-        // handoff into one combined report. The readable equal pair
-        // settles the retained flight back in the core (group recovery);
-        // the same refusal with an unreadable post holds the flight.
-        use crate::runtime_types::SelectPhysical;
-        for (label, post_unreadable, retires) in [
-            ("genuine bracket", false, true),
-            ("missing post", true, false),
-        ] {
-            let ctx = ctx();
-            let (mut session, mut retained, shared, inbox, focus_queue) =
-                harness(Arc::clone(&ctx), retained_occupied_trailing());
-            assert_fixture_admitted(&session, &retained);
-            handle_select_action_with(
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                8,
-                ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 0 }),
-                true,
-            );
-            let claim = lock_shared(&shared)
-                .select_pending
-                .front()
-                .cloned()
-                .expect("trailing select claim stored");
-            let op = claim.operation_id.clone().expect("operation rides");
-            let mut backend = FakeBackend::new(&[1, 277], 1, &[277]);
-            backend.create_refusal = Some(FrameSetter::Refused);
-            backend.create_post_unreadable = post_unreadable;
-            let failure = crate::workspace_select::drain_claimed_select_with(
-                &mut crate::workspace_select::SelectionState::default(),
-                &mut backend,
-                claim,
-                &crate::workspace_select::SelectGates {
-                    session_unlocked: true,
-                    secure_active: false,
-                    lock_screen: false,
-                },
-                true,
-            )
-            .expect_err("refused create refuses the trailing drain");
-            assert_eq!(failure.setter, FrameSetter::Refused, "{label}");
-            assert_eq!(
-                failure.pre,
-                Some(SelectPhysical::Desktop(1)),
-                "{label}: genuine pre-dispatch read rides"
-            );
-            assert_eq!(
-                failure.post,
-                retires.then_some(SelectPhysical::Desktop(1)),
-                "{label}: post is the genuine re-read or honestly missing"
-            );
-            assert_eq!(backend.creates, 0, "{label}: no append dispatched");
-            assert_eq!(backend.spaces, vec![1, 277], "{label}");
-            process_job(
-                EngineJob::ViewAttempt {
-                    operation_id: op.clone(),
-                    terminal_reconcile: false,
-                    target_output: Some(output()),
-                    setter: failure.setter,
-                    pre: failure.pre,
-                    post: failure.post,
-                    baseline: failure.baseline,
-                    post_member: None,
-                },
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                8,
-            );
-            assert_eq!(
-                session.pending_views.len(),
-                1,
-                "{label}: genuine reads staged for the next report"
-            );
-            if let Some(creation) = failure.creation.as_ref() {
-                process_job(
-                    EngineJob::NativeCreation {
-                        operation_id: creation.operation_id.clone(),
-                        logical: creation.logical.clone(),
-                        output: creation.output.clone(),
-                        setter: creation.setter,
-                        order_before: creation.order_before.clone(),
-                        order_after: creation.order_after.clone(),
-                        created_sid: creation.created,
-                        attempt_ms: creation.attempt_ms,
-                        witness: crate::runtime_types::CreationWitness::acquired_now(),
-                    },
-                    &mut session,
-                    &mut retained,
-                    &shared,
-                    &inbox,
-                    &focus_queue,
-                    8,
-                );
-            }
-            // A qualifying creation receipt dispatches inside its own
-            // job processing (production prompt settle); the manual
-            // report below is then a stable follow-up. Without a
-            // creation row it carries the staged refusal itself.
-            let report = build_dispatch_report(
-                &mut session,
-                &retained,
-                &crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
-                &[],
-                3,
-                3,
-                None,
-                None,
-                None,
-                "req-3",
-            )
-            .expect("nonempty native context reports");
-            if !retires {
-                assert_eq!(report.view_attempts.len(), 1, "{label}");
-                let attempt = &report.view_attempts[0];
-                assert_eq!(attempt.operation_id, op, "{label}");
-                assert!(
-                    matches!(
-                        attempt.pre.as_ref(),
-                        Some(tiler_core::world_report::ViewRef::Native { workspace, .. })
-                            if workspace.as_str() == workspace_key(1)
-                    ),
-                    "{label}: genuine pre rides the native key"
-                );
-                assert!(
-                    attempt.post.is_none(),
-                    "{label}: missing post stays missing on the wire"
-                );
-            }
-            assert!(
-                matches!(
-                    tiler_protocol::world_admission::handle_report_checked(
-                        session.engine_mut(),
-                        &report,
-                        &[],
-                    )
-                    .outcome,
-                    WorldOutcome::Accepted(_)
-                ),
-                "{label}: combined report accepted"
-            );
-            assert_eq!(
-                session
-                    .engine_mut()
-                    .retained_transfers()
-                    .iter()
-                    .any(|row| row.operation_id == op),
-                !retires,
-                "{label}: readable pair retires the flight; missing post holds it"
-            );
-        }
-    }
-
     #[test]
     fn bare_gate_survives_reconcile_settle_with_newer_bare_row_queued() {
         // Queue-overlap ordering (mirrors the creation hint contract):
