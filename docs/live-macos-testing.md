@@ -473,7 +473,7 @@ Desktop 1 and the exact starting Space order. The failed measurement
 receipt was retained until the restoration evidence and stopping cause
 were preserved.
 
-For the remaining user-run check, start on Desktop 1 with one active
+For the user-run check, start on Desktop 1 with one active
 display and room for two owned Desktops. Build both bundles with the same
 persistent development identity. Verify the product's AX trust with
 `mise exec -- just preflight-app` and pass the entire designated
@@ -494,8 +494,21 @@ Require a successful report for all three legs: Redundant with zero native
 dispatch, exact native Desktop arrival, and Return to the same fullscreen
 Space and exact member. Require the whole-run three-click witness, zero
 member setter calls through clean shutdown, fullscreen Space retirement,
-and clean teardown with Desktop 1 current and no retained receipt. This
-physical procedure has not yet been run.
+and clean teardown with Desktop 1 current and no retained receipt.
+
+A user run at `c1ce121c` (2026-12-13, one display) completed all three
+legs. Redundant: one left release on the current fullscreen slot, a
+`redundant-select` refusal and zero native dispatch. Away: one release on
+the prompted owned Desktop and exact native arrival. Return: one release
+on the fullscreen slot, arrival on the same fullscreen Space and the exact
+member AX-focused. The whole-run witness counted three physical pointer
+events and three product indicator clicks. The startup-through-shutdown
+audit found zero member setter records, with clean shutdown and zero
+failed workers. The controller retired the fullscreen Space without
+lingering, restored Desktop 1, left no residue and removed the receipt.
+The only teardown mismatches were benign same-process offscreen window
+replacements by an unrelated app. The wrapper's exit status 1 follows its
+documented stderr-diagnostic contract; the JSON outcome was `completed`.
 
 ### Fullscreen directional stay regression
 
