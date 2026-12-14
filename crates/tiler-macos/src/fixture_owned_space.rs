@@ -479,6 +479,99 @@ pub(crate) fn await_window_on_owned_space(
     }
 }
 
+/// How one exact window's fresh SLS membership reads against an owned
+/// scope. `Explicit` is the readable non-singleton list naming every
+/// owned SID. `UnhomedUnknownHome` is an empty list: per
+/// `ffi::sls_spaces_for_window` an empty list means unknown home (omit,
+/// never destroy) — it proves no home and no coverage by that read
+/// alone, and is retained only as unhomed/no-singleton evidence in the
+/// signed `--all-desktops` opt-in context where the caller has already
+/// joined this exact WID to the signed fixture; coverage across every
+/// owned Desktop is proven independently (rapid-right-once calibration
+/// foreground probes), never by the empty read. Neither shape is
+/// foreground evidence: membership never proves the window is
+/// selected/frontmost on any Desktop, and callers must keep the
+/// driver's selected/frontmost proofs for that. Pure; unit-tested.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MembershipCover {
+    Explicit,
+    UnhomedUnknownHome,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MembershipCover {
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit-cover",
+            Self::UnhomedUnknownHome => "unhomed-unknown-home",
+        }
+    }
+}
+
+/// Qualify one exact window's observed membership against the staged
+/// owned scope before any rapid reliance on it: a singleton (or partial,
+/// or disjoint) membership refuses, so an ordinary window that merely
+/// sits on the first owned Desktop can never pose as the all-desktops
+/// fixture window. An empty list (unknown home) qualifies only as
+/// `UnhomedUnknownHome` (unhomed/no-singleton) in the caller's signed
+/// `--all-desktops` opt-in context after the exact CG/AX/socket join —
+/// it asserts no coverage by itself; an unreadable membership is the
+/// caller's `Err` leg, never this pure verdict. Pure; unit-tested.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn membership_cover(observed: &[u64], owned: &[u64]) -> Result<MembershipCover, String> {
+    if owned.is_empty() || owned.contains(&0) {
+        return Err("rapid membership: owned scope is empty or names SID 0; refusing".to_owned());
+    }
+    if owned
+        .iter()
+        .any(|sid| owned.iter().filter(|candidate| *candidate == sid).count() != 1)
+    {
+        return Err(format!(
+            "rapid membership: owned scope {owned:?} repeats a SID; refusing"
+        ));
+    }
+    if observed.is_empty() {
+        return Ok(MembershipCover::UnhomedUnknownHome);
+    }
+    if owned.iter().all(|sid| observed.contains(sid)) {
+        return Ok(MembershipCover::Explicit);
+    }
+    Err(format!(
+        "rapid membership: window membership {observed:?} does not cover the owned SIDs {owned:?} (singleton, partial, or disjoint membership); refusing to rely on it as all-desktops evidence"
+    ))
+}
+
+/// Bounded poll proving one exact joined window's membership covers every
+/// staged owned SID (see [`membership_cover`]): the rapid all-desktops
+/// placement proof. Deadline and interrupt handling mirror
+/// [`await_joined_on_owned_space`]; success returns the last observed
+/// membership for the evidence record, and a deadline refusal carries
+/// that same read in the drift entry. Never a foreground claim.
+#[cfg(target_os = "macos")]
+pub(crate) fn await_window_covering_owned_spaces(
+    wid: u32,
+    owned: &[u64],
+) -> Result<Vec<u64>, PlacementWait> {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(POST_ONLY_PLACEMENT_POLL_MS);
+    loop {
+        if crate::space_drag_diag_live::diag_interrupted() {
+            return Err(PlacementWait::Interrupted);
+        }
+        let last = crate::ffi::sls_spaces_for_window(wid);
+        if let Ok(spaces) = &last
+            && membership_cover(spaces, owned).is_ok()
+        {
+            return Ok(spaces.clone());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(PlacementWait::Drift(vec![(wid, last)]));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Refusal body for the post-only placement checks: the established
 /// owned-Space evidence plus one entry per joined window (wid with its
 /// observed membership or read failure; no titles).
@@ -813,6 +906,43 @@ mod tests {
         assert!(gate.allows(pin.source));
         assert!(gate.allows(pin.target));
         assert!(!gate.allows(11));
+    }
+
+    #[test]
+    fn membership_cover_qualifies_all_spaces_shapes_and_refuses_scope_gaps() {
+        let owned = [50, 51, 52, 53, 54];
+        // Explicit non-singleton membership naming every owned SID, and
+        // a superset that also names other rows' Spaces, both cover.
+        assert_eq!(
+            membership_cover(&owned, &owned),
+            Ok(MembershipCover::Explicit)
+        );
+        assert_eq!(
+            membership_cover(&[50, 51, 52, 53, 54, 90], &owned),
+            Ok(MembershipCover::Explicit)
+        );
+        // An empty list is unknown home (ffi::sls_spaces_for_window):
+        // unhomed/no-singleton only — it asserts no coverage by itself;
+        // coverage is proven independently by calibration.
+        assert_eq!(
+            membership_cover(&[], &owned),
+            Ok(MembershipCover::UnhomedUnknownHome)
+        );
+        assert_eq!(
+            MembershipCover::UnhomedUnknownHome.token(),
+            "unhomed-unknown-home"
+        );
+        // An ordinary window on only the first owned Desktop (singleton),
+        // a partial cover, and a disjoint membership all refuse: none is
+        // all-desktops evidence for the five staged SIDs.
+        for observed in [&[50][..], &[50, 51, 52][..], &[90, 91][..], &[54][..]] {
+            let err = membership_cover(observed, &owned).unwrap_err();
+            assert!(err.contains("does not cover"), "{observed:?}: {err}");
+        }
+        // A malformed owned scope never qualifies any observed shape.
+        assert!(membership_cover(&[], &[]).is_err());
+        assert!(membership_cover(&[], &[0]).is_err());
+        assert!(membership_cover(&[50, 50], &[50, 50]).is_err());
     }
 
     #[test]

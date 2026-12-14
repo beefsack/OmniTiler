@@ -319,6 +319,7 @@ fn launch_second_and_capture(
         what: "product",
     });
     let record = match launch_product_ls(
+        leg,
         &product_bundle,
         launch2_dir,
         store_dir,
@@ -865,7 +866,7 @@ pub(crate) fn run_restart_body_macos(
         expected_bundle: FIXTURE_SCOPE.to_owned(),
         what: "fixture",
     });
-    if let Err(error) = launch_fixture_bundle(&bundle, &run_dir) {
+    if let Err(error) = launch_fixture_bundle(&bundle, &run_dir, false) {
         let _ = leg.resolve_pending_absence("fixture");
         return Err((1, error));
     }
@@ -976,6 +977,7 @@ pub(crate) fn run_restart_body_macos(
         what: "product",
     });
     let record1 = match launch_product_ls(
+        leg,
         &product_bundle,
         &launch1_dir,
         &store_dir,

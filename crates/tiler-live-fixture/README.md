@@ -284,8 +284,14 @@ Integrated coverage is listed below.
 
 For rapid workspace selections, use the guarded
 [`fixture-leg` rapid workspace procedure](../../docs/live-macos-testing.md#rapid-workspace-selection).
-It posts bounded chords to one owned fixture window, then checks the native
-current Desktop independently of the product trace.
+It starts the signed fixture with the macOS-only `serve --all-desktops`
+option. This opt-in limits the server to one window at a time, refuses
+fullscreen requests, and uses AppKit's `CanJoinAllSpaces` on that window.
+Normal fixture launches are unchanged. The rapid controller posts bounded
+chords only on its owned Desktops after exact foreground and window proof,
+then checks the native current Desktop independently of the product trace.
+The mode grants no input authority and needs no setting or Space-assignment
+change.
 
 For the detached fullscreen regression, use the guarded
 [`fixture-leg --chord detached-fullscreen` procedure](../../docs/live-macos-testing.md#detached-fullscreen-regression).

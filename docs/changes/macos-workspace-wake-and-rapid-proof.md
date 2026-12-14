@@ -1,19 +1,26 @@
-# macOS workspace wake and rapid fixture proof
+# Open finding: acknowledged macOS Previous did not return
 
- Remove recovery-grid latency from main-thread native workspace requests. Keep rapid fixture input exact across an in-flight Desktop switch. Re-attest an eligible new foreground even if the previous foreground's grant is still fresh. No core policy, reference Expected values, recovery cadence, settings or shortcut behavior changes.
+In a signed Compatible fixture leg, select Desktop 2 from Desktop 1, then
+post Previous. Both guarded presses were posted and acknowledged by core.
+The first hop issued and reached Desktop 2; the complete select trace had
+no second issue, dispatch, arrival, or stale refusal. Independent native
+readback confirmed final Desktop 2, not the expected Desktop 1. The staged
+row itself stayed unchanged. This is an open product finding, not a proven
+failure of the issued-before-arrival scenario: the guarded Previous press
+had already missed that window.
 
-- Reproduce the native wake interleaving offline before repairing it. Use an event-driven repair covering all run-loop service sites and prove prompt subsequent claims in a regression.
-- Preserve exact window incarnation, process, selected target and foreground authority before every synthetic post. If the AX window list cannot yield a title, the exact AX-focused window can supply one only by resolving the same native window ID. The previous fullscreen-only gate provided no identity evidence. A missing focused title still refuses, and caller/run-tag, process lifetime, selected-target and foreground checks remain. The fixture socket does not expose a native window ID and cannot substitute for the final proof.
-- Verify with scoped macOS tests, formatting, strict workspace Clippy and a non-macOS target. After independent safety review, compare signed fixture-only Right, numbered, Previous and both 13-press arms with stage timing and restoration between them. Compare stimulus ordering, per-target posts, refusals, wasted posts and native final Desktop to reference outcomes.
+| Event | Time after first native issue |
+| --- | ---: |
+| First verified arrival at Desktop 2 | 50.892 ms |
+| Previous tap intake | 57.860 ms |
+| Previous core acknowledgement | 60.945 ms |
 
-Baseline Right: 2.600 ms input to core, 2962.121 ms core to issue, 56.335 ms issue to verified native current. Three enqueue-to-claim waits totaling 2812.140 ms occurred on the one-second recovery cadence. The next press failed closed because the exact owned target title was unreadable during final commit; no second issue or complete multi-press baseline was observed.
+The oracle classified `stimulus-not-established`. The independent
+convergence check rejected the wrong final and stopped the sequence. Both
+13-press arms were not run, pending investigation of Previous. Restoration
+was independently verified with no residue. The `omnitiler-rapid-final.4GchuugI`
+evidence directory retains `rapid-previous.json`, `rapid-previous-eof-select.log`,
+and the archived product log and receipt under `rapid-previous-restoration`.
 
-The native descriptor callback is one-shot, including when serviced by an external AppKit or Core Foundation pump. The old empty callback could disable it before the next park took its generation snapshot, so a later ticket could set the pending slot and signal a disabled descriptor. Rearm and drain before the park generation check to cover the external-pump case without changing timing or the recovery deadline.
-
-A subsequent signed Right leg again observed the one-second queue waits. Its artifact was built during a temporary wake regression reversal, so it is not after-fix evidence. Two owned chords were posted, one reached core and issued, and the other was suppressed by the tap and counted as an out-of-scope refusal on a fresh receipt snapshot. The next key-down was not posted: the native front PID and workspace frontmost PID disagreed at selected proof. Teardown proved native restoration and zero residue.
-
-The ordinary product shares a different risk: an agreeing, eligible new front PID can be refused until a still-fresh grant for the prior front PID expires. Apply the full uncached attestation to the already-read new receipt snapshot; never use the prior subject's grant. Leave scope, session, native agreement and effect checks intact.
-
-Signed single-Right calibration matched: input to core 11.133 ms, core to issue 85.557 ms, issue to verified native current 56.207 ms. Main-ticket waits totaled 26.683 ms; the three previously recovery-paced waits were 0.584, 0.598 and 0.579 ms. Exactly one native dispatch reached the second owned Desktop; the independent readback matched the pinned row, with no stale refusal or wasted post. Native restoration and clean teardown were proved. These are native-current timings, not animation or physical-input timings.
-
-Multi-press remains blocked by loss of exact source foreground. No existing bounded ring-only persistent subject has been qualified. Presenting an owned window on all Spaces or qualifying an additive native membership operation needs separate authorization. Neither membership nor any notification can replace the existing foreground and selected-target proofs. Reference Expected values remain unchanged.
+[Live macOS testing](../live-macos-testing.md#rapid-workspace-selection)
+records the fixture guard, cadence limits, and other signed results.

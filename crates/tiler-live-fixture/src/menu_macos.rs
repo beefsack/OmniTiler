@@ -1,10 +1,11 @@
 #![allow(unsafe_code)]
-//! macOS-only standard Window menu for the live fixture.
+//! macOS-only Window menu and all-Desktops integration for the live fixture.
 //!
 //! Sole `unsafe` owner in this crate on macOS (mirrors `pipe_win.rs` on
-//! Windows): every AppKit call lives here; `win.rs` uses this module through
-//! the safe [`ensure_window_menu`] entry, which reports installed/refused as
-//! a bool and never hands out raw pointers or validity obligations.
+//! Windows). Both [`ensure_window_menu`] and [`apply_can_join_all_spaces`]
+//! return a bool and never hand out raw pointers or validity obligations.
+//! The latter sets and verifies public AppKit collection behavior on an
+//! owned, still-hidden window before the caller shows it.
 //!
 //! Source-inspected need (winit 0.30.13,
 //! `src/platform_impl/macos/menu.rs`): the default `menu::initialize` builds
@@ -71,6 +72,37 @@ pub fn ensure_window_menu() -> bool {
     main_menu.addItem(&holder);
     app.setWindowsMenu(Some(&window_menu));
     app.windowsMenu().is_some()
+}
+
+/// Add `CanJoinAllSpaces` without replacing other collection behavior flags.
+/// Call before first showing the owned window. Refuses if the AppKit view,
+/// its window, or the requested flag readback is unavailable.
+pub fn apply_can_join_all_spaces(window: &winit::window::Window) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return false;
+    };
+    let ns_view = appkit.ns_view;
+    // SAFETY: `ns_view` is the live `NSView` (winit's content view) of the
+    // caller-owned `window`, which outlives this call by the borrow; the
+    // reference is only used synchronously on the main thread and is never
+    // stored or sent anywhere.
+    let view: &NSView = unsafe { &*ns_view.as_ptr().cast::<NSView>() };
+    let Some(ns_window) = view.window() else {
+        return false;
+    };
+    let requested = ns_window.collectionBehavior() | NSWindowCollectionBehavior::CanJoinAllSpaces;
+    ns_window.setCollectionBehavior(requested);
+    ns_window.collectionBehavior().contains(requested)
 }
 
 #[cfg(test)]

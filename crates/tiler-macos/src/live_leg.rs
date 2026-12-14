@@ -1231,12 +1231,30 @@ impl<'a, T: LegTransport> LiveLeg<'a, T> {
         &self.pending_launches
     }
 
+    /// Record the exact private run's pre-start terminal refusal once the
+    /// launcher has proved that no new process from its bundle remains.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn note_product_startup_refused(
+        &mut self,
+        run_dir: &Path,
+        outcome: serde_json::Value,
+    ) -> Result<(), String> {
+        let index = self
+            .pending_launches
+            .iter()
+            .position(|entry| entry.what == "product" && entry.run_dir == run_dir)
+            .ok_or_else(|| "no matching pending product launch for terminal refusal".to_owned())?;
+        self.pending_launches.remove(index);
+        self.product_outcome = Some(outcome);
+        Ok(())
+    }
+
     /// Attempt to prove one pending run absent without touching foreign
     /// state. A fixture resolves when it never announced (no announcement
     /// file and no control socket) or when its announced PID is independently
     /// gone with no socket left; an unparsable announcement keeps it. A
-    /// product resolves only from its own run-specific identity: the run's
-    /// `run-id` plus the matching `tilestarted` stdout line whose exact PID is
+    /// product that may have started resolves only from its run-specific
+    /// identity: the `run-id` plus the matching `tilestarted` stdout line whose exact PID is
     /// independently gone. A missing product output file or socket is never
     /// proof (the launch may not have written yet), and unreadable product
     /// identity keeps the entry. On proof only the pending entry clears: the

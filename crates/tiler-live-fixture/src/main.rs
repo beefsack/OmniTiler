@@ -38,7 +38,9 @@ fn run() -> i32 {
         Some("send") => send(&args[1..]),
         _ => {
             eprintln!("usage:");
-            eprintln!("  tiler-live-fixture serve [--dir PATH] [--socket-name NAME]");
+            eprintln!(
+                "  tiler-live-fixture serve [--dir PATH] [--socket-name NAME] [--all-desktops]"
+            );
             eprintln!(
                 "  tiler-live-fixture send --socket PATH [--events N|--follow] [--compact] [JSON...]"
             );
@@ -58,9 +60,13 @@ fn run() -> i32 {
 fn serve(args: &[String]) -> i32 {
     let mut dir: Option<PathBuf> = None;
     let mut socket_name = SOCKET_NAME.to_string();
+    let mut all_desktops = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--all-desktops" => {
+                all_desktops = true;
+            }
             "--dir" => {
                 i += 1;
                 if i >= args.len() {
@@ -83,6 +89,10 @@ fn serve(args: &[String]) -> i32 {
             }
         }
         i += 1;
+    }
+    if all_desktops && !cfg!(target_os = "macos") {
+        eprintln!("serve: --all-desktops is only supported on macOS");
+        return 2;
     }
 
     let dir = dir.unwrap_or_else(transport::default_socket_dir);
@@ -114,7 +124,8 @@ fn serve(args: &[String]) -> i32 {
     // forward whole request lines and wait for replies outside any state
     // lock; there is no shared Server mutex to deadlock against window
     // events.
-    let server = Server::new(pid, run_tag, endpoint.nonce.clone());
+    let mut server = Server::new(pid, run_tag, endpoint.nonce.clone());
+    server.set_all_desktops(all_desktops);
     // The endpoint announcement is the only stdout line and the only place the
     // nonce appears. Logs below go to stderr and never carry the nonce.
     println!(
@@ -151,7 +162,14 @@ fn serve(args: &[String]) -> i32 {
         )
     });
 
-    let code = match win::run(event_loop, server, requests_rx, backend_shared, shutdown) {
+    let code = match win::run(
+        event_loop,
+        server,
+        all_desktops,
+        requests_rx,
+        backend_shared,
+        shutdown,
+    ) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("serve: {e}");
@@ -280,21 +298,12 @@ fn serve_connection(
         }
     };
     let (event_tx, event_rx) = mpsc::channel::<String>();
-    let writer = std::thread::spawn(move || {
-        let mut stream = stream;
-        for line in event_rx {
-            if transport::write_line(&mut stream, &line).is_err() {
-                break;
-            }
-        }
-    });
+    let writer = std::thread::spawn(move || write_connection_lines(stream, event_rx));
 
     let mut reader = BufReader::new(reader_stream);
     let mut scratch = Vec::new();
+    let mut shutting_down = false;
     loop {
-        // Shutdown is set by the main thread itself when it handles
-        // `shutdown`; the check here only stops reading once the loop is
-        // going away. No state lock is held while waiting for the reply.
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -304,14 +313,8 @@ fn serve_connection(
                 let Some(outcome) = sender.submit_request(line, conn, &event_tx) else {
                     break;
                 };
-                if event_tx.send(outcome.reply).is_err() {
-                    break;
-                }
-                if outcome.shutting_down {
-                    // Wake the accept loop: the main thread already flagged
-                    // shutdown and will exit its event loop after replying.
-                    sender.wake();
-                    let _ = transport::connect(socket_path);
+                shutting_down = outcome.shutting_down;
+                if event_tx.send(outcome.reply).is_err() || shutting_down {
                     break;
                 }
             }
@@ -325,8 +328,35 @@ fn serve_connection(
         }
     }
     sender.submit_disconnect(conn);
+    finish_connection_writer(event_tx, writer, || {
+        if shutting_down {
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = transport::connect(socket_path);
+            sender.wake();
+        }
+    });
+}
+
+#[cfg(any(unix, windows, test))]
+fn write_connection_lines(mut stream: impl std::io::Write, lines: mpsc::Receiver<String>) {
+    for line in lines {
+        if transport::write_line(&mut stream, &line).is_err() {
+            break;
+        }
+    }
+}
+
+/// Drain the ordered reply queue and finish the writer before permitting
+/// process exit. Enqueueing the shutdown reply alone is not a flush.
+#[cfg(any(unix, windows, test))]
+fn finish_connection_writer(
+    event_tx: mpsc::Sender<String>,
+    writer: std::thread::JoinHandle<()>,
+    after_drain: impl FnOnce(),
+) {
     drop(event_tx);
     let _ = writer.join();
+    after_drain();
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -496,6 +526,50 @@ fn send(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_handoff_follows_the_flushed_reply() {
+        use std::io::{self, Write};
+        use std::sync::atomic::Ordering;
+
+        struct RecordingWriter {
+            shutdown: Arc<AtomicBool>,
+            pending: Vec<u8>,
+            flushed: mpsc::Sender<Vec<u8>>,
+        }
+
+        impl Write for RecordingWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                assert!(!self.shutdown.load(Ordering::SeqCst));
+                self.flushed
+                    .send(std::mem::take(&mut self.pending))
+                    .unwrap();
+                Ok(())
+            }
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = mpsc::channel::<String>();
+        let (flushed, receipt) = mpsc::channel();
+        let output = RecordingWriter {
+            shutdown: Arc::clone(&shutdown),
+            pending: Vec::new(),
+            flushed,
+        };
+        let writer = std::thread::spawn(move || write_connection_lines(output, event_rx));
+        let ack = r#"{"request_id":"stop","ok":true,"result":{"shutting_down":true}}"#;
+        event_tx.send(ack.to_owned()).unwrap();
+        finish_connection_writer(event_tx, writer, || {
+            assert_eq!(receipt.try_recv().unwrap(), format!("{ack}\n").as_bytes());
+            shutdown.store(true, Ordering::SeqCst);
+        });
+        assert!(shutdown.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn environment_nonce_requires_the_announcement_shape() {

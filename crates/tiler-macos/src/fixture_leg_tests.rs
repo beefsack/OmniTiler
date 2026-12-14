@@ -171,6 +171,72 @@ fn settle_window_is_bounded_and_lifetime_fitted() {
 }
 
 #[test]
+fn rapid_product_configs_validate_and_arm_numbered_selects() {
+    use crate::fixture_rapid::RapidKind;
+    for chord in [
+        "rapid-right-once",
+        "rapid-numbered",
+        "rapid-right-x3",
+        "rapid-previous",
+        "rapid-burst13-first5",
+        "rapid-burst13-first4",
+    ] {
+        let arm = RapidKind::from_chord(chord).unwrap();
+        let modifier = arm.modifier();
+        validate_rapid_product_config(InputPreset::Compatible, modifier)
+            .unwrap_or_else(|err| panic!("{chord}: {err}"));
+        if !matches!(arm, RapidKind::RightOnce | RapidKind::RightX3) {
+            let bindings = crate::input_policy::effective_bindings(
+                InputPreset::Compatible,
+                modifier,
+                &crate::tile::product_catalogue(),
+            );
+            assert_eq!(
+                crate::workspace_select::numbered_select_ordinals(&bindings),
+                (1..=9).collect::<Vec<_>>(),
+                "{chord}"
+            );
+        }
+    }
+    let mut old = test_opts(vec!["rapid-numbered"]);
+    old.modifier = ProbeModifier::Shift;
+    let (code, message) = run_fixture_leg(old).unwrap_err();
+    assert_eq!(code, 2);
+    assert!(message.contains("needs --ctrl=meta"), "{message}");
+}
+
+#[test]
+fn pre_start_product_refusal_requires_exact_run_and_terminal_body() {
+    let dir = bundle_test_parent("start-refused");
+    write_test_file(&dir.join("run-id"), "owned-run\n");
+    write_test_file(&dir.join("stdout.log"), "");
+    let outcome = dir.join("outcome.json");
+    assert!(read_product_startup_refusal(&dir, "owned-run").is_none());
+    write_test_file(&outcome, "{");
+    assert!(read_product_startup_refusal(&dir, "owned-run").is_none());
+    write_test_file(
+        &outcome,
+        r#"{"outcome":"refused","reason":"invalid config","runid":"foreign"}"#,
+    );
+    assert!(read_product_startup_refusal(&dir, "owned-run").is_none());
+    write_test_file(
+        &outcome,
+        r#"{"outcome":"refused","reason":"invalid config"}"#,
+    );
+    assert!(read_product_startup_refusal(&dir, "foreign").is_none());
+    assert_eq!(
+        read_product_startup_refusal(&dir, "owned-run").unwrap()["reason"],
+        "invalid config"
+    );
+    write_test_file(
+        &dir.join("stdout.log"),
+        r#"{"tilestarted":true,"pid":42,"runid":"owned-run"}"#,
+    );
+    assert!(read_product_startup_refusal(&dir, "owned-run").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn product_argv_carries_fixed_scope_and_private_gate_ids() {
     // Production launch args: the fixed fixture scope, the leg seconds
     // verbatim (always product-accepted), the exact-run directory, and
@@ -257,6 +323,27 @@ fn product_argv_carries_fixed_scope_and_private_gate_ids() {
         argv.iter()
             .filter(|arg| *arg == "--focus-follows-cursor")
             .count(),
+        1
+    );
+}
+
+#[test]
+fn fixture_serve_args_all_desktops_only_for_rapid_arms() {
+    let run_dir = std::path::Path::new("/tmp/leg-run");
+    // Ordinary launches keep the historical shape byte-for-byte.
+    assert_eq!(
+        fixture_serve_args(run_dir, false),
+        vec!["serve", "--dir", "/tmp/leg-run"]
+    );
+    // Rapid arms add the all-desktops flag exactly once, contiguous with
+    // `serve`; the owned run directory is unchanged either way.
+    let rapid = fixture_serve_args(run_dir, true);
+    assert_eq!(
+        rapid,
+        vec!["serve", "--all-desktops", "--dir", "/tmp/leg-run"]
+    );
+    assert_eq!(
+        rapid.iter().filter(|arg| *arg == "--all-desktops").count(),
         1
     );
 }

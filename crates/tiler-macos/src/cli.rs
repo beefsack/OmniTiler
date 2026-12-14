@@ -749,9 +749,11 @@ pub fn help_text() -> String {
               \x20 \x20 rapid-previous,\n\
               \x20 \x20 rapid-burst13-first5 or rapid-burst13-first4 alone under\n\
               \x20 \x20 Compatible for guarded rapid workspace-selection sequences\n\
-              \x20 \x20 on five controller-owned Desktops (one focus, observed\n\
-              \x20 \x20 first issue before back-to-back follow-ups, trace-\n\
-              \x20 \x20 classified with independent final-current readback))\n\
+              \x20 \x20 on five controller-owned Desktops (fixture launched\n\
+              \x20 \x20 --all-desktops for rapid arms only, fresh pin before\n\
+              \x20 \x20 each down with other display rows pinned, one focus,\n\
+              \x20 \x20 observed first issue before back-to-back follow-ups,\n\
+              \x20 \x20 trace-classified with independent final readback))\n\
               \x20 fixture-restart --mode m3|m4 --signer REQUIREMENT [--windows N] [--floats N] [--seconds N] [--preset compatible|authentic]\n\
               \x20 \x20 (development-only guarded two-launch controller: one\n\
               \x20 \x20 authenticated fixture instance, its owned windows and one\n\

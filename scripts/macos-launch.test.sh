@@ -95,6 +95,27 @@ case "${MOCK_SCENARIO:-prompt}" in
       while [[ $i -le 40 ]]; do printf 'chunk-%02d\n' "$i" >>"$err"; sleep 0.05; i=$((i + 1)); done
       printf '{"outcome":"completed"}\n' >"$out" ) &
     ;;
+  focus-ok|focus-multi|focus-foreign|focus-extra)
+    (
+      line='tiler-macos tile native-window-write pid=42 wid=7 kind=focus-slps outcome=called'
+      focus='{"outcome":"completed","synthetic":false,"pid":42,"wid":7,"dispatch":{"pid":42,"wid":7},"agreement":{"workspace_bundle":"io.github.omnitiler.live-fixture","workspace_pid":42,"ax_pid":42,"ax_wid":7,"cg_wid_owned":true}}'
+      printf '%s\n' "$line" >"$err"
+      if [[ $MOCK_SCENARIO == focus-multi ]]; then
+        printf '{"outcome":"completed","chords":[{"arm":"rapid-numbered","focus":{"wid":7,"report":%s}}]}\n' "$focus" >"$out"
+        exit
+      fi
+      if [[ $MOCK_SCENARIO == focus-foreign ]]; then
+        printf '%s\n' "${line/wid=7/wid=8}" >>"$err"
+      else
+        printf '%s\n' "$line" >>"$err"
+      fi
+      if [[ $MOCK_SCENARIO == focus-extra ]]; then
+        printf 'native focus readback unavailable\n' >>"$err"
+      fi
+      printf '{"outcome":"completed","chords":[{"arm":"rapid-right-once","focus":{"wid":7,"report":%s},"foreground_calibration":{"focus_report":%s}}]}\n' \
+        "$focus" "$focus" >"$out"
+    ) &
+    ;;
   stall)
     # Never stable, never complete: a tick every 0.4s defeats the ~1s
     # stability window until the wrapper deadline fires. Bounded (13 ticks)
@@ -194,6 +215,24 @@ grep -q "no terminal completion within 3s" "$WORK/timeout-err.txt" \
   && ok "timeout partial prompt exactly once" || bad "timeout prompt count"
 [[ "$(grep -c '^still waiting [0-9]*$' "$WORK/timeout-err.txt" || true)" -ge 3 ]] \
   && ok "timeout ticks streamed live" || bad "timeout ticks missing"
+
+# 7. Only the exact, proved controller writes are non-ambiguous.
+for scenario in focus-ok focus-multi focus-foreign focus-extra; do
+  arm=rapid-right-once
+  [[ $scenario == focus-multi ]] && arm=rapid-numbered
+  MOCK_SCENARIO=$scenario bash "$WRAP" --timeout 10 -- fixture-leg --chord "$arm" \
+    >"$WORK/$scenario-out.txt" 2>"$WORK/$scenario-err.txt"
+  code=$?
+  if [[ $scenario == focus-ok ]]; then
+    [[ $code -eq 0 ]] && ok "owned focus audit accepted" || bad "owned focus audit exit $code"
+    [[ "$(grep -c 'pid=42 wid=7 kind=focus-slps outcome=called' "$WORK/$scenario-err.txt")" -eq 2 ]] \
+      && ok "both owned audit records retained" || bad "owned audit records lost"
+  elif [[ $scenario == focus-multi ]]; then
+    [[ $code -eq 0 ]] && ok "single owned focus audit accepted" || bad "single owned focus audit exit $code"
+  else
+    [[ $code -eq 1 ]] && ok "$scenario remains ambiguous" || bad "$scenario exit $code"
+  fi
+done
 
 echo "---"
 echo "pass=$PASS fail=$FAIL"

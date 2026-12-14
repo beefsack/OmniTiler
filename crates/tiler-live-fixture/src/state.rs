@@ -228,6 +228,8 @@ pub struct Server {
     subscribers: HashMap<u64, (Sender<String>, Vec<String>, u64)>,
     next_subscriber: u64,
     shutting_down: bool,
+    /// Opt-in macOS mode for at most one ordinary all-Desktops window.
+    all_desktops: bool,
 }
 
 impl Server {
@@ -240,7 +242,25 @@ impl Server {
             subscribers: HashMap::new(),
             next_subscriber: 1,
             shutting_down: false,
+            all_desktops: false,
         }
+    }
+
+    /// Set the single-window mode before serving requests.
+    pub fn set_all_desktops(&mut self, enabled: bool) {
+        self.all_desktops = enabled;
+    }
+
+    fn check_mode(&self, mode: Option<WindowMode>) -> Result<(), &'static str> {
+        if self.all_desktops
+            && matches!(
+                mode,
+                Some(WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen)
+            )
+        {
+            return Err("all-desktops mode does not support fullscreen windows");
+        }
+        Ok(())
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -316,6 +336,9 @@ impl Server {
     ) -> Reply {
         if let Err(message) = self.check_nonce(req) {
             return Reply::fail(&req.request_id, message);
+        }
+        if self.shutting_down {
+            return Reply::fail(&req.request_id, "fixture is shutting down");
         }
         match &req.op {
             Op::Spawn { windows } => {
@@ -474,6 +497,12 @@ impl Server {
         if let Err(message) = validate_fields(&spec.fields) {
             return fail(message);
         }
+        if self.all_desktops && !self.windows.is_empty() {
+            return fail("all-desktops mode allows at most one window at a time".to_string());
+        }
+        if let Err(message) = self.check_mode(spec.fields.mode) {
+            return fail(message.to_owned());
+        }
         let title = self.title_for_suffix(&spec.id, title_suffix(&spec.fields));
         match host.create(&spec.id, &title, &spec.fields) {
             Ok(mut created) => {
@@ -539,8 +568,12 @@ impl Server {
                 };
             }
         };
-        // Reject merged hint contradictions before touching the host.
-        if let Err(message) = crate::protocol::validate_merged_hints(&existing, patch) {
+        // Reject fullscreen and merged hint contradictions before touching the host.
+        if let Err(message) = self
+            .check_mode(patch.mode)
+            .map_err(str::to_owned)
+            .and_then(|()| crate::protocol::validate_merged_hints(&existing, patch))
+        {
             return WindowResult {
                 id: id.to_string(),
                 ok: false,
@@ -1648,6 +1681,156 @@ mod tests {
                 .contains("already in use")
         );
         assert!(windows[1]["ok"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn all_desktops_admits_one_window_including_batches_then_close_frees_the_slot() {
+        // Default unchanged: without the opt-in, one spawn request admits
+        // every window it carries.
+        {
+            let (mut server, mut host) = server();
+            let out = server.handle_line(
+                &mut host,
+                r#"{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{"id":"a"},{"id":"b"}]}"#,
+                1,
+                None,
+            );
+            assert!(reply_of(&out)["ok"].as_bool().unwrap());
+            assert_eq!(server.window_count(), 2);
+        }
+
+        let (mut server, mut host) = server();
+        server.set_all_desktops(true);
+        // One spawn request carrying two windows: the first is admitted,
+        // the second is refused per-window and never reaches the host.
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{"id":"a"},{"id":"b"}]}"#,
+            1,
+            None,
+        );
+        let reply = reply_of(&out);
+        assert_eq!(reply["ok"], false);
+        let windows = reply["result"]["windows"].as_array().unwrap();
+        assert!(windows[0]["ok"].as_bool().unwrap());
+        assert!(
+            windows[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("at most one window")
+        );
+        assert_eq!(server.window_count(), 1);
+        assert!(host.live.contains("a") && !host.live.contains("b"));
+
+        // A spawn inside a batch is refused the same way while the single
+        // slot is taken.
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"batch","items":[{"op":"spawn","windows":[{"id":"c"}]}]}"#,
+            1,
+            None,
+        );
+        let reply = reply_of(&out);
+        assert_eq!(reply["ok"], false);
+        assert!(
+            reply["result"]["items"][0]["windows"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("at most one window")
+        );
+        assert!(!host.live.contains("c"));
+
+        // Closing the one window frees the slot for the next spawn.
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"close","ids":["a"]}"#,
+            1,
+            None,
+        );
+        assert!(reply_of(&out)["ok"].as_bool().unwrap());
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{"id":"c"}]}"#,
+            1,
+            None,
+        );
+        assert!(reply_of(&out)["ok"].as_bool().unwrap());
+        assert_eq!(server.window_count(), 1);
+        assert!(host.live.contains("c"));
+    }
+
+    #[test]
+    fn all_desktops_slot_frees_when_the_host_reports_the_window_closed() {
+        let (mut server, mut host) = server();
+        server.set_all_desktops(true);
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{"id":"a"}]}"#,
+            1,
+            None,
+        );
+        assert!(reply_of(&out)["ok"].as_bool().unwrap());
+        // Host-originated teardown (the live backend destroys the native
+        // window, then reports the close) frees the slot, exactly like an
+        // explicit close.
+        server.note_host_event("a", HostEvent::ClosedByUser);
+        assert_eq!(server.window_count(), 0);
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{"id":"b"}]}"#,
+            1,
+            None,
+        );
+        assert!(reply_of(&out)["ok"].as_bool().unwrap());
+        assert_eq!(server.window_count(), 1);
+    }
+
+    #[test]
+    fn all_desktops_refuses_fullscreen_without_spawning_or_mutating_a_window() {
+        let (mut server, mut host) = server();
+        server.set_all_desktops(true);
+        for mode in ["borderless_fullscreen", "exclusive_fullscreen"] {
+            let request = format!(
+                r#"{{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{{"id":"fs","mode":"{mode}"}}]}}"#
+            );
+            let out = server.handle_line(&mut host, &request, 1, None);
+            let reply = reply_of(&out);
+            assert_eq!(reply["ok"], false, "mode {mode}");
+            assert!(
+                reply["result"]["windows"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fullscreen"),
+                "mode {mode}"
+            );
+        }
+        // The refused spawns created nothing and consumed nothing.
+        assert_eq!(server.window_count(), 0);
+        assert!(host.live.is_empty());
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":[{"id":"a"}]}"#,
+            1,
+            None,
+        );
+        assert!(reply_of(&out)["ok"].as_bool().unwrap());
+
+        for mode in ["borderless_fullscreen", "exclusive_fullscreen"] {
+            let request = format!(
+                r#"{{"v":1,"request_id":"r","nonce":"secret","op":"set","ids":["a"],"patch":{{"mode":"{mode}"}}}}"#
+            );
+            let out = server.handle_line(&mut host, &request, 1, None);
+            let reply = reply_of(&out);
+            assert_eq!(reply["ok"], false, "mode {mode}");
+            assert!(
+                reply["result"]["windows"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fullscreen"),
+                "mode {mode}"
+            );
+        }
+        assert!(host.applied.is_empty());
     }
 
     #[test]

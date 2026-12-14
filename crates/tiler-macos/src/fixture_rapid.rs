@@ -3,10 +3,22 @@
 //! Guarded rapid workspace-selection sequences for `fixture-leg`.
 //!
 //! Five controller-created Desktops are staged on display row 0 under a
-//! cursor pin (tap selects resolve implicit output cursor-first; the
-//! leg fences the pointer unchanged, the arm rechecks it immediately
-//! before dispatch, and nothing moves it or writes settings — pointer
-//! proof is leg-teardown evidence). Staging reuses the shared post-only
+//! pin captured at staging (exact cursor point/display plus every
+//! display row; tap selects resolve implicit output cursor-first).
+//! The pin is re-read fresh before every rapid down and refuses on any
+//! drift — current outside the staged owned SIDs, cursor/row/display
+//! drift, or another display row changed — while never conditioning an
+//! emergency key-up (it runs only before a post call, never while a key
+//! is held; pointer proof at teardown remains leg evidence). Only rapid
+//! arms launch the signed fixture with `--all-desktops` (wired in
+//! `fixture_leg`); the exact window's multi-membership/non-singleton
+//! coverage of the five owned SIDs is qualified by native reads before
+//! any reliance, and membership is never foreground evidence. The
+//! `rapid-right-once` calibration additionally qualifies native
+//! foreground on every owned Desktop through guarded `space_goto`
+//! probes before product launch (one focus, no refocus between probes),
+//! returning to owned position 1 so fresh product Previous history is
+//! unchanged. Staging reuses the shared post-only
 //! establishment (proved return route, fresh occupancy): its append is
 //! ring SID 1, four more appends follow, all registered for teardown.
 //! Actual appended ordinals are bound, never literal user Desktops.
@@ -17,7 +29,20 @@
 //! (`stimulus-not-established`: no unique first issue/arrival or missed
 //! ack window) from established-stimulus deviations (`mismatch`: missing
 //! or early converging issue, stale or wasted dispatch, or wrong
-//! target/output/final). Intermediate resolved
+//! target/output/final). A timing refusal can return before checking
+//! convergence. Audit the complete trace and independent final row/current
+//! separately before using a late run as convergence evidence.
+//!
+//! In signed evidence, numbered (three runs) and Right ×3 (one) reached the
+//! exact final Desktop with zero intermediate, stale, or wasted dispatches,
+//! but neither established the issued-before-arrival schedule. Late Previous
+//! stayed at position 2 rather than returning to 1; the burst arms were not
+//! run. The first numbered follow-up's final proof included a 21 ms
+//! `AXWindows` read, and removing that cost alone would still have left it
+//! late. Do not weaken live proof or treat late convergence as coalescing
+//! evidence. See the live macOS testing guide for the measurement limits.
+//!
+//! Intermediate resolved
 //! targets are simulation inference (the producer emits no target on
 //! `issue`); first/converging targets are genuine records. Delayed
 //! effects after the settled span remain an explicit limitation — the
@@ -45,7 +70,184 @@ pub(crate) enum RapidKind {
 #[cfg(target_os = "macos")]
 const BLOCKED_UNISSUED: &str = "unissued variants are not strictly controllable: no park/release primitive holds a press in core before its native issue";
 #[cfg(target_os = "macos")]
-const BLOCKED_CROSS_DISPLAY: &str = "cross-display interleave needs a second display ring under Displays-have-separate-Spaces (never written here) plus per-display focus, which single-focus back-to-back posting cannot address strictly";
+const BLOCKED_CROSS_DISPLAY: &str = "cross-display interleave needs supported independent routing plus a deterministic rendezvous (per-display focus/ordering); this arm covers one owned row with every other display row pinned unchanged when present, and interleave remains not run";
+
+/// One captured display row: its in-row managed-display identifier,
+/// exact Space list, and current SID. Rows are compared ordered; the
+/// staged row is additionally rejoined by UUID (see
+/// [`pin_down_verdict`]) so a stale row index can never attribute the
+/// staged current to the wrong display.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RapidPinRow {
+    pub(crate) identifier: Option<String>,
+    pub(crate) spaces: Vec<u64>,
+    pub(crate) current: u64,
+}
+
+/// Fresh pin captured at staging: the exact cursor point, the staged
+/// display's managed UUID, and every display row (staged plus
+/// inactive/other rows) in order. A rapid down is refused when any
+/// part drifts (see [`pin_down_verdict`]); the pin runs inside the
+/// driver's down commit path (after the blocking full/selected reads,
+/// before final foreground sampling and before the down post), never
+/// on the up path, so the driver's unconditional emergency key-up
+/// stays unconditioned on it.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RapidPin {
+    pub(crate) cursor: (f64, f64),
+    /// Managed-display UUID of the staged display (row binding).
+    pub(crate) staged_uuid: String,
+    /// Row index at capture (evidence/`space_goto` display only; fresh
+    /// verdicts rejoin by UUID, never by this index).
+    pub(crate) staged_row: usize,
+    /// Every display row at capture, in order.
+    pub(crate) rows: Vec<RapidPinRow>,
+    /// The five staged owned SIDs, in ring order.
+    pub(crate) owned: Vec<u64>,
+}
+
+/// One fresh read of the pin's live counterparts: the exact cursor
+/// point plus every display row from a single `sls_display_rows` read.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PinSnapshot {
+    pub(crate) cursor: (f64, f64),
+    pub(crate) rows: Vec<RapidPinRow>,
+}
+
+/// Which staged-current values a rapid down may start from: the exact
+/// sequence start (position 1, the simulated empty-history origin) for
+/// the first down, or any staged owned SID for follow-ups (the native
+/// switch may or may not have landed inside the owned ring yet).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinCurrentRule {
+    Exact(u64),
+    InOwned,
+}
+
+/// Refuse a rapid down when the fresh pin read drifted: cursor point
+/// changed, the ordered display rows/identifiers reconfigured, the
+/// staged row (rejoined by managed UUID, never by capture index)
+/// changed, any other display row changed (spaces or current), or the
+/// staged current violates `rule`. Pure; unit-tested.
+#[cfg(target_os = "macos")]
+pub(crate) fn pin_down_verdict(
+    pin: &RapidPin,
+    fresh: &PinSnapshot,
+    rule: PinCurrentRule,
+) -> Result<(), String> {
+    if pin.owned.is_empty() || pin.owned.contains(&0) || pin.staged_row >= pin.rows.len() {
+        return Err("rapid pin: captured pin is malformed (empty/zero owned scope or staged row out of range); refusing".to_owned());
+    }
+    if !fresh.cursor.0.is_finite() || !fresh.cursor.1.is_finite() || fresh.cursor != pin.cursor {
+        return Err(format!(
+            "rapid pin: cursor drifted from {:?} to {:?}; refusing rapid down (never moved here)",
+            pin.cursor, fresh.cursor
+        ));
+    }
+    rows_unchanged_verdict(pin, &fresh.rows, rule)
+}
+
+#[cfg(target_os = "macos")]
+fn pin_rows_as_sls(rows: &[RapidPinRow]) -> Vec<crate::ffi::SlsDisplayRow> {
+    rows.iter()
+        .map(|row| crate::ffi::SlsDisplayRow {
+            identifier: row.identifier.clone(),
+            spaces: row.spaces.clone(),
+            current: Some(row.current),
+        })
+        .collect()
+}
+
+/// Row half of the pin, from the one fresh `sls_display_rows` read:
+/// same display count and ordered identifiers, the staged row rejoined
+/// by managed UUID with spaces exact, every other row (spaces and
+/// current) exact, and the staged current per `rule`.
+#[cfg(target_os = "macos")]
+fn rows_unchanged_verdict(
+    pin: &RapidPin,
+    fresh_rows: &[RapidPinRow],
+    rule: PinCurrentRule,
+) -> Result<(), String> {
+    if fresh_rows.len() != pin.rows.len() {
+        return Err(format!(
+            "rapid pin: display row count changed ({} captured, {} fresh); refusing",
+            pin.rows.len(),
+            fresh_rows.len()
+        ));
+    }
+    let fresh_ids: Vec<Option<&str>> = fresh_rows
+        .iter()
+        .map(|row| row.identifier.as_deref())
+        .collect();
+    let pin_ids: Vec<Option<&str>> = pin
+        .rows
+        .iter()
+        .map(|row| row.identifier.as_deref())
+        .collect();
+    if fresh_ids != pin_ids {
+        return Err(format!(
+            "rapid pin: ordered display identifiers changed (topology reconfigured; captured {pin_ids:?}, fresh {fresh_ids:?}); refusing"
+        ));
+    }
+    let staged_index =
+        crate::topology::unique_row_for_display(&pin_rows_as_sls(fresh_rows), &pin.staged_uuid)
+            .map_err(|e| format!("rapid pin: staged row rejoin refused ({e}); refusing"))?;
+    let pin_staged = pin
+        .rows
+        .iter()
+        .find(|row| row.identifier.as_deref() == Some(pin.staged_uuid.as_str()))
+        .ok_or_else(|| {
+            "rapid pin: captured pin has no row for the staged UUID; refusing".to_owned()
+        })?;
+    let fresh_staged = &fresh_rows[staged_index];
+    if fresh_staged.spaces != pin_staged.spaces {
+        return Err(format!(
+            "rapid pin: staged row changed (captured {:?}, fresh {:?}); refusing",
+            pin_staged.spaces, fresh_staged.spaces
+        ));
+    }
+    for (index, (fresh_row, pin_row)) in fresh_rows.iter().zip(pin.rows.iter()).enumerate() {
+        if index != staged_index && fresh_row != pin_row {
+            return Err(format!(
+                "rapid pin: another display row changed (row {index} captured {:?}/current {}, fresh {:?}/current {}); refusing",
+                pin_row.spaces, pin_row.current, fresh_row.spaces, fresh_row.current
+            ));
+        }
+    }
+    let staged_current = fresh_staged.current;
+    match rule {
+        PinCurrentRule::Exact(want) if staged_current == want => Ok(()),
+        PinCurrentRule::Exact(want) => Err(format!(
+            "rapid pin: staged current {staged_current} is not the sequence-start SID {want}; refusing rapid down"
+        )),
+        PinCurrentRule::InOwned if pin.owned.contains(&staged_current) => Ok(()),
+        PinCurrentRule::InOwned => Err(format!(
+            "rapid pin: staged current {staged_current} is outside the staged owned SIDs {:?}; refusing rapid down",
+            pin.owned
+        )),
+    }
+}
+
+/// Final-readback half of the pin: staged spaces exact with the exact
+/// expected final current, and every other display row still exact.
+/// Cursor state is deliberately not judged here (pointer proof remains
+/// leg-teardown evidence). Pure; unit-tested.
+#[cfg(target_os = "macos")]
+pub(crate) fn final_rows_verdict(
+    pin: &RapidPin,
+    fresh_rows: &[RapidPinRow],
+    expected_final_sid: u64,
+) -> Result<(), String> {
+    if pin.staged_row >= pin.rows.len() {
+        return Err("rapid pin: captured pin staged row out of range; refusing".to_owned());
+    }
+    rows_unchanged_verdict(pin, fresh_rows, PinCurrentRule::Exact(expected_final_sid))
+        .map_err(|e| format!("rapid final pin: {e}"))
+}
 
 impl RapidKind {
     pub(crate) fn from_chord(chord: &str) -> Option<Self> {
@@ -58,6 +260,15 @@ impl RapidKind {
             "rapid-burst13-first4" => Self::Burst13First4,
             _ => return None,
         })
+    }
+    pub(crate) fn modifier(self) -> crate::config::ProbeModifier {
+        use crate::config::ProbeModifier;
+        match self {
+            Self::RightOnce | Self::RightX3 => ProbeModifier::Ctrl,
+            Self::Numbered | Self::PreviousIssued | Self::Burst13First5 | Self::Burst13First4 => {
+                ProbeModifier::Meta
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     pub(crate) fn arm(self) -> &'static str {
@@ -540,6 +751,13 @@ mod live {
     use crate::space_probe::NativeSpaces;
 
     const ISSUE_WAIT_MS: u64 = 10_000;
+    /// First-issue observation poll interval. The prior proof's
+    /// issue→arrival window was ~56 ms; a 25 ms poll could consume
+    /// nearly half of it before follow-ups post, destroying the rapid
+    /// stimulus. 5 ms keeps observation loss under a tenth of that
+    /// window. Same deadline, same oracle — only the sampling cadence
+    /// tightens.
+    const FIRST_ISSUE_POLL_MS: u64 = 5;
     const SETTLE_WAIT_MS: u64 = 20_000;
 
     pub(crate) struct RapidSetup {
@@ -549,11 +767,15 @@ mod live {
         starting_sid: u64,
         staged_cg_id: u32,
         staged_uuid: String,
+        staged_row: usize,
         expected_out: String,
         pinned_row: Vec<u64>,
+        pin: RapidPin,
         first_evidence: PostOnlyOwnedSpace,
         chords: Vec<String>,
         expected_final_sid: u64,
+        membership: Option<Value>,
+        calibration: Option<Value>,
     }
 
     impl RapidSetup {
@@ -568,6 +790,52 @@ mod live {
         }
         pub(crate) fn first_evidence(&self) -> PostOnlyOwnedSpace {
             self.first_evidence.clone()
+        }
+        pub(crate) fn is_right_once(&self) -> bool {
+            self.kind == RapidKind::RightOnce
+        }
+        /// Record the latest qualified exact-WID membership read (the leg
+        /// calls this only after the covering poll succeeds; the mode is
+        /// recomputed from the same pure verdict, never assumed).
+        pub(crate) fn note_membership(&mut self, wid: u32, observed: &[u64]) {
+            let (mode, qualification) = match crate::fixture_owned_space::membership_cover(
+                observed, &self.sids,
+            ) {
+                Ok(cover) => (
+                    cover.token(),
+                    if cover == crate::fixture_owned_space::MembershipCover::UnhomedUnknownHome {
+                        "unhomed (unknown home): no singleton; this read alone proves no coverage — coverage is proven independently by calibration foreground probes"
+                    } else {
+                        "explicit membership names every owned SID"
+                    },
+                ),
+                Err(_) => (
+                    "unqualified",
+                    "membership did not qualify; refusing reliance",
+                ),
+            };
+            self.membership = Some(json!({
+                "wid": wid, "spaces": observed, "mode": mode,
+                "qualification": qualification,
+            }));
+        }
+        fn membership_evidence(&self) -> Value {
+            self.membership.clone().unwrap_or(Value::Null)
+        }
+        pub(crate) fn attach_calibration(&mut self, report: Value) {
+            self.calibration = Some(report);
+        }
+        fn calibration_evidence(&self) -> Value {
+            self.calibration.clone().unwrap_or(Value::Null)
+        }
+        fn pin_evidence(&self) -> Value {
+            json!({
+                "cursor": self.pin.cursor, "staged_uuid": self.pin.staged_uuid,
+                "staged_row_at_capture": self.pin.staged_row, "owned_sids": self.pin.owned,
+                "rows": self.pin.rows.iter().map(|row| json!({"identifier": row.identifier, "spaces": row.spaces, "current": row.current})).collect::<Vec<_>>(),
+                "checked_before_each_down": "inside the driver down commit path, after blocking full/selected reads and before final foreground sampling; one sls_display_rows read per check, staged row rejoined by UUID",
+                "emergency_key_up": "unconditioned: the pin never runs on the up path or while a key is held; the driver bypass release never consults it",
+            })
         }
         fn evidence(&self) -> Value {
             json!({"created_sids": self.sids, "ordinals": self.ordinals,
@@ -679,6 +947,50 @@ mod live {
         if after != expected_row || current != first_sid {
             return Err((1, json!({"stage": "rapid-stage", "error": format!("row/current mismatch after staging (row {after:?}, current {current})"), "first_append": first_evidence.evidence()}).to_string()));
         }
+        // Capture the fresh pin over every display row (staged row plus
+        // inactive/other rows) from one `sls_display_rows` read,
+        // independently of the row-0 snapshot read above: the staged
+        // row is rejoined by managed UUID and must read back exact
+        // here too, and every other row is pinned as captured now.
+        let capture_rows = crate::ffi::sls_display_rows().map_err(|e| {
+            (
+                1,
+                format!("fixture-leg rapid: pin display rows unreadable ({e})"),
+            )
+        })?;
+        let pin_rows = pin_rows_from_sls(&capture_rows).map_err(|e| {
+            (
+                1,
+                json!({"stage": "rapid-stage", "error": e, "first_append": first_evidence.evidence()}).to_string(),
+            )
+        })?;
+        let staged_row = staged.row;
+        let rejoined = crate::topology::unique_row_for_display(&capture_rows, &staged.uuid)
+            .map_err(|e| {
+                (
+                    1,
+                    json!({"stage": "rapid-stage", "error": format!("pin capture staged-row rejoin refused ({e})"), "first_append": first_evidence.evidence()}).to_string(),
+                )
+            })?;
+        if rejoined != staged_row {
+            return Err((1, json!({"stage": "rapid-stage", "error": format!("pin capture UUID rejoin {rejoined} disagrees with staged row {staged_row}; refusing"), "first_append": first_evidence.evidence()}).to_string()));
+        }
+        match pin_rows.get(staged_row) {
+            Some(row) if row.spaces == expected_row && row.current == first_sid => {}
+            other => {
+                return Err((1, json!({"stage": "rapid-stage", "error": format!("pin capture mismatch for staged row {staged_row} (other {other:?})"), "first_append": first_evidence.evidence()}).to_string()));
+            }
+        }
+        if pin_rows.len() != targets.len() {
+            return Err((1, json!({"stage": "rapid-stage", "error": format!("pin capture holds {} rows for {} joined displays; refusing", pin_rows.len(), targets.len()), "first_append": first_evidence.evidence()}).to_string()));
+        }
+        let pin = RapidPin {
+            cursor: pointer,
+            staged_uuid: staged.uuid.clone(),
+            staged_row,
+            rows: pin_rows,
+            owned: sids.clone(),
+        };
         let chords = actual_chords(kind, base).map_err(|e| (1, e))?;
         Ok(RapidSetup {
             expected_final_sid: sids[kind.expected_final_abstract() - 1],
@@ -688,10 +1000,14 @@ mod live {
             starting_sid,
             staged_cg_id: staged.cg_id,
             staged_uuid: staged.uuid.clone(),
+            staged_row,
             expected_out: crate::topology::output_key(staged.cg_id),
             pinned_row: after,
+            pin,
             first_evidence,
             chords,
+            membership: None,
+            calibration: None,
         })
     }
 
@@ -731,7 +1047,7 @@ mod live {
                     ),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(FIRST_ISSUE_POLL_MS));
         }
     }
 
@@ -804,9 +1120,204 @@ mod live {
         Some((row.current, row.spaces.clone()))
     }
 
-    /// Focus once, readiness + cursor recheck, first post, one exact
-    /// issue wait, back-to-back follow-ups, stability-sampled settle
-    /// (diagnostic only), classify. Refusals stop without retry.
+    /// Convert one `sls_display_rows` read into pin rows. A row whose
+    /// current is unknown refuses the whole read: the pin never guesses
+    /// a current.
+    fn pin_rows_from_sls(rows: &[crate::ffi::SlsDisplayRow]) -> Result<Vec<RapidPinRow>, String> {
+        rows.iter()
+            .map(|row| {
+                let current = row.current.ok_or_else(|| {
+                    "rapid pin: display row current unknown; refusing pin read".to_owned()
+                })?;
+                Ok(RapidPinRow {
+                    identifier: row.identifier.clone(),
+                    spaces: row.spaces.clone(),
+                    current,
+                })
+            })
+            .collect()
+    }
+
+    /// Every display row from one fresh `sls_display_rows` read (the
+    /// independent counterpart of the captured pin; no second topology
+    /// read).
+    fn fresh_pin_rows() -> Result<Vec<RapidPinRow>, String> {
+        let rows = crate::ffi::sls_display_rows()
+            .map_err(|e| format!("fresh display rows unreadable ({e})"))?;
+        pin_rows_from_sls(&rows)
+    }
+
+    /// One fresh pin read: exact cursor point plus every display row
+    /// from a single `sls_display_rows` read.
+    fn fresh_pin_snapshot() -> Result<PinSnapshot, String> {
+        let cursor = crate::synth::cursor_position()
+            .ok_or_else(|| "cursor position unreadable".to_owned())?;
+        Ok(PinSnapshot {
+            cursor,
+            rows: fresh_pin_rows()?,
+        })
+    }
+
+    /// Fresh pin check for calibration and the driver's down commit.
+    fn require_pin(pin: &RapidPin, rule: PinCurrentRule) -> Result<(), String> {
+        let fresh = fresh_pin_snapshot()?;
+        pin_down_verdict(pin, &fresh, rule)
+    }
+
+    /// `rapid-right-once` calibration, before any product launch: focus
+    /// the exact all-desktops window once, then on every owned Desktop
+    /// (reached by the existing guarded `space_goto`) prove native
+    /// foreground without refocusing — full/selected/frontmost-commit
+    /// via the driver, an onscreen CG read for the exact `(pid, wid)`,
+    /// and the covering membership read for that same WID recorded as
+    /// evidence only (never as foreground). Returns to owned position
+    /// 1 by `space_goto` and re-reads the pin there, so the fresh
+    /// product launch that follows starts with unchanged Previous
+    /// history (controller gotos are not product selects). Every wait
+    /// is bounded by the reused primitives (focus agreement, goto
+    /// budget, pin reads); nothing here polls or retries a proof.
+    pub(crate) fn calibrate_right_once(
+        leg: &mut LiveLeg<LiveLegTransport>,
+        driver: &FixtureDriver<'_, LiveTransport>,
+        setup: &RapidSetup,
+        joined: &[(String, u32)],
+        fixture_pid: u32,
+    ) -> Result<Value, (i32, String)> {
+        let refuse = |error: String| {
+            (
+                1,
+                json!({"arm": setup.kind.arm(), "stage": "rapid-right-once-calibration", "error": error})
+                    .to_string(),
+            )
+        };
+        if !setup.is_right_once() {
+            return Err(refuse(
+                "calibration runs only for rapid-right-once; refusing".to_owned(),
+            ));
+        }
+        if joined.len() != 1 {
+            return Err(refuse(format!(
+                "calibration joins exactly one owned window, got {}",
+                joined.len()
+            )));
+        }
+        let (caller, wid) = &joined[0];
+        let first_sid = setup.sids[0];
+        require_pin(&setup.pin, PinCurrentRule::Exact(first_sid)).map_err(|e| {
+            refuse(format!(
+                "calibration start pin refused before focus ({e}); refusing"
+            ))
+        })?;
+        let focus_report: Value = {
+            let raw = driver
+                .focus(caller, *wid)
+                .map_err(|e| refuse(format!("calibration focus refused ({})", e.1)))?;
+            serde_json::from_str(&raw).unwrap_or(Value::Null)
+        };
+        settle_hold(FOCUS_SETTLE_MS).map_err(|e| refuse(e.1))?;
+        let mut probes = Vec::new();
+        for (index, sid) in setup.sids.iter().copied().enumerate() {
+            let route = if index == 0 {
+                "already-current"
+            } else {
+                let mc = leg
+                    .transport_mut()
+                    .space_goto(setup.staged_row, sid)
+                    .map_err(|e| {
+                        refuse(format!(
+                            "guarded space_goto to owned Desktop {} (SID {sid}) refused ({e})",
+                            index + 1
+                        ))
+                    })?;
+                if let Some(shortfall) = mc.shortfall_text("right-once calibration goto") {
+                    return Err(refuse(shortfall));
+                }
+                "space_goto"
+            };
+            require_pin(&setup.pin, PinCurrentRule::Exact(sid)).map_err(|e| {
+                refuse(format!(
+                    "pin refused on owned Desktop {} (SID {sid}) by {route} ({e})",
+                    index + 1
+                ))
+            })?;
+            let observed = crate::ffi::sls_spaces_for_window(*wid).map_err(|e| {
+                refuse(format!(
+                    "membership unreadable on owned Desktop {} (SID {sid}) ({e})",
+                    index + 1
+                ))
+            })?;
+            let cover = crate::fixture_owned_space::membership_cover(&observed, &setup.sids)
+                .map_err(|e| {
+                    refuse(format!(
+                        "membership does not cover the owned SIDs on owned Desktop {} (SID {sid}) ({e})",
+                        index + 1
+                    ))
+                })?;
+            let cg = crate::ffi::cg_window_list_basic().map_err(|e| {
+                refuse(format!(
+                    "CG inventory unreadable on owned Desktop {} (SID {sid}) ({e})",
+                    index + 1
+                ))
+            })?;
+            let entry = cg.iter().find(|window| window.wid == *wid);
+            match entry {
+                Some(entry) if entry.pid == fixture_pid && entry.onscreen => {}
+                other => {
+                    return Err(refuse(format!(
+                        "exact window is not the onscreen CG window of fixture pid {fixture_pid} on owned Desktop {} (SID {sid}) (observed {})",
+                        index + 1,
+                        match other {
+                            Some(entry) => format!("pid {} onscreen {}", entry.pid, entry.onscreen),
+                            None => "absent".to_owned(),
+                        }
+                    )));
+                }
+            }
+            let qualified = driver.qualify_foreground(caller, *wid).map_err(|e| {
+                refuse(format!(
+                    "native foreground not qualified on owned Desktop {} (SID {sid}) without refocus ({})",
+                    index + 1,
+                    e.1
+                ))
+            })?;
+            probes.push(json!({
+                "ordinal": index + 1, "sid": sid, "route": route,
+                "membership": {"spaces": observed, "mode": cover.token()},
+                "onscreen": true,
+                "foreground": serde_json::from_str::<Value>(&qualified).unwrap_or(Value::Null),
+            }));
+        }
+        let mc = leg
+            .transport_mut()
+            .space_goto(setup.staged_row, first_sid)
+            .map_err(|e| {
+                refuse(format!(
+                    "guarded space_goto return to owned position 1 (SID {first_sid}) refused ({e})"
+                ))
+            })?;
+        if let Some(shortfall) = mc.shortfall_text("right-once calibration return") {
+            return Err(refuse(shortfall));
+        }
+        require_pin(&setup.pin, PinCurrentRule::Exact(first_sid)).map_err(|e| {
+            refuse(format!(
+                "pin refused after return to owned position 1 ({e}); refusing before product launch"
+            ))
+        })?;
+        Ok(json!({
+            "arm": setup.kind.arm(), "focus_count": 1, "focus_report": focus_report,
+            "probes": probes, "returned_to_position_1_sid": first_sid,
+            "previous_history": "fresh product launch follows this return; controller space_goto visits are not product selects and do not enter product Previous history",
+            "note": "foreground qualified on every owned Desktop with no refocus between probes; membership recorded per Desktop but never used as foreground evidence; probes are single-shot (no retry, no poll)",
+        }))
+    }
+
+    /// Focus once, readiness, first post, one exact issue wait,
+    /// back-to-back follow-ups, stability-sampled settle (diagnostic
+    /// only, deadline-bound on every path), classify. Refusals stop
+    /// without retry. The fresh pin runs inside the driver's down
+    /// commit path — after blocking full/selected reads, before final
+    /// foreground sampling and before the down post, never on the up
+    /// path — so it never conditions the emergency key-up.
     pub(crate) fn run(
         leg: &mut LiveLeg<LiveLegTransport>,
         driver: &FixtureDriver<'_, LiveTransport>,
@@ -826,10 +1337,10 @@ mod live {
             )));
         }
         let (caller, wid) = &joined[0];
-        let (mut focus_report, mut ready, mut posted, mut post_errors, mut failure) = (
+        let (mut focus_report, mut ready, mut posts, mut post_errors, mut failure) = (
             None::<Value>,
             None::<Value>,
-            0usize,
+            Vec::with_capacity(setup.chords.len()),
             Vec::<String>::new(),
             None::<(i32, String)>,
         );
@@ -856,19 +1367,8 @@ mod live {
                     break 'drive;
                 }
             };
-            let pointer = crate::synth::cursor_position().unwrap_or((f64::NAN, f64::NAN));
-            let screens = crate::ffi::ns_display_snapshot().unwrap_or_default();
-            if cursor_display_id(pointer, &crate::topology::join_displays(&screens))
-                != Some(setup.staged_cg_id)
-            {
-                failure = Some(refuse(
-                    "cursor left staged display before dispatch; refusing (never moved here)"
-                        .to_owned(),
-                ));
-                break 'drive;
-            }
             let post_at = |index: usize,
-                           posted: &mut usize,
+                           posts: &mut Vec<crate::fixture_post::FixturePostReport>,
                            errors: &mut Vec<String>|
              -> Result<(), (i32, String)> {
                 if check_interrupted().is_err() {
@@ -877,9 +1377,18 @@ mod live {
                         "fixture-leg rapid: interrupted before a post; restoring".to_owned(),
                     ));
                 }
-                match driver.post(caller, *wid, &setup.chords[index], modifier) {
-                    Ok(_) => {
-                        *posted += 1;
+                // Follow-up presses may run on either side of the first
+                // arrival, but never outside the owned Desktop ring.
+                let rule = if index == 0 {
+                    PinCurrentRule::Exact(setup.sids[0])
+                } else {
+                    PinCurrentRule::InOwned
+                };
+                match driver.post_pinned(caller, *wid, &setup.chords[index], modifier, &|| {
+                    require_pin(&setup.pin, rule)
+                }) {
+                    Ok(report) => {
+                        posts.push(report);
                         Ok(())
                     }
                     Err(e) => {
@@ -888,7 +1397,7 @@ mod live {
                     }
                 }
             };
-            if let Err(e) = post_at(0, &mut posted, &mut post_errors) {
+            if let Err(e) = post_at(0, &mut posts, &mut post_errors) {
                 failure = Some(e);
                 break 'drive;
             }
@@ -897,7 +1406,7 @@ mod live {
                 break 'drive;
             }
             for index in 1..setup.chords.len() {
-                if let Err(e) = post_at(index, &mut posted, &mut post_errors) {
+                if let Err(e) = post_at(index, &mut posts, &mut post_errors) {
                     failure = Some(e);
                     break 'drive;
                 }
@@ -923,6 +1432,12 @@ mod live {
                                 && r.outcome.as_deref() == Some("arrived")
                         }));
                 if settled {
+                    // The deadline binds this path too: a continually
+                    // changing stability signature must never turn the
+                    // settle into an unbounded pre-classification wait.
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     let sig = (records_now.len(), crate::fixture_burst::trace_offset(&log));
                     if stable == Some(sig) {
                         break;
@@ -940,6 +1455,13 @@ mod live {
         }
         let records = span_records(&log, trace_from);
         let final_read = final_readback(leg);
+        // Independent final pin read over every row: staged spaces and
+        // the exact final current, plus every other display row still
+        // pinned unchanged. A drift here refuses a would-be match.
+        let final_pin: Result<(), String> = match fresh_pin_rows() {
+            Ok(rows) => final_rows_verdict(&setup.pin, &rows, setup.expected_final_sid),
+            Err(error) => Err(error),
+        };
         let verdict = classify(
             setup.kind,
             &records,
@@ -953,9 +1475,16 @@ mod live {
             "staging": setup.evidence(), "chords": setup.chords,
             "expected_final": {"abstract": setup.kind.expected_final_abstract(), "sid": setup.expected_final_sid},
             "readiness": ready, "cursor_checked_before_dispatch": true,
+            "pin": setup.pin_evidence(),
+            "membership": setup.membership_evidence(),
+            "foreground_calibration": setup.calibration_evidence(),
+            "final_pin": match &final_pin {
+                Ok(()) => json!({"outcome": "unchanged rows read back exact"}),
+                Err(error) => json!({"outcome": "refused", "error": error}),
+            },
             "pointer_proof": "leg teardown only; not claimed here",
             "focus": {"caller": caller, "wid": wid, "report": focus_report},
-            "posts": {"posted": posted, "errors": post_errors},
+            "posts": {"posted": posts.len(), "reports": posts, "errors": post_errors},
             "trace_from": trace_from, "trace_done": crate::fixture_burst::trace_offset(&log),
             "records": records.iter().map(|r| json!({"op": r.op, "event": r.event, "us": r.us, "out": r.out, "target": r.target, "outcome": r.outcome, "input_us": r.input_us})).collect::<Vec<_>>(),
             "classification": {"outcome": verdict.outcome, "reason": verdict.reason,
@@ -977,6 +1506,15 @@ mod live {
                 .unwrap_or_else(|_| Value::String(message.clone()));
             return Err((code, report.to_string()));
         }
+        if verdict.outcome == "match"
+            && let Err(error) = &final_pin
+        {
+            report["error"] = serde_json::json!({
+                "stage": "rapid-final-pin",
+                "error": format!("independent final row readback refused a match ({error})"),
+            });
+            return Err((1, report.to_string()));
+        }
         if verdict.outcome == "match" {
             Ok(report)
         } else {
@@ -986,7 +1524,7 @@ mod live {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use live::{RapidSetup, run, stage};
+pub(crate) use live::{RapidSetup, calibrate_right_once, run, stage};
 
 #[cfg(all(target_os = "macos", test))]
 mod tests {
@@ -1337,6 +1875,124 @@ mod tests {
             Some((53, &PINNED[..8])),
         );
         assert_eq!(v.outcome, "mismatch", "{v:?}");
+    }
+
+    #[test]
+    fn rapid_pin_refuses_down_on_scope_cursor_row_and_display_drift() {
+        let row = |identifier: &str, spaces: Vec<u64>, current: u64| RapidPinRow {
+            identifier: Some(identifier.to_owned()),
+            spaces,
+            current,
+        };
+        let pin = RapidPin {
+            cursor: (500.0, 400.0),
+            staged_uuid: "D1".to_owned(),
+            staged_row: 0,
+            rows: vec![
+                row("D1", vec![10, 11, 50, 51, 52, 53, 54], 50),
+                row("D2", vec![90, 91], 90),
+            ],
+            owned: RING.to_vec(),
+        };
+        let fresh = |rows: Vec<RapidPinRow>| PinSnapshot {
+            cursor: (500.0, 400.0),
+            rows,
+        };
+        let exact = fresh(pin.rows.clone());
+        // Happy paths: exact sequence start, and any in-owned current
+        // for a follow-up down (the switch may have landed in-ring).
+        assert!(pin_down_verdict(&pin, &exact, PinCurrentRule::Exact(50)).is_ok());
+        let mut moved = exact.clone();
+        moved.rows[0].current = 53;
+        assert!(pin_down_verdict(&pin, &moved, PinCurrentRule::InOwned).is_ok());
+        // Inside the owned ring but not the sequence start refuses the
+        // first down, and a user Space outside the ring refuses both.
+        let err = pin_down_verdict(&pin, &moved, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("sequence-start"), "{err}");
+        let mut outside = exact.clone();
+        outside.rows[0].current = 11;
+        for rule in [PinCurrentRule::Exact(50), PinCurrentRule::InOwned] {
+            let err = pin_down_verdict(&pin, &outside, rule).unwrap_err();
+            assert!(
+                err.contains("outside the staged owned SIDs") || err.contains("sequence-start"),
+                "{err}"
+            );
+        }
+        // Cursor point drift refuses.
+        let mut drifted = exact.clone();
+        drifted.cursor = (501.0, 400.0);
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("cursor drifted"), "{err}");
+        // Ordered identifiers reconfigured (rows swapped, or the staged
+        // UUID rebound) refuse before any index-based attribution.
+        let mut drifted = exact.clone();
+        drifted.rows.swap(0, 1);
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("ordered display identifiers"), "{err}");
+        let mut drifted = exact.clone();
+        drifted.rows[0].identifier = Some("D3".to_owned());
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("ordered display identifiers"), "{err}");
+        // Staged row spaces changed and display count changed refuse.
+        let mut drifted = exact.clone();
+        drifted.rows[0].spaces.retain(|sid| *sid != 54);
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("staged row changed"), "{err}");
+        let mut drifted = exact.clone();
+        drifted.rows.pop();
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("row count changed"), "{err}");
+        // Another display row changed (current, then spaces) refuses.
+        let mut drifted = exact.clone();
+        drifted.rows[1].current = 91;
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("another display row changed"), "{err}");
+        let mut drifted = exact.clone();
+        drifted.rows[1].spaces.push(92);
+        let err = pin_down_verdict(&pin, &drifted, PinCurrentRule::Exact(50)).unwrap_err();
+        assert!(err.contains("another display row changed"), "{err}");
+    }
+
+    #[test]
+    fn rapid_final_rows_require_exact_final_and_unchanged_other_rows() {
+        let row = |identifier: &str, spaces: Vec<u64>, current: u64| RapidPinRow {
+            identifier: Some(identifier.to_owned()),
+            spaces,
+            current,
+        };
+        let pin = RapidPin {
+            cursor: (500.0, 400.0),
+            staged_uuid: "D1".to_owned(),
+            staged_row: 0,
+            rows: vec![
+                row("D1", vec![10, 11, 50, 51, 52, 53, 54], 50),
+                row("D2", vec![90, 91], 90),
+            ],
+            owned: RING.to_vec(),
+        };
+        let mut rows = pin.rows.clone();
+        rows[0].current = 53;
+        // Staged spaces exact, final current exact, other row exact.
+        assert!(final_rows_verdict(&pin, &rows, 53).is_ok());
+        // Wrong final current refuses.
+        let err = final_rows_verdict(&pin, &rows, 54).unwrap_err();
+        assert!(err.contains("final pin"), "{err}");
+        // Another row drifting during the sequence refuses the match.
+        let mut drifted = rows.clone();
+        drifted[1].current = 91;
+        let err = final_rows_verdict(&pin, &drifted, 53).unwrap_err();
+        assert!(err.contains("another display row changed"), "{err}");
+        // Staged spaces drifting refuses too.
+        let mut drifted = rows.clone();
+        drifted[0].spaces.push(99);
+        let err = final_rows_verdict(&pin, &drifted, 53).unwrap_err();
+        assert!(err.contains("staged row changed"), "{err}");
+        // A capture with no other display pins cleanly on one row.
+        let single = RapidPin {
+            rows: vec![pin.rows[0].clone()],
+            ..pin.clone()
+        };
+        assert!(final_rows_verdict(&single, &rows[..1], 53).is_ok());
     }
 
     #[test]

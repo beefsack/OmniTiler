@@ -628,14 +628,35 @@ pub(crate) fn settle_hold(ms: u64) -> Result<(), (i32, String)> {
     Ok(())
 }
 
+/// Fixture `serve` argv for one LaunchServices launch: the run directory
+/// always, and `--all-desktops` only for the rapid arms (their single
+/// fixture window must stay foreground-eligible on every staged owned
+/// Desktop while the product switches between them). Ordinary launches
+/// are byte-identical to the historical `serve --dir <run>` shape. Pure;
+/// unit-tested.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn fixture_serve_args(run_dir: &std::path::Path, all_desktops: bool) -> Vec<String> {
+    let mut args = vec!["serve".to_owned()];
+    if all_desktops {
+        args.push("--all-desktops".to_owned());
+    }
+    args.push("--dir".to_owned());
+    args.push(run_dir.to_string_lossy().into_owned());
+    args
+}
+
 /// Launch the signed fixture bundle through LaunchServices into the owned
 /// run directory. Returns when `open(1)` spawns (LaunchServices owns the
 /// process from here; no `Child` is held, so lifetime rides the bound
-/// executable/launch-date plus the run nonce).
+/// executable/launch-date plus the run nonce). Only rapid arms pass
+/// `all_desktops` (see [`fixture_serve_args`]); every other caller keeps
+/// the ordinary launch unchanged, and the exact executable/socket/nonce
+/// ownership bind after launch is identical either way.
 #[cfg(target_os = "macos")]
 pub(crate) fn launch_fixture_bundle(
     bundle: &std::path::Path,
     run_dir: &std::path::Path,
+    all_desktops: bool,
 ) -> Result<(), String> {
     let announcement = run_dir.join("announcement.json");
     let stderr_log = run_dir.join("stderr.log");
@@ -648,8 +669,8 @@ pub(crate) fn launch_fixture_bundle(
             &stderr_log.to_string_lossy(),
         ])
         .arg(bundle)
-        .args(["--args", "serve", "--dir"])
-        .arg(run_dir)
+        .arg("--args")
+        .args(fixture_serve_args(run_dir, all_desktops))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -748,6 +769,23 @@ pub(crate) fn product_argv(
     argv
 }
 
+fn validate_rapid_product_config(
+    preset: InputPreset,
+    modifier: ProbeModifier,
+) -> Result<(), String> {
+    crate::runtime_types::RuntimeConfig {
+        modifier,
+        allowed_bundles: vec![FIXTURE_SCOPE.to_owned()],
+        tile_bindings: Some(crate::input_policy::effective_bindings(
+            preset,
+            modifier,
+            &crate::tile::product_catalogue(),
+        )),
+        ..crate::runtime_types::RuntimeConfig::default()
+    }
+    .validate()
+}
+
 /// Read the product `tilestarted` announcement (PID plus run ID) from the
 /// LaunchServices stdout log: the first `tilestarted:true` JSON line.
 /// `None` while unwritten or unparsable (the caller polls under its own
@@ -773,6 +811,40 @@ fn read_product_started(stdout_log: &std::path::Path) -> Option<(u32, String)> {
     })
 }
 
+/// Before `tilestarted` the product has no PID announcement. Correlate its
+/// atomically published refusal with the private directory's nonce, and
+/// require an empty announcement stream. A file from any other run (or
+/// unreadable evidence) cannot clear a pending launch.
+#[cfg(any(target_os = "macos", test))]
+fn read_product_startup_refusal(
+    product_dir: &std::path::Path,
+    run_id: &str,
+) -> Option<serde_json::Value> {
+    let outcome_path = product_dir.join("outcome.json");
+    if run_id.is_empty()
+        || !std::fs::symlink_metadata(&outcome_path).ok()?.is_file()
+        || std::fs::read_to_string(product_dir.join("run-id"))
+            .ok()?
+            .trim()
+            != run_id
+        || !std::fs::read_to_string(product_dir.join("stdout.log"))
+            .ok()?
+            .is_empty()
+    {
+        return None;
+    }
+    let outcome: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(outcome_path).ok()?).ok()?;
+    (outcome["outcome"] == "refused"
+        && outcome["reason"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        && outcome
+            .get("runid")
+            .is_none_or(|id| id.as_str() == Some(run_id)))
+    .then_some(outcome)
+}
+
 /// Launch the signed product bundle through LaunchServices with the exact
 /// `tile` argv, then bind the `tilestarted` announcement (PID plus run ID)
 /// plus the running bundle/executable/launch identity. `open(1)` owns no
@@ -786,6 +858,7 @@ fn read_product_started(stdout_log: &std::path::Path) -> Option<(u32, String)> {
 /// teardown keeps any unproven launch as residue without signals.
 #[cfg(target_os = "macos")]
 pub(crate) fn launch_product_ls(
+    leg: &mut LiveLeg<LiveLegTransport>,
     bundle: &std::path::Path,
     product_dir: &std::path::Path,
     store_dir: &std::path::Path,
@@ -794,6 +867,13 @@ pub(crate) fn launch_product_ls(
     stage_diagnostics: bool,
 ) -> Result<ProductRecord, String> {
     use std::collections::BTreeSet;
+    // A previous terminal artifact must never testify for a fresh launch.
+    if !matches!(
+        std::fs::symlink_metadata(product_dir.join("outcome.json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err("fixture-leg: product launch directory already has terminal evidence".into());
+    }
     // PIDs of this bundle before launch: the announced PID must be fresh.
     let before: BTreeSet<i32> = crate::ffi::running_apps()
         .into_iter()
@@ -846,6 +926,19 @@ pub(crate) fn launch_product_ls(
     let (pid, announced_run) = loop {
         if let Some(found) = read_product_started(&stdout_log) {
             break found;
+        }
+        if let Some(outcome) = read_product_startup_refusal(product_dir, run_id)
+            && !crate::ffi::running_apps()
+                .into_iter()
+                .any(|(pid, bundle)| bundle == crate::BUNDLE_ID && !before.contains(&pid))
+        {
+            let refusal = serde_json::json!({
+                "stage": "product-launch",
+                "outcome": "refused",
+                "reason": &outcome["reason"],
+            });
+            leg.note_product_startup_refused(product_dir, outcome)?;
+            return Err(refusal.to_string());
         }
         if crate::space_drag_diag_live::diag_interrupted() {
             return Err(
@@ -1097,17 +1190,34 @@ pub fn run_fixture_leg(opts: FixtureLegOpts) -> Result<String, (i32, String)> {
     // and post space-mutating chords under Compatible only: Authentic
     // writes Desktop-N holders (system settings), which these arms never
     // do. Alone/incompatible-probe refusal already ran above.
-    if opts
+    if let Some(arm) = opts
         .chords
         .iter()
-        .any(|chord| crate::fixture_rapid::RapidKind::from_chord(chord).is_some())
-        && opts.preset != InputPreset::Compatible
+        .find_map(|chord| crate::fixture_rapid::RapidKind::from_chord(chord))
     {
-        return Err((
-            2,
-            "rapid workspace sequences need --preset compatible (no holder/settings writes)"
-                .to_owned(),
-        ));
+        if opts.preset != InputPreset::Compatible {
+            return Err((
+                2,
+                "rapid workspace sequences need --preset compatible (no holder/settings writes)"
+                    .to_owned(),
+            ));
+        }
+        if opts.modifier != arm.modifier() {
+            return Err((
+                2,
+                format!(
+                    "{} needs --ctrl={}",
+                    opts.chords[0],
+                    arm.modifier().as_str()
+                ),
+            ));
+        }
+        validate_rapid_product_config(opts.preset, opts.modifier).map_err(|reason| {
+            (
+                2,
+                format!("rapid workspace product configuration refused: {reason}"),
+            )
+        })?;
     }
     if opts.chords.len() < 2
         && opts
@@ -1677,13 +1787,14 @@ fn run_detached_fullscreen(
     argv.push("--workspace-indicator".to_owned());
     argv.push("all".to_owned());
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
-    let product = match launch_product_ls(&bundle, product_dir, &store_dir, &argv, &run_id, true) {
-        Ok(product) => product,
-        Err(e) => {
-            let _ = leg.resolve_pending_absence("product");
-            return Err((1, e));
-        }
-    };
+    let product =
+        match launch_product_ls(leg, &bundle, product_dir, &store_dir, &argv, &run_id, true) {
+            Ok(product) => product,
+            Err(e) => {
+                let _ = leg.resolve_pending_absence("product");
+                return Err((1, e));
+            }
+        };
     leg.register_product_ls(product)?;
     let chord = prepared.select_chord();
     let admission = leg.admit(parsed.pid, Some(&chord))?;
@@ -1774,7 +1885,7 @@ fn run_born_detached_fullscreen(
     argv.push("--workspace-indicator".to_owned());
     argv.push("all".to_owned());
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
-    let product = match launch_product_ls(&bundle, product_dir, &store_dir, &argv, &run_id, true) {
+    let product = match launch_product_ls(leg, &bundle, product_dir, &store_dir, &argv, &run_id, true) {
         Ok(product) => product,
         Err(e) => {
             let _ = leg.resolve_pending_absence("product");
@@ -1903,8 +2014,9 @@ fn run_leg_body_macos(
         what: "fixture",
     });
     // Fixture launch through LaunchServices (exact fixture scope enforced
-    // at bind, never by path trust).
-    if let Err(e) = launch_fixture_bundle(fixture_bundle, &run_dir) {
+    // at bind, never by path trust). Only rapid arms launch the
+    // all-desktops fixture; every other arm keeps the ordinary launch.
+    if let Err(e) = launch_fixture_bundle(fixture_bundle, &run_dir, rapid.is_some()) {
         let _ = leg.resolve_pending_absence("fixture");
         return Err((1, e));
     }
@@ -1943,17 +2055,23 @@ fn run_leg_body_macos(
             "fixture-leg: nonce mismatch (stale or foreign run); refusing".to_owned(),
         ));
     }
-    if socket_windows.is_some()
+    // Socket-burst and rapid arms additionally pin the exact launch join
+    // (canonical bundle executable plus the owned run-dir socket) before
+    // registering the fixture: the all-desktops rapid launch is bound at
+    // least as strongly as the ordinary one, never more loosely.
+    if (socket_windows.is_some() || rapid.is_some())
         && (std::path::Path::new(&parsed.socket) != run_dir.join("fixture.sock")
             || !std::fs::canonicalize(&exe).is_ok_and(|actual| {
                 std::fs::canonicalize(fixture_bundle.join(FIXTURE_EXE_REL))
                     .is_ok_and(|expected| expected == actual)
             }))
     {
-        return Err((
-            1,
-            "socket-burst: fixture launch identity did not join".to_owned(),
-        ));
+        let arm = if rapid.is_some() {
+            "rapid"
+        } else {
+            "socket-burst"
+        };
+        return Err((1, format!("{arm}: fixture launch identity did not join")));
     }
     let fixture = FixtureRecord {
         pid: parsed.pid,
@@ -2187,10 +2305,50 @@ fn run_leg_body_macos(
         spawn_join_owned_windows(leg, parsed.pid, &parsed.socket, &nonce, &callers)
             .map_err(|e| (1, e))?
     };
+    // Rapid placement is proven before the product launches too, but on
+    // the all-desktops shape instead: the exact joined WID's fresh
+    // membership must cover all five staged owned SIDs (explicit
+    // multi-membership or the unhomed/unknown-home read; the empty read
+    // alone proves no coverage — calibration proves it independently).
+    // A singleton or partial membership refuses here, before any
+    // reliance on it;
+    // membership itself is never foreground evidence.
+    if let Some(setup) = rapid_setup.as_mut() {
+        let Some(wid) = joined.first().map(|(_, wid)| *wid) else {
+            return Err((
+                1,
+                "rapid: no joined owned window for all-desktops placement; refusing".to_owned(),
+            ));
+        };
+        match crate::fixture_owned_space::await_window_covering_owned_spaces(wid, setup.sids()) {
+            Ok(observed) => setup.note_membership(wid, &observed),
+            Err(PlacementWait::Interrupted) => {
+                return Err((
+                    1,
+                    "fixture-leg: interrupted (SIGINT/SIGTERM latched); restoring".to_owned(),
+                ));
+            }
+            Err(PlacementWait::Drift(observed)) => {
+                let evidence = setup.first_evidence();
+                return Err((
+                    1,
+                    post_only_placement_refusal(
+                        &evidence,
+                        &observed,
+                        "rapid fixture window membership does not cover the five staged owned SIDs before product launch; refusing without posting",
+                        None,
+                    )
+                    .to_string(),
+                ));
+            }
+        }
+    }
     // Post-only placement is proven before the product launches: every
     // joined window must be readable on the owned Space, so no later chord
-    // can post on a user Space.
+    // can post on a user Space. Rapid arms are exempted here only because
+    // the covering proof above replaced it for them.
     if let Some(evidence) = &owned_space
+        && rapid_setup.is_none()
         && let Err(wait) = await_joined_on_owned_space(&joined, evidence.sid())
     {
         let Some(observed) = wait.drift() else {
@@ -2256,6 +2414,36 @@ fn run_leg_body_macos(
     } else {
         None
     };
+    // RightOnce calibration, before the product launches: one focus,
+    // then native foreground qualified on every owned Desktop through
+    // guarded `space_goto` probes with no refocus between them, and a
+    // return to owned position 1 so the fresh product's Previous
+    // history is unchanged. Binds its own short-lived driver like the
+    // socket-burst calibration (single bind-time signature check); the
+    // measured run binds a fresh driver after launch as before. Any
+    // probe refusal stops the leg here, before the product exists.
+    if rapid_setup
+        .as_ref()
+        .is_some_and(|setup| setup.is_right_once())
+    {
+        let admission = leg.admit(parsed.pid, None)?;
+        let driver = crate::fixture_post::FixtureDriver::bind(
+            &crate::fixture_post::LiveTransport,
+            &announcement,
+            &nonce,
+            &opts.signer,
+            admission,
+        )?;
+        let setup = rapid_setup
+            .as_ref()
+            .expect("right-once setup checked above");
+        let report =
+            crate::fixture_rapid::calibrate_right_once(leg, &driver, setup, &joined, parsed.pid)?;
+        rapid_setup
+            .as_mut()
+            .expect("right-once setup checked above")
+            .attach_calibration(report);
+    }
     // Executed return probe before any space-mutating chord, and before
     // the product starts (fewer moving parts during the proof; the holder
     // baseline captured at begin still precedes the Authentic ensure).
@@ -2347,6 +2535,7 @@ fn run_leg_body_macos(
     }
     let store_dir = product_dir.join(ISOLATED_STORE_LEAF);
     match launch_product_ls(
+        leg,
         &product_bundle,
         &product_dir,
         &store_dir,
@@ -2411,10 +2600,59 @@ fn run_leg_body_macos(
     if settle > 0 {
         settle_hold(settle)?;
     }
+    // Rapid safety gate, the all-desktops counterpart of the post-only
+    // gate below: the exact joined window's fresh membership must still
+    // cover all five staged owned SIDs immediately before the rapid run
+    // focuses/posts. Position-1/current confirmation is NOT duplicated
+    // here: the pin inside the driver's down commit path re-checks the
+    // exact staged current (rejoined by UUID) immediately before each
+    // down. Any membership drift refuses without posting (teardown
+    // restores/removes).
+    if let Some(setup) = rapid_setup.as_mut() {
+        let wid = joined.first().map(|(_, wid)| *wid);
+        let placement = match wid {
+            Some(wid) => {
+                match crate::fixture_owned_space::await_window_covering_owned_spaces(
+                    wid,
+                    setup.sids(),
+                ) {
+                    Ok(observed) => {
+                        setup.note_membership(wid, &observed);
+                        None
+                    }
+                    Err(PlacementWait::Interrupted) => {
+                        return Err((
+                            1,
+                            "fixture-leg: interrupted (SIGINT/SIGTERM latched); restoring"
+                                .to_owned(),
+                        ));
+                    }
+                    Err(PlacementWait::Drift(observed)) => Some(observed),
+                }
+            }
+            None => Some(Vec::new()),
+        };
+        if placement.is_some() {
+            let evidence = setup.first_evidence();
+            return Err((
+                1,
+                post_only_placement_refusal(
+                    &evidence,
+                    &placement.unwrap_or_default(),
+                    "rapid all-desktops placement drifted before the sequence (membership no longer covers the owned SIDs); refusing without posting",
+                    None,
+                )
+                .to_string(),
+            ));
+        }
+    }
     // Post-only safety gate: the owned Space must still be current and every
     // joined window still readable on it immediately before any chord posts.
-    // Any drift refuses without posting (teardown restores/removes).
-    if let Some(evidence) = &owned_space {
+    // Any drift refuses without posting (teardown restores/removes). Rapid
+    // arms ran the covering gate above instead.
+    if let Some(evidence) = &owned_space
+        && rapid_setup.is_none()
+    {
         let current_owned_space = leg
             .transport_mut()
             .space_snapshot()

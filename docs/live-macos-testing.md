@@ -696,29 +696,112 @@ analysis; a product receipt is not proof the window was painted.
 ### Rapid workspace selection
 
 After the signed bundle preflight, use each chord in a separate Compatible
-leg. Keep the pointer on the first native display row throughout the run.
+leg. The controller launches one signed fixture window in its opt-in
+all-Desktops mode. Don't start a standalone fixture for this procedure.
+The window can be present outside the test ring, but the controller may
+only post on its newly created Desktops. Native membership does not
+authorize input: every press still needs the exact fixture lifetime,
+window incarnation, selected WID, and foreground proof.
+
+Keep the pointer on the first native display row throughout the run.
 That row must have room for five contiguous owned Desktops through Desktop 9.
 The arm uses the freshly observed ordinals, not the literal Desktop numbers
 in the reference scenarios. It does not move the pointer or write settings.
 Compatible with the default Ctrl role leaves numbered selections to macOS.
-For arms that post a numbered selection, pass `--ctrl=shift` to change the
-role for that invocation only.
+Pass `--ctrl=meta` (Command) for the numbered, issued Previous and burst
+arms; the role changes for that invocation only. Shift would merge the
+product's focus and move chords and is refused before setup.
 
 ```sh
-mise exec -- just launch -- --timeout 180 -- fixture-leg --chord rapid-numbered --preset compatible --ctrl=shift --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
+mise exec -- just launch -- --timeout 180 -- fixture-leg --chord rapid-numbered --preset compatible --ctrl=meta --seconds 90 --signer 'designated => REPLACE_WITH_FIXTURE_REQUIREMENT'
 ```
 
-Use `rapid-right-x3` with the default Ctrl role for the relative case,
-`rapid-previous` for Previous after issue, or `rapid-burst13-first5` and
-`rapid-burst13-first4` for the two 13-press cases. The controller focuses once and waits for the first
-native issue before posting the remaining owned chords without a per-key
-settle.
-A run is not evidence for the before-arrival case unless the trace proves
-that the follow-ups executed in core before the first verified arrival.
-Use the independent native final Desktop and the product trace together;
-require verified restoration before another leg. These runs do not cover a
-deterministically unissued selection, cross-display interleave, or physical
-input and shell presentation latency.
+Start with `rapid-right-once` to qualify the fixture and record a timing
+baseline. Before the product launches, this arm focuses the window once,
+visits all five owned Desktops through the proved native route, checks the
+same exact foreground and onscreen window without refocusing, and returns
+to position 1. A window with no single native home must not pin a Desktop;
+require the subsequent native issue and arrival to show the staged View
+can switch. Replace only the chord and the invocation's Ctrl role in the
+command above. All positions below are relative to the first owned Desktop.
+
+| `--chord` | Ctrl role | Presses | Expected native dispatches | Final current |
+| --- | --- | --- | --- | --- |
+| `rapid-right-once` | default | Right | 1 → 2 | 2 |
+| `rapid-numbered` | `meta` | 5, 2, 3, 4 | 1 → 5, then 5 → 4 | 4 |
+| `rapid-right-x3` | default | Right ×3 | 1 → 2, then 2 → 4 | 4 |
+| `rapid-previous` | `meta` | 2, Previous | 1 → 2, then 2 → 1 | 1 |
+| `rapid-burst13-first5` | `meta` | 5, then (2, 3, 4) ×4 | 1 → 5, then 5 → 4 | 4 |
+| `rapid-burst13-first4` | `meta` | 4, then (2, 3, 4) ×4 | 1 → 4 only | 4 |
+
+The controller focuses the fixture before the measured sequence. The launch
+wrapper keeps the exact fixture focus audit visible on stderr and treats it
+as non-ambiguous only when the completed leg proves the same process and
+window for every audit line. Any other probe stderr still fails closed.
+
+The controller waits for the first native issue, then posts the follow-ups
+without a per-key settle. The stage trace must show every follow-up executing
+in core between the first issue and the first verified native arrival to
+establish the issued-before-arrival stimulus. The live oracle may report a
+timing refusal before it checks the final state. For late-stimulus
+convergence evidence, compare the complete select trace through product exit
+with the classified span, verify exact target and output, and independently
+require the expected current and all pinned rows. Stop on any wrong final,
+intermediate, stale, or wasted dispatch, or unproven restoration; a timing
+refusal alone does not establish a product mismatch or validate convergence.
+Compare admitted input → core → issue → verified native current; none of
+these intervals measures animation or physical input.
+
+Each command bounds the product leg to 90 seconds with a 180-second launch
+wrapper deadline. Require product stop, exact fixture window close and
+fixture exit, removal of only the owned empty Desktops, independent
+starting-current restoration and no residue before the next run. If a
+second display is present, check that its native row and current remain
+unchanged. This is a single-row test even with two displays: it cannot
+exercise cross-display interleave, a deterministically unissued selection,
+manual adoption ahead of a pending select, or recovery from a deliberately
+unverified swipe.
+
+#### Signed fixture evidence
+
+These runs used the one all-Desktops window, exact trace through product exit,
+and clean teardown. Counts below exclude setup or shutdown refusals.
+
+| Arm | Runs | Native result | Issued-before-arrival stimulus |
+| --- | ---: | --- | --- |
+| Right once | 2 | All five owned Desktops qualified; exact 1 → 2, no stale or wasted dispatch | Single-hop calibration only |
+| Numbered | 3 | Exact 1 → 5 → 4 in all three; no stale, wasted, or intermediate dispatches | Not established |
+| Right ×3 | 1 | Exact 1 → 2 → 4; no stale, wasted, or intermediate dispatches | Not established |
+| Issued Previous | 1 | Only 1 → 2; expected return did not issue, and the final current was 2 | Not established; stopped on wrong final |
+| Both 13-press variants | 0 | Not run after the Previous stop | Not established |
+
+The issued-rapid rows remain unproven with guarded synthetic input. In
+numbered runs the first arrival was about 52–66 ms after issue. Controller
+down-to-down gaps closely tracked tap intake gaps; the native down call
+itself took under 0.1 ms for the measured follow-ups. On the first follow-up
+of the per-read run, pre-pin proof took about 40 ms, the pin 8 ms, and the
+post-pin commit 27 ms, including 21 ms in the fixture application's
+`AXWindows` read. Even removing that read entirely would have left the
+acknowledgement about 9 ms late. An earlier post-pin interval took 60 ms;
+the per-read run did not reproduce it, so its cause is not known.
+
+The guard still checks exact fixture identity and window incarnation on
+each down. When `AXWindows` cannot supply a title, the per-app
+`AXFocusedWindow` can do so only if it joins the exact native WID. Replacing
+the list check with that focused read alone would miss contradictory list
+evidence, and it is not known to avoid the same delay. Prefetching the
+title and later checking only PID/WID would miss title or incarnation drift
+with those IDs unchanged. Neither alternative is used.
+
+The clean single-Right baseline separates main-thread wake from input
+cadence: three native request waits previously paced by the roughly
+one-second recovery tick were each around 0.6 ms after the descriptor was
+rearmed and drained before checking whether to park. This fixes the missed
+wake when an external run-loop pump consumes the one-shot descriptor; it
+does not establish that multiple guarded presses can reach core before a
+native arrival. A different eligible foreground PID likewise must pass a
+fresh attestation against its own receipt; it never inherits the previous
+PID's grant.
 
 ## TCC, Signing, And Permission Experiments
 

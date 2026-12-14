@@ -30,11 +30,10 @@
 #
 # HONEST-STATUS LIMIT: `open` reports only its own launch status, never the
 # probe's exit code, so this wrapper CANNOT prove the command's exit status.
-# exit 0 means exactly "terminal stdout observed, stderr quiet, launch-spawned
-# processes quiesced" — never "probe exited 0". Callers must read the JSON
-# payload (verified_exit/restored/effect_verified fields) as the outcome, not
-# this wrapper's exit code; anything else (timeout, stderr content, partial
-# output) exits nonzero and must never be accepted as success evidence.
+# exit 0 means terminal stdout and launch-spawned processes quiesced, with
+# no ambiguous stderr — never "probe exited 0". The only stderr exception
+# is the exact owned-window focus audit corroborated by a completed rapid
+# fixture report. Callers must read the JSON payload as the outcome.
 #
 # Default `preflight` via plain `cargo run` stays nonmutating and keeps
 # reporting the terminal attribution (ax_trusted:false); that false is
@@ -217,7 +216,40 @@ fi
 if [[ -s "$OUT" && ! -s "$ERR" ]]; then
   exit 0
 fi
-# Terminal completion with stderr content (alone, or beside stdout): the probe
-# reported failure/ambiguity. Stdout beside stderr never upgrades this to
-# success — exit nonzero and let the payload/stderr speak.
+# The rapid controller focuses its signed window before the first post
+# (twice on Right calibration: before and after product launch). These
+# audit lines remain visible on stderr. Accept only the entire, exact
+# audit stream for the same authenticated fixture WID and process in the
+# completed report. Missing jq, malformed evidence, additional diagnostics,
+# and a different target all leave stderr ambiguous.
+if [[ "$1" == fixture-leg && -s "$OUT" && -s "$ERR" ]] && command -v jq >/dev/null; then
+  if jq -es --rawfile audit "$ERR" '
+    def proved_focus:
+      . as $f
+      | .outcome == "completed" and .synthetic == false
+        and (.pid | type == "number" and . > 1 and . <= 2147483647 and floor == .)
+        and (.wid | type == "number" and . > 0 and . <= 4294967295 and floor == .)
+        and .dispatch.pid == $f.pid and .dispatch.wid == $f.wid
+        and .agreement.workspace_bundle == "io.github.omnitiler.live-fixture"
+        and .agreement.workspace_pid == $f.pid and .agreement.ax_pid == $f.pid
+        and .agreement.ax_wid == $f.wid and .agreement.cg_wid_owned == true;
+    def audit_line:
+      "tiler-macos tile native-window-write pid=\(.pid) wid=\(.wid) kind=focus-slps outcome=called\n";
+    length == 1 and (.[0] |
+      .outcome == "completed" and (.chords | type == "array" and length == 1)
+      and (.chords[0] | .focus.report as $focus
+        | ($focus | proved_focus) and .focus.wid == $focus.wid
+        and (if .arm == "rapid-right-once" then
+          .foreground_calibration.focus_report as $cal
+          | ($cal | proved_focus) and $cal.pid == $focus.pid and $cal.wid == $focus.wid
+            and $audit == (($cal | audit_line) + ($focus | audit_line))
+        elif (.arm == "rapid-numbered" or .arm == "rapid-right-x3" or .arm == "rapid-previous"
+              or .arm == "rapid-burst13-first5" or .arm == "rapid-burst13-first4") then
+          $audit == ($focus | audit_line)
+        else false end)))
+  ' "$OUT" >/dev/null 2>&1; then
+    exit 0
+  fi
+fi
+# Everything else on stderr remains ambiguous even beside stdout.
 exit 1

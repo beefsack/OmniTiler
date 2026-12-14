@@ -127,6 +127,11 @@ struct Windows {
     /// Set when the pixel context fails: spawns are then refused honestly
     /// instead of producing blank windows.
     renderer_error: Option<String>,
+    /// Opt-in `--all-desktops` (macOS): create the one admitted window
+    /// hidden, attach `CanJoinAllSpaces` to its `NSWindow`, and only then
+    /// show it (see `create_window`). Inert unless the server enabled it;
+    /// the CLI refuses the flag off macOS.
+    all_desktops: bool,
 }
 
 /// One accepted outcome for a field the host took.
@@ -245,6 +250,9 @@ impl Windows {
         requested: &Fields,
     ) -> Result<CreatedWindow, String> {
         renderer_gate(&self.renderer_error)?;
+        // Opt-in `--all-desktops` staging is macOS-only: the CLI refuses
+        // the flag off macOS, so this stays inert there by construction.
+        let all_desktops = self.all_desktops && cfg!(target_os = "macos");
         // Standard Window menu (Zoom/Fill/tile slots) for the menu
         // diagnostic: winit builds the app menu only, so the first window
         // creation installs the minimal windowsMenu. Idempotent and
@@ -385,6 +393,13 @@ impl Windows {
         }
 
         if deferred_position.is_some() && requested.visible != Some(false) {
+            attrs = attrs.with_visible(false);
+        }
+        // All-desktops staging: winit orders a visible window front during
+        // creation on macOS, so in this mode the window is always created
+        // hidden, the `CanJoinAllSpaces` attachment lands next (below),
+        // and only then is it shown.
+        if all_desktops {
             attrs = attrs.with_visible(false);
         }
         // Initial fullscreen is deferred to a post-create `set_fullscreen`
@@ -544,6 +559,20 @@ impl Windows {
         let window = event_loop
             .create_window(attrs)
             .map_err(|e| format!("window creation failed: {e}"))?;
+        // All-desktops attachment: the still-hidden window gets
+        // `CanJoinAllSpaces` on its owned `NSWindow` before any showing
+        // below (the deferred-position show, the staging show, or a later
+        // `set` visible). A refusal fails the spawn: the hidden window is
+        // dropped here and never inserted or shown. Fullscreen spawns
+        // never reach creation in this mode (the server refuses them), so
+        // nothing shows the window from inside creation either.
+        #[cfg(target_os = "macos")]
+        if all_desktops && !crate::menu_macos::apply_can_join_all_spaces(&window) {
+            return Err(
+                "all-desktops: cannot apply CanJoinAllSpaces to the native window, spawn refused"
+                    .to_string(),
+            );
+        }
         // Deferred macOS position: place the still-hidden window with the
         // runtime setter, then show it. For the scale-safe origins the
         // burst arms derive, the converted frame lies on the target
@@ -554,6 +583,11 @@ impl Windows {
             if requested.visible != Some(false) {
                 window.set_visible(true);
             }
+        } else if all_desktops && requested.visible != Some(false) {
+            // Hidden staging deferred the first showing until after the
+            // attachment above; show now. Deferred-position spawns took
+            // the show in the branch above, after the same attachment.
+            window.set_visible(true);
         }
         if mode == WindowMode::Minimized {
             window.set_minimized(true);
@@ -973,13 +1007,13 @@ impl App {
                     windows: &mut self.windows,
                     event_loop,
                 };
+                let was_shutting_down = self.server.is_shutting_down();
                 let reply = self
                     .server
                     .handle_line(&mut host, &line, conn, Some(&events_tx));
-                let shutting_down = self.server.is_shutting_down();
-                if shutting_down {
-                    self.shutdown.store(true, Ordering::SeqCst);
-                }
+                // Only the connection that accepted shutdown can open the
+                // exit fence, after its writer has flushed the reply.
+                let shutting_down = !was_shutting_down && self.server.is_shutting_down();
                 let _ = reply_tx.send(RequestReply {
                     reply,
                     shutting_down,
@@ -1473,6 +1507,7 @@ impl ApplicationHandler<()> for App {
 pub(crate) fn run(
     event_loop: EventLoop<()>,
     server: Server,
+    all_desktops: bool,
     requests_rx: mpsc::Receiver<MainJob>,
     backend_shared: Arc<OnceLock<String>>,
     shutdown: Arc<AtomicBool>,
@@ -1484,6 +1519,7 @@ pub(crate) fn run(
             windows: HashMap::new(),
             ids: HashMap::new(),
             renderer_error: None,
+            all_desktops,
         },
         shutdown,
         jobs: requests_rx,

@@ -869,15 +869,30 @@ pub(crate) fn secure_input_verdict(state: Option<bool>) -> Result<(), String> {
 /// Input (strict: unknown refuses), session lock, post access. Same legs
 /// as the helper and TextEdit posting routes except the strict unknown.
 /// Any failure refuses with its stage name.
-fn session_gates() -> Result<(), String> {
-    if !crate::ffi::slps_available() {
+fn session_gates(mut timing: Option<&mut CommitReadTiming>) -> Result<(), String> {
+    if !time_commit_read(
+        timing.as_deref_mut().map(|t| &mut t.slps_available),
+        crate::ffi::slps_available,
+    ) {
         return Err("slps-unavailable: SLPS focus symbols unavailable; stop".to_owned());
     }
-    if crate::ffi::ax_is_process_trusted() != Some(true) {
+    if time_commit_read(
+        timing.as_deref_mut().map(|t| &mut t.ax_trust),
+        crate::ffi::ax_is_process_trusted,
+    ) != Some(true)
+    {
         return Err("ax-trust: AX trust not observed true; stop".to_owned());
     }
-    secure_input_verdict(crate::ffi::secure_input_known())?;
-    match crate::ffi::session_state().lock {
+    secure_input_verdict(time_commit_read(
+        timing.as_deref_mut().map(|t| &mut t.secure_input),
+        crate::ffi::secure_input_known,
+    ))?;
+    match time_commit_read(
+        timing.as_deref_mut().map(|t| &mut t.session_lock),
+        crate::ffi::session_state,
+    )
+    .lock
+    {
         crate::ffi::SessionLock::Unlocked => {}
         crate::ffi::SessionLock::Locked => {
             return Err("session: session locked; refusing post".to_owned());
@@ -886,7 +901,10 @@ fn session_gates() -> Result<(), String> {
             return Err("session: session unknown; refusing post".to_owned());
         }
     }
-    match crate::ffi::cg_post_event_access_known() {
+    match time_commit_read(
+        timing.map(|t| &mut t.cg_post_access),
+        crate::ffi::cg_post_event_access_known,
+    ) {
         Some(true) => Ok(()),
         access => Err(format!(
             "post-access: window server post access not granted ({access:?}); refusing post"
@@ -1227,24 +1245,48 @@ fn fixture_ax_title(
 }
 
 #[cfg(target_os = "macos")]
-fn ax_title_for_wid(pid: u32, wid: u32) -> Option<String> {
+fn ax_title_for_wid(
+    pid: u32,
+    wid: u32,
+    mut timing: Option<&mut CommitReadTiming>,
+) -> Option<String> {
     let pid = i32::try_from(pid).ok()?;
-    let app = crate::ffi::AxElement::application(pid)?;
-    let listed = app.windows().ok().and_then(|windows| {
-        windows
-            .iter()
-            .find(|element| crate::ffi::ax_window_id(element) == Some(wid))
-            .and_then(|element| crate::ffi::ax_window_title(element).ok().flatten())
+    let app = time_commit_read(timing.as_deref_mut().map(|t| &mut t.ax_application), || {
+        crate::ffi::AxElement::application(pid)
+    })?;
+    let listed = time_commit_read(timing.as_deref_mut().map(|t| &mut t.ax_windows), || {
+        app.windows()
+    })
+    .ok()
+    .and_then(|windows| {
+        time_commit_read(timing.as_deref_mut().map(|t| &mut t.ax_id_join), || {
+            windows
+                .iter()
+                .find(|element| crate::ffi::ax_window_id(element) == Some(wid))
+        })
+        .and_then(|element| {
+            time_commit_read(timing.as_deref_mut().map(|t| &mut t.ax_title), || {
+                crate::ffi::ax_window_title(element)
+            })
+            .ok()
+            .flatten()
+        })
     });
     fixture_ax_title(listed, || {
-        crate::ffi::ax_exact_focused_window_title(pid, wid)
+        time_commit_read(timing.map(|t| &mut t.ax_focused_title), || {
+            crate::ffi::ax_exact_focused_window_title(pid, wid)
+        })
     })
 }
 
 /// Native AX titles do not exist off macOS; the live transport's portable
 /// methods still compile and refuse the missing title at the shared check.
 #[cfg(not(target_os = "macos"))]
-fn ax_title_for_wid(_pid: u32, _wid: u32) -> Option<String> {
+fn ax_title_for_wid(
+    _pid: u32,
+    _wid: u32,
+    _timing: Option<&mut CommitReadTiming>,
+) -> Option<String> {
     None
 }
 
@@ -1388,6 +1430,7 @@ impl SelectedProofError {
 pub(crate) trait FixtureTransport {
     /// Shared session gates (no posts).
     fn session_gates(&self) -> Result<(), String>;
+    fn commit_gates(&self, timing: Option<&mut CommitReadTiming>) -> Result<(), String>;
     /// Fresh process identity reads for `pid` (no decisions).
     fn process_identity(&self, pid: u32) -> Result<IdentityReads, String>;
     /// Codesign requirement tail for the OS-read executable (validity plus
@@ -1411,7 +1454,12 @@ pub(crate) trait FixtureTransport {
     /// entry, frontmost read last). The only proof that runs immediately
     /// before each post, including while a key is held: no socket, no AX
     /// enumeration, no subprocess.
-    fn commit_reads(&self, sess: &BoundSession, wid: u32) -> Result<CommitReads, String>;
+    fn commit_reads(
+        &self,
+        sess: &BoundSession,
+        wid: u32,
+        timing: Option<&mut CommitReadTiming>,
+    ) -> Result<CommitReads, String>;
     /// Typed fresh-selection snapshot for the pre-edge reselection guard
     /// (foreground PIDs, direct selected WID with CG ownership, and the
     /// live executable/launch lifetime). Read only outside any held key;
@@ -1428,7 +1476,11 @@ pub(crate) struct LiveTransport;
 
 impl FixtureTransport for LiveTransport {
     fn session_gates(&self) -> Result<(), String> {
-        session_gates()
+        session_gates(None)
+    }
+
+    fn commit_gates(&self, timing: Option<&mut CommitReadTiming>) -> Result<(), String> {
+        session_gates(timing)
     }
 
     fn process_identity(&self, pid: u32) -> Result<IdentityReads, String> {
@@ -1458,7 +1510,7 @@ impl FixtureTransport for LiveTransport {
             .map_err(|e| format!("full-reads: CG snapshot refused ({e})"))?
             .into_iter()
             .find(|window| window.wid == wid)
-            .map(|window| (window.pid, ax_title_for_wid(window.pid, wid)));
+            .map(|window| (window.pid, ax_title_for_wid(window.pid, wid, None)));
         // The title itself came from an exact AX id join; a window in
         // fullscreen or between Spaces may not be in AXWindows, but can
         // still be the exact AXFocusedWindow.
@@ -1502,7 +1554,12 @@ impl FixtureTransport for LiveTransport {
             })
     }
 
-    fn commit_reads(&self, sess: &BoundSession, wid: u32) -> Result<CommitReads, String> {
+    fn commit_reads(
+        &self,
+        sess: &BoundSession,
+        wid: u32,
+        mut timing: Option<&mut CommitReadTiming>,
+    ) -> Result<CommitReads, String> {
         // Cheap final authority immediately before a post: identity
         // continuity, then the CG entry, then frontmost LAST (a foreign
         // foreground - including the hosting terminal - read here refuses
@@ -1512,13 +1569,27 @@ impl FixtureTransport for LiveTransport {
         // required). No settle sleep or re-authentication is added.
         let pid_i32 = i32::try_from(sess.pid)
             .map_err(|_| format!("commit: pid {} out of range", sess.pid))?;
-        let identity = crate::ffi::ns_app_identity_for_pid(pid_i32);
-        let cg_entry = crate::ffi::cg_window_list_basic()
-            .map_err(|e| format!("commit: CG snapshot refused ({e})"))?
-            .into_iter()
-            .find(|window| window.wid == wid)
-            .map(|window| (window.pid, ax_title_for_wid(window.pid, wid)));
-        let front_pid = crate::ffi::frontmost_app().map(|(pid, _)| pid);
+        let identity = time_commit_read(timing.as_deref_mut().map(|t| &mut t.app_identity), || {
+            crate::ffi::ns_app_identity_for_pid(pid_i32)
+        });
+        let cg_entry = time_commit_read(
+            timing.as_deref_mut().map(|t| &mut t.cg_windows),
+            crate::ffi::cg_window_list_basic,
+        )
+        .map_err(|e| format!("commit: CG snapshot refused ({e})"))?
+        .into_iter()
+        .find(|window| window.wid == wid)
+        .map(|window| {
+            (
+                window.pid,
+                ax_title_for_wid(window.pid, wid, timing.as_deref_mut()),
+            )
+        });
+        let front_pid = time_commit_read(
+            timing.map(|t| &mut t.workspace_frontmost),
+            crate::ffi::frontmost_app,
+        )
+        .map(|(pid, _)| pid);
         Ok(CommitReads {
             exe: identity.exe,
             launch: identity.launch_date,
@@ -1532,7 +1603,7 @@ impl FixtureTransport for LiveTransport {
         // retry. Then one fresh foreground/identity pass plus the direct
         // per-app selected read. CG ownership mirrors the selected oracle
         // (both the all-list join and the basic list the full proof uses).
-        session_gates().map_err(|e| format!("fresh-selection: {e}"))?;
+        session_gates(None).map_err(|e| format!("fresh-selection: {e}"))?;
         let pid = i32::try_from(sess.pid)
             .map_err(|_| format!("fresh-selection: pid {} out of range", sess.pid))?;
         let front_pid = crate::ffi::frontmost_app().map(|(pid, _)| pid);
@@ -1804,7 +1875,7 @@ impl FixtureDriver<'_, LiveTransport> {
             return Err("fullscreen setup requires live fixture admission".to_owned());
         }
         self.prove_full(caller, *wid, "fullscreen-mode-full")?;
-        self.prove_commit(caller, *wid, "fullscreen-mode-commit", false)?;
+        self.prove_commit(caller, *wid, "fullscreen-mode-commit", false, None)?;
         let mode = if fullscreen {
             "borderless_fullscreen"
         } else {
@@ -1842,7 +1913,7 @@ impl FixtureDriver<'_, LiveTransport> {
             return Err("frame set requires live admission and a valid fixture window".to_owned());
         }
         self.prove_full(caller, *wid, "frame-set-full")?;
-        self.prove_commit(caller, *wid, "frame-set-commit", false)?;
+        self.prove_commit(caller, *wid, "frame-set-commit", false, None)?;
         require_destination_current()?;
         let reply = socket_round_trip(
             &self.session.socket_path,
@@ -2052,9 +2123,10 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         wid: u32,
         edge: &str,
         require_foreground: bool,
+        mut timing: Option<&mut CommitReadTiming>,
     ) -> Result<(), String> {
         self.transport
-            .session_gates()
+            .commit_gates(timing.as_deref_mut())
             .map_err(|e| format!("{edge}: {e}"))?;
         let key = (caller.to_owned(), wid);
         let incarnation = self.windows.borrow().get(&key).cloned().ok_or_else(|| {
@@ -2062,7 +2134,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         })?;
         let reads = self
             .transport
-            .commit_reads(&self.session, wid)
+            .commit_reads(&self.session, wid, timing)
             .map_err(|e| format!("{edge}: {e}"))?;
         check_commit_reads(
             &self.session,
@@ -2117,8 +2189,22 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         chord_name: &str,
         modifier: ProbeModifier,
     ) -> Result<String, (i32, String)> {
-        self.post_with(caller, wid, chord_name, modifier, None)
+        self.post_with(caller, wid, chord_name, modifier, None, None)
             .and_then(|report| serde_json::to_string(&report).map_err(|e| (1, e.to_string())))
+    }
+
+    /// Rapid-only variant. Recheck the owned Desktop pin after full/selected
+    /// proof, before the final commit, and never while a key is held.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn post_pinned(
+        &self,
+        caller: &str,
+        wid: u32,
+        chord_name: &str,
+        modifier: ProbeModifier,
+        pin: &dyn Fn() -> Result<(), String>,
+    ) -> Result<FixturePostReport, (i32, String)> {
+        self.post_with(caller, wid, chord_name, modifier, None, Some(pin))
     }
 
     /// Focus-burst-only variant: when (and only when) the exact selected
@@ -2140,7 +2226,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         modifier: ProbeModifier,
         joined: &[(String, u32)],
     ) -> Result<FixturePostReport, (i32, String)> {
-        self.post_with(caller, wid, chord_name, modifier, Some(joined))
+        self.post_with(caller, wid, chord_name, modifier, Some(joined), None)
     }
 
     fn post_with(
@@ -2150,6 +2236,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         chord_name: &str,
         modifier: ProbeModifier,
         joined: Option<&[(String, u32)]>,
+        down_pin: Option<&dyn Fn() -> Result<(), String>>,
     ) -> Result<FixturePostReport, (i32, String)> {
         let err_json = |stage: &str, error: String| -> (i32, String) {
             (
@@ -2222,6 +2309,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         let mut target_caller = caller;
         let mut target_wid = wid;
         let mut reselect_started = None;
+        let mut rapid_timing = down_pin.map(|_| RapidPostTiming::default());
         loop {
             if let Err(error) = self.prove_full(target_caller, target_wid, "edge-down") {
                 return Err((
@@ -2290,12 +2378,43 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
                     .to_string(),
                 ));
             }
-            if let Err(error) = self.prove_commit(target_caller, target_wid, "commit-down", true) {
-                return Err((
-                    1,
-                    serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
+            // Rapid-only pin: after the blocking full/selected reads,
+            // immediately before the commit's final foreground sampling
+            // (and before the down post, with no key held). A drift
+            // here (e.g. current moved onto a non-owned Desktop while
+            // the all-desktops foreground attributions above still passed)
+            // refuses with nothing posted; the gated/bypass key-up
+            // paths below never consult the pin.
+            if let Some(pin) = down_pin {
+                let start = crate::stage_timing::now_us();
+                let result = pin();
+                let end = crate::stage_timing::now_us();
+                if let Err(error) = result {
+                    return Err((
+                        1,
+                        serde_json::json!({"stage": "proof-down", "error": error, "released_bypass": false})
                         .to_string(),
-                ));
+                    ));
+                }
+                if let Some(timing) = &mut rapid_timing {
+                    timing.pin_start_us = start;
+                    timing.pin_end_us = end;
+                }
+            }
+            if let Err(error) = self.prove_commit(
+                target_caller,
+                target_wid,
+                "commit-down",
+                true,
+                rapid_timing.as_mut().map(|t| &mut t.down_commit),
+            ) {
+                let mut refusal = serde_json::json!({
+                    "stage": "proof-down", "error": error, "released_bypass": false
+                });
+                if let Some(timing) = rapid_timing {
+                    refusal["down_commit"] = serde_json::json!(timing.down_commit);
+                }
+                return Err((1, refusal.to_string()));
             }
             break;
         }
@@ -2317,11 +2436,17 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         } else {
             None
         };
+        if let Some(timing) = &mut rapid_timing {
+            timing.down_post_start_us = crate::stage_timing::now_us();
+        }
         let down_post_us = self
             .transport
             .post_key(pid, key_code, want_flags, true)
             .map_err(|e| refuse("post-down", format!("post-down: {e}")))?;
         guard.note_down_posted();
+        if let Some(timing) = &mut rapid_timing {
+            timing.down_post_end_us = crate::stage_timing::now_us();
+        }
         // Every path below releases exactly once through the harness-owned
         // bypass (one gateless cleared-flags key-up via the injected
         // transport, disarmed whatever the outcome); unwind releases via
@@ -2351,7 +2476,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         // socket, no AX enumeration, no subprocess); then the gated up
         // disarms the guard. A lost commit releases unconditionally.
         let up_start = std::time::Instant::now();
-        if let Err(error) = self.prove_commit(target_caller, target_wid, "commit-up", true) {
+        if let Err(error) = self.prove_commit(target_caller, target_wid, "commit-up", true, None) {
             let (released_bypass, release_error) = held_release(&mut guard);
             eprintln!(
                 "fixture-post up commit failed after posted down; bypass release posted={released_bypass} release_error={release_error:?} (pid={pid} wid={target_wid} caller={target_caller})"
@@ -2377,6 +2502,9 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         match self.transport.post_key(pid, key_code, want_flags, false) {
             Ok(up_post_us) => {
                 guard.note_released();
+                if let Some(timing) = &mut rapid_timing {
+                    timing.up_post_end_us = crate::stage_timing::now_us();
+                }
                 Ok(FixturePostReport {
                     outcome: "posted".to_owned(),
                     pid,
@@ -2398,6 +2526,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
                     down_at_ns,
                     up_proof_us,
                     up_post_us,
+                    rapid_timing,
                     released_bypass: false,
                     synthetic: true,
                     note: "development-only synthetic CG session-stream post of a product-armed chord to the exact signed-fixture window (never physical hardware, never helper input); delivery is proven harness-side by the tile effect plus the tap counters, never this dispatch receipt"
@@ -2451,7 +2580,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
         if let Err(error) = self.prove_full(caller, wid, "edge-focus") {
             return Err(refuse("focus-proof", error));
         }
-        if let Err(error) = self.prove_commit(caller, wid, "commit-focus", false) {
+        if let Err(error) = self.prove_commit(caller, wid, "commit-focus", false, None) {
             return Err(refuse("focus-proof", error));
         }
         let proof_us = proof_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -2480,6 +2609,70 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
             focus_latency_ms: latency_ms,
             synthetic: false,
             note: "SLPS dispatch to the exact signed-fixture window with selected-oracle agreement; foreground acquisition only, no synthetic input"
+                .to_owned(),
+        };
+        serde_json::to_string(&report).map_err(|e| (1, e.to_string()))
+    }
+
+    /// Qualify that the exact fixture window is already the native
+    /// foreground on the current Desktop, preserving that foreground:
+    /// full proof, exact selected attribution, and the frontmost commit
+    /// (in the post path's order), with NO focus dispatch, NO socket
+    /// focus request, and NO synthetic input. Acquiring foreground is
+    /// [`focus`](Self::focus)'s job and is never repeated here, so a
+    /// caller probing several Desktops focuses once and then qualifies
+    /// each Desktop without refocusing between probes. Membership is
+    /// never consulted: this verdict is selected/frontmost evidence
+    /// only. Any refusal posts nothing and leaves foreground untouched.
+    pub fn qualify_foreground(&self, caller: &str, wid: u32) -> Result<String, (i32, String)> {
+        let err_json = |stage: &str, error: String| -> (i32, String) {
+            (
+                1,
+                serde_json::json!({"stage": stage, "error": error}).to_string(),
+            )
+        };
+        let refuse = |stage: &str, error: String| -> (i32, String) {
+            eprintln!("fixture foreground-qualify refused at {stage}: {error}");
+            err_json(stage, error)
+        };
+        if !self.admission.is_live() {
+            return Err(refuse(
+                "qualify-proof",
+                "refusing fixture foreground qualify: leg admission revoked (leg finished); refusing replay"
+                    .to_owned(),
+            ));
+        }
+        if !caller_id_valid(caller) {
+            return Err((
+                2,
+                "refusing fixture foreground qualify: caller id malformed".to_owned(),
+            ));
+        }
+        if wid == 0 {
+            return Err((
+                2,
+                "refusing fixture foreground qualify to window id 0".to_owned(),
+            ));
+        }
+        let proof_start = std::time::Instant::now();
+        if let Err(error) = self.prove_full(caller, wid, "qualify-full") {
+            return Err(refuse("qualify-proof", error));
+        }
+        if let Err(error) = self.prove_selected(wid, "qualify-selected") {
+            return Err(refuse("qualify-proof", error.into_message()));
+        }
+        if let Err(error) = self.prove_commit(caller, wid, "qualify-commit", true, None) {
+            return Err(refuse("qualify-proof", error));
+        }
+        let proof_us = proof_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let report = FixtureQualifyReport {
+            outcome: "qualified".to_owned(),
+            pid: self.session.pid,
+            wid,
+            caller: caller.to_owned(),
+            proof_us,
+            synthetic: false,
+            note: "existing foreground preserved and re-proved (full + selected + frontmost commit); no focus dispatch, no socket focus, and no synthetic input; membership is not foreground evidence"
                 .to_owned(),
         };
         serde_json::to_string(&report).map_err(|e| (1, e.to_string()))
@@ -2519,9 +2712,73 @@ pub(crate) struct FixturePostReport {
     pub(crate) down_at_ns: Option<u64>,
     up_proof_us: u64,
     pub(crate) up_post_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rapid_timing: Option<RapidPostTiming>,
     released_bypass: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reselection: Option<ReselectionReport>,
+    synthetic: bool,
+    note: String,
+}
+
+/// Controller-local stamps. Compare controller intervals with product
+/// intake intervals; their process-relative clock origins are unrelated.
+#[derive(Debug, Clone, Default, Serialize)]
+struct RapidPostTiming {
+    pin_start_us: u64,
+    pin_end_us: u64,
+    down_commit: CommitReadTiming,
+    down_post_start_us: u64,
+    down_post_end_us: u64,
+    up_post_end_us: u64,
+}
+
+/// Each span wraps a single native read (or exact AX list/id join). Null
+/// means the branch was not taken, not that a read cost zero.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct CommitReadTiming {
+    slps_available: Option<CommitReadSpan>,
+    ax_trust: Option<CommitReadSpan>,
+    secure_input: Option<CommitReadSpan>,
+    session_lock: Option<CommitReadSpan>,
+    cg_post_access: Option<CommitReadSpan>,
+    app_identity: Option<CommitReadSpan>,
+    cg_windows: Option<CommitReadSpan>,
+    ax_application: Option<CommitReadSpan>,
+    ax_windows: Option<CommitReadSpan>,
+    ax_id_join: Option<CommitReadSpan>,
+    ax_title: Option<CommitReadSpan>,
+    ax_focused_title: Option<CommitReadSpan>,
+    workspace_frontmost: Option<CommitReadSpan>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CommitReadSpan {
+    start_us: u64,
+    end_us: u64,
+}
+
+fn time_commit_read<T>(span: Option<&mut Option<CommitReadSpan>>, read: impl FnOnce() -> T) -> T {
+    let Some(span) = span else { return read() };
+    let start_us = crate::stage_timing::now_us();
+    let result = read();
+    *span = Some(CommitReadSpan {
+        start_us,
+        end_us: crate::stage_timing::now_us(),
+    });
+    result
+}
+
+/// One preserved-foreground qualification (see
+/// [`FixtureDriver::qualify_foreground`]): the exact window was already
+/// frontmost/selected and remains so; nothing was dispatched to acquire it.
+#[derive(Debug, Clone, Serialize)]
+struct FixtureQualifyReport {
+    outcome: String,
+    pid: u32,
+    wid: u32,
+    caller: String,
+    proof_us: u64,
     synthetic: bool,
     note: String,
 }
@@ -2824,16 +3081,26 @@ mod tests {
             self.order.borrow_mut().push("fresh");
             self.fresh.clone()
         }
-        fn commit_reads(&self, _sess: &BoundSession, _wid: u32) -> Result<CommitReads, String> {
-            let mut calls = self.commit_calls.borrow_mut();
-            *calls += 1;
-            self.order.borrow_mut().push("commit");
-            if *calls >= 2
-                && let Some(rest) = self.commit_rest.clone()
-            {
-                return rest;
-            }
-            self.commit_first.clone()
+        fn commit_gates(&self, timing: Option<&mut CommitReadTiming>) -> Result<(), String> {
+            time_commit_read(timing.map(|t| &mut t.session_lock), || self.session_gates())
+        }
+        fn commit_reads(
+            &self,
+            _sess: &BoundSession,
+            _wid: u32,
+            timing: Option<&mut CommitReadTiming>,
+        ) -> Result<CommitReads, String> {
+            time_commit_read(timing.map(|t| &mut t.workspace_frontmost), || {
+                let mut calls = self.commit_calls.borrow_mut();
+                *calls += 1;
+                self.order.borrow_mut().push("commit");
+                if *calls >= 2
+                    && let Some(rest) = self.commit_rest.clone()
+                {
+                    return rest;
+                }
+                self.commit_first.clone()
+            })
         }
         fn post_key(&self, pid: u32, key: u16, flags: u64, down: bool) -> Result<u64, String> {
             self.posts.borrow_mut().push((pid, key, flags, down));
@@ -3760,6 +4027,81 @@ mod tests {
     }
 
     #[test]
+    fn qualify_foreground_preserves_foreground_without_posts_or_refocus() {
+        let transport = ScriptTransport::passing();
+        let driver = FixtureDriver::bind(
+            &transport,
+            &announcement(NONCE),
+            NONCE,
+            SIGNER,
+            test_admission(),
+        )
+        .expect("binds");
+        let report = driver.qualify_foreground("a", 7).expect("qualifies");
+        let value: serde_json::Value = serde_json::from_str(&report).expect("report parses");
+        assert_eq!(value["outcome"], "qualified");
+        assert_eq!(value["pid"], 4242);
+        assert_eq!(value["wid"], 7);
+        assert_eq!(value["caller"], "a");
+        assert_eq!(value["synthetic"], false);
+        // Preserving, never acquiring: exactly the post path's proof order
+        // (full -> selected -> frontmost commit) and no input post at all.
+        // A focus dispatch would not ride this transport, but any synthetic
+        // input or reselection would change this order/count.
+        assert_eq!(
+            *transport.order.borrow(),
+            vec!["full", "selected", "commit"]
+        );
+        assert!(transport.posts.borrow().is_empty());
+        assert_eq!(*transport.designated_calls.borrow(), 1);
+        assert_eq!(*transport.full_calls.borrow(), 1);
+        assert_eq!(*transport.selected_calls.borrow(), 1);
+        assert_eq!(*transport.commit_calls.borrow(), 1);
+        assert_eq!(*transport.fresh_calls.borrow(), 0);
+
+        // Selected attribution lost: refuse before the commit, post nothing.
+        let mut moved = ScriptTransport::passing();
+        moved.selected = Err(selected_mismatch(
+            9,
+            "refusing fixture post: selected oracle disagrees on pid 4242 wid 7; refusing",
+        ));
+        let driver = FixtureDriver::bind(
+            &moved,
+            &announcement(NONCE),
+            NONCE,
+            SIGNER,
+            test_admission(),
+        )
+        .expect("binds");
+        let err = driver.qualify_foreground("a", 7).unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(err.1.contains("selected oracle disagrees"), "{}", err.1);
+        assert_eq!(*moved.order.borrow(), vec!["full", "selected"]);
+        assert!(moved.posts.borrow().is_empty());
+
+        // Foreign frontmost at the commit: refuse after the exact selected
+        // sample, still posting nothing (foreground is never repaired here).
+        let mut foreign = ScriptTransport::passing();
+        foreign.commit_first = Ok(CommitReads {
+            front_pid: Some(999),
+            ..good_commit()
+        });
+        let driver = FixtureDriver::bind(
+            &foreign,
+            &announcement(NONCE),
+            NONCE,
+            SIGNER,
+            test_admission(),
+        )
+        .expect("binds");
+        let err = driver.qualify_foreground("a", 7).unwrap_err();
+        assert_eq!(err.0, 1);
+        assert!(err.1.contains("frontmost"), "{}", err.1);
+        assert_eq!(*foreign.order.borrow(), vec!["full", "selected", "commit"]);
+        assert!(foreign.posts.borrow().is_empty());
+    }
+
+    #[test]
     fn selected_loss_after_full_refuses_before_any_post() {
         // Same-PID focus move to another fixture window after the full
         // proof: the app is frontmost and the target wid still exists, so
@@ -4459,7 +4801,7 @@ mod tests {
         )
         .expect("binds");
         let err = driver
-            .prove_commit("a", 7, "commit-test", true)
+            .prove_commit("a", 7, "commit-test", true, None)
             .unwrap_err();
         assert!(
             err.contains("no bound window incarnation"),
@@ -4628,6 +4970,79 @@ mod tests {
     }
 
     #[test]
+    fn rapid_down_pin_drift_after_selected_emits_no_down() {
+        // Event order: the rapid-only pin runs inside the down commit
+        // path after the blocking full/selected reads and before the
+        // commit's final foreground sampling. A pin refusal therefore
+        // emits no down (and never reaches commit sampling), while a
+        // passing pin posts the usual down/up pair with the bypass
+        // never consulted.
+        let transport = ScriptTransport::passing();
+        let driver = bind_scripted(&transport);
+        let err = driver
+            .post_pinned("a", 7, "focus-right", ProbeModifier::Ctrl, &|| {
+                Err("rapid pin: staged current drifted outside the owned SIDs".to_owned())
+            })
+            .unwrap_err();
+        assert_eq!(err.0, 1, "{err:?}");
+        assert!(
+            err.1.contains("rapid pin: staged current drifted"),
+            "unexpected: {}",
+            err.1
+        );
+        assert!(err.1.contains("\"released_bypass\":false"), "{}", err.1);
+        assert_eq!(*transport.full_calls.borrow(), 1);
+        assert_eq!(*transport.selected_calls.borrow(), 1);
+        assert_eq!(
+            *transport.commit_calls.borrow(),
+            0,
+            "pin refusal must precede final foreground sampling"
+        );
+        assert!(
+            transport.posts.borrow().is_empty(),
+            "pin drift must emit no down: {:?}",
+            transport.posts.borrow()
+        );
+
+        let transport = ScriptTransport::passing();
+        let driver = bind_scripted(&transport);
+        let pin_sample = std::cell::Cell::new(0);
+        let report = driver
+            .post_pinned("a", 7, "focus-right", ProbeModifier::Ctrl, &|| {
+                pin_sample.set(crate::stage_timing::now_us());
+                Ok(())
+            })
+            .expect("passing pin posts");
+        let evidence = serde_json::to_value(report).unwrap();
+        let timing = &evidence["rapid_timing"];
+        let commit = &timing["down_commit"];
+        let stamps = [
+            timing["pin_start_us"].as_u64().unwrap(),
+            pin_sample.get(),
+            timing["pin_end_us"].as_u64().unwrap(),
+            commit["session_lock"]["start_us"].as_u64().unwrap(),
+            commit["session_lock"]["end_us"].as_u64().unwrap(),
+            commit["workspace_frontmost"]["start_us"].as_u64().unwrap(),
+            commit["workspace_frontmost"]["end_us"].as_u64().unwrap(),
+            timing["down_post_start_us"].as_u64().unwrap(),
+            timing["down_post_end_us"].as_u64().unwrap(),
+            timing["up_post_end_us"].as_u64().unwrap(),
+        ];
+        assert!(
+            stamps.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{stamps:?}"
+        );
+        assert_eq!(
+            *transport.posts.borrow(),
+            vec![
+                (4242, 0x7C, 0x0004_0000, true),
+                (4242, 0x7C, 0x0004_0000, false),
+            ]
+        );
+        assert_eq!(*transport.commit_calls.borrow(), 2);
+    }
+
+    #[test]
     fn post_path_owns_release_without_settle_sleep() {
         // Structural contract: the production path arms the pending-key
         // guard, checks the latched interrupt at explicit sequence points,
@@ -4692,12 +5107,13 @@ mod tests {
             "down order is full -> selected -> commit -> post"
         );
         // Foreground acquisition never samples attribution: the focus
-        // region (through the CLI entry) calls no selected step.
+        // region (through the next driver method, which legitimately
+        // re-proves selected attribution) calls no selected step.
         let focus_region = production
             .split("pub fn focus(")
             .nth(1)
             .expect("focus fn")
-            .split("pub fn run_fixture_post(")
+            .split("pub fn qualify_foreground(")
             .next()
             .unwrap_or("");
         assert!(
@@ -4771,7 +5187,7 @@ mod tests {
             .nth(1)
             .expect("live impl");
         let commit_fn = live_impl
-            .split("fn commit_reads(&self")
+            .split("fn commit_reads(")
             .nth(1)
             .expect("commit fn")
             .split("\n    fn ")
@@ -4895,6 +5311,7 @@ mod tests {
             down_at_ns: None,
             up_proof_us: 901,
             up_post_us: 11,
+            rapid_timing: None,
             released_bypass: false,
             reselection: None,
             synthetic: true,
