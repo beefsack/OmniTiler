@@ -49,7 +49,7 @@ something looks subtle or surprising.
 - Latest-state convergence governs drift correction; superseded publications are dropped rather than replayed.
 
 ### B. Core State-Machine Invariants & Resilience (`docs/principles.md#ordering-and-races`, `#resilience`)
-- **Guaranteed retirement:** Every retained/pending object (`PendingFocus`, `TransferKind::View`, `RetainedSelection`, `RetainedFloat`, `RetainedNativeCreation`, `StateBinding`) must retire or reconcile on every failure, unproven-feedback, sibling-close, follow-send/migration supersession, disconnect, role-change, and binding-less flight path. Never hide a stale transfer only at publication while leaving retained state stuck.
+- **Guaranteed retirement:** Every retained/pending object (`PendingFocus`, `TransferKind::View`, `RetainedSelection`, `RetainedFloat`, `RetainedNativeCreation`, `StateBinding`, and adapter-side retained queues/claims) must retire or reconcile on every exit path per `docs/principles.md#simplicity` (including unproven feedback, sibling close, and cross-report/cross-event cases where the owning flight or job retires before the proving receipt, event, or observed host state arrives). Never hide a stale transfer only at publication while leaving retained state stuck.
 - **Fail closed on missing/held authority:** Do not guess mutable targets (such as falling back to `screens.first()`) when required authority facts (such as `primary` under `PrimaryOnly`) are absent or held.
 - **Narrowest-scope isolation:** Bad or conflicting rows hold/refuse only the affected row, window, command, or domain - never reject a whole report for one bad row.
 - **Bounded state & anti-oscillation:** Verify bounds and cleanup on maps, predecessor lists, and retry budgets; verify transient observation gaps (unreadable hints, missing work area) do not silently reset burst/clamp guards or wedge future recovery; never replay refused explicit user intent on recovery edges.
@@ -84,6 +84,7 @@ something looks subtle or surprising.
 
 ### E. Test Honesty & Verification (`docs/principles.md#testing`)
 - Fixtures match real producer wire shapes (sentinel values, native types, object disappearance).
+- Regression tests drive production entry points (reports, commands, adapter events) rather than hand-seeding internal state or calling internal helpers directly, except where the real path cannot run in tests with the reason stated in the test (`docs/principles.md#testing`).
 - For string-parsed log or trace assertions in unit tests, cross-check the test fixture string against the producer's exact `format!`/`Debug` implementation (including newtype `Debug` formatting) so synthetic fixtures cannot mask a real-output mismatch.
 - Whenever a commit modifies existing test assertions, confirm the change reflects intended spec/contract semantics rather than hiding a regression.
 - Verify offline vs live evidence honesty: live-untested items must not be marked fully closed without keeping deferred live verification tracked in `docs/backlog.md` or port notes.
