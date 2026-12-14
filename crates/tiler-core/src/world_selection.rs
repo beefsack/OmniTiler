@@ -532,6 +532,40 @@ impl WorldTransaction<'_> {
         });
     }
 
+    /// A partial shared detached return replaces bindings on `admitted`.
+    /// Move a displaced carrier to an output whose old view still needs
+    /// proof; the new command owns neither that flight nor its scope.
+    pub(crate) fn rekey_shared_view_siblings(&mut self, admitted: &[OutputId]) {
+        let bindings = &mut self.world.settlement.retained_selection;
+        for output in admitted {
+            let sibling = bindings.get(output).and_then(|binding| {
+                binding.view_targets.iter().find_map(|(sibling, target)| {
+                    (target.is_pending()
+                        && !admitted.contains(sibling)
+                        && !bindings.contains_key(sibling))
+                    .then(|| sibling.clone())
+                })
+            });
+            if let Some(sibling) = sibling
+                && let Some(mut binding) = bindings.remove(output)
+            {
+                // The old focus belonged to the displaced issuing output.
+                // Only the remaining native view obligations move.
+                binding.effect = None;
+                binding.members.clear();
+                binding.feedback = None;
+                binding.arrival_ready = false;
+                binding
+                    .affected
+                    .retain(|out| binding.view_targets.contains_key(out));
+                binding
+                    .selected
+                    .retain(|home| binding.view_targets.contains_key(&home.output));
+                bindings.insert(sibling, binding);
+            }
+        }
+    }
+
     /// Whether one resolved selection focus target may take the
     /// host-owned native route: host-owned domains only, with the same
     /// awaitShown carrier as the native-free route but native desktop

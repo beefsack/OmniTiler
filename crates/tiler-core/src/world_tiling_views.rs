@@ -351,6 +351,19 @@ impl WorldTransaction<'_> {
             })
     }
 
+    /// Publication on this exact output makes a live view a predecessor;
+    /// a flight minted earlier in the current batch has not been exposed.
+    fn live_view_was_published(&self, output: &OutputId) -> bool {
+        self.world.settlement.retained.iter().any(|retained| {
+            matches!(retained.target.kind, TransferKind::View)
+                && retained.target.target_output == *output
+                && self.prev_reply_transfers.iter().any(|previous| {
+                    previous.operation_id == retained.target.operation_id
+                        && previous.target_output == *output
+                })
+        })
+    }
+
     /// Retire every view flight on `output`, returning the superseded
     /// parent operation when a live flight was removed. The exact-current
     /// return retires the old obligation under that parent instead of
@@ -700,25 +713,19 @@ impl WorldTransaction<'_> {
         // in this same batch (unpublished): captured before retention
         // replaces the flight. Only the unpublished same-batch shape
         // keeps the no-binding exact-return optimization below.
-        let predecessor_published = self
-            .world
-            .settlement
-            .retained
-            .iter()
-            .filter(|retained| {
-                matches!(retained.target.kind, TransferKind::View)
-                    && retained.target.target_output == *output
-            })
-            .any(|retained| {
-                self.prev_reply_transfers.iter().any(|previous| {
-                    previous.operation_id == retained.target.operation_id
-                        && previous.target_output == retained.target.target_output
-                })
-            });
+        let predecessor_published = self.live_view_was_published(output);
+        let exact_return_fenced = |tx: &Self, out: &OutputId| {
+            let published = if out == output {
+                predecessor_published
+            } else {
+                tx.live_view_was_published(out)
+            };
+            published || tx.live_view_ambiguously_evidenced(out)
+        };
         // Affected outputs for selection authorization: shared mode fans
         // out to every live output, otherwise just the target output.
         // Departing views are captured before retention moves them.
-        let affected: Vec<OutputId> = if self.connection.workspace_mode_setting()
+        let mut affected: Vec<OutputId> = if self.connection.workspace_mode_setting()
             == crate::workspace_scope::WorkspaceMode::Shared
         {
             let mut live: Vec<String> = self
@@ -733,7 +740,7 @@ impl WorldTransaction<'_> {
         } else {
             vec![output.clone()]
         };
-        let departing: Vec<DomainKey> = affected
+        let mut departing: Vec<DomainKey> = affected
             .iter()
             .filter_map(|out| {
                 self.logical_command_view(out).map(|view| DomainKey {
@@ -799,31 +806,34 @@ impl WorldTransaction<'_> {
             // with a detached obligation while keeping the read-gap rule
             // per output (never a Desktop fallback write).
             for out in &affected {
-                if plan.is_exact(out) && !self.live_view_ambiguously_evidenced(out) {
+                if plan.is_exact(out) && !exact_return_fenced(self, out) {
                     if let Some(parent) = self.retire_view_on(out) {
                         retired.push((out.clone(), parent));
                     }
                     continue;
                 }
-                if changed || plan.detached_for(out).is_some() {
+                let destination = plan.detached_for(out);
+                if changed
+                    || destination.is_some()
+                    || first_bound_return == Some(out)
+                    || self.proven_desktop_obligation(out, workspace, &plan, &intent)
+                {
+                    if !changed
+                        && detached_any
+                        && let Some(previous) =
+                            self.world.settlement.retained.iter().find(|flight| {
+                                flight.target.kind == TransferKind::View
+                                    && flight.target.target_output == *out
+                            })
+                    {
+                        retired.push((out.clone(), previous.target.operation_id.clone()));
+                    }
                     self.retain_view_inner_with_destination(
                         out,
                         workspace,
                         format!("op-{command_seq}"),
                         Some(command_seq),
-                        plan.detached_for(out).cloned(),
-                    );
-                    admitted.push(out.clone());
-                } else if first_bound_return == Some(out)
-                    || self.proven_desktop_obligation(out, workspace, &plan, &intent)
-                {
-                    // A native Desktop redundant sibling or a proved
-                    // same-logical detached return keeps the staged flight.
-                    self.retain_view_inner(
-                        out,
-                        workspace,
-                        format!("op-{command_seq}"),
-                        Some(command_seq),
+                        destination.cloned(),
                     );
                     admitted.push(out.clone());
                 }
@@ -832,7 +842,7 @@ impl WorldTransaction<'_> {
             }
         } else if detached_capable {
             if changed {
-                if !plan.is_exact(output) || self.live_view_ambiguously_evidenced(output) {
+                if !plan.is_exact(output) || exact_return_fenced(self, output) {
                     self.retain_view_inner_with_destination(
                         output,
                         workspace,
@@ -861,8 +871,8 @@ impl WorldTransaction<'_> {
                 // exact surface instead of a Desktop write. Already exact
                 // current is a proven redundant no-op (no View, no focus):
                 // the fresh current is the proof, unless the live flight
-                // carries ambiguous evidence (then retain instead).
-                if !plan.is_exact(output) || self.live_view_ambiguously_evidenced(output) {
+                // was published or carries ambiguous evidence.
+                if !plan.is_exact(output) || exact_return_fenced(self, output) {
                     self.retain_view_inner_with_destination(
                         output,
                         workspace,
@@ -1037,13 +1047,24 @@ impl WorldTransaction<'_> {
                 );
             }
         }
-        // Changed selections (and admitted detached returns) supersede
-        // retained selection authorization on every affected output, whether
-        // or not they resolve focus: latest intent wins and stale controlled
-        // targets must not survive.
+        // A same-home shared detached return can replace only some outputs.
+        // The skipped read-gap siblings still own their old obligations.
+        // Remove each displaced target, then keep any surviving sibling
+        // carrier out of the way of the newly admitted binding.
+        if shared && !changed && detached_any && admitted.len() < affected.len() {
+            self.retire_exact_superseded_selection(&retired);
+            self.rekey_shared_view_siblings(&admitted);
+            affected.retain(|out| admitted.contains(out));
+            departing.retain(|home| admitted.contains(&home.output));
+        }
+        // Latest intent wins on the affected outputs even without focus.
         self.prune_selection_for_outputs(&affected);
         let target_key = DomainKey {
-            output: output.clone(),
+            output: if affected.contains(output) {
+                output.clone()
+            } else {
+                admitted[0].clone()
+            },
             workspace: crate::directional::WorkspaceId(workspace.to_owned()),
         };
         // Any detached destination forces the whole binding focusless: no

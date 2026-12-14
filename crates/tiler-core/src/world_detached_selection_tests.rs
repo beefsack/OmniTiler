@@ -391,6 +391,106 @@ fn exact_redundant_return_sends_no_view_and_no_focus() {
 }
 
 #[test]
+fn detached_exact_previous_keeps_published_desktop_predecessor() {
+    for shared in [false, true] {
+        let mut engine = detached_engine(shared);
+        seed_home_scene(&mut engine, "ws-away");
+        let screens = || vec![screen("out-a", 0)];
+        let detached = || vec![detached_row("out-a", &["n-home", "n-away"], "surf-away")];
+        let selected = accepted(
+            &mut engine,
+            &command_report(
+                10,
+                screens(),
+                home_windows(),
+                detached(),
+                "out-a",
+                "ws-home",
+            ),
+        );
+        assert!(
+            selected
+                .transfers
+                .iter()
+                .any(|row| row.kind == TransferKind::View
+                    && row.operation_id == "op-10"
+                    && row.target_workspace == "ws-home"),
+            "the Desktop select was published before Previous (shared={shared})"
+        );
+
+        let mut previous = report(
+            11,
+            11,
+            screens(),
+            home_windows(),
+            Some(11),
+            Some(WorldCommand::SelectPrevious {
+                output: Some(out("out-a")),
+            }),
+        );
+        previous.native = detached();
+        let returned = accepted(&mut engine, &previous);
+        let flight = returned
+            .transfers
+            .iter()
+            .find(|row| row.kind == TransferKind::View && row.operation_id == "op-11")
+            .expect("exact detached echo cannot discard a published predecessor");
+        assert_eq!(flight.target_workspace, "ws-away");
+        assert_eq!(
+            flight
+                .detached_destination
+                .as_ref()
+                .map(|dest| &dest.surface),
+            Some(&detached_ref("out-a", "surf-away"))
+        );
+        assert!(returned.focus_request.is_none());
+
+        let mut late = observation_report(
+            12,
+            screens(),
+            home_windows(),
+            vec![native_row("out-a", &["n-home", "n-away"], "n-home")],
+        );
+        let source = ViewRef::Detached(detached_ref("out-a", "surf-away"));
+        late.view_attempts.push(ViewAttempt {
+            operation_id: "op-10".to_owned(),
+            target_output: out("out-a"),
+            target_workspace: "ws-home".to_owned(),
+            disposition: FrameSetter::Accepted,
+            pre: Some(source.clone()),
+            post: Some(ViewRef::Native {
+                output: out("out-a"),
+                workspace: crate::ids::NativeWorkspaceId::parse("n-home").expect("native home"),
+            }),
+            baseline: Some(source),
+            attempt_ms: 10,
+            post_member: None,
+        });
+        let after_late = accepted(&mut engine, &late);
+        assert!(
+            after_late
+                .transfers
+                .iter()
+                .any(|row| row.kind == TransferKind::View
+                    && row.operation_id == "op-11"
+                    && row.target_workspace == "ws-away"
+                    && !row.held),
+            "the older arrival must reconcile without displacing the detached return (shared={shared})"
+        );
+        assert_eq!(
+            engine
+                .world
+                .workspace
+                .views
+                .get("out-a")
+                .map(String::as_str),
+            Some("ws-away"),
+            "the older Desktop arrival is not external selection"
+        );
+    }
+}
+
+#[test]
 fn same_home_gap_never_becomes_a_desktop_fallback_write() {
     let mut engine = detached_engine(false);
     ring(&mut engine, "out-a", &["ws-home", "ws-away"]);
@@ -2605,6 +2705,15 @@ fn shared_changed_select_guards_only_the_detached_output() {
 
 #[test]
 fn shared_exact_current_return_keeps_the_read_gap_siblings_binding_carrier() {
+    assert_partial_shared_return_preserves_sibling("out-a");
+}
+
+#[test]
+fn shared_return_from_the_read_gap_output_keeps_its_older_carrier() {
+    assert_partial_shared_return_preserves_sibling("out-b");
+}
+
+fn assert_partial_shared_return_preserves_sibling(command_output: &str) {
     let mut engine = detached_engine(true);
     for (output, window) in [("out-a", "win-fs-a"), ("out-b", "win-fs-b")] {
         ring(&mut engine, output, &["ws-home", "ws-away"]);
@@ -2651,13 +2760,8 @@ fn shared_exact_current_return_keeps_the_read_gap_siblings_binding_carrier() {
     );
     assert_eq!(view_flights(&engine).len(), 2);
 
-    // out-a already reads its exact detached destination, so it retires its
-    // own flight and its frozen obligation: the fresh current supersedes the
-    // old target instead of fabricating a Settled verdict for it. out-b has
-    // a physical read gap and no planned destination, so it is not admitted
-    // and its earlier flight keeps proving through the shared binding. The
-    // command supersedes only out-a's flight, never the read-gap sibling's
-    // carrier.
+    // out-a has an exact detached echo but also a published predecessor.
+    // It gets a new binding without taking out-b's read-gap obligation.
     accepted(
         &mut engine,
         &command_report(
@@ -2668,24 +2772,26 @@ fn shared_exact_current_return_keeps_the_read_gap_siblings_binding_carrier() {
                 detached_row("out-a", &["n-home", "n-away"], "surf-a"),
                 gap_row("out-b", &["n-home", "n-away"]),
             ],
-            "out-a",
+            command_output,
             "ws-home",
         ),
     );
     let flights = view_flights(&engine);
-    assert_eq!(
-        flights.len(),
-        1,
-        "the exact sibling retires only its own flight: {flights:?}"
-    );
-    assert_eq!(flights[0].target.target_output, out("out-b"));
-    assert_eq!(flights[0].command_seq, Some(10));
+    assert_eq!(flights.len(), 2, "each output still has its own flight");
+    assert!(flights.iter().any(|flight| {
+        flight.target.target_output == out("out-b") && flight.command_seq == Some(10)
+    }));
+    let exact = flights
+        .iter()
+        .find(|flight| flight.target.target_output == out("out-a"))
+        .expect("the exact output receives the newer flight");
+    assert_eq!(exact.command_seq, Some(11));
     let binding = engine
         .world
         .settlement
         .retained_selection
-        .get(&out("out-a"))
-        .expect("the read-gap sibling keeps its settlement carrier");
+        .get(&out("out-b"))
+        .expect("the read-gap sibling keeps its settlement carrier under its own key");
     assert_eq!(binding.parent_op, "op-10");
     assert!(
         binding
@@ -2701,13 +2807,33 @@ fn shared_exact_current_return_keeps_the_read_gap_siblings_binding_carrier() {
         binding.view_targets
     );
 
-    // The preserved carrier is still usable: once the read-gap sibling
-    // proves its own frozen destination, the shared terminal publishes and
-    // retires both the binding and the sibling's flight.
-    let done = accepted(
+    // The newer op can settle on fresh proof while the read-gap sibling
+    // still owns the original operation and scope.
+    let partial = accepted(
         &mut engine,
         &observation_report(
             12,
+            screens(),
+            vec![detached_fact("win-fs-a", "out-a", "surf-a", 100)],
+            vec![
+                detached_row("out-a", &["n-home", "n-away"], "surf-a"),
+                gap_row("out-b", &["n-home", "n-away"]),
+            ],
+        ),
+    );
+    assert_eq!(partial.switch_settled.len(), 1, "{partial:?}");
+    assert_eq!(partial.switch_settled[0].operation_id, "op-11");
+    assert_eq!(partial.switch_settled[0].output, out("out-a"));
+    assert!(partial.transfers.iter().any(|row| {
+        row.kind == TransferKind::View
+            && row.target_output == out("out-b")
+            && row.operation_id == "op-10"
+            && row.held
+    }));
+    let done = accepted(
+        &mut engine,
+        &observation_report(
+            13,
             screens(),
             vec![
                 detached_fact("win-fs-a", "out-a", "surf-a", 100),
@@ -2719,14 +2845,14 @@ fn shared_exact_current_return_keeps_the_read_gap_siblings_binding_carrier() {
             ],
         ),
     );
+    let sibling = done
+        .switch_settled
+        .iter()
+        .find(|event| event.output == out("out-b"))
+        .expect("the surviving sibling publishes its own terminal");
+    assert_eq!(sibling.operation_id, "op-10");
     assert_eq!(
-        done.switch_settled.len(),
-        1,
-        "the surviving sibling obligation proves: {done:?}"
-    );
-    assert_eq!(done.switch_settled[0].operation_id, "op-10");
-    assert_eq!(
-        done.switch_settled[0].outcome,
+        sibling.outcome,
         crate::world_report::SwitchOutcome::Complete
     );
     assert!(
@@ -2794,9 +2920,10 @@ fn shared_exact_current_return_retires_a_distinct_old_destination_before_the_sib
     // out-a now reads the same member on a different detached surface, so
     // its exact-current return proves the fresh current but not the frozen
     // surf-a obligation typed into the binding. out-b has a physical read
-    // gap and keeps the earlier flight proving. The superseded obligation
-    // must retire by its own output and parent, never stay pending against a
-    // destination the exact return did not reach.
+    // gap and keeps the earlier flight proving. The published surf-a
+    // predecessor stays with the new surf-a2 flight, but no longer owns a
+    // selection verdict in the read-gap sibling's binding.
+    let old_revision = binding.rev;
     accepted(
         &mut engine,
         &command_report(
@@ -2812,17 +2939,15 @@ fn shared_exact_current_return_retires_a_distinct_old_destination_before_the_sib
         ),
     );
     let flights = view_flights(&engine);
-    assert_eq!(
-        flights.len(),
-        1,
-        "the exact sibling retires only its own flight: {flights:?}"
-    );
-    assert_eq!(flights[0].target.target_output, out("out-b"));
+    assert_eq!(flights.len(), 2, "one flight per output: {flights:?}");
+    assert!(flights.iter().any(|flight| {
+        flight.target.target_output == out("out-b") && flight.command_seq == Some(10)
+    }));
     let binding = engine
         .world
         .settlement
         .retained_selection
-        .get(&out("out-a"))
+        .get(&out("out-b"))
         .expect("the read-gap sibling keeps its settlement carrier");
     assert_eq!(binding.parent_op, "op-10");
     assert!(
@@ -2838,21 +2963,15 @@ fn shared_exact_current_return_retires_a_distinct_old_destination_before_the_sib
         "the live sibling obligation stays pending: {:?}",
         binding.view_targets
     );
-    assert!(
-        !engine
-            .world
-            .settlement
-            .selection_scopes
-            .contains_key(&out("out-a")),
-        "the superseded output's scope retires by its own revision match"
+    assert_ne!(
+        engine.world.settlement.selection_scopes[&out("out-a")].rev,
+        old_revision,
+        "the admitted output has only the new scope"
     );
-    assert!(
-        engine
-            .world
-            .settlement
-            .selection_scopes
-            .contains_key(&out("out-b")),
-        "the read-gap sibling keeps its scope"
+    assert_eq!(
+        engine.world.settlement.selection_scopes[&out("out-b")].rev,
+        old_revision,
+        "the read-gap sibling keeps its original scope"
     );
 
     // Once the read-gap sibling proves its frozen destination the surviving
@@ -2873,16 +2992,17 @@ fn shared_exact_current_return_retires_a_distinct_old_destination_before_the_sib
             ],
         ),
     );
-    assert_eq!(
-        done.switch_settled.len(),
-        1,
-        "the surviving sibling proves the shared terminal: {done:?}"
-    );
-    assert_eq!(done.switch_settled[0].operation_id, "op-10");
-    assert_eq!(
-        done.switch_settled[0].outcome,
-        crate::world_report::SwitchOutcome::Complete
-    );
+    assert_eq!(done.switch_settled.len(), 2, "{done:?}");
+    for (output, op) in [("out-a", "op-11"), ("out-b", "op-10")] {
+        assert!(
+            done.switch_settled.iter().any(|event| {
+                event.output == out(output)
+                    && event.operation_id == op
+                    && event.outcome == crate::world_report::SwitchOutcome::Complete
+            }),
+            "each output proves its own operation: {done:?}"
+        );
+    }
     assert!(
         view_flights(&engine).is_empty(),
         "the sibling flight retires with its terminal"
@@ -2962,7 +3082,7 @@ fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
 }
 
 #[test]
-fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
+fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecessor() {
     let mut engine = detached_engine(false);
     ring(&mut engine, "out-a", &["ws-1", "ws-2"]);
     view(&mut engine, "out-a", "ws-1");
@@ -3020,10 +3140,10 @@ fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
         "the detached obligation is still pending"
     );
 
-    // The exact-current return to the other detached scene supersedes the
-    // open flight without minting its own: the retired flight must not leave
-    // the superseded binding stranded.
-    let (_, dispositions) = accepted_with_dispositions(
+    // The prior publication survives in the new flight, not as an obsolete
+    // selection binding or scope with independent settlement authority.
+    let previous_revision = binding.rev;
+    let (returned, dispositions) = accepted_with_dispositions(
         &mut engine,
         &command_report(
             11,
@@ -3034,28 +3154,28 @@ fn exact_detached_return_retires_the_superseded_binding_with_the_flight() {
             "ws-2",
         ),
     );
-    assert!(
-        view_flights(&engine).is_empty(),
-        "the superseded detached flight retires"
+    let flights = view_flights(&engine);
+    assert_eq!(flights.len(), 1, "one latest selection flight");
+    assert_eq!(flights[0].target.operation_id, "op-11");
+    assert_eq!(flights[0].view_predecessors[0].target.operation_id, "op-10");
+    assert_eq!(
+        engine.world.settlement.retained_selection[&out("out-a")].parent_op,
+        "op-11",
+        "the old selection binding is pruned"
+    );
+    assert_ne!(
+        engine.world.settlement.selection_scopes[&out("out-a")].rev,
+        previous_revision,
+        "the old selection scope is pruned"
     );
     assert!(
-        engine.world.settlement.retained_selection.is_empty(),
-        "the superseded binding is pruned with its flight: {:?}",
-        engine.world.settlement.retained_selection
+        dispositions
+            .iter()
+            .any(|entry| entry.seq == 11
+                && matches!(entry.disposition, CommandDisposition::Executed(_))),
+        "a published predecessor prevents an exact redundant disposition: {dispositions:?}"
     );
-    assert!(
-        engine.world.settlement.selection_scopes.is_empty(),
-        "the superseded scope is pruned"
-    );
-    assert!(
-        dispositions.iter().any(|entry| entry.seq == 11
-            && entry.disposition
-                == CommandDisposition::RedundantDetached(DetachedDestination {
-                    surface: detached_ref("out-a", "surf-2"),
-                    member: WindowId("win-fs-2".to_owned()),
-                })),
-        "the exact detached return carries its redundant disposition: {dispositions:?}"
-    );
+    assert!(returned.focus_request.is_none());
 }
 
 // --- Review 7/8 M4: same-logical Desktop return from an unhomed detached
