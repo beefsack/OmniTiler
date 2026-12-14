@@ -1,0 +1,840 @@
+use crate::world_transaction::WorldTransaction;
+use std::collections::BTreeSet;
+
+use crate::directional::OutputId;
+
+use super::shared_order_conflict;
+
+impl WorldTransaction<'_> {
+    /// Adopt native bindings before ring/view settlement.
+    ///
+    /// Capability-named notes: late desktops belong to pending creations,
+    /// not outside adoption; one execution authorization per op; logical
+    /// order follows observed native order (no insertion-ordinal
+    /// assumption); a complete snapshot prunes vanished ids (removal, not
+    /// rename; partial/absent rows never remove). Native current views are
+    /// staged into echoes before desires mint, so a pruned-away stale view
+    /// never recreates.
+    pub(crate) fn converge_native_pre(&mut self) {
+        use crate::workspace_scope::WorkspaceMode;
+        if !self.connection.host_owned_workspace_domains() {
+            return;
+        }
+        let shared = self.connection.workspace_mode_setting() == WorkspaceMode::Shared;
+        let slots = self.connection.shared_roster_slots();
+        if slots {
+            self.observe_shared_slots();
+        } else {
+            self.prune_retained_creations();
+            self.clear_retired_by_evidence();
+            // Consume raw creation attempts once per report, before any
+            // mode or inventory-completeness branch: the adapter drains
+            // its pending attempt lane in the report that carries the
+            // receipt even when the topology readback is partial, so a
+            // later complete observation with no repeated receipt still
+            // settles the first exact evidence.
+            self.stage_native_creation_attempts();
+        }
+        if shared {
+            self.converge_native_shared();
+        } else if !slots {
+            // Static primary-only secondaries never adopt outside desktops,
+            // settle creations, prune vanished bindings, or reorder rings:
+            // their one logical workspace binds only a complete singleton
+            // native row and authorizes no native create/delete/view.
+            let live: Vec<String> = self
+                .world
+                .staged
+                .screens
+                .iter()
+                .map(|screen| screen.output.0.clone())
+                .collect();
+            for output in &live {
+                if self.primary_only_static_output(output) {
+                    continue;
+                }
+                self.prune_vanished_output(output);
+                self.settle_native_creations(output);
+            }
+            for output in &live {
+                if self.primary_only_static_output(output) {
+                    continue;
+                }
+                self.reorder_ring_to_native(output);
+            }
+            // Physical-return binding carry before adoption: a renamed
+            // live handle carrying a displaced origin's physical identity
+            // reclaims that origin's native bindings for its owned units,
+            // so the adoption below reuses the reclaimed logicals instead
+            // of minting fresh ids. Only reclaimed owned units, only
+            // staged-ordered valid natives; collision/held conservative
+            // (never steals a live binding, never double-binds).
+            self.carry_return_bindings();
+            for output in &live {
+                if self.primary_only_static_output(output) {
+                    self.adopt_static_secondary_output(output);
+                } else {
+                    self.adopt_native_output(output);
+                }
+            }
+        }
+        if !slots {
+            self.retry_pending_source_releases();
+        }
+        let outputs: Vec<OutputId> = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| screen.output.clone())
+            .collect();
+        for output in &outputs {
+            // Native-only view receipts (this function returns early
+            // without the capability): the explicit logical echo is
+            // never evidence and never conflicts. The staged echo
+            // derives solely from the native current; an unknown
+            // current stages nothing so the retained view holds.
+            match self.native_echo_for(output) {
+                Some(native) => {
+                    self.world.staged.echoes.insert(output.0.clone(), native);
+                }
+                None => {
+                    self.world.staged.echoes.remove(&output.0);
+                }
+            }
+        }
+        // Idle external-selection adoption: a complete known native
+        // current with no owning core view transfer is adopted into the
+        // retained view, never reasserted against. Runs before lifecycle
+        // so pruning sees the adopted (shown) row as viewed.
+        self.adopt_idle_native_echoes();
+        if !shared && !slots {
+            let live: Vec<String> = self
+                .world
+                .staged
+                .screens
+                .iter()
+                .map(|screen| screen.output.0.clone())
+                .collect();
+            for output in &live {
+                if self.primary_only_static_output(output) {
+                    continue;
+                }
+                self.ensure_native_creations(output);
+            }
+        }
+    }
+
+    /// Physical-return native binding carry (host-owned, separate-view
+    /// only): for each displaced origin whose disconnect-time panel
+    /// identity matches exactly one live handle, copy that origin's
+    /// `(origin, native) -> owned logical` bindings onto the live handle
+    /// so adoption reuses the reclaimed logicals. Mirrors the return
+    /// matching in [`WorldEngine::converge_logical_pre`] (same unique
+    /// physical match, same ambiguous-hold); runs before adoption mints
+    /// fresh ids. Conservative: only owned units, only natives in the
+    /// live handle's staged order, never steals an existing live binding
+    /// and never binds a logical that already has one there.
+    fn carry_return_bindings(&mut self) {
+        let live_panels: Vec<(String, crate::world_report::OutputIdentity)> = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| (screen.output.0.clone(), screen.identity.clone()))
+            .collect();
+        let live_refs: Vec<(&str, &crate::world_report::OutputIdentity)> = live_panels
+            .iter()
+            .map(|(handle, identity)| (handle.as_str(), identity))
+            .collect();
+        let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
+        let matched = self.matched_physical_returns(&live_refs, &origins);
+        let live_set: BTreeSet<String> = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| screen.output.0.clone())
+            .collect();
+        for (origin, live_handle) in matched {
+            let Some(entry) = self.world.workspace.displaced.get(&origin) else {
+                continue;
+            };
+            let owned = entry.owned.clone();
+            let order: BTreeSet<String> = self
+                .world
+                .staged
+                .observation
+                .native
+                .iter()
+                .find(|row| row.output.0 == live_handle)
+                .map(|row| row.native_order.iter().cloned().collect())
+                .unwrap_or_default();
+            if order.is_empty() {
+                if !live_set.contains(&origin) {
+                    self.world
+                        .settlement
+                        .native_map
+                        .retain(|(out, _), logical| out != &origin || !owned.contains(logical));
+                }
+                continue;
+            }
+            let out = OutputId(live_handle.clone());
+            for id in &owned {
+                if self.native_binding_for(&live_handle, id).is_some() {
+                    continue;
+                }
+                let natives: Vec<String> = self
+                    .world
+                    .settlement
+                    .native_map
+                    .iter()
+                    .filter(|((out, _), logical)| out == &origin && *logical == id)
+                    .map(|((_, native), _)| native.clone())
+                    .collect();
+                for native in natives {
+                    if !order.contains(&native) {
+                        continue;
+                    }
+                    if self.native_logical(&out, &native).is_some() {
+                        continue;
+                    }
+                    self.world
+                        .settlement
+                        .native_map
+                        .insert((live_handle.clone(), native), id.clone());
+                }
+            }
+            // Dead-origin cleanup (verified dead): pending policy SOURCE
+            // lookups home live post-return; non-policy flights may still
+            // reference the dead handle but never read these rows.
+            if !live_set.contains(&origin) {
+                self.world
+                    .settlement
+                    .native_map
+                    .retain(|(out, _), logical| out != &origin || !owned.contains(logical));
+            }
+        }
+    }
+
+    /// Discard a creation only when its ring or output disappeared. An
+    /// identifiable but unreadable screen is still present.
+    fn prune_retained_creations(&mut self) {
+        let staged = &self.world.staged;
+        let mapping = &self.world.workspace.mapping;
+        self.world.settlement.retained_creations.retain(|retained| {
+            mapping
+                .get(&retained.target_output.0)
+                .is_some_and(|ring| ring.iter().any(|id| id == &retained.logical_workspace))
+                && (staged
+                    .screens
+                    .iter()
+                    .any(|screen| screen.output == retained.target_output)
+                    || staged
+                        .held_screens
+                        .iter()
+                        .any(|screen| screen.output == retained.target_output))
+        });
+    }
+
+    /// Prune vanished native ids for one output on a complete snapshot:
+    /// the row is present, the screen is complete, and the inventory is
+    /// complete. Vanished pairs delete; a logical left unbound everywhere
+    /// is lifecycle removal, never a rename. Partial or absent rows never
+    /// prune.
+    fn prune_vanished_output(&mut self, output: &str) {
+        if !self.native_list_complete(output) {
+            return;
+        }
+        let Some(order) = self
+            .world
+            .staged
+            .observation
+            .native
+            .iter()
+            .find(|entry| entry.output.0 == output)
+            .map(|entry| entry.native_order.clone())
+        else {
+            return;
+        };
+        let live: BTreeSet<String> = order.into_iter().collect();
+        self.world
+            .settlement
+            .native_map
+            .retain(|(out, native), _| out != output || live.contains(native));
+    }
+
+    /// Adopt one static secondary's single native surface under a
+    /// host-owned primary-only selector. The output keeps exactly one
+    /// logical workspace: an ordinary single-workspace bootstrap runs
+    /// when native readiness skipped it, and a complete singleton native
+    /// order binds (or truthfully rebinds) that workspace. Missing, empty,
+    /// retired, or conflicting multi-row observations bind nothing rather
+    /// than inventing a fact; no native create/delete/view write is
+    /// authorized.
+    fn adopt_static_secondary_output(&mut self, output: &str) {
+        if self
+            .world
+            .workspace
+            .mapping
+            .get(output)
+            .is_none_or(Vec::is_empty)
+        {
+            let out = OutputId(output.to_owned());
+            let _ = self.create_trailing_workspace(&out, self.connection.default_tiled());
+        }
+        if !self.native_list_complete(output) {
+            return;
+        }
+        let Some([native]) = self
+            .world
+            .staged
+            .observation
+            .native
+            .iter()
+            .find(|entry| entry.output.0 == output)
+            .map(|entry| entry.native_order.as_slice())
+        else {
+            return;
+        };
+        if self.is_locally_retired(output, native) {
+            return;
+        }
+        let Some(logical) = self
+            .world
+            .workspace
+            .mapping
+            .get(output)
+            .filter(|ring| ring.len() == 1)
+            .map(|ring| &ring[0])
+        else {
+            return;
+        };
+        let out = OutputId(output.to_owned());
+        if self
+            .native_logical(&out, native)
+            .is_some_and(|existing| existing != *logical)
+        {
+            return;
+        }
+        let bound = self.native_binding_for(output, logical);
+        if bound.as_deref() == Some(native.as_str()) {
+            return;
+        }
+        let native = native.clone();
+        let logical = logical.clone();
+        // A complete singleton readback is positive proof of this output's
+        // only native surface: drop a stale pair for the logical that is
+        // absent from it, then bind the proven pair.
+        if let Some(stale) = bound {
+            self.world
+                .settlement
+                .native_map
+                .remove(&(output.to_owned(), stale));
+        }
+        self.world
+            .settlement
+            .native_map
+            .insert((output.to_owned(), native), logical);
+    }
+
+    /// Adopt one output's native list (separate-view modes): initial
+    /// adoption builds the ring in native order; later reports bind
+    /// outside-created desktops to fresh logical ids at native-order
+    /// position, never by renaming another logical (a vanished id within
+    /// the generation is removal, never rename). While a pending creation
+    /// is unresolved, unmapped desktops are never adopted as outside
+    /// creations (late desktops belong to the pending creation); a
+    /// multi-candidate collision holds with `AmbiguousCreation`.
+    fn adopt_native_output(&mut self, output: &str) {
+        let Some(order) = self
+            .world
+            .staged
+            .observation
+            .native
+            .iter()
+            .find(|entry| entry.output.0 == output)
+            .map(|entry| entry.native_order.clone())
+        else {
+            return;
+        };
+        if order.is_empty() || !self.native_list_complete(output) {
+            return;
+        }
+        let out = OutputId(output.to_owned());
+        let ring_empty = self
+            .world
+            .workspace
+            .mapping
+            .get(output)
+            .is_some_and(Vec::is_empty);
+        if ring_empty {
+            let mut ids = Vec::with_capacity(order.len());
+            for native in &order {
+                if let Some(existing) = self.native_logical(&out, native) {
+                    if !ids.contains(&existing) {
+                        ids.push(existing);
+                    }
+                    continue;
+                }
+                // Locally retired natives never re-adopt without positive
+                // output-local evidence (cleared before adoption above).
+                if self.is_locally_retired(output, native) {
+                    continue;
+                }
+                let Some(id) =
+                    self.create_trailing_workspace(&out, self.connection.default_tiled())
+                else {
+                    break;
+                };
+                self.world
+                    .settlement
+                    .native_map
+                    .insert((output.to_owned(), native.clone()), id.clone());
+                ids.push(id);
+            }
+            self.world
+                .workspace
+                .mapping
+                .insert(output.to_owned(), ids.clone());
+            let current = self
+                .world
+                .staged
+                .observation
+                .native
+                .iter()
+                .find(|entry| entry.output.0 == output)
+                .and_then(|entry| entry.current_native.clone());
+            let view = current
+                .and_then(|current| self.native_logical(&out, &current))
+                .filter(|logical| ids.iter().any(|id| id == logical))
+                .or_else(|| ids.first().cloned());
+            if let Some(view) = view {
+                self.world.workspace.views.insert(output.to_owned(), view);
+            }
+            return;
+        }
+        let pending_here = self
+            .world
+            .settlement
+            .retained_creations
+            .iter()
+            .any(|retained| retained.target_output.0 == output);
+        let unmapped: Vec<String> = order
+            .iter()
+            .filter(|native| self.native_logical(&out, native).is_none())
+            .cloned()
+            .collect();
+        if unmapped.is_empty() {
+            return;
+        }
+        if pending_here {
+            return;
+        }
+        // Outside creation always mints a fresh logical id: reusing a
+        // retired or unbound logical for a new native desktop would rename
+        // a vanished id within the generation, which is forbidden. The
+        // retired logical is lifecycle removal; the newcomer is adoption.
+        // Locally retired natives suppress here until cleared by positive
+        // output-local evidence.
+        for (index, native) in order.iter().enumerate() {
+            if self.native_logical(&out, native).is_some() {
+                continue;
+            }
+            if self.is_locally_retired(output, native) {
+                continue;
+            }
+            let predecessors = order[..index]
+                .iter()
+                .filter(|id| self.native_logical(&out, id).is_some())
+                .count();
+            let Some(id) = self.create_trailing_workspace(&out, self.connection.default_tiled())
+            else {
+                break;
+            };
+            self.world
+                .settlement
+                .native_map
+                .insert((output.to_owned(), native.clone()), id.clone());
+            if let Some(ring) = self.world.workspace.mapping.get_mut(output)
+                && ring.last().is_some_and(|tail| tail == &id)
+            {
+                ring.pop();
+            }
+            let tail_unbound = self
+                .world
+                .workspace
+                .mapping
+                .get(output)
+                .and_then(|ring| ring.last())
+                .is_some_and(|tail| !self.is_native_bound(tail));
+            let ring = self
+                .world
+                .workspace
+                .mapping
+                .entry(output.to_owned())
+                .or_default();
+            let at = predecessors.min(ring.len());
+            let at = if tail_unbound && at >= ring.len() && !ring.is_empty() {
+                ring.len() - 1
+            } else {
+                at
+            };
+            ring.insert(at, id);
+        }
+    }
+
+    /// Adopt native lists in shared (linked-view) mode: one unified ring
+    /// over the union of native ids in first-appearance order across
+    /// sorted outputs. Same id strings across outputs bind to the same
+    /// logical (linked views span displays); differing lists union without
+    /// dropping members. Pending creations settle first (late desktops
+    /// belong to them); multi-candidate collisions hold.
+    fn converge_native_shared(&mut self) {
+        let mut ordered: Vec<String> = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| screen.output.0.clone())
+            .collect();
+        ordered.sort();
+        if self.world.settlement.native_map.is_empty()
+            && shared_order_conflict(
+                &self.world.staged.screens,
+                &self.world.staged.observation.native,
+            )
+        {
+            return;
+        }
+        let mut union: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for output in &ordered {
+            let Some(order) = self
+                .world
+                .staged
+                .observation
+                .native
+                .iter()
+                .find(|entry| entry.output.0 == *output)
+                .map(|entry| entry.native_order.clone())
+            else {
+                continue;
+            };
+            for native in order {
+                if seen.insert(native.clone()) {
+                    union.push(native);
+                }
+            }
+        }
+        if union.is_empty() {
+            return;
+        }
+        if !self.world.staged.observation.inventory_complete {
+            return;
+        }
+        let all_complete = ordered.iter().all(|output| {
+            self.world
+                .staged
+                .screens
+                .iter()
+                .find(|screen| screen.output.0 == *output)
+                .is_some_and(|screen| screen.complete)
+        });
+        if !all_complete {
+            return;
+        }
+        if self.world.settlement.native_map.is_empty() {
+            let homed_live = self
+                .world
+                .workspace
+                .members
+                .values()
+                .any(|state| ordered.contains(&state.home.output.0));
+            if !homed_live {
+                for output in &ordered {
+                    self.world.workspace.mapping.remove(output);
+                    self.world.workspace.views.remove(output);
+                }
+            }
+        }
+        for output in &ordered {
+            self.prune_vanished_output(output);
+        }
+        let inhabited = ordered.iter().any(|output| {
+            self.world
+                .workspace
+                .mapping
+                .get(output)
+                .is_some_and(|ring| !ring.is_empty())
+        });
+        if !inhabited {
+            let first = ordered.first().cloned().unwrap_or_default();
+            let out = OutputId(first.clone());
+            let mut ids = Vec::with_capacity(union.len());
+            for native in &union {
+                let Some(id) =
+                    self.create_trailing_workspace(&out, self.connection.default_tiled())
+                else {
+                    break;
+                };
+                ids.push((native.clone(), id));
+            }
+            for output in &ordered {
+                let ring: Vec<String> = ids.iter().map(|(_, id)| id.clone()).collect();
+                self.world.workspace.mapping.insert(output.clone(), ring);
+            }
+            for output in &ordered {
+                for (native, id) in &ids {
+                    let observed = self.world.staged.observation.native.iter().any(|entry| {
+                        entry.output.0 == *output
+                            && entry.native_order.iter().any(|id| id == native)
+                    });
+                    if observed {
+                        self.world
+                            .settlement
+                            .native_map
+                            .insert((output.clone(), native.clone()), id.clone());
+                    }
+                }
+            }
+            let current = self
+                .world
+                .staged
+                .observation
+                .native
+                .iter()
+                .find(|entry| entry.output.0 == first)
+                .and_then(|entry| entry.current_native.clone());
+            let head = ids.first().map(|(_, id)| id.clone());
+            let view = current
+                .and_then(|current| {
+                    self.world
+                        .settlement
+                        .native_map
+                        .iter()
+                        .find(|((out, native), _)| out == &first && native == &current)
+                        .map(|(_, id)| id.clone())
+                })
+                .or(head);
+            if let Some(view) = view {
+                for output in &ordered {
+                    self.world
+                        .workspace
+                        .views
+                        .insert(output.clone(), view.clone());
+                }
+                self.world.workspace.history.prime_shared(&view);
+            }
+            return;
+        }
+        let mut blocked: BTreeSet<String> = BTreeSet::new();
+        for output in &ordered {
+            if self.settle_native_creations(output) {
+                // Scoped hold: only outputs with an outstanding creation
+                // facing fresh candidates suppress adoption. Unrelated
+                // outputs keep adopting their own outside desktops.
+                blocked.insert(output.clone());
+            }
+        }
+        self.adopt_native_shared_union(&ordered, &union, &blocked);
+        self.reorder_shared_rings(&ordered, &union);
+        self.ensure_native_creations_shared(&ordered);
+    }
+
+    /// Outside-adoption over the shared union: binds missing pairs and
+    /// allocates genuinely new ids once at union-order position on every
+    /// ring (spare stays last). Natives unmapped on a blocked output (an
+    /// outstanding creation faces fresh candidates there) are skipped
+    /// everywhere: hold, no guessing, no partial adoption of a race.
+    fn adopt_native_shared_union(
+        &mut self,
+        ordered: &[String],
+        union: &[String],
+        blocked: &BTreeSet<String>,
+    ) {
+        let first = ordered.first().cloned().unwrap_or_default();
+        let out = OutputId(first.clone());
+        for (index, native) in union.iter().enumerate() {
+            // A race on any blocked output poisons the whole native: an
+            // outstanding creation faces this candidate somewhere, so no
+            // output adopts or pairs it until the race resolves.
+            let raced = ordered.iter().any(|output| {
+                blocked.contains(output)
+                    && self.world.staged.observation.native.iter().any(|entry| {
+                        entry.output.0 == *output && entry.native_order.iter().any(|n| n == native)
+                    })
+                    && self
+                        .native_logical(&OutputId(output.clone()), native)
+                        .is_none()
+            });
+            if raced {
+                continue;
+            }
+            // Locally retired natives suppress ordinary re-adoption until
+            // cleared by positive evidence (cleared before adoption above).
+            // A retired pair on any observing output suppresses the whole
+            // native so the unified ring never partially adopts a race.
+            let retired = ordered.iter().any(|output| {
+                self.is_locally_retired(output, native)
+                    && self.world.staged.observation.native.iter().any(|entry| {
+                        entry.output.0 == *output && entry.native_order.iter().any(|n| n == native)
+                    })
+            });
+            if retired {
+                continue;
+            }
+            let at = union[..index]
+                .iter()
+                .filter(|predecessor| {
+                    self.world
+                        .settlement
+                        .native_map
+                        .iter()
+                        .any(|((_, bound), _)| bound == *predecessor)
+                })
+                .count();
+            if let Some(existing) = self
+                .world
+                .settlement
+                .native_map
+                .iter()
+                .find(|((_, bound), _)| bound == native)
+                .map(|(_, id)| id.clone())
+            {
+                for output in ordered {
+                    let observed = self.world.staged.observation.native.iter().any(|entry| {
+                        entry.output.0 == *output && entry.native_order.iter().any(|n| n == native)
+                    });
+                    if observed
+                        && !blocked.contains(output)
+                        && !self.is_locally_retired(output, native)
+                        && self
+                            .native_logical(&OutputId(output.clone()), native)
+                            .is_none()
+                    {
+                        self.world
+                            .settlement
+                            .native_map
+                            .insert((output.clone(), native.clone()), existing.clone());
+                    }
+                }
+                for output in ordered {
+                    let tail_unbound = self
+                        .world
+                        .workspace
+                        .mapping
+                        .get(output)
+                        .and_then(|ring| ring.last())
+                        .is_some_and(|tail| tail != &existing && !self.is_native_bound(tail));
+                    let ring = self
+                        .world
+                        .workspace
+                        .mapping
+                        .entry(output.clone())
+                        .or_default();
+                    if !ring.iter().any(|kept| kept == &existing) {
+                        let at = at.min(ring.len());
+                        if tail_unbound && at >= ring.len() && !ring.is_empty() {
+                            let back = ring.len() - 1;
+                            ring.insert(back, existing.clone());
+                        } else {
+                            ring.insert(at, existing.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(id) = self.create_trailing_workspace(&out, self.connection.default_tiled())
+            else {
+                break;
+            };
+            if let Some(ring) = self.world.workspace.mapping.get_mut(&first)
+                && ring.last().is_some_and(|tail| tail == &id)
+            {
+                ring.pop();
+            }
+            for output in ordered {
+                let observed = self.world.staged.observation.native.iter().any(|entry| {
+                    entry.output.0 == *output && entry.native_order.iter().any(|n| n == native)
+                });
+                if observed {
+                    self.world
+                        .settlement
+                        .native_map
+                        .insert((output.clone(), native.clone()), id.clone());
+                }
+                let tail_unbound = self
+                    .world
+                    .workspace
+                    .mapping
+                    .get(output)
+                    .and_then(|ring| ring.last())
+                    .is_some_and(|tail| tail != &id && !self.is_native_bound(tail));
+                let ring = self
+                    .world
+                    .workspace
+                    .mapping
+                    .entry(output.clone())
+                    .or_default();
+                if !ring.iter().any(|kept| kept == &id) {
+                    let at = at.min(ring.len());
+                    if tail_unbound && at >= ring.len() && !ring.is_empty() {
+                        let back = ring.len() - 1;
+                        ring.insert(back, id.clone());
+                    } else {
+                        ring.insert(at, id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Normalize shared rings so globally bound rows follow the union
+    /// order; unbound rows keep their existing relative order after the
+    /// bound prefix. Rings stay coherent across outputs while host
+    /// reorders propagate instead of sticking at insertion positions.
+    fn reorder_shared_rings(&mut self, ordered: &[String], union: &[String]) {
+        let mut bound_in_union: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for native in union {
+            let Some(logical) = self
+                .world
+                .settlement
+                .native_map
+                .iter()
+                .find(|((_, bound), _)| bound == native)
+                .map(|(_, id)| id.clone())
+            else {
+                continue;
+            };
+            if seen.insert(logical.clone()) {
+                bound_in_union.push(logical);
+            }
+        }
+        if bound_in_union.is_empty() {
+            return;
+        }
+        for output in ordered {
+            let Some(ring) = self.world.workspace.mapping.get(output).cloned() else {
+                continue;
+            };
+            if !bound_in_union
+                .iter()
+                .all(|id| ring.iter().any(|kept| kept == id))
+            {
+                continue;
+            }
+            let bound_set: BTreeSet<&str> = bound_in_union.iter().map(String::as_str).collect();
+            let mut next: Vec<String> = bound_in_union.clone();
+            for id in &ring {
+                if !bound_set.contains(id.as_str()) {
+                    next.push(id.clone());
+                }
+            }
+            if next != ring {
+                self.world.workspace.mapping.insert(output.clone(), next);
+            }
+        }
+    }
+}
