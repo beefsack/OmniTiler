@@ -96,10 +96,11 @@ Durable project trade-off rules, approved by the user.
   - Prefer converging to desired state over tracking individual operations:
     where re-applying is safe, re-apply rather than correlate each attempt.
     Before adding a retained tracking table, predecessor lane or per-operation
-    refusal path to `tiler-core`, prove desired-state convergence cannot handle
-    it and document its retirement on every exit path (arrival, refusal,
+    refusal path, prove desired-state convergence cannot handle it and
+    document its retirement on every exit path (for example arrival, refusal,
     supersession, follow-send/migration, role change, disconnect and
-    binding-less flights).
+    binding-less flights), including when the owning flight or job retires
+    before the proving receipt, event or observed host state arrives.
   - One mechanism per job and one general rule over special cases: store each
     fact once, give each kind of work one path, extend the existing mechanism
     before adding a parallel one, and record why where a special case remains
@@ -322,6 +323,12 @@ Durable project trade-off rules, approved by the user.
     boundaries are shaped exactly as real producers send them (sentinel
     values, native container types, identifier formats, objects that
     disappear on removal), preferably captured from real runs.
+  - Regression tests drive the production entry point that real hosts use
+    (reports, commands, adapter events), not internal state seeded by hand or
+    internal helpers called directly. Seed state or check source text only
+    where the real path cannot run in tests (such as live OS accessibility
+    calls), and say why in the test. Bring existing tests into line
+    opportunistically.
   - Every adapter passes the same shared contract conformance fixtures.
   - Platform code cites the host ordering guarantees it relies on, and tests
     cover the interleavings that matter, including those only some hosts
