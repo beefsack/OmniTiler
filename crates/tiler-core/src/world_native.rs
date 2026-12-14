@@ -489,9 +489,10 @@ impl WorldTransaction<'_> {
     }
 
     /// Unique retained home logical among the live members grounded on one
-    /// detached surface at the same output. Zero, several homes, or a
-    /// member homed elsewhere yields `None` (never a guess).
-    fn unique_detached_member_home(
+    /// detached surface at the same output. Members without a retained
+    /// home or homed on another output are skipped; zero or several
+    /// distinct homes yield `None` (never a guess).
+    pub(crate) fn unique_detached_member_home(
         &self,
         surface: &crate::world_report::DetachedRef,
     ) -> Option<String> {

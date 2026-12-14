@@ -1910,6 +1910,183 @@ fn detached_preimage_refusal_holds_under_the_gesture_barrier() {
 }
 
 #[test]
+fn homed_detached_called_refusal_reconciles_to_logical_home() {
+    // Genuine called refusal counterpart: a readable unchanged
+    // detached preimage/post proves the Desktop select was refused,
+    // so the same non-execution reconcile must settle the logical
+    // view to the surface's homed logical and discard the unconfirmed
+    // Previous rotation, exactly as for a before-call refusal.
+    let mut engine = detached_engine(false);
+    seed_home_scene(&mut engine, "ws-away");
+    let logical_previous_before = engine.world.workspace.history.logical_previous("out-a");
+    let screens = || vec![screen("out-a", 0)];
+    let detached = || vec![detached_row("out-a", &["n-home", "n-away"], "surf-away")];
+    let selected = accepted(
+        &mut engine,
+        &command_report(
+            10,
+            screens(),
+            home_windows(),
+            detached(),
+            "out-a",
+            "ws-home",
+        ),
+    );
+    assert!(
+        selected.transfers.iter().any(|row| {
+            row.kind == TransferKind::View
+                && row.operation_id == "op-10"
+                && row.target_workspace == "ws-home"
+        }),
+        "the Desktop select publishes before its refusal: {selected:?}"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some("ws-home"),
+        "execution tentatively moves the logical view"
+    );
+
+    let preimage = ViewRef::Detached(detached_ref("out-a", "surf-away"));
+    let mut refused = observation_report(11, screens(), home_windows(), detached());
+    refused.view_attempts = vec![ViewAttempt {
+        operation_id: "op-10".to_owned(),
+        target_output: out("out-a"),
+        target_workspace: "ws-home".to_owned(),
+        disposition: FrameSetter::Refused,
+        pre: Some(preimage.clone()),
+        post: Some(preimage),
+        baseline: None,
+        attempt_ms: 11,
+        post_member: None,
+    }];
+    let _ = accepted(&mut engine, &refused);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some("ws-away"),
+        "the refused select leaves the logical view at the detached home"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        logical_previous_before,
+        "genuine refusal leaves Previous history where it was before the select"
+    );
+    assert_ne!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some("ws-home".to_owned()),
+        "the refused target is not recorded as Previous"
+    );
+
+    let _ = accepted(
+        &mut engine,
+        &observation_report(12, screens(), home_windows(), detached()),
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some("ws-away"),
+        "idle observation keeps the detached logical home"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        logical_previous_before,
+        "idle adoption does not invert Previous onto the refused target"
+    );
+
+    let mut previous = report(
+        13,
+        13,
+        screens(),
+        home_windows(),
+        Some(13),
+        Some(WorldCommand::SelectPrevious {
+            output: Some(out("out-a")),
+        }),
+    );
+    previous.native = detached();
+    let reply = accepted(&mut engine, &previous);
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|row| row.target_workspace != "ws-home"),
+        "Previous must not retry the refused Desktop: {:?}",
+        reply.transfers
+    );
+    assert!(
+        view_flights(&engine)
+            .iter()
+            .all(|flight| flight.target.target_workspace != "ws-home"),
+        "no retained flight retries the refused Desktop"
+    );
+}
+
+#[test]
+fn unhomed_detached_called_refusal_has_no_logical_home_to_reconcile() {
+    // Control for the called-refusal lane: an unhomed detached source
+    // names no logical home, so a genuine called refusal cannot
+    // reconcile `views` to a retained non-target logical source.
+    let mut engine = detached_engine(false);
+    ring(&mut engine, "out-a", &["ws-home", "ws-away"]);
+    view(&mut engine, "out-a", "ws-home");
+    native_binding(&mut engine, "out-a", "n-home", "ws-home");
+    native_binding(&mut engine, "out-a", "n-away", "ws-away");
+    let screens = || vec![screen("out-a", 0)];
+    let windows = || vec![detached_fact("win-fs", "out-a", "surf-a", 100)];
+    let native = || vec![detached_row("out-a", &["n-home", "n-away"], "surf-a")];
+    let selected = accepted(
+        &mut engine,
+        &command_report(10, screens(), windows(), native(), "out-a", "ws-away"),
+    );
+    assert!(
+        selected.transfers.iter().any(|row| {
+            row.kind == TransferKind::View
+                && row.operation_id == "op-10"
+                && row.target_workspace == "ws-away"
+        }),
+        "the Desktop select publishes before its refusal: {selected:?}"
+    );
+
+    let preimage = ViewRef::Detached(detached_ref("out-a", "surf-a"));
+    let mut refused = observation_report(11, screens(), windows(), native());
+    refused.view_attempts = vec![ViewAttempt {
+        operation_id: "op-10".to_owned(),
+        target_output: out("out-a"),
+        target_workspace: "ws-away".to_owned(),
+        disposition: FrameSetter::Refused,
+        pre: Some(preimage.clone()),
+        post: Some(preimage),
+        baseline: None,
+        attempt_ms: 11,
+        post_member: None,
+    }];
+    let _ = accepted(&mut engine, &refused);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some("ws-away"),
+        "unhomed source: no logical home exists to reconcile the view to"
+    );
+}
+
+#[test]
 fn shared_exact_current_sibling_keeps_no_cursor_guard() {
     let mut engine = detached_engine(true);
     for output in ["out-a", "out-b"] {

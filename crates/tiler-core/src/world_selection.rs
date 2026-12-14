@@ -2421,15 +2421,23 @@ impl WorldTransaction<'_> {
         for (out, pre) in &refusals {
             self.note_detached_cursor_refusal(out, pre);
         }
-        // Genuine latest refusal with a readable Desktop preimage: the
-        // retained view settles to the observed source and the logical
-        // toggle reconciles from observed history. A detached-surface
-        // preimage creates no Desktop history entry (unhomed source).
-        // Idempotent with the ordinary refusal exit in settle_views_pre,
-        // which runs earlier in the same report when a flight survives.
+        // Genuine latest called refusal with a readable unchanged pair:
+        // the retained view settles to the observed source and the
+        // logical toggle reconciles from observed history. A homed
+        // detached-surface preimage settles the same way, to the
+        // surface's unique retained logical home. An unhomed (or
+        // ambiguously homed) surface names no logical source: it creates
+        // no history entry and leaves the view untouched. Idempotent with
+        // the ordinary refusal exit in settle_views_pre, which runs
+        // earlier in the same report when a flight survives.
         for (out, pre) in &refusals {
             if let crate::world_report::ViewRef::Native { workspace, .. } = pre
                 && let Some(logical) = self.native_logical(out, workspace.as_str())
+                && self.known_workspace(out, &logical)
+            {
+                self.record_proved_observed_view_and_reconcile_logical(out, &logical);
+            } else if let crate::world_report::ViewRef::Detached(surface) = pre
+                && let Some(logical) = self.unique_detached_member_home(surface)
                 && self.known_workspace(out, &logical)
             {
                 self.record_proved_observed_view_and_reconcile_logical(out, &logical);
