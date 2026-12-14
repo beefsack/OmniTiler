@@ -15,6 +15,11 @@
 #   OMNITILER_RELEASE_INTEGRATION=1 bash scripts/build-source-archive.test.sh
 set -uo pipefail
 
+if [[ "$(uname -s)" != "Linux" ]]; then
+  printf 'SKIP: build-source-archive.test.sh requires Linux for GNU tar and release target checks.\n'
+  exit 0
+fi
+
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCHIVE_SCRIPT_SRC="$REPO_ROOT/scripts/build-source-archive.sh"
 KPACKAGE_SCRIPT_SRC="$REPO_ROOT/scripts/build-kpackage.sh"

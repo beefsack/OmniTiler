@@ -106,3 +106,5 @@
   [third-party notices](docs/decisions/development.md#third-party-notices). Run
   `just check-third-party-notices`, `bash scripts/build-source-archive.test.sh`,
   and `node scripts/check-anti-cheat.mjs` before pushing.
+  See [workspace crate pre-push checks](docs/macos-dev-environment.md#workspace-crate-pre-push-checks)
+  for where to run each check when developing on macOS.

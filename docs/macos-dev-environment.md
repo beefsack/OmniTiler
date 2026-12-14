@@ -160,6 +160,22 @@ mise exec -- cargo clippy --locked -p tiler-core -p tiler-protocol -p tiler-maco
   stub, `#[cfg(target_os = "macos")]`-gate macOS-only helpers, and check
   the hosted jobs after pushing.
 
+#### Workspace crate pre-push checks
+
+When adding a workspace crate, run the checks in
+[Dependency Management](../AGENTS.md#dependency-management) from the
+repository root:
+
+- **macOS or Linux:** Run `node scripts/check-anti-cheat.mjs` where Node is
+  available. For script changes, `node --test scripts/*.test.mjs` also runs
+  on macOS; run it on Linux for Linux-specific coverage.
+- **Linux (devenv):** Run `just check-third-party-notices` after
+  `cargo fetch --locked`. The recipe is Linux-only, and `cargo-about` is
+  not in the macOS tool inventory.
+- **Linux (devenv):** Run `bash scripts/build-source-archive.test.sh`.
+  The suite requires GNU tar and checks release discovery of Linux and
+  Windows shipping targets. It skips on non-Linux hosts.
+
 ### 5. Signing: dev versus release
 
 - Local dev builds need no notarization; arm64 Mach-O executables normally

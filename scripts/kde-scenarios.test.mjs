@@ -2914,7 +2914,9 @@ test("PROCSTAT: production parser accepts the real stat shape (trailing newline)
   assert.equal(parseProcStat("", 4242), null);
 });
 
-test("PROCSTAT: live io reads a real process and a reaped pid", async () => {
+test("PROCSTAT: live io reads a real process and a reaped pid", {
+  skip: process.platform === "linux" ? false : "requires Linux /proc/<pid>/stat",
+}, async () => {
   const io = createLiveIo();
   const a = await io.procIdentity(process.pid);
   assert.match(String(a), /^[1-9][0-9]*$/, "own process has a numeric start tick");
@@ -2965,13 +2967,22 @@ test("LIVEIO: real exec status/stdout and real background spawn (waitLine, kill,
   assert.equal(bad.status, 3);
   const child = await io.spawnBackground([process.execPath, "-e",
     "console.log('ready-line');setInterval(()=>{},1000)"], {});
-  assert.ok(Number.isInteger(child.pid) && child.pid > 0);
-  assert.equal(await child.waitLine((l) => l === "ready-line", 20000), "ready-line");
-  const tick = await io.procIdentity(child.pid);
-  assert.match(String(tick), /^[1-9][0-9]*$/);
-  await child.kill("SIGTERM");
-  const ex = await child.exited(20000);
-  assert.ok(ex && ex.signal === "SIGTERM", J(ex));
+  let exit;
+  try {
+    assert.ok(Number.isInteger(child.pid) && child.pid > 0);
+    assert.equal(await child.waitLine((l) => l === "ready-line", 20000), "ready-line");
+    const tick = await io.procIdentity(child.pid);
+    if (process.platform === "linux") {
+      assert.match(String(tick), /^[1-9][0-9]*$/);
+    } else {
+      assert.equal(tick, null, "no /proc start tick on non-Linux");
+    }
+  } finally {
+    // A failed assertion must not leave the interval child keeping Node alive.
+    await child.kill("SIGTERM");
+    exit = await child.exited(20000);
+  }
+  assert.ok(exit && exit.signal === "SIGTERM", J(exit));
   assert.equal(await io.procIdentity(child.pid), null);
 });
 
@@ -2979,9 +2990,14 @@ test("LIVEIO: a background child writing 1 MB to stderr before its line still an
   const io = createLiveIo();
   const child = await io.spawnBackground([process.execPath, "-e",
     "process.stderr.write('x'.repeat(1<<20), () => { console.log('late-line'); setInterval(()=>{},1000); })"], {});
-  assert.equal(await child.waitLine((l) => l === "late-line", 20000), "late-line");
-  await child.kill("SIGTERM");
-  assert.ok(await child.exited(20000));
+  let exit;
+  try {
+    assert.equal(await child.waitLine((l) => l === "late-line", 20000), "late-line");
+  } finally {
+    await child.kill("SIGTERM");
+    exit = await child.exited(20000);
+  }
+  assert.ok(exit);
 });
 
 test("DESKS: fixture moved off the appended desktop after the join fails admission", async () => {
