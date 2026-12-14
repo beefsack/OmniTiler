@@ -2168,6 +2168,17 @@ v2 presentation relay are unchanged.
   post evidence. After proof, only newer coherent current and trustworthy
   actual foreground can ground a host-derived subject on that output.
   See the [detached fullscreen return decision](../decisions/contract.md#detached-fullscreen-return).
+- View attempts carry only `called`; there is no view `refused-before-call`
+  arm. A host whose pre-dispatch guard prevents its native selector call
+  emits no view receipt and keeps the latest View parked until a host event
+  changes the guard; it does not self-schedule retries. While an issued
+  native select still owes its receipt, the producer must not report that
+  output's current as known. Core correlates called receipts of superseded
+  published Views per output; see
+  [View supersession correlation](../decisions/contract.md#state-centric-contract).
+- Core plans detached destinations, detached pager slots and
+  `select-detached` only in per-output workspace modes; in `shared` mode
+  selection uses ordinary native Desktops on every output.
 - Membership disposition carries `called` for native calls and
   `already-at-target` for consumption of a transfer operation without a call
   (User 2026-11-17). The latter reports the exact operation, window and desired
