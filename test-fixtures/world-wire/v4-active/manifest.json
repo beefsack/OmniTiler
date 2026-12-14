@@ -741,6 +741,18 @@
       }
     },
     {
+      "id": "report-attempt-member-refused-before-call",
+      "file": "messages/report-attempt-member-refused-before-call.json",
+      "family": "WorldReport",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true,
+      "context": {
+        "hostOwned": true
+      }
+    },
+    {
       "id": "report-attempt-view-native",
       "file": "messages/report-attempt-view-native.json",
       "family": "WorldReport",
@@ -7441,6 +7453,10 @@
         {
           "fixture": "report-attempt-member-native",
           "pointer": "/memberAttempts/0"
+        },
+        {
+          "fixture": "report-attempt-member-refused-before-call",
+          "pointer": "/propertyAttempts/0"
         }
       ],
       "WorkspaceRef": [
