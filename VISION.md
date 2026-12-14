@@ -83,7 +83,12 @@ Behaviour is decided once, in a shared, platform-independent core: it owns the
 desired world state and as much shared functional state as possible, so every
 platform behaves the same. Platform-specific features or constraints reach the
 core only as platform-neutral capabilities, flags and options, never as
-platform-specific logic inside the core.
+platform-specific logic inside the core. Because the core and world contract
+are mission-critical shared infrastructure for every platform, their
+correctness, simplicity, performance and stability take precedence over working
+around any single host's fragile actuator; capabilities and contract extensions
+enter core only when they model a clean, general concept that keeps the shared
+state machine small and verifiable.
 
 The core publishes complete desired world state updates; platforms stay thin,
 apply only the latest world update and drop superseded intermediate updates.

@@ -37,7 +37,9 @@ Durable project trade-off rules, approved by the user.
   document; anything derivable from code or tests in a code comment or change
   record. State a thing once and link from elsewhere.
 - Principles, spec behavior, contract shape and decisions change only with
-  user approval. Before 0.1, a decision whose revisit condition is met is
+  user approval. Amendments carry their own date and explicit user-approval
+  record; never retroactively edit an earlier dated decision entry to absorb a
+  later change. Before 0.1, a decision whose revisit condition is met is
   reopened by default.
 
 ## General
@@ -93,6 +95,11 @@ Durable project trade-off rules, approved by the user.
     clever machinery.
   - Prefer converging to desired state over tracking individual operations:
     where re-applying is safe, re-apply rather than correlate each attempt.
+    Before adding a retained tracking table, predecessor lane or per-operation
+    refusal path to `tiler-core`, prove desired-state convergence cannot handle
+    it and document its retirement on every exit path (arrival, refusal,
+    supersession, follow-send/migration, role change, disconnect and
+    binding-less flights).
   - One mechanism per job and one general rule over special cases: store each
     fact once, give each kind of work one path, extend the existing mechanism
     before adding a parallel one, and record why where a special case remains
@@ -162,6 +169,13 @@ Durable project trade-off rules, approved by the user.
     per-OS tables, OS-specific strings, or platform-specific state, and core
     exchanges typed values while encoding, field names and byte limits belong
     to transport.
+  - Core change bar: a platform-driven change to `tiler-core` or the world
+    contract is permitted only after adapter-local handling and existing
+    desired-state convergence are shown insufficient, the design generalises
+    cleanly across hosts without parallel special-case fields (such as dual
+    preimage slots) or asymmetric per-lane refusal shapes, and every affected
+    codec (`tiler-protocol` and host codecs) and active conformance fixture is
+    updated in the same change.
   - Explicit user commands always reach core regardless of window state
     (fullscreen, game, floating, focus). Input capture may decline a chord only
     for mechanical reasons unrelated to window state (no binding, missing
@@ -352,6 +366,10 @@ Durable project trade-off rules, approved by the user.
     lines per test file.
   - The cap is a trigger to split by responsibility, not a hard limit;
     exceed it only when splitting would make the code harder to follow.
+  - In `tiler-core`, treat the 1,500-line production cap as an active split
+    trigger: do not add a new feature or settlement lane to a `tiler-core`
+    module already over ~2,000 production lines without first splitting or
+    simplifying its responsibilities.
   - Not enforced by tooling; split existing overruns opportunistically or via
     tracked backlog work.
 - Yields to: [Focus and Return on Investment](#focus-and-return-on-investment),
