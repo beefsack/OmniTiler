@@ -38,6 +38,21 @@ pub(crate) struct ViewPredecessor {
     pub(crate) attempt: Option<PropertyAttempt>,
 }
 
+/// A follow that superseded an output's Views, registered at its mint
+/// (send, gesture pair drop, or directional move). It outlives its
+/// `Window` flight, which may settle before the Desktop current catches
+/// up, so the follow can still retire the output's predecessor list.
+/// Only ever created at a mint and removed by supersession or proof:
+/// settlement never derives or recreates it.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewFollow {
+    pub(crate) operation_id: String,
+    pub(crate) target_workspace: String,
+    /// Latched only when the follow's own `Window` flight retired on
+    /// confirmed arrival with fresh receipt proof.
+    pub(crate) arrived: bool,
+}
+
 impl ViewPredecessor {
     pub(crate) fn matches(&self, output: &OutputId, attempt: &PropertyAttempt) -> bool {
         attempt.as_view().is_some_and(|view| {
@@ -181,6 +196,8 @@ pub(crate) struct SettlementState {
     /// to a logical workspace by consumers when needed).
     pub(crate) last_views: BTreeMap<OutputId, crate::world_report::ViewRef>,
     pub(crate) view_predecessors: BTreeMap<OutputId, Vec<ViewPredecessor>>,
+    /// Latest follow per output with a predecessor list; never outlives it.
+    pub(crate) view_follows: BTreeMap<OutputId, ViewFollow>,
     pub(crate) native_map: BTreeMap<(String, String), String>,
     pub(crate) retired_natives: BTreeMap<(String, String), String>,
     pub(crate) shared_roster: crate::world_roster::RosterState,
@@ -221,6 +238,7 @@ impl SettlementState {
             pending_source_releases: Vec::new(),
             last_views: BTreeMap::new(),
             view_predecessors: BTreeMap::new(),
+            view_follows: BTreeMap::new(),
             native_map: BTreeMap::new(),
             retired_natives: BTreeMap::new(),
             shared_roster: crate::world_roster::RosterState::default(),

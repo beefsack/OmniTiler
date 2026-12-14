@@ -1555,6 +1555,10 @@ impl WorldTransaction<'_> {
                     };
                     self.commit_send_member(window, &target);
                 }
+                // Gesture mints no View supersession (preserved route
+                // distinction); registration only records the follow for
+                // outputs already carrying a predecessor list.
+                self.register_view_follow(&transfer);
                 self.world.settlement.retained.push(transfer);
                 Some(GestureOutcome::Settled { committed: true })
             }

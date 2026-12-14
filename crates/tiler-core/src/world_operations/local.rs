@@ -330,6 +330,10 @@ impl WorldTransaction<'_> {
                 );
             }
         }
+        // Directional mints no View supersession (preserved route
+        // distinction); registration only records a follow for outputs
+        // already carrying a predecessor list.
+        self.register_view_follow(&next);
         retained.push(next);
         self.world.settlement.retained = retained;
     }
@@ -657,5 +661,95 @@ impl WorldTransaction<'_> {
             preconverged,
         };
         self.run_local_move_with_ctx(command_seq, &ctx, window, direction, same_axis_move)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directional::OutputId;
+    use crate::world_engine::WorldEngine;
+    use crate::world_settlement_state::ViewPredecessor;
+
+    fn transfer(follow: bool) -> RetainedTransfer {
+        RetainedTransfer {
+            target: TransferTarget {
+                operation_id: "op-dir".to_owned(),
+                kind: TransferKind::Window(WindowId("win-a".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: "ws-1".to_owned(),
+                follow,
+                held: false,
+            },
+            policy: false,
+            command_seq: Some(7),
+            source_output: OutputId("out-a".to_owned()),
+            source_workspace: "ws-9".to_owned(),
+            members: Vec::new(),
+            migration_refill: None,
+            migration_parent_op: None,
+            migration_initial_empty: false,
+            migration_source_index: None,
+            migration_source_view: None,
+            migration_target_view: None,
+            migration_terminal: None,
+            migration_selection_rev: None,
+            pending_member: None,
+            member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
+            pending_members: BTreeMap::new(),
+            pending_view: None,
+            detached_destination: None,
+        }
+    }
+
+    fn engine_with_predecessors() -> WorldEngine {
+        let mut engine =
+            WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+        engine.world.settlement.view_predecessors.insert(
+            OutputId("out-a".to_owned()),
+            vec![ViewPredecessor {
+                operation_id: "op-1".to_owned(),
+                target_workspace: "ws-5".to_owned(),
+                detached_destination: None,
+                attempt: None,
+            }],
+        );
+        engine
+    }
+
+    #[test]
+    fn directional_follow_mint_registers_follow_only_with_predecessor_list() {
+        // The common directional mint registers a follow for outputs
+        // already carrying a predecessor list; a plain (non-follow)
+        // transfer and a follow with no list register nothing.
+        let output = OutputId("out-a".to_owned());
+
+        let mut followed = engine_with_predecessors();
+        followed.tx(|tx| tx.retain_latest_window_transfer(transfer(true)));
+        let record = followed
+            .world
+            .settlement
+            .view_follows
+            .get(&output)
+            .expect("directional follow mint registered");
+        assert_eq!(record.operation_id, "op-dir");
+        assert_eq!(record.target_workspace, "ws-1");
+        assert!(!record.arrived);
+
+        let mut plain = engine_with_predecessors();
+        plain.tx(|tx| tx.retain_latest_window_transfer(transfer(false)));
+        assert!(
+            plain.world.settlement.view_follows.is_empty(),
+            "non-follow directional mint registers nothing"
+        );
+
+        let mut unlisted =
+            WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+        unlisted.tx(|tx| tx.retain_latest_window_transfer(transfer(true)));
+        assert!(
+            unlisted.world.settlement.view_follows.is_empty(),
+            "follow mint without a predecessor list registers nothing"
+        );
     }
 }

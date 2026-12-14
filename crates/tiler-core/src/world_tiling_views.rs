@@ -358,6 +358,11 @@ impl WorldTransaction<'_> {
     pub(crate) fn supersede_views_on(&mut self, affected: &[OutputId]) {
         let correlate = self.connection.host_owned_workspace_domains()
             && !self.connection.shared_roster_slots();
+        // A newer View or follow on the output replaces the latest follow.
+        self.world
+            .settlement
+            .view_follows
+            .retain(|output, _| !affected.contains(output));
         let mut retained = std::mem::take(&mut self.world.settlement.retained);
         for old in retained.extract_if(.., |old| {
             old.target.kind == TransferKind::View && affected.contains(&old.target.target_output)

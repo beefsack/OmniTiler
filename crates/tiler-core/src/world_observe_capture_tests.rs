@@ -7407,16 +7407,35 @@ fn follow_arrival_with_zero_view_attempt_retires_threw_predecessor() {
     });
     seed_window_transfer_4b2d(&mut engine, "op-follow");
     engine.world.settlement.retained[0].target.follow = true;
+    let follow_flight = engine.world.settlement.retained[0].clone();
+    engine.tx(|tx| tx.register_view_follow(&follow_flight));
     seed_selection_binding(&mut engine, "op-follow", false, &["out-a"]);
 
     // An exact Desktop echo without the follow member's independent
     // arrival is not proof that a newer follow superseded the thrown call.
+    // Arrival proof arrives through membership settlement: the follow
+    // flight retires there and only then latches.
     for (seq, member_native) in [(2, "n9"), (3, "n1")] {
         let mut report = view_pred_report_4b2d(seq, Some("n1"), true, Vec::new());
         report.windows[0].native_workspace = NativeWorkspaceFact::Value(member_native.to_owned());
         stage_v4_ingested(&mut engine, &report);
+        engine.world.staged.homing.insert(
+            WindowId("win-a".to_owned()),
+            DomainKey {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(
+                    if member_native == "n1" {
+                        "ws-1"
+                    } else {
+                        "ws-9"
+                    }
+                    .to_owned(),
+                ),
+            },
+        );
         engine.tx(|tx| {
             tx.settle_views_pre();
+            tx.settle_rest(None, &test_issue(&report), false);
             tx.settle_selection_switch(None, None);
         });
         if seq == 2 {
@@ -7602,6 +7621,556 @@ fn view_predecessor_exact_current_blocked_by_positive_evidence() {
     assert_eq!(
         published.world.workspace.views.get("out-a"),
         Some(&"ws-1".to_owned())
+    );
+}
+
+#[test]
+fn view_predecessor_accepted_stale_post_short_of_target_does_not_prove() {
+    // B1: an Accepted post naming the old Desktop (equal to the coherent
+    // current) for a predecessor targeting ws-5 does not prove the
+    // predecessor reached ws-5. The unissued successor returning to the
+    // current ws-1 stays fenced on the bare echo.
+    let mut blocked = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut blocked);
+    seed_view_successor_4b2d(
+        &mut blocked,
+        "op-2",
+        "ws-1",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Accepted,
+                Some("n9"),
+                Some("n1"),
+            )),
+        )],
+    );
+    stage_view_pred_4b2d(&mut blocked, 1, Some("n1"), true, Vec::new());
+    blocked.tx(|tx| tx.settle_views_pre());
+    assert_eq!(
+        blocked.world.settlement.retained.len(),
+        1,
+        "stale-post Accepted predecessor keeps the return fenced"
+    );
+    assert_eq!(view_pred_flight_4b2d(&blocked).target.operation_id, "op-2");
+    assert_eq!(
+        view_pred_entries_4b2d(&blocked).len(),
+        1,
+        "unverified Accepted post does not drain the predecessor"
+    );
+    assert_eq!(
+        blocked
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref_4b2d("n9")),
+        "baseline not rebased to the short post"
+    );
+    assert_eq!(
+        blocked.world.workspace.views.get("out-a"),
+        Some(&"ws-9".to_owned()),
+        "bare echo of the old Desktop does not settle the return"
+    );
+
+    // Control: an Accepted post that does reach the predecessor target
+    // (ws-5, the current) proves it and rebases the baseline.
+    let mut proved = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut proved);
+    seed_view_successor_4b2d(
+        &mut proved,
+        "op-2",
+        "ws-1",
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Accepted,
+                Some("n9"),
+                Some("n5"),
+            )),
+        )],
+    );
+    stage_view_pred_4b2d(&mut proved, 1, Some("n5"), true, Vec::new());
+    proved.tx(|tx| tx.settle_views_pre());
+    assert!(
+        view_pred_entries_4b2d(&proved).is_empty(),
+        "post reaching the target proves the predecessor"
+    );
+    assert_eq!(
+        proved
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref_4b2d("n5")),
+        "baseline rebased to the proved target"
+    );
+    assert_eq!(
+        proved.world.settlement.retained.len(),
+        1,
+        "successor to another Desktop stays pending"
+    );
+}
+
+#[test]
+fn follow_latch_member_fence_overflow_and_refused_predecessor() {
+    // The membership arrival latch requires the member fence clear:
+    // cap overflow and an unevidenced member predecessor block the
+    // follow flight's confirmed arrival even when fresh facts and the
+    // coherent current both name the follow target, while a member
+    // predecessor proven refused (non-executing) is pruned by the
+    // membership engine and does not block.
+    let seeded = |overflow: bool,
+                  member_predecessors: Vec<(
+        crate::world_report::TransferTarget,
+        Option<crate::world_attempts::PropertyAttempt>,
+    )>| {
+        let mut engine = settle_engine_4b2d_host();
+        seed_view_pred_world_4b2d(&mut engine);
+        let output = OutputId("out-a".to_owned());
+        engine
+            .world
+            .settlement
+            .last_views
+            .insert(output.clone(), native_ref_4b2d("n1"));
+        seed_view_transfer_4b2d(&mut engine, "op-select");
+        engine.world.settlement.retained[0].target.target_workspace = "ws-5".to_owned();
+        stage_view_pred_4b2d(
+            &mut engine,
+            1,
+            Some("n1"),
+            true,
+            vec![view_pred_attempt_4b2d(
+                "op-select",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )],
+        );
+        engine.tx(|tx| {
+            tx.settle_views_pre();
+            tx.supersede_views_on(std::slice::from_ref(&output));
+        });
+        seed_window_transfer_4b2d(&mut engine, "op-follow");
+        engine.world.settlement.retained[0].target.follow = true;
+        engine.world.settlement.retained[0].predecessor_overflowed = overflow;
+        engine.world.settlement.retained[0].member_predecessors = member_predecessors;
+        let follow_flight = engine.world.settlement.retained[0].clone();
+        engine.tx(|tx| tx.register_view_follow(&follow_flight));
+        let mut report = view_pred_report_4b2d(2, Some("n1"), true, Vec::new());
+        report.windows[0].native_workspace = NativeWorkspaceFact::Value("n1".to_owned());
+        stage_v4_ingested(&mut engine, &report);
+        engine.world.staged.homing.insert(
+            WindowId("win-a".to_owned()),
+            DomainKey {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId("ws-1".to_owned()),
+            },
+        );
+        engine.tx(|tx| {
+            tx.settle_views_pre();
+            tx.settle_rest(None, &test_issue(&report), false);
+        });
+        engine
+    };
+    let member_attempt = |attempt: Option<crate::world_attempts::PropertyAttempt>| {
+        vec![(
+            crate::world_report::TransferTarget {
+                operation_id: "op-x".to_owned(),
+                kind: TransferKind::Window(WindowId("win-a".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: "ws-5".to_owned(),
+                follow: false,
+                held: false,
+            },
+            attempt,
+        )]
+    };
+    let native_ws = |native: &str| crate::world_report::WorkspaceRef::Native {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
+    };
+
+    let overflowed = seeded(true, Vec::new());
+    assert_eq!(
+        view_pred_entries_4b2d(&overflowed).len(),
+        1,
+        "overflowed member fence blocks the follow latch"
+    );
+
+    let unevidenced = seeded(false, member_attempt(None));
+    assert_eq!(
+        view_pred_entries_4b2d(&unevidenced).len(),
+        1,
+        "unevidenced member predecessor blocks the follow latch"
+    );
+
+    let refused = crate::world_attempts::PropertyAttempt::from_member_attempt(
+        &crate::world_report::MemberAttempt {
+            operation_id: "op-x".to_owned(),
+            window: WindowId("win-a".to_owned()),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: "ws-5".to_owned(),
+            disposition: FrameSetter::Refused.into(),
+            pre: Some(native_ws("n1")),
+            post: Some(native_ws("n1")),
+            attempt_ms: 7,
+        },
+    );
+    let pruned = seeded(false, member_attempt(Some(refused)));
+    assert!(
+        view_pred_entries_4b2d(&pruned).is_empty(),
+        "proven-refused member predecessor is pruned and the follow latch fires"
+    );
+}
+
+#[test]
+fn follow_proved_clears_unevidenced_predecessor_only_on_member_arrival() {
+    // An unevidenced predecessor clears only on a proved follow: the
+    // coherent current naming the follow target is a bare echo while
+    // the follow member has not arrived, and the proved member arrival
+    // (fresh fact receipt at the target home) retires the list.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    let output = OutputId("out-a".to_owned());
+    engine
+        .world
+        .settlement
+        .last_views
+        .insert(output.clone(), native_ref_4b2d("n1"));
+    engine
+        .world
+        .settlement
+        .view_predecessors
+        .insert(output.clone(), vec![view_pred_4b2d("op-1", "ws-5", None)]);
+    seed_window_transfer_4b2d(&mut engine, "op-follow");
+    engine.world.settlement.retained[0].target.follow = true;
+    let follow_flight = engine.world.settlement.retained[0].clone();
+    engine.tx(|tx| tx.register_view_follow(&follow_flight));
+
+    let mut report = view_pred_report_4b2d(1, Some("n1"), true, Vec::new());
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("n9".to_owned());
+    stage_v4_ingested(&mut engine, &report);
+    engine.world.staged.homing.insert(
+        WindowId("win-a".to_owned()),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId("ws-9".to_owned()),
+        },
+    );
+    engine.tx(|tx| {
+        tx.settle_views_pre();
+        tx.settle_rest(None, &test_issue(&report), false);
+    });
+    assert_eq!(
+        view_pred_entries_4b2d(&engine).len(),
+        1,
+        "target current alone is a bare echo for an unevidenced predecessor"
+    );
+
+    let mut report = view_pred_report_4b2d(2, Some("n1"), true, Vec::new());
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("n1".to_owned());
+    stage_v4_ingested(&mut engine, &report);
+    engine.world.staged.homing.insert(
+        WindowId("win-a".to_owned()),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        },
+    );
+    engine.tx(|tx| {
+        tx.settle_views_pre();
+        tx.settle_rest(None, &test_issue(&report), false);
+    });
+    assert!(
+        view_pred_entries_4b2d(&engine).is_empty(),
+        "proved follow arrival clears the unevidenced predecessor"
+    );
+}
+
+#[test]
+fn follow_latch_closed_window_never_proves() {
+    // Closed-follow residual: a follow whose window closes in the same
+    // report that would otherwise prove arrival never latches, so the
+    // Threw predecessor keeps fencing. A closed window carries no safe
+    // arrival evidence for the follow.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    let output = OutputId("out-a".to_owned());
+    engine
+        .world
+        .settlement
+        .last_views
+        .insert(output.clone(), native_ref_4b2d("n1"));
+    engine.world.settlement.view_predecessors.insert(
+        output.clone(),
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    seed_window_transfer_4b2d(&mut engine, "op-follow");
+    engine.world.settlement.retained[0].target.follow = true;
+    let follow_flight = engine.world.settlement.retained[0].clone();
+    engine.tx(|tx| tx.register_view_follow(&follow_flight));
+    let mut report = view_pred_report_4b2d(1, Some("n1"), true, Vec::new());
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("n1".to_owned());
+    stage_v4_ingested(&mut engine, &report);
+    engine.world.staged.homing.insert(
+        WindowId("win-a".to_owned()),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        },
+    );
+    engine
+        .world
+        .staged
+        .closes
+        .insert(WindowId("win-a".to_owned()));
+    engine.tx(|tx| {
+        tx.settle_views_pre();
+        tx.settle_rest(None, &test_issue(&report), false);
+    });
+    assert_eq!(
+        view_pred_entries_4b2d(&engine).len(),
+        1,
+        "closed follow window cannot prove the follow"
+    );
+}
+
+#[test]
+fn older_follow_arrival_after_newer_view_supersession_does_not_clear_predecessor() {
+    // A newer View supersession removes the follow record before the
+    // older follow Window flight's confirmed arrival. The later
+    // arrival (fresh receipt at the follow target, coherent current
+    // naming that target) must not revive the removed record or
+    // clear the retained predecessor: only a record still
+    // registered for that follow can latch.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    let output = OutputId("out-a".to_owned());
+    engine
+        .world
+        .settlement
+        .last_views
+        .insert(output.clone(), native_ref_4b2d("n1"));
+    engine.world.settlement.view_predecessors.insert(
+        output.clone(),
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    seed_window_transfer_4b2d(&mut engine, "op-follow");
+    engine.world.settlement.retained[0].target.follow = true;
+    let follow_flight = engine.world.settlement.retained[0].clone();
+    engine.tx(|tx| tx.register_view_follow(&follow_flight));
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .view_follows
+            .get(&output)
+            .map(|record| record.operation_id.as_str()),
+        Some("op-follow"),
+        "old follow registered at its mint"
+    );
+
+    // The newer View supersedes the output before the older Window
+    // flight arrives, invalidating its follow record.
+    engine.tx(|tx| tx.supersede_views_on(std::slice::from_ref(&output)));
+    assert!(
+        !engine.world.settlement.view_follows.contains_key(&output),
+        "newer view supersession removes the older follow record"
+    );
+    assert_eq!(
+        view_pred_entries_4b2d(&engine).len(),
+        1,
+        "supersession itself leaves the retained predecessor unresolved"
+    );
+
+    // Confirmed fresh arrival of the older follow: receipt and
+    // homing at its target (ws-1) with the coherent current there.
+    let mut report = view_pred_report_4b2d(1, Some("n1"), true, Vec::new());
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("n1".to_owned());
+    stage_v4_ingested(&mut engine, &report);
+    engine.world.staged.homing.insert(
+        WindowId("win-a".to_owned()),
+        DomainKey {
+            output: output.clone(),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        },
+    );
+    engine.tx(|tx| {
+        tx.settle_views_pre();
+        tx.settle_rest(None, &test_issue(&report), false);
+    });
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|retained| retained.target.operation_id != "op-follow"),
+        "older follow flight retired on confirmed arrival, so its latch handoff ran"
+    );
+    assert!(
+        !engine.world.settlement.view_follows.contains_key(&output),
+        "superseded follow record is not revived by the older arrival"
+    );
+    let entries = view_pred_entries_4b2d(&engine);
+    assert_eq!(
+        entries.len(),
+        1,
+        "retained predecessor remains unresolved after the superseded follow arrival: {entries:?}"
+    );
+    assert_eq!(entries[0].operation_id, "op-1");
+    assert_eq!(entries[0].target_workspace, "ws-5");
+}
+
+#[test]
+fn follow_arrival_during_gesture_barrier_latches_but_defers_clear() {
+    // Confirmed membership arrival during a gesture barrier latches
+    // the follow but must not clear same-report (the settle_views_pre
+    // barrier guard); the latched arrival clears at the first
+    // post-barrier evaluation.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    let output = OutputId("out-a".to_owned());
+    engine
+        .world
+        .settlement
+        .last_views
+        .insert(output.clone(), native_ref_4b2d("n1"));
+    engine.world.settlement.view_predecessors.insert(
+        output.clone(),
+        vec![view_pred_4b2d(
+            "op-1",
+            "ws-5",
+            Some(view_pred_attempt_4b2d(
+                "op-1",
+                "ws-5",
+                FrameSetter::Threw,
+                Some("n1"),
+                None,
+            )),
+        )],
+    );
+    seed_window_transfer_4b2d(&mut engine, "op-follow");
+    engine.world.settlement.retained[0].target.follow = true;
+    let follow_flight = engine.world.settlement.retained[0].clone();
+    engine.tx(|tx| tx.register_view_follow(&follow_flight));
+
+    let mut report = view_pred_report_4b2d(1, Some("n1"), true, Vec::new());
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("n1".to_owned());
+    stage_v4_ingested(&mut engine, &report);
+    engine.world.staged.homing.insert(
+        WindowId("win-a".to_owned()),
+        DomainKey {
+            output: output.clone(),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        },
+    );
+    engine.world.staged.gesture_barrier = true;
+    engine.tx(|tx| {
+        tx.settle_views_pre();
+        tx.settle_rest(None, &test_issue(&report), false);
+    });
+    assert_eq!(
+        view_pred_entries_4b2d(&engine).len(),
+        1,
+        "gesture barrier defers same-report clearing"
+    );
+    assert!(
+        engine.world.settlement.view_follows[&output].arrived,
+        "confirmed arrival still latches under the barrier"
+    );
+
+    let mut report = view_pred_report_4b2d(2, Some("n1"), true, Vec::new());
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("n1".to_owned());
+    stage_v4_ingested(&mut engine, &report);
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        view_pred_entries_4b2d(&engine).is_empty(),
+        "latched arrival clears at the first post-barrier evaluation"
+    );
+}
+
+#[test]
+fn proved_predecessor_plus_arrived_follow_clears_later_entries() {
+    // FIFO rebase plus an already-arrived follow: the proved prefix
+    // drains and rebases, and the arrived follow retires the later
+    // unresolved entry in the same evaluation instead of delaying it.
+    let mut engine = settle_engine_4b2d_host();
+    seed_view_pred_world_4b2d(&mut engine);
+    let output = OutputId("out-a".to_owned());
+    engine.world.settlement.view_predecessors.insert(
+        output.clone(),
+        vec![
+            view_pred_4b2d(
+                "op-1",
+                "ws-5",
+                Some(view_pred_attempt_4b2d(
+                    "op-1",
+                    "ws-5",
+                    FrameSetter::Accepted,
+                    Some("n9"),
+                    Some("n5"),
+                )),
+            ),
+            view_pred_4b2d(
+                "op-2",
+                "ws-9",
+                Some(view_pred_attempt_4b2d(
+                    "op-2",
+                    "ws-9",
+                    FrameSetter::Threw,
+                    Some("n1"),
+                    None,
+                )),
+            ),
+        ],
+    );
+    engine.world.settlement.view_follows.insert(
+        output.clone(),
+        crate::world_settlement_state::ViewFollow {
+            operation_id: "op-follow".to_owned(),
+            target_workspace: "ws-5".to_owned(),
+            arrived: true,
+        },
+    );
+    stage_view_pred_4b2d(&mut engine, 1, Some("n5"), true, Vec::new());
+    engine.tx(|tx| tx.settle_views_pre());
+    assert!(
+        view_pred_entries_4b2d(&engine).is_empty(),
+        "proved prefix plus arrived follow clears later unresolved entries"
+    );
+    assert_eq!(
+        engine.world.settlement.last_views.get(&output),
+        Some(&native_ref_4b2d("n5")),
+        "proved prefix still rebases the baseline"
     );
 }
 

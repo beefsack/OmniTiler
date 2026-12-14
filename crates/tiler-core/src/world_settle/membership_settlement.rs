@@ -280,6 +280,12 @@ impl WorldTransaction<'_> {
                                     held.target.held = true;
                                 }
                                 keep.push(held);
+                            } else {
+                                // Confirmed arrival retires this flight:
+                                // hand the proof to any view follow this
+                                // operation owns (fresh receipt required
+                                // there) before the flight drops.
+                                self.latch_follow_from_member_arrival(&retained);
                             }
                         }
                         // Otherwise confirmed: the flight drops.

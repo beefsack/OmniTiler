@@ -2070,6 +2070,181 @@ fn assert_pair_gaps(engine: &WorldEngine, key_a: &DomainKey, key_b: &DomainKey) 
 }
 
 #[test]
+fn gesture_pair_drop_on_native_host_registers_follow_and_arrival_clears_fence() {
+    // Real accepted gesture mint on a native-bound host: the pair drop
+    // publishes a follow Window transfer to the destination output,
+    // registers the follow at that mint, and the confirmed membership
+    // arrival clears the destination's unresolved Threw predecessor.
+    use crate::world_report::{
+        FrameSetter, NativeObservation, NativeOccupancy, NativeWorkspaceFact, ViewAttempt, ViewRef,
+    };
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let screens = vec![
+        screen_full("out-a", rect(0, 0, 800, 600)),
+        screen_full("out-b", rect(800, 0, 800, 600)),
+    ];
+    let native_obs = |output: &str, order: &[&str], current: &str| NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: order.iter().map(|n| n.to_string()).collect(),
+        current_native: Some(current.to_owned()),
+        occupancy: order
+            .iter()
+            .map(|n| NativeOccupancy {
+                native: n.to_string(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    };
+    let host_fact = |window: &str, output: &str, r: Rect, native: &str| {
+        let mut fact = fact_rect(window, output, r);
+        fact.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+        fact
+    };
+    let mk =
+        |seq: u64, windows: Vec<WindowFact>, gesture: Option<GestureIngress>| -> WorldReportV4 {
+            let mut report = report(seq, seq, screens.clone(), windows, "win-a", None, None);
+            report.native = vec![
+                native_obs("out-a", &["a0", "a1"], "a0"),
+                native_obs("out-b", &["b0", "b1"], "b0"),
+            ];
+            report.gesture = gesture;
+            report
+        };
+    let boot_facts = vec![
+        host_fact("win-a", "out-a", rect(10, 40, 40, 90), "a0"),
+        host_fact("win-s", "out-a", rect(100, 40, 40, 90), "a0"),
+        host_fact("win-b", "out-b", rect(850, 60, 40, 90), "b0"),
+    ];
+    let boot = accepted(&mut engine, &mk(1, boot_facts.clone(), None));
+    let view_b = output_view(&boot, "out-b").expect("destination current view");
+    let away_b = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b" && row.id != view_b)
+        .map(|row| row.id.clone())
+        .next()
+        .expect("destination second workspace");
+    // Unresolved Threw predecessor fenced on the destination output.
+    let dest = OutputId("out-b".to_owned());
+    let native_view = |native: &str| ViewRef::Native {
+        output: dest.clone(),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
+    };
+    let threw = crate::world_attempts::PropertyAttempt::from_view_attempt(&ViewAttempt {
+        operation_id: "op-1".to_owned(),
+        target_output: dest.clone(),
+        target_workspace: away_b.clone(),
+        disposition: FrameSetter::Threw,
+        pre: Some(native_view("b0")),
+        post: None,
+        baseline: None,
+        attempt_ms: 7,
+        post_member: None,
+    });
+    engine.world.settlement.view_predecessors.insert(
+        dest.clone(),
+        vec![crate::world_settlement_state::ViewPredecessor {
+            operation_id: "op-1".to_owned(),
+            target_workspace: away_b.clone(),
+            detached_destination: None,
+            attempt: Some(threw),
+        }],
+    );
+    // Observation-only round materializes both output sessions.
+    let _ = accepted(&mut engine, &mk(2, boot_facts, None));
+
+    // Direct release through the live gesture pair route (same fixture
+    // shape as the native-free pair-drop tests): the natively moved
+    // frame on the destination classifies as a move drop.
+    let drop_facts = vec![
+        host_fact("win-a", "out-b", rect(860, 60, 40, 90), "b0"),
+        host_fact("win-s", "out-a", rect(100, 40, 40, 90), "a0"),
+        host_fact("win-b", "out-b", rect(850, 60, 40, 90), "b0"),
+    ];
+    let drop_reply = accepted(
+        &mut engine,
+        &mk(
+            3,
+            drop_facts,
+            Some(GestureIngress {
+                id: 1,
+                window: WindowId("win-a".to_owned()),
+                kind: GestureKind::Move,
+                cursor: Some((860, 120)),
+                start_cursor: Some((10, 40)),
+                phase: GesturePhase::Released,
+                esc: false,
+                modal_move: false,
+                start_frame: rect(10, 40, 40, 90),
+            }),
+        ),
+    );
+    assert_eq!(
+        drop_reply.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, true)),
+        "move release records a committed terminal"
+    );
+    let transfer = drop_reply
+        .transfers
+        .iter()
+        .find(|t| matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a"))
+        .expect("pointer-domain transfer");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.operation_id, "gesture-1");
+    assert!(transfer.follow, "cross drop keeps follow settlement");
+    assert_eq!(transfer.target_workspace, view_b);
+    // The actual gesture mint registered the follow for the destination.
+    let record = engine
+        .world
+        .settlement
+        .view_follows
+        .get(&dest)
+        .expect("gesture mint registered the follow");
+    assert_eq!(record.operation_id, "gesture-1");
+    assert_eq!(record.target_workspace, view_b);
+    assert!(!record.arrived);
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&dest)
+            .map(|entries| entries.len()),
+        Some(1),
+        "destination fence intact until arrival"
+    );
+
+    // Arrival receipt at the destination desktop retires the transfer
+    // and clears the fence in the same report (current matches).
+    let arrival_facts = vec![
+        host_fact("win-a", "out-b", rect(860, 60, 40, 90), "b0"),
+        host_fact("win-s", "out-a", rect(100, 40, 40, 90), "a0"),
+        host_fact("win-b", "out-b", rect(850, 60, 40, 90), "b0"),
+    ];
+    let reply = accepted(&mut engine, &mk(4, arrival_facts, None));
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|t| !matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a")),
+        "arrival receipt retires the gesture transfer: {:?}",
+        reply.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&dest)
+            .is_none_or(|entries| entries.is_empty()),
+        "confirmed gesture follow arrival clears the destination fence"
+    );
+    assert!(!engine.world.settlement.view_follows.contains_key(&dest));
+}
+
+#[test]
 fn gesture_pair_drop_preserves_configured_outer_across_outputs() {
     // Preview-then-release and direct-release over distinct work areas: both
     // retain the configured outer gap, the release commits the previewed slot,

@@ -840,6 +840,258 @@ fn source_only_migration_keeps_sticky_at_source_refill() {
     assert_eq!(sticky[0].output.0, "out-a");
 }
 
+#[test]
+fn migration_refill_correlates_published_prior_view_late_receipt() {
+    // A live View on the source output must become a correlated
+    // predecessor when the migration mints its refill, so a late
+    // Accepted receipt rebases the baseline without being adopted as
+    // an external selection over the refill.
+    fn with_native(mut report: WorldReportV4, current_a: &str) -> WorldReportV4 {
+        report.native = [
+            ("out-a", ["native-a-0", "native-a-1"], current_a),
+            ("out-b", ["native-b-0", "native-b-1"], "native-b-0"),
+        ]
+        .into_iter()
+        .map(
+            |(output, order, current)| crate::world_report::NativeObservation {
+                output: OutputId(output.to_owned()),
+                native_order: order.into_iter().map(str::to_owned).collect(),
+                current_native: Some(current.to_owned()),
+                occupancy: order
+                    .into_iter()
+                    .map(|native| crate::world_report::NativeOccupancy {
+                        native: native.to_owned(),
+                        count: None,
+                    })
+                    .collect(),
+                current_known: true,
+                detached_current: None,
+            },
+        )
+        .collect();
+        report
+    }
+
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    // win-b lives on the spare desktop, so the migration below carries
+    // an outstanding member: its settlement holds on the late report
+    // instead of releasing/re-adopting the vacated source desktop.
+    let mut win_b = fact("win-b", "out-a", 100);
+    win_b.native_workspace =
+        crate::world_report::NativeWorkspaceFact::Value("native-a-1".to_owned());
+    let first = accepted(
+        &mut engine,
+        &with_native(
+            report(
+                1,
+                1,
+                vec![fact("win-a", "out-a", 0), win_b.clone()],
+                "",
+                None,
+                None,
+                vec![],
+                vec![],
+            ),
+            "native-a-0",
+        ),
+    );
+    let initial = first
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("initial view a");
+    let mut ring_a: Vec<String> = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    ring_a.sort_by_key(|id| {
+        first
+            .workspaces
+            .iter()
+            .find(|row| row.id == *id)
+            .map(|row| row.order)
+            .unwrap_or(usize::MAX)
+    });
+    assert_eq!(ring_a.first(), Some(&initial), "ring head is the view");
+    let spare = ring_a.get(1).expect("source spare").clone();
+
+    // Publish the old source View genuinely: select the spare while the
+    // native echo deliberately stays on the departing workspace, so the
+    // flight is published but never arrives.
+    let selected = accepted(
+        &mut engine,
+        &with_native(
+            report(
+                2,
+                2,
+                vec![fact("win-a", "out-a", 0), win_b.clone()],
+                "",
+                Some(11),
+                Some(WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(spare.clone()),
+                }),
+                vec![],
+                vec![],
+            ),
+            "native-a-0",
+        ),
+    );
+    let prior = selected
+        .transfers
+        .iter()
+        .find(|t| matches!(t.kind, TransferKind::View) && t.target_output.0 == "out-a")
+        .expect("published prior source view");
+    let prior_op = prior.operation_id.clone();
+    assert_eq!(
+        prior.target_workspace, spare,
+        "prior view targets the spare"
+    );
+    assert!(
+        engine.world.settlement.view_predecessors.is_empty(),
+        "nothing correlated before the migration"
+    );
+
+    // The genuine migration of the spare to out-b: the commit itself
+    // must supersede the published prior view into the correlated list
+    // and mint the refill (the initial workspace) on the source.
+    let migrated = accepted(
+        &mut engine,
+        &with_native(
+            report(
+                3,
+                3,
+                vec![fact("win-a", "out-a", 0), win_b.clone()],
+                "",
+                Some(12),
+                Some(WorldCommand::MigrateWorkspace {
+                    source_output: OutputId("out-a".to_owned()),
+                    target_output: OutputId("out-b".to_owned()),
+                    workspace: crate::directional::WorkspaceId(spare.clone()),
+                }),
+                vec![],
+                vec![],
+            ),
+            "native-a-0",
+        ),
+    );
+    assert!(
+        migrated.transfers.iter().any(|t| {
+            matches!(t.kind, TransferKind::Migration)
+                && t.operation_id == "op-12"
+                && t.target_output.0 == "out-b"
+                && t.target_workspace == spare
+        }),
+        "migration parent rides the commit: {:?}",
+        migrated.transfers
+    );
+    let refill = migrated
+        .transfers
+        .iter()
+        .find(|t| {
+            matches!(t.kind, TransferKind::View)
+                && t.operation_id == "op-12-refill"
+                && t.target_output.0 == "out-a"
+        })
+        .expect("refill view minted by the migration commit");
+    assert_eq!(
+        refill.target_workspace, initial,
+        "source refill is the initial"
+    );
+    assert!(
+        migrated
+            .transfers
+            .iter()
+            .all(|t| t.operation_id != prior_op),
+        "prior view superseded out of the live transfers: {:?}",
+        migrated.transfers
+    );
+    let predecessors = engine
+        .world
+        .settlement
+        .view_predecessors
+        .get(&OutputId("out-a".to_owned()))
+        .expect("commit correlated the published prior view");
+    assert_eq!(predecessors.len(), 1, "one correlated predecessor");
+    assert_eq!(predecessors[0].operation_id, prior_op);
+    assert_eq!(predecessors[0].target_workspace, spare);
+    assert!(
+        predecessors[0].attempt.is_none(),
+        "prior view retained unevidenced before its late receipt"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&initial),
+        "source shows the refill"
+    );
+
+    // Late receipt for the prior view: its Accepted post now matches the
+    // coherent current. It must correlate (drain + rebase last_views),
+    // never adopt as an external selection over the refill.
+    let late_attempt = ViewAttempt {
+        operation_id: prior_op.clone(),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: spare.clone(),
+        disposition: FrameSetter::Accepted,
+        pre: Some(native_ref("out-a", "native-a-0")),
+        post: Some(native_ref("out-a", "native-a-1")),
+        baseline: None,
+        attempt_ms: 5,
+        post_member: None,
+    };
+    accepted(
+        &mut engine,
+        &with_native(
+            report(
+                4,
+                4,
+                vec![fact("win-a", "out-a", 0), win_b.clone()],
+                "",
+                None,
+                None,
+                vec![],
+                vec![late_attempt],
+            ),
+            "native-a-1",
+        ),
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId("out-a".to_owned()))
+            .is_none_or(Vec::is_empty),
+        "late receipt correlates and drains the predecessor"
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .last_views
+            .get(&OutputId("out-a".to_owned())),
+        Some(&native_ref("out-a", "native-a-1")),
+        "baseline rebased to the proved prior target"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&initial),
+        "late receipt never adopted as external input over the refill"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|flight| flight.target.operation_id == "op-12-refill"),
+        "refill flight survives the correlated receipt"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn report_with_screens(
     request_seq: u64,

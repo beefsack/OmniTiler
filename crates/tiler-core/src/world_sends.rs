@@ -374,6 +374,7 @@ impl WorldTransaction<'_> {
                     let logical_departing =
                         self.logical_command_view(&retained.target.target_output);
                     self.supersede_views_on(&affected);
+                    self.register_view_follow(&retained);
                     if self.connection.workspace_mode_setting()
                         == crate::workspace_scope::WorkspaceMode::Shared
                     {

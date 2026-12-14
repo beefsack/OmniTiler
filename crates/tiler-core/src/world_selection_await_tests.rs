@@ -15115,6 +15115,316 @@ fn select_then_follow_send_separate_retires_view_and_late_receipt_not_external()
     );
 }
 
+fn follow_threw_mk(
+    seq: u64,
+    current: &str,
+    member_native: &str,
+    cmd: Option<(u64, WorldCommand)>,
+) -> WorldReportV4 {
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let (s, c) = match cmd {
+        Some((s, c)) => (Some(s), Some(c)),
+        None => (None, None),
+    };
+    let mut r = report(
+        seq,
+        vec![hfact("w0", member_native, 0, true)],
+        vec![],
+        s,
+        c,
+        vec![],
+        "",
+    );
+    r.native = vec![NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["n0".to_owned(), "n1".to_owned(), "n2".to_owned()],
+        current_native: Some(current.to_owned()),
+        occupancy: ["n0", "n1", "n2"]
+            .into_iter()
+            .map(|n| NativeOccupancy {
+                native: n.to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }];
+    r
+}
+
+fn threw_view_attempt(
+    op: &str,
+    output: &str,
+    target_logical: &str,
+    pre_native: &str,
+) -> crate::world_report::ViewAttempt {
+    let mut attempt = accepted_view_attempt(op, output, target_logical, pre_native, pre_native);
+    attempt.disposition = FrameSetter::Threw;
+    attempt.post = None;
+    attempt.baseline = None;
+    attempt
+}
+
+/// Boot, publish a select of `away` (op-2), then follow-send `w0` to
+/// `third` (op-3) before any select receipt: the published select is
+/// retained as an unevidenced predecessor on out-a.
+fn follow_threw_setup() -> (WorldEngine, String, String, String) {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let boot = accepted(&mut engine, &follow_threw_mk(1, "n0", "n0", None));
+    let logical = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let (home, away, third) = (logical("n0"), logical("n1"), logical("n2"));
+    let _ = home;
+    let granted = accepted(
+        &mut engine,
+        &follow_threw_mk(
+            2,
+            "n0",
+            "n0",
+            Some((
+                2,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(away.clone()),
+                },
+            )),
+        ),
+    );
+    assert!(
+        granted.transfers.iter().any(|t| t.operation_id == "op-2"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "select published: {:?}",
+        granted.transfers
+    );
+    let mut following = follow_threw_mk(
+        3,
+        "n0",
+        "n0",
+        Some((
+            3,
+            WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w0".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(third.clone()),
+                follow: true,
+            },
+        )),
+    );
+    following.focused_global = "w0".to_owned();
+    following.foreground_known = true;
+    let _ = accepted(&mut engine, &following);
+    let predecessors = engine
+        .world
+        .settlement
+        .view_predecessors
+        .get(&OutputId("out-a".to_owned()))
+        .expect("published select retained for correlation");
+    assert!(
+        predecessors
+            .iter()
+            .any(|entry| entry.operation_id == "op-2" && entry.attempt.is_none()),
+        "select retained unevidenced: {predecessors:?}"
+    );
+    (engine, home, away, third)
+}
+
+fn predecessor_entries(engine: &WorldEngine) -> Vec<String> {
+    engine
+        .world
+        .settlement
+        .view_predecessors
+        .get(&OutputId("out-a".to_owned()))
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| entry.operation_id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn follow_window_settles_masked_then_threw_and_target_clears_and_idle_adopts() {
+    // B2 ordering (a): the follow Window flight settles while the
+    // Desktop current is masked, then the select's Threw receipt lands
+    // together with the target current. The latched follow proof
+    // retires the predecessor, and a later idle external switch adopts.
+    let (mut engine, _home, away, third) = follow_threw_setup();
+    let mut masked = follow_threw_mk(4, "n2", "n2", None);
+    masked.native[0].current_known = false;
+    masked.native[0].current_native = None;
+    let _ = accepted(&mut engine, &masked);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|r| r.target.operation_id != "op-3"),
+        "follow window settled while current masked: {:?}",
+        engine.world.settlement.retained
+    );
+    assert_eq!(
+        predecessor_entries(&engine),
+        vec!["op-2".to_owned()],
+        "masked current cannot clear the predecessor"
+    );
+    let mut landed = follow_threw_mk(5, "n2", "n2", None);
+    landed.view_attempts = vec![threw_view_attempt("op-2", "out-a", &away, "n0")];
+    let _ = accepted(&mut engine, &landed);
+    assert!(
+        predecessor_entries(&engine).is_empty(),
+        "Threw plus target current clears via the latched follow"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(third.as_str()),
+        "follow destination stands, never the threw select target"
+    );
+    let _ = accepted(&mut engine, &follow_threw_mk(6, "n1", "n2", None));
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(away.as_str()),
+        "idle external switch adopts after the fence clears"
+    );
+}
+
+#[test]
+fn follow_threw_and_arrival_while_current_old_then_target_clears_and_idle_adopts() {
+    // B2 ordering (b): the Threw receipt and the follow member arrival
+    // land while the Desktop current still names the old workspace;
+    // the target current arriving in the next report retires the
+    // predecessor through the latched follow, and idle external
+    // adoption works afterwards.
+    let (mut engine, _home, away, third) = follow_threw_setup();
+    let mut arrived = follow_threw_mk(4, "n0", "n2", None);
+    arrived.view_attempts = vec![threw_view_attempt("op-2", "out-a", &away, "n0")];
+    let _ = accepted(&mut engine, &arrived);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|r| r.target.operation_id != "op-3"),
+        "follow window settled on arrival: {:?}",
+        engine.world.settlement.retained
+    );
+    assert_eq!(
+        predecessor_entries(&engine),
+        vec!["op-2".to_owned()],
+        "old current cannot retire the predecessor yet"
+    );
+    let _ = accepted(&mut engine, &follow_threw_mk(5, "n2", "n2", None));
+    assert!(
+        predecessor_entries(&engine).is_empty(),
+        "target current retires the predecessor via the latched follow"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(third.as_str())
+    );
+    let _ = accepted(&mut engine, &follow_threw_mk(6, "n1", "n2", None));
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(away.as_str()),
+        "idle external switch adopts after the fence clears"
+    );
+}
+
+#[test]
+fn refused_follow_later_unrelated_move_does_not_prove_dead_follow() {
+    // Refused-follow residual: the follow member attempt is proven
+    // refused and its flight retires without arrival. A later
+    // unrelated move of the same window to the follow target plus the
+    // target current must not promote the dead follow: the Threw
+    // predecessor keeps fencing idle adoption. No safe evidence ever
+    // proved this follow; the current at its target is equally
+    // consistent with the threw select landing or external input.
+    let (mut engine, home, away, third) = follow_threw_setup();
+    let native_ref = |native: &str| WorkspaceRef::Native {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
+    };
+    let mut refused = follow_threw_mk(4, "n0", "n0", None);
+    refused.member_attempts = vec![MemberAttempt {
+        operation_id: "op-3".to_owned(),
+        window: WindowId("w0".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: third.clone(),
+        disposition: FrameSetter::Refused.into(),
+        pre: Some(native_ref("n0")),
+        post: Some(native_ref("n0")),
+        attempt_ms: 7,
+    }];
+    let _ = accepted(&mut engine, &refused);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|r| r.target.operation_id != "op-3"),
+        "refused follow flight retired: {:?}",
+        engine.world.settlement.retained
+    );
+    let mut landed = follow_threw_mk(5, "n2", "n2", None);
+    landed.view_attempts = vec![threw_view_attempt("op-2", "out-a", &away, "n0")];
+    let _ = accepted(&mut engine, &landed);
+    assert_eq!(
+        predecessor_entries(&engine),
+        vec!["op-2".to_owned()],
+        "unrelated later move plus target current cannot prove the refused follow"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(home.as_str()),
+        "refusal rolled the logical view home; the target current was not adopted as follow proof"
+    );
+    let _ = accepted(&mut engine, &follow_threw_mk(6, "n1", "n2", None));
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(home.as_str()),
+        "the Threw fence still blocks idle external adoption"
+    );
+}
+
 #[test]
 fn select_then_follow_send_shared_retires_sibling_views_and_late_receipts_not_external() {
     use crate::connection::RawSettingValue;

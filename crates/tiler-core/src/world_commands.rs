@@ -1657,12 +1657,7 @@ impl WorldTransaction<'_> {
             // selection authorization and prune stale View flights
             // (no paired refill child rides this route).
             self.prune_selection_for_outputs(&pending.affected_outputs);
-            self.world.settlement.retained.retain(|retained| {
-                !(matches!(&retained.target.kind, TransferKind::View)
-                    && pending
-                        .affected_outputs
-                        .contains(&retained.target.target_output))
-            });
+            self.supersede_views_on(&pending.affected_outputs);
             self.scratch.pending_selection = Some(pending);
         }
         // R-WS-12 source-refill actuation: retain the core-chosen
@@ -1673,10 +1668,7 @@ impl WorldTransaction<'_> {
         // native-free selection route owns both views through the
         // frozen binding instead and mints no refill child.
         if !selection_route && let Some(refill) = refill.clone() {
-            self.world.settlement.retained.retain(|r| {
-                !(matches!(&r.target.kind, TransferKind::View)
-                    && r.target.target_output == *source_output)
-            });
+            self.supersede_views_on(std::slice::from_ref(source_output));
             self.world.settlement.retained.push(RetainedTransfer {
                 target: TransferTarget {
                     operation_id: format!("op-{command_seq}-refill"),
@@ -1716,6 +1708,9 @@ impl WorldTransaction<'_> {
         // stayer). Retaining an empty parent would force a meaningless
         // next-report wake just to retire it. Native-owned empty
         // migrations still retain the parent for their view-proof path.
+        // The migration's view proof on the target output replaces any
+        // earlier follow there.
+        self.world.settlement.view_follows.remove(target_output);
         if !(selection_route && initial_empty) {
             self.world.settlement.retained.push(RetainedTransfer {
                 target: TransferTarget {

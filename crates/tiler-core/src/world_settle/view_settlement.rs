@@ -40,7 +40,7 @@ impl WorldTransaction<'_> {
             {
                 return false;
             }
-            if self.world.staged.gesture_barrier || entries.iter().all(|entry| entry.attempt.is_none()) {
+            if self.world.staged.gesture_barrier {
                 return true;
             }
             let Some(current) = self.physical_current_ref(output) else {
@@ -57,7 +57,18 @@ impl WorldTransaction<'_> {
                     AttemptDisposition::Accepted => match &entry.detached_destination {
                         Some(dest) => matches!(&current, ViewRef::Detached(surface) if surface == &dest.surface)
                             && evidence.post_member.as_ref() == Some(&dest.member),
-                        None => true,
+                        // A post short of the target is unverified: the
+                        // switch may still land.
+                        None => {
+                            matches!(&current, ViewRef::Native { .. })
+                                && self
+                                    .effective_view_post(
+                                        evidence,
+                                        self.connection.host_owned_workspace_domains(),
+                                    )
+                                    .as_deref()
+                                    == Some(entry.target_workspace.as_str())
+                        }
                     },
                     AttemptDisposition::Refused => evidence.pre.as_ref() == Some(&current),
                     _ => false,
@@ -68,6 +79,10 @@ impl WorldTransaction<'_> {
             };
             // FIFO proof retires earlier calls, not later unresolved calls.
             entries.drain(..=last_proved);
+            // A follow already proved by membership arrival retires the
+            // later unresolved entries in this same evaluation instead
+            // of delaying the proved latest by a report.
+            let follow_arrived = self.follow_view_arrived(output, &current);
             for binding in self.world.settlement.retained_selection.values_mut() {
                 if let Some(target) = binding.view_targets.get_mut(output)
                     && target.is_pending()
@@ -76,41 +91,133 @@ impl WorldTransaction<'_> {
                 }
             }
             self.world.settlement.last_views.insert(output.clone(), current);
-            !entries.is_empty()
+            !entries.is_empty() && !follow_arrived
         });
+        self.world
+            .settlement
+            .view_follows
+            .retain(|output, _| lists.contains_key(output));
         self.world.settlement.view_predecessors = lists;
     }
 
+    /// Register a freshly minted follow `Window` flight as the latest
+    /// follow for every affected output that carries a predecessor list.
+    /// Called at each real mint (send, gesture pair drop, directional
+    /// move) after that route's existing View supersession, if any:
+    /// routes that mint no View supersession keep that distinction, and
+    /// a newer View or Migration later removes the record through its
+    /// existing supersession. Settlement never derives or recreates a
+    /// record, so an older follow can never revive.
+    pub(crate) fn register_view_follow(&mut self, retained: &RetainedTransfer) {
+        if !retained.target.follow || !matches!(retained.target.kind, TransferKind::Window(_)) {
+            return;
+        }
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
+        let outputs: Vec<OutputId> = self
+            .world
+            .settlement
+            .view_predecessors
+            .keys()
+            .filter(|output| shared || **output == retained.target.target_output)
+            .cloned()
+            .collect();
+        for output in outputs {
+            self.world.settlement.view_follows.insert(
+                output.clone(),
+                crate::world_settlement_state::ViewFollow {
+                    operation_id: retained.target.operation_id.clone(),
+                    target_workspace: retained.target.target_workspace.clone(),
+                    arrived: false,
+                },
+            );
+        }
+    }
+
+    /// Membership-settlement handoff: the follow's own `Window` flight
+    /// is retiring on proven arrival in this report, with the member
+    /// predecessor fence already applied by the membership engine. This
+    /// is the only latch: it sets `arrived` on the record registered at
+    /// the follow's mint (never recreates one, so a follow removed by a
+    /// newer View or Migration cannot revive), requires fresh receipt
+    /// explicitly (a raw-post-only arrival does not latch, preserving
+    /// the prior fresh member fact requirement), and clears a ready
+    /// predecessor list in this same report when the coherent Desktop
+    /// current already matches the follow target. Refusal, close and
+    /// external-supersession drops never reach this handoff.
+    pub(crate) fn latch_follow_from_member_arrival(&mut self, retained: &RetainedTransfer) {
+        if !retained.target.follow {
+            return;
+        }
+        let TransferKind::Window(window) = &retained.target.kind else {
+            return;
+        };
+        if self.world.staged.closes.contains(window) {
+            return;
+        }
+        let receipt_proves = self.world.staged.facts.get(window).is_some_and(|fact| {
+            fact.output.as_ref() == Some(&retained.target.target_output)
+                && self.effective_logical_receipt(fact).as_deref()
+                    == Some(retained.target.target_workspace.as_str())
+        });
+        if !receipt_proves {
+            return;
+        }
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
+        let outputs: Vec<OutputId> = self
+            .world
+            .settlement
+            .view_predecessors
+            .keys()
+            .filter(|output| {
+                (shared || *output == &retained.target.target_output)
+                    && self
+                        .world
+                        .settlement
+                        .view_follows
+                        .get(*output)
+                        .is_some_and(|record| record.operation_id == retained.target.operation_id)
+            })
+            .cloned()
+            .collect();
+        for output in outputs {
+            if let Some(record) = self.world.settlement.view_follows.get_mut(&output) {
+                record.arrived = true;
+            }
+            // Same-report clearing defers across a gesture barrier
+            // (the settle_views_pre guard); the latched arrival still
+            // clears at the first post-barrier evaluation.
+            let ready = !self.world.staged.gesture_barrier
+                && matches!(
+                    self.physical_current_ref(&output),
+                    Some(ViewRef::Native { ref workspace, .. })
+                        if self.native_logical(&output, workspace.as_str()).as_deref()
+                            == Some(retained.target.target_workspace.as_str())
+                );
+            if ready {
+                self.world.settlement.view_predecessors.remove(&output);
+                self.world.settlement.view_follows.remove(&output);
+            }
+        }
+    }
+
     /// A follow that needs no selector call can still prove the new view:
-    /// its own member arrived and the coherent Desktop already matches.
-    /// Don't use an older follow after a newer View or follow replaced it.
+    /// its own member arrived and the coherent Desktop matches its target,
+    /// in either order across reports. A newer View, follow or migration
+    /// on the output removes the follow first. Never a bare echo.
     fn follow_view_arrived(&self, output: &OutputId, current: &ViewRef) -> bool {
         let ViewRef::Native { workspace, .. } = current else {
             return false;
         };
-        let shared = self.connection.workspace_mode_setting()
-            == crate::workspace_scope::WorkspaceMode::Shared;
-        let Some(latest) = self.world.settlement.retained.iter().rev().find(|flight| {
-            (flight.target.target_output == *output
-                && matches!(
-                    flight.target.kind,
-                    TransferKind::View | TransferKind::Migration
-                ))
-                || (flight.target.follow && (shared || flight.target.target_output == *output))
-        }) else {
-            return false;
-        };
-        let TransferKind::Window(window) = &latest.target.kind else {
-            return false;
-        };
-        latest.member_predecessors.is_empty()
-            && !latest.predecessor_overflowed
-            && self.native_logical(output, workspace.as_str()).as_deref()
-                == Some(latest.target.target_workspace.as_str())
-            && self.world.staged.facts.get(window).is_some_and(|fact| {
-                fact.output.as_ref() == Some(&latest.target.target_output)
-                    && self.effective_logical_receipt(fact).as_deref()
-                        == Some(latest.target.target_workspace.as_str())
+        self.world
+            .settlement
+            .view_follows
+            .get(output)
+            .is_some_and(|follow| {
+                follow.arrived
+                    && self.native_logical(output, workspace.as_str()).as_deref()
+                        == Some(follow.target_workspace.as_str())
             })
     }
 
