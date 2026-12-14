@@ -1154,14 +1154,10 @@ impl WorldTransaction<'_> {
         // per-output physical sources are retained past publication;
         // the slots patch the pager image below and are otherwise not
         // retained.
-        let detached_fullscreen_view = self
-            .connection
-            .capabilities()
-            .is_some_and(|capabilities| capabilities.detached_fullscreen_view);
         let captured_detached = crate::world_unhomed_fullscreen::capture(
             self.world,
             held_scopes,
-            detached_fullscreen_view,
+            self.connection.detached_selection_enabled(),
             &reply.core_generation,
             issuing_revision,
             reply.based_on_observation_seq,

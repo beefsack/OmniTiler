@@ -20,9 +20,7 @@ use crate::world_engine::{
 };
 use crate::world_layout::LocalOperationContext;
 use crate::world_report::{CommandResult, OneShotEffect, TransferKind, TransferTarget};
-use crate::world_settlement_state::{
-    MAX_MEMBER_PREDECESSORS, ViewPredecessor, push_view_predecessor,
-};
+use crate::world_settlement_state::MAX_MEMBER_PREDECESSORS;
 use crate::world_transaction::WorldTransaction;
 
 impl WorldTransaction<'_> {
@@ -369,45 +367,6 @@ impl WorldTransaction<'_> {
         }
         predecessors.push((target, attempt));
         overflowed
-    }
-
-    /// Absorb every superseded view flight on `next`'s output into
-    /// `next` as bounded predecessors and remove those flights. Only a
-    /// flight that was actually published (carried by the previous
-    /// reply) or already carries correlated evidence retires into a
-    /// predecessor: a same-batch unpublished view leaves no predecessor
-    /// and can never fence its successor. Older predecessors transfer
-    /// first so the exact-identity cap evicts oldest-first, and the
-    /// overflow latch is sticky across the transfer. Proven refusals
-    /// are NOT pruned here: their attempt must survive to settlement,
-    /// where a complete proof rebases the physical baseline before the
-    /// predecessor is consumed.
-    pub(crate) fn absorb_superseded_view_predecessors(&mut self, next: &mut RetainedTransfer) {
-        let output = next.target.target_output.clone();
-        let mut retained = std::mem::take(&mut self.world.settlement.retained);
-        for mut old in retained.extract_if(.., |old| {
-            matches!(&old.target.kind, TransferKind::View) && old.target.target_output == output
-        }) {
-            for predecessor in std::mem::take(&mut old.view_predecessors) {
-                next.view_predecessor_overflowed |=
-                    push_view_predecessor(&mut next.view_predecessors, predecessor);
-            }
-            next.view_predecessor_overflowed |= old.view_predecessor_overflowed;
-            let published = self
-                .prev_reply_transfers
-                .iter()
-                .any(|transfer| transfer.operation_id == old.target.operation_id);
-            if published || old.pending_view.is_some() {
-                let predecessor = ViewPredecessor {
-                    target: old.target,
-                    detached_destination: old.detached_destination.take(),
-                    attempt: old.pending_view.take(),
-                };
-                next.view_predecessor_overflowed |=
-                    push_view_predecessor(&mut next.view_predecessors, predecessor);
-            }
-        }
-        self.world.settlement.retained = retained;
     }
 
     fn settle_float_retention(

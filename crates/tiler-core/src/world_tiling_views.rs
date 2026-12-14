@@ -17,6 +17,18 @@ use crate::world_engine::{
 };
 use crate::world_report::{DetachedRef, OneShotEffect, TilingMode, TransferKind, TransferTarget};
 
+fn published_view(
+    previous: &[crate::world_report::TransferTargetV4],
+    view: &RetainedTransfer,
+) -> bool {
+    previous.iter().any(|row| {
+        row.kind == TransferKind::View
+            && row.operation_id == view.target.operation_id
+            && row.target_output == view.target.target_output
+            && row.target_workspace == view.target.target_workspace
+    })
+}
+
 #[derive(PartialEq, Eq)]
 enum ViewIntent {
     Ordinary,
@@ -283,12 +295,8 @@ impl WorldTransaction<'_> {
         command_seq: Option<u64>,
         detached_destination: Option<crate::world_report::DetachedDestination>,
     ) {
-        // Latest view command wins per output, but a published superseded
-        // flight retires into bounded predecessors on the survivor (exact
-        // identities plus correlated evidence) instead of being discarded:
-        // its genuine receipt must still correlate after replacement.
-        // Unpublished same-batch flights absorb nothing.
-        let mut next = RetainedTransfer {
+        self.supersede_views_on(std::slice::from_ref(output));
+        let next = RetainedTransfer {
             target: TransferTarget {
                 operation_id,
                 kind: TransferKind::View,
@@ -313,13 +321,10 @@ impl WorldTransaction<'_> {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
-            view_predecessors: Vec::new(),
-            view_predecessor_overflowed: false,
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination,
         };
-        self.absorb_superseded_view_predecessors(&mut next);
         self.world.settlement.retained.push(next);
         self.world
             .workspace
@@ -327,27 +332,13 @@ impl WorldTransaction<'_> {
             .insert(output.0.clone(), workspace.to_owned());
     }
 
-    /// An exact-current return cannot retire a live View's remaining
-    /// attempt evidence or overflow at command time. Settlement consumes
-    /// proved evidence before commands; a typed post or unchanged pair
-    /// alone does not prove termination against the current observation.
-    /// Publication without any attempt evidence is not such a blocker.
+    /// An exact-current shortcut must not discard an ambiguous call.
     pub(crate) fn live_view_ambiguously_evidenced(&self, output: &OutputId) -> bool {
-        self.world
-            .settlement
-            .retained
-            .iter()
-            .filter(|retained| {
-                matches!(retained.target.kind, TransferKind::View)
+        self.view_predecessors_block(output)
+            || self.world.settlement.retained.iter().any(|retained| {
+                retained.target.kind == TransferKind::View
                     && retained.target.target_output == *output
-            })
-            .any(|retained| {
-                retained.view_predecessor_overflowed
-                    || retained.pending_view.is_some()
-                    || retained
-                        .view_predecessors
-                        .iter()
-                        .any(|predecessor| predecessor.attempt.is_some())
+                    && retained.pending_view.is_some()
             })
     }
 
@@ -357,11 +348,27 @@ impl WorldTransaction<'_> {
         self.world.settlement.retained.iter().any(|retained| {
             matches!(retained.target.kind, TransferKind::View)
                 && retained.target.target_output == *output
-                && self.prev_reply_transfers.iter().any(|previous| {
-                    previous.operation_id == retained.target.operation_id
-                        && previous.target_output == *output
-                })
+                && published_view(self.prev_reply_transfers, retained)
         })
+    }
+
+    /// Supersede affected View flights, but retain correlation for any
+    /// that were exposed to the producer. Roster epochs have their own
+    /// settlement proof, not an independently issued view receipt.
+    pub(crate) fn supersede_views_on(&mut self, affected: &[OutputId]) {
+        let correlate = self.connection.host_owned_workspace_domains()
+            && !self.connection.shared_roster_slots();
+        let mut retained = std::mem::take(&mut self.world.settlement.retained);
+        for old in retained.extract_if(.., |old| {
+            old.target.kind == TransferKind::View && affected.contains(&old.target.target_output)
+        }) {
+            if correlate
+                && (old.pending_view.is_some() || published_view(self.prev_reply_transfers, &old))
+            {
+                self.world.settlement.retain_view_predecessor(old);
+            }
+        }
+        self.world.settlement.retained = retained;
     }
 
     /// Retire every view flight on `output`, returning the superseded
@@ -381,46 +388,6 @@ impl WorldTransaction<'_> {
             }
         });
         parent
-    }
-
-    /// Latest intent wins on the outputs whose live view flight an
-    /// exact-current return superseded. Each old obligation retires by its
-    /// own output and parent operation, so a shared binding that still
-    /// carries a pending sibling flight stays as that sibling's settlement
-    /// carrier while the retired output's target is dropped rather than
-    /// left pending against a destination the fresh current never reached.
-    fn retire_exact_superseded_selection(&mut self, retired: &[(OutputId, String)]) {
-        for (output, parent) in retired {
-            self.retire_superseded_view(output, parent, false);
-        }
-        // The superseded command may not have frozen its selection yet:
-        // drop exactly its retired outputs from the pending carrier, which
-        // keeps a live sibling's plan and clears the carrier once an
-        // all-exact batch has no obligations left.
-        let clear = {
-            let Some(pending) = self.scratch.pending_selection.as_mut() else {
-                return;
-            };
-            if !retired
-                .iter()
-                .any(|(_, parent)| *parent == pending.parent_op)
-            {
-                return;
-            }
-            for (output, parent) in retired {
-                if *parent != pending.parent_op {
-                    continue;
-                }
-                pending.view_plan.remove(output);
-                pending.affected_outputs.retain(|out| out != output);
-                pending.selected.retain(|home| home.output != *output);
-                pending.departing.retain(|home| home.output != *output);
-            }
-            pending.affected_outputs.is_empty()
-        };
-        if clear {
-            self.scratch.pending_selection = None;
-        }
     }
 
     /// Retain one view target for the planned GlobalUnique swap branches.
@@ -505,7 +472,11 @@ impl WorldTransaction<'_> {
         rendered_observation_seq: u64,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
-        if !self.connection.detached_fullscreen_view()
+        // Detached selection applies only in per-output modes: in Shared
+        // mode an unhomed click never emits a detached destination.
+        // Inbound detached observation/physical refs stay readable for
+        // honest current reporting; only destination emission is gated.
+        if !self.connection.detached_selection_enabled()
             || !self.connection.host_owned_workspace_domains()
         {
             return CommandApplied::Rejected {
@@ -562,10 +533,13 @@ impl WorldTransaction<'_> {
         // An ambiguously evidenced live flight is never retired here:
         // fall through and retain the new view under this command so
         // ordinary settlement proof handles the evidence.
-        if fresh.current && !self.live_view_ambiguously_evidenced(&output) {
+        if fresh.current
+            && !self.live_view_was_published(&output)
+            && !self.live_view_ambiguously_evidenced(&output)
+        {
             self.note_command(command_seq);
             if let Some(parent) = self.retire_view_on(&output) {
-                self.retire_exact_superseded_selection(&[(output.clone(), parent)]);
+                self.retire_superseded_view(&output, &parent, false);
             }
             return CommandApplied::RedundantDetached(fresh.destination);
         }
@@ -651,7 +625,9 @@ impl WorldTransaction<'_> {
     /// be a live screen and the workspace must name a known logical id in
     /// its ring. Shared mode fans out: the ring unifies across all live
     /// outputs and every output shows the same view with one shared
-    /// history entry.
+    /// history entry. Shared selects ordinary Desktop with no detached
+    /// destination; `detachedFullscreenView` applies only in per-output
+    /// modes.
     ///
     /// R-WS-09: returning to a workspace restores its remembered focus
     /// (REQ-WS-09); with no remembered focus it falls back to the
@@ -714,20 +690,14 @@ impl WorldTransaction<'_> {
         // replaces the flight. Only the unpublished same-batch shape
         // keeps the no-binding exact-return optimization below.
         let predecessor_published = self.live_view_was_published(output);
-        let exact_return_fenced = |tx: &Self, out: &OutputId| {
-            let published = if out == output {
-                predecessor_published
-            } else {
-                tx.live_view_was_published(out)
-            };
-            published || tx.live_view_ambiguously_evidenced(out)
-        };
+        let exact_return_fenced =
+            predecessor_published || self.live_view_ambiguously_evidenced(output);
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
         // Affected outputs for selection authorization: shared mode fans
         // out to every live output, otherwise just the target output.
         // Departing views are captured before retention moves them.
-        let mut affected: Vec<OutputId> = if self.connection.workspace_mode_setting()
-            == crate::workspace_scope::WorkspaceMode::Shared
-        {
+        let affected: Vec<OutputId> = if shared {
             let mut live: Vec<String> = self
                 .world
                 .staged
@@ -740,7 +710,7 @@ impl WorldTransaction<'_> {
         } else {
             vec![output.clone()]
         };
-        let mut departing: Vec<DomainKey> = affected
+        let departing: Vec<DomainKey> = affected
             .iter()
             .filter_map(|out| {
                 self.logical_command_view(out).map(|view| DomainKey {
@@ -757,15 +727,16 @@ impl WorldTransaction<'_> {
         // liveness are frozen here; later reports never add or retarget an
         // override.
         let detached_eligible = intent != ViewIntent::Ordinary;
-        let detached_capable = detached_eligible && self.connection.detached_fullscreen_view();
+        // Detached selection applies only in per-output modes: Shared
+        // never names a detached destination (see the ordinary Desktop
+        // fan-out below).
+        let detached_capable = detached_eligible && self.connection.detached_selection_enabled();
         let plan = if detached_capable {
             self.selection_view_plan(&affected, workspace)
         } else {
             SelectionViewPlan::default()
         };
         let detached_any = plan.has_detached();
-        let shared = self.connection.workspace_mode_setting()
-            == crate::workspace_scope::WorkspaceMode::Shared;
         // Latest view command wins per output. Core views move immediately
         // (logical authority); the retained flight proves actuation.
         // Native-free redundant selects mint no flight: the view already
@@ -776,73 +747,21 @@ impl WorldTransaction<'_> {
         // exact-current (no View, no focus) and a same-home read gap that
         // must never become a Desktop fallback write.
         let native_free = !self.connection.host_owned_workspace_domains();
-        // Shared same-home explicit returns are new routing: the first
-        // affected output proven from its own frozen preimage and binding
-        // triggers the fan-out, and that result is reused for the output.
-        // No set is built; without such a proof the command keeps the
-        // previous fall-through (Native-only single-primary behavior).
-        let mut first_bound_return: Option<&OutputId> = None;
-        if shared
-            && detached_capable
-            && !changed
-            && !detached_any
-            && intent == ViewIntent::ExplicitDesktop
-        {
-            first_bound_return = affected.iter().find(|out| {
-                matches!(
-                    plan.targets
-                        .get(*out)
-                        .and_then(|target| target.preimage.as_ref()),
-                    Some(crate::world_report::ViewRef::Detached(_))
-                ) && self.proven_desktop_obligation(out, workspace, &plan, &intent)
-            });
-        }
+        // Shared ordinary-Desktop routing keys off the native selector
+        // scope, not the detached capability: a per-output selector
+        // consumes one View per affected output, while a global
+        // selector switches once from the command output.
+        let shared_per_output = shared
+            && self
+                .connection
+                .capabilities()
+                .and_then(crate::connection::HostCapabilities::host_owned_selector_scope)
+                == Some(crate::connection::NativeSelectorScope::PerOutput);
         let mut admitted: Vec<OutputId> = Vec::new();
-        let mut retired: Vec<(OutputId, String)> = Vec::new();
-        if shared && detached_capable && (changed || detached_any || first_bound_return.is_some()) {
-            // Capability-enabled shared selection: each affected output
-            // gets its own frozen destination under the parent operation.
-            // A redundant same-home selection still covers every sibling
-            // with a detached obligation while keeping the read-gap rule
-            // per output (never a Desktop fallback write).
-            for out in &affected {
-                if plan.is_exact(out) && !exact_return_fenced(self, out) {
-                    if let Some(parent) = self.retire_view_on(out) {
-                        retired.push((out.clone(), parent));
-                    }
-                    continue;
-                }
-                let destination = plan.detached_for(out);
-                if changed
-                    || destination.is_some()
-                    || first_bound_return == Some(out)
-                    || self.proven_desktop_obligation(out, workspace, &plan, &intent)
-                {
-                    if !changed
-                        && detached_any
-                        && let Some(previous) =
-                            self.world.settlement.retained.iter().find(|flight| {
-                                flight.target.kind == TransferKind::View
-                                    && flight.target.target_output == *out
-                            })
-                    {
-                        retired.push((out.clone(), previous.target.operation_id.clone()));
-                    }
-                    self.retain_view_inner_with_destination(
-                        out,
-                        workspace,
-                        format!("op-{command_seq}"),
-                        Some(command_seq),
-                        destination.cloned(),
-                    );
-                    admitted.push(out.clone());
-                }
-                // Same-home read gap or ambiguous physical reading: no
-                // Desktop fallback write.
-            }
-        } else if detached_capable {
+        let mut retired: Option<String> = None;
+        if detached_capable {
             if changed {
-                if !plan.is_exact(output) || exact_return_fenced(self, output) {
+                if !plan.is_exact(output) || exact_return_fenced {
                     self.retain_view_inner_with_destination(
                         output,
                         workspace,
@@ -853,7 +772,7 @@ impl WorldTransaction<'_> {
                     admitted.push(output.clone());
                 } else {
                     if let Some(parent) = self.retire_view_on(output) {
-                        retired.push((output.clone(), parent));
+                        retired = Some(parent);
                     }
                     self.world
                         .workspace
@@ -872,7 +791,7 @@ impl WorldTransaction<'_> {
                 // current is a proven redundant no-op (no View, no focus):
                 // the fresh current is the proof, unless the live flight
                 // was published or carries ambiguous evidence.
-                if !plan.is_exact(output) || exact_return_fenced(self, output) {
+                if !plan.is_exact(output) || exact_return_fenced {
                     self.retain_view_inner_with_destination(
                         output,
                         workspace,
@@ -883,7 +802,7 @@ impl WorldTransaction<'_> {
                     admitted.push(output.clone());
                 } else {
                     if let Some(parent) = self.retire_view_on(output) {
-                        retired.push((output.clone(), parent));
+                        retired = Some(parent);
                     }
                 }
             } else if self.proven_desktop_obligation(output, workspace, &plan, &intent) {
@@ -900,13 +819,24 @@ impl WorldTransaction<'_> {
             // Same-home read gap or ambiguous physical reading: no Desktop
             // fallback write, and the guard and retained view stay untouched.
         } else if changed || !native_free {
-            self.retain_view_inner(
-                output,
-                workspace,
-                format!("op-{command_seq}"),
-                Some(command_seq),
-            );
-            admitted.push(output.clone());
+            // Ordinary Desktop: a per-output selector consumes one View
+            // per affected output in Shared mode; every other route
+            // mints only on the command output. No detached destination
+            // and no partial-return handling on either shape.
+            let outputs = if shared_per_output {
+                affected.as_slice()
+            } else {
+                std::slice::from_ref(output)
+            };
+            for out in outputs {
+                self.retain_view_inner(
+                    out,
+                    workspace,
+                    format!("op-{command_seq}"),
+                    Some(command_seq),
+                );
+                admitted.push(out.clone());
+            }
         }
         // Guard supersession is decided per output after the final flight
         // decision: an admitted output with a frozen detached destination
@@ -1011,13 +941,10 @@ impl WorldTransaction<'_> {
                 // stale focus work owed to the departing workspace.
                 self.prune_selection_for_outputs(&affected);
             }
-            if !retired.is_empty() {
+            if let Some(parent) = retired {
                 // An exact detached target superseded a live flight without
-                // minting one of its own: latest intent wins on that output.
-                // Retire each superseded obligation by its own parent so a
-                // shared sibling's live flight keeps the binding as its
-                // settlement carrier.
-                self.retire_exact_superseded_selection(&retired);
+                // minting one of its own: latest intent wins on this output.
+                self.retire_superseded_view(output, &parent, false);
             }
             if plan.is_exact(output)
                 && let Some(destination) = plan.detached_for(output)
@@ -1046,16 +973,6 @@ impl WorldTransaction<'_> {
                     },
                 );
             }
-        }
-        // A same-home shared detached return can replace only some outputs.
-        // The skipped read-gap siblings still own their old obligations.
-        // Remove each displaced target, then keep any surviving sibling
-        // carrier out of the way of the newly admitted binding.
-        if shared && !changed && detached_any && admitted.len() < affected.len() {
-            self.retire_exact_superseded_selection(&retired);
-            self.rekey_shared_view_siblings(&admitted);
-            affected.retain(|out| admitted.contains(out));
-            departing.retain(|home| admitted.contains(&home.output));
         }
         // Latest intent wins on the affected outputs even without focus.
         self.prune_selection_for_outputs(&affected);

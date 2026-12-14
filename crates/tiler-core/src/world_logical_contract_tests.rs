@@ -7285,7 +7285,7 @@ fn live_view_ambiguity_guard_separates_published_from_unresolved() {
     use crate::world_report::{TransferKind, TransferTarget, ViewRef};
     use std::collections::BTreeMap;
 
-    fn view_flight(pending_view: Option<PropertyAttempt>, overflowed: bool) -> RetainedTransfer {
+    fn view_flight(pending_view: Option<PropertyAttempt>) -> RetainedTransfer {
         RetainedTransfer {
             target: TransferTarget {
                 operation_id: "op-11".to_owned(),
@@ -7311,8 +7311,6 @@ fn live_view_ambiguity_guard_separates_published_from_unresolved() {
             pending_member: None,
             member_predecessors: Vec::new(),
             predecessor_overflowed: false,
-            view_predecessors: Vec::new(),
-            view_predecessor_overflowed: overflowed,
             pending_members: BTreeMap::new(),
             pending_view,
             detached_destination: None,
@@ -7343,11 +7341,7 @@ fn live_view_ambiguity_guard_separates_published_from_unresolved() {
         WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("valid generation");
     let out_a = OutputId("out-a".to_owned());
     // Merely published: no attempt, no fence — exact optimization stands.
-    engine
-        .world
-        .settlement
-        .retained
-        .push(view_flight(None, false));
+    engine.world.settlement.retained.push(view_flight(None));
     assert!(
         !engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
         "published-only flight is not ambiguous"
@@ -7384,15 +7378,38 @@ fn live_view_ambiguity_guard_separates_published_from_unresolved() {
         engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
         "unconsumed refusal evidence with an unchanged pair blocks a bare echo"
     );
-    // The overflow fence alone blocks, even with no attempt evidence.
+    // An unevidenced predecessor never blocks: a published-but-dropped
+    // predecessor alone leaves the exact optimization open.
     engine.world.settlement.retained[0].pending_view = None;
-    engine.world.settlement.retained[0].view_predecessor_overflowed = true;
+    engine.world.settlement.view_predecessors.insert(
+        out_a.clone(),
+        vec![crate::world_settlement_state::ViewPredecessor {
+            operation_id: "op-9".to_owned(),
+            target_workspace: "ws-9".to_owned(),
+            detached_destination: None,
+            attempt: None,
+        }],
+    );
+    assert!(
+        !engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
+        "unevidenced predecessor does not block"
+    );
+    // An unresolved predecessor attempt fences bare echoes.
+    engine
+        .world
+        .settlement
+        .view_predecessors
+        .get_mut(&out_a)
+        .unwrap()[0]
+        .attempt = Some(attempt(AttemptDisposition::Threw, None));
     assert!(
         engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),
-        "overflowed predecessor fence is unresolved"
+        "unresolved predecessor attempt is unresolved"
     );
     // Evidence on another output never blocks this one.
-    engine.world.settlement.retained[0].view_predecessor_overflowed = false;
+    engine.world.settlement.view_predecessors.remove(&out_a);
+    engine.world.settlement.retained[0].pending_view =
+        Some(attempt(AttemptDisposition::Threw, None));
     engine.world.settlement.retained[0].target.target_output = OutputId("out-b".to_owned());
     assert!(
         !engine.tx(|tx| tx.live_view_ambiguously_evidenced(&out_a)),

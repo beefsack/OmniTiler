@@ -532,40 +532,6 @@ impl WorldTransaction<'_> {
         });
     }
 
-    /// A partial shared detached return replaces bindings on `admitted`.
-    /// Move a displaced carrier to an output whose old view still needs
-    /// proof; the new command owns neither that flight nor its scope.
-    pub(crate) fn rekey_shared_view_siblings(&mut self, admitted: &[OutputId]) {
-        let bindings = &mut self.world.settlement.retained_selection;
-        for output in admitted {
-            let sibling = bindings.get(output).and_then(|binding| {
-                binding.view_targets.iter().find_map(|(sibling, target)| {
-                    (target.is_pending()
-                        && !admitted.contains(sibling)
-                        && !bindings.contains_key(sibling))
-                    .then(|| sibling.clone())
-                })
-            });
-            if let Some(sibling) = sibling
-                && let Some(mut binding) = bindings.remove(output)
-            {
-                // The old focus belonged to the displaced issuing output.
-                // Only the remaining native view obligations move.
-                binding.effect = None;
-                binding.members.clear();
-                binding.feedback = None;
-                binding.arrival_ready = false;
-                binding
-                    .affected
-                    .retain(|out| binding.view_targets.contains_key(out));
-                binding
-                    .selected
-                    .retain(|home| binding.view_targets.contains_key(&home.output));
-                bindings.insert(sibling, binding);
-            }
-        }
-    }
-
     /// Whether one resolved selection focus target may take the
     /// host-owned native route: host-owned domains only, with the same
     /// awaitShown carrier as the native-free route but native desktop
@@ -2346,60 +2312,23 @@ impl WorldTransaction<'_> {
             return;
         };
         let parent_op = binding.parent_op.clone();
-        let targets: Vec<(OutputId, SelectionViewTarget)> = binding
+        let verdicts: BTreeMap<OutputId, ViewTargetVerdict> = binding
             .view_targets
             .iter()
             .filter(|(_, target)| target.is_pending())
-            .map(|(out, target)| (out.clone(), target.clone()))
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        // Predecessor proof for each pending obligation runs before its
-        // verdict (settle_views_pre already ran it this report on the
-        // independent path; this covers flights it did not reach and is
-        // idempotent): a proved predecessor rebases the frozen preimage
-        // the verdicts below read, and unresolved positive predecessor
-        // evidence blocks the exact-current shortcut without blocking a
-        // genuine accepted-post proof.
-        let latched: BTreeMap<OutputId, PropertyAttempt> = binding.view_raw.clone();
-        let mut exact_blocked: BTreeMap<OutputId, bool> = BTreeMap::new();
-        for (out, _) in &targets {
-            let blocked = self.process_view_predecessors_for(&parent_op, out);
-            exact_blocked.insert(out.clone(), blocked);
-        }
-        // Re-read the targets so verdicts see any predecessor-rebased
-        // preimage rather than the pre-proof snapshot cloned above.
-        let targets: Vec<(OutputId, SelectionViewTarget)> = self
-            .world
-            .settlement
-            .retained_selection
-            .get(output)
-            .map(|binding| {
-                binding
-                    .view_targets
-                    .iter()
-                    .filter(|(_, target)| target.is_pending())
-                    .map(|(out, target)| (out.clone(), target.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let verdicts: BTreeMap<OutputId, ViewTargetVerdict> = targets
-            .into_iter()
             .filter_map(|(out, target)| {
-                let attempt = latched
-                    .get(&out)
+                let attempt = binding
+                    .view_raw
+                    .get(out)
                     .and_then(PropertyAttempt::as_view)
-                    .or_else(|| {
-                        self.fresh_view_attempt(&parent_op, &out, &target.home.workspace.0)
-                    });
+                    .or_else(|| self.fresh_view_attempt(&parent_op, out, &target.home.workspace.0));
                 let verdict = self.selection_view_verdict(
-                    &out,
-                    &target,
+                    out,
+                    target,
                     attempt,
-                    exact_blocked.get(&out).copied().unwrap_or(false),
+                    self.view_predecessors_block(out),
                 );
-                (verdict != ViewTargetVerdict::Pending).then_some((out, verdict))
+                (verdict != ViewTargetVerdict::Pending).then(|| (out.clone(), verdict))
             })
             .collect();
         if verdicts.is_empty() {
@@ -2408,6 +2337,18 @@ impl WorldTransaction<'_> {
         let mut refusals: Vec<(OutputId, crate::world_report::ViewRef)> = Vec::new();
         if let Some(binding) = self.world.settlement.retained_selection.get_mut(output) {
             for (out, verdict) in verdicts {
+                // A same-home select can keep an older focus binding while
+                // replacing its View flight. That binding's verdict does not
+                // retire correlation owned by the newer flight.
+                if self.world.settlement.view_predecessors.contains_key(&out)
+                    && !self.world.settlement.retained.iter().any(|flight| {
+                        flight.target.kind == TransferKind::View
+                            && flight.target.target_output == out
+                            && flight.target.operation_id != parent_op
+                    })
+                {
+                    self.world.settlement.view_predecessors.remove(&out);
+                }
                 if let Some(target) = binding.view_targets.get_mut(&out)
                     && target.is_pending()
                 {
@@ -2549,9 +2490,8 @@ impl WorldTransaction<'_> {
         // Production view_targets freeze host-owned only: native proof
         // only, never logical echoes.
         let echo = self.native_echo_for(output);
-        // The exact-current shortcut yields to unresolved positive
-        // predecessor evidence or sticky overflow; a genuine accepted
-        // post proof below still settles.
+        // Unresolved predecessor evidence blocks bare echoes, not a
+        // genuine accepted post for this obligation.
         if !exact_blocked && echo.as_deref() == Some(workspace) {
             return ViewTargetVerdict::Settled;
         }

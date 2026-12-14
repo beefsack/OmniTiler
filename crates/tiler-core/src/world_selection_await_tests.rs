@@ -14674,3 +14674,636 @@ fn disconnect_control_genuine_newcomer_still_mints_admission_focus() {
     let found = row(&reply, "win-e");
     assert_eq!(found.output.0, "out-left");
 }
+
+fn accepted_view_attempt(
+    op: &str,
+    output: &str,
+    target_logical: &str,
+    pre_native: &str,
+    post_native: &str,
+) -> crate::world_report::ViewAttempt {
+    let view_ref = |native: &str| ViewRef::Native {
+        output: OutputId(output.to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
+    };
+    crate::world_report::ViewAttempt {
+        operation_id: op.to_owned(),
+        target_output: OutputId(output.to_owned()),
+        target_workspace: target_logical.to_owned(),
+        disposition: FrameSetter::Accepted,
+        pre: Some(view_ref(pre_native)),
+        post: Some(view_ref(post_native)),
+        baseline: Some(view_ref(pre_native)),
+        attempt_ms: 7,
+        post_member: None,
+    }
+}
+
+#[test]
+fn kwin_published_select_dropped_then_previous_to_current_settles_and_external_adopts() {
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let mk = |seq: u64, current: &str, cmd: Option<(u64, WorldCommand)>| -> WorldReportV4 {
+        let (s, c) = match cmd {
+            Some((s, c)) => (Some(s), Some(c)),
+            None => (None, None),
+        };
+        let mut r = report(seq, vec![], vec![], s, c, vec![], "");
+        r.native = vec![NativeObservation {
+            output: OutputId("out-a".to_owned()),
+            native_order: vec!["n0".to_owned(), "n1".to_owned(), "n2".to_owned()],
+            current_native: Some(current.to_owned()),
+            occupancy: ["n0", "n1", "n2"]
+                .into_iter()
+                .map(|n| NativeOccupancy {
+                    native: n.to_owned(),
+                    count: None,
+                })
+                .collect(),
+            current_known: true,
+            detached_current: None,
+        }];
+        r
+    };
+    let boot = accepted(&mut engine, &mk(1, "n0", None));
+    let logical = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let (home, away) = (logical("n0"), logical("n1"));
+    // Select ws2 publishes a View flight; the producer drops it: no
+    // receipt ever arrives and the native current stays on ws1.
+    let granted = accepted(
+        &mut engine,
+        &mk(
+            2,
+            "n0",
+            Some((
+                2,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(away.clone()),
+                },
+            )),
+        ),
+    );
+    assert!(
+        granted.transfers.iter().any(|t| t.operation_id == "op-2"
+            && matches!(t.kind, crate::world_report::TransferKind::View)
+            && t.target_workspace == away),
+        "select publishes its view: {:?}",
+        granted.transfers
+    );
+    assert!(granted.switch_settled.is_empty(), "proof outstanding");
+    // Previous returns to the current ws1. The published-but-dropped
+    // predecessor is unevidenced, so it never blocks the bare echo:
+    // the return settles on the next coherent observation.
+    let returned = accepted(
+        &mut engine,
+        &mk(
+            3,
+            "n0",
+            Some((
+                3,
+                WorldCommand::SelectPrevious {
+                    output: Some(OutputId("out-a".to_owned())),
+                },
+            )),
+        ),
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(home.as_str()),
+        "previous lands back on the current home view"
+    );
+    assert!(
+        returned.switch_settled.is_empty(),
+        "return pends its own observation: {returned:?}"
+    );
+    let predecessors = engine
+        .world
+        .settlement
+        .view_predecessors
+        .get(&OutputId("out-a".to_owned()))
+        .expect("published predecessor retained for correlation");
+    assert!(
+        predecessors
+            .iter()
+            .any(|entry| entry.operation_id == "op-2" && entry.attempt.is_none()),
+        "dropped select retained unevidenced: {predecessors:?}"
+    );
+    let settled = accepted(&mut engine, &mk(4, "n0", None));
+    assert_eq!(
+        settled.switch_settled.len(),
+        1,
+        "bare echo settles: {settled:?}"
+    );
+    let event = &settled.switch_settled[0];
+    assert_eq!(event.operation_id, "op-3");
+    assert_eq!(event.outcome, SwitchOutcome::Complete);
+    assert_eq!(event.focus, SwitchFocus::Unproven);
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId("out-a".to_owned()))
+            .is_none_or(|entries| entries.is_empty()),
+        "settled return clears the predecessor list"
+    );
+    // A later genuine external switch is adopted once the dropped
+    // predecessor no longer fences adoption.
+    let _ = accepted(&mut engine, &mk(5, "n1", None));
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(away.as_str()),
+        "later external view adopted"
+    );
+}
+
+#[test]
+fn macos_issued_then_unissued_then_reselect_settles_on_first_receipt_without_write() {
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let mk = |seq: u64, current: &str, cmd: Option<(u64, WorldCommand)>| -> WorldReportV4 {
+        let (s, c) = match cmd {
+            Some((s, c)) => (Some(s), Some(c)),
+            None => (None, None),
+        };
+        let mut r = report(seq, vec![], vec![], s, c, vec![], "");
+        r.native = vec![NativeObservation {
+            output: OutputId("out-a".to_owned()),
+            native_order: vec!["n0".to_owned(), "n1".to_owned(), "n2".to_owned()],
+            current_native: Some(current.to_owned()),
+            occupancy: ["n0", "n1", "n2"]
+                .into_iter()
+                .map(|n| NativeOccupancy {
+                    native: n.to_owned(),
+                    count: None,
+                })
+                .collect(),
+            current_known: true,
+            detached_current: None,
+        }];
+        r
+    };
+    let boot = accepted(&mut engine, &mk(1, "n0", None));
+    let logical = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let (home, ws2, ws3) = (logical("n0"), logical("n1"), logical("n2"));
+    let select = |target: &str| WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::directional::WorkspaceId(target.to_owned()),
+    };
+    let _ = home;
+    // 1 -> 2 issued: the first select publishes and owes its receipt.
+    let first = accepted(&mut engine, &mk(2, "n0", Some((2, select(&ws2)))));
+    assert!(
+        first.transfers.iter().any(|t| t.operation_id == "op-2"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "first select published: {:?}",
+        first.transfers
+    );
+    // 3 unissued: the next select publishes before any receipt, and the
+    // producer never issues it (no receipt for op-3 ever arrives).
+    let second = accepted(&mut engine, &mk(3, "n0", Some((3, select(&ws3)))));
+    assert!(
+        second.transfers.iter().any(|t| t.operation_id == "op-3"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "second select published: {:?}",
+        second.transfers
+    );
+    // Back to 2 before either receipt: both published flights are now
+    // correlation-only predecessors, still unevidenced.
+    let third = accepted(&mut engine, &mk(4, "n0", Some((4, select(&ws2)))));
+    assert!(
+        third.transfers.iter().any(|t| t.operation_id == "op-4"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "reselect published: {:?}",
+        third.transfers
+    );
+    let predecessors = engine
+        .world
+        .settlement
+        .view_predecessors
+        .get(&OutputId("out-a".to_owned()))
+        .expect("published predecessors retained");
+    assert!(
+        predecessors
+            .iter()
+            .any(|entry| entry.operation_id == "op-2" && entry.attempt.is_none())
+            && predecessors
+                .iter()
+                .any(|entry| entry.operation_id == "op-3" && entry.attempt.is_none()),
+        "issued and unissued predecessors retained unevidenced: {predecessors:?}"
+    );
+    // The first select's late Accepted receipt lands with the current
+    // corroborating its post: the correlated proof rebases and clears
+    // the whole list, the reselect settles, and no further view write
+    // is published.
+    let mut landed = mk(5, "n1", None);
+    landed.view_attempts = vec![accepted_view_attempt("op-2", "out-a", &ws2, "n0", "n1")];
+    let settled = accepted(&mut engine, &landed);
+    assert_eq!(
+        settled.switch_settled.len(),
+        1,
+        "correlated receipt settles the reselect: {settled:?}"
+    );
+    assert_eq!(settled.switch_settled[0].operation_id, "op-4");
+    assert_eq!(settled.switch_settled[0].outcome, SwitchOutcome::Complete);
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(t.kind, crate::world_report::TransferKind::View)),
+        "no further view write: {:?}",
+        settled.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId("out-a".to_owned()))
+            .is_none_or(|entries| entries.is_empty()),
+        "proved predecessor clears the list"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(ws2.as_str())
+    );
+}
+
+#[test]
+fn select_then_follow_send_separate_retires_view_and_late_receipt_not_external() {
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let mk = |seq: u64, current: &str, cmd: Option<(u64, WorldCommand)>| -> WorldReportV4 {
+        let (s, c) = match cmd {
+            Some((s, c)) => (Some(s), Some(c)),
+            None => (None, None),
+        };
+        let mut r = report(
+            seq,
+            vec![hfact("w0", "n0", 0, true)],
+            vec![],
+            s,
+            c,
+            vec![],
+            "",
+        );
+        r.native = vec![NativeObservation {
+            output: OutputId("out-a".to_owned()),
+            native_order: vec!["n0".to_owned(), "n1".to_owned(), "n2".to_owned()],
+            current_native: Some(current.to_owned()),
+            occupancy: ["n0", "n1", "n2"]
+                .into_iter()
+                .map(|n| NativeOccupancy {
+                    native: n.to_owned(),
+                    count: None,
+                })
+                .collect(),
+            current_known: true,
+            detached_current: None,
+        }];
+        r
+    };
+    let boot = accepted(&mut engine, &mk(1, "n0", None));
+    let logical = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let (home, away, third) = (logical("n0"), logical("n1"), logical("n2"));
+    let _ = home;
+    let granted = accepted(
+        &mut engine,
+        &mk(
+            2,
+            "n0",
+            Some((
+                2,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(away.clone()),
+                },
+            )),
+        ),
+    );
+    assert!(
+        granted.transfers.iter().any(|t| t.operation_id == "op-2"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "select published: {:?}",
+        granted.transfers
+    );
+    // Follow-send before the select receipt: the view flight retires
+    // into correlation-only predecessors on its output.
+    let mut following = mk(
+        3,
+        "n0",
+        Some((
+            3,
+            WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w0".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(third.clone()),
+                follow: true,
+            },
+        )),
+    );
+    following.focused_global = "w0".to_owned();
+    following.foreground_known = true;
+    let followed = accepted(&mut engine, &following);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|r| !matches!(r.target.kind, crate::world_report::TransferKind::View)),
+        "follow retires the select view flight: {:?}",
+        engine.world.settlement.retained
+    );
+    let predecessors = engine
+        .world
+        .settlement
+        .view_predecessors
+        .get(&OutputId("out-a".to_owned()))
+        .expect("published select retained for correlation");
+    assert!(
+        predecessors
+            .iter()
+            .any(|entry| entry.operation_id == "op-2" && entry.attempt.is_none()),
+        "select retained unevidenced: {predecessors:?}"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(third.as_str()),
+        "follow lands on its destination: {followed:?}"
+    );
+    // The select's late receipt correlates and proves the predecessor
+    // baseline; it is never adopted as a new external selection.
+    let mut landed = mk(4, "n1", None);
+    landed.view_attempts = vec![accepted_view_attempt("op-2", "out-a", &away, "n0", "n1")];
+    let settled = accepted(&mut engine, &landed);
+    assert!(
+        settled
+            .switch_settled
+            .iter()
+            .all(|event| event.operation_id != "op-2"),
+        "superseded select mints no terminal: {settled:?}"
+    );
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(t.kind, crate::world_report::TransferKind::View)),
+        "no view write after correlation: {:?}",
+        settled.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId("out-a".to_owned()))
+            .is_none_or(|entries| entries.is_empty()),
+        "correlated receipt clears the list"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(third.as_str()),
+        "late receipt never adopted as external input"
+    );
+}
+
+#[test]
+fn select_then_follow_send_shared_retires_sibling_views_and_late_receipts_not_external() {
+    use crate::connection::RawSettingValue;
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let caps = HostCapabilities {
+        host_owned: true,
+        native_sticky: true,
+        maximize: true,
+        ..HostCapabilities::default()
+    };
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        caps,
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    fn hfact_on(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+        let mut fact = sfact(window, output, x);
+        fact.sticky = Some(false);
+        fact.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+        fact
+    }
+    let windows = || {
+        vec![
+            hfact_on("wA", "out-a", "n0", 0),
+            hfact_on("wB", "out-b", "n0", 800),
+        ]
+    };
+    let mk =
+        |seq: u64, cur_a: &str, cur_b: &str, cmd: Option<(u64, WorldCommand)>| -> WorldReportV4 {
+            let (s, c) = match cmd {
+                Some((s, c)) => (Some(s), Some(c)),
+                None => (None, None),
+            };
+            let mut r = report_multi(
+                seq,
+                windows(),
+                vec![],
+                s,
+                c,
+                vec![],
+                "wA",
+                vec![screen("out-a", 0), screen("out-b", 800)],
+            );
+            r.focused_global = "wA".to_owned();
+            r.foreground_known = true;
+            r.native = ["out-a", "out-b"]
+                .into_iter()
+                .map(|o| {
+                    let current = if o == "out-a" { cur_a } else { cur_b };
+                    NativeObservation {
+                        output: OutputId(o.to_owned()),
+                        native_order: vec!["n0".to_owned(), "n1".to_owned(), "n2".to_owned()],
+                        current_native: Some(current.to_owned()),
+                        occupancy: ["n0", "n1", "n2"]
+                            .into_iter()
+                            .map(|n| NativeOccupancy {
+                                native: n.to_owned(),
+                                count: None,
+                            })
+                            .collect(),
+                        current_known: true,
+                        detached_current: None,
+                    }
+                })
+                .collect();
+            r
+        };
+    let boot = accepted(&mut engine, &mk(1, "n0", "n0", None));
+    let logical = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let (home, away, third) = (logical("n0"), logical("n1"), logical("n2"));
+    let _ = home;
+    let granted = accepted(
+        &mut engine,
+        &mk(
+            2,
+            "n0",
+            "n0",
+            Some((
+                2,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(away.clone()),
+                },
+            )),
+        ),
+    );
+    assert!(
+        granted.transfers.iter().any(|t| t.operation_id == "op-2"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "shared select published: {:?}",
+        granted.transfers
+    );
+    // Follow-send in shared mode retires the view flights on every
+    // live sibling output into correlation-only predecessors.
+    let followed = accepted(
+        &mut engine,
+        &mk(
+            3,
+            "n0",
+            "n0",
+            Some((
+                3,
+                WorldCommand::Send {
+                    window: crate::directional::WindowSubject::Window(WindowId("wA".to_owned())),
+                    target_output: OutputId("out-a".to_owned()),
+                    target_workspace: crate::directional::WorkspaceId(third.clone()),
+                    follow: true,
+                },
+            )),
+        ),
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|r| !matches!(r.target.kind, crate::world_report::TransferKind::View)),
+        "follow retires sibling view flights: {:?} {followed:?}",
+        engine.world.settlement.retained
+    );
+    for output in ["out-a", "out-b"] {
+        let predecessors = engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId(output.to_owned()))
+            .unwrap_or_else(|| panic!("published select retained on {output}"));
+        assert!(
+            predecessors
+                .iter()
+                .any(|entry| entry.operation_id == "op-2" && entry.attempt.is_none()),
+            "select retained unevidenced on {output}: {predecessors:?}"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get(output).map(String::as_str),
+            Some(third.as_str()),
+            "follow lands every sibling on the destination"
+        );
+    }
+    // Both siblings' late receipts correlate and clear their lists;
+    // neither is adopted as a new external selection.
+    let mut landed = mk(4, "n1", "n1", None);
+    landed.view_attempts = vec![
+        accepted_view_attempt("op-2", "out-a", &away, "n0", "n1"),
+        accepted_view_attempt("op-2", "out-b", &away, "n0", "n1"),
+    ];
+    let settled = accepted(&mut engine, &landed);
+    assert!(
+        settled
+            .switch_settled
+            .iter()
+            .all(|event| event.operation_id != "op-2"),
+        "superseded select mints no terminal: {settled:?}"
+    );
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(t.kind, crate::world_report::TransferKind::View)),
+        "no view write after correlation: {:?}",
+        settled.transfers
+    );
+    for output in ["out-a", "out-b"] {
+        assert!(
+            engine
+                .world
+                .settlement
+                .view_predecessors
+                .get(&OutputId(output.to_owned()))
+                .is_none_or(|entries| entries.is_empty()),
+            "correlated receipt clears the {output} list"
+        );
+        assert_eq!(
+            engine.world.workspace.views.get(output).map(String::as_str),
+            Some(third.as_str()),
+            "late receipt never adopted as external input on {output}"
+        );
+    }
+}

@@ -2417,3 +2417,198 @@ fn rectless_refloat_restores_placement_instead_of_new_observed_tile_frame() {
     assert!(subject.floating);
     assert_eq!(subject.effective_frame, Some(remembered));
 }
+
+fn rapid_host_select_report(seq: u64, current: &str) -> WorldReportV4 {
+    let mut out = report(seq, Vec::new(), "", None, None, Vec::new());
+    out.native = vec![NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec![
+            "n0".to_owned(),
+            "n1".to_owned(),
+            "n2".to_owned(),
+            "n3".to_owned(),
+        ],
+        current_native: Some(current.to_owned()),
+        occupancy: ["n0", "n1", "n2", "n3"]
+            .into_iter()
+            .map(|native| NativeOccupancy {
+                native: native.to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }];
+    out
+}
+
+fn rapid_host_select_engine() -> (WorldEngine, Vec<String>) {
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            window_suppression: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("valid generation");
+    let boot = engine
+        .handle_report_v4_for_test(&rapid_host_select_report(1, "n0"))
+        .expect("host-native boot accepted");
+    let logicals = ["n0", "n1", "n2", "n3"]
+        .into_iter()
+        .map(|native| {
+            boot.workspaces
+                .iter()
+                .find(|row| row.native_binding.as_deref() == Some(native))
+                .unwrap_or_else(|| panic!("{native}-backed workspace"))
+                .id
+                .clone()
+        })
+        .collect();
+    (engine, logicals)
+}
+
+#[test]
+fn rapid_input_right_three_times_lands_on_fourth_desktop() {
+    // Right (next) three times in ONE capture: each relative resolves
+    // against the post-previous-command view, only the final view is
+    // published, and the unpublished intermediates absorb nothing.
+    let (mut engine, logicals) = rapid_host_select_engine();
+    let relative = || WorldCommand::SelectRelative {
+        output: Some(OutputId("out-a".to_owned())),
+        delta: 1,
+    };
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &rapid_host_select_report(2, "n0"),
+        &[(1, relative()), (2, relative()), (3, relative())],
+    );
+    assert_eq!(settlements.len(), 3, "every press settles exactly once");
+    assert_eq!(
+        settlements
+            .iter()
+            .map(|settlement| settlement.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "settlements stay FIFO"
+    );
+    assert_accepted(&settlements, "right x3 batch");
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(logicals[3].as_str()),
+        "three rights land on the fourth desktop"
+    );
+    let views: Vec<_> = reply
+        .transfers
+        .iter()
+        .filter(|t| matches!(t.kind, TransferKind::View))
+        .collect();
+    assert_eq!(views.len(), 1, "only the final view publishes: {views:?}");
+    assert_eq!(views[0].operation_id, "op-3");
+    assert_eq!(views[0].target_workspace, logicals[3]);
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId("out-a".to_owned()))
+            .is_none_or(|entries| entries.is_empty()),
+        "unpublished same-batch intermediates absorb nothing"
+    );
+    let retained: Vec<_> = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .filter(|r| matches!(r.target.kind, TransferKind::View))
+        .collect();
+    assert_eq!(retained.len(), 1, "one surviving view flight: {retained:?}");
+    assert_eq!(retained[0].target.operation_id, "op-3");
+    // The echo at the fourth desktop settles the burst with no rewrite.
+    let (settled, _) = run_batched(&mut engine, &rapid_host_select_report(3, "n3"), &[]);
+    assert_eq!(settled.switch_settled.len(), 1, "echo settles: {settled:?}");
+    assert_eq!(settled.switch_settled[0].operation_id, "op-3");
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(t.kind, TransferKind::View)),
+        "no further view write: {:?}",
+        settled.transfers
+    );
+}
+
+#[test]
+fn rapid_input_numbered_two_three_four_lands_on_fourth_desktop() {
+    // Numbered 2, 3, 4 in ONE capture: each resolves against the ring
+    // (positionally, independent of the moving view), only the final
+    // view publishes, and the echo settles it with no rewrite.
+    let (mut engine, logicals) = rapid_host_select_engine();
+    let numbered = |index: u8| WorldCommand::SelectNumbered {
+        output: Some(OutputId("out-a".to_owned())),
+        index,
+    };
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &rapid_host_select_report(2, "n0"),
+        &[(1, numbered(2)), (2, numbered(3)), (3, numbered(4))],
+    );
+    assert_eq!(settlements.len(), 3, "every press settles exactly once");
+    assert_eq!(
+        settlements
+            .iter()
+            .map(|settlement| settlement.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "settlements stay FIFO"
+    );
+    assert_accepted(&settlements, "numbered 2,3,4 batch");
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(logicals[3].as_str()),
+        "numbered 4 lands on the fourth desktop"
+    );
+    let views: Vec<_> = reply
+        .transfers
+        .iter()
+        .filter(|t| matches!(t.kind, TransferKind::View))
+        .collect();
+    assert_eq!(views.len(), 1, "only the final view publishes: {views:?}");
+    assert_eq!(views[0].operation_id, "op-3");
+    assert_eq!(views[0].target_workspace, logicals[3]);
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&OutputId("out-a".to_owned()))
+            .is_none_or(|entries| entries.is_empty()),
+        "unpublished same-batch intermediates absorb nothing"
+    );
+    let (settled, _) = run_batched(&mut engine, &rapid_host_select_report(3, "n3"), &[]);
+    assert_eq!(settled.switch_settled.len(), 1, "echo settles: {settled:?}");
+    assert_eq!(settled.switch_settled[0].operation_id, "op-3");
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(t.kind, TransferKind::View)),
+        "no further view write: {:?}",
+        settled.transfers
+    );
+}

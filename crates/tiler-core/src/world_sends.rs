@@ -373,15 +373,7 @@ impl WorldTransaction<'_> {
                     // this, never the post-move views.
                     let logical_departing =
                         self.logical_command_view(&retained.target.target_output);
-                    // Latest-follow intent wins: the no-flight logical view
-                    // move mints no View flight of its own, so older
-                    // retained View flights on the target output are pruned
-                    // here exactly like the old retain_view_inner lane did,
-                    // before the new follow view update.
-                    self.world.settlement.retained.retain(|r| {
-                        !(matches!(r.target.kind, TransferKind::View)
-                            && r.target.target_output == retained.target.target_output)
-                    });
+                    self.supersede_views_on(&affected);
                     if self.connection.workspace_mode_setting()
                         == crate::workspace_scope::WorkspaceMode::Shared
                     {
@@ -392,26 +384,15 @@ impl WorldTransaction<'_> {
                             .get(&retained.target.target_output.0)
                             .cloned()
                             .unwrap_or_default();
-                        let live: Vec<String> = {
-                            let mut live: Vec<String> = self
-                                .world
-                                .staged
-                                .screens
-                                .iter()
-                                .map(|screen| screen.output.0.clone())
-                                .collect();
-                            live.sort();
-                            live
-                        };
-                        for out in &live {
+                        for out in &affected {
                             self.world
                                 .workspace
                                 .mapping
-                                .insert(out.clone(), canonical.clone());
+                                .insert(out.0.clone(), canonical.clone());
                             self.world
                                 .workspace
                                 .views
-                                .insert(out.clone(), retained.target.target_workspace.clone());
+                                .insert(out.0.clone(), retained.target.target_workspace.clone());
                         }
                         self.world
                             .workspace
@@ -791,8 +772,6 @@ impl WorldTransaction<'_> {
                     pending_member: None,
                     member_predecessors: Vec::new(),
                     predecessor_overflowed: false,
-                    view_predecessors: Vec::new(),
-                    view_predecessor_overflowed: false,
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
@@ -903,8 +882,6 @@ impl WorldTransaction<'_> {
                         pending_member: None,
                         member_predecessors: Vec::new(),
                         predecessor_overflowed: false,
-                        view_predecessors: Vec::new(),
-                        view_predecessor_overflowed: false,
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,

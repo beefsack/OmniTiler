@@ -400,7 +400,9 @@ impl WorldTransaction<'_> {
         }
         if !self.view_flight_owns(output) {
             let out = OutputId(output.to_owned());
-            if let Some(echo) = self.native_echo_for(&out) {
+            if !self.predecessor_shadows_idle_view(&out)
+                && let Some(echo) = self.native_echo_for(&out)
+            {
                 return Some(echo);
             }
         }
@@ -409,6 +411,24 @@ impl WorldTransaction<'_> {
             .mapping
             .get(output)
             .and_then(|ring| ring.first().cloned())
+    }
+
+    // Idle adoption runs before the view settlement pass. A fresh exact
+    // receipt already owns this observation even before it is retained.
+    fn predecessor_shadows_idle_view(&self, output: &OutputId) -> bool {
+        let settlement = &self.world.settlement;
+        let attempts = &self.world.staged.observation.property_attempts;
+        settlement
+            .view_predecessors
+            .get(output)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.attempt.is_some()
+                        || attempts
+                            .iter()
+                            .any(|attempt| entry.matches(output, attempt))
+                })
+            })
     }
 
     /// Idle adoption: an idle output's coherent physical current is observed
@@ -444,6 +464,9 @@ impl WorldTransaction<'_> {
                 continue;
             }
             let out = OutputId(output.clone());
+            if self.predecessor_shadows_idle_view(&out) {
+                continue;
+            }
             let candidate = match self.physical_current_ref(&out) {
                 Some(crate::world_report::ViewRef::Native { workspace, .. }) => {
                     self.native_logical(&out, workspace.as_str())
@@ -540,6 +563,9 @@ impl WorldTransaction<'_> {
                 return;
             }
             let out = OutputId(output.clone());
+            if self.predecessor_shadows_idle_view(&out) {
+                return;
+            }
             let Some(crate::world_report::ViewRef::Native { workspace, .. }) =
                 self.physical_current_ref(&out)
             else {
@@ -701,18 +727,16 @@ impl WorldTransaction<'_> {
 
     /// Stage-only native last-view retention: the host-owned branch of
     /// `finish` proof retention over staged screens only (no source
-    /// report read). Unknown proof removes, exactly like the previous
-    /// report-echo loop. Native-free outputs retain no last views: their
+    /// report read). Unknown proof removes; an unresolved correlated
+    /// predecessor preserves the prior baseline until it or the latest
+    /// View settles. Native-free outputs retain no last views: their
     /// views ride the frozen selection binding, never echo comparison.
     pub(crate) fn retain_native_last_views(&mut self) {
-        let outputs: Vec<OutputId> = self
-            .world
-            .staged
-            .screens
-            .iter()
-            .map(|screen| screen.output.clone())
-            .collect();
-        for output in &outputs {
+        for screen in &self.world.staged.screens {
+            let output = &screen.output;
+            if self.view_predecessors_block(output) {
+                continue;
+            }
             match self.physical_current_ref(output) {
                 Some(current) => {
                     self.world

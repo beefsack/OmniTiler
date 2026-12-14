@@ -660,50 +660,36 @@ impl crate::world_transaction::WorldTransaction<'_> {
             // Standalone/follow/refill view flights; the migration parent's
             // target-view proof rides the parent entry and is staged with its
             // migration settlement (still through the shared primitive).
-            if !matches!(&retained.target.kind, TransferKind::View) {
+            if retained.target.kind != TransferKind::View {
                 continue;
             }
-            let operation_id = retained.target.operation_id.clone();
-            let target_output = retained.target.target_output.clone();
-            let target_workspace = retained.target.target_workspace.clone();
+            let target = &retained.target;
             retain_matching_attempt(
                 attempts,
                 |attempt| {
                     attempt.as_view().is_some_and(|evidence| {
                         view_evidence_matches(
                             evidence,
-                            &operation_id,
-                            &target_output,
-                            &target_workspace,
+                            &target.operation_id,
+                            &target.target_output,
+                            &target.target_workspace,
                         )
                     })
                 },
                 &mut retained.pending_view,
                 RetentionPolicy::ReplacePending,
             );
-            // Superseded published predecessors correlate by their exact
-            // identities into their own slots, never into the survivor's
-            // pending evidence: a predecessor receipt must not be copied
-            // into the successor's proof lane.
-            for predecessor in retained.view_predecessors.iter_mut() {
-                let pred_operation = predecessor.target.operation_id.clone();
-                let pred_output = predecessor.target.target_output.clone();
-                let pred_workspace = predecessor.target.target_workspace.clone();
+        }
+        for (output, predecessors) in &mut self.world.settlement.view_predecessors {
+            for predecessor in predecessors {
+                let mut attempt = predecessor.attempt.take();
                 retain_matching_attempt(
                     attempts,
-                    |attempt| {
-                        attempt.as_view().is_some_and(|evidence| {
-                            view_evidence_matches(
-                                evidence,
-                                &pred_operation,
-                                &pred_output,
-                                &pred_workspace,
-                            )
-                        })
-                    },
-                    &mut predecessor.attempt,
+                    |row| predecessor.matches(output, row),
+                    &mut attempt,
                     RetentionPolicy::ReplacePending,
                 );
+                predecessor.attempt = attempt;
             }
         }
     }

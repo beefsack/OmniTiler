@@ -1395,8 +1395,6 @@ impl WorldTransaction<'_> {
                 pending_member: None,
                 member_predecessors: Vec::new(),
                 predecessor_overflowed: false,
-                view_predecessors: Vec::new(),
-                view_predecessor_overflowed: false,
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,

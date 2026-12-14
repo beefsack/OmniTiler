@@ -67,6 +67,12 @@ impl WorldConnectionState {
     }
 
     #[must_use]
+    pub(crate) fn detached_selection_enabled(&self) -> bool {
+        self.detached_fullscreen_view()
+            && self.workspace_mode_setting() != crate::workspace_scope::WorkspaceMode::Shared
+    }
+
+    #[must_use]
     pub(crate) fn non_overlay_pager(&self) -> bool {
         self.capabilities
             .as_ref()

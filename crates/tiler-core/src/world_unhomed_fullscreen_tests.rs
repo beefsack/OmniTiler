@@ -275,6 +275,53 @@ fn born_unhomed_detached_fullscreen_shows_pager_slot_without_home_or_window_row(
 }
 
 #[test]
+fn shared_mode_advertises_no_detached_select_action() {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            non_overlay_pager: true,
+            ..detached_caps(true)
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    let born = born_unhomed(&mut engine);
+    let pager = born
+        .presentation
+        .pager
+        .iter()
+        .find(|screen| screen.output == "out-a")
+        .expect("the Shared Desktop ring remains available");
+    assert!(pager.detached.is_empty());
+
+    let (reply, dispositions) = accepted_with_dispositions(
+        &mut engine,
+        &click_report(
+            2,
+            vec![detached_fact("win-fs", "out-a", "surf-fs", 100)],
+            vec![detached_row("out-a", &[], "surf-fs")],
+            destination().surface,
+            &stamp_of(&born),
+            vec![screen("out-a", 0)],
+        ),
+    );
+    assert_eq!(
+        disposition_for(&dispositions, 2),
+        &CommandDisposition::Refused(CommandRejectKind::ViewTargetUnknown)
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|row| row.kind != TransferKind::View)
+    );
+}
+
+#[test]
 fn suspended_output_detached_witness_not_retained_when_pager_screen_omitted() {
     // `detached_caps` leaves `non_overlay_pager: false`: the focused
     // fullscreen window on `out-a` suspends that output and its pager

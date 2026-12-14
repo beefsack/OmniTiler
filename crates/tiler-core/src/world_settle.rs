@@ -30,14 +30,6 @@ use crate::world_report::{
     AttemptOutcome, FocusRequestCause, TransferKind, TransferTarget, ViewRef, WorkspaceRef,
     WorldCommand,
 };
-use crate::world_settlement_state::ViewPredecessor;
-
-/// Proved resolution of one view predecessor, carrying the typed physical
-/// baseline the survivor's preimage and `last_views` rebase to.
-enum ViewPredecessorResolution {
-    Arrived(ViewRef),
-    RefusedSource(ViewRef),
-}
 
 impl WorldTransaction<'_> {
     /// Effective logical pre homing for one member attempt, capability-gated
@@ -587,282 +579,99 @@ impl WorldTransaction<'_> {
         target.preimage.clone()
     }
 
-    /// Rebase the surviving selection target's typed physical preimage to
-    /// a proved predecessor baseline for the exact `(parent_op, output)`.
-    /// A missing binding/target is left absent: a supersession never
-    /// synthesizes a target or guesses a baseline, and sibling bindings
-    /// and latched verdicts are never touched.
-    fn rebase_selection_view_preimage(
-        &mut self,
-        parent_op: &str,
-        output: &OutputId,
-        baseline: ViewRef,
-    ) {
-        for binding in self.world.settlement.retained_selection.values_mut() {
-            if binding.parent_op != parent_op {
-                continue;
-            }
-            if let Some(target) = binding.view_targets.get_mut(output) {
-                target.preimage = Some(baseline.clone());
-            }
-        }
-    }
-
-    /// Typed baseline ref proving one predecessor's own arrival: a genuine
-    /// issued `Accepted` whose typed post proves the predecessor
-    /// destination, plus a fresh coherent current matching that post
-    /// (detached routes keep their accepted-post/member and exact-current
-    /// proofs). Anything less — a throw, an unverified post, a stale or
-    /// gapped current — is ambiguity, never arrival.
-    fn view_predecessor_arrived_ref(
-        &self,
-        predecessor: &ViewPredecessor,
-        evidence: &ViewAttemptEvidence,
-    ) -> Option<ViewRef> {
-        if evidence.disposition != AttemptDisposition::Accepted {
-            return None;
-        }
-        if let Some(destination) = predecessor.detached_destination.as_ref() {
-            let frozen = ViewRef::Detached(destination.surface.clone());
-            if evidence.post.as_ref() == Some(&frozen)
-                && evidence.post_member.as_ref() == Some(&destination.member)
+    /// The producer serializes calls and masks current while an issued
+    /// select owes its receipt. A coherent current corroborating a receipt
+    /// proves the baseline, not a new external selection.
+    fn settle_view_predecessors(&mut self) {
+        let mut lists = std::mem::take(&mut self.world.settlement.view_predecessors);
+        lists.retain(|output, entries| {
+            if self.primary_only_static_live_output(output)
+                || (self.world.staged.observation.inventory_complete
+                    && self.screen_complete(output).is_none()
+                    && !self.world.staged.held_screens.iter().any(|held| &held.output == output))
             {
-                return Some(frozen);
+                return false;
             }
-            if !self.world.staged.gesture_barrier
-                && self.detached_current_proves(&predecessor.target.target_output, destination)
-            {
-                return self.physical_current_ref(&predecessor.target.target_output);
+            if self.world.staged.gesture_barrier || entries.iter().all(|entry| entry.attempt.is_none()) {
+                return true;
             }
-            return None;
-        }
-        if self.world.staged.gesture_barrier {
-            return None;
-        }
-        if self.effective_view_post(evidence, true).as_deref()
-            != Some(predecessor.target.target_workspace.as_str())
-        {
-            return None;
-        }
-        let current = self.physical_current_ref(&predecessor.target.target_output)?;
-        let ViewRef::Native { workspace, .. } = &current else {
-            return None;
-        };
-        let logical = self.native_logical(&predecessor.target.target_output, workspace.as_str())?;
-        (logical == predecessor.target.target_workspace).then_some(current)
-    }
-
-    /// Typed source ref proving one predecessor's own refusal: a genuine
-    /// `Refused` with an unchanged readable typed non-target `pre == post`
-    /// and a fresh coherent current independently matching that source.
-    /// A `Refused` row with an unreadable post never proves the source:
-    /// it is indistinguishable from a called switch the native side
-    /// refused, so the predecessor may still have moved and rebasing on
-    /// it would erase that ambiguity. An incomplete proof retains the
-    /// ambiguity instead of rebasing.
-    fn view_predecessor_refused_ref(
-        &self,
-        predecessor: &ViewPredecessor,
-        evidence: &ViewAttemptEvidence,
-    ) -> Option<ViewRef> {
-        if evidence.disposition != AttemptDisposition::Refused || self.world.staged.gesture_barrier
-        {
-            return None;
-        }
-        let pre = evidence.pre.clone()?;
-        if evidence.post.as_ref() != Some(&pre) || pre.output() != &predecessor.target.target_output
-        {
-            return None;
-        }
-        let non_target = match predecessor.detached_destination.as_ref() {
-            Some(destination) => pre != ViewRef::Detached(destination.surface.clone()),
-            None => match &pre {
-                ViewRef::Detached(_) => true,
-                ViewRef::Native { .. } => {
-                    self.view_refused(evidence, &predecessor.target.target_workspace, true)
+            let Some(current) = self.physical_current_ref(output) else {
+                return true;
+            };
+            let last_proved = entries.iter().rposition(|entry| {
+                let Some(evidence) = entry.attempt.as_ref().and_then(PropertyAttempt::as_view) else {
+                    return false;
+                };
+                if evidence.post.as_ref() != Some(&current) {
+                    return false;
                 }
-            },
-        };
-        if !non_target {
-            return None;
-        }
-        (self
-            .physical_current_ref(&predecessor.target.target_output)
-            .as_ref()
-            == Some(&pre))
-        .then_some(pre)
-    }
-
-    /// Classify and consume every proved predecessor in one list, rebasing
-    /// `last_views` and the surviving selection preimage to the proved
-    /// physical baseline BEFORE any departure, refusal, or arrival
-    /// classification of the survivor. Proved arrival and proved
-    /// predecessor refusal are distinguished here only to rebase the
-    /// physical baseline: NEITHER calls the logical reconcile (the
-    /// logical pair stands as executed; observed-pair recording for
-    /// arrival rides the ordinary observation lanes). Unproved
-    /// predecessors (no attempt, a throw,
-    /// an unverified called post, an incompletely proved refusal) stay.
-    /// Returns the remaining predecessors, the exact-current blocker
-    /// (sticky overflow or any remaining positive attempt evidence; a
-    /// merely published predecessor never blocks), and the overflow
-    /// latch after this pass: positive termination (verified arrival or
-    /// proved refusal) with no remaining attempt-bearing predecessor
-    /// clears it alongside the rebase.
-    fn settle_view_predecessor_list(
-        &mut self,
-        parent_op: &str,
-        output: &OutputId,
-        predecessors: Vec<ViewPredecessor>,
-        overflowed: bool,
-    ) -> (Vec<ViewPredecessor>, bool, bool) {
-        let mut remaining = Vec::new();
-        let mut positively_terminated = false;
-        for predecessor in predecessors {
-            let resolution = predecessor
-                .attempt
-                .as_ref()
-                .and_then(crate::world_attempts::PropertyAttempt::as_view)
-                .and_then(|evidence| {
-                    self.view_predecessor_arrived_ref(&predecessor, evidence)
-                        .map(ViewPredecessorResolution::Arrived)
-                        .or_else(|| {
-                            self.view_predecessor_refused_ref(&predecessor, evidence)
-                                .map(ViewPredecessorResolution::RefusedSource)
-                        })
-                });
-            match resolution {
-                Some(ViewPredecessorResolution::Arrived(baseline)) => {
-                    positively_terminated = true;
-                    self.world
-                        .settlement
-                        .last_views
-                        .insert(output.clone(), baseline.clone());
-                    self.rebase_selection_view_preimage(parent_op, output, baseline);
+                match evidence.disposition {
+                    AttemptDisposition::Accepted => match &entry.detached_destination {
+                        Some(dest) => matches!(&current, ViewRef::Detached(surface) if surface == &dest.surface)
+                            && evidence.post_member.as_ref() == Some(&dest.member),
+                        None => true,
+                    },
+                    AttemptDisposition::Refused => evidence.pre.as_ref() == Some(&current),
+                    _ => false,
                 }
-                Some(ViewPredecessorResolution::RefusedSource(baseline)) => {
-                    positively_terminated = true;
-                    self.world
-                        .settlement
-                        .last_views
-                        .insert(output.clone(), baseline.clone());
-                    self.rebase_selection_view_preimage(parent_op, output, baseline);
+            });
+            let Some(last_proved) = last_proved else {
+                return !self.follow_view_arrived(output, &current);
+            };
+            // FIFO proof retires earlier calls, not later unresolved calls.
+            entries.drain(..=last_proved);
+            for binding in self.world.settlement.retained_selection.values_mut() {
+                if let Some(target) = binding.view_targets.get_mut(output)
+                    && target.is_pending()
+                {
+                    target.preimage = Some(current.clone());
                 }
-                None => remaining.push(predecessor),
             }
-        }
-        let overflowed = overflowed
-            && !(positively_terminated && remaining.iter().all(|held| held.attempt.is_none()));
-        let blocker = overflowed || remaining.iter().any(|held| held.attempt.is_some());
-        (remaining, blocker, overflowed)
+            self.world.settlement.last_views.insert(output.clone(), current);
+            !entries.is_empty()
+        });
+        self.world.settlement.view_predecessors = lists;
     }
 
-    /// Settle one surviving flight's predecessors in place. Returns the
-    /// exact-current blocker (see [`Self::settle_view_predecessor_list`]).
-    fn process_view_predecessors(&mut self, retained: &mut RetainedTransfer) -> bool {
-        let parent_op = retained.target.operation_id.clone();
-        let output = retained.target.target_output.clone();
-        let predecessors = std::mem::take(&mut retained.view_predecessors);
-        let overflowed = retained.view_predecessor_overflowed;
-        let (remaining, blocker, overflowed) =
-            self.settle_view_predecessor_list(&parent_op, &output, predecessors, overflowed);
-        retained.view_predecessors = remaining;
-        retained.view_predecessor_overflowed = overflowed;
-        blocker
-    }
-
-    /// Settle the predecessors of the retained view flight named by the
-    /// exact `(parent_op, output)`, for selection verdicts whose flight
-    /// was not reached by `settle_views_pre` this report. The shared
-    /// roster keeps its own settlement owner: no predecessor proof runs
-    /// there (the roster plan already fences issuance while unproved).
-    /// A missing flight proves nothing and never blocks.
-    pub(crate) fn process_view_predecessors_for(
-        &mut self,
-        parent_op: &str,
-        output: &OutputId,
-    ) -> bool {
-        if self.connection.shared_roster_slots() {
+    /// A follow that needs no selector call can still prove the new view:
+    /// its own member arrived and the coherent Desktop already matches.
+    /// Don't use an older follow after a newer View or follow replaced it.
+    fn follow_view_arrived(&self, output: &OutputId, current: &ViewRef) -> bool {
+        let ViewRef::Native { workspace, .. } = current else {
             return false;
-        }
-        let Some(index) = self.world.settlement.retained.iter().position(|retained| {
-            matches!(&retained.target.kind, TransferKind::View)
-                && retained.target.operation_id == parent_op
-                && retained.target.target_output == *output
+        };
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
+        let Some(latest) = self.world.settlement.retained.iter().rev().find(|flight| {
+            (flight.target.target_output == *output
+                && matches!(
+                    flight.target.kind,
+                    TransferKind::View | TransferKind::Migration
+                ))
+                || (flight.target.follow && (shared || flight.target.target_output == *output))
         }) else {
             return false;
         };
-        let predecessors =
-            std::mem::take(&mut self.world.settlement.retained[index].view_predecessors);
-        let overflowed = self.world.settlement.retained[index].view_predecessor_overflowed;
-        let (remaining, blocker, overflowed) =
-            self.settle_view_predecessor_list(parent_op, output, predecessors, overflowed);
-        self.world.settlement.retained[index].view_predecessors = remaining;
-        self.world.settlement.retained[index].view_predecessor_overflowed = overflowed;
-        blocker
-    }
-
-    /// Whether unresolved predecessor state must fence *settlement*
-    /// (bare-echo exact settlement and external adoption) for this
-    /// flight: sticky overflow; any remaining predecessor with positive
-    /// attempt evidence (a throw, an unverified called post, an
-    /// incomplete refusal can explain ANY divergent current, including a
-    /// third location it never named, so a baseline change alone can
-    /// never adopt the echo as external input while it stands); a
-    /// readable echo matching an unexplained published predecessor
-    /// destination; or a genuine read gap over unexplained
-    /// predecessors. This never sets the published `held`: predecessors
-    /// and overflow block only uncorroborated settlement/adoption, while
-    /// the surviving latest View stays issuable from a fresh read once
-    /// the actuator is free (only its own spent/ambiguous call or a
-    /// genuine read/scope gap holds it). A merely published predecessor
-    /// under a known unchanged source is a normal pending grant and
-    /// never fences, and a coherent typed detached current is a known
-    /// current, not a gap: it fences only predecessors naming that
-    /// detached surface (surface match explains the settlement hold;
-    /// member proof belongs to arrival).
-    fn view_predecessors_fence(&self, retained: &RetainedTransfer, echo: Option<&str>) -> bool {
-        if retained.view_predecessor_overflowed {
-            return true;
-        }
-        let predecessors = &retained.view_predecessors;
-        if predecessors.iter().any(|held| held.attempt.is_some()) {
-            return true;
-        }
-        match echo {
-            Some(echo) => predecessors
-                .iter()
-                .any(|held| held.target.target_workspace == echo),
-            None => match self.physical_current_ref(&retained.target.target_output) {
-                Some(crate::world_report::ViewRef::Detached(surface)) => {
-                    predecessors.iter().any(|held| {
-                        held.detached_destination
-                            .as_ref()
-                            .is_some_and(|destination| {
-                                destination.surface.output == surface.output
-                                    && destination.surface.surface == surface.surface
-                            })
-                    })
-                }
-                _ => !predecessors.is_empty(),
-            },
-        }
-    }
-
-    /// Whether an ambiguous predecessor can explain one of `logicals`
-    /// (the current echo and/or a survivor's proved post): sticky
-    /// overflow hides a possible owner, and a predecessor carrying
-    /// positive unresolved attempt evidence naming a matched logical
-    /// may own that landing. Publication-only predecessors never match
-    /// (their landing is already accounted for as own history).
-    fn predecessor_matches_current(&self, retained: &RetainedTransfer, logicals: &[&str]) -> bool {
-        retained.view_predecessor_overflowed
-            || retained.view_predecessors.iter().any(|held| {
-                held.attempt.is_some()
-                    && logicals
-                        .iter()
-                        .any(|logical| held.target.target_workspace == *logical)
+        let TransferKind::Window(window) = &latest.target.kind else {
+            return false;
+        };
+        latest.member_predecessors.is_empty()
+            && !latest.predecessor_overflowed
+            && self.native_logical(output, workspace.as_str()).as_deref()
+                == Some(latest.target.target_workspace.as_str())
+            && self.world.staged.facts.get(window).is_some_and(|fact| {
+                fact.output.as_ref() == Some(&latest.target.target_output)
+                    && self.effective_logical_receipt(fact).as_deref()
+                        == Some(latest.target.target_workspace.as_str())
             })
+    }
+
+    pub(crate) fn view_predecessors_block(&self, output: &OutputId) -> bool {
+        self.world
+            .settlement
+            .view_predecessors
+            .get(output)
+            .is_some_and(|entries| entries.iter().any(|entry| entry.attempt.is_some()))
     }
 
     /// Whether the staged native echo is backed by a fresh coherent
@@ -1269,6 +1078,7 @@ impl WorldTransaction<'_> {
         // Canonical view correlation/retention: exact (op, output, workspace)
         // evidence stages into every retained view slot before any hold.
         self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::Views);
+        self.settle_view_predecessors();
         // Migration parents live in the same vec: refill children with a
         // live parent settle with the parent, never alone.
         let parent_ops: std::collections::BTreeSet<String> = self
@@ -1280,8 +1090,6 @@ impl WorldTransaction<'_> {
             .map(|retained| retained.target.operation_id.clone())
             .collect();
         let native_free = !self.connection.host_owned_workspace_domains();
-        let shared = self.connection.workspace_mode_setting()
-            == crate::workspace_scope::WorkspaceMode::Shared;
         let mut superseded: Vec<(OutputId, String)> = Vec::new();
         let mut ordinary_superseded: Vec<(OutputId, String)> = Vec::new();
         let mut keep: Vec<RetainedTransfer> = Vec::new();
@@ -1339,17 +1147,7 @@ impl WorldTransaction<'_> {
                 );
                 continue;
             }
-            // Predecessor proof runs before any departure/refusal/arrival
-            // classification of the survivor: a proved own arrival or
-            // proved predecessor refusal rebases `last_views` and the
-            // surviving preimage first, so neither reads as an external
-            // departure. The settlement fence below is recomputed from
-            // the remaining unexplained predecessors and blocks only
-            // bare-echo settlement and external adoption — never the
-            // published `held`: the survivor stays issuable from a fresh
-            // read, and only its own spent/ambiguous call (or a genuine
-            // read/scope gap) holds it against replay.
-            let exact_blocked = self.process_view_predecessors(&mut retained);
+            let exact_blocked = self.view_predecessors_block(&retained.target.target_output);
             retained.target.held = false;
             if retained.detached_destination.is_some() {
                 // Detached view proof is the frozen selection binding's
@@ -1359,40 +1157,20 @@ impl WorldTransaction<'_> {
                 // preimage is external supersession: adopt it once and retire
                 // only this output's flight/obligation, and never replay the
                 // command. Gaps, barrier reports, unchanged preimages,
-                // attempts, and divergent shared siblings hold for the proof
-                // lanes. Ordinary (non-detached) flights never take this
-                // lane: their native echo/attempt settlement is unchanged.
+                // attempts hold for the proof lanes.
                 if let Some(logical) = self.pre_attempt_desktop_departure(&retained) {
-                    if self.view_predecessors_fence(&retained, Some(&logical)) {
-                        // The newer Desktop matches an unexplained
-                        // predecessor destination (or overflow hides one):
-                        // keep the flight without adopting as external
-                        // input, but never hold it — predecessors fence
-                        // settlement only, and the survivor remains
-                        // issuable from a fresh read.
+                    if exact_blocked {
                         keep.push(retained);
                         continue;
                     }
-                    if shared {
-                        // Shared adoption only on the coherent common
-                        // logical across every live sibling; otherwise the
-                        // flight and binding stay for canonical
-                        // reconciliation.
-                        if let Some(common) = self.shared_common_desktop_logical() {
-                            self.adopt_shared_logical_view(&common);
-                        } else {
-                            keep.push(retained);
-                            continue;
-                        }
-                    } else {
-                        // Proved external selection: record the observed
-                        // transition and reconcile the logical toggle
-                        // from it (never on predecessor proof).
-                        self.record_proved_observed_view_and_reconcile_logical(
-                            &retained.target.target_output,
-                            &logical,
-                        );
-                    }
+                    self.record_proved_observed_view_and_reconcile_logical(
+                        &retained.target.target_output,
+                        &logical,
+                    );
+                    self.world
+                        .settlement
+                        .view_predecessors
+                        .remove(&retained.target.target_output);
                     superseded.push((
                         retained.target.target_output.clone(),
                         retained.target.operation_id.clone(),
@@ -1427,8 +1205,8 @@ impl WorldTransaction<'_> {
                 {
                     // Exact current cannot shortcut past unresolved
                     // positive predecessor evidence (a throw, an
-                    // unverified called post, an incomplete refusal) or
-                    // sticky overflow. A merely published predecessor
+                    // unverified called post, an incomplete refusal).
+                    // A merely published predecessor
                     // never blocks, and the survivor's own proved post
                     // still settles. An unissued latest flight stays
                     // pending without holding the output; its own
@@ -1519,7 +1297,7 @@ impl WorldTransaction<'_> {
                     let last = self.last_view_logical(&retained.target.target_output);
                     last.is_some()
                         && Some(current) != last.as_deref()
-                        && !self.view_predecessors_fence(&retained, Some(current))
+                        && !exact_blocked
                         && self.echo_physically_coherent(&retained.target.target_output, current)
                         && self
                             .world
@@ -1544,6 +1322,7 @@ impl WorldTransaction<'_> {
                     // against replay until independent evidence arrives.
                     retained.target.held = true;
                     keep.push(retained);
+                    continue;
                 }
             } else if raw_view.is_some_and(|attempt| {
                 self.view_proven_then_abandoned(
@@ -1553,22 +1332,6 @@ impl WorldTransaction<'_> {
                     self.connection.host_owned_workspace_domains(),
                 )
             }) {
-                // An echo naming an ambiguous predecessor destination is
-                // fenced, never adopted as external input: the
-                // predecessor's own landing can explain the current, so
-                // proof-before-external ordering holds the flight (the
-                // survivor's independent arrival proof still settles via
-                // the exact-current branch above when the echo later
-                // proves its own target).
-                if echo
-                    .is_some_and(|current| self.predecessor_matches_current(&retained, &[current]))
-                {
-                    // This latest View itself already called. Keep it
-                    // spent while predecessor ambiguity blocks adoption.
-                    retained.target.held = true;
-                    keep.push(retained);
-                    continue;
-                }
                 // Proven write then newer external input: the translated
                 // post proves the target was reached, but the current echo
                 // names a different known workspace. The user moved after
@@ -1603,25 +1366,7 @@ impl WorldTransaction<'_> {
                             .is_some_and(|ring| ring.iter().any(|id| id == post))
                     })
             }) {
-                // A post (or echo) naming an ambiguous predecessor
-                // destination is fenced, never retired as third-location
-                // external input: the predecessor's own landing can
-                // explain the proved post, so the flight holds until
-                // independent evidence resolves ownership.
-                let post_matches = raw_view
-                    .and_then(|attempt| {
-                        self.effective_view_post(
-                            attempt,
-                            self.connection.host_owned_workspace_domains(),
-                        )
-                    })
-                    .is_some_and(|post| {
-                        self.predecessor_matches_current(&retained, &[post.as_str()])
-                            || echo.is_some_and(|current| {
-                                self.predecessor_matches_current(&retained, &[current])
-                            })
-                    });
-                if post_matches {
+                if exact_blocked {
                     // This latest View itself already called. The
                     // deferred verdict must not let it replay.
                     retained.target.held = true;
@@ -1660,15 +1405,14 @@ impl WorldTransaction<'_> {
                 // An absent prior baseline never counts as a change: the
                 // first readable echo after a gap holds (it may seed the
                 // next comparison, never retroactive departure proof).
-                // An echo matching an unexplained predecessor, or one
-                // shadowed by a held row / unknown current, likewise
-                // holds fenced instead of adopting as external input.
+                // An unresolved called predecessor, a held row or an
+                // unknown current likewise fences external adoption.
                 // Adoption in this branch is the proved-external exit:
                 // it records the observed transition and reconciles the
                 // logical toggle from it.
                 if last.is_some()
                     && Some(echo) != last
-                    && !self.view_predecessors_fence(&retained, Some(echo))
+                    && !exact_blocked
                     && self.echo_physically_coherent(&retained.target.target_output, echo)
                 {
                     // External view input supersedes: adopt it when it
@@ -1694,6 +1438,7 @@ impl WorldTransaction<'_> {
                         // (never predecessor-derived).
                         retained.target.held = true;
                         keep.push(retained);
+                        continue;
                     }
                 } else {
                     // Settlement holds without adoption. Published held
@@ -1704,8 +1449,13 @@ impl WorldTransaction<'_> {
                     retained.target.held = raw_view.is_some()
                         || !self.echo_physically_coherent(&retained.target.target_output, echo);
                     keep.push(retained);
+                    continue;
                 }
             }
+            self.world
+                .settlement
+                .view_predecessors
+                .remove(&retained.target.target_output);
         }
         self.world.settlement.retained = keep;
         // External supersession retires only the output whose own flight was
@@ -2494,8 +2244,18 @@ impl WorldTransaction<'_> {
                 .echoes
                 .get(&child_out.0)
                 .map(String::as_str);
-            if echo == Some(child_ws.as_str()) {
+            let exact_blocked = self.view_predecessors_block(&child_out);
+            if echo == Some(child_ws.as_str())
+                && (!exact_blocked
+                    || child_view.is_some_and(|attempt| {
+                        self.view_post_proves_target(
+                            attempt,
+                            self.connection.host_owned_workspace_domains(),
+                        )
+                    }))
+            {
                 keep.remove(pos);
+                self.world.settlement.view_predecessors.remove(&child_out);
             } else if child_view.is_some_and(|attempt| {
                 self.view_refused(
                     attempt,
@@ -2525,8 +2285,9 @@ impl WorldTransaction<'_> {
                             .get(&child_out.0)
                             .is_some_and(|ring| ring.iter().any(|id| id == current))
                 });
-                if known_third {
+                if known_third && !exact_blocked {
                     keep.remove(pos);
+                    self.world.settlement.view_predecessors.remove(&child_out);
                 } else {
                     keep[pos].target.held = true;
                 }
@@ -2552,25 +2313,32 @@ impl WorldTransaction<'_> {
                         .insert(child_out.0.clone(), current);
                 }
                 keep.remove(pos);
-            } else if child_view.is_some_and(|attempt| {
-                self.view_third_location(
-                    attempt,
-                    &child_ws,
-                    self.connection.host_owned_workspace_domains(),
-                ) && self
-                    .effective_view_post(attempt, self.connection.host_owned_workspace_domains())
-                    .as_deref()
-                    .is_some_and(|post| {
-                        self.world
-                            .workspace
-                            .mapping
-                            .get(&child_out.0)
-                            .is_some_and(|ring| ring.iter().any(|id| id == post))
-                    })
-            }) {
+                self.world.settlement.view_predecessors.remove(&child_out);
+            } else if !exact_blocked
+                && child_view.is_some_and(|attempt| {
+                    self.view_third_location(
+                        attempt,
+                        &child_ws,
+                        self.connection.host_owned_workspace_domains(),
+                    ) && self
+                        .effective_view_post(
+                            attempt,
+                            self.connection.host_owned_workspace_domains(),
+                        )
+                        .as_deref()
+                        .is_some_and(|post| {
+                            self.world
+                                .workspace
+                                .mapping
+                                .get(&child_out.0)
+                                .is_some_and(|ring| ring.iter().any(|id| id == post))
+                        })
+                })
+            {
                 // Externally moved refill: drop the child; the parent
                 // reconciles against the source echo below.
                 keep.remove(pos);
+                self.world.settlement.view_predecessors.remove(&child_out);
             } else {
                 // True lag (views never proven) or ambiguous evidence:
                 // hold without re-actuation. The spent view-phase fence
