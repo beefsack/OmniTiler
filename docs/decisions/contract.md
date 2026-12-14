@@ -16,7 +16,7 @@
 - Why: platforms converge to latest desired state; per-operation tracking multiplied correlation machinery.
 - Rejected: adapter reassertion budgets, acceptance and replan (KWin three-strike interim and stale-snapshot replan).
 - Assumes / revisit if: reapplying desired state is safe for each actuation kind; revisit unsafe kinds.
-- Status: active; shared core, codec and KWin report grammar adopted. KWin visibility-attempt production and native-port adoption remain rebuild work.
+- Status: active; shared core, codec and KWin report grammar adopted. KWin visibility-attempt production and native-port adoption remain rebuild work; View supersession correlation replaced the prior View predecessor engine 2026-12-14.
 - Evidence: [review P1, F5, F17](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md); [design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md).
 
 ### Contract authority and v4 migration
