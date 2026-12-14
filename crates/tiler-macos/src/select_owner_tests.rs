@@ -146,6 +146,7 @@ impl Script {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -412,6 +413,7 @@ fn reply_plan_previous_actuates_bound_target() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -488,6 +490,7 @@ fn cancelled_job_terminal_completes_without_actuation_and_frees_lane() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -588,6 +591,7 @@ fn cancelled_inflight_job_settles_promptly_through_latch() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -698,6 +702,7 @@ fn busy_poll_is_nonblocking_while_owner_runs() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -807,6 +812,7 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
                     target_workspace: None,
                     superseded: false,
                     issue_permit: None,
+                    view_called: false,
                     #[cfg(target_os = "macos")]
                     detached_view: false,
                 };
@@ -825,6 +831,7 @@ fn shutdown_pending_job_terminal_completes_without_actuation() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -900,6 +907,7 @@ fn shutdown_inflight_failure_proof_adopts_as_owned_residue() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -979,6 +987,7 @@ fn shutdown_after_create_proof_terminal_orders_cleanup_newest_first() {
                 target_workspace: None,
                 superseded: false,
                 issue_permit: None,
+                view_called: false,
                 #[cfg(target_os = "macos")]
                 detached_view: false,
             }
@@ -1065,6 +1074,8 @@ fn refusing_controller() -> SelectController {
         base: job.submitted_at,
         superseded: false,
         issue_permit: job.issue_permit.clone(),
+        view_called: false,
+        #[cfg(target_os = "macos")]
         detached_view: false,
     }))
 }

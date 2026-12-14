@@ -280,13 +280,9 @@ pub(crate) enum EngineJob {
     /// planner-owned view target.
     /// Data lane (drops counted when full, never blocks); a dropped row
     /// merely delays settlement - retained core targets never re-actuate
-    /// without fresh proof. The explicit `terminal_reconcile` tag (set
-    /// only by correlated unissued select-refusal admission: submit-time
-    /// refusal, pending-discard, unissued owner refusal) routes the row
-    /// through authoritative terminal admission and the shared
-    /// reconciliation gate regardless of read shape — genuine and
-    /// zero-post readable-pre refusals included. Ordinary read-carrying
-    /// feedback (send follow rows) stays untagged best-effort.
+    /// without fresh proof. No-call completions never stage here (park,
+    /// retire, and abandon own them without synthetic evidence); this
+    /// lane carries genuine read-carrying feedback only.
     ViewAttempt {
         operation_id: String,
         /// Exact core-owned output the attempt correlates on; `None` when no
@@ -305,10 +301,6 @@ pub(crate) enum EngineJob {
         /// Adapter-bracketed membership read for an accepted exact detached
         /// post (`None` withholds proof; never focus evidence).
         post_member: Option<tiler_core::directional::WindowId>,
-        /// Explicit terminal-reconcile tag (see variant doc): the single
-        /// typed marker admission, staging, queue scan, and session
-        /// pending truth all read — no receipt-shape predicates.
-        terminal_reconcile: bool,
     },
     /// Raw mechanical membership-attempt evidence from one proven
     /// send-drain outcome (never a verdict): the setter disposition plus
@@ -667,23 +659,6 @@ impl Inbox {
             .any(|job| matches!(job, EngineJob::NativeCreation { .. }))
     }
 
-    /// Whether a tagged terminal-reconcile view row is still queued
-    /// behind the job the engine is processing. Same
-    /// Shared-across-scan contract as
-    /// [`Self::has_queued_native_creation`]: the bare-gate recompute
-    /// at a settle combines session pending truth with this scan so a
-    /// publisher-armed newer row queued behind the settle keeps the
-    /// gate armed instead of being clobbered to false.
-    pub(crate) fn has_queued_terminal_view_attempt(&self) -> bool {
-        let state = self.state.lock().expect("inbox mutex");
-        state.queue.iter().any(|job| match job {
-            EngineJob::ViewAttempt {
-                terminal_reconcile, ..
-            } => *terminal_reconcile,
-            _ => false,
-        })
-    }
-
     /// Wake every capacity-starved owner after a data dequeue. Called with
     /// no inbox lock held; registrations are consumed (a still-blocked
     /// worker re-registers before its next park).
@@ -724,28 +699,6 @@ impl Inbox {
         debug_assert!(job.is_data());
         let mut state = self.state.lock().expect("inbox mutex");
         if state.closed || state.data_len >= state.data_capacity {
-            return false;
-        }
-        state.data_len += 1;
-        state.queue.push_back(job);
-        self.wake.notify_one();
-        true
-    }
-
-    /// Admit one terminal-evidence data job past data saturation: a
-    /// bare refusal receipt is the sole record of a drained select
-    /// (no paired read follows it), so a full data lane must never
-    /// drop it — the core would hold the flight against a receipt
-    /// that never arrived. Admission keeps FIFO order and data-lane
-    /// accounting (`data_len` still counts the job, so ordinary
-    /// producers stay backpressured until it drains); only a closed
-    /// inbox refuses. Callers are exclusively the bare-refusal
-    /// terminal edges (submit-time refusal, pending-discard refusal);
-    /// ordinary drain evidence keeps [`Self::try_send_data`].
-    pub(crate) fn send_terminal_data(&self, job: EngineJob) -> bool {
-        debug_assert!(job.is_data());
-        let mut state = self.state.lock().expect("inbox mutex");
-        if state.closed {
             return false;
         }
         state.data_len += 1;
@@ -1750,6 +1703,15 @@ pub(crate) fn store_select_claim(
     claim: crate::runtime_types::ClaimedSelect,
     operation_id: Option<&str>,
 ) {
+    store_select_claim_at_epoch(shared, claim, operation_id, None);
+}
+
+fn store_select_claim_at_epoch(
+    shared: &Arc<Mutex<Shared>>,
+    claim: crate::runtime_types::ClaimedSelect,
+    operation_id: Option<&str>,
+    discard_epoch: Option<u64>,
+) {
     let mut stored = claim;
     stored.operation_id = operation_id.map(str::to_owned);
     // One pending queue for both lanes (the send lane shares the select
@@ -1766,6 +1728,13 @@ pub(crate) fn store_select_claim(
         "select-enqueued"
     };
     let mut guard = lock_shared(shared);
+    if discard_epoch.is_some_and(|epoch| epoch != guard.select_actuator.discard_epoch()) {
+        guard.select_actuator.discard_claim(stored);
+        return;
+    }
+    if guard.select_actuator.claim_is_discarded(&stored) {
+        return;
+    }
     let is_send = matches!(
         stored.action,
         crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
@@ -2163,6 +2132,10 @@ pub(crate) fn bind_select_plan(
 /// reply-absent row never counts as proof of anything. Independent
 /// outputs' claims and every send claim survive untouched: there is no
 /// per-command journal, the queue itself is the surviving set.
+/// Parked (guard-deferred) descriptors receive the same survival
+/// binding/pruning but never a wake from this refresh — a same-op
+/// republication is a generic observation reply, not a release edge;
+/// only the explicit host-edge resume releases them.
 pub(crate) fn refresh_select_claims(
     session: &mut WorldSession,
     shared: &Arc<Mutex<Shared>>,
@@ -2258,18 +2231,21 @@ pub(crate) fn refresh_select_claims(
     guard
         .select_actuator
         .project_outputs(&latest_rows, watermark, publication);
-    let mut dropped = false;
-    guard.select_pending.retain_mut(|claim| {
+    // One survival/binding pass shared by queued and parked
+    // descriptors: returns `(keep, dropped_counted)` — the counted
+    // leg only drives the queued wake-clear below, never parked
+    // pruning (parked drops never touch the claim wake).
+    let mut refresh_claim = |claim: &mut crate::runtime_types::ClaimedSelect| -> (bool, bool) {
         if matches!(
             claim.action,
             crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
         ) {
-            return true;
+            return (true, false);
         }
         let Some(op) = claim.operation_id.clone() else {
             // Unbound claims bind nothing here; the drain scan drops
             // them silently (no identity can ever authorize or report).
-            return true;
+            return (true, false);
         };
         let standalone_rows: &[&tiler_core::world_report::TransferTargetV4] =
             standalone_by_op.get(&op).map(Vec::as_slice).unwrap_or(&[]);
@@ -2277,36 +2253,53 @@ pub(crate) fn refresh_select_claims(
             // Exact retained standalone View held by a selector gap:
             // keep the descriptor only — no grant (projection above
             // already withheld it), no rebind, no actuation.
-            StandaloneViewSurvival::HeldOnly => true,
+            StandaloneViewSurvival::HeldOnly => (true, false),
             StandaloneViewSurvival::Live => {
                 if let Some(ctx) = ctx {
                     let seq = seq_by_op.get(&op).copied().flatten();
                     bind_select_plan(session, ctx, claim, &op, seq);
                 }
-                true
+                (true, false)
             }
             // Standalone rows for this operation survive, but none for
             // the claim's bound output/target: superseded, drop.
-            StandaloneViewSurvival::Superseded => {
-                dropped = true;
-                false
-            }
+            StandaloneViewSurvival::Superseded => (false, true),
             StandaloneViewSurvival::NoStandalone => {
                 if !present_ops.contains(&op) {
-                    dropped = true;
-                    return false;
+                    (false, true)
+                } else {
+                    if let Some(ctx) = ctx {
+                        let seq = seq_by_op.get(&op).copied().flatten();
+                        bind_select_plan(session, ctx, claim, &op, seq);
+                    }
+                    (true, false)
                 }
-                if let Some(ctx) = ctx {
-                    let seq = seq_by_op.get(&op).copied().flatten();
-                    bind_select_plan(session, ctx, claim, &op, seq);
-                }
-                true
             }
         }
+    };
+    let mut dropped = false;
+    guard.select_pending.retain_mut(|claim| {
+        let (keep, drop_counted) = refresh_claim(claim);
+        if drop_counted {
+            dropped = true;
+        }
+        keep
     });
     if dropped && guard.select_pending.is_empty() {
         guard.select_claim_pending = false;
     }
+    // Parked descriptors get the same survival binding/pruning in
+    // place — a live row refreshes the exact descriptor, a held row
+    // keeps it unbound, a superseded/absent operation drops it — but
+    // deliberately never a wake: a same-op republication is a generic
+    // observation reply, not a release edge. Only the explicit
+    // host-edge resume (or a fresh user command's own queued claim)
+    // releases parked work; parking must not spin refresh cycles. A
+    // newer same-output live row supersedes the parked descriptor
+    // here, so a later user command is never blocked behind it.
+    guard
+        .select_actuator
+        .retain_parked_claims(|claim| refresh_claim(claim).0);
     // Wake the host when a previously non-actionable queued descriptor
     // (sealed/stale grant, or planless claim awaiting first
     // authorization) became actionable under this projection: its claim
@@ -3488,7 +3481,6 @@ pub(crate) fn process_job(
             post,
             baseline,
             post_member,
-            terminal_reconcile,
         } => {
             // Raw drain evidence staged for the next report (never a
             // verdict: the core derives confirmation, refusal, ambiguity,
@@ -3507,23 +3499,7 @@ pub(crate) fn process_job(
                 post,
                 baseline,
                 post_member,
-                terminal_reconcile,
             );
-            if terminal_reconcile {
-                // Sole-receipt lane: recompute the shared
-                // reconciliation gate from session pending truth plus
-                // any tagged row still queued behind this job, under
-                // one Shared lock across the inbox scan (mirrors the
-                // creation hint settle), so a publisher-armed newer
-                // row is never clobbered to false before its staging.
-                // The next same-content topology reread then queues
-                // the covering reconcile even when no owner
-                // observation changes. Untagged rows never arm it.
-                let mut guard = lock_shared(shared);
-                let owed = session.has_pending_terminal_receipts()
-                    || inbox.has_queued_terminal_view_attempt();
-                guard.select_actuator.set_terminal_view_receipt_owed(owed);
-            }
             emit(shared, 0, 0, 0, "feedback", "staged", 1);
             // Drain settlement is the select per-action TOTAL (trace origin
             // to staging, including the lane's fixed waits unsplit).
@@ -4082,10 +4058,6 @@ pub(crate) fn process_job(
                 guard.creation_receipt_pending = session.has_pending_creations()
                     || session.has_deferred_creations()
                     || inbox.has_queued_native_creation();
-                guard.select_actuator.set_terminal_view_receipt_owed(
-                    session.has_pending_terminal_receipts()
-                        || inbox.has_queued_terminal_view_attempt(),
-                );
                 return;
             }
             dispatch_report(
@@ -4105,15 +4077,6 @@ pub(crate) fn process_job(
                 0,
                 0,
             );
-            // The seal drained the pending lane it carried: recompute
-            // the bare gate from session truth plus any bare row a
-            // publisher queued behind this reconcile, under one
-            // Shared lock across the inbox scan, so the newer row's
-            // armed gate survives until its own staging and seal.
-            let mut guard = lock_shared(shared);
-            let owed =
-                session.has_pending_terminal_receipts() || inbox.has_queued_terminal_view_attempt();
-            guard.select_actuator.set_terminal_view_receipt_owed(owed);
         }
         EngineJob::Barrier(tx) => {
             let _ = tx.send(());
@@ -4216,9 +4179,12 @@ fn handle_select_action_with(
     claim: crate::runtime_types::ClaimedSelect,
     trailing_enabled: bool,
 ) {
-    let verdict = {
+    let (verdict, discard_epoch) = {
         let guard = lock_shared(shared);
-        admit_select_claim_with(guard.native_context.is_some(), claim, trailing_enabled)
+        (
+            admit_select_claim_with(guard.native_context.is_some(), claim, trailing_enabled),
+            Some(guard.select_actuator.discard_epoch()),
+        )
     };
     let claim = match verdict {
         Ok(claim) => claim,
@@ -4345,13 +4311,13 @@ fn handle_select_action_with(
             if let Some(op) = select_operation.as_deref() {
                 bind_select_plan(session, &ctx, &mut claim, op, command_seq);
             }
-            store_select_claim(shared, claim, select_operation.as_deref());
+            store_select_claim_at_epoch(shared, claim, select_operation.as_deref(), discard_epoch);
         }
         DispatchVerdict::Duplicate => {
             // Identical latest resend (unreachable for fresh command
             // sequences): no new plan binds; the drain refuses without
             // actuation rather than reinterpreting an ordinal.
-            store_select_claim(shared, claim, None);
+            store_select_claim_at_epoch(shared, claim, None, discard_epoch);
         }
         DispatchVerdict::Refused {
             token,
@@ -4366,7 +4332,7 @@ fn handle_select_action_with(
             // reply rebinds the plan (see `settle_select_transfers`).
             // Every other refusal binds nothing (the core never ran).
             if let Some(operation) = select_operation {
-                store_select_claim(shared, claim, Some(&operation));
+                store_select_claim_at_epoch(shared, claim, Some(&operation), discard_epoch);
             } else if token == "refused-select-stale-detached-anchor" {
                 // The select dispatch revision fence already counted and
                 // emitted this distinct structured refusal (never a Home
@@ -4805,53 +4771,6 @@ mod tests {
         let (control_dropped, data_dropped) = inbox.close_and_drain();
         assert_eq!((control_dropped, data_dropped), (0, 0));
     }
-    #[test]
-    fn inbox_terminal_data_bypasses_saturation_but_keeps_accounting() {
-        // A bare terminal refusal receipt is the sole record of a
-        // drained select: a full data lane admits it authoritatively
-        // (FIFO preserved) while ordinary producers stay
-        // backpressured until it drains.
-        let inbox = Inbox::new(1);
-        let observation = || EngineJob::Observation {
-            pid: 9,
-            generation: 1,
-            seq: 1,
-            windows: Vec::new(),
-            focused_wid: None,
-        };
-        assert!(inbox.try_send_data(observation()));
-        assert!(!inbox.try_send_data(observation()));
-        assert!(inbox.send_terminal_data(EngineJob::ViewAttempt {
-            terminal_reconcile: false,
-            operation_id: "op-terminal".to_owned(),
-            target_output: Some(tiler_core::directional::OutputId(
-                "macos-display-1".to_owned(),
-            )),
-            setter: tiler_core::world_report::FrameSetter::Refused,
-            pre: None,
-            post: None,
-            baseline: None,
-            post_member: None,
-        }));
-        // Still saturated for ordinary data until the terminal row drains.
-        assert!(!inbox.try_send_data(observation()));
-        let stop = AtomicBool::new(false);
-        assert!(matches!(
-            inbox.recv(&stop),
-            Some(EngineJob::Observation { .. })
-        ));
-        assert!(
-            !inbox.try_send_data(observation()),
-            "terminal row still queued"
-        );
-        assert!(matches!(
-            inbox.recv(&stop),
-            Some(EngineJob::ViewAttempt { operation_id, .. }) if operation_id == "op-terminal"
-        ));
-        // Accounting restored: the freed slot admits ordinary data again.
-        assert!(inbox.try_send_data(observation()));
-    }
-
     #[test]
     fn data_dequeue_wakes_capacity_waiter_but_control_does_not() {
         let inbox = Inbox::new(1);
@@ -7702,7 +7621,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: away_op.clone(),
-                terminal_reconcile: false,
                 target_output: away_output,
                 setter: FrameSetter::Accepted,
                 pre: moved.pre,
@@ -7978,7 +7896,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: away_op.clone(),
-                terminal_reconcile: false,
                 target_output,
                 setter: FrameSetter::Accepted,
                 pre: moved.pre,
@@ -8919,7 +8836,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: parent_op.clone(),
-                terminal_reconcile: false,
                 target_output: Some(output()),
                 setter: tiler_core::world_report::FrameSetter::Accepted,
                 pre: pre_sid.map(SelectPhysical::Desktop),
@@ -10812,7 +10728,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: op.clone(),
-                terminal_reconcile: false,
                 target_output,
                 setter: failure.setter,
                 pre: failure.pre,
@@ -10932,7 +10847,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: first_op,
-                terminal_reconcile: false,
                 target_output: first_output,
                 setter: FrameSetter::Accepted,
                 pre: moved.pre,
@@ -11019,7 +10933,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: prev_op,
-                terminal_reconcile: false,
                 target_output: prev_output,
                 setter: FrameSetter::Accepted,
                 pre: back.pre,
@@ -11313,7 +11226,6 @@ mod trailing_join_tests {
         process_job(
             EngineJob::ViewAttempt {
                 operation_id: stale.operation_id.clone().expect("operation rides"),
-                terminal_reconcile: false,
                 target_output: None,
                 setter: FrameSetter::Refused,
                 pre: None,
@@ -11368,7 +11280,6 @@ mod trailing_join_tests {
         for job in [
             EngineJob::ViewAttempt {
                 operation_id: "op-404".to_owned(),
-                terminal_reconcile: false,
                 target_output: None,
                 setter: FrameSetter::Accepted,
                 pre: Some(SelectPhysical::Desktop(1)),
@@ -15965,7 +15876,6 @@ mod trailing_join_tests {
             process_job(
                 EngineJob::ViewAttempt {
                     operation_id: op.clone(),
-                    terminal_reconcile: false,
                     target_output: Some(output()),
                     setter: success.setter,
                     pre: success.pre,
@@ -17483,13 +17393,12 @@ mod trailing_join_tests {
         );
     }
     #[test]
-    fn bare_view_receipt_reconciles_on_same_content_reread_without_app_observation() {
-        // Terminal edge, real dispatch path: a bare submit-time refusal
-        // receipt stages in-session with no paired read. No per-app
-        // observation changes afterwards (no owner report at all): the
-        // same-content topology reread alone must arm the shared
-        // reconciliation gate, queue the scope-limited reconcile, and
-        // seal a world reply carrying the row — then disarm.
+    fn same_op_reply_neither_wakes_nor_releases_parked_select() {
+        // Parked refresh contract, real dispatch path: a guard-parked
+        // select is not pin-stale reconciliation (no owed reread), a
+        // same-op commandless reply refreshes/prunes parked
+        // descriptors without waking or releasing them, and only the
+        // explicit host-edge resume moves the descriptor to the queue.
         let native = ctx();
         let (mut session, mut retained, shared, inbox, focus_queue) =
             harness(Arc::clone(&native), retained_send_subject());
@@ -17503,7 +17412,6 @@ mod trailing_join_tests {
         );
         assert_fixture_admitted(&session, &retained);
         let handle = release_handle(&shared, &inbox, &focus_queue);
-        // Mint the retained View transfer through the real select lane.
         handle_select_action_with(
             &mut session,
             &mut retained,
@@ -17519,251 +17427,21 @@ mod trailing_join_tests {
             .pop_front()
             .expect("away select stores its operation");
         let op = claimed.operation_id.clone().expect("operation rides");
-        let out = claimed
-            .select_target_output
-            .clone()
-            .map(tiler_core::directional::OutputId);
         assert!(
-            session
-                .engine_mut()
-                .retained_transfers()
-                .iter()
-                .any(|row| row.operation_id == op),
-            "retained view transfer stands for the bare receipt"
+            handle.take_select_claim_pending(),
+            "publication wake consumed at the drain site"
         );
-        let replies_before: u64 = lock_shared(&shared)
-            .diagnostics
-            .core_replies
-            .values()
-            .copied()
-            .sum();
-        // Gate shut before the bare receipt: unchanged topology
-        // refreshes nothing.
-        assert!(
-            handle
-                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
-                .is_none(),
-            "no owe, no publication advance"
-        );
-        // The exact submit-fail job shape: Refused, no reads.
-        process_job(
-            EngineJob::ViewAttempt {
-                operation_id: op.clone(),
-                terminal_reconcile: true,
-                target_output: out,
-                setter: FrameSetter::Refused,
-                pre: None,
-                post: None,
-                baseline: None,
-                post_member: None,
-            },
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-        );
-        assert!(
-            session.has_pending_terminal_receipts(),
-            "bare receipt staged in-session"
-        );
-        assert!(
-            handle.has_actuator_reconciliation_pending(),
-            "shared gate armed for the same-content reread"
-        );
-        // Same-content reread: advances publication and queues the
-        // reconcile without any app observation or unrelated input.
-        let started = crate::runtime_types::next_causal_stamp();
-        let publication = handle
-            .refresh_publication_read(started)
-            .expect("owed reread publishes");
-        assert_eq!(publication.begun, started);
-        assert_eq!(inbox.state.lock().unwrap().queue.len(), 1);
-        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
-        assert!(matches!(job, EngineJob::CreationReceiptReconcile));
-        process_job(
-            job,
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-        );
-        assert!(
-            !session.has_pending_terminal_receipts(),
-            "reconcile sealed the bare row"
-        );
+        let permit = handle
+            .select_issue_permit(&claimed)
+            .expect("prepared permit");
+        assert!(handle.park_select_claim(claimed, &permit));
         assert!(
             !handle.has_actuator_reconciliation_pending(),
-            "gate disarms after the covering reply"
+            "guard park is not owed reconciliation: no refresh cycle"
         );
-        assert!(
-            session
-                .engine_mut()
-                .retained_transfers()
-                .iter()
-                .any(|row| row.operation_id == op),
-            "covering reply carries the bare row but cannot retire the transfer: \
-             an unreadable-post refusal proves nothing in the core, so the \
-             flight holds (held against replay, never re-actuated)"
-        );
-        let replies_after: u64 = lock_shared(&shared)
-            .diagnostics
-            .core_replies
-            .values()
-            .copied()
-            .sum();
-        assert!(
-            replies_after > replies_before,
-            "same-content reread produced a world reply"
-        );
-        assert!(
-            handle
-                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
-                .is_none(),
-            "no second speculative publication"
-        );
-    }
-    #[test]
-    fn readable_pre_unissued_refusal_reconciles_on_same_content_reread() {
-        // Unissued owner refusals with readable preimages (genuine
-        // pre==post, and unreadable-post) never issue a press, so no
-        // paired observation re-derives them either: the explicit
-        // terminal tag (not receipt shape) must arm the gate and seal
-        // them on the same-content reread exactly like bare rows. Only
-        // the genuine readable pair retires the transfer in the core;
-        // the unreadable-post row seals but holds unproven there.
-        use crate::runtime_types::SelectPhysical;
-        for (label, pre, post, retires) in [
-            (
-                "genuine readable-pre",
-                Some(SelectPhysical::Desktop(1)),
-                Some(SelectPhysical::Desktop(1)),
-                true,
-            ),
-            (
-                "unreadable-post readable-pre",
-                Some(SelectPhysical::Desktop(1)),
-                None,
-                false,
-            ),
-        ] {
-            let native = ctx();
-            let (mut session, mut retained, shared, inbox, focus_queue) =
-                harness(Arc::clone(&native), retained_send_subject());
-            bootstrap_observation(
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                &native,
-            );
-            assert_fixture_admitted(&session, &retained);
-            let handle = release_handle(&shared, &inbox, &focus_queue);
-            handle_select_action_with(
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                8,
-                ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
-                true,
-            );
-            let claimed = lock_shared(&shared)
-                .select_pending
-                .pop_front()
-                .expect("away select stores its operation");
-            let op = claimed.operation_id.clone().expect("operation rides");
-            let out = claimed
-                .select_target_output
-                .clone()
-                .map(tiler_core::directional::OutputId);
-            assert!(
-                handle
-                    .refresh_publication_read(crate::runtime_types::next_causal_stamp())
-                    .is_none(),
-                "{label}: no owe before the refusal stages"
-            );
-            process_job(
-                EngineJob::ViewAttempt {
-                    operation_id: op.clone(),
-                    terminal_reconcile: true,
-                    target_output: out.clone(),
-                    setter: FrameSetter::Refused,
-                    pre,
-                    post,
-                    baseline: None,
-                    post_member: None,
-                },
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                8,
-            );
-            assert!(
-                session.has_pending_terminal_receipts(),
-                "{label}: tagged receipt staged in-session"
-            );
-            assert!(
-                handle.has_actuator_reconciliation_pending(),
-                "{label}: shared gate armed by the tag, not the shape"
-            );
-            let started = crate::runtime_types::next_causal_stamp();
-            let publication = handle
-                .refresh_publication_read(started)
-                .expect("owed reread publishes");
-            assert_eq!(publication.begun, started, "{label}");
-            let job = inbox.recv(&AtomicBool::new(false)).unwrap();
-            assert!(
-                matches!(job, EngineJob::CreationReceiptReconcile),
-                "{label}"
-            );
-            process_job(
-                job,
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                8,
-            );
-            assert!(
-                !session.has_pending_terminal_receipts(),
-                "{label}: reconcile sealed the row"
-            );
-            assert!(
-                !handle.has_actuator_reconciliation_pending(),
-                "{label}: gate disarms after the covering reply"
-            );
-            assert_eq!(
-                session
-                    .engine_mut()
-                    .retained_transfers()
-                    .iter()
-                    .any(|row| row.operation_id == op),
-                !retires,
-                "{label}: transfer retirement follows the readable pair only"
-            );
-        }
-    }
-    #[test]
-    fn bare_gate_survives_reconcile_settle_with_newer_bare_row_queued() {
-        // Queue-overlap ordering (mirrors the creation hint contract):
-        // a publisher arms + enqueues a second bare receipt behind an
-        // in-flight reconcile. The settle recomputes the gate from
-        // session truth PLUS the queued scan under one Shared lock, so
-        // the newer row's owe survives until its own staging — a
-        // session-only recompute would clobber it to false here and
-        // the publisher's one-shot reread would strand row two.
-        let native = ctx();
-        let (mut session, mut retained, shared, inbox, focus_queue) =
-            harness(Arc::clone(&native), retained_send_subject());
+        assert!(!handle.take_select_claim_pending());
+        // Same-op commandless reply through the production consume
+        // hook (refresh_select_claims): binds/prunes, never wakes.
         bootstrap_observation(
             &mut session,
             &mut retained,
@@ -17772,126 +17450,55 @@ mod trailing_join_tests {
             &focus_queue,
             &native,
         );
-        assert_fixture_admitted(&session, &retained);
+        assert!(
+            lock_shared(&shared).select_actuator.has_parked(),
+            "parked descriptor survives the same-op reply"
+        );
+        assert!(
+            !handle.take_select_claim_pending(),
+            "same-op reply does not rearm a parked claim"
+        );
+        assert!(
+            handle.claim_select_for_drain().is_none(),
+            "parked claim stays out of the drain after the reply"
+        );
+        assert!(handle.resume_parked_selects(), "explicit resume releases");
+        assert!(!lock_shared(&shared).select_actuator.has_parked());
+        let queued = lock_shared(&shared).select_pending.clone();
+        assert_eq!(queued.len(), 1, "resumed descriptor queued exactly once");
+        assert_eq!(queued[0].operation_id.as_deref(), Some(op.as_str()));
+    }
+
+    #[test]
+    fn select_admission_straddling_session_discard_cannot_store_a_claim() {
+        let (_, _, shared, inbox, focus_queue) = harness(ctx(), retained_send_subject());
         let handle = release_handle(&shared, &inbox, &focus_queue);
-        handle_select_action_with(
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-            ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
-            true,
+        let epoch = lock_shared(&shared).select_actuator.discard_epoch();
+        handle.discard_select_pending();
+
+        // The command reply arrived after the session boundary, before the
+        // command stores its descriptor. Drop both its descriptor and grant.
+        let output = output();
+        let mut late = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+        late.select_target_output = Some(output.0.clone());
+        lock_shared(&shared).select_actuator.project_outputs(
+            &[(
+                output.clone(),
+                "op-1".to_owned(),
+                "ws-2".to_owned(),
+                Some(1),
+            )],
+            0,
+            None,
         );
-        let claimed = lock_shared(&shared)
-            .select_pending
-            .pop_front()
-            .expect("away select stores its operation");
-        let op = claimed.operation_id.clone().expect("operation rides");
-        let out = claimed
-            .select_target_output
-            .clone()
-            .map(tiler_core::directional::OutputId);
-        // Production admission shape: one Shared lock across
-        // send + bare-gate arm.
-        let admit = |job: EngineJob| {
-            let mut guard = lock_shared(&shared);
-            let sent = inbox.send_terminal_data(job);
-            if sent {
-                guard.select_actuator.set_terminal_view_receipt_owed(true);
-            }
-            sent
-        };
-        let bare = |out: Option<tiler_core::directional::OutputId>| EngineJob::ViewAttempt {
-            operation_id: op.clone(),
-            terminal_reconcile: true,
-            target_output: out,
-            setter: FrameSetter::Refused,
-            pre: None,
-            post: None,
-            baseline: None,
-            post_member: None,
-        };
-        assert!(admit(bare(out.clone())));
-        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
-        process_job(
-            job,
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-        );
-        assert!(session.has_pending_terminal_receipts());
-        assert!(handle.has_actuator_reconciliation_pending());
-        // Same-content reread queues the covering reconcile.
+        store_select_claim_at_epoch(&shared, late, Some("op-1"), Some(epoch));
+        assert!(!handle.take_select_claim_pending());
+        assert!(handle.claim_select_for_drain().is_none());
         assert!(
-            handle
-                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
-                .is_some()
-        );
-        // Publisher enqueues a newer bare row behind the reconcile.
-        assert!(admit(bare(out)));
-        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
-        assert!(matches!(job, EngineJob::CreationReceiptReconcile));
-        process_job(
-            job,
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-        );
-        assert!(
-            !session.has_pending_terminal_receipts(),
-            "first row sealed by the reconcile"
-        );
-        assert!(
-            handle.has_actuator_reconciliation_pending(),
-            "queued newer bare row keeps the gate armed across the settle"
-        );
-        // The publisher's one-shot reread still sees the owe.
-        assert!(
-            handle
-                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
-                .is_some(),
-            "no clobbered false for the queued row"
-        );
-        // Drain the newer row and its reconcile: the gate disarms, but
-        // the transfer stands held — bare rows seal without proving a
-        // refusal in the core.
-        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
-        process_job(
-            job,
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-        );
-        let job = inbox.recv(&AtomicBool::new(false)).unwrap();
-        assert!(matches!(job, EngineJob::CreationReceiptReconcile));
-        process_job(
-            job,
-            &mut session,
-            &mut retained,
-            &shared,
-            &inbox,
-            &focus_queue,
-            8,
-        );
-        assert!(!handle.has_actuator_reconciliation_pending());
-        assert!(
-            session
-                .engine_mut()
-                .retained_transfers()
-                .iter()
-                .any(|row| row.operation_id == op),
-            "select transfer held: bare rows seal but never prove refusal"
+            lock_shared(&shared)
+                .select_actuator
+                .authorized_for("op-1", &output.0)
+                .is_none()
         );
     }
 

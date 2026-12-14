@@ -36,6 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use tiler_core::directional::OutputId;
 use tiler_core::world_report::{NativeCreationAttempt, ViewAttempt};
@@ -276,6 +277,14 @@ impl SelectIssuePermit {
             return false;
         };
         let guard = lock_shared(&shared);
+        // A parked (guard-deferred) permit fences its mark until the
+        // explicit host-edge resume releases the descriptor: the slot
+        // parking freed must never be marked through a stale owner
+        // clone meanwhile. Checked under Shared, so park and mark
+        // linearize on the same lock.
+        if guard.select_actuator.is_parked_permit(self.id()) {
+            return false;
+        }
         if guard.select_actuator.send_blocks_selects() {
             return false;
         }
@@ -299,10 +308,11 @@ impl SelectIssuePermit {
     }
 
     /// Pin-checked mark with caller-supplied current pins, compared
-    /// inside the same permit-lock acquisition as the CAS. Production
-    /// effect points use [`Self::mark_issued`] (Weak-fenced); this form
-    /// serves seams that already hold current pins.
-    pub fn mark_issued_if_current(
+    /// inside the same permit-lock acquisition as the CAS. Test-only:
+    /// production effect points use [`Self::mark_issued`] (Weak-fenced,
+    /// including the parked fence this bare form cannot take).
+    #[cfg(test)]
+    pub(crate) fn mark_issued_if_current(
         &self,
         watermark: u64,
         publication: Option<NativePublication>,
@@ -388,6 +398,18 @@ struct ActiveSelect {
     output: OutputId,
     permit: SelectIssuePermit,
     terminal: Option<TerminalReceipt>,
+}
+
+/// One guard-deferred select descriptor: the exact claimed descriptor
+/// plus the permit identity that prepared it (the parked-mark fence
+/// only — eligibility is always re-derived from the current
+/// authorization map at resume/refresh, never from stored grant
+/// knowledge). Keyed by `output`, latest descriptor wins.
+#[derive(Debug, Clone)]
+pub(crate) struct ParkedSelect {
+    pub(crate) output: OutputId,
+    pub(crate) permit_id: u64,
+    pub(crate) claim: crate::runtime_types::ClaimedSelect,
 }
 
 /// Durable payload of one send's terminal receipt: the exact row the
@@ -530,6 +552,17 @@ pub struct SelectActuator {
     next_permit_id: u64,
     authorized: BTreeMap<String, AuthorizedSelect>,
     active: Option<ActiveSelect>,
+    /// Guard-deferred descriptors (parked before their native effect):
+    /// outside the claim queue, so the drain scan never sees them and
+    /// no publication wakes for them; only the explicit host-edge
+    /// resume releases them back to the queue front. Park order is
+    /// preserved; one entry per output (latest park replaces).
+    parked: VecDeque<ParkedSelect>,
+    /// Retained core Views discarded locally cannot restore an old grant.
+    discarded_views: BTreeMap<String, String>,
+    /// Fences a command that started dispatch before the session boundary
+    /// but did not store its admitted claim until after the boundary.
+    discard_epoch: u64,
     /// Terminal receipt staged with no matching active slot (defensive:
     /// the issued path always holds the slot, so this only retains a
     /// genuine row whose slot accounting raced a teardown — still owed
@@ -543,10 +576,6 @@ pub struct SelectActuator {
     /// incorporation. First-wins: a differing staged row is never
     /// silently overwritten.
     creation_ingress: Option<(NativeCreationAttempt, CreationWitness)>,
-    /// An unissued select refusal needs a fresh native publication even
-    /// when the topology is unchanged. Admission arms this gate under
-    /// Shared; staging and reconcile update it from the session and queue.
-    terminal_view_receipt_owed: bool,
 }
 
 impl SelectActuator {
@@ -612,6 +641,12 @@ impl SelectActuator {
             }
         });
         for (output, operation_id, workspace, command_seq) in latest {
+            if let Some(discarded) = self.discarded_views.get(&output.0) {
+                if discarded == operation_id {
+                    continue;
+                }
+                self.discarded_views.remove(&output.0);
+            }
             self.install_authorized(
                 output.clone(),
                 operation_id.clone(),
@@ -678,41 +713,6 @@ impl SelectActuator {
     #[must_use]
     pub(crate) fn output_has_grant(&self, output: &str) -> bool {
         self.authorized.contains_key(output)
-    }
-
-    /// Revoke and drop the grant a queued claim names, returning whether
-    /// the claim was the authorized latest (the discard path stages a
-    /// genuine refusal only for those; superseded claims drop silent).
-    pub(crate) fn revoke_claim_grant(
-        &mut self,
-        claim: &crate::runtime_types::ClaimedSelect,
-    ) -> bool {
-        let Some(operation_id) = claim.operation_id.as_deref() else {
-            return false;
-        };
-        let output = match claim.select_target_output.as_deref() {
-            Some(output) => output.to_owned(),
-            None => {
-                let Some(entry) = self
-                    .authorized
-                    .values()
-                    .find(|entry| entry.operation_id == operation_id)
-                else {
-                    return false;
-                };
-                entry.output.0.clone()
-            }
-        };
-        let Some(entry) = self.authorized.remove(&output) else {
-            return false;
-        };
-        if entry.operation_id != operation_id {
-            // A different grant stood here: put it back untouched.
-            self.authorized.insert(output, entry);
-            return false;
-        }
-        entry.permit.revoke();
-        true
     }
 
     /// Whether `operation` is still the latest authorized grant for
@@ -1098,16 +1098,9 @@ impl SelectActuator {
             .is_some_and(|active| active.permit.was_issued() && active.terminal.is_some())
             || self.orphan_terminal.is_some();
         issued_terminal
-            || self.terminal_view_receipt_owed
             || self.creation_ingress.is_some()
             || self.send.terminal_pending()
             || !self.send.unknown_ops.is_empty()
-    }
-
-    /// Update the unissued select refusal gate under the same Shared lock
-    /// as queue admission or the pending-receipt check.
-    pub(crate) fn set_terminal_view_receipt_owed(&mut self, owed: bool) {
-        self.terminal_view_receipt_owed = owed;
     }
 
     /// Retire an issued permit whose native side proved the exact
@@ -1163,6 +1156,193 @@ impl SelectActuator {
             cleared = true;
         }
         cleared
+    }
+
+    /// Park one claimed select descriptor whose native effect never
+    /// ran (guard block: Secure Input / unreadable topology, or an
+    /// owner preflight failure before the selector effect): frees the
+    /// prepared slot with no receipt, no wake, and no grant revocation
+    /// beyond the creation-only case below. The descriptor leaves the
+    /// claim queue's reach until the explicit resume; a same-op
+    /// republication only refreshes it (see `refresh_select_claims`).
+    ///
+    /// Acceptance is structural, never stored grant knowledge: the
+    /// permit must be the exact active slot's permit for the claim's
+    /// operation, with no terminal receipt staged. An unissued permit
+    /// parks when no different grant stands for its output — a
+    /// projection that revoked it under a held View (entry gone, slot
+    /// retained) still parks, and the next refresh rebinds or prunes
+    /// the descriptor; a superseding grant for the output refuses. A
+    /// lock discard removes the unissued active slot (and every
+    /// authorization entry), so a completion landing after discard
+    /// finds no matching slot/entry and cannot repark. An issued
+    /// permit parks only as a creation-only completion (the caller
+    /// promises no selector effect ran; a staged terminal receipt
+    /// refuses): its authorization entry must still name this exact
+    /// permit, and parking drops that entry so the spent grant can
+    /// never authorize again — a fresh coherent projection mints a
+    /// new permit if the View still stands. The creation receipt
+    /// ingress is independent and untouched either way.
+    pub(crate) fn park_claim(
+        &mut self,
+        mut claim: crate::runtime_types::ClaimedSelect,
+        permit: &SelectIssuePermit,
+    ) -> bool {
+        if matches!(
+            claim.action,
+            crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+        ) {
+            return false;
+        }
+        let Some(operation_id) = claim.operation_id.as_deref() else {
+            return false;
+        };
+        if operation_id.is_empty() {
+            return false;
+        }
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if active.permit.id() != permit.id()
+            || active.operation_id != operation_id
+            || active.terminal.is_some()
+        {
+            return false;
+        }
+        let output = active.output.clone();
+        if permit.was_issued() {
+            let still_current = self
+                .authorized
+                .get(&output.0)
+                .is_some_and(|entry| entry.permit.id() == permit.id());
+            if !still_current {
+                return false;
+            }
+            self.authorized.remove(&output.0);
+        } else {
+            let superseded = self
+                .authorized
+                .get(&output.0)
+                .is_some_and(|entry| entry.permit.id() != permit.id());
+            if superseded {
+                return false;
+            }
+        }
+        self.active = None;
+        self.parked.retain(|parked| {
+            parked.output != output && parked.claim.operation_id.as_deref() != Some(operation_id)
+        });
+        claim.select_guarded_since.get_or_insert_with(Instant::now);
+        self.parked.push_back(ParkedSelect {
+            output,
+            permit_id: permit.id(),
+            claim,
+        });
+        true
+    }
+
+    /// Whether `permit_id` currently fences marks as parked.
+    #[must_use]
+    pub(crate) fn is_parked_permit(&self, permit_id: u64) -> bool {
+        self.parked
+            .iter()
+            .any(|parked| parked.permit_id == permit_id)
+    }
+
+    #[must_use]
+    pub(crate) fn has_parked(&self) -> bool {
+        !self.parked.is_empty()
+    }
+
+    /// Retain parked descriptors in place (coherent-refresh
+    /// binding/pruning): `keep` sees each descriptor mutably and
+    /// returning false drops it. No drain/rebuild per reply.
+    pub(crate) fn retain_parked_claims(
+        &mut self,
+        mut keep: impl FnMut(&mut crate::runtime_types::ClaimedSelect) -> bool,
+    ) {
+        self.parked.retain_mut(|parked| keep(&mut parked.claim));
+    }
+
+    /// Take every parked descriptor out (host-edge resume only; the
+    /// per-reply refresh retains in place above).
+    pub(crate) fn take_parked(&mut self) -> VecDeque<ParkedSelect> {
+        std::mem::take(&mut self.parked)
+    }
+
+    pub(crate) fn discard_epoch(&self) -> u64 {
+        self.discard_epoch
+    }
+
+    pub(crate) fn claim_is_discarded(&self, claim: &crate::runtime_types::ClaimedSelect) -> bool {
+        let Some(operation) = claim.operation_id.as_deref() else {
+            return false;
+        };
+        if let Some(output) = claim.select_target_output.as_deref() {
+            self.discarded_views
+                .get(output)
+                .is_some_and(|op| op == operation)
+        } else {
+            self.discarded_views.values().any(|op| op == operation)
+        }
+    }
+
+    /// Fence a discarded standalone claim and revoke its exact grant.
+    /// Never disturb a different grant on the same output.
+    pub(crate) fn discard_claim(&mut self, mut claim: crate::runtime_types::ClaimedSelect) {
+        let Some(operation) = claim.operation_id.take() else {
+            return;
+        };
+        let output = claim.select_target_output.take().or_else(|| {
+            self.authorized
+                .values()
+                .find(|entry| entry.operation_id == operation)
+                .map(|entry| entry.output.0.clone())
+        });
+        if let Some(output) = output {
+            self.discard_view(output, operation);
+        }
+    }
+
+    fn discard_view(&mut self, output: String, operation: String) {
+        if let Some(entry) = self.authorized.get(&output) {
+            if entry.operation_id != operation {
+                return;
+            }
+            entry.permit.revoke();
+            self.authorized.remove(&output);
+            self.discarded_views.insert(output, operation);
+        } else {
+            // A stale descriptor cannot replace the output's discarded grant.
+            self.discarded_views.entry(output).or_insert(operation);
+        }
+    }
+
+    /// Fence every parked/authorized View and revoke prepared permits.
+    /// An issued slot and its terminal-receipt obligation are untouched.
+    pub(crate) fn discard_pending_authority(&mut self) -> bool {
+        self.discard_epoch += 1;
+        let mut discarded = self.has_parked() || !self.authorized.is_empty();
+        for parked in self.take_parked() {
+            if let Some(operation) = parked.claim.operation_id {
+                self.discard_view(parked.output.0, operation);
+            }
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.terminal.is_none() && !active.permit.was_issued())
+            && let Some(active) = self.active.take()
+        {
+            active.permit.revoke();
+            self.discard_view(active.output.0, active.operation_id);
+            discarded = true;
+        }
+        for (output, entry) in std::mem::take(&mut self.authorized) {
+            entry.permit.revoke();
+            self.discarded_views.insert(output, entry.operation_id);
+        }
+        discarded
     }
 
     /// A legacy unissued-refusal report for `operation` frees its
@@ -1684,5 +1864,145 @@ mod tests {
         );
         assert!(permit2.authorized());
         assert!(actuator.abandon_permit(&permit2));
+    }
+
+    #[test]
+    fn park_unissued_survives_held_revocation_and_refuses_repark() {
+        // Held race: a coherent held reply revokes the prepared grant
+        // (entry gone) but retains the active slot. The owner's
+        // preflight-failed completion still parks the descriptor —
+        // no duplicate grant knowledge is stored; the next refresh
+        // rebinds or prunes it. A second park finds no active slot.
+        let mut actuator = SelectActuator::new();
+        actuator.authorize_for_test("out-a", "op-1");
+        let permit = actuator
+            .issue_permit_for(&claim("op-1", "out-a"))
+            .expect("prepared grant");
+        actuator.project_outputs(&[], 1, None);
+        assert!(!permit.authorized() && !permit.was_issued());
+        assert!(
+            actuator.park_claim(claim("op-1", "out-a"), &permit),
+            "held-revoked active descriptor parks"
+        );
+        assert!(actuator.has_parked());
+        assert!(!actuator.slot_busy(), "park frees the prepared slot");
+        assert!(
+            !actuator.park_claim(claim("op-1", "out-a"), &permit),
+            "second park from the same completion refuses: no active slot"
+        );
+        // A live reprojection mints a different permit; the old clone
+        // can never reauthorize through it.
+        let fresh = actuator.install_authorized(
+            OutputId("out-a".to_owned()),
+            "op-1".to_owned(),
+            "ws-2".to_owned(),
+            Some(1),
+            2,
+            None,
+        );
+        assert_ne!(fresh.id(), permit.id());
+    }
+
+    #[test]
+    fn park_refuses_superseded_grant_and_staged_terminal() {
+        let mut actuator = SelectActuator::new();
+        actuator.authorize_for_test("out-a", "op-1");
+        let permit = actuator
+            .issue_permit_for(&claim("op-1", "out-a"))
+            .expect("prepared grant");
+        // A different grant now stands for the output: the old
+        // descriptor is superseded and must not park.
+        actuator.install_authorized(
+            OutputId("out-a".to_owned()),
+            "op-2".to_owned(),
+            "ws-2".to_owned(),
+            Some(2),
+            1,
+            None,
+        );
+        assert!(
+            !actuator.park_claim(claim("op-1", "out-a"), &permit),
+            "superseded descriptor refuses"
+        );
+        assert!(!actuator.has_parked());
+
+        // A genuine issued terminal receipt staged: parking would
+        // lose the mask/receipt obligation, so it refuses.
+        let mut actuator = SelectActuator::new();
+        actuator.authorize_for_test("out-a", "op-1");
+        let permit = actuator
+            .issue_permit_for(&claim("op-1", "out-a"))
+            .expect("prepared grant");
+        assert!(permit.mark_issued());
+        actuator.stage_terminal_view_receipt(attempt("op-1", "out-a"));
+        assert!(
+            !actuator.park_claim(claim("op-1", "out-a"), &permit),
+            "terminal-staged issued slot refuses"
+        );
+        assert!(!actuator.has_parked());
+        assert_eq!(
+            actuator.masked_select_output(None, None),
+            Some(&OutputId("out-a".to_owned())),
+            "genuine issued mask undisturbed"
+        );
+    }
+
+    #[test]
+    fn park_creation_only_issued_drops_grant_and_mask_creation_stays() {
+        // Native permit marks Add creation as the first effect, so a
+        // completed job can be was_issued with no selector effect
+        // (caller promises none ran). Parking it drops the spent
+        // grant and frees the mask/slot; the genuine creation receipt
+        // already staged is independent and stays owed.
+        let mut actuator = SelectActuator::new();
+        actuator.authorize_for_test("out-a", "op-1");
+        let permit = actuator
+            .issue_permit_for(&claim("op-1", "out-a"))
+            .expect("prepared grant");
+        assert!(permit.mark_issued(), "creation leg marked first effect");
+        let creation = NativeCreationAttempt {
+            operation_id: "op-native-1".to_owned(),
+            logical_workspace: "ws-2".to_owned(),
+            target_output: OutputId("out-a".to_owned()),
+            setter: tiler_core::world_report::FrameSetter::Accepted,
+            order_before: vec!["space-1".to_owned()],
+            order_after: vec!["space-1".to_owned(), "space-2".to_owned()],
+            created_native: Some("space-2".to_owned()),
+            attempt_ms: 1,
+        };
+        let witness = CreationWitness {
+            acquired: 7,
+            supplied: None,
+        };
+        assert!(actuator.stage_creation_receipt(creation.clone(), witness));
+        assert_eq!(
+            actuator.masked_select_output(None, None),
+            Some(&OutputId("out-a".to_owned())),
+            "issued (creation-only) masks until parked"
+        );
+        assert!(actuator.park_claim(claim("op-1", "out-a"), &permit));
+        assert!(
+            actuator.masked_select_output(None, None).is_none(),
+            "park releases the active mask"
+        );
+        assert!(
+            actuator.authorized_for("op-1", "out-a").is_none(),
+            "spent issued grant dropped: cannot authorize again"
+        );
+        assert_eq!(
+            actuator.creation_receipt().map(|(row, _)| row),
+            Some(&creation),
+            "creation receipt remains independently owed"
+        );
+        // Fresh coherent projection mints a different permit.
+        let fresh = actuator.install_authorized(
+            OutputId("out-a".to_owned()),
+            "op-1".to_owned(),
+            "ws-2".to_owned(),
+            Some(1),
+            9,
+            None,
+        );
+        assert_ne!(fresh.id(), permit.id());
     }
 }

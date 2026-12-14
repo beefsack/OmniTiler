@@ -1250,9 +1250,9 @@ impl RuntimeHandle {
     }
 
     /// Publish the AppKit display legs for the send effect owner from a
-    /// main-thread snapshot. Call at startup, on screen-parameter
-    /// notification, and to recover a cleared slot — never from a quiet
-    /// poll with a populated slot, which must not move it. Brief lock;
+    /// main-thread snapshot. Call at startup, on display notifications or
+    /// a separate-Spaces mode change, and to recover a cleared slot —
+    /// never from an unchanged poll with a populated slot. Brief lock;
     /// cleared by [`RuntimeHandle::invalidate_topology`].
     pub fn publish_display_inputs(&self, snapshot: &TopologySnapshot) {
         let inputs = PublishedDisplayInputs {

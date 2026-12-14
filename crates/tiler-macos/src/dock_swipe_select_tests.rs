@@ -681,6 +681,113 @@ fn noop_posts_nothing() {
 }
 
 #[test]
+fn classic_selector_marker_tracks_actual_posts() {
+    // The view-called marker sets only when gesture phases actually
+    // post: a posted settle is called, while the exact-current no-op
+    // and a pre-post drift refusal stay uncalled (their permits may
+    // still be spent by an earlier creation/toggle leg — the marker,
+    // not `was_issued`, carries the selector truth).
+    fn run(
+        topo: &mut FakeTopo,
+        poster: &mut FakePoster,
+        before: &SelectionSnapshot,
+        target: u64,
+    ) -> (Result<bool, DispatchError>, bool) {
+        let wake = SpaceSelectWake::new();
+        let latch = Arc::new(wake.subscribe());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let gates = open_gates();
+        crate::select_main_context::during_job(
+            None,
+            Arc::clone(&latch),
+            Arc::clone(&cancel),
+            None,
+            || {
+                let outcome = execute_dock_swipe_select(
+                    request(
+                        target,
+                        Some(before),
+                        Some("op-marker"),
+                        SELECT_ARRIVAL_DEADLINE_MS,
+                    ),
+                    seams(topo, poster, &latch, &cancel, &gates),
+                );
+                (outcome, crate::select_main_context::job_view_called())
+            },
+        )
+    }
+
+    // Posted settle: called.
+    let order = vec![1001, 1002];
+    let mut topo = FakeTopo {
+        counts: vec![Ok(1), Ok(1)].into(),
+        rows: vec![
+            Ok(FakeTopo::row(FIX_DISPLAY, &order, 1001)),
+            Ok(FakeTopo::row(FIX_DISPLAY, &order, 1001)),
+            Ok(FakeTopo::row(FIX_DISPLAY, &order, 1002)),
+        ]
+        .into(),
+        revisions: vec![].into(),
+        notify_on_read: vec![],
+        reads: 0,
+    };
+    let mut poster = FakePoster {
+        reports: vec![PairsPosted {
+            began_posted: 1,
+            ended_posted: 1,
+            pending_sign: None,
+            error: None,
+        }]
+        .into(),
+        releases: vec![].into(),
+        posted: vec![],
+        released: vec![],
+    };
+    let before = before_row(&order, 1001);
+    let (outcome, called) = run(&mut topo, &mut poster, &before, 1002);
+    assert!(outcome.expect("posted settle"), "changed");
+    assert!(called, "actual posts mark the selector called");
+    assert_eq!(poster.posted, vec![(1.0, 1)]);
+
+    // Exact-current no-op: uncalled.
+    let mut topo = topo_row(&order, 1001);
+    topo.rows = vec![
+        Ok(FakeTopo::row(FIX_DISPLAY, &order, 1001)),
+        Ok(FakeTopo::row(FIX_DISPLAY, &order, 1001)),
+    ]
+    .into();
+    let mut poster = FakePoster {
+        reports: vec![].into(),
+        releases: vec![].into(),
+        posted: vec![],
+        released: vec![],
+    };
+    let (outcome, called) = run(&mut topo, &mut poster, &before, 1001);
+    assert!(!outcome.expect("no-op settles"), "unchanged");
+    assert!(!called, "zero posts never mark");
+    assert!(poster.posted.is_empty());
+
+    // Pre-post entry drift refusal: uncalled.
+    let mut topo = FakeTopo {
+        counts: vec![Ok(1)].into(),
+        rows: vec![Ok(FakeTopo::row(FIX_DISPLAY, &[1001, 1003], 1001))].into(),
+        revisions: vec![].into(),
+        notify_on_read: vec![],
+        reads: 0,
+    };
+    let mut poster = FakePoster {
+        reports: vec![].into(),
+        releases: vec![].into(),
+        posted: vec![],
+        released: vec![],
+    };
+    let (outcome, called) = run(&mut topo, &mut poster, &before, 1002);
+    assert!(outcome.is_err(), "drift refuses");
+    assert!(!called, "pre-post refusal never marks");
+    assert!(poster.posted.is_empty());
+}
+
+#[test]
 fn entry_drift_against_before_refuses_without_posting() {
     // Claim-time row names [1001, 1002] but the fresh row moved on: refuse
     // before any post, never a stale ordinal.

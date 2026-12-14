@@ -1065,7 +1065,17 @@ impl LiveSendController {
                     outcome: completion.outcome,
                     setter: completion.setter,
                     display_refusal: completion.display_refusal,
-                    follow_view_operation: pinned.follow_view_operation,
+                    // Stage a follow view row only when the destination
+                    // selector actually actuated: a dispatched bridged
+                    // move (or a zero-post drag refusal) with no selector
+                    // call carries no follow evidence, whatever its
+                    // member setter says. Called uncertain outcomes keep
+                    // their pin and stage honestly.
+                    follow_view_operation: if completion.view_called {
+                        pinned.follow_view_operation
+                    } else {
+                        None
+                    },
                     trailing: None,
                     pre_member: completion.pre_member,
                     post_member: completion.post_member,
@@ -1282,11 +1292,10 @@ impl LiveSendController {
                     follow: pinned.target.follow(),
                     outcome,
                     setter,
-                    // Shutdown settles a still-inflight send without an
-                    // effect result: no display gate ran, so no pre-call
-                    // display refusal exists to carry.
+                    // Without the owner's completion, busyness does not
+                    // prove that this send called its selector.
                     display_refusal: None,
-                    follow_view_operation: pinned.follow_view_operation.clone(),
+                    follow_view_operation: None,
                     trailing: None,
                     pre_member: None,
                     post_member: None,

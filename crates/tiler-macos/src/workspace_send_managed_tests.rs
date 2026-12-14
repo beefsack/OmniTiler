@@ -184,6 +184,10 @@ struct FakeManaged {
     destination_calls: Vec<u64>,
     destination_fail: Option<String>,
     destination_hold_current: bool,
+    /// When set, `bridged_move` requests stop on this lane after its
+    /// scripted dispatch: models a cancel landing between the bridged
+    /// move and the destination select (the selector is withheld).
+    cancel_after_bridged_move: Option<Arc<SendEffectHandoff>>,
     use_route_calls: usize,
     /// Follow-leg focus read (target subject) vs stay return-leg source
     /// focus. The fast follow checks the target; the stay return checks
@@ -266,6 +270,7 @@ impl FakeManaged {
             destination_calls: Vec::new(),
             destination_fail: None,
             destination_hold_current: false,
+            cancel_after_bridged_move: None,
             use_route_calls: 0,
             focused_follow: Some("4242_7".to_owned()),
             order: Vec::new(),
@@ -427,6 +432,9 @@ impl ManagedSendBackend for FakeManaged {
             self.selected_chord,
             "chord-down carries the exact resolved holder chord"
         );
+        // Mirror the live backend: the selector marker sets at the
+        // actual chord submission point, after every guard above.
+        crate::select_main_context::job_mark_view_called();
         self.counts.key_down += 1;
         let chord = (permit.keycode(), permit.flags());
         self.key_chords.push(chord);
@@ -603,6 +611,9 @@ impl ManagedSendBackend for FakeManaged {
         // stays on the source until the destination select follows.
         self.membership = vec![goal];
         self.order.push("bridged".to_owned());
+        if let Some(lane) = self.cancel_after_bridged_move.take() {
+            lane.cancel();
+        }
         Ok(())
     }
     fn select_destination(
@@ -615,6 +626,10 @@ impl ManagedSendBackend for FakeManaged {
         if let Some(reason) = self.destination_fail.clone() {
             return Err(reason);
         }
+        // Mirror the live selector tail: a posted destination select
+        // sets the shared marker even when arrival then holds; an
+        // injected failure above models a pre-post refusal (unmarked).
+        crate::select_main_context::job_mark_view_called();
         if !self.destination_hold_current {
             self.current = Some(sid);
         }
@@ -3060,6 +3075,7 @@ fn trailing_claim() -> crate::runtime_types::ClaimedSelect {
         },
         expected_sid: None,
         ui_generation: 0,
+        select_guarded_since: None,
         topology_revision: Some(9),
         send_subject: Some("4242_7".to_owned()),
         send_generation: Some(1),
@@ -3736,6 +3752,92 @@ fn bridged_cancel_before_dispatch_refuses_proven() {
 }
 
 #[test]
+fn bridged_cancel_after_dispatch_before_select_is_uncalled() {
+    // The bridged move dispatched (member write Accepted) but a cancel
+    // lands before the destination select: the selector is withheld, so
+    // no follow view evidence may be staged from this outcome.
+    let target = target();
+    let lane = Arc::new(SendEffectHandoff::new());
+    lane.submit(target.clone()).expect("idle submits");
+    lane.take_for_owner().expect("owner takes");
+    let mut backend = fast_backend();
+    backend.cancel_after_bridged_move = Some(Arc::clone(&lane));
+    let crate::workspace_send_managed::SendEffect {
+        outcome,
+        setter,
+        view_called,
+        ..
+    } = execute_managed_send(&target, &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::PossiblyExecuted);
+    assert_eq!(setter, FrameSetter::Accepted, "member dispatch stands");
+    assert!(!view_called, "selector withheld: no follow view call");
+    assert_eq!(backend.bridged_calls.len(), 1);
+    assert!(
+        backend.destination_calls.is_empty(),
+        "destination select never entered"
+    );
+}
+
+#[test]
+fn bridged_destination_selector_marker_distinguishes_called_outcomes() {
+    // Pre-post destination failure: dispatched member, uncalled selector.
+    let target = target();
+    let lane = SendEffectHandoff::new();
+    let mut backend = fast_backend();
+    backend.destination_fail = Some("injected pre-post refusal".to_owned());
+    let crate::workspace_send_managed::SendEffect {
+        outcome,
+        view_called,
+        ..
+    } = execute_managed_send(&target, &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::PossiblyExecuted);
+    assert!(!view_called, "pre-post refusal never called the selector");
+
+    // Posted select whose arrival then holds: called uncertain, kept.
+    let lane = SendEffectHandoff::new();
+    let mut backend = fast_backend();
+    backend.destination_hold_current = true;
+    let crate::workspace_send_managed::SendEffect {
+        outcome,
+        view_called,
+        ..
+    } = execute_managed_send(&target, &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::PossiblyExecuted);
+    assert!(view_called, "posted selector holds as called");
+
+    // Applied follow: called.
+    let lane = SendEffectHandoff::new();
+    let mut backend = fast_backend();
+    let crate::workspace_send_managed::SendEffect {
+        outcome,
+        view_called,
+        ..
+    } = execute_managed_send(&target, &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::Applied);
+    assert!(view_called);
+}
+
+#[test]
+fn drag_mouse_only_failure_never_calls_view_selector() {
+    // A mouse post failure throws the member outcome (classification
+    // preserved) but the Desktop-N chord — this route's selector — was
+    // never submitted, so no follow view evidence may be staged.
+    let lane = SendEffectHandoff::new();
+    let mut backend = FakeManaged::new();
+    backend.fail_mouse_at = Some(DragStep::MouseDragged);
+    let crate::workspace_send_managed::SendEffect {
+        outcome,
+        setter,
+        view_called,
+        ..
+    } = execute_managed_send(&target(), &mut backend, &lane);
+    assert_eq!(outcome, SendEffectOutcome::PossiblyExecuted);
+    assert_eq!(setter, FrameSetter::Threw, "member classification kept");
+    assert_eq!(backend.counts.key_down, 0, "chord never submitted");
+    assert!(!view_called, "mouse-only failure is not a view call");
+}
+
+#[test]
 fn bridged_stay_reuses_fast_follow_then_released_return_with_source_focus() {
     let stay = ManagedSendTarget::bind_stay(
         4242,
@@ -4207,6 +4309,7 @@ mod send_join_tests {
             post_member,
             pre_view,
             post_view,
+            effect.view_called,
         )
     }
 
@@ -4820,6 +4923,7 @@ mod send_join_tests {
             },
             expected_sid: None,
             ui_generation: 0,
+            select_guarded_since: None,
             topology_revision: Some(9),
             send_subject: Some("4242_7".to_owned()),
             send_generation: Some(1),
@@ -4869,6 +4973,7 @@ mod send_join_tests {
             },
             expected_sid: None,
             ui_generation: 0,
+            select_guarded_since: None,
             topology_revision: Some(9),
             send_subject: Some("4242_7".to_owned()),
             send_generation: Some(1),

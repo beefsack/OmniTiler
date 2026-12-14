@@ -13,12 +13,62 @@
 //! path - the core owns every verdict from the staged row plus the
 //! observation.
 
+use std::time::{Duration, Instant};
+
 use crate::runtime::{RuntimeHandle, Shared, invalidate_clock, lock_shared};
 use crate::runtime_thread::EngineJob;
 use crate::runtime_types::{ClaimedSelect, CreationWitness};
 use tiler_core::world_report::FrameSetter;
 
+// A guarded hotkey is no longer current intent after a password prompt or
+// prolonged topology outage. Check at existing release/drain turns only.
+const SELECT_GUARD_MAX_AGE: Duration = Duration::from_secs(2);
+
+fn select_guard_expired(claim: &ClaimedSelect) -> bool {
+    claim
+        .select_guarded_since
+        .is_some_and(|since| since.elapsed() >= SELECT_GUARD_MAX_AGE)
+}
+
 impl Shared {
+    /// Release fresh parked selects to the claim-queue front (park
+    /// order preserved), silently discarding expired ones. Returns `(released_any, wake_to_signal)`:
+    /// the wake is `Some` only when a released claim is actionable
+    /// right now; otherwise the next coherent projection that
+    /// rebinds a released claim wakes through the ordinary refresh
+    /// path. Shared by the host-edge handle API and the
+    /// command-only release in coherent reply consumption.
+    pub(crate) fn resume_parked_selects(&mut self) -> (bool, Option<crate::ffi::MainWakeSignal>) {
+        let mut parked = self.select_actuator.take_parked();
+        if parked.is_empty() {
+            return (false, None);
+        }
+        let watermark = self.clock.get();
+        let publication = self.native_publication;
+        let mut released = false;
+        let mut actionable = false;
+        while let Some(parked) = parked.pop_back() {
+            if select_guard_expired(&parked.claim) {
+                self.select_actuator.discard_claim(parked.claim);
+                continue;
+            }
+            if self.select_actuator.claim_is_discarded(&parked.claim) {
+                continue;
+            }
+            released = true;
+            actionable |=
+                self.select_actuator
+                    .claim_grant_actionable(&parked.claim, watermark, publication);
+            self.select_pending.push_front(parked.claim);
+        }
+        if actionable {
+            self.select_claim_pending = true;
+            (released, self.main_wake.clone())
+        } else {
+            (released, None)
+        }
+    }
+
     pub(crate) fn actuator_reconciliation_pending(&self) -> bool {
         self.select_actuator.has_reconciliation_pending()
             || self.select_pending.iter().any(|claim| {
@@ -30,6 +80,25 @@ impl Shared {
                     )
             })
     }
+}
+
+/// Remove every queued send claim from `guard`'s pending queue and
+/// return their operation identities for barrier accounting. Selects
+/// (queued or parked) and claimed/inflight sends are untouched.
+fn take_queued_send_ops(guard: &mut Shared) -> Vec<Option<String>> {
+    let mut operations = Vec::new();
+    guard.select_pending.retain(|claim| {
+        if matches!(
+            claim.action,
+            crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+        ) {
+            operations.push(claim.operation_id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    operations
 }
 
 impl RuntimeHandle {
@@ -97,8 +166,13 @@ impl RuntimeHandle {
         let mut index = 0;
         while index < guard.select_pending.len() {
             let claim = &guard.select_pending[index];
-            if claim.operation_id.is_none() {
+            if claim.operation_id.is_none() || guard.select_actuator.claim_is_discarded(claim) {
                 guard.select_pending.remove(index);
+                continue;
+            }
+            if select_guard_expired(claim) {
+                let claim = guard.select_pending.remove(index)?;
+                guard.select_actuator.discard_claim(claim);
                 continue;
             }
             if guard.select_actuator.claim_is_authorized(claim) {
@@ -241,7 +315,7 @@ impl RuntimeHandle {
                     .select_target_output
                     .as_deref()
                     .is_some_and(|output| guard.select_actuator.output_has_grant(output));
-            if superseded {
+            if superseded || guard.select_actuator.claim_is_discarded(&claim) {
                 return false;
             }
             guard.select_pending.push_front(claim);
@@ -308,13 +382,10 @@ impl RuntimeHandle {
     }
 
     /// Proven outcome of one main-thread select drain, staged as a raw
-    /// view-attempt row for the next world report (data lane; a bare
-    /// refusal — `Refused` with no reads — is sole-record terminal
-    /// evidence and rides the authoritative terminal admission past a
-    /// full queue, while read-carrying rows stay best-effort drops
-    /// counted there: a closed queue is the only drop left, and the
-    /// retained view target settles on the next select or observation
-    /// instead). Call with the
+    /// view-attempt row for the next world report (data lane,
+    /// best-effort: a full lane drops the row counted in diagnostics,
+    /// and the retained view target settles on the next select or
+    /// observation instead). Call with the
     /// `operation_id` of the drained claim, the exact core-owned
     /// `target_output` the plan bound (`None` when no plan bound - the
     /// stage drops without a row and never guesses an output), the drain's
@@ -327,6 +398,13 @@ impl RuntimeHandle {
     /// keep their own authority. The core derives confirmation, refusal,
     /// ambiguity, and supersession from the row plus the staged
     /// observation - the adapter never sends verdicts.
+    ///
+    /// No-call completions never reach here: a guard-deferred select
+    /// parks ([`Self::park_select_claim`]), a verified exact-current
+    /// completion retires ([`Self::retire_select_no_call`]), and a
+    /// superseded preparation abandons — none of them stage synthetic
+    /// evidence. This lane now carries only genuine read-carrying
+    /// feedback (send follow rows in production).
     #[allow(clippy::too_many_arguments)]
     pub fn report_select_attempt(
         &self,
@@ -337,19 +415,13 @@ impl RuntimeHandle {
         post: Option<crate::runtime_types::SelectPhysical>,
         baseline: Option<crate::runtime_types::SelectPhysical>,
         post_member: Option<tiler_core::directional::WindowId>,
-        // Explicit terminal-reconcile tag: true only for correlated
-        // unissued select refusals (submit-time refusal, unissued
-        // owner refusal — genuine or zero-post, readable or not);
-        // false for ordinary read-carrying feedback (send follow
-        // rows), whose admission and gating stay unchanged.
-        terminal_reconcile: bool,
     ) {
         if operation_id.is_empty() {
             return;
         }
-        // Legacy lane semantics unchanged (send/follow staging, genuine
-        // unissued refusals): an unissued report for the prepared slot
-        // frees it; issued slots stay owned by their terminal receipt.
+        // Legacy lane semantics unchanged (send/follow staging): an
+        // unissued report for the prepared slot frees it; issued slots
+        // stay owned by their terminal receipt.
         lock_shared(&self.shared)
             .select_actuator
             .note_unissued_select_report(operation_id);
@@ -362,29 +434,10 @@ impl RuntimeHandle {
             post,
             baseline,
             post_member,
-            terminal_reconcile,
         };
         // Bump before enqueue (see `invalidate_clock` in runtime).
         invalidate_clock(&self.shared);
-        let sent = if terminal_reconcile {
-            // Correlated unissued refusal: admit past data saturation
-            // so the terminal receipt can never drop, under one Shared
-            // lock across send + arm (mirrors the creation admission
-            // ordering): a publisher reread racing this admission
-            // either sees the queued row with the gate armed, or an
-            // engine settle recomputing under Shared (session truth +
-            // queued scan) keeps it armed. The staging settle
-            // recomputes from the same combined truth.
-            let mut guard = lock_shared(&self.shared);
-            let sent = self.inbox.send_terminal_data(job);
-            if sent {
-                guard.select_actuator.set_terminal_view_receipt_owed(true);
-            }
-            sent
-        } else {
-            self.inbox.try_send_data(job)
-        };
-        if !sent {
+        if !self.inbox.try_send_data(job) {
             lock_shared(&self.shared).diagnostics.data_dropped_full += 1;
         }
     }
@@ -534,7 +587,6 @@ impl RuntimeHandle {
                 post_view.map(crate::runtime_types::SelectPhysical::Desktop),
                 baseline,
                 None,
-                false,
             );
         }
     }
@@ -707,91 +759,114 @@ impl RuntimeHandle {
         crate::world_dispatch::drop_selection_focus_for_operation(&self.shared, operation_id)
     }
 
-    /// Drop all queued (unclaimed) product selects without dispatching: the
-    /// lock/secure/stale-topology paths refuse narrowly instead of running
-    /// switches under an unsafe context. Returns whether any were dropped.
-    /// Never touches a drain in progress. Every dropped authorized select
-    /// stages a bare refusal row through the authoritative terminal
-    /// admission (a full data lane can never drop the sole receipt) and
-    /// re-arms one owner reread: the row carries no reads (the drain
-    /// never touched the desktop), so the core holds the flight unproven
-    /// — never re-actuated — until the fresh coherent echo corroborates
-    /// the refusal and settles it back to the observed source. Dropped
-    /// sends leave the barrier without a receipt: they were never called,
-    /// and this path has no fresh pinned-window home for before-call evidence.
-    pub fn discard_select_pending(&self) -> bool {
-        let authorized_selects = {
-            let mut guard = lock_shared(&self.shared);
-            if guard.select_busy {
-                return false;
-            }
-            guard.select_claim_pending = false;
-            let mut dropped = std::mem::take(&mut guard.select_pending);
-            if dropped.is_empty() {
-                return false;
-            }
-            let send_ops: Vec<Option<String>> = dropped
-                .iter()
-                .filter(|claim| {
-                    matches!(
-                        claim.action,
-                        crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
-                    )
-                })
-                .map(|claim| claim.operation_id.clone())
-                .collect();
-            guard.select_actuator.send_discarded(&send_ops);
-            // Only a still-authorized select stages a genuine refusal
-            // (and loses its grant); superseded/unissued claims drop
-            // with zero attempts.
-            dropped.retain(|claim| {
-                !matches!(
-                    claim.action,
-                    crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
-                ) && guard.select_actuator.revoke_claim_grant(claim)
-            });
-            dropped
-        };
-        let mut staged_select_refusal = false;
-        for claim in authorized_selects {
-            if let Some(operation_id) = claim.operation_id
-                && !operation_id.is_empty()
-            {
-                use tiler_core::world_report::FrameSetter;
-                staged_select_refusal = true;
-                let job = EngineJob::ViewAttempt {
-                    operation_id,
-                    target_output: claim
-                        .select_target_output
-                        .map(tiler_core::directional::OutputId),
-                    setter: FrameSetter::Refused,
-                    pre: None,
-                    post: None,
-                    baseline: None,
-                    post_member: None,
-                    terminal_reconcile: true,
-                };
-                // Bump before enqueue (see `invalidate_clock` in runtime).
-                invalidate_clock(&self.shared);
-                // Terminal admission and the receipt gate arm under one
-                // lock, so a full data lane never drops the sole receipt.
-                let mut guard = lock_shared(&self.shared);
-                if self.inbox.send_terminal_data(job) {
-                    guard.select_actuator.set_terminal_view_receipt_owed(true);
-                } else {
-                    guard.diagnostics.data_dropped_full += 1;
-                }
+    /// Park one claimed select whose native effect never ran (guard
+    /// block or owner preflight failure before the selector effect):
+    /// frees the prepared slot and stores the exact descriptor
+    /// (latest per output) outside the claim queue — no wake, no
+    /// receipt row, no reread. The descriptor survives identical
+    /// coherent republications (refresh rebinds/prunes it without
+    /// waking) and is released only by [`Self::resume_parked_selects`]
+    /// or dropped by [`Self::discard_select_pending`]. Callers release
+    /// the drain (`release_select_after_drain`) on their own path as
+    /// before. Returns false when the claim/permit pair is stale,
+    /// discarded, or superseded (the caller then abandons/retires the
+    /// completion); see
+    /// [`crate::select_actuator::SelectActuator::park_claim`] for the
+    /// structural acceptance rules, including creation-only issued
+    /// completions.
+    pub fn park_select_claim(
+        &self,
+        claim: ClaimedSelect,
+        permit: &crate::select_actuator::SelectIssuePermit,
+    ) -> bool {
+        lock_shared(&self.shared)
+            .select_actuator
+            .park_claim(claim, permit)
+    }
+
+    /// Release fresh parked selects back to the claim-queue front (in
+    /// park order; a newer same-output queued claim superseding a
+    /// parked one still wins the drain scan silently). The host wakes
+    /// only when at least one released claim is actionable right now
+    /// (latest grant, unsealed, pins current, barrier clear is the
+    /// scan's business); a released-but-not-yet-actionable claim
+    /// (sealed/stale pins, grant revoked under a held View, dropped
+    /// creation-only grant) wakes on the next coherent projection
+    /// that rebinds it, through the ordinary refresh wake. Parking
+    /// itself never wakes, so a guard-blocked park cannot spin a
+    /// refresh cycle. Returns whether any parked claim was released.
+    pub fn resume_parked_selects(&self) -> bool {
+        let (released, wake) = lock_shared(&self.shared).resume_parked_selects();
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+        released
+    }
+
+    /// Mark queued selects held by the currently closed host guard.
+    /// The timestamp survives a parked release or reprojection; this
+    /// does not arm a wake or extend a prior deferral.
+    pub(crate) fn note_select_guard_closed(&self, now: Instant) {
+        for claim in &mut lock_shared(&self.shared).select_pending {
+            if !matches!(
+                claim.action,
+                crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+            ) {
+                claim.select_guarded_since.get_or_insert(now);
             }
         }
-        // Fresh-read path: one coalesced owner reread so the fresh
-        // coherent echo that corroborates a staged bare refusal is
-        // observed promptly instead of waiting out the cadence. The
-        // tile tick pairs this with its one-shot post-terminal early
-        // body; the bump itself never retries native work.
-        if staged_select_refusal {
-            self.request_owner_reread();
+    }
+
+    /// Drop only the queued sends (never a claimed/inflight send, never
+    /// a select): their barrier legs leave with no receipt and no wake
+    /// — they never ran, and this path has no fresh pinned-window home
+    /// for before-call evidence. Queued selects and parked selects
+    /// stay untouched. Shared accounting with
+    /// [`Self::discard_select_pending`]. Returns whether any queued
+    /// send was dropped.
+    pub fn discard_select_pending_sends(&self) -> bool {
+        let mut guard = lock_shared(&self.shared);
+        let send_ops = take_queued_send_ops(&mut guard);
+        if send_ops.is_empty() {
+            return false;
+        }
+        guard.select_actuator.send_discarded(&send_ops);
+        if guard.select_pending.is_empty() {
+            guard.select_claim_pending = false;
         }
         true
+    }
+
+    /// Drop all queued and parked product selects plus queued sends
+    /// without dispatching (lock/session teardown): no `ViewAttempt`
+    /// row, no reread, and no wake — a dropped select's retained core
+    /// View simply holds unproven until a later coherent reply settles
+    /// or supersedes it, never reauthorized by identical publication.
+    /// Every authorization entry is removed and every unissued permit
+    /// revoked (a prepared active slot too), so a cancelled in-flight
+    /// completion landing after this call can neither issue nor
+    /// repark; an already-issued active slot is undisturbed — its
+    /// genuine terminal receipt still masks and still incorporates.
+    /// Never touches a drain in progress (`select_busy`): a claimed
+    /// descriptor is already out of the queue, and its completion
+    /// path (park/abandon/retire) owns it. Returns whether anything
+    /// (queued, parked, or authority) was dropped.
+    pub fn discard_select_pending(&self) -> bool {
+        let mut guard = lock_shared(&self.shared);
+        if guard.select_busy {
+            return false;
+        }
+        let had_queued = !guard.select_pending.is_empty();
+        let send_ops = take_queued_send_ops(&mut guard);
+        while let Some(claim) = guard.select_pending.pop_back() {
+            guard.select_actuator.discard_claim(claim);
+        }
+        if !send_ops.is_empty() {
+            guard.select_actuator.send_discarded(&send_ops);
+        }
+        let had_authority = guard.select_actuator.discard_pending_authority();
+        guard.select_claim_pending = false;
+        had_queued || had_authority
     }
 }
 
@@ -1055,113 +1130,6 @@ mod tests {
             .claim_select_for_drain()
             .expect("discarded send leaves no barrier waiting for an ack");
         assert_eq!(select.operation_id.as_deref(), Some("op-2"));
-    }
-
-    #[test]
-    fn discard_stages_terminal_refusal_past_full_data_lane() {
-        // Terminal edge: the data lane is saturated, so the legacy
-        // best-effort admission would drop the discard's bare refusal
-        // receipt — the sole record of the dropped claim. Authoritative
-        // terminal admission queues it FIFO behind the filler and the
-        // drop stays uncounted.
-        let handle = test_handle();
-        let observation = || EngineJob::Observation {
-            pid: 9,
-            generation: 1,
-            seq: 1,
-            windows: Vec::new(),
-            focused_wid: None,
-        };
-        // test_handle inbox capacity is 16.
-        for _ in 0..16 {
-            assert!(handle.inbox.try_send_data(observation()));
-        }
-        assert!(!handle.inbox.try_send_data(observation()), "lane full");
-        publish(&handle, "op-discard");
-        assert!(handle.discard_select_pending(), "queued claim dropped");
-        assert_eq!(
-            lock_shared(&handle.shared).diagnostics.data_dropped_full,
-            0,
-            "terminal receipt admitted, not dropped"
-        );
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut staged = false;
-        while let Some(job) = handle.inbox.recv(&stop) {
-            if matches!(job, EngineJob::ViewAttempt { .. }) {
-                staged = true;
-                break;
-            }
-        }
-        assert!(staged, "bare refusal receipt queued past saturation");
-    }
-
-    #[test]
-    fn readable_pre_unissued_refusal_admits_terminal_past_full_lane() {
-        // The tag, not the receipt shape, routes admission: a genuine
-        // readable-pre unissued refusal queues past saturation and
-        // arms the gate; an untagged (ordinary follow) row under the
-        // same saturation still drops best-effort, unchanged.
-        let handle = test_handle();
-        let observation = || EngineJob::Observation {
-            pid: 9,
-            generation: 1,
-            seq: 1,
-            windows: Vec::new(),
-            focused_wid: None,
-        };
-        for _ in 0..16 {
-            assert!(handle.inbox.try_send_data(observation()));
-        }
-        assert!(!handle.inbox.try_send_data(observation()), "lane full");
-        handle.report_select_attempt(
-            "op-unissued",
-            Some("macos-display-1"),
-            tiler_core::world_report::FrameSetter::Refused,
-            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
-            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
-            None,
-            None,
-            true,
-        );
-        assert_eq!(
-            lock_shared(&handle.shared).diagnostics.data_dropped_full,
-            0,
-            "tagged refusal admitted, not dropped"
-        );
-        assert!(
-            handle.has_actuator_reconciliation_pending(),
-            "tagged refusal arms the shared gate at admission"
-        );
-        handle.report_select_attempt(
-            "op-follow",
-            Some("macos-display-1"),
-            tiler_core::world_report::FrameSetter::Refused,
-            Some(crate::runtime_types::SelectPhysical::Desktop(1)),
-            None,
-            None,
-            None,
-            false,
-        );
-        assert_eq!(
-            lock_shared(&handle.shared).diagnostics.data_dropped_full,
-            1,
-            "untagged ordinary feedback still drops best-effort when full"
-        );
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut tagged = false;
-        while let Some(job) = handle.inbox.recv(&stop) {
-            if matches!(
-                job,
-                EngineJob::ViewAttempt {
-                    terminal_reconcile: true,
-                    ..
-                }
-            ) {
-                tagged = true;
-                break;
-            }
-        }
-        assert!(tagged, "readable-pre refusal queued past saturation");
     }
 
     #[test]
@@ -1487,6 +1455,366 @@ mod tests {
         assert_eq!(second.operation_id.as_deref(), Some("op-2"));
         handle.release_select_after_drain();
         assert!(handle.claim_select_for_drain().is_none());
+    }
+
+    #[test]
+    fn park_yields_no_row_or_wake_and_resume_dispatches_latest_once() {
+        // Guard block: park stores the descriptor with no staged row,
+        // no pending wake, and no main-wake poke; the parked permit
+        // cannot mark. The explicit host-edge resume requeues it,
+        // wakes once (pins still current), and it drains exactly once.
+        let handle = test_handle();
+        let signal = crate::ffi::MainWakeSignal::detached();
+        lock_shared(&handle.shared).main_wake = Some(signal.clone());
+        publish(&handle, "op-1");
+        assert!(handle.take_select_claim_pending());
+        let claimed = handle.claim_select_for_drain().expect("select claims");
+        let permit = handle
+            .select_issue_permit(&claimed)
+            .expect("prepared permit");
+        let pokes = signal.generation();
+        assert!(handle.park_select_claim(claimed.clone(), &permit));
+        handle.release_select_after_drain();
+        assert_eq!(signal.generation(), pokes, "park pokes no wake");
+        assert!(
+            !handle.take_select_claim_pending(),
+            "park arms no claim wake"
+        );
+        assert!(
+            handle.claim_select_for_drain().is_none(),
+            "parked descriptor is outside the drain queue"
+        );
+        assert!(!permit.mark_issued(), "parked permit cannot mark");
+        assert!(
+            handle.resume_parked_selects(),
+            "host-edge resume releases the parked claim"
+        );
+        assert_eq!(
+            signal.generation(),
+            pokes + 1,
+            "actionable resume pokes the main wake exactly once"
+        );
+        assert!(handle.take_select_claim_pending());
+        let resumed = handle
+            .claim_select_for_drain()
+            .expect("resumed claim drains");
+        assert_eq!(resumed.operation_id.as_deref(), Some("op-1"));
+        handle.release_select_after_drain();
+        assert!(
+            handle.claim_select_for_drain().is_none(),
+            "resumed claim dispatches latest once, never replayed"
+        );
+        assert!(!handle.resume_parked_selects(), "nothing left parked");
+        // No synthetic row was staged at park or resume: the sentinel
+        // observation is the first data job in the lane.
+        assert!(handle.inbox.try_send_data(EngineJob::Observation {
+            pid: 9,
+            generation: 1,
+            seq: 1,
+            windows: Vec::new(),
+            focused_wid: None,
+        }));
+        assert!(matches!(
+            handle
+                .inbox
+                .recv(&std::sync::atomic::AtomicBool::new(false)),
+            Some(EngineJob::Observation { pid: 9, .. })
+        ));
+    }
+
+    #[test]
+    fn same_op_reprojection_does_not_rearm_parked_until_resume() {
+        // A same-operation coherent reprojection (the projection a
+        // same-op reply performs) refreshes pins but never wakes a
+        // parked descriptor: only the explicit resume releases it.
+        let handle = test_handle();
+        let signal = crate::ffi::MainWakeSignal::detached();
+        lock_shared(&handle.shared).main_wake = Some(signal.clone());
+        publish(&handle, "op-1");
+        assert!(handle.take_select_claim_pending());
+        let claimed = handle.claim_select_for_drain().expect("select claims");
+        let permit = handle
+            .select_issue_permit(&claimed)
+            .expect("prepared permit");
+        assert!(handle.park_select_claim(claimed, &permit));
+        handle.release_select_after_drain();
+        let pokes = signal.generation();
+        {
+            let mut guard = lock_shared(&handle.shared);
+            let watermark = guard.clock.get();
+            guard.select_actuator.project_outputs(
+                &[(
+                    tiler_core::directional::OutputId("macos-display-1".to_owned()),
+                    "op-1".to_owned(),
+                    String::new(),
+                    None,
+                )],
+                watermark,
+                None,
+            );
+        }
+        assert_eq!(
+            signal.generation(),
+            pokes,
+            "same-op reprojection pokes nothing for a parked claim"
+        );
+        assert!(!handle.take_select_claim_pending());
+        assert!(
+            handle.claim_select_for_drain().is_none(),
+            "still parked after reprojection"
+        );
+        assert!(handle.resume_parked_selects());
+        let resumed = handle
+            .claim_select_for_drain()
+            .expect("resume after rebind drains");
+        assert_eq!(resumed.operation_id.as_deref(), Some("op-1"));
+        handle.release_select_after_drain();
+    }
+
+    #[test]
+    fn discard_prevents_parked_and_inflight_replay() {
+        // A lock boundary fences parked work and an already-submitted
+        // prepared permit. A coherent same-op reply cannot reauthorize
+        // either, but a newer select on the same output still drains.
+        let handle = test_handle();
+        publish(&handle, "op-1");
+        assert!(handle.take_select_claim_pending());
+        let claimed = handle.claim_select_for_drain().expect("select claims");
+        let permit = handle
+            .select_issue_permit(&claimed)
+            .expect("prepared permit");
+        assert!(handle.park_select_claim(claimed, &permit));
+        handle.release_select_after_drain();
+        assert!(handle.discard_select_pending(), "parked claim dropped");
+        assert!(!handle.resume_parked_selects(), "nothing resurrects");
+        assert!(handle.claim_select_for_drain().is_none());
+        let output = tiler_core::directional::OutputId("macos-display-1".to_owned());
+        {
+            let mut guard = lock_shared(&handle.shared);
+            guard.select_actuator.project_outputs(
+                &[(
+                    output.clone(),
+                    "op-1".to_owned(),
+                    "ws-2".to_owned(),
+                    Some(1),
+                )],
+                0,
+                None,
+            );
+            assert!(
+                guard
+                    .select_actuator
+                    .authorized_for("op-1", &output.0)
+                    .is_none()
+            );
+        }
+
+        publish(&handle, "op-2");
+        let inflight = handle.claim_select_for_drain().expect("second claims");
+        let inflight_permit = handle
+            .select_issue_permit(&inflight)
+            .expect("in-flight prepared permit");
+        handle.release_select_after_drain();
+        assert!(
+            handle.discard_select_pending(),
+            "lock discard drops the prepared authority"
+        );
+        assert!(
+            !handle.park_select_claim(inflight.clone(), &inflight_permit),
+            "cancelled in-flight completion cannot repark after discard"
+        );
+        assert!(
+            !inflight_permit.mark_issued(),
+            "discarded prepared permit can never issue"
+        );
+        assert!(handle.claim_select_for_drain().is_none());
+        for operation in ["op-2", "op-3"] {
+            let mut guard = lock_shared(&handle.shared);
+            guard.select_actuator.project_outputs(
+                &[(
+                    output.clone(),
+                    operation.to_owned(),
+                    "ws-2".to_owned(),
+                    None,
+                )],
+                0,
+                None,
+            );
+            if operation == "op-2" {
+                assert!(
+                    guard
+                        .select_actuator
+                        .authorized_for(operation, &output.0)
+                        .is_none()
+                );
+            }
+            let mut claim = inflight.clone();
+            claim.operation_id = Some(operation.to_owned());
+            guard.select_pending.push_back(claim);
+            drop(guard);
+            let drained = handle.claim_select_for_drain();
+            if operation == "op-2" {
+                assert!(
+                    drained.is_none(),
+                    "a republished discarded View cannot actuate"
+                );
+            } else {
+                assert_eq!(drained.unwrap().operation_id.as_deref(), Some(operation));
+                handle.release_select_after_drain();
+            }
+        }
+    }
+
+    #[test]
+    fn long_guard_expires_parked_and_queued_selects_without_a_wake() {
+        for parked in [false, true] {
+            let handle = test_handle();
+            let signal = crate::ffi::MainWakeSignal::detached();
+            lock_shared(&handle.shared).main_wake = Some(signal.clone());
+            publish(&handle, "op-1");
+            assert!(handle.take_select_claim_pending());
+            let started = Instant::now() - SELECT_GUARD_MAX_AGE;
+            if parked {
+                let mut claim = handle.claim_select_for_drain().expect("initial select");
+                // The guard failed once the owner had prepared the claim.
+                claim.select_guarded_since = Some(started);
+                let permit = handle.select_issue_permit(&claim).expect("prepared permit");
+                assert!(handle.park_select_claim(claim, &permit));
+                handle.release_select_after_drain();
+            } else {
+                handle.note_select_guard_closed(started);
+                // A later guard sample must not extend the original intent.
+                handle.note_select_guard_closed(Instant::now());
+            }
+
+            let generation = signal.generation();
+            assert!(!handle.resume_parked_selects());
+            assert!(handle.claim_select_for_drain().is_none());
+            assert_eq!(signal.generation(), generation);
+            assert!(!handle.take_select_claim_pending());
+            let guard = lock_shared(&handle.shared);
+            assert!(
+                guard
+                    .select_actuator
+                    .authorized_for("op-1", "macos-display-1")
+                    .is_none()
+            );
+            assert!(guard.select_actuator.terminal_view_receipt().is_none());
+        }
+    }
+
+    #[test]
+    fn discard_sends_drops_only_queued_sends() {
+        // Secure-Input/topology-guard cleanup: queued sends leave the
+        // barrier with no receipt, while the queued select stays and
+        // drains once the barrier clears.
+        let handle = test_handle();
+        publish(&handle, "op-1");
+        {
+            let mut guard = lock_shared(&handle.shared);
+            let mut send = ClaimedSelect::tap(InputSemanticAction::WorkspaceSend {
+                index: 2,
+                follow: true,
+            });
+            send.operation_id = Some("send-1".to_owned());
+            guard.select_pending.push_back(send);
+            guard.select_actuator.send_stored();
+        }
+        assert!(handle.discard_select_pending_sends());
+        assert!(
+            !handle.discard_select_pending_sends(),
+            "no queued send left to drop"
+        );
+        let claimed = handle
+            .claim_select_for_drain()
+            .expect("queued select untouched and unblocked");
+        assert_eq!(claimed.operation_id.as_deref(), Some("op-1"));
+        handle.release_select_after_drain();
+    }
+
+    #[test]
+    fn issued_slot_survives_discard_masking_until_carried_receipt() {
+        // Issued-at-sleep regression: lock discard removes queued
+        // work and every authorization entry (so even a creation-only
+        // park from the issued permit now refuses), but the issued
+        // slot itself is undisturbed — it keeps masking its output
+        // until the genuine matching receipt rides a publication
+        // begun after its acquisition, and still accepts that row.
+        let handle = test_handle();
+        publish(&handle, "op-1");
+        let claimed = handle.claim_select_for_drain().expect("select claims");
+        let permit = handle
+            .select_issue_permit(&claimed)
+            .expect("prepared permit");
+        assert!(permit.mark_issued(), "selector effect linearized");
+        handle.release_select_after_drain();
+        publish_on(&handle, "op-2", "macos-display-2");
+        assert!(handle.discard_select_pending(), "queued work dropped");
+        assert!(
+            !handle.park_select_claim(claimed.clone(), &permit),
+            "discard removed the issued grant entry: no creation-only park"
+        );
+        let row = tiler_core::world_report::ViewAttempt {
+            operation_id: "op-1".to_owned(),
+            target_output: tiler_core::directional::OutputId("macos-display-1".to_owned()),
+            target_workspace: "ws-2".to_owned(),
+            disposition: tiler_core::world_report::FrameSetter::Accepted,
+            pre: None,
+            post: None,
+            baseline: None,
+            attempt_ms: 0,
+            post_member: None,
+        };
+        {
+            let mut guard = lock_shared(&handle.shared);
+            guard
+                .select_actuator
+                .stage_terminal_view_receipt(row.clone());
+            let actuator = &guard.select_actuator;
+            let masked = tiler_core::directional::OutputId("macos-display-1".to_owned());
+            assert_eq!(
+                actuator.masked_select_output(None, None),
+                Some(&masked),
+                "issued slot still masks after discard"
+            );
+            assert_eq!(
+                actuator.masked_select_output(
+                    Some(crate::runtime_types::NativePublication::begun_at(0)),
+                    Some(&row),
+                ),
+                Some(&masked),
+                "carrying a stale-begun publication still masks"
+            );
+            assert_eq!(
+                actuator.masked_select_output(
+                    Some(crate::runtime_types::NativePublication::begun_at(u64::MAX)),
+                    Some(&tiler_core::world_report::ViewAttempt {
+                        operation_id: "op-other".to_owned(),
+                        ..row.clone()
+                    }),
+                ),
+                Some(&masked),
+                "omitting the genuine row still masks"
+            );
+            assert!(
+                actuator
+                    .masked_select_output(
+                        Some(crate::runtime_types::NativePublication::begun_at(u64::MAX)),
+                        Some(&row),
+                    )
+                    .is_none(),
+                "genuine row carried by a later publication unmasks"
+            );
+        }
+        let mut guard = lock_shared(&handle.shared);
+        guard.select_actuator.acknowledge_select(&row);
+        assert!(
+            guard
+                .select_actuator
+                .masked_select_output(None, None)
+                .is_none()
+        );
+        assert!(guard.select_actuator.terminal_view_receipt().is_none());
     }
 
     #[test]

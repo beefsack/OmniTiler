@@ -1162,6 +1162,8 @@ pub struct ClaimedSelect {
     /// (selects) or window transfer (sends) - never replayed. `None` until
     /// the engine binds the claim.
     pub operation_id: Option<String>,
+    /// First host-guard deferral, retained across queue/park transitions.
+    pub(crate) select_guarded_since: Option<std::time::Instant>,
     /// Reply-driven select target output (core-owned logical output id,
     /// e.g. `macos-display-1`). Set at engine dispatch from the accepted
     /// reply's retained transfer; `None` until bound. The drain never
@@ -1239,6 +1241,7 @@ impl ClaimedSelect {
             send_source_focus: None,
             send_source_focus_empty: false,
             operation_id: None,
+            select_guarded_since: None,
             select_target_output: None,
             select_target_workspace: None,
             select_native_binding: None,
@@ -1277,6 +1280,7 @@ impl ClaimedSelect {
             send_source_focus: None,
             send_source_focus_empty: false,
             operation_id: None,
+            select_guarded_since: None,
             select_target_output: None,
             select_target_workspace: None,
             select_native_binding: None,

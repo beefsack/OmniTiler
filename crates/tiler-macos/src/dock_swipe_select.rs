@@ -948,6 +948,10 @@ impl SwipePoster for LiveSwipePoster {
             if posted == 0 {
                 crate::mc_presentation_trace::emit_gate_done(fence_us.get(), false, "no-post");
             } else {
+                // Actual events posted: the selector ran, whatever the
+                // settlement below concludes. (Permit marks above are
+                // pre-post fences and never set this record.)
+                crate::select_main_context::job_mark_view_called();
                 crate::mc_presentation_trace::emit_gate_done(fence_us.get(), true, "posted");
                 crate::mc_presentation_trace::emit_stage(
                     "post",
@@ -1493,6 +1497,11 @@ pub fn execute_dock_swipe_select(
         // record — the gate record alone says the fence passed.
         crate::mc_presentation_trace::emit_gate_done(fence_us, false, "no-post");
     } else {
+        // Actual gesture phases posted: the selector ran, whatever the
+        // settlement below concludes. (The poster guard's permit mark is
+        // a pre-post fence and never sets this record; a zero-post
+        // refusal above stays uncalled.)
+        crate::select_main_context::job_mark_view_called();
         crate::mc_presentation_trace::emit_gate_done(fence_us, true, "posted");
         crate::mc_presentation_trace::emit_stage(
             "post",

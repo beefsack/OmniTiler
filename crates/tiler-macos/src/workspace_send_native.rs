@@ -1545,6 +1545,9 @@ impl<R: SendNativeReaders> ManagedSendBackend for LiveManagedSendBackend<R> {
         self.readers
             .hid_key(chord.0, chord.1, true)
             .map_err(|e| format!("managed chord post refused: {e}"))?;
+        // The live HID path can fail preparing the event; success proves
+        // it reached CGEvent::post, which has no error return.
+        crate::select_main_context::job_mark_view_called();
         self.key_held = Some(chord);
         self.counts.key_down += 1;
         eprintln!(

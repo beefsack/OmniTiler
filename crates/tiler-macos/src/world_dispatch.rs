@@ -3491,6 +3491,20 @@ fn consume_world_reply(
         capture_publication,
     );
     acknowledge_carried_receipts(session, shared, reply, native, capture_publication);
+    // Command-only parked release: a legitimately incorporated new
+    // command (never an observation-only reply, which republishes the
+    // same retained rows) reconsiders guard-parked selects — after
+    // refresh pruned superseded parked descriptors and carried
+    // receipts acked above. A newer same-output command already
+    // superseded its parked predecessor in refresh and carries its
+    // own queued claim; a surviving parked grant otherwise releases
+    // here through the shared resume primitive.
+    if ticket_command.is_some() {
+        let wake = lock_shared(shared).resume_parked_selects().1;
+        if let Some(wake) = wake {
+            wake.signal();
+        }
+    }
     // Retained gesture terminal: applied once per exact identity across
     // every applied reply, so a terminal whose issuing reply was skipped
     // still lands (see `consume_gesture_settlement`).
@@ -13035,6 +13049,117 @@ mod tests {
             lock_shared(&shared).select_claim_pending,
             "ack re-arms the claim hint for the still-pending claim"
         );
+    }
+
+    #[test]
+    fn command_reply_releases_parked_select_observation_reply_does_not() {
+        // Command-only release seam: an observation-only reply (no
+        // ticket command) refreshes a parked descriptor without
+        // releasing it; a legitimately incorporated new command
+        // releases surviving parked work through the shared resume
+        // primitive after refresh/ack.
+        let shared = focus_shared();
+        let mut session = focus_session();
+        let mut retained = RetainedCore::default();
+        let focus_queue = Arc::new(Mutex::new(Vec::new()));
+        let mut claim = crate::runtime_types::ClaimedSelect::tap(
+            crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 2 },
+        );
+        claim.operation_id = Some("op-1".to_owned());
+        claim.select_target_output = Some(output().0.clone());
+        claim.select_target_workspace = Some("ws".to_owned());
+        {
+            let mut guard = lock_shared(&shared);
+            guard.select_actuator.install_authorized(
+                output(),
+                "op-1".to_owned(),
+                "ws".to_owned(),
+                Some(1),
+                0,
+                None,
+            );
+            let permit = guard
+                .select_actuator
+                .issue_permit_for(&claim)
+                .expect("prepared permit");
+            assert!(guard.select_actuator.park_claim(claim, &permit));
+        }
+        let mut reply = empty_reply();
+        reply
+            .transfers
+            .push(tiler_core::world_report::TransferTargetV4 {
+                operation_id: "op-1".to_owned(),
+                kind: tiler_core::world_report::TransferKind::View,
+                target_output: output(),
+                target_workspace: "ws".to_owned(),
+                follow: false,
+                held: false,
+                command_seq: Some(1),
+                parent: None,
+                detached_destination: None,
+            });
+        consume_world_reply(
+            &mut session,
+            &mut retained,
+            &shared,
+            &focus_queue,
+            16,
+            &reply,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            "select",
+            "accepted",
+            0,
+            0,
+            0,
+            0,
+        );
+        {
+            let guard = lock_shared(&shared);
+            assert!(
+                guard.select_actuator.has_parked(),
+                "observation-only reply never releases parked work"
+            );
+            assert!(guard.select_pending.is_empty());
+        }
+        let command = crate::world_command_map::select_command(
+            &crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 1 },
+            Some(output()),
+        )
+        .expect("numbered select maps to a command");
+        consume_world_reply(
+            &mut session,
+            &mut retained,
+            &shared,
+            &focus_queue,
+            16,
+            &reply,
+            &[],
+            &[],
+            None,
+            Some(&command),
+            Some(1),
+            "select",
+            "accepted",
+            0,
+            0,
+            0,
+            0,
+        );
+        let guard = lock_shared(&shared);
+        assert!(
+            !guard.select_actuator.has_parked(),
+            "incorporated command releases the parked descriptor"
+        );
+        let ops: Vec<Option<String>> = guard
+            .select_pending
+            .iter()
+            .map(|claim| claim.operation_id.clone())
+            .collect();
+        assert_eq!(ops, vec![Some("op-1".to_owned())]);
     }
 
     // -- Close-focus dispatch (production consume/spend/outbox + mock slot) --

@@ -940,6 +940,18 @@ mod native {
         }
     }
 
+    fn warn_select_scope(separate: Option<bool>) {
+        match separate {
+            Some(true) => {}
+            Some(false) => eprintln!(
+                "tiler-macos: Displays have separate Spaces is off; per-display and fullscreen Space switching are unavailable"
+            ),
+            None => eprintln!(
+                "tiler-macos: could not read Displays have separate Spaces; per-display and fullscreen Space switching are unavailable"
+            ),
+        }
+    }
+
     /// Idle wait for gate-held iterations (locked/unknown session,
     /// loginwindow foreground, unreadable foreground): park in the host
     /// runloop until a publisher signals past the top-of-loop `seen` or
@@ -1079,6 +1091,7 @@ mod native {
     fn report_select_completion(
         handle: &crate::runtime::RuntimeHandle,
         completion: &crate::select_owner::SelectCompletion,
+        parked: bool,
     ) -> bool {
         let (Some(operation_id), Some(permit)) = (
             completion.operation_id.as_deref(),
@@ -1087,13 +1100,13 @@ mod native {
             return false;
         };
         let issued = permit.was_issued();
-        if !issued && (completion.superseded || !permit.authorized()) {
+        if !parked && !issued && (completion.superseded || !permit.authorized()) {
             handle.abandon_select_completion(permit);
             return false;
         }
         let (setter, pre, post, baseline, post_member, creation, attempt_ms) =
             match completion.result.as_ref() {
-                Ok(success) if issued => (
+                Ok(success) => (
                     success.setter,
                     success.pre,
                     success.post,
@@ -1102,10 +1115,6 @@ mod native {
                     success.creation.as_deref(),
                     success.attempt_ms,
                 ),
-                Ok(_) => {
-                    handle.retire_select_no_call(permit);
-                    return true;
-                }
                 Err(failure) => (
                     failure.setter,
                     failure.pre,
@@ -1133,44 +1142,36 @@ mod native {
                 );
             }
         }
-        let output = completion.target_output.as_ref();
-        if issued {
-            let output = output.expect("issued select has a bound output");
-            let workspace = completion
-                .target_workspace
-                .as_ref()
-                .expect("issued select has a bound workspace");
-            use crate::runtime_types::SelectPhysical;
-            let to_view = |physical: SelectPhysical| {
-                (completion.detached_view || matches!(physical, SelectPhysical::Desktop(_)))
-                    .then(|| physical.to_view(output))
-            };
-            handle.stage_terminal_view_attempt(tiler_core::world_report::ViewAttempt {
-                operation_id: operation_id.to_owned(),
-                target_output: output.clone(),
-                target_workspace: workspace.clone(),
-                disposition: setter,
-                pre: pre.and_then(to_view),
-                post: post.and_then(to_view),
-                baseline: baseline.and_then(to_view),
-                post_member: post_member.filter(|_| completion.detached_view).cloned(),
-                attempt_ms,
-            });
-        } else {
-            handle.report_select_attempt(
-                operation_id,
-                output.map(|output| output.0.as_str()),
-                setter,
-                pre,
-                post,
-                baseline,
-                None,
-                // Correlated unissued refusal (genuine or zero-post,
-                // readable-pre included): terminal admission + gate.
-                // Other unissued dispositions keep ordinary feedback.
-                setter == tiler_core::world_report::FrameSetter::Refused,
-            );
+        if !completion.view_called {
+            if !parked {
+                handle.retire_select_no_call(permit);
+            }
+            return creation.is_some() || completion.result.is_ok();
         }
+        let output = completion
+            .target_output
+            .as_ref()
+            .expect("called select has a bound output");
+        let workspace = completion
+            .target_workspace
+            .as_ref()
+            .expect("called select has a bound workspace");
+        use crate::runtime_types::SelectPhysical;
+        let to_view = |physical: SelectPhysical| {
+            (completion.detached_view || matches!(physical, SelectPhysical::Desktop(_)))
+                .then(|| physical.to_view(output))
+        };
+        handle.stage_terminal_view_attempt(tiler_core::world_report::ViewAttempt {
+            operation_id: operation_id.to_owned(),
+            target_output: output.clone(),
+            target_workspace: workspace.clone(),
+            disposition: setter,
+            pre: pre.and_then(to_view),
+            post: post.and_then(to_view),
+            baseline: baseline.and_then(to_view),
+            post_member: post_member.filter(|_| completion.detached_view).cloned(),
+            attempt_ms,
+        });
         true
     }
 
@@ -1202,7 +1203,7 @@ mod native {
         reaped: bool,
     ) {
         adopt_select_completion(handle, trailing_lifecycle, &completion);
-        report_select_completion(handle, &completion);
+        report_select_completion(handle, &completion, false);
         match completion.result.as_ref() {
             Ok(success) => {
                 eprintln!(
@@ -3648,11 +3649,9 @@ mod native {
         // instead of waiting for the 250 ms tick. Same keep-on-skip rule:
         // a body skipped at the lock/secure gates keeps the wakeup.
         let mut effects_pending = false;
-        // A pending-discard this pass staged bare terminal refusal
-        // receipt(s): consumed at the post-terminal early-body site
-        // below (one-shot, reset on consumption; gate-held passes that
-        // `continue` before that site carry it to the first full pass).
-        let mut discard_terminal = false;
+        let mut secure_was_active = false;
+        let mut frontmost_was_unreadable = false;
+        let mut topology_was_unreadable = false;
         // Published-claim wake stashed the same way: the engine stored an
         // actionable claim off-main, and the next flag take notices via the
         // shared slot flag instead of waiting for the 250 ms tick. Same
@@ -3700,6 +3699,7 @@ mod native {
         let topology_read_started = crate::runtime_types::next_causal_stamp();
         match snapshot_live() {
             Ok((snapshot, ns)) => {
+                warn_select_scope(snapshot.separate_spaces);
                 log_topology_visible_frames(&ns);
                 refresh_snapshot_context(&mut poll, &topology_store, &snapshot, &|sid| {
                     crate::ffi::sls_space_type(sid).ok()
@@ -3788,6 +3788,15 @@ mod native {
             // to the tap owner. Pass the current combined hold, not the
             // orderless set of notification kinds in the coalesced turn.
             let host_turn = controller_state.take_host_gate();
+            if controller_state.take_select_session_boundary() {
+                // The hold may already have cleared if two notifications
+                // coalesced. Old work must still be discarded before any
+                // main-thread dispatch can service it.
+                handle.discard_select_pending();
+                select_controller.cancel();
+                indicator.discard_clicks();
+                claim_pending = false;
+            }
             if host_turn && let Some(tap_session) = &tap_session {
                 tap_session.publish(controller_state.session_hint());
             }
@@ -4039,7 +4048,7 @@ mod native {
                     // pending select without replay and cancel an inflight
                     // Dock-swipe select (its terminal completion settles
                     // honestly on a later tick; never replayed).
-                    discard_terminal |= handle.discard_select_pending();
+                    handle.discard_select_pending();
                     select_controller.cancel();
                     // A locked session never indicates either: remove the
                     // item and drop queued clicks (unlock refreshes below).
@@ -4088,7 +4097,7 @@ mod native {
                     lock_stops += 1;
                     // Lock-screen foreground: same refusal as a locked
                     // session (no switch under the lock screen, no replay).
-                    discard_terminal |= handle.discard_select_pending();
+                    handle.discard_select_pending();
                     select_controller.cancel();
                     // Same indicator teardown (this branch skips the tick
                     // below).
@@ -4123,17 +4132,24 @@ mod native {
                     continue;
                 }
                 None => {
+                    frontmost_was_unreadable = true;
                     cadence_guard.park();
                     park_held(&main_wake, seen, &select_main);
                     continue;
                 }
                 Some(_) => {}
             }
-            if matches!(crate::ffi::secure_input_known(), Some(true)) {
+            let frontmost_recovered = std::mem::take(&mut frontmost_was_unreadable);
+            // macOS offers no Secure Input transition notification. Detect
+            // the falling edge on existing host/discovery turns; parking a
+            // select does not arm a timer.
+            let secure_active = crate::ffi::secure_input_known().unwrap_or(secure_was_active);
+            let secure_cleared =
+                std::mem::replace(&mut secure_was_active, secure_active) && !secure_active;
+            if secure_active {
                 secure_active_seen += 1;
-                // Secure Input capture never dispatches a switch (the tap
-                // gate already released interception; this is the backstop).
-                discard_terminal |= handle.discard_select_pending();
+                // Leave unissued selects queued while capture is active.
+                handle.discard_select_pending_sends();
                 select_controller.cancel();
                 // Same for indicator clicks queued under capture.
                 indicator.discard_clicks();
@@ -4157,14 +4173,23 @@ mod native {
             }
             let topology_read_started_ms = crate::input_eligibility::now_ms();
             let topology_read_started = crate::runtime_types::next_causal_stamp();
-            match snapshot_live() {
+            let (topology_readable, topology_changed) = match snapshot_live() {
                 Ok((snapshot, ns)) => {
+                    let mode_changed = last_snapshot.as_ref().is_none_or(|previous| {
+                        previous.separate_spaces != snapshot.separate_spaces
+                    });
                     if display_publish_due(
-                        display_notified || settled_display_refresh,
+                        display_notified || settled_display_refresh || mode_changed,
                         handle.has_display_inputs(),
                     ) {
                         handle.publish_display_inputs(&snapshot);
                     }
+                    if mode_changed {
+                        warn_select_scope(snapshot.separate_spaces);
+                    }
+                    let topology_changed = last_snapshot
+                        .as_ref()
+                        .is_none_or(|previous| previous.revision != snapshot.revision);
                     last_snapshot = Some(snapshot.clone());
                     // Trailing bookkeeping reads the row before the move below.
                     let trailing_row =
@@ -4320,26 +4345,25 @@ mod native {
                             }
                         }
                     }
+                    (true, topology_changed)
                 }
                 Err(_) => {
                     handle.invalidate_topology();
                     topology_store.invalidate_context();
                     poll = TopologyPoll::new();
                     topology_failures += 1;
-                    // Stale topology never dispatches: drop any pending
-                    // select instead of switching under unreadable rows and
-                    // cancel an inflight select (its drift legs refuse
-                    // without replay; the terminal completion settles
-                    // honestly on a later tick).
-                    discard_terminal |= handle.discard_select_pending();
+                    // Do not dispatch against the last good snapshot. A
+                    // subsequent readable snapshot can reconsider the queue.
+                    handle.discard_select_pending_sends();
                     select_controller.cancel();
-                    // Stale topology never indicates either: remove the
-                    // item and drop queued clicks (a good snapshot
-                    // refreshes from scratch below).
                     indicator.teardown();
                     indicator.discard_clicks();
+                    (false, false)
                 }
-            }
+            };
+            let topology_recovered =
+                std::mem::replace(&mut topology_was_unreadable, !topology_readable)
+                    && topology_readable;
 
             // Focus evidence: workspace frontmost only (plain IDs). The main
             // thread performs no AX reads under any cadence - a hung app
@@ -4375,15 +4399,10 @@ mod native {
             // select for stays). Both lanes refuse unless exactly one native
             // display row exists (no first-display guessing), refuse bound
             // claims whose ordinal no longer names their SID or whose
-            // revision drifted, recheck session/Secure Input/lock-screen
-            // immediately pre-dispatch (the native legs re-gate
-            // session/trust at every leg boundary; no atomicity past the
-            // recheck is promised). Verified follow arrival advances
-            // the per-display previous history (stays never note history);
-            // every refusal (gates, unarmed, display count, subject,
-            // target, holder, drift, stale binding, no effect) clears
-            // without replay and advances nothing. A claim still held at
-            // shutdown is dropped, never dispatched.
+            // revision drifted, and recheck session/Secure Input/lock-screen
+            // before every effect. Unissued selects blocked by a host guard
+            // stay parked until a fresh host turn; an issued effect is never
+            // replayed. A claim still held at shutdown never dispatches.
             //
             // Live-send completion poll (nonblocking): reconcile at most
             // one settled effect per tick before draining new claims. The
@@ -4502,14 +4521,16 @@ mod native {
                 let action = claim
                     .as_ref()
                     .and_then(|claim| crate::workspace_input::workspace_action_id(&claim.action));
-                let deferred = completion.superseded
-                    && completion
-                        .issue_permit
-                        .as_ref()
-                        .is_some_and(|permit| handle.release_select_slot_sealed(permit));
-                let retry =
-                    deferred && claim.is_some_and(|claim| handle.requeue_select_claim(claim));
-                let staged = !deferred && report_select_completion(&handle, &completion);
+                let mut retry = false;
+                let mut parked = false;
+                if let (Some(claim), Some(permit)) = (claim, completion.issue_permit.as_ref()) {
+                    if completion.superseded && handle.release_select_slot_sealed(permit) {
+                        retry = handle.requeue_select_claim(claim);
+                    } else if completion.result.is_err() && !completion.view_called {
+                        parked = handle.park_select_claim(claim, permit);
+                    }
+                }
+                let staged = !retry && report_select_completion(&handle, &completion, parked);
                 had_terminal |= staged;
                 if terminal_settlement_requests_reread(staged) || retry {
                     handle.request_owner_reread();
@@ -4565,7 +4586,9 @@ mod native {
                         );
                         // Refused arrival proves nothing: the deferred focus
                         // intent (if any) must never fire.
-                        handle.drop_selection_focus(completion.operation_id.as_deref());
+                        if !parked {
+                            handle.drop_selection_focus(completion.operation_id.as_deref());
+                        }
                     }
                 }
             }
@@ -4576,32 +4599,38 @@ mod native {
             // re-arm exactly one early body (`post-terminal-reread`) so the
             // post-settlement native topology re-read, the pending creation
             // receipt observe, and the reread-bump propagation above never
-            // wait out the 250 ms cadence. The re-armed body consumes the
-            // one-shot (no new terminal clears it again) - bounded, never
-            // a periodic timer. Proof-less trailing refusals never
-            // actuated, so they neither bump nor re-arm; submit-time
-            // refusals and pending-discards stage bare refusal receipts
-            // through the authoritative terminal admission and DO bump
-            // plus re-arm here (below for submit-fail), so the fresh
-            // coherent echo that settles them never waits out the cadence.
-            effects_pending = post_terminal_early_body_due(had_terminal || discard_terminal);
-            discard_terminal = false;
+            // wait out the cadence. The one-shot is for actual feedback,
+            // not for reconsidering an unissued select.
+            effects_pending = post_terminal_early_body_due(had_terminal);
+            let select_guards_open = !secure_active && topology_readable;
+            if !select_guards_open {
+                handle.note_select_guard_closed(now);
+            }
+            if select_guards_open
+                && (display_notified
+                    || settled_display_refresh
+                    || topology_changed
+                    || topology_recovered
+                    || frontmost_recovered
+                    || secure_cleared)
+            {
+                handle.resume_parked_selects();
+            }
             // The stashed claim wake is spent at this drain site: the slot
             // itself is the truth below, so a claim stored between the
             // pre-gate take and this site still drains here. A busy-deferred
-            // claim relies on the settle wake (or the 250 ms backstop), never
-            // a retained stash loop; lock/secure skips above keep the stash
-            // (same as the display stash) because they never reach this site.
+            // claim relies on the settle wake; an unissued guard block
+            // waits for a host change, not a retained wake hint.
             claim_pending = false;
             // Explicit cross-lane exclusion: the send owner and the select
             // owner never actuate concurrently. While either lane is
             // inflight the pending claim waits for a later tick (the slot
             // stays pending - never claimed, never dropped here).
             let effects_busy = select_controller.is_busy() || send_controller.is_busy();
-            if effects_busy {
-                // A send or select effect is inflight: leave the pending
-                // claim for a later tick (never claimed, never dropped).
-            } else if let Some(claim) = handle.claim_select_for_drain() {
+            if !effects_busy
+                && select_guards_open
+                && let Some(claim) = handle.claim_select_for_drain()
+            {
                 let id = crate::workspace_input::workspace_action_id(&claim.action)
                     .unwrap_or("unknown-select");
                 // The operation identity rides out of the claim before the
@@ -4750,9 +4779,8 @@ mod native {
                                 // Submit-time refusals never actuated (no
                                 // post performed): stage `Refused` with no
                                 // reads so the transfer holds without
-                                // actuation — never a verdict. The follow
-                                // view (if the reply published one) stages
-                                // under the claim's own bound identity.
+                                // actuation — never a verdict. No selector
+                                // ran, so there is no follow-view receipt.
                                 handle.report_send_outcome(
                                     operation_id,
                                     claim.select_target_output.as_deref(),
@@ -4762,7 +4790,7 @@ mod native {
                                     None,
                                     None,
                                     claim.select_baseline,
-                                    claim.send_follow_view_operation.as_deref(),
+                                    None,
                                 );
                             }
                         }
@@ -4968,30 +4996,9 @@ mod native {
                             select_inflight_claim = Some(claim);
                         }
                         Err(reason) => {
-                            if let Some((permit, operation_id)) =
-                                permit.as_ref().zip(operation_id.as_deref())
-                                && permit.authorized()
+                            if let Some(permit) = permit.as_ref()
+                                && !handle.park_select_claim(claim, permit)
                             {
-                                // A genuine latest submit-time refusal has
-                                // no physical reads or native effect. The
-                                // bare receipt rides the authoritative
-                                // terminal admission (never dropped by a
-                                // full data lane); the reread bump plus
-                                // one-shot early body below pair it with
-                                // the fresh coherent echo that settles it.
-                                handle.report_select_attempt(
-                                    operation_id,
-                                    claim.select_target_output.as_deref(),
-                                    tiler_core::world_report::FrameSetter::Refused,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    true,
-                                );
-                                handle.request_owner_reread();
-                                effects_pending = post_terminal_early_body_due(true);
-                            } else if let Some(permit) = permit.as_ref() {
                                 handle.abandon_select_completion(permit);
                             }
                             eprintln!(
@@ -6009,6 +6016,94 @@ mod native {
                 ax_factory: Arc::new(StubAx),
                 cursor_gate: Arc::new(crate::cursor_observer::CoreCursorGate::default()),
             }
+        }
+
+        #[test]
+        fn only_a_called_selector_stages_a_view_receipt() {
+            use crate::runtime::{RuntimeHandle, lock_shared};
+            use crate::runtime_types::{ClaimedSelect, InputSemanticAction, SelectPhysical};
+            use tiler_core::directional::OutputId;
+            use tiler_core::world_report::FrameSetter;
+
+            fn completion(
+                handle: &RuntimeHandle,
+                view_called: bool,
+            ) -> crate::select_owner::SelectCompletion {
+                let mut claim =
+                    ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+                claim.operation_id = Some("op-1".to_owned());
+                claim.select_target_output = Some("display".to_owned());
+                lock_shared(&handle.shared)
+                    .select_actuator
+                    .authorize_for_test("display", "op-1");
+                let permit = handle
+                    .select_issue_permit(&claim)
+                    .expect("authorized claim");
+                // The create press can spend the permit before a later
+                // guard blocks the selector itself.
+                assert!(permit.mark_issued());
+                crate::select_owner::SelectCompletion {
+                    operation_id: claim.operation_id,
+                    target_output: Some(OutputId("display".to_owned())),
+                    target_workspace: Some("2".to_owned()),
+                    result: Err(crate::workspace_select::SelectFailure {
+                        reason: "selection refused".to_owned(),
+                        setter: FrameSetter::Refused,
+                        pre: Some(SelectPhysical::Desktop(1)),
+                        post: Some(SelectPhysical::Desktop(1)),
+                        baseline: Some(SelectPhysical::Desktop(1)),
+                        creation: None,
+                        attempt_ms: 1,
+                        superseded: false,
+                    }),
+                    proof: None,
+                    base: Instant::now(),
+                    superseded: false,
+                    issue_permit: Some(permit),
+                    detached_view: false,
+                    view_called,
+                }
+            }
+
+            let handle = test_handle();
+            let no_call = completion(&handle, false);
+            assert!(!report_select_completion(&handle, &no_call, false));
+            assert!(
+                lock_shared(&handle.shared)
+                    .select_actuator
+                    .terminal_view_receipt()
+                    .is_none()
+            );
+            assert!(
+                handle
+                    .inbox
+                    .try_send_data(crate::runtime_thread::EngineJob::Observation {
+                        pid: 9,
+                        generation: 1,
+                        seq: 1,
+                        windows: Vec::new(),
+                        focused_wid: None,
+                    })
+            );
+            assert!(matches!(
+                handle.inbox.recv(&AtomicBool::new(false)),
+                Some(crate::runtime_thread::EngineJob::Observation { pid: 9, .. })
+            ));
+
+            let called = completion(&handle, true);
+            handle.discard_select_pending();
+            assert!(report_select_completion(&handle, &called, false));
+            let shared = lock_shared(&handle.shared);
+            let row = shared
+                .select_actuator
+                .terminal_view_receipt()
+                .expect("called refusal owed through the session hold");
+            assert_eq!(row.operation_id, "op-1");
+            assert_eq!(row.disposition, FrameSetter::Refused);
+            assert_eq!(
+                row.post,
+                Some(SelectPhysical::Desktop(1).to_view(&row.target_output))
+            );
         }
 
         /// One active main-loop iteration without parking (the live loop's

@@ -2024,6 +2024,7 @@ pub(crate) mod live {
         }
         super::spend_leg(budget, cleanup, "goto-press")?;
         action_gates()?;
+        crate::select_main_context::job_mark_view_called();
         crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS).map_err(|code| {
             McError::Dispatch(format!(
                 "goto press refused: {}",
@@ -2282,6 +2283,11 @@ pub(crate) mod live {
                         "MC goto press superseded before dispatch; no press sent".to_owned(),
                     ));
                 }
+                // The selector press itself: record actuation at the
+                // invocation (a press error below stays an uncertain
+                // called outcome, never a no-call). The permit mark
+                // above and any earlier toggle/Add press never set this.
+                crate::select_main_context::job_mark_view_called();
                 let pressed = crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS);
                 crate::mc_presentation_trace::press_result(
                     trace.as_ref(),

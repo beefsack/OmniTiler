@@ -12252,6 +12252,20 @@ mod macos {
                     .mark(crate::controller_notifications::ControllerNotificationKind::ScreenUnlocked);
             }
 
+            #[unsafe(method(workspaceWillSleep:))]
+            fn workspace_will_sleep(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::WillSleep);
+            }
+
+            #[unsafe(method(workspaceDidWake:))]
+            fn workspace_did_wake(&self, _notif: &objc2_foundation::NSNotification) {
+                self.ivars()
+                    .state
+                    .mark(crate::controller_notifications::ControllerNotificationKind::DidWake);
+            }
+
             #[unsafe(method(applicationDidActivate:))]
             fn application_did_activate(&self, _notif: &objc2_foundation::NSNotification) {
                 self.ivars()
@@ -12334,9 +12348,9 @@ mod macos {
             use objc2_app_kit::{
                 NSWorkspaceDidActivateApplicationNotification,
                 NSWorkspaceDidLaunchApplicationNotification,
-                NSWorkspaceDidTerminateApplicationNotification,
+                NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidWakeNotification,
                 NSWorkspaceSessionDidBecomeActiveNotification,
-                NSWorkspaceSessionDidResignActiveNotification,
+                NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
             };
             let workspace = NSWorkspace::sharedWorkspace();
             let center = workspace.notificationCenter();
@@ -12350,6 +12364,18 @@ mod macos {
                 &observer,
                 sel!(sessionDidResignActive:),
                 Some(NSWorkspaceSessionDidResignActiveNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(workspaceWillSleep:),
+                Some(NSWorkspaceWillSleepNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                &observer,
+                sel!(workspaceDidWake:),
+                Some(NSWorkspaceDidWakeNotification),
                 None,
             );
             center.addObserver_selector_name_object(
@@ -12400,9 +12426,10 @@ mod macos {
     }
 
     /// Install the controller-notification observer on the calling (main)
-    /// thread: workspace session active/resign, foreground activation, and
-    /// app launch/terminate on the workspace center, plus distributed
-    /// screen lock/unlock. Returns the main-thread guard plus the
+    /// thread: workspace session active/resign, system will-sleep/
+    /// did-wake, foreground activation, and app launch/terminate on the
+    /// workspace center, plus distributed screen lock/unlock. Returns
+    /// the main-thread guard plus the
     /// shareable sticky state whose marks poke `main_wake`. Any other
     /// thread fails closed before touching notification state (callers
     /// subscribe before their first session read).

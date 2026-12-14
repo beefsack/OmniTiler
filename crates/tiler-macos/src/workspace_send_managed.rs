@@ -708,6 +708,14 @@ pub(crate) struct SendEffect {
     /// for it, staging one dedicated no-call member receipt for `Observed`
     /// and nothing for `Unknown`.
     pub display_refusal: Option<PreCallDisplayRefusal>,
+    /// Whether the follow destination selector actually actuated during
+    /// this effect: the drag Desktop-N chord was submitted to HID after
+    /// its final guards, or the bridged destination select posted/pressed
+    /// through the shared selector marker. Proven pre-actuation
+    /// refusals carry `false`. A bridged move that dispatched but never
+    /// reached the selector also carries `false` (member evidence
+    /// stands; no follow view row may be staged from it).
+    pub view_called: bool,
 }
 
 /// Proven-refusal terminal for [`execute_managed_send`]: logs the single
@@ -735,6 +743,7 @@ fn refuse_proven(
         leg: None,
         setter: FrameSetter::Refused,
         display_refusal: None,
+        view_called: false,
     }
 }
 
@@ -939,6 +948,10 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
     let mut adapter = ProvingWithChords::with_chord(backend, target, handoff, (keycode, flags));
     let mut notes = Vec::new();
     crate::stage_timing::set_send_kind("send-drag");
+    // Scope the shared selector marker to this drag leg: only the live
+    // chord submission (after its final guards) sets it — mouse posts
+    // and pre-submission guard failures never do.
+    crate::select_main_context::job_reset_view_called();
     match crate::space_drag_transfer::run_drag_leg(&mut adapter, goal, goal, "send", &mut notes) {
         Ok(leg) => SendEffect {
             outcome: SendEffectOutcome::Applied,
@@ -947,6 +960,7 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
             // by the leg readback, never by this setter alone.
             setter: FrameSetter::Accepted,
             display_refusal: None,
+            view_called: crate::select_main_context::job_view_called(),
         },
         Err(LegError::Refused { stage, reason }) if stage != "readback" => {
             // A stop or proof refusal after the chord started is uncertain:
@@ -972,6 +986,11 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
                 leg: None,
                 setter,
                 display_refusal: None,
+                // Only an actual chord HID submission proves the view
+                // switch ran; a mouse-only post failure (post_failed
+                // with no chord) actuated the member write attempt but
+                // never the selector.
+                view_called: crate::select_main_context::job_view_called(),
             }
         }
         Err(other) => {
@@ -1010,6 +1029,10 @@ pub(crate) fn execute_managed_send<B: ManagedSendBackend>(
                 leg: None,
                 setter,
                 display_refusal: None,
+                // The marker, not the member post_failed flag, proves
+                // the chord submission: mouse-only or guard failures
+                // stay uncalled even when the member outcome holds.
+                view_called: crate::select_main_context::job_view_called(),
             }
         }
     }
@@ -1102,6 +1125,9 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 leg: None,
                 setter: FrameSetter::Threw,
                 display_refusal: None,
+                // The move dispatch errored touched, but the destination
+                // selector was never entered.
+                view_called: false,
             };
         }
         return refuse_proven(
@@ -1132,12 +1158,21 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             leg: None,
             // The bridged dispatch already fired: the native write
             // reported success, so the setter stays `Accepted` even
-            // though arrival is unproven.
+            // though arrival is unproven. The destination selector was
+            // withheld, so the follow view was never called.
             setter: FrameSetter::Accepted,
             display_refusal: None,
+            view_called: false,
         };
     }
-    if let Err(detail) = backend.select_destination(goal, handoff.cancel_flag()) {
+    // Scope the shared selector-actuation marker to the destination
+    // select alone: live posts/presses inside it set the record, while
+    // its pre-selector fences (gates, anchor, front touch) leave it
+    // clear — exactly the called proof for every outcome below.
+    crate::select_main_context::job_reset_view_called();
+    let select_result = backend.select_destination(goal, handoff.cancel_flag());
+    let view_called = crate::select_main_context::job_view_called();
+    if let Err(detail) = select_result {
         let reason =
             format!("bridged select unproven ({detail}; dispatch already executed; no replay)");
         log_effect_refusal(
@@ -1156,6 +1191,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             // though arrival is unproven.
             setter: FrameSetter::Accepted,
             display_refusal: None,
+            view_called,
         };
     }
     // Settle the async completion: one immediate exact readback, then the
@@ -1188,6 +1224,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
                 display_refusal: None,
+                view_called,
             };
         }
         match (backend.read_membership(), backend.read_current()) {
@@ -1221,6 +1258,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
                 display_refusal: None,
+                view_called,
             };
         }
         if crate::stage_timing::enabled() {
@@ -1255,6 +1293,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
                 display_refusal: None,
+                view_called,
             };
         }
     };
@@ -1276,6 +1315,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
             // though arrival is unproven.
             setter: FrameSetter::Accepted,
             display_refusal: None,
+            view_called,
         };
     }
     match backend.read_focused() {
@@ -1298,6 +1338,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
                 // though arrival is unproven.
                 setter: FrameSetter::Accepted,
                 display_refusal: None,
+                view_called,
             };
         }
     }
@@ -1314,6 +1355,7 @@ pub(crate) fn execute_bridged_follow<B: ManagedSendBackend>(
         // alone.
         setter: FrameSetter::Accepted,
         display_refusal: None,
+        view_called,
     }
 }
 
@@ -1408,6 +1450,7 @@ pub(crate) fn execute_managed_send_stay<B: ManagedSendBackend>(
     // `Accepted` setter): every return-leg failure below holds with that
     // same setter, since the member write already reported success.
     let forward_setter = forward_effect.setter;
+    let forward_view_called = forward_effect.view_called;
     let leg = forward_effect.leg;
     let forward = match leg {
         Some(leg) => leg,
@@ -1622,6 +1665,7 @@ pub(crate) fn execute_managed_send_stay<B: ManagedSendBackend>(
         }),
         setter: forward_setter,
         display_refusal: None,
+        view_called: forward_view_called,
     }
 }
 
@@ -1653,6 +1697,8 @@ fn hold_stay_return(
         leg: None,
         setter,
         display_refusal: None,
+        // Only reached after an Applied forward whose selector actuated.
+        view_called: true,
     }
 }
 
@@ -1680,7 +1726,7 @@ pub(crate) fn completion_for(
     trailing: Option<TrailingCompletionProof>,
 ) -> SendCompletion {
     completion_for_with_reads(
-        target, setter, outcome, None, trailing, None, None, None, None,
+        target, setter, outcome, None, trailing, None, None, None, None, false,
     )
 }
 
@@ -1688,7 +1734,7 @@ pub(crate) fn completion_for(
 /// [`SendCompletion`] fields). Pure constructor; the threaded owner below
 /// captures the reads around [`execute_managed_send`] and forwards them
 /// here so the main thread stages raw attempt evidence without inventing
-/// verdicts. Nine explicit legs stay readable at the two call sites; no
+/// verdicts. Ten explicit legs stay readable at the two call sites; no
 /// bundling struct is introduced for the single owner lane.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_for_with_reads(
@@ -1701,6 +1747,7 @@ pub(crate) fn completion_for_with_reads(
     post_member: Option<u64>,
     pre_view: Option<u64>,
     post_view: Option<u64>,
+    view_called: bool,
 ) -> SendCompletion {
     SendCompletion {
         operation_id: target.operation_id().to_owned(),
@@ -1710,6 +1757,7 @@ pub(crate) fn completion_for_with_reads(
         setter,
         outcome,
         display_refusal,
+        view_called,
         trailing,
         pre_member,
         post_member,
@@ -1863,6 +1911,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                 leg: None,
                 setter: FrameSetter::Refused,
                 display_refusal: None,
+                view_called: false,
             },
             None,
             None,
@@ -1898,6 +1947,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                     leg: None,
                     setter,
                     display_refusal: None,
+                    view_called: false,
                 },
                 None,
                 None,
@@ -1922,6 +1972,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
         },
         expected_sid: None,
         ui_generation: 0,
+        select_guarded_since: None,
         topology_revision: None,
         send_subject: Some(request.window.clone()),
         send_generation: Some(request.app_generation),
@@ -1963,6 +2014,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                     leg: None,
                     setter: FrameSetter::Refused,
                     display_refusal: None,
+                    view_called: false,
                 },
                 None,
                 proof(),
@@ -1985,6 +2037,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
                 leg: None,
                 setter: FrameSetter::Refused,
                 display_refusal: None,
+                view_called: false,
             },
             Some(target),
             proof(),
@@ -1998,6 +2051,7 @@ pub(crate) fn execute_trailing_send<B: ManagedSendBackend>(
             leg: None,
             setter: effect.setter,
             display_refusal: effect.display_refusal,
+            view_called: effect.view_called,
         },
         Some(target),
         proof(),
@@ -2156,6 +2210,7 @@ impl ManagedSendThread {
                                     post_member,
                                     pre_view,
                                     post_view,
+                                    effect.view_called,
                                 ));
                             }
                             SendRequest::Trailing(request) => {
@@ -2203,6 +2258,7 @@ impl ManagedSendThread {
                                         post_member,
                                         pre_view,
                                         post_view,
+                                        effect.view_called,
                                     ),
                                     None => SendCompletion {
                                         operation_id: request.operation_id.clone(),
@@ -2215,6 +2271,7 @@ impl ManagedSendThread {
                                         setter: effect.setter,
                                         outcome: effect.outcome,
                                         display_refusal: effect.display_refusal,
+                                        view_called: effect.view_called,
                                         trailing: proof,
                                         pre_member: None,
                                         post_member: None,

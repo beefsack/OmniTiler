@@ -2043,6 +2043,7 @@ fn stay_claim_pins_follow_intent_and_refuses_unpinnable_focus() {
             action: InputSemanticAction::WorkspaceSend { index: 2, follow },
             expected_sid: Some(3),
             ui_generation: 0,
+            select_guarded_since: None,
             topology_revision: Some(9),
             send_subject: Some("4242_7".to_owned()),
             send_generation: Some(1),

@@ -32,6 +32,17 @@ thread_local! {
     static OWNER: RefCell<Option<OwnerContext>> = const { RefCell::new(None) };
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static CLEANUP: Cell<bool> = const { Cell::new(false) };
+    /// Whether the native workspace selector (gesture post, chord, or
+    /// Mission Control AX press) actually ran on this thread during the job
+    /// scope. Deliberately separate from the issue permit: a trailing
+    /// creation press or a Mission Control toggle can spend the permit
+    /// (`was_issued`) with no selector actuation at all, so `was_issued`
+    /// must never be read as "the selector ran". Set only at the actual
+    /// selector post/press points (never Add, never toggle); reset at
+    /// every job-scope entry and by the managed-send owner around its
+    /// bridged destination select, whose thread runs outside
+    /// [`during_job`].
+    static VIEW_CALLED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn during_job<T>(
@@ -45,8 +56,10 @@ pub(crate) fn during_job<T>(
     impl Drop for Reset {
         fn drop(&mut self) {
             OWNER.with(|owner| *owner.borrow_mut() = None);
+            VIEW_CALLED.with(|called| called.set(false));
         }
     }
+    VIEW_CALLED.with(|called| called.set(false));
     OWNER.with(|owner| {
         debug_assert!(owner.borrow().is_none(), "select jobs are not reentrant");
         *owner.borrow_mut() = Some(OwnerContext {
@@ -171,6 +184,26 @@ pub(crate) fn job_permit_mark_issued() -> bool {
         },
         None => true,
     })
+}
+
+/// Record that the native selector actually ran on this thread.
+/// Call only at the actual post/press point — never at a
+/// creation (Add) press, a Mission Control toggle, or a permit mark.
+pub(crate) fn job_mark_view_called() {
+    VIEW_CALLED.with(|called| called.set(true));
+}
+
+/// Whether the native selector actually actuated during the current
+/// job scope (see [`job_mark_view_called`]). Unscoped threads read the
+/// last value set on their own thread; callers that reuse a bare thread
+/// (the managed-send owner) reset before the effect and read after it.
+pub(crate) fn job_view_called() -> bool {
+    VIEW_CALLED.with(|called| called.get())
+}
+
+/// Clear the thread's selector-actuation record for a fresh job scope.
+pub(crate) fn job_reset_view_called() {
+    VIEW_CALLED.with(|called| called.set(false));
 }
 
 /// Emit the job's one `issue` record after its actual first effect,
@@ -303,6 +336,30 @@ mod tests {
     }
 
     #[test]
+    fn view_called_marker_is_scoped_to_the_job() {
+        let latch = Arc::new(SpaceSelectLatch::detached());
+        let inside = during_job(
+            None,
+            Arc::clone(&latch),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            || {
+                assert!(!job_view_called(), "fresh job starts uncalled");
+                job_mark_view_called();
+                job_view_called()
+            },
+        );
+        assert!(inside, "actual selector actuation marks the job");
+        assert!(!job_view_called(), "job exit clears the record");
+        // A bare-thread reset/read pair (the managed-send owner shape)
+        // scopes the same record without a job context.
+        job_mark_view_called();
+        assert!(job_view_called());
+        job_reset_view_called();
+        assert!(!job_view_called());
+    }
+
+    #[test]
     fn cancelled_owner_can_close_an_issued_toggle_during_shutdown() {
         let wake = ffi::MainWakeSignal::default();
         let channel = SelectMainRequestChannel::new(wake.clone());
@@ -320,7 +377,12 @@ mod tests {
                 None,
                 || {
                     assert!(matches!(launch_toggle(), Err(McError::Blocked(_))));
-                    cleanup(launch_toggle)
+                    let outcome = cleanup(launch_toggle);
+                    assert!(
+                        !job_view_called(),
+                        "a Mission Control toggle spends the permit but never calls the selector"
+                    );
+                    outcome
                 },
             )
         });

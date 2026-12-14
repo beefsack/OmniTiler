@@ -701,6 +701,14 @@ pub struct SendCompletion {
     /// no-call member receipt carrying its typed pinned-source home,
     /// while `Unknown` stages no feedback at all.
     pub display_refusal: Option<PreCallDisplayRefusal>,
+    /// Whether the follow destination selector actually actuated during
+    /// this effect (bridged: a selector post/press inside the destination
+    /// select; drag: the Desktop-N chord fired). A bridged dispatch that
+    /// moved the window but never reached the selector (cancel or refusal
+    /// before the destination select) carries `false` with an `Accepted`
+    /// member setter: the member row stands, but no follow view row may
+    /// be staged from it.
+    pub view_called: bool,
     pub trailing: Option<TrailingCompletionProof>,
     /// Genuine pre-write window homing read around the dispatch (`Some`
     /// only when the owner's membership read named exactly one nonzero
@@ -1698,6 +1706,7 @@ mod tests {
             setter,
             outcome,
             display_refusal: None,
+            view_called: false,
             trailing: None,
             pre_member: None,
             post_member: None,

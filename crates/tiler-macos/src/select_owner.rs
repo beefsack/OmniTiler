@@ -108,6 +108,14 @@ pub struct SelectCompletion {
     /// handling reads `was_issued`/`authorized`/`issue_stamp_us` from
     /// it without a second lookup.
     pub issue_permit: Option<crate::select_actuator::SelectIssuePermit>,
+    /// Whether the native workspace selector actually actuated during
+    /// this job (a gesture post returned events or the pinned-MC AX
+    /// press was invoked). Distinct from `issue_permit.was_issued()`:
+    /// a trailing creation press or a Mission Control toggle spends the
+    /// permit with no selector actuation, so a creation-only or
+    /// pre-dispatch `Refused` completion can carry `was_issued == true`
+    /// with `view_called == false` and must stage no view receipt.
+    pub view_called: bool,
     /// Whether the claim's detached-append capability was enabled at
     /// claim time (from `claim.select_detached_enabled`): the tile
     /// gates the detached ViewAttempt refs/post_member staging on
@@ -684,6 +692,9 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
     );
     backend.bind_membership(job.membership.clone());
     backend.bind_issue_permit(job.issue_permit.clone());
+    // Fresh selector-actuation record for this job (spent creation or
+    // toggle permits from an earlier leg must not leak into it).
+    crate::select_main_context::job_reset_view_called();
     let result = crate::workspace_select::drain_claimed_select_with(
         state,
         &mut backend,
@@ -703,6 +714,7 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         ),
     );
     let superseded = matches!(&result, Err(failure) if failure.superseded);
+    let view_called = crate::select_main_context::job_view_called();
     let completion = SelectCompletion {
         operation_id: job.claim.operation_id.clone(),
         target_output: job
@@ -716,6 +728,7 @@ pub(crate) fn execute_select_job(job: &SelectJob, state: &mut SelectionState) ->
         base: job.submitted_at,
         superseded,
         issue_permit: job.issue_permit.clone(),
+        view_called,
         #[cfg(target_os = "macos")]
         detached_view: job.claim.select_detached_enabled,
     };
@@ -749,6 +762,7 @@ fn cancelled_completion(job: &SelectJob) -> SelectCompletion {
         base: job.submitted_at,
         superseded: false,
         issue_permit: job.issue_permit.clone(),
+        view_called: false,
         #[cfg(target_os = "macos")]
         detached_view: job.claim.select_detached_enabled,
     }

@@ -2834,25 +2834,27 @@ pub(crate) fn run_batch_step(
     if let Some(op) = operation.as_deref() {
         crate::runtime_thread::bind_select_plan(session, ctx, &mut claim, op, ticket.command_seq);
     }
-    // The drain actuates exactly the bound plan and returns its typed
-    // setter plus genuine reads; stage both rows before returning so the
-    // next batch action settles against proven evidence. The batch state
-    // owns spend-once across actions: one desire creates at most once per
-    // batch, and the proof adopts from the same state.
+    // Stage only called selector evidence. An exact-current or guarded
+    // no-call is reflected in the next batch action's observation. The
+    // creation lane remains independent and spends once per desire.
     let op_id = operation.clone().unwrap_or_default();
     let plan_output = claim.select_target_output.clone().map(OutputId);
-    match drain_claimed_select_with(state, backend, claim, gates, trailing_enabled) {
+    crate::select_main_context::job_reset_view_called();
+    let result = drain_claimed_select_with(state, backend, claim, gates, trailing_enabled);
+    let view_called = crate::select_main_context::job_view_called();
+    match result {
         Ok(success) => {
-            session.stage_view_attempt(
-                &op_id,
-                plan_output.as_ref(),
-                success.setter,
-                success.pre,
-                success.post,
-                success.effect.baseline,
-                success.post_member.clone(),
-                false,
-            );
+            if view_called {
+                session.stage_view_attempt(
+                    &op_id,
+                    plan_output.as_ref(),
+                    success.setter,
+                    success.pre,
+                    success.post,
+                    success.effect.baseline,
+                    success.post_member.clone(),
+                );
+            }
             if let Some(report) = success.creation.as_ref() {
                 session.stage_native_creation(
                     &report.operation_id,
@@ -2868,16 +2870,17 @@ pub(crate) fn run_batch_step(
             Ok(success)
         }
         Err(failure) => {
-            session.stage_view_attempt(
-                &op_id,
-                plan_output.as_ref(),
-                failure.setter,
-                failure.pre,
-                failure.post,
-                failure.baseline,
-                None,
-                false,
-            );
+            if view_called {
+                session.stage_view_attempt(
+                    &op_id,
+                    plan_output.as_ref(),
+                    failure.setter,
+                    failure.pre,
+                    failure.post,
+                    failure.baseline,
+                    None,
+                );
+            }
             if let Some(report) = failure.creation.as_ref() {
                 session.stage_native_creation(
                     &report.operation_id,

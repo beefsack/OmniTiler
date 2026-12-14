@@ -4671,13 +4671,13 @@ fn select_claim_release_discard_protocol() {
 }
 
 #[test]
-fn select_drain_and_discard_outcomes_stage_feedback_end_to_end() {
-    // Proven drain/discard outcomes travel the full honest path from the
-    // public handoff to a staged engine row: the drain reports its bound
-    // operation outcome, a discard stages proven refusal for its bound
-    // claim, and both land ring-observable as staged feedback for the
-    // next world report — so the core settles the planner-owned view
-    // target instead of retaining it. No live tap, no Spaces.
+fn select_drain_outcome_stages_feedback_and_discard_stages_nothing() {
+    // Proven drain outcomes travel the full honest path from the
+    // public handoff to a staged engine row: the drain reports its
+    // bound operation outcome and it lands ring-observable as staged
+    // feedback for the next world report. A discard stages nothing:
+    // dropped selects carry no synthetic evidence and simply never
+    // drain. No live tap, no Spaces.
     use tiler_core::world_report::FrameSetter;
     use tiler_macos::runtime::InputSemanticAction as Action;
     let bindings = select_product_bindings();
@@ -4715,12 +4715,11 @@ fn select_drain_and_discard_outcomes_stage_feedback_end_to_end() {
         None,
         None,
         None,
-        false,
     );
     assert!(fixture.handle.flush(FLUSH));
     assert_eq!(staged_count(), 1, "drain outcome must stage exactly once");
-    // Discard path: a second pending claim dropped without dispatch still
-    // stages its proven refusal (unbound claims stage nothing).
+    // Discard path: a second pending claim dropped without dispatch
+    // stages no feedback at all (no synthetic refusal row).
     send_select_chord(&fixture, &bindings, Action::WorkspacePrevious);
     wait_diagnostics(
         &fixture.handle,
@@ -4732,8 +4731,8 @@ fn select_drain_and_discard_outcomes_stage_feedback_end_to_end() {
     assert!(fixture.handle.flush(FLUSH));
     assert_eq!(
         staged_count(),
-        2,
-        "discarded bound claim must stage its refusal"
+        1,
+        "discard stages no synthetic refusal: only the drain outcome staged"
     );
     shutdown_clean(&fixture);
 }
