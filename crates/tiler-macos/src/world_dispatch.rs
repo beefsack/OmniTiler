@@ -3367,7 +3367,14 @@ fn acknowledge_carried_receipts(
     }
     // Reprojected authority may have freed held prepared work: signal
     // the main wake after dropping the lock so the drain re-runs now
-    // instead of at the next cadence.
+    // instead of at the next cadence. Re-arm the claim hint under this
+    // same lock first: projection runs before ack, so a tile body may
+    // already have taken the refresh-set hint and found this receipt's
+    // slot still occupied — the signal alone would lose the immediate
+    // drain of a claim still pending.
+    if acked && !guard.select_pending.is_empty() {
+        guard.select_claim_pending = true;
+    }
     let wake = acked.then(|| guard.main_wake.clone()).flatten();
     drop(guard);
     if let Some(wake) = wake {
@@ -6342,6 +6349,26 @@ fn settle_select_transfers(
             return true;
         }
         if target.held {
+            // Exact retained standalone View held by a selector gap: the
+            // descriptor survives ungranted (refresh owns standalone
+            // survival and withheld the grant), bounded by the core
+            // row's lifetime. Sends keep their existing held treatment;
+            // every other held row (non-standalone, or a different bound
+            // target workspace) drops.
+            let exact_standalone =
+                !matches!(
+                    claim.action,
+                    crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+                ) && matches!(target.kind, tiler_core::world_report::TransferKind::View)
+                    && !target.follow
+                    && target.parent.is_none()
+                    && claim
+                        .select_target_workspace
+                        .as_deref()
+                        .is_none_or(|ws| target.target_workspace == ws);
+            if exact_standalone {
+                return true;
+            }
             dropped += 1;
             return false;
         }
@@ -12834,13 +12861,13 @@ mod tests {
     }
 
     #[test]
-    fn settle_select_transfers_drops_held_before_actuation_and_keeps_live_queued() {
-        // T3 stale-topology supersession of ACTUATION only: a held
-        // (possibly-executed) transfer drops its matching queued claims so
-        // the drain never re-actuates them — holds preserve native state —
-        // while live queued claims stay queued in order. The intent already
-        // executed core-side at-most-once; the drop is drain-side only,
-        // counted, with no native touch and no pre-core refusal.
+    fn settle_select_transfers_keeps_exact_held_standalone_and_drops_held_send_or_mismatch() {
+        // Selector-gap retention: a queued select whose exact standalone
+        // View survives held keeps only its descriptor (no grant, no
+        // bind, no drop counted) until the core publishes it live or
+        // drops it. Sends keep their existing held drop, and a held row
+        // for a different bound target drops as superseded. Live queued
+        // claims stay queued in order.
         let shared = focus_shared();
         let mut session = focus_session();
         let mut held_claim = crate::runtime_types::ClaimedSelect::tap(
@@ -12848,8 +12875,18 @@ mod tests {
         );
         held_claim.operation_id = Some("op-1".to_owned());
         held_claim.select_target_output = Some(output().0);
+        held_claim.select_target_workspace = Some("ws".to_owned());
         let mut sibling_claim = held_claim.clone();
-        sibling_claim.select_target_output = Some("macos-display-other".to_owned());
+        sibling_claim.select_target_workspace = Some("other-ws".to_owned());
+        let mut send_claim = crate::runtime_types::ClaimedSelect::tap(
+            crate::runtime_types::InputSemanticAction::WorkspaceSend {
+                index: 2,
+                follow: true,
+            },
+        );
+        send_claim.operation_id = Some("op-send".to_owned());
+        send_claim.select_target_output = Some(output().0.clone());
+        send_claim.select_target_workspace = Some("ws".to_owned());
         let mut live_claim = crate::runtime_types::ClaimedSelect::tap(
             crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 1 },
         );
@@ -12858,8 +12895,9 @@ mod tests {
         {
             let mut guard = lock_shared(&shared);
             guard.select_pending.push_back(held_claim);
-            guard.select_pending.push_back(live_claim);
             guard.select_pending.push_back(sibling_claim);
+            guard.select_pending.push_back(send_claim);
+            guard.select_pending.push_back(live_claim);
             guard.select_claim_pending = true;
         }
         let mut reply = empty_reply();
@@ -12876,6 +12914,21 @@ mod tests {
                 parent: None,
                 detached_destination: None,
             });
+        reply
+            .transfers
+            .push(tiler_core::world_report::TransferTargetV4 {
+                operation_id: "op-send".to_owned(),
+                kind: tiler_core::world_report::TransferKind::Window(
+                    tiler_core::directional::WindowId("1001_7".to_owned()),
+                ),
+                target_output: output(),
+                target_workspace: "ws".to_owned(),
+                follow: true,
+                held: true,
+                command_seq: None,
+                parent: None,
+                detached_destination: None,
+            });
         settle_select_transfers(&mut session, &shared, &reply, 0, 0, 0);
         let guard = lock_shared(&shared);
         let ops: Vec<Option<String>> = guard
@@ -12885,15 +12938,102 @@ mod tests {
             .collect();
         assert_eq!(
             ops,
-            vec![Some("op-2".to_owned()), Some("op-1".to_owned())],
-            "held claim drops before actuation, live claim stays queued"
+            vec![Some("op-1".to_owned()), Some("op-2".to_owned())],
+            "exact held standalone and live claims stay queued; mismatched target and held send drop"
         );
-        assert!(
+        assert_eq!(
             guard
                 .log
                 .iter()
-                .any(|entry| entry.kind == "input" && entry.outcome == "select-held"),
-            "held drop counted on the ring"
+                .filter(|entry| entry.kind == "input" && entry.outcome == "select-held")
+                .count(),
+            2,
+            "only the mismatched-target and held-send drops count on the ring"
+        );
+    }
+
+    #[test]
+    fn carried_receipt_ack_rearms_claim_pending_for_queued_claim() {
+        use tiler_core::directional::WindowId;
+        use tiler_core::world_report::{
+            FrameSetter, MemberAttempt, MemberDisposition, WorkspaceRef,
+        };
+
+        // Projection runs before ack in coherent consumption: the tile
+        // body may already have taken the refresh-set claim hint and
+        // found the predecessor slot occupied. The ack that frees the
+        // lane must re-arm the hint under Shared, not only signal Main,
+        // or the pending claim loses its immediate drain.
+        let shared = focus_shared();
+        {
+            let mut guard = lock_shared(&shared);
+            let mut queued = crate::runtime_types::ClaimedSelect::tap(
+                crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 1 },
+            );
+            queued.operation_id = Some("op-queued".to_owned());
+            guard.select_pending.push_back(queued);
+            assert!(!guard.select_claim_pending, "hint already taken");
+        }
+        lock_shared(&shared).select_actuator.send_terminal(
+            Some("op-send-1"),
+            Some(crate::select_actuator::SendTerminalRow::Member {
+                setter: FrameSetter::Accepted,
+                pre_sid: Some(11),
+                post_sid: Some(12),
+                follow: None,
+            }),
+        );
+        let mut session = WorldSession::new(
+            false,
+            crate::focus_route::FocusRoute::Slps,
+            Arc::new(crate::world_sequencer::ObservationClock::new()),
+            &[],
+        );
+        let out = output();
+        let native = |sid: &str| {
+            Some(WorkspaceRef::Native {
+                output: out.clone(),
+                workspace: tiler_core::ids::NativeWorkspaceId::parse(sid).expect("valid"),
+            })
+        };
+        session.adopt_send_terminal_row(MemberAttempt {
+            operation_id: "op-send-1".to_owned(),
+            window: WindowId("1001_7".to_owned()),
+            target_output: out.clone(),
+            target_workspace: "space-12".to_owned(),
+            disposition: MemberDisposition::Called(FrameSetter::Accepted),
+            pre: native("space-11"),
+            post: native("space-12"),
+            attempt_ms: 0,
+        });
+        let _ = build_dispatch_report(
+            &mut session,
+            &RetainedCore::default(),
+            &DispatchContext::Synthetic,
+            &[],
+            1,
+            1,
+            None,
+            None,
+            None,
+            "req-1",
+        )
+        .expect("synthetic report builds");
+        session.last_incorporation = Some(ReportIncorporation::Incorporated);
+        acknowledge_carried_receipts(
+            &mut session,
+            &shared,
+            &empty_reply(),
+            &[],
+            Some(crate::runtime_types::NativePublication::begun_at(u64::MAX)),
+        );
+        assert!(
+            session.held_send_attempt("op-send-1").is_none(),
+            "exact carried receipt acked"
+        );
+        assert!(
+            lock_shared(&shared).select_claim_pending,
+            "ack re-arms the claim hint for the still-pending claim"
         );
     }
 

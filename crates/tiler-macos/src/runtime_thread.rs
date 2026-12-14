@@ -1814,6 +1814,65 @@ fn select_baseline_for(
         })
 }
 
+/// The output/target already bound on a select claim (its reply-bound
+/// fields only, borrowed). `None` output means planless (no bound target
+/// any exact-row check may assume).
+fn bound_select_target(
+    claim: &crate::runtime_types::ClaimedSelect,
+) -> (Option<&str>, Option<&str>) {
+    (
+        claim.select_target_output.as_deref(),
+        claim.select_target_workspace.as_deref(),
+    )
+}
+
+/// How one claim's exact standalone View (`kind:"view"`, `follow:false`,
+/// `parent:null`) survives among the standalone rows for its operation,
+/// matched against the claim's bound fields (planless claims match every
+/// row). `HeldOnly`: matching rows exist and every one is held — the
+/// descriptor survives ungranted until a later reply publishes the row
+/// live or the core drops it. `Live`: a matching row is non-held and may
+/// bind. `Superseded`: rows exist but none matches the bound target.
+/// `NoStandalone`: no standalone row for the operation (legacy applies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandaloneViewSurvival {
+    HeldOnly,
+    Live,
+    Superseded,
+    NoStandalone,
+}
+
+fn standalone_view_survival(
+    rows: &[&tiler_core::world_report::TransferTargetV4],
+    claim: &crate::runtime_types::ClaimedSelect,
+) -> StandaloneViewSurvival {
+    if rows.is_empty() {
+        return StandaloneViewSurvival::NoStandalone;
+    }
+    let (bound_output, bound_workspace) = bound_select_target(claim);
+    let mut any_match_live = false;
+    let mut any_match_held = false;
+    for row in rows {
+        if bound_output.is_some_and(|out| row.target_output.0 != out)
+            || bound_workspace.is_some_and(|ws| row.target_workspace != ws)
+        {
+            continue;
+        }
+        if row.held {
+            any_match_held = true;
+        } else {
+            any_match_live = true;
+        }
+    }
+    if any_match_live {
+        StandaloneViewSurvival::Live
+    } else if any_match_held {
+        StandaloneViewSurvival::HeldOnly
+    } else {
+        StandaloneViewSurvival::Superseded
+    }
+}
+
 /// Bind the reply-derived select plan into a claim for one operation id:
 /// the retained view target (output plus logical workspace) from the
 /// engine, the live native binding for that logical from the accepted
@@ -1835,6 +1894,11 @@ pub(crate) fn bind_select_plan(
     operation_id: &str,
     command_seq: Option<u64>,
 ) {
+    // Already-bound fields narrow the op-only lookup (never a sibling's
+    // row when the claim's own output/target is bound); a planless claim
+    // keeps the prior first-target semantics in engine order, shared
+    // fan-out included. No match falls through to the no-flight path.
+    let (bound_output, bound_workspace) = bound_select_target(claim);
     let transfer = session
         .engine_mut()
         .retained_transfers()
@@ -1842,6 +1906,8 @@ pub(crate) fn bind_select_plan(
         .find(|target| {
             target.operation_id == operation_id
                 && matches!(target.kind, tiler_core::world_report::TransferKind::View)
+                && bound_output.is_none_or(|out| target.target_output.0 == out)
+                && bound_workspace.is_none_or(|ws| target.target_workspace == ws)
         });
     let reply = session.sequencer().last_reply();
     let Some(transfer) = transfer else {
@@ -2075,11 +2141,18 @@ pub(crate) fn bind_select_plan(
 /// `parent:null`, explicit `cmdSeq`) installs or refreshes that output's
 /// grant, and every absent output loses its grant (commandless/held/
 /// settled revoke, atomic against a concurrent first-effect mark).
-/// Queued select claims naming a held or absent operation are dropped
-/// without any synthetic attempt; surviving claims refresh their exact
-/// baseline, live binding, creation desire, and detached same-command
-/// pin from this reply through [`bind_select_plan`] — a painted view or
-/// a reply-absent row never counts as proof of anything. Independent
+/// Queued select claims naming an absent operation — or a standalone
+/// target that no longer matches their bound output/target — are
+/// dropped without any synthetic attempt. A claim whose exact retained
+/// standalone View survives held keeps only its descriptor this reply:
+/// no grant is projected from a held row and no plan rebinds, so the
+/// gap withholds the write until a later coherent reply publishes the
+/// row live (then the claim binds and wakes below) or the core drops
+/// it; the core row's lifetime bounds retention — never a timer and
+/// never a replay. Live surviving claims refresh their exact baseline,
+/// live binding, creation desire, and detached same-command pin from
+/// this reply through [`bind_select_plan`] — a painted view or a
+/// reply-absent row never counts as proof of anything. Independent
 /// outputs' claims and every send claim survive untouched: there is no
 /// per-command journal, the queue itself is the surviving set.
 pub(crate) fn refresh_select_claims(
@@ -2099,15 +2172,19 @@ pub(crate) fn refresh_select_claims(
             Option<u64>,
         ),
     > = BTreeMap::new();
-    let mut held_ops: BTreeSet<String> = BTreeSet::new();
     let mut present_ops: BTreeSet<String> = BTreeSet::new();
+    let mut standalone_by_op: BTreeMap<String, Vec<&tiler_core::world_report::TransferTargetV4>> =
+        BTreeMap::new();
     for row in &reply.transfers {
         present_ops.insert(row.operation_id.clone());
         if !matches!(row.kind, TransferKind::View) || row.follow || row.parent.is_some() {
             continue;
         }
+        standalone_by_op
+            .entry(row.operation_id.clone())
+            .or_default()
+            .push(row);
         if row.held {
-            held_ops.insert(row.operation_id.clone());
             continue;
         }
         let Some(seq) = row.command_seq else {
@@ -2144,9 +2221,12 @@ pub(crate) fn refresh_select_claims(
     let watermark = reply.based_on_observation_seq;
     let latest_rows: Vec<_> = latest.into_values().collect();
     let mut guard = lock_shared(shared);
-    // Snapshot queued descriptors blocked only by seal/pin staleness
-    // BEFORE projection: if this reply's projection makes any of them
-    // actionable, the host must wake after refresh (no new tap needed).
+    // Snapshot queued descriptors not actionable BEFORE projection:
+    // sealed/pin-stale authorized grants AND planless stale claims that
+    // have never been authorized (their issuing reply was suppressed,
+    // so no grant ever stood for them to be authorized under). If this
+    // reply's projection + bind makes any of them actionable, the host
+    // must wake after refresh (no new tap needed).
     let blocked_ops: BTreeSet<String> = {
         let live_watermark = guard.clock.get();
         let live_publication = guard.native_publication;
@@ -2154,13 +2234,16 @@ pub(crate) fn refresh_select_claims(
             .select_pending
             .iter()
             .filter_map(|claim| {
-                (guard.select_actuator.claim_is_authorized(claim)
-                    && !guard.select_actuator.claim_grant_actionable(
-                        claim,
-                        live_watermark,
-                        live_publication,
-                    ))
-                .then(|| claim.operation_id.clone())?
+                (!matches!(
+                    claim.action,
+                    crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+                ) && !guard.select_actuator.claim_grant_actionable(
+                    claim,
+                    live_watermark,
+                    live_publication,
+                ))
+                .then(|| claim.operation_id.clone())
+                .flatten()
             })
             .collect()
     };
@@ -2180,23 +2263,47 @@ pub(crate) fn refresh_select_claims(
             // them silently (no identity can ever authorize or report).
             return true;
         };
-        if held_ops.contains(&op) || !present_ops.contains(&op) {
-            dropped = true;
-            return false;
+        let standalone_rows: &[&tiler_core::world_report::TransferTargetV4] =
+            standalone_by_op.get(&op).map(Vec::as_slice).unwrap_or(&[]);
+        match standalone_view_survival(standalone_rows, claim) {
+            // Exact retained standalone View held by a selector gap:
+            // keep the descriptor only — no grant (projection above
+            // already withheld it), no rebind, no actuation.
+            StandaloneViewSurvival::HeldOnly => true,
+            StandaloneViewSurvival::Live => {
+                if let Some(ctx) = ctx {
+                    let seq = seq_by_op.get(&op).copied().flatten();
+                    bind_select_plan(session, ctx, claim, &op, seq);
+                }
+                true
+            }
+            // Standalone rows for this operation survive, but none for
+            // the claim's bound output/target: superseded, drop.
+            StandaloneViewSurvival::Superseded => {
+                dropped = true;
+                false
+            }
+            StandaloneViewSurvival::NoStandalone => {
+                if !present_ops.contains(&op) {
+                    dropped = true;
+                    return false;
+                }
+                if let Some(ctx) = ctx {
+                    let seq = seq_by_op.get(&op).copied().flatten();
+                    bind_select_plan(session, ctx, claim, &op, seq);
+                }
+                true
+            }
         }
-        if let Some(ctx) = ctx {
-            let seq = seq_by_op.get(&op).copied().flatten();
-            bind_select_plan(session, ctx, claim, &op, seq);
-        }
-        true
     });
     if dropped && guard.select_pending.is_empty() {
         guard.select_claim_pending = false;
     }
-    // Wake the host when a previously sealed/stale queued descriptor
-    // became actionable under this projection: its claim stands in the
-    // queue with a consumed wake, so without this signal it would wait
-    // for an unrelated tap despite standing ready.
+    // Wake the host when a previously non-actionable queued descriptor
+    // (sealed/stale grant, or planless claim awaiting first
+    // authorization) became actionable under this projection: its claim
+    // stands in the queue with a consumed wake, so without this signal
+    // it would wait for an unrelated tap despite standing ready.
     let became_actionable = guard.select_pending.iter().any(|claim| {
         claim
             .operation_id
@@ -16427,6 +16534,287 @@ mod trailing_join_tests {
             "verified-to-next-issue join"
         );
         assert_eq!((stale, wasted), (0, 0));
+    }
+
+    #[test]
+    fn stale_previous_select_survives_held_selector_gap_and_posts_once() {
+        use tiler_core::world_report::ViewAttempt;
+
+        let native = ctx();
+        let shared = test_shared(Arc::clone(&native));
+        let clock = Arc::clone(&lock_shared(&shared).clock);
+        let mut session = WorldSession::new(true, FocusRoute::Slps, clock, &[]);
+        let mut retained = RetainedCore::default();
+        let inbox = Arc::new(Inbox::new(16));
+        let focus = Arc::new(Mutex::new(Vec::new()));
+        let handle = release_handle(&shared, &inbox, &focus);
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus,
+            &native,
+        );
+        let output = output();
+        let moved = Arc::new(NativeContext {
+            revision: 10,
+            domains: vec![domain(1, false), domain(277, true)],
+            skipped: Vec::new(),
+            detached_spaces: std::collections::BTreeMap::new(),
+        });
+        let home = Arc::new(NativeContext {
+            revision: 11,
+            domains: vec![domain(1, true), domain(277, false)],
+            skipped: Vec::new(),
+            detached_spaces: std::collections::BTreeMap::new(),
+        });
+        let mut first_op = String::new();
+        let mut previous_op = String::new();
+        let trace = crate::mc_presentation_trace::capture_timing(|| {
+            let reconcile = |session: &mut WorldSession, retained: &mut RetainedCore| {
+                let job = inbox.recv(&AtomicBool::new(false)).unwrap();
+                assert!(matches!(job, EngineJob::CreationReceiptReconcile));
+                process_job(job, session, retained, &shared, &inbox, &focus, 8);
+            };
+            // First select issued and arrived 1 -> 277; its terminal is
+            // staged but not yet incorporated or acked.
+            handle_select_action_with(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus,
+                8,
+                ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+                true,
+            );
+            let first = handle
+                .claim_select_for_drain()
+                .expect("first retained grant");
+            first_op = first.operation_id.clone().expect("first op rides");
+            let permit = handle
+                .select_issue_permit(&first)
+                .expect("first issue permit");
+            crate::dock_swipe_select_tests::classic_trace_leg(&first_op, &output.0, permit, 1, 277);
+            handle.release_select_after_drain();
+            let pre_stamp = crate::runtime_types::next_causal_stamp();
+            let source = SelectPhysical::Desktop(1).to_view(&output);
+            let target = SelectPhysical::Desktop(277).to_view(&output);
+            handle.stage_terminal_view_attempt(ViewAttempt {
+                operation_id: first_op.clone(),
+                target_output: output.clone(),
+                target_workspace: first.select_target_workspace.clone().expect("first target"),
+                disposition: FrameSetter::Accepted,
+                pre: Some(source.clone()),
+                post: Some(target),
+                baseline: Some(source),
+                attempt_ms: 0,
+                post_member: None,
+            });
+            // Previous once, forced stale: a fresh moved context lands
+            // between acceptance and emission, so the reply is refused as
+            // stale-observation and the claim stores planless under its
+            // core-acknowledged operation identity.
+            let moved_hook = Arc::clone(&moved);
+            let shared_hook = Arc::clone(&shared);
+            lock_shared(&shared)
+                .post_accept_hook
+                .lock()
+                .unwrap()
+                .replace(Arc::new(move || {
+                    let mut guard = lock_shared(&shared_hook);
+                    guard.topology_revision = moved_hook.revision;
+                    guard.native_context = Some(Arc::clone(&moved_hook));
+                }));
+            handle_select_action_with(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus,
+                8,
+                ClaimedSelect::tap(InputSemanticAction::WorkspacePrevious),
+                true,
+            );
+            lock_shared(&shared).post_accept_hook.lock().unwrap().take();
+            let stale_claim = lock_shared(&shared)
+                .select_pending
+                .back()
+                .cloned()
+                .expect("stale previous claim queued");
+            previous_op = stale_claim
+                .operation_id
+                .clone()
+                .expect("acknowledged op rides");
+            assert!(
+                stale_claim.select_target_output.is_none(),
+                "stale reply binds no plan"
+            );
+            assert!(
+                handle.claim_select_for_drain().is_none(),
+                "no grant on the stale claim"
+            );
+            // Coherent unknown-selector carrier: the publication began
+            // before the first terminal, so the selector seals masked and
+            // the retained Previous View publishes held. The descriptor
+            // must survive with no grant and no post.
+            handle
+                .refresh_publication_read(pre_stamp)
+                .expect("masked carrier publication");
+            reconcile(&mut session, &mut retained);
+            let held_reply = session
+                .sequencer()
+                .last_reply()
+                .expect("masked carrier applied");
+            assert!(
+                held_reply.transfers.iter().any(|row| {
+                    row.operation_id == previous_op
+                        && row.held
+                        && matches!(row.kind, tiler_core::world_report::TransferKind::View)
+                        && !row.follow
+                        && row.parent.is_none()
+                }),
+                "coherent carrier holds the exact Previous View: {:?}",
+                held_reply.transfers
+            );
+            {
+                let guard = lock_shared(&shared);
+                let ops: Vec<Option<String>> = guard
+                    .select_pending
+                    .iter()
+                    .map(|claim| claim.operation_id.clone())
+                    .collect();
+                assert_eq!(
+                    ops,
+                    vec![Some(previous_op.clone())],
+                    "held exact View retains the descriptor"
+                );
+                assert!(
+                    guard
+                        .select_pending
+                        .front()
+                        .expect("retained claim")
+                        .select_target_output
+                        .is_none(),
+                    "no plan bound on held"
+                );
+            }
+            assert!(
+                handle.claim_select_for_drain().is_none(),
+                "no grant while held"
+            );
+            // The tile consumed the claim hint while the predecessor slot
+            // was still occupied: recovery must re-arm it.
+            let _ = handle.take_select_claim_pending();
+            // Correlated arrival/known-277 recovery: a covering
+            // publication incorporates the first terminal and publishes
+            // the Previous View live.
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .expect("covering publication");
+            reconcile(&mut session, &mut retained);
+            assert!(
+                handle.take_select_claim_pending(),
+                "recovery sees the wake after the exact old receipt is incorporated"
+            );
+            let claim = handle
+                .claim_select_for_drain()
+                .expect("previous claim authorized after gap");
+            assert_eq!(
+                claim.operation_id.as_deref(),
+                Some(previous_op.as_str()),
+                "original op2, never a replay"
+            );
+            assert_eq!(
+                claim.select_native_binding.as_deref(),
+                Some(crate::topology::workspace_key(1).as_str()),
+                "previous binds the proven prior Space"
+            );
+            assert_eq!(
+                claim.select_baseline,
+                Some(SelectPhysical::Desktop(277)),
+                "fresh-read baseline from the recovery carrier"
+            );
+            let permit = handle
+                .select_issue_permit(&claim)
+                .expect("previous issue permit");
+            crate::dock_swipe_select_tests::classic_trace_leg(
+                &previous_op,
+                &output.0,
+                permit,
+                277,
+                1,
+            );
+            handle.release_select_after_drain();
+            let pre = SelectPhysical::Desktop(277).to_view(&output);
+            let post = SelectPhysical::Desktop(1).to_view(&output);
+            handle.stage_terminal_view_attempt(ViewAttempt {
+                operation_id: previous_op.clone(),
+                target_output: output.clone(),
+                target_workspace: claim
+                    .select_target_workspace
+                    .clone()
+                    .expect("previous target"),
+                disposition: FrameSetter::Accepted,
+                pre: Some(pre.clone()),
+                post: Some(post),
+                baseline: Some(pre),
+                attempt_ms: 0,
+                post_member: None,
+            });
+            // Followup incorporating the Previous terminal: no duplicate.
+            {
+                let mut guard = lock_shared(&shared);
+                guard.topology_revision = home.revision;
+                guard.native_context = Some(Arc::clone(&home));
+            }
+            handle
+                .refresh_publication_read(crate::runtime_types::next_causal_stamp())
+                .expect("followup publication");
+            reconcile(&mut session, &mut retained);
+            assert!(
+                handle.claim_select_for_drain().is_none(),
+                "no duplicate claim after followup"
+            );
+            assert!(lock_shared(&shared).select_pending.is_empty());
+        });
+        let mut posts: Vec<(String, String)> = Vec::new();
+        let mut issues: Vec<String> = Vec::new();
+        for line in trace.lines() {
+            let fields: std::collections::HashMap<_, _> = line
+                .split_whitespace()
+                .filter_map(|word| word.split_once('='))
+                .collect();
+            if fields.get("out") != Some(&output.0.as_str()) {
+                continue;
+            }
+            match fields.get("event").copied() {
+                Some("post") => posts.push((fields["op"].to_owned(), fields["target"].to_owned())),
+                Some("issue") => issues.push(fields["op"].to_owned()),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            posts,
+            vec![
+                (first_op.clone(), "277".to_owned()),
+                (previous_op.clone(), "1".to_owned())
+            ],
+            "native posts exactly [277, 1]: none during stale/held, none duplicated"
+        );
+        assert_eq!(
+            issues,
+            vec![first_op, previous_op],
+            "each operation issued exactly once"
+        );
+        assert!(
+            !lock_shared(&shared)
+                .log
+                .iter()
+                .any(|entry| entry.outcome == "select-held"),
+            "retained held descriptor is never counted as a held drop"
+        );
     }
 
     #[test]
