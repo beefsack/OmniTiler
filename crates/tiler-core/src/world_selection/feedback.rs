@@ -23,13 +23,7 @@ impl WorldTransaction<'_> {
     /// never upgrade the first row. Focusless bindings mint no effect and
     /// latch no feedback.
     pub(crate) fn settle_selection_feedback(&mut self) {
-        let homing: BTreeMap<WindowId, DomainKey> = self
-            .world
-            .staged
-            .homing
-            .iter()
-            .map(|(window, home)| (window.clone(), home.clone()))
-            .collect();
+        let homing = &self.world.staged.homing;
         let report_obs = self.world.staged.observation.observation_seq;
         // The bracket is an independently observed native home. Translate
         // it only through the proved epoch on the shared slot route.
@@ -53,12 +47,10 @@ impl WorldTransaction<'_> {
             // receipts, and a held Refused receipt consumed on one report
             // must still prove on a later recovery that omits it.
             // Wrong-tuple rows never correlate and never latch.
-            for (output, target) in binding.view_targets.clone() {
-                if binding.view_raw.contains_key(&output) {
+            for (output, target) in &binding.view_targets {
+                if binding.view_raw.contains_key(output) {
                     continue;
                 }
-                let operation_id = binding.parent_op.clone();
-                let target_workspace = target.home.workspace.0.clone();
                 let mut slot: Option<PropertyAttempt> = None;
                 retain_matching_attempt(
                     attempts,
@@ -66,9 +58,9 @@ impl WorldTransaction<'_> {
                         attempt.as_view().is_some_and(|evidence| {
                             view_evidence_matches(
                                 evidence,
-                                &operation_id,
-                                &output,
-                                &target_workspace,
+                                &binding.parent_op,
+                                output,
+                                &target.home.workspace.0,
                             )
                         })
                     },
@@ -76,7 +68,7 @@ impl WorldTransaction<'_> {
                     RetentionPolicy::FirstMatch,
                 );
                 if let Some(attempt) = slot {
-                    binding.view_raw.insert(output, attempt);
+                    binding.view_raw.insert(output.clone(), attempt);
                 }
             }
             let Some(effect) = binding.effect.as_ref() else {
@@ -93,7 +85,7 @@ impl WorldTransaction<'_> {
                     binding.arrival_ready = prove_selection_arrival(
                         &binding.members,
                         row,
-                        &homing,
+                        homing,
                         binding.obs,
                         report_obs,
                         host_owned,
@@ -129,11 +121,11 @@ impl WorldTransaction<'_> {
     /// keyed lookup plus exact revision/target check. This is a borrowed
     /// internal index, not a second evidence store; only matched candidates
     /// are cloned into the returned pending rows.
-    fn index_visibility_switches(&self) -> BTreeMap<WindowId, &PropertyAttempt> {
-        let mut index: BTreeMap<WindowId, &PropertyAttempt> = BTreeMap::new();
+    fn index_visibility_switches(&self) -> BTreeMap<&WindowId, &PropertyAttempt> {
+        let mut index: BTreeMap<&WindowId, &PropertyAttempt> = BTreeMap::new();
         for attempt in &self.world.staged.observation.property_attempts {
             if let Some(evidence) = attempt.as_visibility() {
-                index.entry(evidence.window.clone()).or_insert(attempt);
+                index.entry(&evidence.window).or_insert(attempt);
             }
         }
         index
@@ -146,7 +138,7 @@ impl WorldTransaction<'_> {
     /// exact row; the first retained receipt wins and later reports cannot
     /// upgrade it.
     fn correlate_visibility_switches(
-        index: &BTreeMap<WindowId, &PropertyAttempt>,
+        index: &BTreeMap<&WindowId, &PropertyAttempt>,
         binding: &RetainedSelection,
     ) -> Vec<(WindowId, PropertyAttempt)> {
         let mut pending: Vec<(WindowId, PropertyAttempt)> = Vec::new();
@@ -218,18 +210,18 @@ impl WorldTransaction<'_> {
         // any per-output mutable policy work. Per-output policy order below is
         // unchanged.
         let index = self.index_visibility_switches();
-        let mut pending_by_output: BTreeMap<OutputId, Vec<(WindowId, PropertyAttempt)>> =
+        let mut pending_by_output: BTreeMap<usize, Vec<(WindowId, PropertyAttempt)>> =
             BTreeMap::new();
-        for output in &outputs {
+        for (position, output) in outputs.iter().enumerate() {
             if let Some(binding) = self.world.settlement.retained_selection.get(output) {
                 let pending = Self::correlate_visibility_switches(&index, binding);
                 if !pending.is_empty() {
-                    pending_by_output.insert(output.clone(), pending);
+                    pending_by_output.insert(position, pending);
                 }
             }
         }
         drop(index);
-        for output in outputs {
+        for (position, output) in outputs.into_iter().enumerate() {
             let issuing_obs = match self.world.settlement.retained_selection.get(&output) {
                 Some(binding) => binding.obs,
                 None => continue,
@@ -238,7 +230,7 @@ impl WorldTransaction<'_> {
             // below. Staging already ordered healthy facts before held rows
             // (malformed held raw skipped), so FirstMatch preserves the exact
             // graded/held precedence and latches once at this receipt.
-            let pending = pending_by_output.remove(&output).unwrap_or_default();
+            let pending = pending_by_output.remove(&position).unwrap_or_default();
             // Latch every still-pending per-output view verdict before any
             // flight removal or terminal staging: the latched verdict is the
             // only record that survives sibling/refusal reconciliation.
@@ -263,17 +255,18 @@ impl WorldTransaction<'_> {
                 // is checked against this report only, never re-evaluated
                 // against a later watermark. Property proof policy sits above
                 // the common retention; it reads only canonical raw facts.
-                let member = binding
-                    .switch_members
-                    .iter()
-                    .find(|member| member.window == window)
-                    .cloned();
-                let Some(member) = member else {
-                    continue;
+                let confirmed = {
+                    let Some(member) = binding
+                        .switch_members
+                        .iter()
+                        .find(|member| member.window == window)
+                    else {
+                        continue;
+                    };
+                    attempt.as_visibility().is_some_and(|evidence| {
+                        switch_confirms_target(member, evidence, issuing_obs, report_obs)
+                    })
                 };
-                let confirmed = attempt.as_visibility().is_some_and(|evidence| {
-                    switch_confirms_target(&member, evidence, issuing_obs, report_obs)
-                });
                 binding.switch_evidence.insert(
                     window,
                     if confirmed {

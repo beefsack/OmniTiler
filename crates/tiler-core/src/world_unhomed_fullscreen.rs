@@ -121,10 +121,8 @@ pub(crate) fn capture(
         return CapturedDetachedPager::default();
     }
 
-    let mut slots = Vec::new();
-    let mut witnesses = BTreeMap::new();
     let mut sources = BTreeMap::new();
-    for (output, row) in rows {
+    for (&output, &row) in &rows {
         if !screen_proven(&staged.screens, output) || output_held(hold_reasons, held_scopes, output)
         {
             return CapturedDetachedPager::default();
@@ -133,7 +131,16 @@ pub(crate) fn capture(
             return CapturedDetachedPager::default();
         };
         sources.insert(output.clone(), source);
-        let output_slots = unhomed_slots(staged, workspace, output, row);
+    }
+
+    let mut surfaces = index_unhomed_surfaces(staged, workspace, &rows);
+    let mut slots = Vec::new();
+    let mut witnesses = BTreeMap::new();
+    for (output, row) in rows {
+        let Some(output_surfaces) = surfaces.remove(output) else {
+            continue;
+        };
+        let output_slots = unhomed_slots(output_surfaces, row);
         if !output_slots.is_empty() {
             let mut projected = Vec::with_capacity(output_slots.len());
             for (slot, member) in output_slots {
@@ -306,42 +313,46 @@ pub(crate) fn proves_bound_desktop_return(
     peer_seen
 }
 
-/// Grounded detached surfaces for one proven output. A hold solely for lack
+type UnhomedSurfaces<'a> =
+    BTreeMap<&'a crate::ids::DetachedSurfaceId, (&'a DetachedRef, bool, Option<&'a WindowId>)>;
+
+/// Grounded detached surfaces for proven outputs. A hold solely for lack
 /// of a Home still permits native Space selection, not window actuation.
 /// Every live peer must be clean and grounded for the surface to supply a slot.
-fn unhomed_slots(
-    staged: &StagedReport,
+fn index_unhomed_surfaces<'a>(
+    staged: &'a StagedReport,
     workspace: &WorkspaceState,
-    output: &OutputId,
-    row: &crate::world_report::NativeObservation,
-) -> Vec<(PagerDetachedSlot, WindowId)> {
-    let mut surfaces: BTreeMap<
-        &crate::ids::DetachedSurfaceId,
-        (&DetachedRef, bool, Option<WindowId>),
-    > = BTreeMap::new();
+    rows: &BTreeMap<&OutputId, &crate::world_report::NativeObservation>,
+) -> BTreeMap<&'a OutputId, UnhomedSurfaces<'a>> {
+    let mut surfaces = BTreeMap::<_, UnhomedSurfaces<'_>>::new();
     for fact in &staged.observation.raw_windows {
         let Some(surface) = fact.detached_surface.as_ref() else {
             continue;
         };
-        if &surface.output != output
+        if !rows.contains_key(&surface.output)
             || staged.excluded.contains(&fact.window)
             || staged.closes.contains(&fact.window)
         {
             continue;
         }
         let entry = surfaces
+            .entry(&surface.output)
+            .or_default()
             .entry(&surface.surface)
             .or_insert((surface, false, None));
         if !proves_unhomed_peer(staged, workspace, fact, surface) {
             entry.1 = true;
-        } else if entry
-            .2
-            .as_ref()
-            .is_none_or(|current| fact.window < *current)
-        {
-            entry.2 = Some(fact.window.clone());
+        } else if entry.2.is_none_or(|current| &fact.window < current) {
+            entry.2 = Some(&fact.window);
         }
     }
+    surfaces
+}
+
+fn unhomed_slots(
+    surfaces: UnhomedSurfaces<'_>,
+    row: &crate::world_report::NativeObservation,
+) -> Vec<(PagerDetachedSlot, WindowId)> {
     let mut proven: Vec<(PagerDetachedSlot, WindowId)> = surfaces
         .into_values()
         .filter_map(|(surface, suppressed, member)| {
@@ -354,7 +365,7 @@ fn unhomed_slots(
                     surface: (*surface).clone(),
                     current: row.detached_current.as_ref() == Some(surface),
                 },
-                member,
+                member.clone(),
             ))
         })
         .collect();

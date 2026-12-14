@@ -18,7 +18,6 @@ impl WorldTransaction<'_> {
         let Some(binding) = self.world.settlement.retained_selection.get(output) else {
             return;
         };
-        let parent_op = binding.parent_op.clone();
         let verdicts: BTreeMap<OutputId, ViewTargetVerdict> = binding
             .view_targets
             .iter()
@@ -28,7 +27,9 @@ impl WorldTransaction<'_> {
                     .view_raw
                     .get(out)
                     .and_then(PropertyAttempt::as_view)
-                    .or_else(|| self.fresh_view_attempt(&parent_op, out, &target.home.workspace.0));
+                    .or_else(|| {
+                        self.fresh_view_attempt(&binding.parent_op, out, &target.home.workspace.0)
+                    });
                 let verdict = self.selection_view_verdict(
                     out,
                     target,
@@ -51,7 +52,7 @@ impl WorldTransaction<'_> {
                     && !self.world.settlement.retained.iter().any(|flight| {
                         flight.target.kind == TransferKind::View
                             && flight.target.target_output == out
-                            && flight.target.operation_id != parent_op
+                            && flight.target.operation_id != binding.parent_op
                     })
                 {
                     self.world.settlement.view_predecessors.remove(&out);
@@ -151,29 +152,29 @@ impl WorldTransaction<'_> {
         attempt: Option<&crate::world_attempts::ViewAttemptEvidence>,
         exact_blocked: bool,
     ) -> ViewTargetVerdict {
-        let frozen = ViewRef::Detached(destination.surface.clone());
         if !exact_blocked && self.detached_current_proves(output, destination) {
             return ViewTargetVerdict::Settled;
         }
         let Some(evidence) = attempt else {
             return ViewTargetVerdict::Pending;
         };
+        let is_frozen = |view: Option<&ViewRef>| matches!(view, Some(ViewRef::Detached(surface)) if surface == &destination.surface);
         if evidence.disposition == crate::world_attempts::AttemptDisposition::Accepted
-            && evidence.post.as_ref() == Some(&frozen)
+            && is_frozen(evidence.post.as_ref())
             && evidence.post_member.as_ref() == Some(&destination.member)
         {
             return ViewTargetVerdict::Settled;
         }
         if evidence.disposition == crate::world_attempts::AttemptDisposition::Refused
-            && let Some(pre) = evidence.pre.clone()
+            && let Some(pre) = evidence.pre.as_ref()
             && pre.output() == output
-            && evidence.post.as_ref() == Some(&pre)
-            && pre != frozen
-            && preimage == Some(&pre)
-            && self.physical_current_ref(output).as_ref() == Some(&pre)
+            && evidence.post.as_ref() == Some(pre)
+            && !is_frozen(Some(pre))
+            && preimage == Some(pre)
+            && self.physical_current_ref(output).as_ref() == Some(pre)
             && !self.world.staged.gesture_barrier
         {
-            return ViewTargetVerdict::Refused(pre);
+            return ViewTargetVerdict::Refused(pre.clone());
         }
         // A refused row with an unreadable post never latches here: it
         // cannot distinguish a never-issued select from a called switch
@@ -235,10 +236,10 @@ impl WorldTransaction<'_> {
         if !self.view_refused(evidence, workspace, host_owned) {
             return ViewTargetVerdict::Pending;
         }
-        let Some(pre) = evidence.pre.clone() else {
+        let Some(pre) = evidence.pre.as_ref() else {
             return ViewTargetVerdict::Pending;
         };
-        if pre.output() != output || evidence.post.as_ref() != Some(&pre) {
+        if pre.output() != output || evidence.post.as_ref() != Some(pre) {
             return ViewTargetVerdict::Pending;
         }
         let pre_logical = self.effective_view_pre(evidence, host_owned);
@@ -255,7 +256,7 @@ impl WorldTransaction<'_> {
             && complete_screen == Some(true)
             && !self.world.staged.gesture_barrier
         {
-            ViewTargetVerdict::Refused(pre)
+            ViewTargetVerdict::Refused(pre.clone())
         } else {
             ViewTargetVerdict::Pending
         }
