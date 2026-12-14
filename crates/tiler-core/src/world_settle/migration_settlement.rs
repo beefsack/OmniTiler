@@ -108,7 +108,7 @@ impl WorldTransaction<'_> {
                     }))
             {
                 keep.remove(pos);
-                self.world.settlement.view_predecessors.remove(&child_out);
+                self.world.settlement.clear_view_predecessors(&child_out);
             } else if child_view.is_some_and(|attempt| {
                 self.view_refused(
                     attempt,
@@ -140,7 +140,7 @@ impl WorldTransaction<'_> {
                 });
                 if known_third && !exact_blocked {
                     keep.remove(pos);
-                    self.world.settlement.view_predecessors.remove(&child_out);
+                    self.world.settlement.clear_view_predecessors(&child_out);
                 } else {
                     keep[pos].target.held = true;
                 }
@@ -166,7 +166,7 @@ impl WorldTransaction<'_> {
                         .insert(child_out.0.clone(), current);
                 }
                 keep.remove(pos);
-                self.world.settlement.view_predecessors.remove(&child_out);
+                self.world.settlement.clear_view_predecessors(&child_out);
             } else if !exact_blocked
                 && child_view.is_some_and(|attempt| {
                     self.view_third_location(
@@ -191,7 +191,7 @@ impl WorldTransaction<'_> {
                 // Externally moved refill: drop the child; the parent
                 // reconciles against the source echo below.
                 keep.remove(pos);
-                self.world.settlement.view_predecessors.remove(&child_out);
+                self.world.settlement.clear_view_predecessors(&child_out);
             } else {
                 // True lag (views never proven) or ambiguous evidence:
                 // hold without re-actuation. The spent view-phase fence

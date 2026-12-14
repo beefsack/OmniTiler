@@ -283,9 +283,13 @@ impl WorldTransaction<'_> {
                             } else {
                                 // Confirmed arrival retires this flight:
                                 // hand the proof to any view follow this
-                                // operation owns (fresh receipt required
-                                // there) before the flight drops.
-                                self.latch_follow_from_member_arrival(&retained);
+                                // operation owns (the raw arrival proof
+                                // or a fresh receipt there) before the
+                                // flight drops.
+                                self.latch_follow_from_member_arrival(
+                                    &retained,
+                                    raw_arrival_proves,
+                                );
                             }
                         }
                         // Otherwise confirmed: the flight drops.
@@ -382,8 +386,7 @@ impl WorldTransaction<'_> {
                         // as outside input. A different known staged homing
                         // stays newer external input and wins below.
                         if key == source_key && raw_arrival_proves {
-                            // Confirmed: the flight drops without
-                            // re-actuation.
+                            self.latch_follow_from_member_arrival(&retained, raw_arrival_proves);
                         } else if key != source_key {
                             // When the current homing exactly matches a
                             // predecessor target backed by

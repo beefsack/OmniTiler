@@ -15359,6 +15359,101 @@ fn follow_threw_and_arrival_while_current_old_then_target_clears_and_idle_adopts
 }
 
 #[test]
+fn follow_raw_post_arrival_gapped_fact_then_threw_target_current_clears_and_idle_adopts() {
+    // N1 ordering: the follow's own MemberAttempt is Accepted with a
+    // translated native post at the target while the fresh member fact
+    // is gapped or still at the source, and the Desktop current is masked.
+    // Membership settles on the raw post proof alone and the Window flight
+    // genuinely retires, but the masked current cannot clear the
+    // predecessor. A later coherent target current landing
+    // with the select's unresolved late Threw clears the predecessor
+    // through the latched follow, and idle external adoption works
+    // afterwards.
+    for workspace in [
+        crate::world_report::NativeWorkspaceFact::Omitted,
+        crate::world_report::NativeWorkspaceFact::Value("n0".to_owned()),
+    ] {
+        assert_raw_follow_proof_with_masked_current(workspace);
+    }
+}
+
+fn assert_raw_follow_proof_with_masked_current(
+    workspace: crate::world_report::NativeWorkspaceFact,
+) {
+    let (mut engine, _home, away, third) = follow_threw_setup();
+    let native_ref = |native: &str| WorkspaceRef::Native {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
+    };
+    let mut arrived = follow_threw_mk(4, "n2", "n2", None);
+    arrived.native[0].current_known = false;
+    arrived.native[0].current_native = None;
+    arrived.windows[0].native_workspace = workspace;
+    arrived.member_attempts = vec![MemberAttempt {
+        operation_id: "op-3".to_owned(),
+        window: WindowId("w0".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: third.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(native_ref("n0")),
+        post: Some(native_ref("n2")),
+        attempt_ms: 7,
+    }];
+    let _ = accepted(&mut engine, &arrived);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|r| r.target.operation_id != "op-3"),
+        "follow window genuinely retired on the raw post proof: {:?}",
+        engine.world.settlement.retained
+    );
+    assert_eq!(
+        predecessor_entries(&engine),
+        vec!["op-2".to_owned()],
+        "masked current cannot retire the predecessor yet"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_follows
+            .get(&OutputId("out-a".to_owned()))
+            .is_some_and(|follow| follow.arrived),
+        "raw post proof latches the follow without an observed target home"
+    );
+    let mut landed = follow_threw_mk(5, "n2", "n2", None);
+    landed.view_attempts = vec![threw_view_attempt("op-2", "out-a", &away, "n0")];
+    let _ = accepted(&mut engine, &landed);
+    assert!(
+        predecessor_entries(&engine).is_empty(),
+        "target current plus unresolved late Threw clears via the raw-post-latched follow"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(third.as_str())
+    );
+    let _ = accepted(&mut engine, &follow_threw_mk(6, "n1", "n2", None));
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(away.as_str()),
+        "idle external switch adopts after the fence clears"
+    );
+}
+
+#[test]
 fn refused_follow_later_unrelated_move_does_not_prove_dead_follow() {
     // Refused-follow residual: the follow member attempt is proven
     // refused and its flight retires without arrival. A later

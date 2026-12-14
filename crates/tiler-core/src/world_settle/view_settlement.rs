@@ -139,13 +139,17 @@ impl WorldTransaction<'_> {
     /// predecessor fence already applied by the membership engine. This
     /// is the only latch: it sets `arrived` on the record registered at
     /// the follow's mint (never recreates one, so a follow removed by a
-    /// newer View or Migration cannot revive), requires fresh receipt
-    /// explicitly (a raw-post-only arrival does not latch, preserving
-    /// the prior fresh member fact requirement), and clears a ready
-    /// predecessor list in this same report when the coherent Desktop
-    /// current already matches the follow target. Refusal, close and
-    /// external-supersession drops never reach this handoff.
-    pub(crate) fn latch_follow_from_member_arrival(&mut self, retained: &RetainedTransfer) {
+    /// newer View or Migration cannot revive), latches on the raw
+    /// arrival proof (short-circuit) or a fresh receipt explicitly,
+    /// and clears a ready predecessor list in this same report only
+    /// when the coherent Desktop current already matches the follow
+    /// target. Refusal, close and external-supersession drops never
+    /// reach this handoff.
+    pub(crate) fn latch_follow_from_member_arrival(
+        &mut self,
+        retained: &RetainedTransfer,
+        raw_arrival_proves: bool,
+    ) {
         if !retained.target.follow {
             return;
         }
@@ -155,12 +159,13 @@ impl WorldTransaction<'_> {
         if self.world.staged.closes.contains(window) {
             return;
         }
-        let receipt_proves = self.world.staged.facts.get(window).is_some_and(|fact| {
-            fact.output.as_ref() == Some(&retained.target.target_output)
-                && self.effective_logical_receipt(fact).as_deref()
-                    == Some(retained.target.target_workspace.as_str())
-        });
-        if !receipt_proves {
+        let proved = raw_arrival_proves
+            || self.world.staged.facts.get(window).is_some_and(|fact| {
+                fact.output.as_ref() == Some(&retained.target.target_output)
+                    && self.effective_logical_receipt(fact).as_deref()
+                        == Some(retained.target.target_workspace.as_str())
+            });
+        if !proved {
             return;
         }
         let shared = self.connection.workspace_mode_setting()
@@ -196,8 +201,7 @@ impl WorldTransaction<'_> {
                             == Some(retained.target.target_workspace.as_str())
                 );
             if ready {
-                self.world.settlement.view_predecessors.remove(&output);
-                self.world.settlement.view_follows.remove(&output);
+                self.world.settlement.clear_view_predecessors(&output);
             }
         }
     }
@@ -724,8 +728,7 @@ impl WorldTransaction<'_> {
                     );
                     self.world
                         .settlement
-                        .view_predecessors
-                        .remove(&retained.target.target_output);
+                        .clear_view_predecessors(&retained.target.target_output);
                     superseded.push((
                         retained.target.target_output.clone(),
                         retained.target.operation_id.clone(),
@@ -1009,8 +1012,7 @@ impl WorldTransaction<'_> {
             }
             self.world
                 .settlement
-                .view_predecessors
-                .remove(&retained.target.target_output);
+                .clear_view_predecessors(&retained.target.target_output);
         }
         self.world.settlement.retained = keep;
         // External supersession retires only the output whose own flight was

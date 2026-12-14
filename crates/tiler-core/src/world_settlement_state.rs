@@ -49,7 +49,7 @@ pub(crate) struct ViewFollow {
     pub(crate) operation_id: String,
     pub(crate) target_workspace: String,
     /// Latched only when the follow's own `Window` flight retired on
-    /// confirmed arrival with fresh receipt proof.
+    /// confirmed arrival (raw post proof or fresh receipt proof).
     pub(crate) arrived: bool,
 }
 
@@ -248,6 +248,15 @@ impl SettlementState {
             retained_selection: BTreeMap::new(),
             selection_scopes: BTreeMap::new(),
         }
+    }
+
+    /// Clear one output's predecessor list and its follow record
+    /// together: a follow never outlives its predecessor list, and a
+    /// cleared list must not keep a stale follow able to retire a
+    /// later list.
+    pub(crate) fn clear_view_predecessors(&mut self, output: &OutputId) {
+        self.view_predecessors.remove(output);
+        self.view_follows.remove(output);
     }
 
     pub(crate) fn retain_view_predecessor(&mut self, old: RetainedTransfer) {

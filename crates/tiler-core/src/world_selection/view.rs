@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use crate::directional::OutputId;
 use crate::world_attempts::PropertyAttempt;
 use crate::world_report::{DetachedDestination, SwitchEvent, TransferKind, ViewRef};
@@ -18,7 +16,7 @@ impl WorldTransaction<'_> {
         let Some(binding) = self.world.settlement.retained_selection.get(output) else {
             return;
         };
-        let verdicts: BTreeMap<OutputId, ViewTargetVerdict> = binding
+        let verdicts: Vec<_> = binding
             .view_targets
             .iter()
             .filter(|(_, target)| target.is_pending())
@@ -36,27 +34,32 @@ impl WorldTransaction<'_> {
                     attempt,
                     self.view_predecessors_block(out),
                 );
-                (verdict != ViewTargetVerdict::Pending).then(|| (out.clone(), verdict))
+                if verdict == ViewTargetVerdict::Pending {
+                    return None;
+                }
+                // A same-home select can keep an older focus binding while
+                // replacing its View flight. Its verdict cannot retire
+                // correlation owned by the newer flight.
+                let clear = self.world.settlement.view_predecessors.contains_key(out)
+                    && !self.world.settlement.retained.iter().any(|flight| {
+                        flight.target.kind == TransferKind::View
+                            && &flight.target.target_output == out
+                            && flight.target.operation_id != binding.parent_op
+                    });
+                Some((out.clone(), verdict, clear))
             })
             .collect();
         if verdicts.is_empty() {
             return;
         }
+        for (out, _, clear) in &verdicts {
+            if *clear {
+                self.world.settlement.clear_view_predecessors(out);
+            }
+        }
         let mut refusals: Vec<(OutputId, crate::world_report::ViewRef)> = Vec::new();
         if let Some(binding) = self.world.settlement.retained_selection.get_mut(output) {
-            for (out, verdict) in verdicts {
-                // A same-home select can keep an older focus binding while
-                // replacing its View flight. That binding's verdict does not
-                // retire correlation owned by the newer flight.
-                if self.world.settlement.view_predecessors.contains_key(&out)
-                    && !self.world.settlement.retained.iter().any(|flight| {
-                        flight.target.kind == TransferKind::View
-                            && flight.target.target_output == out
-                            && flight.target.operation_id != binding.parent_op
-                    })
-                {
-                    self.world.settlement.view_predecessors.remove(&out);
-                }
+            for (out, verdict, _) in verdicts {
                 if let Some(target) = binding.view_targets.get_mut(&out)
                     && target.is_pending()
                 {
