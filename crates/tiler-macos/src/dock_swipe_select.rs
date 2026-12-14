@@ -836,9 +836,8 @@ impl SwipePoster for LiveSwipePoster {
             };
             let cancelled = || cancel.load(Ordering::SeqCst) || latch.cancelled();
             let fence_us = std::cell::Cell::new(0u64);
-            // Checked no-call flag: the boundary/guard sets it when the
-            // permit mark at the exact pre-post point refuses, so the
-            // typed superseded outcome survives the String error channel.
+            // Preserve a typed supersession across the non-composite
+            // boundary's String error channel.
             let superseded = std::cell::Cell::new(false);
             let mut observed = latch.generation();
             let boundary = |bounds| {
@@ -863,9 +862,8 @@ impl SwipePoster for LiveSwipePoster {
                 if cancelled() {
                     return Err("Dock swipe cancelled before dispatch".to_owned());
                 }
-                // Exact first-effect mark for the non-composite route
-                // (the composite guard marks after its post gates):
-                // checked here, immediately before the authorized post.
+                // The non-composite route posts directly after this boundary.
+                // The composite route must still pass its final sample.
                 if job.composite.is_none() && !crate::select_main_context::job_permit_mark_issued()
                 {
                     superseded.set(true);
@@ -905,11 +903,6 @@ impl SwipePoster for LiveSwipePoster {
                             fresh_gate_fence(&mut LiveGateReads, cancel, latch, "composite select")
                                 .map_err(|e| e.reason)?;
                             PreparedGesture27::recheck_post_gates()?;
-                            if !crate::select_main_context::job_permit_mark_issued() {
-                                superseded.set(true);
-                                return Err("Dock swipe superseded before first post".to_owned());
-                            }
-                            fence_us.set(crate::mc_presentation_trace::timing_now_us());
                             prepared = Some(plan);
                             Ok(())
                         })
@@ -924,17 +917,17 @@ impl SwipePoster for LiveSwipePoster {
                         LatchWait::Cancelled => CompositePark::Cancelled,
                     },
                 );
-                if superseded.get() {
+                composite_outcome?.map_err(refuse)?;
+                let plan = prepared.expect("fresh composite guard prepared the plan");
+                // Only the successful final sample, cancellation and
+                // deadline checks authorize marking and posting.
+                fence_us.set(crate::mc_presentation_trace::timing_now_us());
+                if !crate::select_main_context::job_permit_mark_issued() {
                     return Err(DispatchError::superseded(
                         "Dock swipe superseded before first post; no actuation".to_owned(),
                     ));
                 }
-                composite_outcome?.map_err(refuse)?;
-                // The full final sample and cancellation check authorize
-                // this first post. Do not log or marshal anything between.
-                let posted = prepared
-                    .expect("fresh composite guard prepared the plan")
-                    .post_prechecked();
+                let posted = plan.post_prechecked();
                 eprintln!(
                     "tiler-macos select route=composite-readback phase=accepted op={op} target={target} events={posted}"
                 );
