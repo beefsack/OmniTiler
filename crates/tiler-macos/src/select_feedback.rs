@@ -13,8 +13,6 @@
 //! path - the core owns every verdict from the staged row plus the
 //! observation.
 
-use std::collections::VecDeque;
-
 use crate::runtime::{RuntimeHandle, Shared, invalidate_clock, lock_shared};
 use crate::runtime_thread::EngineJob;
 use crate::runtime_types::{ClaimedSelect, CreationWitness};
@@ -719,18 +717,19 @@ impl RuntimeHandle {
     /// never touched the desktop), so the core holds the flight unproven
     /// — never re-actuated — until the fresh coherent echo corroborates
     /// the refusal and settles it back to the observed source. Dropped
-    /// sends keep the prior best-effort member admission (select-only
-    /// scope; the send barrier accounting is unchanged).
+    /// sends leave the barrier without a receipt: they were never called,
+    /// and this path has no fresh pinned-window home for before-call evidence.
     pub fn discard_select_pending(&self) -> bool {
-        let (dropped, authorized_selects): (VecDeque<ClaimedSelect>, Vec<bool>) = {
+        let authorized_selects = {
             let mut guard = lock_shared(&self.shared);
             if guard.select_busy {
                 return false;
             }
             guard.select_claim_pending = false;
-            let dropped: VecDeque<ClaimedSelect> = std::mem::take(&mut guard.select_pending);
-            // Discarded queued sends leave the barrier with no receipt
-            // owed (they never execute; fresh observation settles).
+            let mut dropped = std::mem::take(&mut guard.select_pending);
+            if dropped.is_empty() {
+                return false;
+            }
             let send_ops: Vec<Option<String>> = dropped
                 .iter()
                 .filter(|claim| {
@@ -745,77 +744,42 @@ impl RuntimeHandle {
             // Only a still-authorized select stages a genuine refusal
             // (and loses its grant); superseded/unissued claims drop
             // with zero attempts.
-            let authorized_selects: Vec<bool> = dropped
-                .iter()
-                .map(|claim| {
-                    !matches!(
-                        claim.action,
-                        crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
-                    ) && guard.select_actuator.revoke_claim_grant(claim)
-                })
-                .collect();
-            (dropped, authorized_selects)
+            dropped.retain(|claim| {
+                !matches!(
+                    claim.action,
+                    crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
+                ) && guard.select_actuator.revoke_claim_grant(claim)
+            });
+            dropped
         };
-        if dropped.is_empty() {
-            return false;
-        }
         let mut staged_select_refusal = false;
-        for (claim, authorized) in dropped.iter().zip(&authorized_selects) {
-            let is_send = matches!(
-                claim.action,
-                crate::runtime_types::InputSemanticAction::WorkspaceSend { .. }
-            );
-            if !is_send && !authorized {
-                continue;
-            }
-            if let Some(operation_id) = claim.operation_id.as_deref()
+        for claim in authorized_selects {
+            if let Some(operation_id) = claim.operation_id
                 && !operation_id.is_empty()
             {
                 use tiler_core::world_report::FrameSetter;
-                let job = if is_send {
-                    EngineJob::MemberAttempt {
-                        operation_id: operation_id.to_owned(),
-                        setter: FrameSetter::Refused,
-                        pre_sid: None,
-                        post_sid: None,
-                    }
-                } else {
-                    staged_select_refusal = true;
-                    EngineJob::ViewAttempt {
-                        operation_id: operation_id.to_owned(),
-                        target_output: claim
-                            .select_target_output
-                            .clone()
-                            .map(tiler_core::directional::OutputId),
-                        setter: FrameSetter::Refused,
-                        pre: None,
-                        post: None,
-                        baseline: None,
-                        post_member: None,
-                        terminal_reconcile: true,
-                    }
+                staged_select_refusal = true;
+                let job = EngineJob::ViewAttempt {
+                    operation_id,
+                    target_output: claim
+                        .select_target_output
+                        .map(tiler_core::directional::OutputId),
+                    setter: FrameSetter::Refused,
+                    pre: None,
+                    post: None,
+                    baseline: None,
+                    post_member: None,
+                    terminal_reconcile: true,
                 };
                 // Bump before enqueue (see `invalidate_clock` in runtime).
                 invalidate_clock(&self.shared);
-                // Select lane: terminal admission under one Shared
-                // lock across send + bare-gate arm (see
-                // `report_select_attempt`), so the bare receipt seals
-                // on the next same-content reread even with no owner
-                // change and a saturated lane never drops it. Send
-                // lane: prior best-effort admission, ordinary barrier
-                // accounting only (scope stays select-only).
-                let sent = if is_send {
-                    self.inbox.try_send_data(job)
+                // Terminal admission and the receipt gate arm under one
+                // lock, so a full data lane never drops the sole receipt.
+                let mut guard = lock_shared(&self.shared);
+                if self.inbox.send_terminal_data(job) {
+                    guard.select_actuator.set_terminal_view_receipt_owed(true);
                 } else {
-                    let mut guard = lock_shared(&self.shared);
-                    let sent = self.inbox.send_terminal_data(job);
-                    if sent {
-                        guard.select_actuator.set_terminal_view_receipt_owed(true);
-                    }
-                    sent
-                };
-                if !sent {
-                    lock_shared(&self.shared).diagnostics.data_dropped_full += 1;
+                    guard.diagnostics.data_dropped_full += 1;
                 }
             }
         }
@@ -1056,6 +1020,43 @@ mod tests {
         assert!(handle.claim_select_for_drain().is_none());
         assert!(!handle.discard_select_pending(), "empty drop stays quiet");
     }
+    #[test]
+    fn discard_queued_send_without_fresh_home_withholds_receipt_and_unblocks_select() {
+        let handle = test_handle();
+        {
+            let mut guard = lock_shared(&handle.shared);
+            let mut send = ClaimedSelect::tap(InputSemanticAction::WorkspaceSend {
+                index: 2,
+                follow: true,
+            });
+            send.operation_id = Some("send-1".to_owned());
+            guard.select_pending.push_back(send);
+            guard.select_actuator.send_stored();
+        }
+
+        assert!(handle.discard_select_pending());
+        // The sentinel must be the first data job: discard must not invent
+        // a member or follow-view attempt for a send that never drained.
+        assert!(handle.inbox.try_send_data(EngineJob::Observation {
+            pid: 9,
+            generation: 1,
+            seq: 1,
+            windows: Vec::new(),
+            focused_wid: None,
+        }));
+        assert!(matches!(
+            handle
+                .inbox
+                .recv(&std::sync::atomic::AtomicBool::new(false)),
+            Some(EngineJob::Observation { pid: 9, .. })
+        ));
+        publish(&handle, "op-2");
+        let select = handle
+            .claim_select_for_drain()
+            .expect("discarded send leaves no barrier waiting for an ack");
+        assert_eq!(select.operation_id.as_deref(), Some("op-2"));
+    }
+
     #[test]
     fn discard_stages_terminal_refusal_past_full_data_lane() {
         // Terminal edge: the data lane is saturated, so the legacy
