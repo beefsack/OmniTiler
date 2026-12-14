@@ -33,14 +33,11 @@
 //! convergence. Audit the complete trace and independent final row/current
 //! separately before using a late run as convergence evidence.
 //!
-//! In signed evidence, numbered (three runs) and Right ×3 (one) reached the
-//! exact final Desktop with zero intermediate, stale, or wasted dispatches,
-//! but neither established the issued-before-arrival schedule. Late Previous
-//! stayed at position 2 rather than returning to 1; the burst arms were not
-//! run. The first numbered follow-up's final proof included a 21 ms
-//! `AXWindows` read, and removing that cost alone would still have left it
-//! late. Do not weaken live proof or treat late convergence as coalescing
-//! evidence. See the live macOS testing guide for the measurement limits.
+//! Signed native convergence (including Previous through a selector gap
+//! and both 13-press arms) does not prove the issued-before-arrival
+//! stimulus. The guard can take longer than the remaining arrival window.
+//! Do not weaken the guard or treat late convergence as coalescing
+//! evidence. See the live macOS testing guide for the measured results.
 //!
 //! Intermediate resolved
 //! targets are simulation inference (the producer emits no target on

@@ -769,13 +769,29 @@ and clean teardown. Counts below exclude setup or shutdown refusals.
 
 | Arm | Runs | Native result | Issued-before-arrival stimulus |
 | --- | ---: | --- | --- |
-| Right once | 2 | All five owned Desktops qualified; exact 1 → 2, no stale or wasted dispatch | Single-hop calibration only |
+| Right once | 3 | All five owned Desktops qualified; exact 1 → 2, no stale or wasted dispatch | Single-hop calibration only |
 | Numbered | 3 | Exact 1 → 5 → 4 in all three; no stale, wasted, or intermediate dispatches | Not established |
 | Right ×3 | 1 | Exact 1 → 2 → 4; no stale, wasted, or intermediate dispatches | Not established |
-| Issued Previous | 1 | Only 1 → 2; expected return did not issue, and the final current was 2 | Not established; stopped on wrong final |
-| Both 13-press variants | 0 | Not run after the Previous stop | Not established |
+| Previous, after selector-gap fix | 3 | Exact 1 → 2 → 1 with two posts each | Not established; Previous acknowledged after arrival in all three |
+| 13 presses, first 5 | 1 | Exact 1 → 5 → 4 with two posts | Not established |
+| 13 presses, first 4 | 1 | Exact 1 → 4 with one post | Not established |
 
-The issued-rapid rows remain unproven with guarded synthetic input. In
+The patched runs included a passing Right-once calibration (counted above).
+Previous and both bursts had no stale, wasted, or intermediate dispatches.
+Native readback matched the expected final Desktop and pinned rows, and
+restoration was clean in all six runs. Before the fix, a late Previous was
+acknowledged but never dispatched and left the current Desktop at position
+2. In the three patched Previous runs, core acknowledged Previous
+12.138, 18.393, and 12.486 ms after the first verified arrival. Each trace
+showed `current_known=false` on the selected output after that
+acknowledgement and before the return dispatch. The offline
+`stale_previous_select_survives_held_selector_gap_and_posts_once` regression
+checks that the original select survives being held and posts once. The
+signed runs prove the native result for that after-arrival variant, not
+execution inside the issued-before-arrival window.
+
+The issued-rapid rows remain unproven with guarded synthetic input on the
+tested host: the required guard reads dominate the available window. In
 numbered runs the first arrival was about 52–66 ms after issue. Controller
 down-to-down gaps closely tracked tap intake gaps; the native down call
 itself took under 0.1 ms for the measured follow-ups. On the first follow-up
