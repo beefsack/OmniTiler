@@ -1897,7 +1897,14 @@ pub(crate) fn bind_select_plan(
     // Already-bound fields narrow the op-only lookup (never a sibling's
     // row when the claim's own output/target is bound); a planless claim
     // keeps the prior first-target semantics in engine order, shared
-    // fan-out included. No match falls through to the no-flight path.
+    // fan-out included — but a held row is never bound: held means the
+    // last evidence was possibly-executed or gapped, so the row may
+    // keep its descriptor ungranted (`refresh_select_claims` HeldOnly)
+    // yet must never become the live plan. In a shared fan-out a held
+    // first row (out-a) must not shadow a live sibling (out-b): the
+    // lookup skips held rows, and when every matching row is held no
+    // plan binds until a later coherent reply publishes one live. No
+    // match falls through to the no-flight path.
     let (bound_output, bound_workspace) = bound_select_target(claim);
     let transfer = session
         .engine_mut()
@@ -1906,6 +1913,7 @@ pub(crate) fn bind_select_plan(
         .find(|target| {
             target.operation_id == operation_id
                 && matches!(target.kind, tiler_core::world_report::TransferKind::View)
+                && !target.held
                 && bound_output.is_none_or(|out| target.target_output.0 == out)
                 && bound_workspace.is_none_or(|ws| target.target_workspace == ws)
         });
@@ -16815,6 +16823,361 @@ mod trailing_join_tests {
                 .any(|entry| entry.outcome == "select-held"),
             "retained held descriptor is never counted as a held drop"
         );
+    }
+
+    /// One display domain row for the shared fan-out fixtures below.
+    fn fanout_domain(
+        cg_id: u32,
+        uuid: &str,
+        out: &str,
+        space: u64,
+        current: bool,
+        x: i32,
+    ) -> NativeDomain {
+        NativeDomain {
+            cg_id,
+            uuid: Some(uuid.to_owned()),
+            output: OutputId(out.to_owned()),
+            workspace: WorkspaceId(crate::topology::workspace_key(space)),
+            space,
+            current,
+            readable: true,
+            bounds: Rect {
+                x,
+                y: 0,
+                w: 1440,
+                h: 900,
+            },
+            visible: Rect {
+                x,
+                y: 25,
+                w: 1440,
+                h: 875,
+            },
+        }
+    }
+
+    fn fanout_ctx(revision: u64, domains: Vec<NativeDomain>) -> Arc<NativeContext> {
+        Arc::new(NativeContext {
+            revision,
+            domains,
+            skipped: Vec::new(),
+            detached_spaces: std::collections::BTreeMap::new(),
+        })
+    }
+
+    /// Shared-mode two-display harness: out-a (cg 1, spaces 1 current /
+    /// 11) and out-b (cg 2, spaces 2 current / 12), bootstrapped through
+    /// one applied reconcile so a numbered select fans one operation out
+    /// to both outputs core-side.
+    #[allow(clippy::type_complexity)]
+    fn shared_fanout_harness() -> (
+        WorldSession,
+        RetainedCore,
+        Arc<Mutex<Shared>>,
+        Arc<Inbox>,
+        Arc<Mutex<Vec<FocusRequest>>>,
+        Arc<NativeContext>,
+    ) {
+        let two = fanout_ctx(
+            9,
+            vec![
+                fanout_domain(1, UUID_1, "out-a", 1, true, 0),
+                fanout_domain(1, UUID_1, "out-a", 11, false, 0),
+                fanout_domain(2, UUID_2, "out-b", 2, true, 1440),
+                fanout_domain(2, UUID_2, "out-b", 12, false, 1440),
+            ],
+        );
+        let session = WorldSession::new(
+            true,
+            FocusRoute::Slps,
+            Arc::new(ObservationClock::new()),
+            &[(
+                "mode".to_owned(),
+                tiler_core::connection::RawSettingValue::String("shared".to_owned()),
+            )],
+        );
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness_with_session(session, Arc::clone(&two), RetainedCore::default());
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &two,
+        );
+        (session, retained, shared, inbox, focus_queue, two)
+    }
+
+    fn fanout_reconcile(
+        session: &mut WorldSession,
+        retained: &mut RetainedCore,
+        shared: &Arc<Mutex<Shared>>,
+        inbox: &Arc<Inbox>,
+        focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
+        ctx: &Arc<NativeContext>,
+    ) {
+        match dispatch_report(
+            session,
+            retained,
+            shared,
+            inbox,
+            focus_queue,
+            8,
+            crate::world_runtime::DispatchContext::native(Arc::clone(ctx)),
+            Vec::new(),
+            None,
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::Applied { .. } | DispatchVerdict::Duplicate => {}
+            other => panic!("fan-out reconcile must apply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_select_fanout_binds_live_sibling_over_held_first_row() {
+        // Review-6 regression: one shared-mode operation fans out to
+        // out-a (held behind a selector gap, first in engine order) and
+        // out-b (live). Refresh grants only out-b; the planless claim's
+        // live bind must skip the held row and bind out-b. Binding
+        // out-a instead leaves the claim unactionable (no grant names
+        // out-a) and drops it when out-a's row retires.
+        let (mut session, mut retained, shared, inbox, focus_queue, two) = shared_fanout_harness();
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        let trace = crate::mc_presentation_trace::capture_timing(|| {
+            // Force the select dispatch stale so the claim stores
+            // planless under its core-acknowledged operation (the exact
+            // patch-06 shape), then a coherent carrier publishes the
+            // fan-out with out-a held and out-b live.
+            let moved = Arc::new(NativeContext {
+                revision: 10,
+                ..(*two).clone()
+            });
+            let moved_hook = Arc::clone(&moved);
+            let shared_hook = Arc::clone(&shared);
+            lock_shared(&shared)
+                .post_accept_hook
+                .lock()
+                .unwrap()
+                .replace(Arc::new(move || {
+                    let mut guard = lock_shared(&shared_hook);
+                    guard.topology_revision = moved_hook.revision;
+                    guard.native_context = Some(Arc::clone(&moved_hook));
+                }));
+            handle_select_action_with(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+                ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+                true,
+            );
+            lock_shared(&shared).post_accept_hook.lock().unwrap().take();
+            let op = lock_shared(&shared)
+                .select_pending
+                .front()
+                .cloned()
+                .expect("stale fan-out claim queued")
+                .operation_id
+                .expect("acknowledged op rides");
+            assert!(
+                lock_shared(&shared)
+                    .select_pending
+                    .front()
+                    .expect("queued claim")
+                    .select_target_output
+                    .is_none(),
+                "stale dispatch binds no plan"
+            );
+            // Selector gap carrier: out-a absent (its retained flight
+            // holds), out-b readable and live.
+            let gap = fanout_ctx(
+                11,
+                vec![
+                    fanout_domain(2, UUID_2, "out-b", 2, true, 1440),
+                    fanout_domain(2, UUID_2, "out-b", 12, false, 1440),
+                ],
+            );
+            {
+                let mut guard = lock_shared(&shared);
+                guard.topology_revision = gap.revision;
+                guard.native_context = Some(Arc::clone(&gap));
+            }
+            fanout_reconcile(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &gap,
+            );
+            let reply = session.sequencer().last_reply().expect("gap reply applies");
+            assert_eq!(
+                reply
+                    .transfers
+                    .iter()
+                    .map(|row| (
+                        row.operation_id.as_str(),
+                        row.target_output.0.as_str(),
+                        row.target_workspace.as_str(),
+                        row.held,
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (op.as_str(), "out-a", "ws-2", true),
+                    (op.as_str(), "out-b", "ws-2", false),
+                ],
+                "held out-a ordered before live out-b under one operation"
+            );
+            let bound = lock_shared(&shared)
+                .select_pending
+                .front()
+                .cloned()
+                .expect("claim survives the gap carrier");
+            assert_eq!(
+                bound.select_target_output.as_deref(),
+                Some("out-b"),
+                "live bind skips the held first row"
+            );
+            assert_eq!(bound.select_target_workspace.as_deref(), Some("ws-2"));
+            {
+                let guard = lock_shared(&shared);
+                assert!(
+                    guard.select_actuator.claim_grant_actionable(
+                        &bound,
+                        guard.clock.get(),
+                        guard.native_publication,
+                    ),
+                    "the bound live sibling is actionable under out-b's grant"
+                );
+            }
+            // Out-a retires by arrival proof (its current proves the
+            // target): the claim bound to out-b must survive.
+            let back = fanout_ctx(
+                12,
+                vec![
+                    fanout_domain(1, UUID_1, "out-a", 1, false, 0),
+                    fanout_domain(1, UUID_1, "out-a", 11, true, 0),
+                    fanout_domain(2, UUID_2, "out-b", 2, true, 1440),
+                    fanout_domain(2, UUID_2, "out-b", 12, false, 1440),
+                ],
+            );
+            {
+                let mut guard = lock_shared(&shared);
+                guard.topology_revision = back.revision;
+                guard.native_context = Some(Arc::clone(&back));
+            }
+            fanout_reconcile(
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                &back,
+            );
+            let reply = session
+                .sequencer()
+                .last_reply()
+                .expect("retire reply applies");
+            assert_eq!(
+                reply
+                    .transfers
+                    .iter()
+                    .map(|row| (row.target_output.0.as_str(), row.held))
+                    .collect::<Vec<_>>(),
+                vec![("out-b", false)],
+                "out-a's row retired, out-b's live row remains"
+            );
+            let surviving = lock_shared(&shared)
+                .select_pending
+                .front()
+                .cloned()
+                .expect("out-a retiring must not drop the claim");
+            assert_eq!(
+                surviving.select_target_output.as_deref(),
+                Some("out-b"),
+                "claim still bound to the live sibling"
+            );
+            // Drain through the real grant gate and post exactly once
+            // via the fake-native harness.
+            let claim = handle
+                .claim_select_for_drain()
+                .expect("bound live sibling drains");
+            assert_eq!(claim.operation_id.as_deref(), Some(op.as_str()));
+            let permit = handle
+                .select_issue_permit(&claim)
+                .expect("live sibling issue permit");
+            crate::dock_swipe_select_tests::classic_trace_leg(&op, "out-b", permit, 1, 277);
+            handle.release_select_after_drain();
+        });
+        let mut posts_b = 0;
+        let mut posts_a = 0;
+        for line in trace.lines() {
+            let fields: std::collections::HashMap<_, _> = line
+                .split_whitespace()
+                .filter_map(|word| word.split_once('='))
+                .collect();
+            if fields.get("event") != Some(&"post") {
+                continue;
+            }
+            match fields.get("out").copied() {
+                Some("out-b") => posts_b += 1,
+                Some("out-a") => posts_a += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(posts_b, 1, "exactly one native post, to out-b: {trace}");
+        assert_eq!(posts_a, 0, "no native post to the held sibling: {trace}");
+    }
+
+    #[test]
+    fn shared_select_bind_workspace_mismatch_binds_nothing() {
+        // Mismatch permutation: a claim already bound to a workspace the
+        // live sibling row does not name must bind nothing (already-
+        // bound fields keep narrowing the lookup), never the live row.
+        let (mut session, mut retained, shared, inbox, focus_queue, two) = shared_fanout_harness();
+        handle_select_action_with(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 }),
+            true,
+        );
+        let op = lock_shared(&shared)
+            .select_pending
+            .front()
+            .cloned()
+            .expect("fan-out claim queued")
+            .operation_id
+            .expect("operation rides");
+        assert!(
+            session.engine_mut().retained_transfers().iter().any(|row| {
+                row.operation_id == op && row.target_output.0 == "out-b" && !row.held
+            }),
+            "a live out-b row stands for the operation"
+        );
+        let mut claim = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+        claim.operation_id = Some(op.clone());
+        claim.select_target_output = Some("out-b".to_owned());
+        claim.select_target_workspace = Some("ws-9".to_owned());
+        bind_select_plan(&mut session, &two, &mut claim, &op, None);
+        assert_eq!(
+            claim.select_target_output, None,
+            "bound workspace mismatch binds no live sibling row"
+        );
+        assert_eq!(claim.select_target_workspace, None);
+        assert_eq!(claim.select_native_binding, None);
     }
 
     #[test]
