@@ -2024,6 +2024,14 @@ pub(crate) mod live {
         }
         super::spend_leg(budget, cleanup, "goto-press")?;
         action_gates()?;
+        // Exact first-effect mark when Mission Control was already open
+        // (no toggle issued this job): the last check before the AX
+        // press. Cleanup legs bypass it so restoration can proceed.
+        if !cleanup && !crate::select_main_context::job_permit_mark_issued() {
+            return Err(McError::Superseded(
+                "MC goto press superseded before dispatch; no press sent".to_owned(),
+            ));
+        }
         crate::select_main_context::job_mark_view_called();
         crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS).map_err(|code| {
             McError::Dispatch(format!(
@@ -3835,5 +3843,51 @@ mod tests {
             polls, 1,
             "the token set during the first read stops the poll before its next read"
         );
+    }
+
+    #[test]
+    fn live_mc_goto_presses_are_permit_guarded_before_dispatch() {
+        // Already-open MC issues no toggle, so each live press recording
+        // the selector as called must check the permit itself and return
+        // before the mark and the AX dispatch. Source-shape only (these
+        // legs need live AX); `true` below means the cleanup bypass stays.
+        let source = include_str!("mc_lifecycle.rs");
+        let live = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("live source precedes the tests module");
+        const CALLED: &str = "crate::select_main_context::job_mark_view_called();";
+        const PERMIT: &str = "crate::select_main_context::job_permit_mark_issued()";
+        const DISPATCH: &str = "crate::ffi::ax_perform_action(&target, MC_ACTION_PRESS)";
+        assert_eq!(
+            live.matches(CALLED).count(),
+            2,
+            "all live view-called sites are covered below"
+        );
+        for (start, cleanup_bypass) in [
+            ("fn mc_goto_pressed(", true),
+            ("fn pinned_goto_leg(", false),
+        ] {
+            let from = live.find(start).expect(start);
+            let seg = &live[from..from + live[from..].find("\n    }").expect("fn end")];
+            assert_eq!(seg.matches(CALLED).count(), 1, "{start}");
+            let permit = seg.find(PERMIT).expect("permit guard");
+            let condition = if cleanup_bypass {
+                "if !cleanup && !"
+            } else {
+                "if !"
+            };
+            assert!(seg[..permit].ends_with(condition), "{start} permit guard");
+            let branch = seg[permit + PERMIT.len()..]
+                .strip_prefix(" {")
+                .expect("permit guard body");
+            assert!(branch.trim_start().starts_with("return Err"));
+            let called = seg.find(CALLED).expect("view-called mark");
+            let dispatch = seg.find(DISPATCH).expect("AX dispatch");
+            assert!(
+                permit < called && called < dispatch,
+                "{start}: guarded return -> called -> AX dispatch"
+            );
+        }
     }
 }
