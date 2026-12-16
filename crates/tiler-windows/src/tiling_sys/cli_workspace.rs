@@ -3,8 +3,7 @@ use super::*;
 
 /// Exact-owner out-of-hook fullscreen toggle for the normal `tile` loop only
 /// (item 9 test-needed route; the hook still filters injected Win+F11).
-/// Reuses the production Win+F11 authority verbatim: the `toggle_gate_outcome`
-/// suspend/elevated fence (owned-fullscreen exemption preserved), a fresh
+/// Reuses the production Win+F11 authority verbatim: a fresh
 /// observation, the live-foreground `snap_origins` origin (never a carried
 /// HWND), the `member_matches` origin binding, and the `revalidate_target`
 /// focus/identity/scope/lifetime/proof gates with the focus-relaxed overlay
@@ -34,14 +33,9 @@ fn dispatch_fullscreen_cli_toggle(
             "outcome": outcome,
         })
     };
-    // Production per-intent fence first, before any observation.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        log_json_at(&state.log_path, settle(outcome));
-        return;
-    }
+    // No suspension/elevation fence: the explicit toggle reaches the
+    // production authority below (and the core) regardless of the
+    // foreground window; the post-core lanes fence writes.
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut retained: Vec<RetainedRow> = Vec::new();
     let Some(mut observed) = state.observe(me, fulls, &mut skipped, &mut retained) else {
@@ -209,7 +203,7 @@ fn dispatch_fullscreen_cli_toggle(
 /// Exact-owner out-of-hook float toggle for the normal `tile` loop only
 /// (item 8 test-needed route, tentative pending user review; the hook still
 /// filters injected Win+G). Reuses the production Win+G authority verbatim
-/// through `dispatch_float_intent`: the suspend/elevated fence, a fresh
+/// through `dispatch_float_intent`: a fresh
 /// observation, the live-foreground `snap_origins` origin (never a carried
 /// HWND), origin re-resolution with member/lifetime/proof/scope fences, the
 /// overlay and workspace-mode fences, and the Engine-candidate commit with
@@ -225,25 +219,9 @@ fn dispatch_float_cli_toggle(
     fulls: &[Rect],
     areas: &[MonitorArea],
 ) {
-    // Production per-intent fence first, before any observation.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(
-            &state.log_path,
-            serde_json::json!({
-                "event": "float-toggle",
-                "tick": tick,
-                "edge": "cli",
-                "disposition": "consumed",
-                "outcome": outcome,
-            }),
-        );
-        return;
-    }
+    // No suspension/elevation fence: the explicit toggle reaches the
+    // production dispatcher below (and the core) regardless of the
+    // foreground window; the post-core lanes fence writes.
     // Live-foreground origin through the same map the hook binds chords
     // against; never a carried HWND, never a retarget. The dispatch
     // re-resolves it against its own fresh observation, so a foreground
@@ -296,8 +274,8 @@ fn dispatch_float_cli_toggle(
 /// Exact-owner out-of-hook sticky toggle for the normal `tile` loop only
 /// (item 8 test-needed route, tentative pending user review; the hook still
 /// filters injected Win+Shift+G). Reuses the production Win+Shift+G
-/// authority verbatim through `dispatch_sticky_intent` with the same fences
-/// and origin contract as the float arm above. Logs `sticky-toggle`.
+/// authority verbatim through `dispatch_sticky_intent` with the same
+/// origin contract as the float arm above. Logs `sticky-toggle`.
 fn dispatch_sticky_cli_toggle(
     state: &mut TileLoop,
     me: &ProcessIdentity,
@@ -306,24 +284,9 @@ fn dispatch_sticky_cli_toggle(
     fulls: &[Rect],
     areas: &[MonitorArea],
 ) {
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(
-            &state.log_path,
-            serde_json::json!({
-                "event": "sticky-toggle",
-                "tick": tick,
-                "edge": "cli",
-                "disposition": "consumed",
-                "outcome": outcome,
-            }),
-        );
-        return;
-    }
+    // No suspension/elevation fence: the explicit toggle reaches the
+    // production dispatcher below (and the core) regardless of the
+    // foreground window; the post-core lanes fence writes.
     let foreground_hwnd = crate::ffi::foreground_window();
     let origin = state.snap_origins.get(&foreground_hwnd).cloned();
     let Some(origin) = origin.filter(|o| !o.token.is_empty()) else {
@@ -375,10 +338,11 @@ fn dispatch_sticky_cli_toggle(
 /// previous/relative forms), through the existing project-owned fullscreen
 /// toggle below for `fullscreen`, or through the existing hook float/sticky
 /// dispatch arms below for `float`/`sticky`. Normal `tile` only (proof
-/// owners refuse without effect); workspace ops gate fullscreen and elevated
-/// foreground like the hook path while the fullscreen/float/sticky ops route
-/// through the production `toggle_gate_outcome` (owned-fullscreen exemption
-/// preserved); the keyboard takeover switch never gates this (out-of-hook
+/// owners refuse without effect); no suspension/elevation fence gates
+/// any op — every explicit op reaches its production dispatch and the
+/// core, and the post-core lanes fence writes the host cannot carry out
+/// under a fullscreen/elevated foreground; the keyboard takeover switch
+/// never gates this (out-of-hook
 /// dogfood/recovery). The request is deleted before dispatch so there is no
 /// replay; a malformed or mismatched body is consumed the same way with a
 /// `refused` outcome. Sends carry no chord origin: the mover is the live
@@ -472,24 +436,10 @@ pub(super) fn poll_workspace_cli_request(
         dispatch_sticky_cli_toggle(state, me, store, dir, fulls, areas);
         return;
     }
-    if suspend_read(state, me, fulls).veto.block {
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(
-            &state.log_path,
-            workspace_log(state, tick, op, request.index, "cli", "suspended"),
-        );
-        return;
-    }
-    if foreground_elevated(me) {
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(
-            &state.log_path,
-            workspace_log(state, tick, op, request.index, "cli", "elevated-foreground"),
-        );
-        return;
-    }
+    // No suspension/elevation fence: every explicit op below reaches its
+    // production dispatch (and the core) regardless of the foreground
+    // window; the post-core lanes fence whatever the host cannot carry
+    // out while a fullscreen/elevated foreground holds the session.
     // The world route resolves every select/send target in core (selects
     // from the cursor-first switch target, CLI sends from the mover's
     // retained home else the migration/control action context); the

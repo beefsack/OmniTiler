@@ -274,7 +274,6 @@ fn workspace_tiling_dispatch_ignores_ups_repeats_and_passed_chords() {
                 announce: false,
                 tick: std::time::Instant::now(),
             },
-            None,
         );
     }
     dispatch_workspace_tiling_intent(
@@ -291,7 +290,6 @@ fn workspace_tiling_dispatch_ignores_ups_repeats_and_passed_chords() {
             announce: false,
             tick: std::time::Instant::now(),
         },
-        None,
     );
     assert_eq!(state.tick, tick);
 }
@@ -312,40 +310,15 @@ fn workspace_tiling_dispatch_refuses_without_takeover() {
         &[],
         &[],
         tiling_intent(),
-        None,
     );
     assert_eq!(state.tick, tick + 1);
 }
 
 #[test]
-fn workspace_tiling_dispatch_refuses_on_injected_fence() {
-    // A blocked suspend/elevated fence settles without toggling: the
-    // injected outcome pins the refusal deterministically instead of
-    // reading ambient foreground state.
-    let mut state = test_state();
-    state.keyboard.takeover = true;
-    let tick = state.tick;
-    let (dir, store) = test_ledger("tiling-fence");
-    for gate in [Some("suspended"), Some("elevated-foreground")] {
-        dispatch_workspace_tiling_intent(
-            &mut state,
-            &fake_me(),
-            &store,
-            &dir,
-            &[],
-            &[],
-            tiling_intent(),
-            gate,
-        );
-    }
-    assert_eq!(state.tick, tick + 2);
-}
-
-#[test]
 fn workspace_tiling_dispatch_refuses_without_scope() {
-    // `test_state` ships with no active output: with takeover on and a
-    // clear fence the down still settles with no side effects (never a
-    // guessed fallback), before any observation or Engine work.
+    // `test_state` ships with no active output: with takeover on the down
+    // still settles with no side effects (never a guessed fallback),
+    // before any observation or Engine work.
     let mut state = test_state();
     state.keyboard.takeover = true;
     assert!(state.active_output.is_empty());
@@ -358,9 +331,8 @@ fn workspace_tiling_dispatch_refuses_without_scope() {
         &dir,
         &[],
         &[],
-        tiling_intent(),
-        None,
-    );
+            tiling_intent(),
+        );
     assert_eq!(state.tick, tick + 1);
     assert!(state.active_output.is_empty());
 }

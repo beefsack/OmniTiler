@@ -202,19 +202,6 @@ pub(super) fn dispatch_float_intent(
         log_json_at(&log_path, line);
         return;
     };
-    // Fresh per-intent suspension/elevation fence (workspace_tick parity):
-    // newly intercepted suspended/elevated chords settle here with no side
-    // effects. The suspend read exempts verified managed overlays; the target
-    // revalidation below refuses protected windows.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        let mut line = settle(outcome);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        log_json_at(&log_path, line);
-        return;
-    };
     let Some(chord) = observe_chord_intent(state, me, fulls, areas) else {
         let mut line = settle("observation-failed");
         line["origin"] = serde_json::Value::from(origin.token.clone());
@@ -368,19 +355,6 @@ pub(super) fn dispatch_orientation_intent(
         log_json_at(&log_path, line);
         return;
     };
-    // Fresh per-intent suspension/elevation fence (workspace_tick parity):
-    // newly intercepted suspended/elevated chords settle here with no side
-    // effects. The suspend read exempts verified managed overlays, and the
-    // target revalidation below refuses protected windows.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        let mut line = settle(outcome);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        log_json_at(&log_path, line);
-        return;
-    };
     let Some(chord) = observe_chord_intent(state, me, fulls, areas) else {
         let mut line = settle("observation-failed");
         line["origin"] = serde_json::Value::from(origin.token.clone());
@@ -504,11 +478,10 @@ pub(super) fn dispatch_orientation_intent(
 /// [`toggle_workspace_tiling`] (same per-workspace state, same release
 /// domain, same pending-release coverage); the chord-time origin rides only
 /// for mask/queue parity and is ignored, so no focus or window policy is
-/// added. Only the down dispatches; key-ups and repeats are trace-only.
-/// `gate` is the live suspend/elevated fence outcome injected by the
-/// `keyboard_tick` call site (see [`dispatch_launch_intent`]), so dispatch
-/// never depends on ambient foreground state and owner-dispatch tests stay
-/// deterministic on headless runners.
+/// added. Only the down dispatches; key-ups and repeats are trace-only. No
+/// suspension/elevation fence: the explicit toggle reaches the core through
+/// [`toggle_workspace_tiling`] regardless of foreground window state, and
+/// the post-core lanes fence whatever the host cannot carry out.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_workspace_tiling_intent(
     state: &mut TileLoop,
@@ -518,7 +491,6 @@ pub(super) fn dispatch_workspace_tiling_intent(
     fulls: &[Rect],
     areas: &[MonitorArea],
     intent: crate::snapkey::QueuedWorkspaceTilingIntent,
-    gate: Option<&'static str>,
 ) {
     let log_path = state.log_path.clone();
     // Key-ups close the pair and passed chords never dispatch: trace-only so
@@ -559,14 +531,6 @@ pub(super) fn dispatch_workspace_tiling_intent(
         log_json_at(&log_path, line);
         return;
     }
-    // Fresh per-intent suspension/elevation fence (workspace_tick parity),
-    // injected precomputed by the caller: newly intercepted
-    // suspended/elevated chords settle here with no side effects.
-    if let Some(outcome) = gate {
-        let line = settle(outcome);
-        log_json_at(&log_path, line);
-        return;
-    }
     // Same live scope the tray checkbox toggles: the active workspace of the
     // active output. Without a readable scope the chord settles with no side
     // effects (never a guessed fallback).
@@ -579,8 +543,8 @@ pub(super) fn dispatch_workspace_tiling_intent(
     toggle_workspace_tiling(state, me, store, dir, fulls, areas, &output);
 }
 
-/// Win+Shift+G sticky toggle: the adapter fences (suspend/elevated, fresh
-/// observation, origin re-resolution) run here, then the world-owned
+/// Win+Shift+G sticky toggle: the adapter fences (fresh observation and
+/// origin re-resolution) run here, then the world-owned
 /// `ToggleSticky` command decides the sticky-on versus sticky-off direction,
 /// the float/tile conversion, and the rehome to the current workspace.
 /// Workspace-mode and fullscreen/maximized/overlay holds refuse in the core;
@@ -626,18 +590,6 @@ pub(super) fn dispatch_sticky_intent(
     let Some(origin) = intent.origin.clone() else {
         state.snap_advance = None;
         let line = settle("origin-vanished");
-        log_json_at(&log_path, line);
-        return;
-    };
-    // Fresh per-intent suspension/elevation fence (workspace_tick parity):
-    // newly intercepted suspended/elevated chords settle here with no side
-    // effects; the world command below only runs for a live managed member.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        let mut line = settle(outcome);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
         log_json_at(&log_path, line);
         return;
     };

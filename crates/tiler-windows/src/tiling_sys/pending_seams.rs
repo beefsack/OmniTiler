@@ -102,15 +102,6 @@ pub(super) fn inject_pending_suspend(blocked: Option<bool>) {
     INJECTED_SUSPEND.with(|slot| slot.set(blocked));
 }
 
-/// Script an ordered suspend verdict per gate read (test-only, offline):
-/// intake and flush rechecks each consume one entry in order.
-#[cfg(test)]
-pub(super) fn inject_pending_suspend_seq(seq: Vec<bool>) {
-    INJECTED_SUSPEND_SEQ.with(|slot| {
-        *slot.borrow_mut() = seq.into_iter().collect();
-    });
-}
-
 #[cfg(test)]
 pub(super) fn inject_pending_stop(stopped: bool) {
     INJECTED_STOP.with(|slot| slot.set(stopped));
@@ -136,15 +127,6 @@ pub(super) struct InjectedElevProbe {
 #[cfg(test)]
 pub(super) fn inject_pending_elevated(elevated: Option<bool>) {
     INJECTED_ELEVATED.with(|slot| slot.set(elevated));
-}
-
-/// Script an ordered elevation verdict per gate read (test-only, offline):
-/// intake and flush rechecks each consume one entry in order.
-#[cfg(test)]
-pub(super) fn inject_pending_elevated_seq(seq: Vec<bool>) {
-    INJECTED_ELEVATED_SEQ.with(|slot| {
-        *slot.borrow_mut() = seq.into_iter().collect();
-    });
 }
 
 /// Script the elevation probe's native inputs (test-only, offline): the

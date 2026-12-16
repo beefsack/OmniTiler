@@ -95,29 +95,6 @@ pub(super) fn dispatch_maximize_intent(
         );
         return;
     };
-    // Fresh per-intent suspension/elevation fence (workspace_tick
-    // parity): newly intercepted suspended/elevated chords settle
-    // here with no side effects. The suspend read exempts verified
-    // managed overlays, and the target revalidation below refuses
-    // protected windows, so only a live managed member toggles.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "maximize-toggle",
-                "tick": tick,
-                "correlation": correlation.as_str(),
-                "edge": intent.edge.as_str(),
-                "disposition": "consumed",
-                "outcome": outcome,
-                "origin": origin.token,
-            }),
-        );
-        return;
-    };
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut retained: Vec<RetainedRow> = Vec::new();
     let Some(mut observed) = state.observe(me, fulls, &mut skipped, &mut retained) else {
@@ -360,31 +337,11 @@ pub(super) fn dispatch_fullscreen_intent(
         );
         return;
     };
-    // Fresh per-intent suspension/elevation fence (workspace_tick
-    // parity): newly intercepted suspended/elevated chords settle
-    // here with no side effects. The suspend read exempts the
-    // verified managed foreground, so exiting our owned
-    // fullscreen still proceeds; app-owned frames refuse in the
-    // core with its closed `fullscreen-not-exitable` kind, never
-    // guessing restoration.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "fullscreen-toggle",
-                "tick": tick,
-                "correlation": correlation.as_str(),
-                "edge": intent.edge.as_str(),
-                "disposition": "consumed",
-                "outcome": outcome,
-                "origin": origin.token,
-            }),
-        );
-        return;
-    };
+    // No suspension/elevation fence: the explicit toggle reaches the
+    // core and it decides from its staged facts. App-owned frames refuse
+    // in the core with its closed `fullscreen-not-exitable` kind, never
+    // guessing restoration; the post-core state lane keeps every native
+    // write behind fresh proof.
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut retained: Vec<RetainedRow> = Vec::new();
     let Some(mut observed) = state.observe(me, fulls, &mut skipped, &mut retained) else {

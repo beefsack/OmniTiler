@@ -4,17 +4,17 @@
 //! Smallest safe subset: pure `Select` bursts order every command through the
 //! core once while only the latest reply plans/applies natively. `Send` is a
 //! barrier (always the full path; flushes any pending select first).
-//! Suspension/elevation fences stay intact: a gated batch dispatches nothing
-//! and applies nothing.
+//! There is no suspension/elevation fence: a batch under a suspended or
+//! elevated foreground still reaches the core, and only the latest reply
+//! plans/applies natively through the post-core lanes.
 
 use super::rmax03_adapter_tests::test_state;
 use super::world_tick::{
     command_apply_count, observation_apply_count, reset_all_apply_counts, total_apply_count,
 };
 use super::{
-    MonitorArea, clear_pending_seams, inject_pending_elevated, inject_pending_elevated_seq,
-    inject_pending_foreground, inject_pending_observe, inject_pending_suspend,
-    inject_pending_suspend_seq,
+    MonitorArea, clear_pending_seams, inject_pending_elevated, inject_pending_foreground,
+    inject_pending_observe, inject_pending_suspend,
 };
 use crate::snapkey::{
     QueuedWorkspaceHistoryIntent, QueuedWorkspaceIntent, SnapEdge, WorkspaceHistoryOp, WorkspaceOp,
@@ -301,23 +301,38 @@ fn queued_selects_order_every_command_but_apply_only_latest() {
 }
 
 #[test]
-fn gated_select_batch_dispatches_and_applies_nothing() {
+fn suspended_select_batch_reaches_core_and_applies_only_latest() {
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("gated");
     let areas = vec![area()];
-    inject_pending_observe(Vec::new(), Vec::new(), false);
+    let observed = seed_two_windows(&mut state);
+    clean_batch_with(observed.clone());
+    let seeded = super::world_tick::run_observation_tick(
+        &mut state,
+        &fake_me(),
+        &store,
+        &dir,
+        &observed,
+        &[],
+        &areas,
+        0,
+        &fulls(),
+        Some((100, 100)),
+    );
+    assert!(seeded.is_some(), "seed observation must converge");
+    reset_all_apply_counts();
+    let cmd_before = state.world.next_command_seq();
+    inject_pending_observe(observed.clone(), Vec::new(), false);
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    reset_all_apply_counts();
-    let cmd_before = state.world.next_command_seq();
     super::workspace_navigation::workspace_tick(
         &mut state,
         &fake_me(),
         &store,
         &dir,
-        &[],
+        &fulls(),
         &areas,
         vec![select(1), select(2), select(3)],
         None,
@@ -325,13 +340,13 @@ fn gated_select_batch_dispatches_and_applies_nothing() {
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        0,
-        "suspended batch must dispatch nothing"
+        3,
+        "suspended batch must still reach the core once per select"
     );
     assert_eq!(
         command_apply_count(),
-        0,
-        "suspended batch must apply nothing"
+        1,
+        "only the latest select may plan/apply natively"
     );
     assert_eq!(
         observation_apply_count(),
@@ -517,11 +532,10 @@ fn select_send_barrier_flushes_pending_select_first() {
 }
 
 #[test]
-fn flush_recheck_drops_pending_select_when_suspended() {
-    // Adversarial gate flip between intake and flush: both selects arrive
-    // unsuspended, then the game suspends before the flush. The superseded
-    // select stays ordered core-only, but the pending latest must drop
-    // without dispatching or applying.
+fn pending_select_flushes_to_core_when_suspended() {
+    // The whole batch arrives under a suspended foreground: both selects
+    // still reach the core (the first core-only as superseded, the pending
+    // latest through the full flush path).
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("flip-suspend");
@@ -545,10 +559,7 @@ fn flush_recheck_drops_pending_select_when_suspended() {
     let cmd_before = state.world.next_command_seq();
     inject_pending_observe(observed.clone(), Vec::new(), false);
     inject_pending_foreground(Some(0));
-    // Two intake reads pass, the flush recheck suspends; the persistent
-    // fallback stays pass so only the scripted flip blocks.
-    inject_pending_suspend_seq(vec![false, false, true]);
-    inject_pending_suspend(Some(false));
+    inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
     super::workspace_navigation::workspace_tick(
         &mut state,
@@ -563,13 +574,13 @@ fn flush_recheck_drops_pending_select_when_suspended() {
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        1,
-        "only the superseded select orders; the suspended flush dispatches nothing"
+        2,
+        "superseded and pending selects both reach the core under suspension"
     );
     assert_eq!(
         command_apply_count(),
-        0,
-        "suspended flush must plan/apply nothing"
+        1,
+        "only the pending latest flush may plan/apply natively"
     );
     assert_eq!(
         observation_apply_count(),
@@ -579,10 +590,9 @@ fn flush_recheck_drops_pending_select_when_suspended() {
 }
 
 #[test]
-fn flush_recheck_drops_pending_select_when_elevated() {
-    // Same adversarial flip through the elevation gate: intakes pass, the
-    // flush recheck sees an elevated foreground and drops the pending
-    // latest without dispatching or applying.
+fn pending_select_flushes_to_core_when_elevated() {
+    // Same batch under an elevated foreground: both selects still reach
+    // the core, and the pending latest flushes through the full path.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("flip-elevated");
@@ -607,10 +617,7 @@ fn flush_recheck_drops_pending_select_when_elevated() {
     inject_pending_observe(observed.clone(), Vec::new(), false);
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(false));
-    // Two intake reads pass, the flush recheck elevates; the persistent
-    // fallback stays pass so only the scripted flip blocks.
-    inject_pending_elevated_seq(vec![false, false, true]);
-    inject_pending_elevated(Some(false));
+    inject_pending_elevated(Some(true));
     super::workspace_navigation::workspace_tick(
         &mut state,
         &fake_me(),
@@ -624,13 +631,13 @@ fn flush_recheck_drops_pending_select_when_elevated() {
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        1,
-        "only the superseded select orders; the elevated flush dispatches nothing"
+        2,
+        "superseded and pending selects both reach the core under elevation"
     );
     assert_eq!(
         command_apply_count(),
-        0,
-        "elevated flush must plan/apply nothing"
+        1,
+        "only the pending latest flush may plan/apply natively"
     );
     assert_eq!(
         observation_apply_count(),
@@ -950,23 +957,25 @@ fn history_burst_orders_all_applies_latest_only_with_exact_final_view() {
 }
 
 #[test]
-fn history_gated_batch_dispatches_and_applies_nothing() {
+fn suspended_history_batch_reaches_core_and_applies_only_latest() {
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("history-gated");
     let areas = vec![area()];
-    inject_pending_observe(Vec::new(), Vec::new(), false);
+    let observed = seed_two_windows(&mut state);
+    seed_converged(&mut state, &dir, &store, &areas, &observed);
+    reset_all_apply_counts();
+    let cmd_before = state.world.next_command_seq();
+    inject_pending_observe(observed.clone(), Vec::new(), false);
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    reset_all_apply_counts();
-    let cmd_before = state.world.next_command_seq();
     super::history::workspace_history_tick(
         &mut state,
         &fake_me(),
         &store,
         &dir,
-        &[],
+        &fulls(),
         &areas,
         vec![
             hist(WorkspaceHistoryOp::Next),
@@ -977,13 +986,13 @@ fn history_gated_batch_dispatches_and_applies_nothing() {
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        0,
-        "suspended history batch must dispatch nothing"
+        2,
+        "suspended history batch must still reach the core once per intent"
     );
     assert_eq!(
         command_apply_count(),
-        0,
-        "suspended history batch must apply nothing"
+        1,
+        "only the latest history intent may plan/apply natively"
     );
     assert_eq!(
         observation_apply_count(),
@@ -993,7 +1002,7 @@ fn history_gated_batch_dispatches_and_applies_nothing() {
 }
 
 #[test]
-fn history_flush_recheck_drops_pending_when_suspended() {
+fn pending_history_flushes_to_core_when_suspended() {
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("history-flip-suspend");
@@ -1004,8 +1013,7 @@ fn history_flush_recheck_drops_pending_when_suspended() {
     let cmd_before = state.world.next_command_seq();
     inject_pending_observe(observed.clone(), Vec::new(), false);
     inject_pending_foreground(Some(0));
-    inject_pending_suspend_seq(vec![false, false, true]);
-    inject_pending_suspend(Some(false));
+    inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
     super::history::workspace_history_tick(
         &mut state,
@@ -1023,19 +1031,91 @@ fn history_flush_recheck_drops_pending_when_suspended() {
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        1,
-        "only the superseded history intent orders; the suspended flush dispatches nothing"
+        2,
+        "superseded and pending history intents both reach the core under suspension"
     );
     assert_eq!(
         command_apply_count(),
-        0,
-        "suspended history flush must plan/apply nothing"
+        1,
+        "only the pending latest history flush may plan/apply natively"
     );
     assert_eq!(
         observation_apply_count(),
         0,
         "suspended history flush runs no catch-up"
     );
+}
+
+#[test]
+fn suspended_select_reaches_core_without_native_writes() {
+    // Ingress vs actuation, through the production dispatcher seam: under
+    // a suspended session whose foreground is unreadable (the elevated /
+    // foreign-session analogue), both explicit selects still reach the
+    // core and the latest still runs the post-core apply pass — but the
+    // per-write veto fails closed, so the pass produces zero native
+    // writes (no geometry, membership, or view writes). Reaching the
+    // core must never imply actuation under a fullscreen foreground.
+    let mut state = test_state();
+    state.keyboard.takeover = true;
+    let (dir, store) = test_ledger("suspended-nowrite");
+    let areas = vec![area()];
+    let observed = seed_two_windows(&mut state);
+    seed_converged(&mut state, &dir, &store, &areas, &observed);
+    state.log_path = dir.join("owner.log");
+    state.trace = true;
+    reset_all_apply_counts();
+    let cmd_before = state.world.next_command_seq();
+    inject_pending_observe(observed.clone(), Vec::new(), false);
+    inject_pending_foreground(Some(0x9999));
+    inject_pending_suspend(Some(true));
+    inject_pending_elevated(Some(false));
+    super::workspace_navigation::workspace_tick(
+        &mut state,
+        &fake_me(),
+        &store,
+        &dir,
+        &fulls(),
+        &areas,
+        vec![select(1), select(2)],
+        None,
+    );
+    clear_pending_seams();
+    assert_eq!(
+        state.world.next_command_seq() - cmd_before,
+        2,
+        "both selects reach the core under suspension"
+    );
+    assert_eq!(
+        command_apply_count(),
+        1,
+        "only the pending latest runs the post-core apply pass"
+    );
+    let text = std::fs::read_to_string(dir.join("owner.log")).expect("owner log");
+    let applies: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|value: &serde_json::Value| {
+            value["event"] == "world-apply" && value["stats"].is_object()
+        })
+        .collect();
+    assert_eq!(applies.len(), 1, "exactly one stats-bearing apply pass: {text}");
+    let stats = &applies[0]["stats"];
+    assert_eq!(
+        stats["geometry_writes"],
+        serde_json::json!(0),
+        "vetoed geometry writes under unreadable foreground: {stats}"
+    );
+    assert_eq!(
+        stats["membership_writes"],
+        serde_json::json!(0),
+        "vetoed membership writes under unreadable foreground: {stats}"
+    );
+    assert_eq!(
+        stats["view_writes"],
+        serde_json::json!(0),
+        "vetoed view writes under unreadable foreground: {stats}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

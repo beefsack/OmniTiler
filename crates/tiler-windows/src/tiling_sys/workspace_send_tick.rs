@@ -62,34 +62,6 @@ pub(super) fn workspace_relative_send_tick(
             }
             continue;
         }
-        if suspend_read(state, me, fulls).veto.block {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-send",
-                    "delta": intent.delta,
-                    "follow": intent.follow,
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "suspended",
-                }),
-            );
-            continue;
-        }
-        if foreground_elevated(me) {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-send",
-                    "delta": intent.delta,
-                    "follow": intent.follow,
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "elevated-foreground",
-                }),
-            );
-            continue;
-        }
         // Mechanical topology-existence fence (no policy): with no live
         // area the core has no registry to resolve from. The command
         // below carries the implicit source; the core resolves the
@@ -163,8 +135,8 @@ pub(super) fn workspace_relative_send_tick(
 /// Drain one bounded batch of explicit output-send intents through the world
 /// owner. Each intent routes `SendDirectional` (window, direction, follow
 /// only); the core resolves the strict target plus its current view.
-/// Fullscreen/elevated gates and unmanaged-focus refusal mirror the other
-/// send ticks.
+/// Unmanaged-focus refusal mirrors the other send ticks; there is no
+/// fullscreen/elevation fence — the explicit send reaches the core.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn workspace_output_send_tick(
     state: &mut TileLoop,
@@ -212,36 +184,6 @@ pub(super) fn workspace_output_send_tick(
                     }),
                 );
             }
-            continue;
-        }
-        let direction = direction_name(intent.direction);
-        let edge = intent.edge.as_str();
-        if suspend_read(state, me, fulls).veto.block {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-output",
-                    "direction": direction,
-                    "follow": intent.follow,
-                    "edge": edge,
-                    "disposition": "consumed",
-                    "outcome": "suspended",
-                }),
-            );
-            continue;
-        }
-        if foreground_elevated(me) {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-output",
-                    "direction": direction,
-                    "follow": intent.follow,
-                    "edge": edge,
-                    "disposition": "consumed",
-                    "outcome": "elevated-foreground",
-                }),
-            );
             continue;
         }
         let foreground_hwnd = crate::ffi::foreground_window();

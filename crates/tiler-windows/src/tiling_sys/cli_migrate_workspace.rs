@@ -80,17 +80,11 @@ pub(super) fn poll_migrate_workspace_cli_request(
         log_json_at(&log_path, cli_line(tick, "refused"));
         return;
     }
-    // Production per-intent fence first, before any observation: a suspended
-    // session or an elevated foreground settles here with no side effects.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(&log_path, cli_line(tick, outcome));
-        return;
-    }
+    // No suspension/elevation fence: this exact-owner explicit command
+    // reaches the production dispatcher (and the core) regardless of the
+    // foreground window; the dispatchers' post-core lanes fence whatever
+    // the host cannot carry out while a fullscreen/elevated foreground
+    // holds the session.
     // Direction typed decode onto the classifier vocabulary
     // (`parse_migrate_workspace_request` already bounded the direction
     // literal; this match is the exhaustive mapping, never a default).
@@ -119,7 +113,7 @@ pub(super) fn poll_migrate_workspace_cli_request(
     log_json_at(&log_path, queued);
     // Takeover never gates this out-of-hook route (workspace/directional/
     // send-output parity): the intent below rides the production migration
-    // dispatch directly with the same suspension/scope/topology fences.
+    // dispatch directly with the same scope/topology fences.
     let intent = crate::snapkey::QueuedWorkspaceMigrateIntent {
         direction,
         edge: crate::snapkey::SnapEdge::Down,

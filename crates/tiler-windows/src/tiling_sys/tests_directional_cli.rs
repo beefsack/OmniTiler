@@ -420,13 +420,13 @@ fn directional_cli_observation_failure_never_uses_stale_origins() {
 }
 
 #[test]
-fn directional_cli_suspend_fence_runs_before_observation() {
-    // The suspension fence stays ahead of the origin refresh: a blocked
-    // session settles `suspended` without touching the stale cache, even
-    // with an eligible fixture that would otherwise dispatch.
+fn directional_cli_suspend_no_longer_fences_before_observation() {
+    // No suspension fence: the origin refresh runs even under a suspended
+    // session, so the stale cache is rebuilt from the eligible fixture
+    // before the (foreground-less) origin lookup settles `unmanaged`.
     use super::{
-        clear_pending_seams, inject_pending_elevated, inject_pending_observe,
-        inject_pending_suspend, inject_pending_tag,
+        clear_pending_seams, inject_pending_elevated, inject_pending_foreground,
+        inject_pending_observe, inject_pending_suspend, inject_pending_tag,
     };
     clear_pending_seams();
     let dir = log_dir("suspend-fence");
@@ -437,6 +437,7 @@ fn directional_cli_suspend_fence_runs_before_observation() {
     inject_pending_observe(vec![revealed_window(&me)], Vec::new(), false);
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
+    inject_pending_foreground(Some(0));
     inject_pending_tag(0x4311, Some("tag-4311".to_owned()));
     write_request(&dir, &focus_body(&me));
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -449,29 +450,27 @@ fn directional_cli_suspend_fence_runs_before_observation() {
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(
         cli[0]["outcome"],
-        serde_json::json!("suspended"),
-        "suspension settles before any observation"
+        serde_json::json!("unmanaged"),
+        "suspension no longer settles before observation"
     );
-    assert_eq!(state.tick, 1, "no dispatch turn runs");
     assert!(
-        stale_singleton(&state),
-        "no refresh ran under suspension: {:?}",
+        !stale_singleton(&state),
+        "origin refresh ran under suspension: {:?}",
         state.snap_origins
     );
-    assert!(state.member_tokens.is_empty(), "no admission side effects");
     assert!(state.world.last_reply().is_none(), "nothing accepted");
     clear_pending_seams();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn directional_cli_elevated_fence_runs_before_observation() {
-    // Same ordering for the elevated-foreground fence: it settles
-    // `elevated-foreground` without touching the stale cache, even with an
-    // eligible fixture that would otherwise dispatch.
+fn directional_cli_elevated_no_longer_fences_before_observation() {
+    // Same for the elevated-foreground fence: the origin refresh runs
+    // under elevation too, rebuilding the stale cache from the fixture
+    // before the foreground-less lookup settles `unmanaged`.
     use super::{
-        clear_pending_seams, inject_pending_elevated, inject_pending_observe,
-        inject_pending_suspend, inject_pending_tag,
+        clear_pending_seams, inject_pending_elevated, inject_pending_foreground,
+        inject_pending_observe, inject_pending_suspend, inject_pending_tag,
     };
     clear_pending_seams();
     let dir = log_dir("elevated-fence");
@@ -482,6 +481,7 @@ fn directional_cli_elevated_fence_runs_before_observation() {
     inject_pending_observe(vec![revealed_window(&me)], Vec::new(), false);
     inject_pending_suspend(Some(false));
     inject_pending_elevated(Some(true));
+    inject_pending_foreground(Some(0));
     inject_pending_tag(0x4311, Some("tag-4311".to_owned()));
     write_request(&dir, &focus_body(&me));
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -494,16 +494,14 @@ fn directional_cli_elevated_fence_runs_before_observation() {
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(
         cli[0]["outcome"],
-        serde_json::json!("elevated-foreground"),
-        "elevation settles before any observation"
+        serde_json::json!("unmanaged"),
+        "elevation no longer settles before observation"
     );
-    assert_eq!(state.tick, 1, "no dispatch turn runs");
     assert!(
-        stale_singleton(&state),
-        "no refresh ran under elevation: {:?}",
+        !stale_singleton(&state),
+        "origin refresh ran under elevation: {:?}",
         state.snap_origins
     );
-    assert!(state.member_tokens.is_empty(), "no admission side effects");
     assert!(state.world.last_reply().is_none(), "nothing accepted");
     clear_pending_seams();
     let _ = std::fs::remove_dir_all(&dir);

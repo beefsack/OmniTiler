@@ -15,10 +15,10 @@ use super::*;
 ///
 /// Pre-dispatch refusals mirror KDE `requestResize` exactly (disabled, busy,
 /// floating subject, floating workspace, fullscreen/maximized overlay) plus
-/// the Windows production fences (suspend/elevated, exact origin
-/// re-resolution, lifetime, proof, scope). Refusals settle with no writes
-/// and no repeat-tracker update; only a fence-passing press advances the
-/// tracker, before the Engine dispatch (KDE order).
+/// the Windows production fences (exact origin re-resolution, lifetime,
+/// proof, scope). Refusals settle with no writes and no repeat-tracker
+/// update; only a fence-passing press advances the tracker, before the
+/// Engine dispatch (KDE order).
 pub(super) fn dispatch_resize_intent(
     state: &mut TileLoop,
     me: &ProcessIdentity,
@@ -74,18 +74,6 @@ pub(super) fn dispatch_resize_intent(
     let Some(origin) = intent.origin.clone() else {
         state.snap_advance = None;
         let line = settle("origin-vanished");
-        log_json_at(&log_path, line);
-        return;
-    };
-    // Fresh per-intent suspension/elevation fence (workspace_tick parity):
-    // newly intercepted suspended/elevated chords settle here with no side
-    // effects.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        let mut line = settle(outcome);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
         log_json_at(&log_path, line);
         return;
     };

@@ -14,10 +14,10 @@
 //! the batch's latest select takes the full path. `Send` is a barrier: it
 //! flushes any pending select through the full path first, then runs full
 //! itself, so a membership move always observes the prior selection natively
-//! applied. Gate failures (key-up, suspend, elevation, unknown output)
-//! settle without dispatch and never disturb a pending select. A pending
-//! flush rechecks the suspend, elevation, and topology gates immediately
-//! before applying, so a game change between arrival and flush cannot act.
+//! applied. Gate failures (key-up, unknown output) settle without dispatch
+//! and never disturb a pending select. There is no suspension/elevation
+//! fence: an explicit select reaches the core regardless of foreground
+//! state, and the post-core lanes fence native actuation.
 //! The pending slot lives only for one `workspace_tick` batch and never
 //! crosses ticks: no timers, no retries, no saved grants, no stale effect
 //! extension. A stale latest effect still drops honestly under the existing
@@ -45,38 +45,8 @@ fn apply_select(
     edge: crate::snapkey::SnapEdge,
     tick: u64,
 ) {
-    // Flush-time gate recheck (same gates as intake): the foreground game
-    // may have changed between the queued select's arrival and this flush,
-    // so a newly suspended/elevated foreground or a vanished topology drops
-    // the pending select instead of applying it. Never dispatches.
-    if suspend_read(state, me, fulls).veto.block {
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "workspace",
-                "op": op.as_str(),
-                "index": index,
-                "edge": edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "suspended",
-            }),
-        );
-        return;
-    }
-    if foreground_elevated(me) {
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "workspace",
-                "op": op.as_str(),
-                "index": index,
-                "edge": edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "elevated-foreground",
-            }),
-        );
-        return;
-    }
+    // Flush-time topology recheck: a vanished topology drops the pending
+    // select instead of applying it. Never dispatches without a live area.
     if areas.is_empty() {
         log_json_at(
             log_path,
@@ -179,7 +149,7 @@ fn supersede_select(
 /// Drain one bounded batch of workspace digit intents through the world
 /// owner. Select works on empty workspaces and unmanaged foreground; send
 /// refuses unmanaged focus. The takeover-off switch disables all
-/// interception. Fullscreen and elevated foreground gate both ops.
+/// interception. Both ops reach the core regardless of foreground state.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn workspace_tick(
     state: &mut TileLoop,
@@ -231,34 +201,6 @@ pub(super) fn workspace_tick(
                     }),
                 );
             }
-            continue;
-        }
-        if suspend_read(state, me, fulls).veto.block {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace",
-                    "op": intent.op.as_str(),
-                    "index": intent.index,
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "suspended",
-                }),
-            );
-            continue;
-        }
-        if foreground_elevated(me) {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace",
-                    "op": intent.op.as_str(),
-                    "index": intent.index,
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "elevated-foreground",
-                }),
-            );
             continue;
         }
         // Mechanical topology-existence fence (no policy): with no live

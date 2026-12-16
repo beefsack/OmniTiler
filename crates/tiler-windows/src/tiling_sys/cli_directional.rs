@@ -87,17 +87,11 @@ pub(super) fn poll_directional_cli_request(
         log_json_at(&log_path, cli_line(tick, "refused"));
         return;
     }
-    // Production per-intent fence first, before any observation: a suspended
-    // session or an elevated foreground settles here with no side effects.
-    if let Some(outcome) = crate::tiling::toggle_gate_outcome(
-        suspend_read(state, me, fulls).veto.block,
-        foreground_elevated(me),
-    ) {
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(&log_path, cli_line(tick, outcome));
-        return;
-    }
+    // No suspension/elevation fence: this exact-owner explicit command
+    // reaches the production dispatcher (and the core) regardless of the
+    // foreground window; the dispatchers' post-core lanes fence whatever
+    // the host cannot carry out while a fullscreen/elevated foreground
+    // holds the session.
     // Op/direction typed decode onto the classifier vocabulary
     // (`parse_directional_request` already bounded the direction literal and
     // the serde op; this match is the exhaustive mapping, never a default).

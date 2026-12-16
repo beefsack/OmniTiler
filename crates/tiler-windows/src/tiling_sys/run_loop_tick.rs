@@ -82,12 +82,15 @@ fn enter_suspend(
     }
 }
 
-/// Drop one batch of intents on a blocked turn with the shared suspended
-/// outcome (never dispatched under a covering foreground), then consume
-/// the out-of-hook select/resize polls the same way. Used by both the
-/// full and the limited lanes so the two never drift.
+/// Dispatch one batch of explicit keyboard intents on a blocked turn
+/// normally (no suspended drop): explicit user commands always reach the
+/// core regardless of the covering fullscreen foreground, and the
+/// dispatchers' post-core lanes fence whatever the host cannot carry out.
+/// Then consume the out-of-hook select/resize polls on the suspended turn
+/// exactly as before. Used by both the full and the limited lanes so the
+/// two never drift.
 #[allow(clippy::too_many_arguments)]
-fn drop_blocked_intents(
+fn dispatch_blocked_intents(
     state: &mut TileLoop,
     me: &ProcessIdentity,
     store: &LedgerStore,
@@ -111,7 +114,7 @@ fn drop_blocked_intents(
             fulls,
             areas,
             snap_events,
-            Some("suspended"),
+            None,
         );
     }
     if !workspace_events.is_empty() {
@@ -123,7 +126,7 @@ fn drop_blocked_intents(
             fulls,
             areas,
             workspace_events,
-            Some("suspended"),
+            None,
         );
     }
     if !send_events.is_empty() {
@@ -135,7 +138,7 @@ fn drop_blocked_intents(
             fulls,
             areas,
             send_events,
-            Some("suspended"),
+            None,
         );
     }
     if !output_events.is_empty() {
@@ -147,7 +150,7 @@ fn drop_blocked_intents(
             fulls,
             areas,
             output_events,
-            Some("suspended"),
+            None,
         );
     }
     if !migrate_events.is_empty() {
@@ -159,7 +162,7 @@ fn drop_blocked_intents(
             fulls,
             areas,
             migrate_events,
-            Some("suspended"),
+            None,
         );
     }
     if !history_events.is_empty() {
@@ -171,14 +174,15 @@ fn drop_blocked_intents(
             fulls,
             areas,
             history_events,
-            Some("suspended"),
+            None,
         );
     }
-    // Out-of-hook select observes the same suspension: consumed
-    // once with a suspended outcome, never applied while a
-    // fullscreen foreground holds the session. The test-needed
-    // resize and directional polls carry their own suspend fences
-    // and refuse the same way.
+    // Out-of-hook polls consume on this suspended turn exactly as on a
+    // live turn: the exact-owner CLI polls and the tray select poll
+    // carry no suspension/elevation fence, so an explicit command
+    // reaches the core even while a fullscreen foreground holds the
+    // session (the post-core lanes fence the writes); the pager poll
+    // carries no fence.
     poll_workspace_cli_request(state, me, store, dir, fulls, areas);
     tray_select::poll_tray_select(state, me, store, dir, fulls, areas, tray);
     poll_pager_select(state, me, store, dir, fulls, areas);
@@ -519,7 +523,7 @@ pub(super) fn run_active_tick(
             limited,
             location_sink,
         );
-        drop_blocked_intents(
+        dispatch_blocked_intents(
             state,
             me,
             store,
@@ -539,8 +543,9 @@ pub(super) fn run_active_tick(
             // Narrow geometry-only lane for other windows: the single
             // captured foreground HWND is excluded per write, focus is
             // forced off in planning, and no admission, un-maximize,
-            // marker, visibility, close, or overlay effect runs. Intents
-            // above already dropped; overlays below stay hidden.
+            // marker, visibility, close, or overlay effect runs. Explicit
+            // intents above already dispatched to the core; overlays below
+            // stay hidden.
             reconcile_limited_tick(state, me, store, dir, &fulls, areas, suspend_fg);
         }
         hide_border(state, "suspended");

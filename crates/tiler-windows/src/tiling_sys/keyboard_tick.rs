@@ -190,16 +190,7 @@ pub(super) fn keyboard_tick(
                 dispatch_orientation_intent(state, me, store, dir, fulls, areas, intent);
             }
             QueuedSnapEvent::WorkspaceTiling(intent) => {
-                // The suspend/elevated fence reads live foreground state, so
-                // it is computed here at the production call site and injected
-                // below: `dispatch_workspace_tiling_intent` stays a pure
-                // function of its gate argument, which keeps owner-dispatch
-                // tests deterministic on headless runners.
-                let gate = crate::tiling::toggle_gate_outcome(
-                    suspend_read(state, me, fulls).veto.block,
-                    foreground_elevated(me),
-                );
-                dispatch_workspace_tiling_intent(state, me, store, dir, fulls, areas, intent, gate);
+                dispatch_workspace_tiling_intent(state, me, store, dir, fulls, areas, intent);
             }
             QueuedSnapEvent::Sticky(intent) => {
                 dispatch_sticky_intent(state, me, store, dir, fulls, areas, intent);

@@ -64,10 +64,9 @@ pub(super) fn dispatch_directional_intent(
             );
             return;
         }
-        // Authentic interception swallows unmanaged/unadmitted/
-        // shell/suspended/elevated chords with no origin; settle
-        // defensively without dispatch (never acts on protected
-        // windows). No origin token exists to echo here.
+        // A Move with no origin has no subject to name, so it settles
+        // without dispatch: the command operand is genuinely unavailable.
+        // No origin token exists to echo here.
         state.snap_advance = None;
         log_json_at(
             log_path,
@@ -238,48 +237,10 @@ pub(super) fn dispatch_directional_intent(
         );
         return;
     }
-    // Fresh veto re-check before dispatch: validation may have taken
-    // time, and a vetoing foreground authorizes no dispatch.
-    if suspend_read(state, me, fulls).veto.block {
-        state.snap_advance = None;
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "snap",
-                "tick": tick,
-                "correlation": correlation.as_str(),
-                "op": intent.op.as_str(),
-                "direction": direction_name(intent.direction),
-                "edge": intent.edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "suspended",
-                "origin": origin.token,
-                "window": from,
-                "continued": continued,
-            }),
-        );
-        return;
-    }
-    if foreground_elevated(me) {
-        state.snap_advance = None;
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "snap",
-                "tick": tick,
-                "correlation": correlation.as_str(),
-                "op": intent.op.as_str(),
-                "direction": direction_name(intent.direction),
-                "edge": intent.edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "elevated-foreground",
-                "origin": origin.token,
-                "window": from,
-                "continued": continued,
-            }),
-        );
-        return;
-    }
+    // No suspension/elevation fence: the origin-verified explicit command
+    // reaches the core, which owns the refusal lattice from its staged
+    // facts; the post-core focus/frame lanes fence whatever the host
+    // cannot carry out under a fullscreen or elevated foreground.
     // Direction-only world dispatch for every origin, float included:
     // the core owns topology and the full refusal/float/maximize
     // lattice, so the adapter never branches on float state here. The
@@ -761,7 +722,7 @@ pub(super) fn dispatch_directional_intent(
 }
 
 /// Direction-only focus with no chord origin (no focused window): fresh
-/// observation, suspension/elevation fences, then a subject-free
+/// observation, then a subject-free
 /// [`tiler_core::world_report::WorldCommand::FocusDirectional`] through
 /// the production world route. The core resolves the current output from
 /// neutral report facts and crosses by the existing selection. The
@@ -801,42 +762,6 @@ fn dispatch_directional_no_focus(
     };
     publish_managed(state, me, &observed, &retained);
     ensure_workspace_assignments(state, me, &mut observed, &retained, areas);
-    // Fresh veto re-check before dispatch: validation may have taken
-    // time, and a vetoing foreground authorizes no dispatch.
-    if suspend_read(state, me, fulls).veto.block {
-        state.snap_advance = None;
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "snap",
-                "tick": tick,
-                "correlation": correlation.as_str(),
-                "op": intent.op.as_str(),
-                "direction": direction_name(intent.direction),
-                "edge": intent.edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "suspended",
-            }),
-        );
-        return;
-    }
-    if foreground_elevated(me) {
-        state.snap_advance = None;
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "snap",
-                "tick": tick,
-                "correlation": correlation.as_str(),
-                "op": intent.op.as_str(),
-                "direction": direction_name(intent.direction),
-                "edge": intent.edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "elevated-foreground",
-            }),
-        );
-        return;
-    }
     // Direction-only world dispatch with no subject: the core owns
     // topology and the refusal/selection lattice, so the adapter never
     // branches here. The applied reply IS the outcome.

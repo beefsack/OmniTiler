@@ -2176,22 +2176,19 @@ fn no_focus_keyboard_route_without_origin_reaches_core() {
 }
 
 #[test]
-fn no_focus_keyboard_route_keeps_suspend_and_elevation_fences() {
-    // Suspension and elevation still fence the no-origin route before any
-    // core dispatch, exactly like the subject route.
+fn no_focus_keyboard_route_reaches_core_under_suspend_and_elevation() {
+    // The no-origin route has no suspension/elevation fence either: under
+    // either foreground state the explicit focus command still reaches
+    // the core and settles with the core's own outcome, exactly like the
+    // clean-foreground route.
     use super::{
         clear_pending_seams, inject_pending_elevated, inject_pending_foreground,
         inject_pending_observe, inject_pending_suspend, inject_pending_tag, keyboard_tick,
     };
     use crate::snapkey::{QueuedIntent, QueuedSnapEvent, SnapEdge, SnapOp};
-    for (name, suspend, elevated, outcome) in [
-        ("nofocus-suspend", Some(true), Some(false), "suspended"),
-        (
-            "nofocus-elevated",
-            Some(false),
-            Some(true),
-            "elevated-foreground",
-        ),
+    for (name, suspend, elevated) in [
+        ("nofocus-suspend", Some(true), Some(false)),
+        ("nofocus-elevated", Some(false), Some(true)),
     ] {
         clear_pending_seams();
         let dir = nofocus_log_dir(name);
@@ -2227,6 +2224,7 @@ fn no_focus_keyboard_route_keeps_suspend_and_elevation_fences() {
         inject_pending_elevated(elevated);
         inject_pending_foreground(Some(0));
         inject_pending_tag(0x6401, Some("tag-0x6401".to_owned()));
+        let cmd_before = state.world.next_command_seq();
         keyboard_tick(
             &mut state,
             &me,
@@ -2246,6 +2244,11 @@ fn no_focus_keyboard_route_keeps_suspend_and_elevation_fences() {
             None,
         );
         assert!(state.snap_advance.is_none());
+        assert_eq!(
+            state.world.next_command_seq() - cmd_before,
+            1,
+            "explicit no-focus command must reach the core under suspend/elevation"
+        );
         let text = std::fs::read_to_string(dir.join("owner.log")).expect("owner log");
         let lines: Vec<serde_json::Value> = text
             .lines()
@@ -2259,9 +2262,10 @@ fn no_focus_keyboard_route_keeps_suspend_and_elevation_fences() {
         assert_eq!(snaps.len(), 1, "one snap settle: {lines:?}");
         assert_eq!(
             snaps[0]["outcome"],
-            serde_json::Value::from(outcome),
-            "fence holds: {lines:?}"
+            serde_json::json!("focus-unfocused-retained"),
+            "core outcome, not a pre-core fence: {lines:?}"
         );
+        assert_eq!(snaps[0]["cause"], serde_json::json!("no-adjacent-output"));
         clear_pending_seams();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -64,34 +64,6 @@ pub(super) fn workspace_migrate_tick(
             }
             continue;
         }
-        let direction = direction_name(intent.direction);
-        let edge = intent.edge.as_str();
-        if suspend_read(state, me, fulls).veto.block {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-migrate",
-                    "direction": direction,
-                    "edge": edge,
-                    "disposition": "consumed",
-                    "outcome": "suspended",
-                }),
-            );
-            continue;
-        }
-        if foreground_elevated(me) {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-migrate",
-                    "direction": direction,
-                    "edge": edge,
-                    "disposition": "consumed",
-                    "outcome": "elevated-foreground",
-                }),
-            );
-            continue;
-        }
         state.tick += 1;
         let tick = state.tick;
         // The tick below re-observes through the world route, which

@@ -103,35 +103,8 @@ fn apply_history(
     edge: crate::snapkey::SnapEdge,
     tick: u64,
 ) {
-    // Flush-time gate recheck (same gates as intake): a game change
-    // between the queued intent's arrival and this flush drops the
-    // pending intent instead of applying it. Never dispatches.
-    if suspend_read(state, me, fulls).veto.block {
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "workspace-history",
-                "op": op.as_str(),
-                "edge": edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "suspended",
-            }),
-        );
-        return;
-    }
-    if foreground_elevated(me) {
-        log_json_at(
-            log_path,
-            serde_json::json!({
-                "event": "workspace-history",
-                "op": op.as_str(),
-                "edge": edge.as_str(),
-                "disposition": "consumed",
-                "outcome": "elevated-foreground",
-            }),
-        );
-        return;
-    }
+    // Flush-time topology recheck: a vanished topology drops the pending
+    // intent instead of applying it. Never dispatches without a live area.
     if areas.is_empty() {
         log_json_at(
             log_path,
@@ -270,32 +243,6 @@ pub(super) fn workspace_history_tick(
                     }),
                 );
             }
-            continue;
-        }
-        if suspend_read(state, me, fulls).veto.block {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-history",
-                    "op": intent.op.as_str(),
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "suspended",
-                }),
-            );
-            continue;
-        }
-        if foreground_elevated(me) {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "workspace-history",
-                    "op": intent.op.as_str(),
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "elevated-foreground",
-                }),
-            );
             continue;
         }
         // Mechanical topology-existence fence (no policy): with no live

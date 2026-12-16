@@ -7,8 +7,8 @@ use super::pager_host::dispatch_verified_select;
 // Focused-output pager select (tray stopgap, decided 2026-10-15): one
 // drained pager pick selects that exact workspace through the existing
 // `workspace_do_select` resolver. Consume-once like the CLI request path;
-// suspend/elevated fences, fresh observation, departure memory, and bounded
-// opaque logging mirror that path with edge `tray`. The keyboard takeover
+// fresh observation, departure memory, and bounded opaque logging mirror
+// that path with edge `tray`. The keyboard takeover
 // switch never gates this (out-of-hook, like the CLI path). Proof owners
 // never serve it: they own no tray, so there is nothing to drain.
 
@@ -88,20 +88,12 @@ pub(super) fn poll_tray_select(
     state.tick += 1;
     let tick = state.tick;
     let start = Instant::now();
-    if suspend_read(state, me, fulls).veto.block {
-        log_json_at(
-            &state.log_path,
-            workspace_log(state, tick, "select", index, "tray", "suspended"),
-        );
-        return;
-    }
-    if foreground_elevated(me) {
-        log_json_at(
-            &state.log_path,
-            workspace_log(state, tick, "select", index, "tray", "elevated-foreground"),
-        );
-        return;
-    }
+    // No suspension/elevation fence: the verified tray pick reaches the
+    // production world selection below (and the core) regardless of the
+    // foreground window. Post-core write safety is unchanged: the native
+    // lanes re-observe the foreground per write through admission that
+    // only proves medium-integrity windows, and any unreadable or
+    // non-medium foreground fails closed at the write vetoes.
     // Stale-scope fence: the rendered output must still be focused and the
     // rendered workspace still live there. Anything else refuses with opaque
     // tokens only, never raw scope ids. The focus recompute preserves the
