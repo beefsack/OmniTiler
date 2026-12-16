@@ -123,10 +123,10 @@
 - Evidence: [Layering](../principles.md#layering).
 
 ### Rust unsafe guardrail
-- Decision: workspace unsafe lint forbids unsafe; FFI crates deny and allow only reviewed boundary roots; CI rejects other allows. Minimal safe FFI module over `windows-sys`, split by native responsibility; safe APIs own buffers/callback state/window-handle lifetimes. Cross-thread state uses safe primitives/owned handles; no unsafe Send/Sync, mutable statics, UnsafeCell or cross-thread pointer dereference.
+- Decision: workspace unsafe lint forbids unsafe; FFI crates deny and allow only reviewed boundary roots; CI rejects other allows. Minimal safe FFI module over `windows-sys`, split by native responsibility; safe APIs own buffers/callback state/window-handle lifetimes. Cross-thread state uses safe primitives/owned handles; no unsafe Send/Sync, mutable statics, UnsafeCell or cross-thread pointer dereference. The no-`unsafe impl Send`/`Sync` rule applies workspace-wide (every workspace crate, not only Windows FFI) and is enforced mechanically by `crates/tiler-core/tests/unsafe_guardrail.rs` (`cc78ca6f`).
 - Why: not recorded.
-- Assumes / revisit if: Rust policy/preference order lives in [Rust and Memory Safety](../principles.md#rust-and-memory-safety). Linux planner, core/protocol roots and tests forbid unsafe; Windows FFI root alone allows; Windows/macOS/KWin effect boundaries allow reviewed roots. No change to existing KWin ABI modules except lint attributes.
-- Status: active, 2026-10-13
+- Assumes / revisit if: Rust policy/preference order lives in [Rust and Memory Safety](../principles.md#rust-and-memory-safety). Linux planner, core/protocol roots and tests forbid unsafe; Windows FFI root alone allows; Windows/macOS/KWin effect boundaries allow reviewed roots. No change to existing KWin ABI modules except lint attributes. If a future host FFI type genuinely must cross threads and cannot be wrapped in a safe owned handle (`OwnedHandle`, `Retained`, channel, or thread-owned handle table), revisit by adding a reviewed allowlist entry rather than weakening the gate.
+- Status: active, 2026-10-13; amended User 2026-12-17 (workspace-wide Send/Sync ban).
 - Evidence: [Windows FFI](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-unsafe-ffi-consolidation.md), [Linux planner](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/linux-planner-unsafe-guardrail.md), [render thread](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-render-thread.md).
 
 ### Multi-output foundation
