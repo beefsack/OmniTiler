@@ -22,6 +22,11 @@
 //!    anywhere. Real `unsafe` blocks are the compiler's job (deny/forbid
 //!    rejects them); this gate owns the lint attributes that would silence it.
 //!
+//! A member whose manifest cannot be read or parsed (or yields no crate
+//! name) is not scanned: its approved roots are exempt from the
+//! missing-`allow` check below, because the manifest failure itself is the
+//! error to fix - blaming the boundary file would misdirect that fix.
+//!
 //! Approved `allow(unsafe_code)` roots (the only ones):
 //! - `crates/tiler-windows/src/ffi/mod.rs` (child modules inherit the allow)
 //! - `crates/tiler-macos/src/ffi.rs`
@@ -1017,6 +1022,19 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>
     }
 }
 
+/// Mark approved roots under `member` as unscanned: their member never
+/// reached the source scan, so a missing `allow` there must not be blamed
+/// on the boundary file (the real error is the manifest failure itself).
+fn suppress_unscanned_member(member: &str, suppressed: &mut [bool]) {
+    debug_assert_eq!(suppressed.len(), APPROVED_ALLOW_ROOTS.len());
+    let prefix = format!("{member}/");
+    for (idx, root_rel) in APPROVED_ALLOW_ROOTS.iter().enumerate() {
+        if root_rel.starts_with(&prefix) {
+            suppressed[idx] = true;
+        }
+    }
+}
+
 /// Full gate over the live tree; returns every violation found.
 fn check_workspace(root: &Path) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
@@ -1056,12 +1074,14 @@ fn check_workspace(root: &Path) -> Vec<String> {
     }
 
     let mut allow_seen = vec![false; APPROVED_ALLOW_ROOTS.len()];
+    let mut allow_unscanned = vec![false; APPROVED_ALLOW_ROOTS.len()];
     for member in &members {
         let manifest_path = root.join(member).join("Cargo.toml");
         let origin = rel_slash(root, &manifest_path);
         let text = match fs::read_to_string(&manifest_path) {
             Ok(text) => text,
             Err(e) => {
+                suppress_unscanned_member(member, &mut allow_unscanned);
                 errors.push(format!(
                     "{origin}: listed in workspace `members` but unreadable: {e}"
                 ));
@@ -1071,11 +1091,13 @@ fn check_workspace(root: &Path) -> Vec<String> {
         let sections = match parse_manifest(&text, &origin) {
             Ok(sections) => sections,
             Err(e) => {
+                suppress_unscanned_member(member, &mut allow_unscanned);
                 errors.push(e);
                 continue;
             }
         };
         let Some(crate_name) = member_crate_name(&sections, &origin, &mut errors) else {
+            suppress_unscanned_member(member, &mut allow_unscanned);
             continue;
         };
         check_member_manifest(&crate_name, &sections, &origin, &mut errors);
@@ -1125,7 +1147,7 @@ fn check_workspace(root: &Path) -> Vec<String> {
             errors.push(format!(
                 "{root_rel}: approved boundary root is missing; restore the file or remove it from the allowlist in crates/tiler-core/tests/unsafe_guardrail.rs"
             ));
-        } else if !allow_seen[idx] {
+        } else if !allow_seen[idx] && !allow_unscanned[idx] {
             errors.push(format!(
                 "{root_rel}: approved boundary root no longer carries `allow(unsafe_code)`; restore it or remove the file from the allowlist"
             ));
@@ -1586,6 +1608,35 @@ mod e2e_tests {
         let errors = check_workspace(&root);
         let _ = fs::remove_dir_all(&root);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn unparsed_member_manifest_does_not_blame_ffi_allow() {
+        // The override replaces the tiler-windows manifest with one the
+        // restricted parser rejects (`foo.bar` is not the tolerated dotted
+        // key), so the member is never scanned. The gate must report the
+        // manifest error only - not claim its (present, allow-carrying)
+        // FFI root lost its `allow(unsafe_code)`.
+        let root = e2e_tree(
+            "unparsed-member",
+            &[(
+                "crates/tiler-windows/Cargo.toml",
+                "[package]\nname = \"tiler-windows\"\nfoo.bar = true\n\n[lints.rust]\nunsafe_code = \"deny\"\n",
+            )],
+        );
+        let errors = check_workspace(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("crates/tiler-windows/Cargo.toml")
+                    && e.contains("unsupported key")),
+            "manifest parse error missed: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("no longer carries")),
+            "unscanned member blamed for missing allow: {errors:?}"
+        );
     }
 
     #[test]
