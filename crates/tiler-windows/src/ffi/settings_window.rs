@@ -67,22 +67,6 @@ fn with_app_mut<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
     Some(f(&mut guard))
 }
 
-/// One held per-user settings mutex for the life of the open window.
-pub(crate) struct SingletonGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    _confined: std::marker::PhantomData<Rc<()>>,
-}
-
-impl Drop for SingletonGuard {
-    fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.handle);
-            }
-        }
-    }
-}
-
 fn focus_existing_settings(class: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -98,30 +82,21 @@ fn focus_existing_settings(class: &str) {
     }
 }
 
-/// Acquire the per-user settings singleton. `Ok(None)` means another window
-/// holds it (existing window focused, caller returns without writing).
+/// Acquire the per-user settings singleton (one held guard for the life
+/// of the open window). `Ok(None)` means another window holds it
+/// (existing window focused, caller returns without writing).
 pub(crate) fn acquire_singleton(
     class: &str,
     mutex_name: &str,
-) -> Result<Option<SingletonGuard>, String> {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name_w = wide(mutex_name);
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name_w.as_ptr()) };
-    if handle.is_null() {
-        return Err("error: settings single-instance lock failed".to_owned());
-    }
-    if unsafe { GetLastError() } == 183 {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(handle);
+) -> Result<Option<crate::ffi::named_mutex::Guard>, String> {
+    match crate::ffi::named_mutex::try_acquire(mutex_name) {
+        Ok(Some(guard)) => Ok(Some(guard)),
+        Ok(None) => {
+            focus_existing_settings(class);
+            Ok(None)
         }
-        focus_existing_settings(class);
-        return Ok(None);
+        Err(_) => Err("error: settings single-instance lock failed".to_owned()),
     }
-    Ok(Some(SingletonGuard {
-        handle,
-        _confined: std::marker::PhantomData,
-    }))
 }
 
 pub(crate) fn ensure_tab_classes() -> Result<(), String> {
@@ -273,7 +248,7 @@ unsafe extern "system" fn wnd_proc(
 pub(crate) struct SettingsWindow {
     hwnd: HWND,
     state: Box<RefCell<App>>,
-    _singleton: Option<SingletonGuard>,
+    _singleton: Option<crate::ffi::named_mutex::Guard>,
     _confined: std::marker::PhantomData<Rc<()>>,
 }
 
@@ -333,7 +308,7 @@ impl SettingsWindow {
         client_w: i32,
         client_h: i32,
         mut app: Box<RefCell<App>>,
-        singleton: Option<SingletonGuard>,
+        singleton: Option<crate::ffi::named_mutex::Guard>,
     ) -> Result<Self, (Box<RefCell<App>>, String)> {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{

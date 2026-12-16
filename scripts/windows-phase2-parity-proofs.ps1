@@ -56,7 +56,7 @@
 #   pwsh -NoProfile -File scripts/windows-phase2-parity-proofs.ps1 -Live -Proof all
 #   pwsh -NoProfile -File scripts/windows-phase2-parity-proofs.ps1 -DefinitionsOnly
 #
-# Preconditions: `target/debug/tiler-windows.exe` and
+# Preconditions: `target/debug/omnitiler.exe` and
 # `target/debug/tiler-live-fixture.exe` are built (or CARGO_TARGET_DIR points
 # at their directory), no other live owner/ledger exists, and the standing
 # live-test authorization is in force. Evidence lands under
@@ -1574,10 +1574,10 @@ function Initialize-P2Artifacts {
     throw "missing build target directory $($script:P2TargetDir)"
   }
   $script:P2TargetDir = (Resolve-Path -LiteralPath $script:P2TargetDir).Path
-  $sourceOwner = Join-Path $script:P2TargetDir "debug\tiler-windows.exe"
+  $sourceOwner = Join-Path $script:P2TargetDir "debug\omnitiler.exe"
   $sourceFixture = Join-Path $script:P2TargetDir "debug\tiler-live-fixture.exe"
   if (-not (Test-Path -LiteralPath $sourceOwner -PathType Leaf)) {
-    throw "missing $sourceOwner; build tiler-windows and tiler-live-fixture first"
+    throw "missing $sourceOwner; build tiler-windows --features windows-product and tiler-live-fixture first"
   }
   if (-not (Test-Path -LiteralPath $sourceFixture -PathType Leaf)) {
     throw "missing $sourceFixture; build tiler-windows and tiler-live-fixture first"
@@ -1588,7 +1588,7 @@ function Initialize-P2Artifacts {
   }
   $script:P2BinDir = Join-Path $script:P2TargetDir "task9\phase2-parity-bin-$((Get-Date -Format 'yyyyMMdd-HHmmss'))-$PID"
   New-Item -ItemType Directory -Force -Path $script:P2BinDir | Out-Null
-  $script:P2OwnerCopy = Join-Path $script:P2BinDir "tiler-windows.exe"
+  $script:P2OwnerCopy = Join-Path $script:P2BinDir "omnitiler.exe"
   $script:P2FixtureCopy = Join-Path $script:P2BinDir "tiler-live-fixture.exe"
   Copy-Item -LiteralPath $sourceOwner -Destination $script:P2OwnerCopy -Force
   Copy-Item -LiteralPath $sourceFixture -Destination $script:P2FixtureCopy -Force

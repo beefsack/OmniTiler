@@ -13,7 +13,7 @@
 //! its menu, never Settings directly).
 //!
 //! Menu commands: the top conflict row and Settings spawn the existing
-//! `tiler-windows settings` UI as a detached child (the per-user singleton
+//! `omnitiler settings` UI as a detached child (the per-user singleton
 //! mutex brings an open window forward instead); Stop sets an atomic the
 //! owner loop polls next to its own stop request, so Stop follows the normal
 //! owner cleanup (ledger reveal, Snap restore, watcher stop). Proof owners

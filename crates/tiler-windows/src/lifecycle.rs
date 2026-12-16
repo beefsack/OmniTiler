@@ -86,6 +86,18 @@ pub fn stop_request_matches(contents: &str, owner_creation: &str) -> bool {
     !owner_creation.is_empty() && contents.trim() == owner_creation
 }
 
+/// Validate `restore [--all]` args: bare and `--all` are semantically
+/// identical full dead-owner restores on Windows (hidden claims, Snap
+/// preimage, ledger cleanup), so validation returns unit; anything else
+/// refuses before any state is touched.
+pub fn parse_restore_args(args: &[String]) -> Result<(), String> {
+    match args {
+        [] => Ok(()),
+        [only] if only == "--all" => Ok(()),
+        _ => Err("usage: omnitiler restore [--all]".to_owned()),
+    }
+}
+
 #[cfg(windows)]
 pub mod sys {
     use super::{
@@ -351,6 +363,27 @@ pub mod sys {
         }
     }
 
+    /// Acquire the per-user/per-session product reservation: the named
+    /// mutex following the Settings singleton pattern
+    /// (`Local\OmniTilerProduct-{sid}`). `Ok(None)` means a live product
+    /// owner in this session already holds it. The reservation is taken
+    /// before every startup side effect (recovery reclaim, first-run
+    /// prompt) and held through owner cleanup; the recovery store below
+    /// remains the sole restore/lease authority — the reservation only
+    /// makes overlapping product startups idempotent, atomically, with
+    /// no readiness inspection. The OS releases it if the holder dies.
+    fn acquire_product_reservation(
+        me: &crate::model::ProcessIdentity,
+    ) -> Result<Option<crate::ffi::named_mutex::Guard>> {
+        let safe_sid: String = me
+            .user_sid
+            .chars()
+            .map(|c| if c == '\\' || c == '/' { '_' } else { c })
+            .collect();
+        let name = format!("Local\\OmniTilerProduct-{safe_sid}");
+        crate::ffi::named_mutex::try_acquire(&name).map_err(err)
+    }
+
     /// Product tiling loop seam: same owner lease/commit/stop checks as
     /// `run_with_callback`, but untimed (body returns on exact-owner stop).
     /// The body must poll [`stop_requested`] itself and return when it
@@ -364,6 +397,13 @@ pub mod sys {
     /// crash watcher is managed centrally by the guarded run below: spawned
     /// before the body, stopped after the reveal, and left running when the
     /// reveal keeps residue so owner exit still triggers recovery.
+    ///
+    /// Overlapping product startups are idempotent before any side
+    /// effect: after the medium-integrity guard, the product reservation
+    /// decides — a second owner returns `already-running` cleanly on the
+    /// held reservation alone (no ledger/readiness inspection), while the
+    /// first owner holds it through teardown. Other failures keep their
+    /// original errors.
     pub fn run_product(
         trace: bool,
         snap_prevention: bool,
@@ -371,6 +411,9 @@ pub mod sys {
     ) -> Result<String> {
         let dir = ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
         let me = medium_caller()?;
+        let Some(_reservation) = acquire_product_reservation(&me)? else {
+            return Ok("{\"status\":\"already-running\"}".to_owned());
+        };
         crate::product_hide::sys::reclaim_dead_residue()?;
         match run_guarded(
             &dir,

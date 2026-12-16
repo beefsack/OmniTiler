@@ -8,7 +8,7 @@ if (-not $Live) { throw 'explicit -Live required' }
 $repo = Split-Path -Parent $PSScriptRoot
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
 $target = (Resolve-Path -LiteralPath $target).Path
-$exe = (Resolve-Path -LiteralPath (Join-Path $target 'debug/tiler-windows.exe')).Path
+$exe = (Resolve-Path -LiteralPath (Join-Path $target 'debug/omnitiler.exe')).Path
 $settings = Join-Path $env:LOCALAPPDATA 'omnitiler/settings.json'
 function Get-SettingsHash {
   if (Test-Path -LiteralPath $settings -PathType Leaf) { (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash }

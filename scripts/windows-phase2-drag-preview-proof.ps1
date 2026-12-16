@@ -41,7 +41,7 @@
 #   pwsh -NoProfile -File scripts/windows-phase2-drag-preview-proof.ps1 -Live
 #   pwsh -NoProfile -File scripts/windows-phase2-drag-preview-proof.ps1 -Live -OwnerSeconds 480
 #
-# Preconditions: target/debug/{tiler-windows.exe,tiler-live-fixture.exe}
+# Preconditions: target/debug/{omnitiler.exe,tiler-live-fixture.exe}
 # built, no other live owner/ledger, live settings present. The operator
 # remains responsible for the standing live-test authorization.
 

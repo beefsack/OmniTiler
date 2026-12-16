@@ -15,6 +15,11 @@
 //!
 //! Responsibility split (each file owns its protocol only, no policy):
 //!
+//! - [`named_mutex`]: per-user/per-session named-mutex reservation
+//!   (Settings singleton pattern generalized; atomic kernel-namespace
+//!   acquisition, released by the OS on holder death).
+//! - [`console`]: parent-console attachment for GUI-subsystem CLI
+//!   invocations (redirected standard handles untouched).
 //! - [`window`]: window predicates, foreground, styles, geometry, props,
 //!   class names, DWM reads, hit-testing, minmax queries.
 //! - [`enumeration`]: top-level/child window and monitor enumeration with
@@ -49,6 +54,7 @@
 //! - [`icons`]: icon-handle ownership plus worker-rendered pixel buffers.
 
 pub mod accent;
+pub mod console;
 pub mod display_identity;
 pub mod dpi;
 pub mod enumeration;
@@ -58,6 +64,7 @@ pub mod hooks;
 pub mod icons;
 pub mod input;
 pub mod llhook;
+pub mod named_mutex;
 pub mod overlay;
 pub mod pager;
 pub mod process;

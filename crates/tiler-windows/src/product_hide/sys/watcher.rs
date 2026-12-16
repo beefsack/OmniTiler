@@ -172,7 +172,7 @@ fn watcher_restore(expected: &ProcessIdentity) -> Result<String> {
     }
 }
 
-/// Watcher entry: `tiler-windows watch-owner --pid PID --creation HEX`.
+/// Watcher entry: `omnitiler watch-owner --pid PID --creation HEX`.
 /// Binds the exact owner, publishes readiness, waits on the held owner
 /// handle, then restores. Never touches a replacement owner's ledger.
 pub fn cmd_watch_owner(pid: u32, creation: &str) -> Result<String> {

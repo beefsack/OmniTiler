@@ -12,7 +12,7 @@
 //! (`settings-applied`); this window never claims the save as applied.
 //!
 //! Stable automation surface: window class [`SETTINGS_WINDOW_CLASS`] with the
-//! control ids below, launched via `tiler-windows settings` (plus the
+//! control ids below, launched via `omnitiler settings` (plus the
 //! `settings` just recipe through the Explorer broker) and closed with the
 //! Close button, `Alt+F4`, `Escape`, or `WM_CLOSE`.
 //!

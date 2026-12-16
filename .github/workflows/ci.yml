@@ -196,11 +196,11 @@ jobs:
       - name: Build portable crates
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: mise exec -- cargo build --locked --target x86_64-pc-windows-msvc -p tiler-core -p tiler-log -p tiler-protocol -p tiler-settings -p tiler-windows -p tiler-macos
+        run: mise exec -- cargo build --locked --target x86_64-pc-windows-msvc -p tiler-core -p tiler-log -p tiler-protocol -p tiler-settings -p tiler-windows -p tiler-macos --features tiler-windows/windows-product
       - name: Test portable crates
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: mise exec -- cargo test --locked --target x86_64-pc-windows-msvc -p tiler-core -p tiler-log -p tiler-protocol -p tiler-settings -p tiler-windows -p tiler-macos
+        run: mise exec -- cargo test --locked --target x86_64-pc-windows-msvc -p tiler-core -p tiler-log -p tiler-protocol -p tiler-settings -p tiler-windows -p tiler-macos --features tiler-windows/windows-product
       - name: Unsafe allowlist gate
         run: mise exec -- cargo test --locked -p tiler-core --test unsafe_guardrail
       - name: Rust format
@@ -208,7 +208,7 @@ jobs:
       - name: Rust strict Clippy
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: mise exec -- cargo clippy --locked --target x86_64-pc-windows-msvc -p tiler-core -p tiler-log -p tiler-protocol -p tiler-settings -p tiler-windows -p tiler-macos --all-targets -- -D warnings
+        run: mise exec -- cargo clippy --locked --target x86_64-pc-windows-msvc -p tiler-core -p tiler-log -p tiler-protocol -p tiler-settings -p tiler-windows -p tiler-macos --features tiler-windows/windows-product --all-targets -- -D warnings
       - name: Check for whitespace errors
         run: git diff --check
 

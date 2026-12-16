@@ -30,7 +30,7 @@
 #   pwsh -NoProfile -File scripts/windows-phase1-proofs.ps1 -Proof foreground
 #   pwsh -NoProfile -File scripts/windows-phase1-proofs.ps1 -Proof all
 #
-# Preconditions: `target/debug/tiler-windows.exe` and
+# Preconditions: `target/debug/omnitiler.exe` and
 # `target/debug/tiler-live-fixture.exe` are built (or CARGO_TARGET_DIR points
 # at their directory) and there is no other live owner or ledger. The
 # foreground leg chooses the next ordinal after the occupied fixture view.
@@ -1631,10 +1631,10 @@ function Initialize-P1Artifacts([string]$ProofGroup) {
     throw "missing build target directory $($script:P1TargetDir)"
   }
   $script:P1TargetDir = (Resolve-Path -LiteralPath $script:P1TargetDir).Path
-  $sourceOwner = Join-Path $script:P1TargetDir "debug\tiler-windows.exe"
+  $sourceOwner = Join-Path $script:P1TargetDir "debug\omnitiler.exe"
   $sourceFixture = Join-Path $script:P1TargetDir "debug\tiler-live-fixture.exe"
   if (-not (Test-Path -LiteralPath $sourceOwner -PathType Leaf)) {
-    throw "missing $sourceOwner; build tiler-windows and tiler-live-fixture first"
+    throw "missing $sourceOwner; build tiler-windows --features windows-product and tiler-live-fixture first"
   }
   if (-not (Test-Path -LiteralPath $sourceFixture -PathType Leaf)) {
     throw "missing $sourceFixture; build tiler-windows and tiler-live-fixture first"
@@ -1645,7 +1645,7 @@ function Initialize-P1Artifacts([string]$ProofGroup) {
   }
   $script:P1BinDir = Join-Path $script:P1TargetDir "task9\$ProofGroup-bin-$((Get-Date -Format 'yyyyMMdd-HHmmss'))-$PID"
   New-Item -ItemType Directory -Force -Path $script:P1BinDir | Out-Null
-  $script:P1OwnerCopy = Join-Path $script:P1BinDir "tiler-windows.exe"
+  $script:P1OwnerCopy = Join-Path $script:P1BinDir "omnitiler.exe"
   $script:P1FixtureCopy = Join-Path $script:P1BinDir "tiler-live-fixture.exe"
   Copy-Item -LiteralPath $sourceOwner -Destination $script:P1OwnerCopy -Force
   Copy-Item -LiteralPath $sourceFixture -Destination $script:P1FixtureCopy -Force

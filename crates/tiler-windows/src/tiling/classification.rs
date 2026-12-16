@@ -179,7 +179,7 @@ pub fn is_own_settings_window(class: &str, exe_path: &str, owner_exe_path: &str)
 /// plus settings class, see [`is_own_settings_window`]) is an ordinary
 /// slotless workspace member: it never refuses on this gate, follows
 /// workspace visibility, and supports sends without being tiled. It runs as
-/// a separate Settings process (`tiler-windows settings`, detached from the
+/// a separate Settings process (`omnitiler settings`, detached from the
 /// owner tray), so the callers' same-process gates still refuse every
 /// same-process window and proof/control windows keep their own gates.
 #[must_use]

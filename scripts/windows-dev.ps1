@@ -10,7 +10,7 @@ $Target = Join-Path $Repo "target"
 $Scripts = Join-Path $Repo "scripts"
 $DevDir = Join-Path $Target "windows-dev"
 $PointerFile = Join-Path $DevDir "current-dev-payload.txt"
-$OwnerName = "tiler-windows.exe"
+$OwnerName = "omnitiler.exe"
 
 function Fail([string]$Msg) { throw $Msg }
 function Invoke-Native([string]$Exe, [string[]]$CliArgs) {
@@ -279,7 +279,7 @@ if ("$($MyInvocation.InvocationName)" -eq ".") { return }
 if ($Action -eq "settings") {
   if (-not (Test-Path $Target)) { Fail "missing target/ parent" }
   if (-not (Test-Path $Scripts)) { Fail "missing scripts/ parent" }
-  & cargo build --locked -p tiler-windows
+  & cargo build --locked -p tiler-windows --features windows-product
   if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
   $exe = Join-Path $Target "debug\$OwnerName"
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "refuse: missing exe: $exe" }
@@ -297,7 +297,7 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
   if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "tile") {
     if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev") { Assert-DevMode $Mode }
     $trace = ($Mode -eq "trace")
-    & cargo build --locked -p tiler-windows
+    & cargo build --locked -p tiler-windows --features windows-product
     if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
     $debugExe = Join-Path $Target "debug\$OwnerName"
     if (-not (Test-Path -LiteralPath $debugExe -PathType Leaf)) { Fail "refuse: missing exe: $debugExe" }

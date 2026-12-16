@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use tiler_windows::lifecycle::{is_medium_rid, parse_run_args, stop_request_matches};
+use tiler_windows::lifecycle::{
+    is_medium_rid, parse_restore_args, parse_run_args, stop_request_matches,
+};
 
 fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).to_owned()).collect()
@@ -17,6 +19,18 @@ fn run_defaults_and_bounds() {
     assert!(parse_run_args(&strings(&["--seconds", "601"])).is_err());
     assert!(parse_run_args(&strings(&["--bogus"])).is_err());
     assert!(parse_run_args(&strings(&["--seconds=10"])).is_err());
+}
+
+#[test]
+fn restore_args_bare_and_all_only() {
+    // Both forms validate to unit (semantically identical restores);
+    // anything else refuses.
+    assert!(parse_restore_args(&[]).is_ok());
+    assert!(parse_restore_args(&strings(&["--all"])).is_ok());
+    assert!(parse_restore_args(&strings(&["--all", "--all"])).is_err());
+    assert!(parse_restore_args(&strings(&["--bogus"])).is_err());
+    assert!(parse_restore_args(&strings(&["--all=true"])).is_err());
+    assert!(parse_restore_args(&strings(&["extra"])).is_err());
 }
 
 #[test]

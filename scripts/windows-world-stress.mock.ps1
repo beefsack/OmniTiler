@@ -1180,13 +1180,13 @@ Rec-Mock "drain-pending-accept" @{ tick = "$($douts[0].tick)" }
 # launch, no fixture, no window mutation). Temp ledger files plus pure
 # helpers drive the gates; cleanup paths that would shell out are proven by
 # the skips ledger, not by executing native stop/restore.
-$mine = @{ pid = 4242; process_creation = "aaaabbbbccccdddd"; exe_path = "C:\\run\\tiler-windows.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
+$mine = @{ pid = 4242; process_creation = "aaaabbbbccccdddd"; exe_path = "C:\\run\\omnitiler.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
 if (-not (Test-StressOwnerSame $mine $mine)) { Fail-Mock "owner self same" }
-$foreignPid = @{ pid = 9999; process_creation = "aaaabbbbccccdddd"; exe_path = "C:\\run\\tiler-windows.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
+$foreignPid = @{ pid = 9999; process_creation = "aaaabbbbccccdddd"; exe_path = "C:\\run\\omnitiler.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
 if (Test-StressOwnerSame $mine $foreignPid) { Fail-Mock "foreign pid accepted" }
-$foreignCreation = @{ pid = 4242; process_creation = "ffffffffffffffff"; exe_path = "C:\\run\\tiler-windows.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
+$foreignCreation = @{ pid = 4242; process_creation = "ffffffffffffffff"; exe_path = "C:\\run\\omnitiler.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
 if (Test-StressOwnerSame $mine $foreignCreation) { Fail-Mock "reused creation accepted" }
-$foreignExe = @{ pid = 4242; process_creation = "aaaabbbbccccdddd"; exe_path = "C:\\other\\tiler-windows.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
+$foreignExe = @{ pid = 4242; process_creation = "aaaabbbbccccdddd"; exe_path = "C:\\other\\omnitiler.exe"; user_sid = "S-1-5-21-7"; session_id = 1 }
 if (Test-StressOwnerSame $mine $foreignExe) { Fail-Mock "foreign exe accepted" }
 if (Test-StressOwnerSame $null $mine) { Fail-Mock "null accepted" }
 Rec-Mock "owner-identity-gate" @{ rows = 5 }
@@ -1195,7 +1195,7 @@ $ledRoot = Join-Path ([IO.Path]::GetTempPath()) ("ws-ledger-" + $PID)
 New-Item -ItemType Directory -Force -Path $ledRoot | Out-Null
 $ledPath = Join-Path $ledRoot "ledger.json"
 @{ owner = $mine } | ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath $ledPath -Encoding utf8
-$sameCtx = @{ Owner = $mine; LedgerDir = $ledRoot; OwnerPayload = "C:\\run\\tiler-windows.exe" }
+$sameCtx = @{ Owner = $mine; LedgerDir = $ledRoot; OwnerPayload = "C:\\run\\omnitiler.exe" }
 if ($null -eq (Assert-StressOwnerUnreplaced $sameCtx)) { Fail-Mock "same ledger rejected" }
 Rec-Mock "ledger-same-accept" @{ ok = $true }
 @{ owner = $foreignPid } | ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath $ledPath -Encoding utf8
@@ -1243,7 +1243,7 @@ Rec-Mock "leg-before-effect-order" @{ ok = $true }
 # Unstarted cleanup ledger: a before-launch ctx must skip every live effect
 # without shelling out. Missing bindings are skips, never writes.
 $emptyCtx = @{
-  OwnerPayload = "C:\\run\\tiler-windows.exe"; Owner = $null; OwnerLaunched = $false; OwnerLaunchIntended = $false
+  OwnerPayload = "C:\\run\\omnitiler.exe"; Owner = $null; OwnerLaunched = $false; OwnerLaunchIntended = $false
   FixtureExe = $null; FixtureProc = $null; FixtureCreation = ""
   Socket = $null; Nonce = $null
   SettingsPath = $null; GroupOrig = $null; LedgerDir = $null
@@ -1263,7 +1263,7 @@ Rec-Mock "settings-intent-gate" @{ ok = $true }
 # Readiness-fail recovery binding: a launched-but-unproven owner keeps its
 # ledger identity for abort cleanup instead of dropping to skips.
 $readyCtx = @{
-  OwnerPayload = "C:\\run\\tiler-windows.exe"; Owner = $null; OwnerLaunched = $true; OwnerLaunchIntended = $true
+  OwnerPayload = "C:\\run\\omnitiler.exe"; Owner = $null; OwnerLaunched = $true; OwnerLaunchIntended = $true
   FixtureExe = $null; FixtureProc = $null; FixtureCreation = ""
   Socket = "sock"; Nonce = "nonce"
   SettingsPath = $null; GroupOrig = $null; LedgerDir = $null
@@ -2044,11 +2044,11 @@ Remove-Item -LiteralPath $reuseRoot -Recurse -Force -ErrorAction SilentlyContinu
 $script:MockReadyMode = "not-ready"
 
 # G. Functional -Stop: a failing stop run exits nonzero with leg.json kept.
-$stopLed = New-MockLedgerDir @{ pid = 1; process_creation = "0000000000000001"; exe_path = "C:\\nope\\tiler-windows.exe" }
+$stopLed = New-MockLedgerDir @{ pid = 1; process_creation = "0000000000000001"; exe_path = "C:\\nope\\omnitiler.exe" }
 $stopRoot = Join-Path ([IO.Path]::GetTempPath()) ("ws-stop-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $stopRoot | Out-Null
 (@{
-  socket = ""; nonce = ""; owner = "C:\\nope\\tiler-windows.exe"; owner_seconds = 120
+  socket = ""; nonce = ""; owner = "C:\\nope\\omnitiler.exe"; owner_seconds = 120
   ledger_dir = $stopLed
 } | ConvertTo-Json -Depth 4 -Compress) | Set-Content -LiteralPath (Join-Path $stopRoot "leg.json") -Encoding utf8NoBOM
 $stopOut = & pwsh -NoProfile -File (Join-Path $Repo "scripts\windows-world-stress.ps1") -Stop -RunDir $stopRoot 2>&1 | Out-String

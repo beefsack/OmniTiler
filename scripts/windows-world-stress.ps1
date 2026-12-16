@@ -2736,11 +2736,11 @@ function Invoke-LiveJourney {
   }
   $cleaned = $false
   try {
-    & cargo build --locked --manifest-path (Join-Path $Repo "Cargo.toml") -p tiler-windows -p tiler-live-fixture
+    & cargo build --locked --manifest-path (Join-Path $Repo "Cargo.toml") -p tiler-windows -p tiler-live-fixture --features tiler-windows/windows-product
     if ($LASTEXITCODE -ne 0) { Fail-Ws "cargo build failed" }
-    $ownerCopy = Join-Path $binDir "tiler-windows.exe"
+    $ownerCopy = Join-Path $binDir "omnitiler.exe"
     $fixtureCopy = Join-Path $binDir "tiler-live-fixture.exe"
-    Copy-Item (Join-Path $targetDir "debug\tiler-windows.exe") $ownerCopy -Force
+    Copy-Item (Join-Path $targetDir "debug\omnitiler.exe") $ownerCopy -Force
     Copy-Item (Join-Path $targetDir "debug\tiler-live-fixture.exe") $fixtureCopy -Force
     $ctx.OwnerPayload = $ownerCopy
     $ctx.FixtureExe = $fixtureCopy

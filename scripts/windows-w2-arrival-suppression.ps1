@@ -37,7 +37,7 @@
 # call; they never replace the native read-back.
 #
 # Usage (repo root; requires the standing live-test authorization, no other
-# live owner, and built `target/debug/tiler-windows.exe` plus
+# live owner, and built `target/debug/omnitiler.exe` plus
 # `target/debug/tiler-live-fixture.exe`):
 #   pwsh -NoProfile -File scripts/windows-w2-arrival-suppression.ps1 -Live
 #

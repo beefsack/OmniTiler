@@ -370,11 +370,14 @@ From ordinary PS7:
 
 ```powershell
 where.exe link
-mise exec -- cargo build --locked -p tiler-core -p tiler-protocol -p tiler-windows
-mise exec -- cargo test --locked -p tiler-core -p tiler-protocol -p tiler-windows
+mise exec -- cargo build --locked -p tiler-core -p tiler-protocol -p tiler-windows --features tiler-windows/windows-product
+mise exec -- cargo test --locked -p tiler-core -p tiler-protocol -p tiler-windows --features tiler-windows/windows-product
 mise exec -- cargo fmt --all -- --check
-mise exec -- cargo clippy --locked -p tiler-core -p tiler-protocol -p tiler-windows --all-targets -- -D warnings
+mise exec -- cargo clippy --locked -p tiler-core -p tiler-protocol -p tiler-windows --features tiler-windows/windows-product --all-targets -- -D warnings
 ```
+
+The `windows-product` feature builds and checks `omnitiler.exe`; leave it
+off in portable workspace builds, where the Linux package owns that binary name.
 
 - **V: R3:** rustc's MSVC discovery normally finds an absolute VS linker and
   injects SDK/LIB/PATH even outside a Developer shell. No `where.exe link`
