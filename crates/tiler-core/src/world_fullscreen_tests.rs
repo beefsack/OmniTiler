@@ -195,7 +195,10 @@ fn set_entry_mints_retained_target_with_typed_seq() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let binding = engine
         .world
         .settlement
@@ -243,7 +246,10 @@ fn toggle_entry_and_exitable_exit_compose() {
         ),
     );
     assert_eq!(entry_settlements.len(), 1);
-    assert!(entry_settlements[0].result.is_none());
+    assert!(matches!(
+        entry_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(true));
     let (exit, exit_settlements) = accepted_with_settlements(
         &mut engine,
@@ -255,7 +261,10 @@ fn toggle_entry_and_exitable_exit_compose() {
         ),
     );
     assert_eq!(exit_settlements.len(), 1);
-    assert!(exit_settlements[0].result.is_none());
+    assert!(matches!(
+        exit_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(false));
     // The exit authorizes from the fullscreen row itself.
     let (value, authority, seq) = target_row(&exit, "win-a").expect("exit target");
@@ -285,8 +294,10 @@ fn explicit_exit_needs_exitable_true() {
         );
         assert_eq!(settlements.len(), 1);
         assert_eq!(
-            settlements[0].result,
-            Some(CommandResult::Rejected { kind }),
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(Some(CommandResult::Rejected {
+                kind
+            })),
             "exitable {exitable:?}"
         );
         assert!(
@@ -312,10 +323,10 @@ fn unreadable_fullscreen_consumes_state_unknown() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Rejected {
             kind: CommandRejectKind::StateUnknown
-        })
+        }))
     );
     assert!(engine.world.settlement.retained_states.is_empty());
 }
@@ -334,10 +345,10 @@ fn unsupported_caps_consume_state_unsupported() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Rejected {
             kind: CommandRejectKind::StateUnsupported
-        })
+        }))
     );
     assert!(engine.world.settlement.retained_states.is_empty());
 }
@@ -359,7 +370,10 @@ fn same_state_entry_is_accepted_noop_without_writes() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         !engine
             .world
@@ -383,7 +397,10 @@ fn entry_from_maximized_is_immediate_with_no_maximize_writes() {
         &cmd(2, 1, vec![maximized], set_fullscreen("win-a", true)),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(true));
     // No maximize writes: no Maximized binding, no maximize result, and
     // the row still publishes fullscreen Controlled under maximize.
@@ -410,7 +427,10 @@ fn ordinary_exit_returns_to_maximize_with_no_extra_maximize_write() {
         &cmd(2, 1, vec![row], set_fullscreen("win-a", false)),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(false));
     assert!(
         !engine
@@ -553,7 +573,10 @@ fn correlated_attempt_settles_and_fresh_command_reauthorizes() {
         ),
     );
     assert_eq!(reauth_settlements.len(), 1);
-    assert!(reauth_settlements[0].result.is_none());
+    assert!(matches!(
+        reauth_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let fresh = engine
         .world
         .settlement
@@ -592,7 +615,10 @@ fn fullscreen_coexists_with_sticky_on_one_row() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(true));
     let sticky = engine
         .world
@@ -629,10 +655,10 @@ fn minimized_window_refuses_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected minimized refusal"
             );
         }
@@ -691,7 +717,10 @@ fn binding_cap_replacement_allowed_but_new_key_refused_atomic() {
         ),
     );
     assert_eq!(replaced_settlements.len(), 1);
-    assert!(replaced_settlements[0].result.is_none());
+    assert!(matches!(
+        replaced_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(true));
     // A distinct new window at the cap refuses before mutation.
     let mut capped = fs_engine();
@@ -728,10 +757,10 @@ fn binding_cap_replacement_allowed_but_new_key_refused_atomic() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected cap refusal"
             );
         }
@@ -803,10 +832,10 @@ fn unsupported_caps_with_null_fullscreen_consumes_state_unsupported() {
             accepted_with_settlements(&mut engine, &cmd(2, 1, vec![unknown], command));
         assert_eq!(settlements.len(), 1);
         assert_eq!(
-            settlements[0].result,
-            Some(CommandResult::Rejected {
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(Some(CommandResult::Rejected {
                 kind: CommandRejectKind::StateUnsupported
-            }),
+            })),
             "unsupported + null must be StateUnsupported ({label})"
         );
         assert!(
@@ -840,7 +869,10 @@ fn stale_true_binding_canceled_by_same_state_set() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         !engine
             .world
@@ -880,7 +912,10 @@ fn stale_false_binding_canceled_by_same_state_set() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         !engine
             .world
@@ -943,7 +978,10 @@ fn spent_opposite_binding_canceled_by_same_state_set() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         !engine
             .world
@@ -1612,7 +1650,10 @@ fn replaced_true_false_true_obsoletes_original_stamp() {
         ),
     );
     assert_eq!(second_settlements.len(), 1);
-    assert!(second_settlements[0].result.is_none());
+    assert!(matches!(
+        second_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         !engine
             .world
@@ -1836,7 +1877,10 @@ fn consecutive_toggles_resolve_from_raw_facts_not_queued_intent() {
         ),
     );
     assert_eq!(second_settlements.len(), 1);
-    assert!(second_settlements[0].result.is_none());
+    assert!(matches!(
+        second_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let fresh = engine
         .world
         .settlement
@@ -1860,7 +1904,10 @@ fn consecutive_toggles_resolve_from_raw_facts_not_queued_intent() {
         ),
     );
     assert_eq!(exit_settlements.len(), 1);
-    assert!(exit_settlements[0].result.is_none());
+    assert!(matches!(
+        exit_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(binding_value(&engine, "win-a"), Some(false));
 }
 
@@ -1917,7 +1964,10 @@ fn spent_same_value_binding_consumes_same_state_without_renewal() {
         );
         assert_eq!(settlements.len(), 1);
         assert!(
-            settlements[0].result.is_none(),
+            matches!(
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Executed(None)
+            ),
             "desired {desired}: same-state must not reject"
         );
         let binding = engine

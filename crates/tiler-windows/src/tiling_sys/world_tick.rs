@@ -25,10 +25,11 @@ use tiler_core::world_report::{
 };
 
 /// One ordered world command's outcome: the incorporated v4 reply plus the
-/// correlated settlement result (`None` when the command did not execute:
-/// duplicate, already-consumed, or rejected). Thin local carrier over the
-/// core's `(WorldOutcome, dispositions)`; the reply carries no
-/// `command_result` and no effects in v4.
+/// correlated command result normalized from its typed disposition
+/// (`None` when the command did not execute: duplicate,
+/// already-consumed, or rejected). Thin local carrier over the core's
+/// `(WorldOutcome, dispositions)`; the reply carries no `command_result`
+/// and no effects in v4.
 pub(super) struct WorldCommandOutcome {
     pub(super) reply: WorldReplyV4,
     pub(super) result: Option<CommandResult>,
@@ -2519,7 +2520,7 @@ fn run_world_command_impl(
         }
     };
     let outcome = world.deliver_production_traced(&report, trace);
-    let result = world.last_command_result().cloned();
+    let result = world.last_command_result();
     let (delivery, reply) = match outcome {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
         tiler_core::world_engine::WorldOutcome::Duplicate(reply) => ("duplicate", reply),

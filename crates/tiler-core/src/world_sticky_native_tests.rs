@@ -163,7 +163,10 @@ fn native_on_from_tile_records_false_prior_and_floats() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(
         engine
             .world
@@ -197,7 +200,10 @@ fn native_sticky_on_from_tile_takes_centered_sixty_percent_placement() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let (value, authority, seq) = target_row(&reply, "win-a").expect("sticky target");
     assert_eq!((value, seq), (true, Some(1)));
     assert_eq!(authority, ScopeAuthority::Controlled);
@@ -288,7 +294,10 @@ fn native_sticky_on_from_tile_reuses_retained_float_placement() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let (value, authority, seq) = target_row(&reply, "win-a").expect("sticky target");
     assert_eq!((value, seq), (true, Some(3)));
     assert_eq!(authority, ScopeAuthority::Controlled);
@@ -323,7 +332,10 @@ fn native_sticky_on_from_float_preserves_observed_frame() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let row = desire(&reply, "win-a");
     assert!(row.floating, "sticky floats: {row:?}");
     // Float-origin preserves the observed frame by issuing no placement:
@@ -362,7 +374,10 @@ fn native_on_from_float_records_true_prior() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let save = reply.intent_desired.first().expect("one save");
     assert_eq!(
         (*save.data.as_ref().expect("bytes")),
@@ -402,7 +417,10 @@ fn native_off_holds_float_runtime_and_queues_off_record() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let after = engine
         .world
         .workspace
@@ -446,7 +464,10 @@ fn native_toggle_float_holds_runtime_with_tile_base() {
         &cmd(3, 2, vec![fact("win-a", "out-a", 0)], toggle_float("win-a")),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let after = engine
         .world
         .workspace
@@ -504,7 +525,10 @@ fn native_off_prior_float_dest_floating_still_publishes_clear() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let (value, _, _) = target_row(&reply, "win-a").expect("sticky clear publishes");
     assert!(!value);
 }
@@ -521,10 +545,12 @@ fn native_unknown_sticky_rejects_state_unknown() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(crate::world_report::CommandResult::Rejected {
-            kind: CommandRejectKind::StateUnknown
-        })
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Rejected {
+                kind: CommandRejectKind::StateUnknown
+            }
+        ))
     );
     assert!(engine.world.settlement.retained_states.is_empty());
     assert!(
@@ -564,10 +590,12 @@ fn native_unknown_raw_null_masks_semantic_restore() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(crate::world_report::CommandResult::Rejected {
-            kind: CommandRejectKind::StateUnknown
-        })
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Rejected {
+                kind: CommandRejectKind::StateUnknown
+            }
+        ))
     );
 }
 
@@ -596,7 +624,10 @@ fn native_same_state_noop_keeps_target_and_reauthorizes_after_ambiguous() {
         ),
     );
     assert_eq!(second_settlements.len(), 1);
-    assert!(second_settlements[0].result.is_none());
+    assert!(matches!(
+        second_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let (_, _, second_seq) = target_row(&second, "win-a").expect("target retained");
     assert_eq!(second_seq, Some(1));
     let key = (WindowId("win-a".to_owned()), StateProperty::Sticky);
@@ -624,7 +655,10 @@ fn native_same_state_noop_keeps_target_and_reauthorizes_after_ambiguous() {
         ),
     );
     assert_eq!(third_settlements.len(), 1);
-    assert!(third_settlements[0].result.is_none());
+    assert!(matches!(
+        third_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let (_, _, third_seq) = target_row(&third, "win-a").expect("reauthorized");
     assert_eq!(third_seq, Some(3));
 }
@@ -751,7 +785,10 @@ fn native_spent_retry_reemits_canonical_save_preserving_prior() {
         ),
     );
     assert_eq!(retry_settlements.len(), 1);
-    assert!(retry_settlements[0].result.is_none());
+    assert!(matches!(
+        retry_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let save = retry.intent_desired.first().expect("retry save").data;
     assert_eq!(save, first_save, "retry preserves original prior");
     assert_eq!(
@@ -1279,7 +1316,10 @@ fn native_off_cross_workspace_prior_false_lands_dest_tile() {
         ),
     );
     assert_eq!(off_settlements.len(), 1);
-    assert!(off_settlements[0].result.is_none());
+    assert!(matches!(
+        off_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let meta = engine
         .world
         .settlement
@@ -3027,7 +3067,10 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
         ),
     );
     assert_eq!(b_settlements.len(), 1);
-    assert!(b_settlements[0].result.is_none());
+    assert!(matches!(
+        b_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(
         target_row(&b_reply, "win-b"),
         Some((true, ScopeAuthority::Controlled, Some(3)))
@@ -3056,7 +3099,10 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
         ),
     );
     assert_eq!(b_replace_settlements.len(), 1);
-    assert!(b_replace_settlements[0].result.is_none());
+    assert!(matches!(
+        b_replace_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(
         target_row(&b_replace_reply, "win-b"),
         Some((false, ScopeAuthority::Controlled, Some(4)))
@@ -3681,7 +3727,10 @@ fn native_binding_cap_replacement_allowed_but_distinct_refused_atomic() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let binding = rollback_binding(&engine, "win-a");
     assert!(!binding.spent);
     assert!(!binding.target.value);
@@ -3741,10 +3790,10 @@ fn native_binding_cap_replacement_allowed_but_distinct_refused_atomic() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(crate::world_report::CommandResult::Rejected {
-                    kind: crate::world_report::CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    crate::world_report::CommandRejectKind::OperationRefused
+                ),
                 "expected cap refusal"
             );
         }
@@ -3948,7 +3997,10 @@ fn native_two_output_isolation_and_generic_binding_emits_no_target() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let (value, authority, seq) = target_row(&reply, "win-a").expect("target");
     assert_eq!((value, seq), (true, Some(1)));
     assert_eq!(authority, ScopeAuthority::Controlled);

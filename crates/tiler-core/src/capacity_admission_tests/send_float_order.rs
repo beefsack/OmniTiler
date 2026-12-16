@@ -503,7 +503,7 @@ fn send_to_output_refused_when_target_unknown_source_preserved() {
     use crate::size_hints::WindowSizeHints;
     use crate::world_engine::{WorldEngine, WorldOutcome};
     use crate::world_report::{
-        ActivationPolicy, CommandRejectKind, CommandResult, NativeWorkspaceFact, OutputIdentity,
+        ActivationPolicy, CommandRejectKind, NativeWorkspaceFact, OutputIdentity,
         PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
         WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
     };
@@ -700,10 +700,10 @@ fn send_to_output_refused_when_target_unknown_source_preserved() {
     );
     assert!(matches!(outcome, WorldOutcome::Accepted(_)));
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::SendTargetUnknown
-        })
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(crate::world_report::CommandDisposition::Refused(
+            CommandRejectKind::SendTargetUnknown
+        ))
     );
     assert_eq!(
         engine.world.layout.tree(&key1),

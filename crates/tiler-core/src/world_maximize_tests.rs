@@ -206,13 +206,13 @@ fn ordinary_max_mints_binding_and_revokes_stale_fullscreen_entry() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match settlements[0].result.clone() {
-        Some(CommandResult::Maximize {
+    match settlements[0].disposition.clone() {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Maximize {
             maximized,
             clear_fullscreen,
             was_maximized,
             ..
-        }) => {
+        })) => {
             assert_eq!(
                 (maximized, clear_fullscreen, was_maximized),
                 (true, false, false)
@@ -259,13 +259,13 @@ fn fullscreen_replacement_pairs_same_rev_seq() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match settlements[0].result.clone() {
-        Some(CommandResult::Maximize {
+    match settlements[0].disposition.clone() {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Maximize {
             maximized,
             clear_fullscreen,
             was_maximized,
             ..
-        }) => {
+        })) => {
             assert_eq!(
                 (maximized, clear_fullscreen, was_maximized),
                 (true, true, false)
@@ -328,13 +328,13 @@ fn both_true_mints_only_fullscreen_leg_and_cancels_obsolete_max() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match settlements[0].result.clone() {
-        Some(CommandResult::Maximize {
+    match settlements[0].disposition.clone() {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Maximize {
             maximized,
             clear_fullscreen,
             was_maximized,
             ..
-        }) => {
+        })) => {
             assert_eq!(
                 (maximized, clear_fullscreen, was_maximized),
                 (true, true, true)
@@ -381,8 +381,10 @@ fn unexitable_or_unknown_exitability_rejects_without_mutation() {
         );
         assert_eq!(settlements.len(), 1);
         assert_eq!(
-            settlements[0].result,
-            Some(CommandResult::Rejected { kind }),
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(Some(CommandResult::Rejected {
+                kind
+            })),
             "exitable {exitable:?}"
         );
         assert!(
@@ -409,10 +411,10 @@ fn unknown_maximized_home_unreadable_refuses_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected readability refusal"
             );
         }
@@ -466,10 +468,10 @@ fn dual_pair_cap_refusal_mints_neither_leg() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected cap refusal"
             );
         }
@@ -551,10 +553,10 @@ fn both_true_at_cap_refuses_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected cap refusal"
             );
         }
@@ -609,10 +611,10 @@ fn dual_pair_one_vacant_slot_refuses_with_no_partial_pair() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected cap refusal"
             );
         }
@@ -673,12 +675,12 @@ fn exact_cap_existing_both_keys_replacement_valid() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match settlements[0].result.clone() {
-        Some(CommandResult::Maximize {
+    match settlements[0].disposition.clone() {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Maximize {
             maximized,
             clear_fullscreen,
             ..
-        }) => {
+        })) => {
             assert_eq!((maximized, clear_fullscreen), (true, true));
         }
         other => panic!("expected maximize result, got {other:?}"),
@@ -1386,7 +1388,10 @@ fn newer_fullscreen_on_holds_pending_max_true_before_raw_flips() {
         ),
     );
     assert_eq!(pending_settlements.len(), 1);
-    assert!(pending_settlements[0].result.is_none());
+    assert!(matches!(
+        pending_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let full_rev = engine
         .world
         .settlement
@@ -1539,7 +1544,10 @@ fn newer_fullscreen_on_holds_pending_max_false_before_raw_flips() {
         ),
     );
     assert_eq!(pending_settlements.len(), 1);
-    assert!(pending_settlements[0].result.is_none());
+    assert!(matches!(
+        pending_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let full_rev = engine
         .world
         .settlement

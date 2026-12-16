@@ -421,7 +421,7 @@ fn place_float_with_settlements(
     windows: Vec<WindowFact>,
     window: &str,
     target: Option<Rect>,
-) -> (WorldReplyV4, Vec<crate::world_report::BatchSettlement>) {
+) -> (WorldReplyV4, Vec<crate::world_report::BatchDisposition>) {
     match engine.handle_report(
         &report(
             seq,
@@ -465,8 +465,10 @@ fn float_placement_carries_operation_until_observed() {
     assert_eq!(row.frame_operation.as_deref(), Some("op-12"));
     assert_eq!(row.effective_frame, Some(target));
     assert!(matches!(
-        settlements.first().and_then(|s| s.result.as_ref()),
-        Some(crate::world_report::CommandResult::Float { .. })
+        settlements.first().map(|s| &s.disposition),
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float { .. }
+        )))
     ));
     // The tiled sibling keeps its allocation while the mover is excepted.
     let sibling = row_of(&reply, "win-b");
@@ -628,8 +630,10 @@ fn sole_toggle_float_publishes_controlled_exception_row() {
         Some(target),
     );
     assert!(matches!(
-        settlements.first().and_then(|s| s.result.as_ref()),
-        Some(crate::world_report::CommandResult::Float { .. })
+        settlements.first().map(|s| &s.disposition),
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float { .. }
+        )))
     ));
     let view = sole_view(&reply);
     let scope = reply
@@ -1730,10 +1734,12 @@ fn float_lost_result_recovers_stale_never_replays() {
     let (_first, first_settlements) =
         place_float_with_settlements(&mut engine, 2, two_tiled(), "win-a", Some(target));
     assert!(
-        first_settlements
-            .first()
-            .and_then(|s| s.result.as_ref())
-            .is_some(),
+        matches!(
+            first_settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Executed(Some(
+                crate::world_report::CommandResult::Float { .. }
+            )))
+        ),
         "one-shot result"
     );
     // Lost reply: unrelated snapshot still carries the exact token.
@@ -1763,7 +1769,16 @@ fn float_lost_result_recovers_stale_never_replays() {
     };
     match engine.handle_report(&replay, &[]) {
         (WorldOutcome::CommandConsumed(reply), replay_settlements) => {
-            assert!(replay_settlements.is_empty());
+            assert_eq!(
+                replay_settlements.len(),
+                1,
+                "consumed replay emits its disposition: {replay_settlements:?}"
+            );
+            assert_eq!(replay_settlements[0].seq, 12);
+            assert!(matches!(
+                replay_settlements[0].disposition,
+                crate::world_report::CommandDisposition::AlreadyConsumed
+            ));
             assert_eq!(
                 row_of(&reply, "win-a").frame_operation.as_deref(),
                 Some("op-12")

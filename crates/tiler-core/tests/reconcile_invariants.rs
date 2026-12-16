@@ -112,8 +112,8 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
     use tiler_core::size_hints::WindowSizeHints;
     use tiler_core::world_engine::WorldEngine;
     use tiler_core::world_report::{
-        BatchSettlement, CommandRejectKind, CommandResult, NativeWorkspaceFact, OutputIdentity,
-        PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
+        BatchDisposition, CommandDisposition, CommandRejectKind, NativeWorkspaceFact,
+        OutputIdentity, PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
         WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
     };
 
@@ -241,27 +241,7 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
                 Ok::<(), std::convert::Infallible>(())
             })
             .unwrap_or_else(|e| match e {});
-        let settlements = run
-            .dispositions
-            .into_iter()
-            .filter_map(|d| match d.disposition {
-                tiler_core::world_report::CommandDisposition::Executed(result) => {
-                    Some(tiler_core::world_report::BatchSettlement { seq: d.seq, result })
-                }
-                tiler_core::world_report::CommandDisposition::Refused(result) => {
-                    Some(tiler_core::world_report::BatchSettlement {
-                        seq: d.seq,
-                        result: Some(tiler_core::world_report::CommandResult::Rejected {
-                            kind: result,
-                        }),
-                    })
-                }
-                tiler_core::world_report::CommandDisposition::AlreadyConsumed
-                | tiler_core::world_report::CommandDisposition::NotRun
-                | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
-            })
-            .collect::<Vec<_>>();
-        (run.outcome, settlements)
+        (run.outcome, run.dispositions)
     };
 
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("engine");
@@ -299,9 +279,9 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
         (tiler_core::world_engine::WorldOutcome::Accepted(reply), settlements) => {
             assert_eq!(
                 settlements,
-                vec![BatchSettlement {
+                vec![BatchDisposition {
                     seq: 11,
-                    result: None
+                    disposition: CommandDisposition::Executed(None)
                 }]
             );
             reply
@@ -346,11 +326,9 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
     assert_eq!(third.state_revision, 3);
     assert_eq!(
         settlements,
-        vec![BatchSettlement {
+        vec![BatchDisposition {
             seq: 12,
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::SendTargetUnknown,
-            }),
+            disposition: CommandDisposition::Refused(CommandRejectKind::SendTargetUnknown),
         }]
     );
     assert!(!format!("{settlements:?}").contains("SECRET"));

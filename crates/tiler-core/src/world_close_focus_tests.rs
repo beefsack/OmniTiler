@@ -12,12 +12,13 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_close_focus::PendingFocus;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    AfterShown, AfterShownMember, BatchSettlement, CommandResult, FocusFeedback, FocusRequestCause,
-    OneShotEffect, PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityReason,
-    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    AfterShown, AfterShownMember, BatchDisposition, CommandDisposition, FocusFeedback,
+    FocusRequestCause, OneShotEffect, PresentationIngressV4, PresentationRowV4, ScreenReport,
+    VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_selection::{FrozenArrivalMember, RetainedSelection};
+use crate::world_v4_support_tests::command_was_rejected;
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect { x, y, w, h }
@@ -1678,12 +1679,9 @@ fn same_report_close_beats_hover_cursor_follows_winner() {
     };
     assert_eq!(settlements.len(), 1);
     assert!(
-        !matches!(
-            settlements[0].result,
-            Some(crate::world_report::CommandResult::Rejected { .. })
-        ),
+        !command_was_rejected(&settlements[0].disposition),
         "implicit non-focus must not reject; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     let still = reply.focus_request.clone().expect("pending C survives");
     assert_eq!(still.target.0, "win-c");
@@ -1752,7 +1750,7 @@ fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
-) -> (crate::world_report::WorldReplyV4, Vec<BatchSettlement>) {
+) -> (crate::world_report::WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report(report, queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("expected accepted batch, got {other:?}"),
@@ -1873,11 +1871,11 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     assert_eq!(focus_settlements.len(), 1);
     assert!(
         !matches!(
-            focus_settlements[0].result,
-            Some(CommandResult::Rejected { .. })
+            focus_settlements[0].disposition,
+            CommandDisposition::Refused(_)
         ),
         "focus probe must not reject; got {:?}",
-        focus_settlements[0].result
+        focus_settlements[0].disposition
     );
     let next = after_focus.focus_request.clone().expect("new decision");
     assert_eq!(next.target.0, "win-d", "left of A among C/A/D is D");
@@ -1897,9 +1895,12 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     );
     assert_eq!(move_settlements.len(), 1);
     assert!(
-        move_settlements[0].result.is_none(),
+        matches!(
+            move_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "tiled move success carries no result; got {:?}",
-        move_settlements[0].result
+        move_settlements[0].disposition
     );
     let after: Vec<_> = after_move
         .windows

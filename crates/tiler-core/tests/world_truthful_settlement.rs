@@ -162,34 +162,14 @@ fn eval_report(
     report: &WorldReportV4,
 ) -> (
     tiler_core::world_engine::WorldOutcome,
-    Vec<tiler_core::world_report::BatchSettlement>,
+    Vec<tiler_core::world_report::BatchDisposition>,
 ) {
     let run = engine
         .handle_report_with_gate_and_prepare(report, &[], &TestGate, |_| {
             Ok::<(), std::convert::Infallible>(())
         })
         .unwrap_or_else(|e| match e {});
-    let settlements = run
-        .dispositions
-        .into_iter()
-        .filter_map(|d| match d.disposition {
-            tiler_core::world_report::CommandDisposition::Executed(result) => {
-                Some(tiler_core::world_report::BatchSettlement { seq: d.seq, result })
-            }
-            tiler_core::world_report::CommandDisposition::Refused(result) => {
-                Some(tiler_core::world_report::BatchSettlement {
-                    seq: d.seq,
-                    result: Some(tiler_core::world_report::CommandResult::Rejected {
-                        kind: result,
-                    }),
-                })
-            }
-            tiler_core::world_report::CommandDisposition::AlreadyConsumed
-            | tiler_core::world_report::CommandDisposition::NotRun
-            | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
-        })
-        .collect();
-    (run.outcome, settlements)
+    (run.outcome, run.dispositions)
 }
 
 fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> WorldReplyV4 {
@@ -1076,9 +1056,12 @@ fn retained_settlements_grant_no_extra_writes_or_spend_pending_obligations() {
         other => panic!("expected accepted send, got {other:?}"),
     };
     assert!(!send.command_consumed);
-    assert!(!matches!(
-        send_settlements.first().and_then(|s| s.result.as_ref()),
-        Some(tiler_core::world_report::CommandResult::Rejected { .. })
+    assert!(matches!(
+        send_settlements.as_slice(),
+        [tiler_core::world_report::BatchDisposition {
+            seq: 2,
+            disposition: tiler_core::world_report::CommandDisposition::Executed(None),
+        }]
     ));
     assert_eq!(
         send.windows
@@ -1205,12 +1188,14 @@ fn retained_settlements_grant_no_extra_writes_or_spend_pending_obligations() {
     };
     assert!(!f1_cmd.command_consumed);
     assert!(matches!(
-        f1_settlements.first().and_then(|s| s.result.as_ref()),
-        Some(tiler_core::world_report::CommandResult::Float {
-            window,
-            rect: Some(_),
-            no_space: false,
-        }) if window.0 == "w2"
+        f1_settlements.first().map(|s| &s.disposition),
+        Some(tiler_core::world_report::CommandDisposition::Executed(Some(
+            tiler_core::world_report::CommandResult::Float {
+                window,
+                rect: Some(_),
+                no_space: false,
+            },
+        ))) if window.0 == "w2"
     ));
     let f1_row = f1_cmd
         .windows

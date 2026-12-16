@@ -714,7 +714,7 @@ fn accepted_with_settlements(
     report: &WorldReportV4,
 ) -> (
     crate::world_report::WorldReplyV4,
-    Vec<crate::world_report::BatchSettlement>,
+    Vec<crate::world_report::BatchDisposition>,
 ) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -1162,13 +1162,13 @@ fn world_fullscreen_float_vertical_retains() {
             }),
         ),
     );
-    let outcome = settlements
-        .first()
-        .and_then(|s| s.result.as_ref())
-        .map(|result| match result {
-            crate::world_report::CommandResult::Directional { outcome, .. } => outcome.as_str(),
-            _ => "other",
-        });
+    let outcome = settlements.first().and_then(|s| match &s.disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, .. },
+        )) => Some(outcome.as_str()),
+        crate::world_report::CommandDisposition::Executed(Some(_)) => Some("other"),
+        _ => None,
+    });
     assert_eq!(outcome, Some("focus-float-retained"));
     assert!(
         reply.focus_request.is_none(),
@@ -1218,13 +1218,13 @@ fn world_fullscreen_float_single_output_retains() {
             }),
         ),
     );
-    let outcome = settlements
-        .first()
-        .and_then(|s| s.result.as_ref())
-        .map(|result| match result {
-            crate::world_report::CommandResult::Directional { outcome, .. } => outcome.as_str(),
-            _ => "other",
-        });
+    let outcome = settlements.first().and_then(|s| match &s.disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, .. },
+        )) => Some(outcome.as_str()),
+        crate::world_report::CommandDisposition::Executed(Some(_)) => Some("other"),
+        _ => None,
+    });
     assert_eq!(outcome, Some("focus-float-retained"));
     assert!(
         reply.focus_request.is_none(),
@@ -1593,10 +1593,10 @@ fn fullscreen_origin_tiled_no_adjacent_retains() {
         // The internal `unchanged` refusal settles on the wire as the
         // closed operation-refused token, with no focus dispatch.
         assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(crate::world_report::CommandResult::Rejected {
-                kind: crate::world_report::CommandRejectKind::OperationRefused,
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                crate::world_report::CommandRejectKind::OperationRefused,
+            )),
             "no adjacent output settles a tiled refusal ({dir})"
         );
         assert!(
@@ -1683,16 +1683,13 @@ fn fullscreen_origin_float_no_adjacent_retains() {
                 }),
             ),
         );
-        let outcome =
-            settlements
-                .first()
-                .and_then(|s| s.result.as_ref())
-                .map(|result| match result {
-                    crate::world_report::CommandResult::Directional { outcome, .. } => {
-                        outcome.as_str()
-                    }
-                    _ => "other",
-                });
+        let outcome = settlements.first().and_then(|s| match &s.disposition {
+            crate::world_report::CommandDisposition::Executed(Some(
+                crate::world_report::CommandResult::Directional { outcome, .. },
+            )) => Some(outcome.as_str()),
+            crate::world_report::CommandDisposition::Executed(Some(_)) => Some("other"),
+            _ => None,
+        });
         assert_eq!(
             outcome,
             Some("focus-float-retained"),
@@ -2114,13 +2111,13 @@ fn world_native_maximized_float_no_vertical_neighbor_retains() {
             }),
         ),
     );
-    let outcome = settlements
-        .first()
-        .and_then(|s| s.result.as_ref())
-        .map(|result| match result {
-            crate::world_report::CommandResult::Directional { outcome, .. } => outcome.as_str(),
-            _ => "other",
-        });
+    let outcome = settlements.first().and_then(|s| match &s.disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, .. },
+        )) => Some(outcome.as_str()),
+        crate::world_report::CommandDisposition::Executed(Some(_)) => Some("other"),
+        _ => None,
+    });
     assert_eq!(outcome, Some("focus-float-retained"));
     assert!(
         reply.focus_request.is_none(),
@@ -2167,13 +2164,13 @@ fn world_native_maximized_float_single_output_retains() {
             }),
         ),
     );
-    let outcome = settlements
-        .first()
-        .and_then(|s| s.result.as_ref())
-        .map(|result| match result {
-            crate::world_report::CommandResult::Directional { outcome, .. } => outcome.as_str(),
-            _ => "other",
-        });
+    let outcome = settlements.first().and_then(|s| match &s.disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, .. },
+        )) => Some(outcome.as_str()),
+        crate::world_report::CommandDisposition::Executed(Some(_)) => Some("other"),
+        _ => None,
+    });
     assert_eq!(outcome, Some("focus-float-retained"));
     assert!(
         reply.focus_request.is_none(),

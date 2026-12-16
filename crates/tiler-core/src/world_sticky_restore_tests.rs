@@ -1663,7 +1663,10 @@ fn sticky_toggle_refuses_only_usable_pending_or_restored() {
             panic!("expected accepted, got {outcome:?}");
         };
         assert_eq!(settlements.len(), 1);
-        assert!(settlements[0].result.is_none());
+        assert!(matches!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ));
         assert_eq!(
             local
                 .world
@@ -1717,7 +1720,10 @@ fn sticky_toggle_refuses_only_usable_pending_or_restored() {
             panic!("expected accepted, got {outcome:?}");
         };
         assert_eq!(settlements.len(), 1);
-        assert!(settlements[0].result.is_none());
+        assert!(matches!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ));
         assert_eq!(
             local
                 .world
@@ -1881,7 +1887,13 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
                 panic!("expected accepted, got {outcome:?}");
             };
             assert_eq!(settlements.len(), 1, "prior={prior}");
-            assert!(settlements[0].result.is_none(), "prior={prior}");
+            assert!(
+                matches!(
+                    settlements[0].disposition,
+                    crate::world_report::CommandDisposition::Executed(None)
+                ),
+                "prior={prior}"
+            );
             let save = on_reply.intent_desired.first().expect("save").clone();
             assert_eq!(
                 (*save.data.as_ref().expect("bytes")),
@@ -1920,7 +1932,13 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
                 panic!("expected accepted, got {outcome:?}");
             };
             assert_eq!(settlements.len(), 1, "prior={prior}");
-            assert!(settlements[0].result.is_none(), "prior={prior}");
+            assert!(
+                matches!(
+                    settlements[0].disposition,
+                    crate::world_report::CommandDisposition::Executed(None)
+                ),
+                "prior={prior}"
+            );
             let save = on_reply.intent_desired.first().expect("save").clone();
             assert_eq!(
                 (*save.data.as_ref().expect("bytes")),
@@ -2074,7 +2092,13 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
             panic!("expected accepted, got {outcome:?}");
         };
         assert_eq!(settlements.len(), 1, "prior={prior}");
-        assert!(settlements[0].result.is_none(), "prior={prior}");
+        assert!(
+            matches!(
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Executed(None)
+            ),
+            "prior={prior}"
+        );
         let off_save = off_reply.intent_desired.first().expect("off save").clone();
         assert_eq!(
             (*off_save.data.as_ref().expect("bytes")),

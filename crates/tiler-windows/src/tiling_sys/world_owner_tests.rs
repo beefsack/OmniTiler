@@ -961,7 +961,7 @@ fn stale_drawn_revision_refuses_without_applying() {
     );
     assert_eq!(
         world.last_command_result(),
-        Some(&CommandResult::Rejected {
+        Some(CommandResult::Rejected {
             kind: CommandRejectKind::StaleRenderTarget
         })
     );

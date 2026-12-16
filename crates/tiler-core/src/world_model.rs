@@ -2628,14 +2628,12 @@ mod prior_empty_scope_tests {
         );
         let (outcome, settlements) = engine.handle_report(&first, &[]);
         match outcome {
-            WorldOutcome::Accepted(_reply) => {
-                match settlements.first().and_then(|s| s.result.as_ref()) {
-                    Some(crate::world_report::CommandResult::Rejected { kind }) => {
-                        assert_eq!(*kind, crate::world_report::CommandRejectKind::FocusUnknown)
-                    }
-                    other => panic!("expected focus refusal result, got {other:?}"),
+            WorldOutcome::Accepted(_reply) => match settlements.first().map(|s| &s.disposition) {
+                Some(crate::world_report::CommandDisposition::Refused(kind)) => {
+                    assert_eq!(*kind, crate::world_report::CommandRejectKind::FocusUnknown)
                 }
-            }
+                other => panic!("expected focus refusal result, got {other:?}"),
+            },
             other => panic!("expected accepted refusal reply, got {other:?}"),
         }
         // A redelivery reconciles observation only. The controlled-empty

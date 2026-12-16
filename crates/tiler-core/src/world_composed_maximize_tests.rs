@@ -124,21 +124,26 @@ fn desire<'a>(reply: &'a crate::world_report::WorldReplyV4, win: &str) -> &'a Wi
         .unwrap_or_else(|| panic!("row for {win}"))
 }
 
-fn maximize_result(settlements: &[crate::world_report::BatchSettlement]) -> (bool, bool, bool) {
-    match settlements.first().and_then(|s| s.result.clone()) {
-        Some(CommandResult::Maximize {
-            maximized,
-            clear_fullscreen,
-            was_maximized,
-            ..
-        }) => (maximized, clear_fullscreen, was_maximized),
+fn maximize_result(settlements: &[crate::world_report::BatchDisposition]) -> (bool, bool, bool) {
+    match settlements.first().map(|s| s.disposition.clone()) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Maximize {
+                maximized,
+                clear_fullscreen,
+                was_maximized,
+                ..
+            },
+        ))) => (maximized, clear_fullscreen, was_maximized),
         other => panic!("expected maximize result, got {other:?}"),
     }
 }
 
-fn float_placement(settlements: &[crate::world_report::BatchSettlement]) -> Rect {
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Float { rect, .. }) => rect.expect("float placement"),
+fn float_placement(settlements: &[crate::world_report::BatchDisposition]) -> Rect {
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
+            rect,
+            ..
+        }))) => rect.expect("float placement"),
         other => panic!("expected float result, got {other:?}"),
     }
 }
@@ -337,10 +342,10 @@ fn composed_unavailable_frame_authority_refuses_without_recovery() {
     barrier.gesture_barrier = true;
     match engine.handle_report(&barrier, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("expected refusal, got {other:?}"),
     }
@@ -402,10 +407,10 @@ fn composed_null_maximized_admits_ordinarily_and_true_conflicts_fail_closed() {
     conflict.maximized = Some(true);
     match engine.handle_report(&cmd(3, 2, vec![conflict], "win-a", toggle("win-a")), &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::FocusUnknown
+            ))
         ),
         (other, _) => panic!("expected refusal, got {other:?}"),
     }
@@ -435,10 +440,10 @@ fn composed_some_false_conflicts_fail_closed() {
     conflict.maximized = Some(false);
     match engine.handle_report(&cmd(3, 2, vec![conflict], "win-a", toggle("win-a")), &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::FocusUnknown
+            ))
         ),
         (other, _) => panic!("expected refusal, got {other:?}"),
     }
@@ -532,10 +537,10 @@ fn unsupported_nonnull_maximized_grades_conflicting_and_recovers_on_null() {
     conflict.maximized = Some(false);
     match engine.handle_report(&cmd(5, 2, vec![conflict], "win-a", toggle("win-a")), &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown
-            }),
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::FocusUnknown
+            )),
             "expected refusal against the graded row"
         ),
         (other, _) => panic!("expected refusal against the graded row, got {other:?}"),
@@ -680,8 +685,10 @@ fn composed_fullscreen_unexitable_or_unknown_refuses_without_intent_change() {
         );
         assert!(
             matches!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(CommandResult::Rejected { kind: got }) if *got == kind
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Executed(Some(
+                    CommandResult::Rejected { kind: got },
+                ))) if got == kind
             ),
             "exitable {exitable:?} rejects as {kind:?}, got {settlements:?}"
         );
@@ -729,10 +736,12 @@ fn composed_fullscreen_without_caps_refuses_unsupported_without_intent_change() 
     );
     assert!(
         matches!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::StateUnsupported
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Executed(Some(
+                CommandResult::Rejected {
+                    kind: CommandRejectKind::StateUnsupported
+                }
+            )))
         ),
         "missing fullscreen caps rejects unsupported, got {settlements:?}"
     );
@@ -1240,10 +1249,10 @@ fn composed_float_full_entry_pending_withholds_restore_token_until_exit() {
         &[],
     ) {
         (crate::world_engine::WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("expected refusal while the entry pends, got {other:?}"),
     }
@@ -1320,10 +1329,10 @@ fn composed_tiled_max_off_while_full_entry_pending_refuses_without_intent_change
         &[],
     ) {
         (crate::world_engine::WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("expected refusal while the entry pends, got {other:?}"),
     }
@@ -3072,10 +3081,12 @@ fn move_dir(window: &str, direction: &str) -> WorldCommand {
 }
 
 fn directional_outcome(
-    settlements: &[crate::world_report::BatchSettlement],
+    settlements: &[crate::world_report::BatchDisposition],
 ) -> Option<&'static str> {
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => Some(outcome.as_str()),
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => Some(outcome.as_str()),
         _ => None,
     }
 }
@@ -3881,10 +3892,10 @@ fn composed_tiled_focus_no_vertical_neighbor_and_single_output_refuse_unchanged(
             &[],
         ) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                })
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ))
             ),
             (other, _) => {
                 panic!("no-vertical-neighbor composed focus refuses unchanged, got {other:?}")
@@ -3903,10 +3914,10 @@ fn composed_tiled_focus_no_vertical_neighbor_and_single_output_refuse_unchanged(
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("single-output composed focus refuses unchanged, got {other:?}"),
     }
@@ -3937,10 +3948,10 @@ fn composed_tiled_focus_no_vertical_neighbor_and_single_output_refuse_unchanged(
             &[],
         ) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                })
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ))
             ),
             (other, _) => panic!("horizontal-only {dir} composed focus refuses, got {other:?}"),
         }
@@ -4012,7 +4023,10 @@ fn composed_tiled_move_clears_bit_without_native_clear() {
         "no native clear bound"
     );
     assert!(
-        settlements.first().is_some_and(|s| s.result.is_none()),
+        settlements.first().is_some_and(|s| matches!(
+            s.disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        )),
         "tiled success carries None result: {settlements:?}"
     );
     expect_explicit_focus(&reply, "win-a", 2);
@@ -4129,10 +4143,10 @@ fn composed_move_latest_home_refusal_restores_bit() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("latest-home move must refuse, got {other:?}"),
     }
@@ -4164,10 +4178,14 @@ fn b9_float_unfloat_clears_bit_and_tiles() {
             .contains(&WindowId("win-a".to_owned())),
         "intentional unfloat clears the bit"
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Float { window, rect, .. }) => {
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
+            ref window,
+            rect,
+            ..
+        }))) => {
             assert_eq!(window, &WindowId("win-a".to_owned()));
-            assert_eq!(*rect, None, "unfloat-to-tile carries no rect");
+            assert_eq!(rect, None, "unfloat-to-tile carries no rect");
         }
         other => panic!("expected unfloat float result, got {other:?}"),
     }
@@ -4197,10 +4215,10 @@ fn b9_unreadable_hints_refuses_with_bit_retained() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("unreadable hints refuses, got {other:?}"),
     }
@@ -4625,10 +4643,10 @@ fn composed_incomplete_inventory_refuses_without_recovery() {
     gapped.inventory_complete = false;
     match engine.handle_report(&gapped, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("expected refusal, got {other:?}"),
     }
@@ -4693,10 +4711,10 @@ fn composed_float_unreadable_hints_refuses_toggle_without_intent_change() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("hintless float max-on refuses, got {other:?}"),
     }
@@ -4733,10 +4751,10 @@ fn composed_float_unreadable_hints_refuses_toggle_without_intent_change() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("hintless float max-off refuses, got {other:?}"),
     }
@@ -4777,10 +4795,10 @@ fn composed_tiled_unreadable_hints_holds_admission() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("hintless tile refuses, got {other:?}"),
     }
@@ -4818,10 +4836,10 @@ fn tile_with_bit_toggle_float_refuses_not_tiled() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            })
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            ))
         ),
         (other, _) => panic!("tiled subject with the bit refuses not-tiled, got {other:?}"),
     }

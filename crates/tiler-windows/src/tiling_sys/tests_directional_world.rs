@@ -587,8 +587,8 @@ fn unknown_windows_refuse_stale_with_preserved_cause() {
                 ..
             }) => {
                 assert_eq!(outcome.as_str(), token);
-                assert_eq!(target, &Some(WindowId("w9".to_owned())));
-                assert_eq!(cause, &Some("unknown-window".to_owned()));
+                assert_eq!(target, Some(WindowId("w9".to_owned())));
+                assert_eq!(cause, Some("unknown-window".to_owned()));
             }
             other => panic!("world-owned stale refusal, got {other:?}"),
         }

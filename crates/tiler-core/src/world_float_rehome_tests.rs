@@ -10,9 +10,9 @@ use crate::geometry::Rect;
 use crate::session::DomainKey;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
-    AuthorityScope, BatchSettlement, CommandResult, HeldScreenRow, NativeObservation,
-    NativeOccupancy, NativeWorkspaceFact, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
-    ScreenReport, WindowFact, WorldCommand, WorldReportV4,
+    AuthorityScope, BatchDisposition, CommandDisposition, CommandResult, HeldScreenRow,
+    NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnostic, RowDiagnosticKind,
+    RowDiagnosticLane, ScreenReport, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
     accepted, accepted_with_settlements, desire, fact, report_full, screen,
@@ -102,12 +102,14 @@ fn toggle_float(window: &str) -> WorldCommand {
     })
 }
 
-fn float_placement(settlements: &[BatchSettlement]) -> Rect {
+fn float_placement(settlements: &[BatchDisposition]) -> Rect {
     match settlements
         .first()
-        .and_then(|settlement| settlement.result.as_ref())
+        .map(|settlement| &settlement.disposition)
     {
-        Some(CommandResult::Float { rect, .. }) => rect.expect("float placement"),
+        Some(CommandDisposition::Executed(Some(CommandResult::Float { rect, .. }))) => {
+            rect.expect("float placement")
+        }
         other => panic!("expected float result, got {other:?}"),
     }
 }

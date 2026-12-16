@@ -221,34 +221,14 @@ fn eval_report(
     report: &WorldReportV4,
 ) -> (
     tiler_core::world_engine::WorldOutcome,
-    Vec<tiler_core::world_report::BatchSettlement>,
+    Vec<tiler_core::world_report::BatchDisposition>,
 ) {
     let run = engine
         .handle_report_with_gate_and_prepare(report, &[], &TestGate, |_| {
             Ok::<(), std::convert::Infallible>(())
         })
         .unwrap_or_else(|e| match e {});
-    let settlements = run
-        .dispositions
-        .into_iter()
-        .filter_map(|d| match d.disposition {
-            tiler_core::world_report::CommandDisposition::Executed(result) => {
-                Some(tiler_core::world_report::BatchSettlement { seq: d.seq, result })
-            }
-            tiler_core::world_report::CommandDisposition::Refused(result) => {
-                Some(tiler_core::world_report::BatchSettlement {
-                    seq: d.seq,
-                    result: Some(tiler_core::world_report::CommandResult::Rejected {
-                        kind: result,
-                    }),
-                })
-            }
-            tiler_core::world_report::CommandDisposition::AlreadyConsumed
-            | tiler_core::world_report::CommandDisposition::NotRun
-            | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
-        })
-        .collect();
-    (run.outcome, settlements)
+    (run.outcome, run.dispositions)
 }
 
 fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> WorldReplyV4 {
@@ -476,9 +456,9 @@ fn host_owned_focused_fullscreen_toggle_orientation_flips_parent_and_move_still_
     };
     assert_eq!(
         toggle_settlements,
-        vec![tiler_core::world_report::BatchSettlement {
+        vec![tiler_core::world_report::BatchDisposition {
             seq: 1,
-            result: None,
+            disposition: tiler_core::world_report::CommandDisposition::Executed(None),
         }],
         "accepted orientation settles with no command result: {toggle_settlements:?}"
     );
@@ -566,10 +546,16 @@ fn host_owned_focused_fullscreen_toggle_orientation_flips_parent_and_move_still_
         other => panic!("expected accepted move_fs, got {other:?}"),
     };
     assert!(
-        move_settlements
-            .first()
-            .and_then(|s| s.result.as_ref())
-            .is_some(),
+        move_settlements.first().is_some_and(|s| matches!(
+            s.disposition,
+            tiler_core::world_report::CommandDisposition::Executed(Some(
+                tiler_core::world_report::CommandResult::Directional {
+                    outcome:
+                        tiler_core::world_directional::DirectionalOutcome::MoveRefusedFullscreen,
+                    ..
+                }
+            ))
+        )),
         "MoveDirectional on fullscreen produces directional refusal result: {move_settlements:?}"
     );
     assert_eq!(

@@ -221,10 +221,8 @@ fn rejected_focus_unknown_incorporates_observation_with_typed_result() {
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::FocusUnknown
-        }),
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::FocusUnknown),
         "typed rejected result"
     );
     assert!(
@@ -349,10 +347,8 @@ fn rejected_seq_consumed_then_duplicate_replays() {
     };
     assert_eq!(rejected_settlements.len(), 1);
     assert_eq!(
-        rejected_settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::FocusUnknown
-        })
+        rejected_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
     );
     // The refused command still publishes its observation: the
     // presentation is recomputed for this publication and labeled with
@@ -371,8 +367,12 @@ fn rejected_seq_consumed_then_duplicate_replays() {
     // presentation struct must compare equal.
     match engine.handle_report(&rejected_report, &[]) {
         (WorldOutcome::Duplicate(cached), dup_settlements) => {
-            assert!(
-                dup_settlements.is_empty(),
+            assert_eq!(
+                dup_settlements,
+                vec![crate::world_report::BatchDisposition {
+                    seq: 5,
+                    disposition: crate::world_report::CommandDisposition::NotRun,
+                }],
                 "duplicate reissues no settlement"
             );
             assert_eq!(cached.state_revision, rejected_reply.state_revision);
@@ -404,8 +404,12 @@ fn rejected_seq_consumed_then_duplicate_replays() {
         &[],
     ) {
         (WorldOutcome::CommandConsumed(reply), consumed_settlements) => {
-            assert!(
-                consumed_settlements.is_empty(),
+            assert_eq!(
+                consumed_settlements,
+                vec![crate::world_report::BatchDisposition {
+                    seq: 5,
+                    disposition: crate::world_report::CommandDisposition::AlreadyConsumed,
+                }],
                 "consumed emits no settlement"
             );
             assert!(
@@ -459,10 +463,8 @@ fn noncatalog_legacy_refusal_normalizes_to_operation_refused_without_mutation() 
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::OperationRefused
-        }),
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::OperationRefused),
         "non-catalog maps to operation-refused"
     );
     assert!(
@@ -600,10 +602,8 @@ fn creation_exhaustion_stays_envelope_without_adoption() {
             );
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::FocusUnknown
-                })
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
             );
         }
         (other, _) => panic!("post-envelope sequence still fresh, got {other:?}"),
@@ -671,10 +671,8 @@ fn precommand_view_transfer_survives_rejection() {
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::FocusUnknown
-        })
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
     );
     assert!(
         reply.transfers.iter().any(|t| t.operation_id == "op-2"),
@@ -795,10 +793,8 @@ fn sticky_trailing_create_refusal_rolls_back_creation() {
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::SendRefused
-        }),
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::SendRefused),
         "sticky send refuses with its catalog kind"
     );
     assert_eq!(
@@ -864,10 +860,8 @@ fn keyboard_resize_unknown_subject_stays_operation_refused() {
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::OperationRefused
-        }),
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::OperationRefused),
         "non-catalog resize maps to operation-refused"
     );
     assert!(
@@ -920,10 +914,8 @@ fn keyboard_resize_singleton_no_neighbor_stays_operation_refused() {
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::OperationRefused
-        }),
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(CommandRejectKind::OperationRefused),
         "no-neighbor resize maps to operation-refused"
     );
     assert!(
@@ -1318,10 +1310,10 @@ fn keyboard_resize_singleton_no_neighbor_v4_stays_operation_refused() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "v4 no-neighbor resize maps to operation-refused"
             );
         }
@@ -1410,8 +1402,8 @@ fn v4_queued_resize_refusal_keeps_executing_identity_and_internal_kind() {
         "settlement keeps the queued sequence"
     );
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected { kind: wire_kind }),
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(wire_kind),
         "settlement carries the mapped wire kind"
     );
     // The per-command diagnostic joins that same sequence to the resolved
@@ -1498,12 +1490,15 @@ fn v4_command_refusal_diagnostic_covers_focus_and_move_with_actual_kind() {
     for settlement in &settlements {
         assert!(
             matches!(
-                settlement.result,
-                Some(CommandResult::Rejected { .. }) | Some(CommandResult::Directional { .. })
+                settlement.disposition,
+                crate::world_report::CommandDisposition::Refused(_)
+                    | crate::world_report::CommandDisposition::Executed(Some(
+                        CommandResult::Directional { .. }
+                    ))
             ),
             "seq {} settles refused; got {:?}",
             settlement.seq,
-            settlement.result
+            settlement.disposition
         );
     }
     for (seq, command, kind) in [(7, &focus, focus_kind), (8, &mov, move_kind)] {
@@ -1607,9 +1602,12 @@ fn v4_command_refusal_diagnostic_is_safe_bounded_and_pure() {
     }
     assert_eq!(settlements.len(), 1);
     assert!(
-        matches!(settlements[0].result, Some(CommandResult::Rejected { .. })),
+        matches!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Refused(_)
+        ),
         "diagnostic probes change no outcome: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
         engine.state_revision() > revision_before,

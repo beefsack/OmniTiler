@@ -10,7 +10,7 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, FrameSetter, HoldReason, LastWritePath, MemberAttempt,
+    CommandRejectKind, FrameSetter, HoldReason, LastWritePath, MemberAttempt,
     PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport, SendSource,
     TransferKind, VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
     WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
@@ -832,10 +832,10 @@ fn explicit_send_is_same_output_only_and_directional_send_crosses() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected cross-domain-mismatch"
             );
         }
@@ -995,14 +995,16 @@ fn queued_cross_output_moves_drain_in_order_without_transfer_in_flight() {
     assert_eq!(settlements[0].seq, 11);
     assert_eq!(settlements[1].seq, 12);
     assert_eq!(
-        settlements[0].result, None,
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None),
         "first cross-output move must settle successful: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert_eq!(
-        settlements[1].result, None,
+        settlements[1].disposition,
+        crate::world_report::CommandDisposition::Executed(None),
         "second queued move must evaluate latest logical world and settle successful, not transfer-in-flight; got {:?}",
-        settlements[1].result
+        settlements[1].disposition
     );
     assert_queued_cross_output_final_out_a(&reply);
 }
@@ -1022,7 +1024,10 @@ fn queued_cross_output_moves_split_captures_drain_in_order_without_transfer_in_f
     };
     assert_eq!(settlements.len(), 1);
     assert_eq!(settlements[0].seq, 11);
-    assert_eq!(settlements[0].result, None);
+    assert_eq!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    );
     assert_eq!(window_row(&right_reply, "win-a").output.0, "out-b");
     let second = queued_cross_output_lagging_capture(3);
     let (outcome, settlements) = engine.handle_report(
@@ -1040,9 +1045,10 @@ fn queued_cross_output_moves_split_captures_drain_in_order_without_transfer_in_f
     );
     assert_eq!(settlements[0].seq, 12);
     assert_eq!(
-        settlements[0].result, None,
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None),
         "split-capture left must succeed against latest logical out-b, not refuse transfer-in-flight; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert_queued_cross_output_final_out_a(&reply);
 }
@@ -1073,9 +1079,11 @@ fn queued_cross_output_moves_alternating_eight_drain_in_order_without_transfer_i
     for (i, settlement) in settlements.iter().enumerate() {
         assert_eq!(settlement.seq, 11 + i as u64);
         assert_eq!(
-            settlement.result, None,
+            settlement.disposition,
+            crate::world_report::CommandDisposition::Executed(None),
             "alternating move {} must settle successful, not transfer-in-flight; got {:?}",
-            settlement.seq, settlement.result
+            settlement.seq,
+            settlement.disposition
         );
     }
     assert_queued_cross_output_final_out_a(&reply);
@@ -1116,9 +1124,10 @@ fn queued_cross_output_alternating_eight_separate_captures_drain_and_consume() {
         );
         assert_eq!(settlements[0].seq, seq);
         assert_eq!(
-            settlements[0].result, None,
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None),
             "move {seq} must settle against the latest logical world, not transfer-in-flight; got {:?}",
-            settlements[0].result
+            settlements[0].disposition
         );
         assert_eq!(
             reply.transfers.len(),
@@ -1233,7 +1242,8 @@ fn rapid_cross_output_sends_bound_member_predecessors() {
             other => panic!("stress capture {} must accept, got {other:?}", 2 + i),
         };
         assert_eq!(
-            settlements[0].result, None,
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None),
             "move {seq} must settle, not transfer-in-flight: {settlements:?}"
         );
         assert_eq!(
@@ -1288,7 +1298,11 @@ fn member_predecessor_cap_overflow_fence_survives_pruning_until_consumption() {
             WorldOutcome::Accepted(reply) => reply,
             other => panic!("cap capture {} must accept, got {other:?}", 2 + i),
         };
-        assert_eq!(settlements[0].result, None, "move {seq}: {settlements:?}");
+        assert_eq!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None),
+            "move {seq}: {settlements:?}"
+        );
         assert_eq!(reply.transfers.len(), 1, "move {seq}: {reply:?}");
         let retained = &engine.world.settlement.retained[0];
         assert!(retained.member_predecessors.len() <= MAX);
@@ -1484,7 +1498,10 @@ fn queued_cross_output_published_roundtrip() -> (
         &queued_cross_output_lagging_capture(2),
         &[(11, queued_cross_output_move_dir("win-a", "right"))],
     );
-    assert_eq!(first[0].result, None);
+    assert_eq!(
+        first[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    );
     let WorldOutcome::Accepted(right) = right else {
         panic!("right capture");
     };
@@ -1493,7 +1510,10 @@ fn queued_cross_output_published_roundtrip() -> (
         &queued_cross_output_lagging_capture(3),
         &[(12, queued_cross_output_move_dir("win-a", "left"))],
     );
-    assert_eq!(second[0].result, None);
+    assert_eq!(
+        second[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    );
     let WorldOutcome::Accepted(left) = left else {
         panic!("left capture");
     };
@@ -1959,7 +1979,10 @@ fn queued_cross_output_nonimmediate_predecessor_needs_raw_own_evidence() {
                 &capture(seq - 9),
                 &[(seq, queued_cross_output_move_dir("win-a", direction))],
             );
-            assert_eq!(settlements[0].result, None);
+            assert_eq!(
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Executed(None)
+            );
             let reply = match outcome {
                 WorldOutcome::Accepted(reply) => reply,
                 other => panic!("three-output capture must accept, got {other:?}"),
@@ -2270,10 +2293,10 @@ fn selection_commands_resolve_over_logical_rings() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::ViewTargetUnknown
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::ViewTargetUnknown
+                ),
                 "expected view-target-unknown"
             );
         }
@@ -2464,10 +2487,10 @@ fn numbered_send_mismatched_output_refuses_without_mutation() {
             (WorldOutcome::Accepted(_), settlements) => {
                 assert_eq!(settlements.len(), 1);
                 assert_eq!(
-                    settlements[0].result,
-                    Some(CommandResult::Rejected {
-                        kind: CommandRejectKind::OperationRefused
-                    }),
+                    settlements[0].disposition,
+                    crate::world_report::CommandDisposition::Refused(
+                        CommandRejectKind::OperationRefused
+                    ),
                     "expected cross-domain-mismatch"
                 );
             }
@@ -2631,10 +2654,10 @@ fn implicit_send_source_freezes_pre_observation_home() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "rehomed mover must refuse mismatch"
             );
         }
@@ -2679,10 +2702,10 @@ fn implicit_send_source_freezes_pre_observation_home() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "newcomer cache disagreement must refuse"
             );
         }
@@ -2729,10 +2752,10 @@ fn implicit_send_source_freezes_pre_observation_home() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "live cached mismatch must refuse"
             );
         }
@@ -2779,10 +2802,10 @@ fn implicit_send_source_freezes_pre_observation_home() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "stale cache must refuse the CLI send"
             );
         }
@@ -2825,10 +2848,10 @@ fn implicit_send_source_freezes_pre_observation_home() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::SendTargetUnknown
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::SendTargetUnknown
+                ),
                 "unavailable action-context target must refuse"
             );
         }

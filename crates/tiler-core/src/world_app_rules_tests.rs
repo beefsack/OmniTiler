@@ -15,7 +15,7 @@ use crate::intent_data::{IntentData, encode_intent_data};
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
-    CommandRejectKind, CommandResult, PresentationIngressV4, PresentationRowV4, WindowFact,
+    CommandDisposition, CommandRejectKind, PresentationIngressV4, PresentationRowV4, WindowFact,
     WindowType, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
@@ -272,10 +272,10 @@ fn live_exclude_detaches_refuses_toggle_then_readmits() {
         &toggle_report(3, vec![alpha("win-a", 0), beta("win-b", 400)], "win-a"),
     );
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::OperationRefused
-        }),
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::OperationRefused
+        )),
         "{settlements:?}"
     );
     assert!(!has_any_save(&reply, "win-a"), "{reply:?}");

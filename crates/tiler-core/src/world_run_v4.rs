@@ -153,14 +153,14 @@ impl WorldTransaction<'_> {
     /// observations incorporate once, then every command executes in order
     /// with core subject state after the preceding action, and one full
     /// publication is emitted for the batch (command outcomes ride
-    /// `Vec<BatchSettlement>`, not `WorldReplyV4`). The inline report command
+    /// `Vec<BatchDisposition>`, not `WorldReplyV4`). The inline report command
     /// (when present) runs first; queued commands follow in FIFO order.
     /// Renderer validation applies to the inline command only: queued commands
     /// never carried render proof. Returns the single run outcome plus one
-    /// per-command settlement aligned with the executed commands (inline
+    /// per-command disposition aligned with the executed commands (inline
     /// `report.command` first if present, then `queued`). A
     /// creation-exhausted command discards the whole staged candidate with
-    /// empty settlements so the caller reparks the batch.
+    /// empty dispositions so the caller reparks the batch.
     /// `predecessor` is the last fully incorporated reply's revision, absent
     /// at generation start. It is not the observation watermark. `effective`
     /// is the capability-graded projection of `report` from the same

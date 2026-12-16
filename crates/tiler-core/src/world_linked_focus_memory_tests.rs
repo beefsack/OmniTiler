@@ -13,7 +13,7 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_commands::CommandApplied;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION,
+    CommandDisposition, CommandRejectKind, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION,
     WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::empty_ingress;
@@ -586,10 +586,8 @@ fn rejected_unknown_focus_records_nothing() {
     );
     match outcome {
         WorldOutcome::Accepted(reply) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(CommandDisposition::Refused(CommandRejectKind::FocusUnknown)),
             "unknown window rejects: {reply:?}"
         ),
         other => panic!("unknown window rejects: {other:?}"),

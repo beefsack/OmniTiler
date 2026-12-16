@@ -249,7 +249,7 @@ fn accepted_with_settlements(
     report: &WorldReportV4,
 ) -> (
     crate::world_report::WorldReplyV4,
-    Vec<crate::world_report::BatchSettlement>,
+    Vec<crate::world_report::BatchDisposition>,
 ) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -1022,8 +1022,8 @@ fn selection_refusal_consumed_and_envelope_keep_first_feedback() {
     assert_eq!(refused_settlements.len(), 1);
     assert!(
         matches!(
-            refused_settlements[0].result,
-            Some(crate::world_report::CommandResult::Rejected { .. })
+            refused_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Refused(_)
         ),
         "unknown workspace refuses"
     );
@@ -1463,7 +1463,10 @@ fn selection_without_suppression_caps_binds_focusless_with_direct_effect() {
     );
     assert_eq!(sent_settlements.len(), 1);
     assert!(
-        sent_settlements[0].result.is_none(),
+        matches!(
+            sent_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ),
         "send commits: {sent_settlements:?}"
     );
     let reply = accepted(
@@ -1846,8 +1849,8 @@ fn same_batch_select_then_previous_to_focused_home_leaves_no_stale_focus_request
     );
     assert!(
         settlements.iter().all(|settlement| !matches!(
-            settlement.result,
-            Some(crate::world_report::CommandResult::Rejected { .. })
+            settlement.disposition,
+            crate::world_report::CommandDisposition::Refused(_)
         )),
         "neither select rejects: {settlements:?}"
     );
@@ -4697,7 +4700,10 @@ fn selection_composed_sticky_members_join_frozen_arrival_with_precedence() {
         );
         assert_eq!(sticky_settlements.len(), 1);
         assert!(
-            sticky_settlements[0].result.is_none(),
+            matches!(
+                sticky_settlements[0].disposition,
+                crate::world_report::CommandDisposition::Executed(None)
+            ),
             "sticky commits: {sticky_settlements:?}"
         );
         assert!(
@@ -6060,8 +6066,8 @@ fn switch_rejected_command_keeps_presettled_terminal_and_consumes_seq() {
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
-            settlements[0].result,
-            Some(crate::world_report::CommandResult::Rejected { .. })
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Refused(_)
         ),
         "unknown workspace refuses"
     );
@@ -8884,8 +8890,8 @@ fn q1_switch_predecessor_remains_through_successor_pending_and_replaces_at_termi
     );
     assert_eq!(refused_settlements.len(), 1);
     assert!(matches!(
-        refused_settlements[0].result,
-        Some(crate::world_report::CommandResult::Rejected { .. })
+        refused_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Refused(_)
     ));
     assert_eq!(
         engine
@@ -9606,7 +9612,7 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
                                         report: &crate::world_report::WorldReportV4|
      -> (
         crate::world_report::WorldReplyV4,
-        Vec<crate::world_report::BatchSettlement>,
+        Vec<crate::world_report::BatchDisposition>,
     ) {
         match engine.handle_report(report, &[]) {
             (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -9693,7 +9699,10 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
     assert!(grant.switch_settled.is_empty());
     assert!(!grant.command_consumed);
     assert_eq!(grant_settlements.len(), 1);
-    assert!(grant_settlements[0].result.is_none());
+    assert!(matches!(
+        grant_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let binding = engine
         .world
         .settlement
@@ -9760,7 +9769,10 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
         );
         assert!(!reply.command_consumed);
         assert_eq!(reply_settlements.len(), 1);
-        assert!(reply_settlements[0].result.is_none());
+        assert!(matches!(
+            reply_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ));
         assert_eq!(engine.world.settlement.retained_selection.len(), 1);
         let binding = engine
             .world
@@ -9854,7 +9866,10 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
     assert!(other.switch_settled.is_empty());
     assert!(!other.command_consumed);
     assert_eq!(other_settlements.len(), 1);
-    assert!(other_settlements[0].result.is_none());
+    assert!(matches!(
+        other_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         engine
             .world
@@ -10645,7 +10660,6 @@ fn host_owned_focusless_external_move_supersedes_without_event() {
 
 #[test]
 fn host_owned_focusless_refused_command_keeps_staged_terminal() {
-    use crate::world_report::CommandResult;
     let (mut engine, away) = host_boot();
     let reply = host_select(&mut engine, 2, &away);
     assert!(reply.switch_settled.is_empty(), "native proof outstanding");
@@ -10679,8 +10693,8 @@ fn host_owned_focusless_refused_command_keeps_staged_terminal() {
     assert_eq!(settled_settlements.len(), 1);
     assert!(
         matches!(
-            settled_settlements[0].result,
-            Some(CommandResult::Rejected { .. })
+            settled_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Refused(_)
         ),
         "refusal reported: {settled_settlements:?}"
     );
@@ -14169,8 +14183,8 @@ fn d23_minimized_refused_command_still_forgets() {
     assert_eq!(refused_settlements.len(), 1);
     assert!(
         matches!(
-            refused_settlements[0].result,
-            Some(crate::world_report::CommandResult::Rejected { .. })
+            refused_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Refused(_)
         ),
         "unknown workspace refuses: {refused_settlements:?}"
     );

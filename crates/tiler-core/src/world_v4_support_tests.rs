@@ -14,8 +14,8 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_diagnostics::DiagnosticSink;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION,
-    WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    CommandDisposition, CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
 pub(crate) fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -238,16 +238,27 @@ pub(crate) fn accepted_with_dispositions(
 pub(crate) fn accepted_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-) -> (WorldReplyV4, Vec<crate::world_report::BatchSettlement>) {
+) -> (WorldReplyV4, Vec<crate::world_report::BatchDisposition>) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("expected accepted, got {other:?}"),
     }
 }
 
-pub(crate) fn outcome_str(result: &Option<CommandResult>) -> Option<&'static str> {
-    match result {
-        Some(CommandResult::Directional { outcome, .. }) => Some(outcome.as_str()),
+/// An admitted command can execute and still return a typed rejection.
+pub(crate) fn command_was_rejected(disposition: &CommandDisposition) -> bool {
+    matches!(
+        disposition,
+        CommandDisposition::Refused(_)
+            | CommandDisposition::Executed(Some(CommandResult::Rejected { .. }))
+    )
+}
+
+pub(crate) fn outcome_str(disposition: &CommandDisposition) -> Option<&'static str> {
+    match disposition {
+        CommandDisposition::Executed(Some(CommandResult::Directional { outcome, .. })) => {
+            Some(outcome.as_str())
+        }
         _ => None,
     }
 }

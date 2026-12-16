@@ -8,8 +8,8 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandResult, PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport,
-    TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    CommandDisposition, CommandResult, PresentationIngressV4, PresentationRowV4, ScopeAuthority,
+    ScreenReport, TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1730,9 +1730,10 @@ fn composed_sticky_hidden_lane_migration_excludes_sticky_and_carries_plain() {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("expected accepted migration, got {other:?}"),
     };
-    let Some(CommandResult::Migration { members, .. }) = settlements
-        .first()
-        .and_then(|settlement| settlement.result.clone())
+    let Some(CommandDisposition::Executed(Some(CommandResult::Migration { members, .. }))) =
+        settlements
+            .first()
+            .map(|settlement| settlement.disposition.clone())
     else {
         panic!("expected migration provenance, got {settlements:?}");
     };

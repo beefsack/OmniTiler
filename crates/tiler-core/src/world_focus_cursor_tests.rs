@@ -11,13 +11,13 @@ use crate::directional::{OutputId, SameAxisMove, WindowId};
 use crate::ids::{CorrelationId, OwnerId};
 use crate::world_engine::{EventIssue, KIND_GENERATION, WorldEngine};
 use crate::world_report::{
-    BatchSettlement, CommandRejectKind, CommandResult, FocusFeedback, FocusRequestCause,
-    HeldWindowRow, PresentationIngressV4, PresentationRowV4, RowDiagnosticKind, ScopeAuthority,
-    SendSource, StateProperty, StateTarget, VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact,
-    WorldCommand, WorldReplyV4, WorldReportV4,
+    BatchDisposition, CommandDisposition, CommandRejectKind, CommandResult, FocusFeedback,
+    FocusRequestCause, HeldWindowRow, PresentationIngressV4, PresentationRowV4, RowDiagnosticKind,
+    ScopeAuthority, SendSource, StateProperty, StateTarget, VisibilityReason,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
-use crate::world_v4_support_tests::{fact, screen};
+use crate::world_v4_support_tests::{command_was_rejected, fact, screen};
 
 fn engine() -> WorldEngine {
     WorldEngine::new_test_bound_with_initial_settings(
@@ -125,7 +125,7 @@ fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
-) -> (WorldReplyV4, Vec<BatchSettlement>) {
+) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report_v4_batched(report, &issue_for(report), queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("expected accepted batch, got {other:?}"),
@@ -137,7 +137,7 @@ fn run_batched_with_sink(
     report: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
     sink: &mut dyn crate::world_diagnostics::DiagnosticSink,
-) -> (WorldReplyV4, Vec<BatchSettlement>) {
+) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report_v4_batched_with_diagnostics(report, &issue_for(report), queued, sink)
     {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -158,18 +158,18 @@ fn implicit_focus_dir(direction: &str) -> WorldCommand {
     }
 }
 
-fn assert_not_rejected(result: &Option<CommandResult>, what: &str) {
+fn assert_not_rejected(disposition: &CommandDisposition, what: &str) {
     assert!(
-        !matches!(result, Some(CommandResult::Rejected { .. })),
-        "{what} must not reject; got {result:?}"
+        !command_was_rejected(disposition),
+        "{what} must not reject; got {disposition:?}"
     );
 }
 
 /// Target proof for an implicit native maximize: the settlement carries
 /// the maximized window identity, not merely a non-rejection.
-fn assert_maximize_on(result: &Option<CommandResult>, expected: &str, what: &str) {
-    match result {
-        Some(CommandResult::Maximize { window, .. }) => {
+fn assert_maximize_on(disposition: &CommandDisposition, expected: &str, what: &str) {
+    match disposition {
+        CommandDisposition::Executed(Some(CommandResult::Maximize { window, .. })) => {
             assert_eq!(window.0, expected, "{what} must act on {expected}",)
         }
         other => panic!("{what} must settle maximize; got {other:?}"),
@@ -294,7 +294,7 @@ fn earlier_destination_intent_then_own_target_uses_observed_target_for_toggle_fl
         &[(2, toggle_current_float())],
         &mut sink,
     );
-    assert_not_rejected(&settled[0].result, "implicit float");
+    assert_not_rejected(&settled[0].disposition, "implicit float");
     assert!(reply.focus_request.is_none());
     assert!(
         reply
@@ -380,8 +380,8 @@ fn directional_then_toggle_float_uses_new_fifo_target_without_native_activation(
         &capture,
         &[(1, implicit_focus_dir("left")), (2, toggle_current_float())],
     );
-    assert_not_rejected(&settled[0].result, "directional focus");
-    assert_not_rejected(&settled[1].result, "implicit float");
+    assert_not_rejected(&settled[0].disposition, "directional focus");
+    assert_not_rejected(&settled[1].disposition, "implicit float");
     assert_eq!(reply.focus_request.as_ref().unwrap().target.0, "win-b");
     assert!(
         reply
@@ -534,7 +534,7 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
         .iter()
         .find(|settlement| settlement.seq == 2)
         .expect("trailing non-focus settles");
-    assert_not_rejected(&trailing.result, "trailing non-focus");
+    assert_not_rejected(&trailing.disposition, "trailing non-focus");
     // Focus never publishes as one-shot effects on the v4 wire: the
     // retained request is the authority.
     let pending = setup.focus_request.clone().expect("focus B retained");
@@ -565,7 +565,7 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
         &[(3, implicit_focus_dir("right"))],
     );
     assert_eq!(moved_settlements.len(), 1);
-    assert_not_rejected(&moved_settlements[0].result, "implicit directional");
+    assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
     let superseded = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(
         superseded.target.0, "win-a",
@@ -599,9 +599,9 @@ fn cursor_refused_nonfocus_never_cancels_pending() {
         .find(|settlement| settlement.seq == 2)
         .expect("trailing send settles");
     assert!(
-        matches!(trailing.result, Some(CommandResult::Rejected { .. })),
+        matches!(trailing.disposition, CommandDisposition::Refused(_)),
         "trailing send must refuse; got {:?}",
-        trailing.result
+        trailing.disposition
     );
     let pending = reply
         .focus_request
@@ -695,7 +695,7 @@ fn cursor_refused_pending_resets_to_observed_not_abandoned() {
         &[(2, implicit_focus_dir("left"))],
     );
     assert_eq!(moved_settlements.len(), 1);
-    assert_not_rejected(&moved_settlements[0].result, "implicit directional");
+    assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
     let next = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(
         next.target.0, "win-b",
@@ -752,7 +752,10 @@ fn implicit_acts_on_restored_sticky_foreground() {
     let (reply, settlements) =
         run_batched(&mut engine, &observe(3, windows, "win-a"), &[(1, toggle)]);
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "implicit sticky-off acts on live A");
+    assert_not_rejected(
+        &settlements[0].disposition,
+        "implicit sticky-off acts on live A",
+    );
     assert!(
         engine
             .world
@@ -807,8 +810,12 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
         &[(1, toggle)],
     );
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "newcomer sticky");
-    assert_maximize_on(&settlements[0].result, "win-s", "newcomer sticky maximize");
+    assert_not_rejected(&settlements[0].disposition, "newcomer sticky");
+    assert_maximize_on(
+        &settlements[0].disposition,
+        "win-s",
+        "newcomer sticky maximize",
+    );
     assert!(
         reply.focus_request.is_none(),
         "newcomer sticky: no focus request minted; got {:?}",
@@ -841,8 +848,12 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
         &[(1, toggle)],
     );
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "floating over foreground");
-    assert_maximize_on(&settlements[0].result, "win-f", "empty-cursor fallback");
+    assert_not_rejected(&settlements[0].disposition, "floating over foreground");
+    assert_maximize_on(
+        &settlements[0].disposition,
+        "win-f",
+        "empty-cursor fallback",
+    );
     assert!(
         reply.focus_request.is_none(),
         "floating over foreground: no focus request minted; got {:?}",
@@ -862,9 +873,12 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
         &[(2, toggle)],
     );
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "later-focused withheld newcomer");
+    assert_not_rejected(
+        &settlements[0].disposition,
+        "later-focused withheld newcomer",
+    );
     assert_maximize_on(
-        &settlements[0].result,
+        &settlements[0].disposition,
         "win-t",
         "later-focused withheld newcomer",
     );
@@ -897,8 +911,12 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
         &[(1, toggle)],
     );
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "maximized ordinary float");
-    assert_maximize_on(&settlements[0].result, "win-m", "maximized ordinary float");
+    assert_not_rejected(&settlements[0].disposition, "maximized ordinary float");
+    assert_maximize_on(
+        &settlements[0].disposition,
+        "win-m",
+        "maximized ordinary float",
+    );
     assert!(
         reply.focus_request.is_none(),
         "maximized ordinary float: no focus request minted; got {:?}",
@@ -927,13 +945,11 @@ fn empty_cursor_unknown_unbound_stale_still_refused() {
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
-            &settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            &settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "unknown foreground must refuse focus-unknown; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     // Unbound: a fact with no logical homing.
     let mut unbound_engine = engine();
@@ -956,13 +972,11 @@ fn empty_cursor_unknown_unbound_stale_still_refused() {
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
-            &settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            &settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "unbound foreground must refuse focus-unknown; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     // Stale: explicitly closed this report.
     let mut stale_engine = engine();
@@ -975,13 +989,11 @@ fn empty_cursor_unknown_unbound_stale_still_refused() {
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
-            &settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            &settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "stale foreground must refuse focus-unknown; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
 }
 
@@ -1047,13 +1059,11 @@ fn empty_cursor_stale_generation_ingress_refuses_before_run() {
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
-            &settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            &settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "unknown foreground after gate refusal must refuse focus-unknown; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
 }
 
@@ -1122,13 +1132,11 @@ fn pending_live_empty_cursor_guards_implicit_subject() {
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
-            &settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            &settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "implicit under live pending with empty cursor must refuse focus-unknown; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     let still = pending_engine
         .tx(|tx| tx.pending_focus_request())
@@ -1167,7 +1175,7 @@ fn logical_cursor_wins_over_divergent_observed() {
         &[(3, implicit_focus_dir("right"))],
     );
     assert_eq!(moved_settlements.len(), 1);
-    assert_not_rejected(&moved_settlements[0].result, "implicit directional");
+    assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
     let next = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(next.target.0, "win-a");
     assert_ne!(next.id, pending.id, "cursor path supersedes with a new id");
@@ -1265,7 +1273,7 @@ fn gap_held_incomplete_then_focus_acts_on_recovered_foreground() {
         &[(7, implicit_focus_dir("right"))],
     );
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "gap focus probe");
+    assert_not_rejected(&settlements[0].disposition, "gap focus probe");
     let next = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(next.target.0, "win-a", "observed rightward probe from B");
     assert_eq!(next.cause, FocusRequestCause::ExplicitCommand);
@@ -1291,9 +1299,12 @@ fn gap_held_incomplete_then_move_acts_on_recovered_foreground() {
     );
     assert_eq!(settlements.len(), 1);
     assert!(
-        settlements[0].result.is_none(),
+        matches!(
+            settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "tiled move success carries no result; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
         reply.focus_request.as_ref().is_some_and(|row| {
@@ -1388,7 +1399,7 @@ fn send_follow_satisfies_at_next_observation_and_changed_focus_runs_new_baseline
         &[(12, implicit_focus_dir("right"))],
     );
     assert_eq!(settlements.len(), 1);
-    assert_not_rejected(&settlements[0].result, "implicit after change");
+    assert_not_rejected(&settlements[0].disposition, "implicit after change");
     let next = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(next.target.0, "win-b", "observed rightward probe from S");
 }
@@ -1473,13 +1484,11 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     assert_eq!(move_settlements.len(), 1);
     assert!(
         matches!(
-            move_settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused,
-            })
+            move_settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::OperationRefused)
         ),
         "held move must refuse operation-refused; got {:?}",
-        move_settlements[0].result
+        move_settlements[0].disposition
     );
     assert_eq!(
         after_move
@@ -1505,13 +1514,11 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     assert_eq!(repeat_settlements.len(), 2);
     assert!(
         matches!(
-            repeat_settlements[1].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused,
-            })
+            repeat_settlements[1].disposition,
+            CommandDisposition::Refused(CommandRejectKind::OperationRefused)
         ),
         "repeated same-target held focus must preserve cursor N so trailing probe refuses operation-refused (not focus-unknown); got {:?}",
-        repeat_settlements[1].result
+        repeat_settlements[1].disposition
     );
     assert_eq!(
         engine.world.focus.logical_focus_cursor,
@@ -1532,7 +1539,7 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
         &[(5, implicit_focus_dir("left"))],
     );
     assert_eq!(focus_settlements.len(), 1);
-    assert_not_rejected(&focus_settlements[0].result, "cleared focus probe");
+    assert_not_rejected(&focus_settlements[0].disposition, "cleared focus probe");
     let next = after_focus.focus_request.clone().expect("new decision");
     assert_eq!(next.target.0, "win-c", "observed leftward probe from N");
     assert_eq!(next.cause, FocusRequestCause::ExplicitCommand);
@@ -1547,7 +1554,7 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     );
     assert_eq!(toggle_settlements.len(), 1);
     assert_maximize_on(
-        &toggle_settlements[0].result,
+        &toggle_settlements[0].disposition,
         "win-c",
         "cleared windowed probe",
     );
@@ -1638,13 +1645,11 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     assert_eq!(focus_settlements.len(), 1);
     assert!(
         matches!(
-            focus_settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::ScopeHeld,
-            })
+            focus_settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::ScopeHeld)
         ),
         "held absent-target focus acts on observed C and hits scope hold; got {:?}",
-        focus_settlements[0].result
+        focus_settlements[0].disposition
     );
     assert_eq!(
         still.focus_request,
@@ -1664,13 +1669,11 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     assert_eq!(move_settlements.len(), 1);
     assert!(
         matches!(
-            move_settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::ScopeHeld,
-            })
+            move_settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::ScopeHeld)
         ),
         "held absent-target move acts on observed C and hits scope hold; got {:?}",
-        move_settlements[0].result
+        move_settlements[0].disposition
     );
     assert_eq!(
         again.focus_request,
@@ -1703,7 +1706,7 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
         &[(4, implicit_focus_dir("left"))],
     );
     assert_eq!(act_settlements.len(), 1);
-    assert_not_rejected(&act_settlements[0].result, "recovery probe");
+    assert_not_rejected(&act_settlements[0].disposition, "recovery probe");
     let next = acted.focus_request.clone().expect("new decision");
     assert_eq!(next.target.0, "win-c", "observed leftward probe from N");
     // Target equality retires the superseding row.
@@ -1827,13 +1830,11 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
         .expect("trailing implicit settles");
     assert!(
         matches!(
-            trailing.result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            trailing.disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "same-batch implicit command after held focus mint must refuse focus-unknown; got {:?}",
-        trailing.result
+        trailing.disposition
     );
     let pending = minted
         .focus_request
@@ -1889,7 +1890,7 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
     let (acted_c, c_settlements) = run_batched(&mut engine, &r3, &[(3, toggle())]);
     assert_eq!(c_settlements.len(), 1);
     assert_maximize_on(
-        &c_settlements[0].result,
+        &c_settlements[0].disposition,
         "win-c",
         "newer report with unavailable pending N must maximize observed live bound C",
     );
@@ -1921,7 +1922,7 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
     let (recovered_n, n_settlements) = run_batched(&mut engine, &r4, &[(4, toggle())]);
     assert_eq!(n_settlements.len(), 1);
     assert_maximize_on(
-        &n_settlements[0].result,
+        &n_settlements[0].disposition,
         "win-n",
         "when pending N returns live, implicit command must act on N",
     );
@@ -1961,7 +1962,7 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
     );
     assert_eq!(final_settlements.len(), 1);
     assert_maximize_on(
-        &final_settlements[0].result,
+        &final_settlements[0].disposition,
         "win-n",
         "after normal completion on N, commands continue acting on N",
     );
@@ -2049,7 +2050,7 @@ fn unavailable_pending_newer_accepted_report_with_equal_observation_seq_acts_on_
     let (acted_c, c_settlements) = run_batched(&mut engine, &r3, &[(2, toggle)]);
     assert_eq!(c_settlements.len(), 1);
     assert_maximize_on(
-        &c_settlements[0].result,
+        &c_settlements[0].disposition,
         "win-c",
         "equal observation_seq with higher request_seq is newer report and must act on C",
     );
@@ -2164,13 +2165,11 @@ fn same_batch_focus_decision_blocks_fallback_even_with_older_unavailable_pending
         .expect("trailing implicit settles");
     assert!(
         matches!(
-            trailing.result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            trailing.disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "same-batch implicit after Focus(win-n) must refuse focus-unknown; got {:?}",
-        trailing.result
+        trailing.disposition
     );
     assert_eq!(
         minted_n.focus_request.as_ref().map(|r| r.target.0.as_str()),
@@ -2244,13 +2243,11 @@ fn unavailable_pending_newer_unknown_or_unbound_foreground_refuses() {
     assert_eq!(u_settlements.len(), 1);
     assert!(
         matches!(
-            u_settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            u_settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "unknown foreground must refuse focus-unknown; got {:?}",
-        u_settlements[0].result
+        u_settlements[0].disposition
     );
     assert_eq!(u_after.focus_request, Some(u_pending));
     assert_eq!(engine_unknown.tx(|tx| tx.execution_subject()), None);
@@ -2300,13 +2297,11 @@ fn unavailable_pending_newer_unknown_or_unbound_foreground_refuses() {
     assert_eq!(f_settlements.len(), 1);
     assert!(
         matches!(
-            f_settlements[0].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            f_settlements[0].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "unbound/foreign foreground must refuse focus-unknown; got {:?}",
-        f_settlements[0].result
+        f_settlements[0].disposition
     );
     assert_eq!(f_after.focus_request, Some(f_pending));
     assert_eq!(engine_foreign.tx(|tx| tx.execution_subject()), None);
@@ -2347,9 +2342,12 @@ fn send_follow_effect_preserves_command_focus_cursor() {
     let (reply_follow, follow_settlements) =
         run_batched(&mut engine_follow, &r2, &[(2, send_follow), (3, toggle())]);
     assert_eq!(follow_settlements.len(), 3);
-    assert_not_rejected(&follow_settlements[1].result, "SendRelative(follow=true)");
+    assert_not_rejected(
+        &follow_settlements[1].disposition,
+        "SendRelative(follow=true)",
+    );
     assert_maximize_on(
-        &follow_settlements[2].result,
+        &follow_settlements[2].disposition,
         "win-b",
         "SendRelative(follow=true) effect must not clear prior Focus(win-b) cursor",
     );
@@ -2422,9 +2420,12 @@ fn send_stay_effect_preserves_command_focus_cursor() {
     let (reply_stay, stay_settlements) =
         run_batched(&mut engine_stay, &r2_stay, &[(2, send_stay), (3, toggle())]);
     assert_eq!(stay_settlements.len(), 3);
-    assert_not_rejected(&stay_settlements[1].result, "SendRelative(follow=false)");
+    assert_not_rejected(
+        &stay_settlements[1].disposition,
+        "SendRelative(follow=false)",
+    );
     assert_maximize_on(
-        &stay_settlements[2].result,
+        &stay_settlements[2].disposition,
         "win-b",
         "SendRelative(follow=false) effect must not clear prior Focus(win-b) cursor",
     );
@@ -2496,9 +2497,9 @@ fn move_directional_effect_preserves_command_focus_cursor() {
     let (reply_move, move_settlements) =
         run_batched(&mut engine_move, &m2, &[(2, move_cmd), (3, toggle())]);
     assert_eq!(move_settlements.len(), 3);
-    assert_not_rejected(&move_settlements[1].result, "MoveDirectional");
+    assert_not_rejected(&move_settlements[1].disposition, "MoveDirectional");
     assert_maximize_on(
-        &move_settlements[2].result,
+        &move_settlements[2].disposition,
         "win-b",
         "MoveDirectional effect must not clear prior Focus(win-b) cursor",
     );
@@ -2582,13 +2583,11 @@ fn failed_record_command_focus_clears_prior_cursor() {
     assert_eq!(settlements.len(), 3);
     assert!(
         matches!(
-            settlements[2].result,
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown,
-            })
+            settlements[2].disposition,
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
         ),
         "failed record_command_focus must clear prior cursor so trailing implicit refuses; got {:?}",
-        settlements[2].result
+        settlements[2].disposition
     );
     assert_eq!(
         reply
@@ -2696,7 +2695,7 @@ fn perpendicular_descent_both_histories_abc_vs_bac() {
             },
         )],
     );
-    assert_not_rejected(&settlements[0].result, "focus left abc");
+    assert_not_rejected(&settlements[0].disposition, "focus left abc");
     assert_eq!(
         reply_abc
             .focus_request
@@ -2727,7 +2726,7 @@ fn perpendicular_descent_both_histories_abc_vs_bac() {
             },
         )],
     );
-    assert_not_rejected(&settlements[0].result, "focus left bac");
+    assert_not_rejected(&settlements[0].disposition, "focus left bac");
     assert_eq!(
         reply_bac
             .focus_request
@@ -2810,7 +2809,7 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
             },
         )],
     );
-    assert_not_rejected(&settlements[0].result, "nested focus left");
+    assert_not_rejected(&settlements[0].disposition, "nested focus left");
     assert_eq!(
         reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
         Some("win-d"),
@@ -2836,7 +2835,7 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
             },
         )],
     );
-    assert_not_rejected(&settlements_b[0].result, "nested focus left flip");
+    assert_not_rejected(&settlements_b[0].disposition, "nested focus left flip");
     assert_eq!(
         reply_b.focus_request.as_ref().map(|r| r.target.0.as_str()),
         Some("win-b"),
@@ -2878,7 +2877,10 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
             },
         )],
     );
-    assert_not_rejected(&settlements_perp[0].result, "nested perp-into-perp down");
+    assert_not_rejected(
+        &settlements_perp[0].disposition,
+        "nested perp-into-perp down",
+    );
     assert_eq!(
         reply_perp
             .focus_request
@@ -2934,7 +2936,10 @@ fn perpendicular_descent_explicit_focus_command_and_rejected_observation() {
         ],
     );
     assert_eq!(settlements.len(), 3);
-    assert_not_rejected(&settlements[2].result, "focus left after explicit Focus");
+    assert_not_rejected(
+        &settlements[2].disposition,
+        "focus left after explicit Focus",
+    );
     assert_eq!(
         reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
         Some("win-a"),
@@ -2994,7 +2999,7 @@ fn perpendicular_descent_accepted_hover_focus_updates_history() {
     );
     assert_eq!(pre_confirm_settlements.len(), 2);
     assert_not_rejected(
-        &pre_confirm_settlements[1].result,
+        &pre_confirm_settlements[1].disposition,
         "focus left after accepted hover before host confirmation",
     );
     assert_eq!(
@@ -3060,7 +3065,7 @@ fn perpendicular_descent_accepted_hover_not_overwritten_by_lagging_foreground() 
     );
     assert_eq!(settlements.len(), 2);
     assert_not_rejected(
-        &settlements[1].result,
+        &settlements[1].disposition,
         "focus right after unconfirmed hover",
     );
     assert_eq!(
@@ -3249,7 +3254,10 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
             ),
         ],
     );
-    assert_not_rejected(&float_settlements[1].result, "focus left after float MRU");
+    assert_not_rejected(
+        &float_settlements[1].disposition,
+        "focus left after float MRU",
+    );
     assert_eq!(
         float_reply
             .focus_request
@@ -3300,7 +3308,7 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
             },
         )],
     );
-    assert_not_rejected(&send_settlements[0].result, "send win-b to out-b");
+    assert_not_rejected(&send_settlements[0].disposition, "send win-b to out-b");
     seq += 1;
     let mut after_send = observe(
         seq,
@@ -3327,7 +3335,10 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
             },
         )],
     );
-    assert_not_rejected(&move_settlements[0].result, "focus left after moved MRU");
+    assert_not_rejected(
+        &move_settlements[0].disposition,
+        "focus left after moved MRU",
+    );
     assert_eq!(
         move_reply
             .focus_request
@@ -3367,7 +3378,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
                 },
             )],
         );
-        assert_not_rejected(&settlements[0].result, "move left");
+        assert_not_rejected(&settlements[0].disposition, "move left");
         reply
             .windows
             .iter()
@@ -3401,7 +3412,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
                 },
             )],
         );
-        assert_not_rejected(&settlements[0].result, "move swap left");
+        assert_not_rejected(&settlements[0].disposition, "move swap left");
         (
             reply
                 .windows
@@ -3447,7 +3458,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
                 },
             )],
         );
-        assert_not_rejected(&settlements[0].result, "send left");
+        assert_not_rejected(&settlements[0].disposition, "send left");
         reply
             .windows
             .iter()

@@ -4501,7 +4501,10 @@ fn rapid_toggle_sticky_excursion_rearms_with_gap_protection() {
     };
     assert_eq!(stuck_settlements.len(), 1);
     assert!(
-        stuck_settlements[0].result.is_none(),
+        matches!(
+            stuck_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ),
         "sticky command accepted: {:?}",
         stuck_settlements
     );
@@ -4595,7 +4598,10 @@ fn composed_sticky_round_trip_rearms_burst() {
     };
     assert_eq!(on_settlements.len(), 1);
     assert!(
-        on_settlements[0].result.is_none(),
+        matches!(
+            on_settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ),
         "composed sticky accepted: {:?}",
         on_settlements
     );
@@ -4627,12 +4633,14 @@ fn composed_sticky_round_trip_rearms_burst() {
         panic!("expected accepted, got {off_outcome:?}");
     };
     assert_eq!(
-        off_settlements.first().and_then(|s| s.result.clone()),
-        Some(crate::world_report::CommandResult::Float {
-            window: key.clone(),
-            rect: None,
-            no_space: false,
-        }),
+        off_settlements.first().map(|s| s.disposition.clone()),
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float {
+                window: key.clone(),
+                rect: None,
+                no_space: false,
+            },
+        ))),
         "unfloat publishes the applied withdraw result"
     );
     assert!(!frame_row(&off_reply, "w1").floating);
@@ -4741,8 +4749,8 @@ fn float_command_refusal_keeps_budget_over_observation_gap() {
                 );
                 assert!(
                     matches!(
-                        settlements.first().and_then(|s| s.result.as_ref()),
-                        Some(crate::world_report::CommandResult::Rejected { .. })
+                        settlements.first().map(|s| &s.disposition),
+                        Some(&crate::world_report::CommandDisposition::Refused(_))
                     ),
                     "{label}: gap float refuses: {:?}",
                     settlements

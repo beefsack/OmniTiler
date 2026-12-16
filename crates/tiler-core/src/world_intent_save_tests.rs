@@ -222,12 +222,14 @@ fn toggle_tile_to_float_emits_true_save() {
     };
     assert_save(&reply, "win-a", &float_true());
     assert!(is_floated(&engine, "win-a"));
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(crate::world_report::CommandResult::Float {
-            window,
-            rect,
-            no_space,
-        }) => {
+    match settlements.first().map(|s| &s.disposition) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float {
+                window,
+                rect,
+                no_space,
+            },
+        ))) => {
             assert_eq!(window.0, "win-a");
             assert!(rect.is_some(), "float carries a rect");
             assert!(!no_space);
@@ -372,12 +374,14 @@ fn no_space_retry_emits_no_save_and_stays_float() {
     let WorldOutcome::Accepted(reply) = outcome else {
         panic!("expected accepted, got {outcome:?}");
     };
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(crate::world_report::CommandResult::Float {
-            window,
-            rect,
-            no_space,
-        }) => {
+    match settlements.first().map(|s| &s.disposition) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float {
+                window,
+                rect,
+                no_space,
+            },
+        ))) => {
             assert_eq!(window.0, victim);
             assert_eq!(*rect, None);
             assert!(*no_space, "still exhausted");
@@ -458,7 +462,14 @@ fn consumed_command_report_emits_no_save() {
         (WorldOutcome::CommandConsumed(reply), settlements) => {
             assert!(reply.command_consumed);
             assert_eq!(reply.based_on_observation_seq, 3);
-            assert!(settlements.is_empty(), "{settlements:?}");
+            assert_eq!(
+                settlements,
+                vec![crate::world_report::BatchDisposition {
+                    seq: 2,
+                    disposition: crate::world_report::CommandDisposition::AlreadyConsumed,
+                }],
+                "{settlements:?}"
+            );
             // Retained desire projects on consumed replies too, never drains.
             assert_eq!(
                 reply.intent_desired.len(),
@@ -505,10 +516,10 @@ fn refused_unknown_window_preserves_state_for_retry() {
             // Unknown toggle subject never reaches the engine: the staged
             // observation cannot prove it.
             assert_eq!(
-                settlements.first().and_then(|s| s.result.clone()),
-                Some(crate::world_report::CommandResult::Rejected {
-                    kind: crate::world_report::CommandRejectKind::OperationRefused
-                }),
+                settlements.first().map(|s| s.disposition.clone()),
+                Some(crate::world_report::CommandDisposition::Refused(
+                    crate::world_report::CommandRejectKind::OperationRefused
+                )),
                 "expected refusal"
             );
         }
@@ -557,10 +568,10 @@ fn held_scope_toggle_refuses_without_mutation() {
     );
     match engine.handle_report(&held, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(crate::world_report::CommandResult::Rejected {
-                kind: crate::world_report::CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                crate::world_report::CommandRejectKind::OperationRefused
+            )),
             "expected held refusal"
         ),
         other => panic!("expected held refusal, got {other:?}"),
@@ -606,10 +617,10 @@ fn hints_null_toggle_refuses_without_mutation() {
     );
     match engine.handle_report(&refused, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(crate::world_report::CommandResult::Rejected {
-                kind: crate::world_report::CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                crate::world_report::CommandRejectKind::OperationRefused
+            )),
             "expected refusal"
         ),
         other => panic!("expected refusal, got {other:?}"),

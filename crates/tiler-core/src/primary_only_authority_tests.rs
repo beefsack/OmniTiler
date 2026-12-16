@@ -10,7 +10,7 @@ use crate::connection::{HostCapabilities, NativeSelectorScope, RawSettingValue};
 use crate::directional::OutputId;
 use crate::world_engine::{SelectionResolution, WorldEngine};
 use crate::world_report::{
-    AuthorityScope, BatchSettlement, CommandRejectKind, CommandResult, HeldScreenRow,
+    AuthorityScope, BatchDisposition, CommandDisposition, CommandRejectKind, HeldScreenRow,
     NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnostic, RowDiagnosticKind,
     RowDiagnosticLane, WorldCommand, WorldReplyV4, WorldReportV4,
 };
@@ -194,13 +194,13 @@ fn all_exist(reply: &WorldReplyV4) -> bool {
     reply.workspaces.iter().all(|row| row.existence)
 }
 
-fn refusal(settlements: &[BatchSettlement], seq: u64) -> Option<CommandRejectKind> {
+fn refusal(settlements: &[BatchDisposition], seq: u64) -> Option<CommandRejectKind> {
     match settlements
         .iter()
         .find(|entry| entry.seq == seq)
-        .and_then(|entry| entry.result.as_ref())
+        .map(|entry| &entry.disposition)
     {
-        Some(CommandResult::Rejected { kind }) => Some(*kind),
+        Some(CommandDisposition::Refused(kind)) => Some(*kind),
         _ => None,
     }
 }

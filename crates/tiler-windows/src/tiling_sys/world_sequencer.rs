@@ -74,10 +74,9 @@ use tiler_core::connection::{RawSettingValue, SettingsReply, SettingsStatus};
 use tiler_core::ids::{GenerationId, OwnerId};
 use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
-    BatchDisposition, BatchSettlement, CommandDisposition, CommandResult, FocusFeedback,
-    FocusRequest, FrameAttempt, FrameWitness, MemberAttempt, PresentationRowV4, RendererInput,
-    StateAttempt, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    BatchDisposition, CommandDisposition, CommandResult, FocusFeedback, FocusRequest, FrameAttempt,
+    FrameWitness, MemberAttempt, PresentationRowV4, RendererInput, StateAttempt, StateProperty,
+    VisibilityAttempt, WORLD_CONTRACT_VERSION, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use tiler_core::{DiagnosticRecord, DiagnosticSink};
 
@@ -205,11 +204,13 @@ pub(super) struct WorldSequencer {
     /// with the generation.
     warp_spent: Option<String>,
     last_desired: Option<WorldReplyV4>,
-    /// Last delivery's per-command settlement rows, index-aligned with the
-    /// commands the core executed (inline command first, then any queued
-    /// batch). Retained for correlated command results; the reply carries no
-    /// `command_result` in v4.
-    last_settlements: Vec<BatchSettlement>,
+    /// Last delivery's typed per-command dispositions, exactly as the
+    /// accepted transition returned them (inline command first, then any
+    /// queued batch). Retained for correlated command results; the reply
+    /// carries no `command_result` in v4. Normalization to
+    /// [`CommandResult`] happens only in [`Self::last_command_result`];
+    /// admission refusal and executed payloads stay distinct here.
+    last_dispositions: Vec<BatchDisposition>,
     last_command_seq: Option<u64>,
     /// The exact command of the latest accepted delivery. Only the five
     /// explicit selection variants may authorize the desktop exception;
@@ -359,7 +360,7 @@ impl WorldSequencer {
             pointer_activity: None,
             warp_spent: None,
             last_desired: None,
-            last_settlements: Vec::new(),
+            last_dispositions: Vec::new(),
             last_command_seq: None,
             last_command: None,
             retained_selection_authority: None,
@@ -804,9 +805,9 @@ impl WorldSequencer {
     /// In-process delivery into the sequenced engine (the offline stand-in
     /// for the transport round trip). Core gates -- size, validation,
     /// generation, freshness, command consumption -- run here, unmodified.
-    /// The v4 reply carries no command result: the per-command settlement is
-    /// retained from the returned dispositions. Test-only: production uses
-    /// [`Self::deliver_production_traced`].
+    /// The v4 reply carries no command result: the transition's typed
+    /// per-command dispositions are retained as returned. Test-only:
+    /// production uses [`Self::deliver_production_traced`].
     #[cfg(test)]
     pub(super) fn deliver(&mut self, report: &WorldReportV4) -> WorldOutcome {
         self.deliver_inner(report, None)
@@ -833,21 +834,27 @@ impl WorldSequencer {
             report.command_seq,
             &transition.outcome,
         );
-        self.last_settlements = Self::settlements(&transition.dispositions);
+        self.last_dispositions = transition.dispositions;
         transition.outcome
     }
 
-    /// Correlated result for the inline report command: v4 executes the
-    /// inline command first, so its settlement is the first executed row.
-    /// `None` when the command was not executed (observation-only,
-    /// already-consumed, or a rejected report).
+    /// Correlated result for the inline report command, normalized from
+    /// its typed disposition at this consumer boundary: an executed
+    /// payload passes through, an admission refusal settles as
+    /// `CommandResult::Rejected`, and a redundant-detached,
+    /// already-consumed, or not-run command yields `None` (it never
+    /// executed). Also `None` for observation-only and rejected reports.
     #[must_use]
-    pub(super) fn last_command_result(&self) -> Option<&CommandResult> {
+    pub(super) fn last_command_result(&self) -> Option<CommandResult> {
         let seq = self.last_command_seq?;
-        self.last_settlements
-            .iter()
-            .find(|row| row.seq == seq)
-            .and_then(|row| row.result.as_ref())
+        let row = self.last_dispositions.iter().find(|row| row.seq == seq)?;
+        match &row.disposition {
+            CommandDisposition::Executed(result) => result.clone(),
+            CommandDisposition::Refused(kind) => Some(CommandResult::Rejected { kind: *kind }),
+            CommandDisposition::RedundantDetached(_)
+            | CommandDisposition::AlreadyConsumed
+            | CommandDisposition::NotRun => None,
+        }
     }
 
     /// The narrow desktop-exception authority: the latest delivery was an
@@ -1143,7 +1150,7 @@ impl WorldSequencer {
         self.pointer_activity = None;
         self.warp_spent = None;
         self.last_desired = None;
-        self.last_settlements.clear();
+        self.last_dispositions.clear();
         self.last_command_seq = None;
         self.last_command = None;
         self.retained_selection_authority = None;
@@ -1346,40 +1353,8 @@ impl WorldSequencer {
         )
     }
 
-    /// Translate sequence-keyed dispositions into the settlement rows the
-    /// adapter retains. `Refused` settles as `CommandResult::Rejected` (the
-    /// failed command), `Executed(None)` and `RedundantDetached` settle
-    /// ready with no result, and `AlreadyConsumed`/`NotRun` never executed
-    /// so they retain no row.
-    fn settlements(dispositions: &[BatchDisposition]) -> Vec<BatchSettlement> {
-        dispositions
-            .iter()
-            .filter_map(|settled| {
-                let result = match &settled.disposition {
-                    CommandDisposition::Executed(result) => result.clone(),
-                    CommandDisposition::Refused(kind) => {
-                        Some(CommandResult::Rejected { kind: *kind })
-                    }
-                    CommandDisposition::RedundantDetached(_) => None,
-                    CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => None,
-                };
-                if matches!(
-                    settled.disposition,
-                    CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun
-                ) {
-                    None
-                } else {
-                    Some(BatchSettlement {
-                        seq: settled.seq,
-                        result,
-                    })
-                }
-            })
-            .collect()
-    }
-
     /// Production-shaped delivery without diagnostics: run one report
-    /// through the sequenced engine and retain its command settlement. v4
+    /// through the sequenced engine and retain its typed dispositions. v4
     /// core owns cross-output capacity handling (a clamped target holds the
     /// scope instead of floating a transferred row), so no adapter-side
     /// transfer remap gate exists. Test-only: production uses

@@ -202,7 +202,7 @@ fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> WorldReplyV4 {
 fn accepted_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-) -> (WorldReplyV4, Vec<crate::world_report::BatchSettlement>) {
+) -> (WorldReplyV4, Vec<crate::world_report::BatchDisposition>) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("expected accepted, got {other:?}"),
@@ -1572,10 +1572,10 @@ fn accepted_report_rejected_command_retains_feedback_settlement() {
     rejected.focus_feedback = vec![row];
     let (_reply, settlements) = accepted_with_settlements(&mut engine, &rejected);
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(crate::world_report::CommandResult::Rejected {
-            kind: crate::world_report::CommandRejectKind::FocusUnknown
-        })
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(crate::world_report::CommandDisposition::Refused(
+            crate::world_report::CommandRejectKind::FocusUnknown
+        ))
     );
     assert!(engine.state_revision() > revision);
     assert!(
@@ -1644,7 +1644,14 @@ fn consumed_command_report_still_settles_feedback() {
     consumed.focus_feedback = vec![row.clone()];
     match engine.handle_report(&consumed, &[]) {
         (WorldOutcome::CommandConsumed(reply), settlements) => {
-            assert!(settlements.is_empty());
+            assert_eq!(
+                settlements,
+                vec![crate::world_report::BatchDisposition {
+                    seq: 2,
+                    disposition: crate::world_report::CommandDisposition::AlreadyConsumed,
+                }],
+                "consumed sequence settles AlreadyConsumed"
+            );
             let retained = reply
                 .focus_request
                 .as_ref()

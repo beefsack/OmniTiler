@@ -2730,7 +2730,7 @@ fn single_batch_select_round_trip_mints_no_selection_for_the_redundant_return() 
     assert!(
         settlements
             .iter()
-            .all(|settlement| settlement.result.is_none()),
+            .all(|settlement| settlement.disposition == CommandDisposition::Executed(None)),
         "both selects settle successfully: {settlements:?}"
     );
     assert!(
@@ -3080,11 +3080,20 @@ fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
         WorldOutcome::Accepted(reply) => reply,
         other => panic!("batch must accept, got {other:?}"),
     };
+    assert_eq!(settlements.len(), 2, "both selects settle: {settlements:?}");
     assert!(
-        settlements
-            .iter()
-            .all(|settlement| settlement.result.is_none()),
-        "both selects settle successfully: {settlements:?}"
+        matches!(
+            settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
+        "the away select executes: {settlements:?}"
+    );
+    assert!(
+        matches!(
+            settlements[1].disposition,
+            CommandDisposition::RedundantDetached(_)
+        ),
+        "the exact detached home select is redundant: {settlements:?}"
     );
     assert!(
         scratch.pending_selection.is_none(),

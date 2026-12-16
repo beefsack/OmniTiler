@@ -545,17 +545,6 @@ pub enum CommandResult {
     Rejected { kind: CommandRejectKind },
 }
 
-/// Per-command settlement for one accepted batch capture: the broker-parked
-/// FIFO batch drains inside a single capture/run/publication, and each
-/// queued sequence settles individually from its own result without its own
-/// publication. `Rejected` settles the take lane as failed; any other value
-/// (including `None`) settles ready. Index-aligned with the drained batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchSettlement {
-    pub seq: u64,
-    pub result: Option<CommandResult>,
-}
-
 /// Maximum total commands (optional inline command plus caller-owned queue)
 /// admitted in one ordered transition.
 pub const MAX_BATCH_COMMANDS: usize = 128;

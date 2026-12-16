@@ -36,7 +36,7 @@ Retained input sequence (mirrors the historical README):
    source-refill child `op-1-refill` (`out-a`/`ws-2`, bound `wb1`); the
    migrated row is unbound (`bind` `""`) until the creation-flow proof;
    `WorldReplyV4` omits the retired `effects` key, carries no `result` field
-   (terminal results ride issuing `Vec<BatchSettlement>` and the
+   (command outcomes ride the issuing `TransitionResult.dispositions` and the
    requester-only `TakeCommandResult` lane), and carries required nullable
    `dragPreview: null`.
 6. `take.request.json` / `MIGRATE_TAKE.result.json`: the terminal

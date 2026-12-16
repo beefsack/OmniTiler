@@ -8,7 +8,7 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, PresentationIngressV4, PresentationRowV4, ScreenReport,
+    CommandDisposition, CommandRejectKind, PresentationIngressV4, PresentationRowV4, ScreenReport,
     TilingMode, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
@@ -270,10 +270,10 @@ fn toggle_unknown_workspace_refuses_like_set() {
     let windows = vec![fact("win-a", "out-a", 0)];
     match engine.handle_report(&report(2, windows, Some(11), Some(toggle("ws-nope"))), &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::TilingTargetUnknown
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(CommandDisposition::Refused(
+                CommandRejectKind::TilingTargetUnknown
+            )),
             "expected tiling-target refusal"
         ),
         (other, _) => panic!("expected tiling-target refusal, got {other:?}"),

@@ -25,8 +25,8 @@ use crate::session::{DomainKey, ExceptionFlags, ObservedWindow, OutputDomain, Re
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
-    BatchSettlement, CommandRejectKind, CommandResult, PresentationIngressV4, PresentationRowV4,
-    WORLD_CONTRACT_VERSION, WorldCommand, WorldReportV4,
+    BatchDisposition, CommandDisposition, CommandRejectKind, PresentationIngressV4,
+    PresentationRowV4, WORLD_CONTRACT_VERSION, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, screen};
@@ -458,10 +458,8 @@ fn refusals_fail_closed() {
     );
     assert!(matches!(
         settlements_same.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::OperationRefused),
             ..
         }]
     ));
@@ -483,10 +481,8 @@ fn refusals_fail_closed() {
     );
     assert!(matches!(
         settlements_win.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::SendWindowUnknown
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::SendWindowUnknown),
             ..
         }]
     ));
@@ -549,10 +545,8 @@ fn refusals_fail_closed() {
     );
     assert!(matches!(
         settlements.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::SendTargetUnknown
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::SendTargetUnknown),
             ..
         }]
     ));
@@ -886,10 +880,8 @@ fn output_send_scope_refusals_keep_ops_distinct() {
     );
     assert!(matches!(
         settlements_same.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::OperationRefused),
             ..
         }]
     ));
@@ -910,10 +902,8 @@ fn output_send_scope_refusals_keep_ops_distinct() {
     );
     assert!(matches!(
         settlements_dir.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::SendTargetUnknown
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::SendTargetUnknown),
             ..
         }]
     ));
@@ -952,10 +942,8 @@ fn output_send_scope_refusals_keep_ops_distinct() {
     );
     assert!(matches!(
         settlements.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::SendTargetUnknown
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::SendTargetUnknown),
             ..
         }]
     ));
@@ -1013,10 +1001,8 @@ fn output_send_refuses_sticky_but_carries_intentional_floats() {
     );
     assert!(matches!(
         settlements_sticky.as_slice(),
-        [BatchSettlement {
-            result: Some(CommandResult::Rejected {
-                kind: CommandRejectKind::SendRefused
-            }),
+        [BatchDisposition {
+            disposition: CommandDisposition::Refused(CommandRejectKind::SendRefused),
             ..
         }]
     ));

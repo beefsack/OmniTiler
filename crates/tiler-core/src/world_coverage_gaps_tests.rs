@@ -328,12 +328,20 @@ fn explicit_tile_retry_failure_mints_no_focus_and_never_loops() {
             ),
         );
         match &settlements.as_slice() {
-            [s] if matches!(s.result, Some(CommandResult::Float { .. })) => {
-                if let Some(CommandResult::Float {
-                    window,
-                    rect,
-                    no_space,
-                }) = &s.result
+            [s] if matches!(
+                s.disposition,
+                crate::world_report::CommandDisposition::Executed(Some(
+                    CommandResult::Float { .. }
+                ))
+            ) =>
+            {
+                if let crate::world_report::CommandDisposition::Executed(Some(
+                    CommandResult::Float {
+                        window,
+                        rect,
+                        no_space,
+                    },
+                )) = &s.disposition
                 {
                     assert_eq!(window.0, victim, "retry names the victim");
                     assert_eq!(*rect, None, "still no tile rect");
@@ -1828,10 +1836,10 @@ fn refused_and_held_sends_emit_no_focus_and_retain_nothing() {
         );
         match engine.handle_report(&send, &[]) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::SendRefused
-                }),
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::SendRefused
+                )),
                 "{tag}: expected send-refused"
             ),
             (other, _) => panic!("{tag}: expected send-refused, got {other:?}"),
@@ -1885,10 +1893,10 @@ fn refused_and_held_sends_emit_no_focus_and_retain_nothing() {
         let revision_before = engine.state_revision();
         match engine.handle_report(&send, &[]) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::SendTargetUnknown
-                }),
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::SendTargetUnknown
+                )),
                 "blind target"
             ),
             (other, _) => panic!("expected send-target-unknown, got {other:?}"),
@@ -1971,10 +1979,10 @@ fn refused_and_held_sends_emit_no_focus_and_retain_nothing() {
         let revision_before = engine.state_revision();
         match engine.handle_report(&send, &[]) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::ScopeHeld
-                }),
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::ScopeHeld
+                )),
                 "clamped source"
             ),
             (other, _) => panic!("expected scope-held, got {other:?}"),
@@ -2056,10 +2064,10 @@ fn second_migration_explicit_refuses_while_directional_resolves_current() {
         vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
     match engine.handle_report(&retry_explicit, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::MigrationRefused
-            }),
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::MigrationRefused
+            )),
             "explicit retry"
         ),
         (other, _) => panic!("explicit retry: expected migration-refused, got {other:?}"),
@@ -2089,14 +2097,13 @@ fn second_migration_explicit_refuses_while_directional_resolves_current() {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("directional retry: expected apply, got {other:?}"),
     };
-    let flight = settlements
-        .first()
-        .and_then(|s| s.result.clone())
-        .and_then(|result| match result {
-            crate::world_report::CommandResult::Migration { source, .. } => Some(source),
-            _ => None,
-        })
-        .expect("migration provenance");
+    let flight = match settlements.first().map(|s| &s.disposition) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Migration { source, .. },
+        ))) => Some(source.clone()),
+        _ => None,
+    };
+    let flight = flight.expect("migration provenance");
     assert_eq!(flight.output.0, "out-a", "directional resolves live source");
     assert_eq!(
         engine.state_revision(),
@@ -2179,13 +2186,13 @@ fn floating_source_migration_carries_without_engine_tree() {
             }),
         ),
     );
-    let Some(CommandResult::Migration {
+    let Some(crate::world_report::CommandDisposition::Executed(Some(CommandResult::Migration {
         source,
         target,
         members,
         floats,
         ..
-    }) = settlements.first().and_then(|s| s.result.clone())
+    }))) = settlements.first().map(|s| s.disposition.clone())
     else {
         panic!("expected migration provenance, got {settlements:?}");
     };
@@ -2605,9 +2612,11 @@ fn tiled_workspace_migration_carries_float_members() {
         .find(|t| matches!(t.kind, TransferKind::Migration))
         .expect("migration flight");
     assert_eq!(migration.target_output.0, "out-b");
-    let Some(CommandResult::Migration {
-        members, floats, ..
-    }) = settlements.first().and_then(|s| s.result.clone())
+    let Some(crate::world_report::CommandDisposition::Executed(Some(CommandResult::Migration {
+        members,
+        floats,
+        ..
+    }))) = settlements.first().map(|s| s.disposition.clone())
     else {
         panic!("expected migration provenance, got {settlements:?}");
     };
@@ -2931,14 +2940,14 @@ fn fullscreen_toggle_float_round_trip_on_world_command_path() {
             })),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Float {
-            window,
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
+            ref window,
             rect,
             no_space,
-        }) => {
+        }))) => {
             assert_eq!(window.0, "w1", "float names the subject");
-            assert_eq!(*rect, Some(fallback), "exact fallback placement");
+            assert_eq!(rect, Some(fallback), "exact fallback placement");
             assert!(!no_space, "fallback placement, not no-space");
         }
         other => panic!("expected float result, got {other:?}"),
@@ -3046,14 +3055,14 @@ fn fullscreen_toggle_float_round_trip_on_world_command_path() {
             })),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Float {
-            window,
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
+            ref window,
             rect,
             no_space,
-        }) => {
+        }))) => {
             assert_eq!(window.0, "w1", "unfloat names the subject");
-            assert_eq!(*rect, None, "tile rides the snapshot");
+            assert_eq!(rect, None, "tile rides the snapshot");
             assert!(!no_space, "clean unfloat");
         }
         other => panic!("expected unfloat float result, got {other:?}"),
@@ -3313,10 +3322,14 @@ fn fullscreen_toggle_float_round_trip_on_world_command_path() {
                 })),
             ),
         );
-        match settlements.first().and_then(|s| s.result.as_ref()) {
-            Some(CommandResult::Float { window, rect, .. }) => {
+        match settlements.first().map(|s| &s.disposition) {
+            Some(&crate::world_report::CommandDisposition::Executed(Some(
+                CommandResult::Float {
+                    ref window, rect, ..
+                },
+            ))) => {
                 assert_eq!(window.0, "w1");
-                assert_eq!(*rect, Some(durable), "durable beats fallback");
+                assert_eq!(rect, Some(durable), "durable beats fallback");
             }
             other => panic!("expected durable float result, got {other:?}"),
         }
@@ -3348,10 +3361,10 @@ fn fullscreen_toggle_float_round_trip_on_world_command_path() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "maximized toggle must refuse"
         ),
         (other, _) => panic!("maximized toggle must refuse, got {other:?}"),
@@ -3408,10 +3421,10 @@ fn fullscreen_toggle_float_round_trip_on_world_command_path() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "maximized unfloat must refuse"
         ),
         (other, _) => panic!("maximized unfloat must refuse, got {other:?}"),
@@ -3428,16 +3441,18 @@ fn toggle_maximize_command_decides_and_reports() {
             window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
         }
     }
-    fn maximize_of(settlements: &[crate::world_report::BatchSettlement]) -> (bool, bool, bool) {
-        match settlements.first().and_then(|s| s.result.as_ref()) {
-            Some(CommandResult::Maximize {
-                window,
-                maximized,
-                clear_fullscreen,
-                was_maximized,
-            }) => {
+    fn maximize_of(settlements: &[crate::world_report::BatchDisposition]) -> (bool, bool, bool) {
+        match settlements.first().map(|s| &s.disposition) {
+            Some(&crate::world_report::CommandDisposition::Executed(Some(
+                CommandResult::Maximize {
+                    ref window,
+                    maximized,
+                    clear_fullscreen,
+                    was_maximized,
+                },
+            ))) => {
                 assert_eq!(window.0, "w1", "result names the subject");
-                (*maximized, *clear_fullscreen, *was_maximized)
+                (maximized, clear_fullscreen, was_maximized)
             }
             other => panic!("expected maximize result, got {other:?}"),
         }
@@ -3499,15 +3514,17 @@ fn toggle_maximize_command_decides_and_reports() {
     );
     assert!(toggled.transfers.is_empty(), "no transfers");
     // Exact typed result on the settled command.
-    let toggled_result = toggled_settlements.first().and_then(|s| s.result.clone());
+    let toggled_result = toggled_settlements.first().map(|s| s.disposition.clone());
     assert_eq!(
         toggled_result,
-        Some(crate::world_report::CommandResult::Maximize {
-            window: crate::directional::WindowId("w1".to_owned()),
-            maximized: true,
-            clear_fullscreen: true,
-            was_maximized: false,
-        })
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Maximize {
+                window: crate::directional::WindowId("w1".to_owned()),
+                maximized: true,
+                clear_fullscreen: true,
+                was_maximized: false,
+            }
+        )))
     );
 
     // Maximized observation toggles back off with no clear; the base
@@ -3620,8 +3637,12 @@ fn toggle_maximize_command_decides_and_reports() {
         (WorldOutcome::CommandConsumed(reply), settlements) => (reply, settlements),
         (other, _) => panic!("consumed sequence replays quiet, got {other:?}"),
     };
-    assert!(
-        replay_settlements.is_empty(),
+    assert_eq!(
+        replay_settlements,
+        vec![crate::world_report::BatchDisposition {
+            seq: 2,
+            disposition: crate::world_report::CommandDisposition::AlreadyConsumed,
+        }],
         "consumed sequence stays quiet: {replay_settlements:?}"
     );
 
@@ -3686,14 +3707,16 @@ fn toggle_maximize_command_decides_and_reports() {
                 Some(toggle("w1")),
             ),
         );
-        match floated_settlements.first().and_then(|s| s.result.as_ref()) {
-            Some(CommandResult::Maximize {
-                maximized,
-                clear_fullscreen,
-                was_maximized,
-                ..
-            }) => assert_eq!(
-                (*maximized, *clear_fullscreen, *was_maximized),
+        match floated_settlements.first().map(|s| &s.disposition) {
+            Some(&crate::world_report::CommandDisposition::Executed(Some(
+                CommandResult::Maximize {
+                    maximized,
+                    clear_fullscreen,
+                    was_maximized,
+                    ..
+                },
+            ))) => assert_eq!(
+                (maximized, clear_fullscreen, was_maximized),
                 (true, true, false),
                 "floating fullscreen maximizes with clear"
             ),
@@ -3724,10 +3747,10 @@ fn toggle_maximize_command_decides_and_reports() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(&CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown
-            }),
+            settlements.first().map(|s| &s.disposition),
+            Some(&crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::FocusUnknown
+            )),
             "unfocused toggle refuses"
         ),
         (other, _) => panic!("unfocused toggle refuses, got {other:?}"),
@@ -3798,10 +3821,10 @@ fn toggle_maximize_command_decides_and_reports() {
             &[],
         ) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::ScopeHeld
-                }),
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::ScopeHeld
+                )),
                 "held toggle refuses"
             ),
             (other, _) => panic!("held toggle refuses, got {other:?}"),
@@ -3868,10 +3891,10 @@ fn toggle_maximize_command_decides_and_reports() {
             &[],
         ) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.as_ref()),
-                Some(&CommandResult::Rejected {
-                    kind: CommandRejectKind::TransferInFlight
-                }),
+                settlements.first().map(|s| &s.disposition),
+                Some(&crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::TransferInFlight
+                )),
                 "in-flight toggle refuses"
             ),
             (other, _) => panic!("in-flight toggle refuses, got {other:?}"),
@@ -4488,15 +4511,15 @@ fn explicit_tile_override_via_real_toggle_float_survives_lifetime() {
             })),
         ),
     );
-    match untiled_settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Float {
-            window,
+    match untiled_settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
+            ref window,
             rect,
             no_space,
-        }) => {
+        }))) => {
             assert_eq!(window.0, "wf");
-            assert_eq!(*rect, None);
-            assert!(!*no_space);
+            assert_eq!(rect, None);
+            assert!(!no_space);
         }
         other => panic!("expected unfloat tile result, got {other:?}"),
     }

@@ -46,8 +46,6 @@ use crate::world_report::{
     WORLD_CONTRACT_VERSION, WorldCommand, WorldPresentationV4, WorldReplyV4, WorldReportV4,
     validate_focus_request_reason, validate_intent_desired_reason,
 };
-#[cfg(any(test, feature = "structural-bench"))]
-use crate::world_report::{BatchSettlement, CommandResult};
 use crate::world_report_v4_checks::{
     graded_effective_v4_for_connection, report_digest_v4, validate_batch_v4_reason,
     validate_report_v4_reason,
@@ -221,31 +219,6 @@ impl CoreAdmissionGate for StructuralCoreAdmissionGate {
     }
 }
 
-#[cfg(any(test, feature = "structural-bench"))]
-pub(crate) fn dispositions_to_legacy_settlements(
-    dispositions: &[BatchDisposition],
-    _queued: &[(u64, WorldCommand)],
-) -> Vec<BatchSettlement> {
-    dispositions
-        .iter()
-        .filter_map(|entry| match &entry.disposition {
-            CommandDisposition::Executed(result) => Some(BatchSettlement {
-                seq: entry.seq,
-                result: result.clone(),
-            }),
-            CommandDisposition::Refused(kind) => Some(BatchSettlement {
-                seq: entry.seq,
-                result: Some(CommandResult::Rejected { kind: *kind }),
-            }),
-            CommandDisposition::RedundantDetached(_) => Some(BatchSettlement {
-                seq: entry.seq,
-                result: None,
-            }),
-            CommandDisposition::AlreadyConsumed | CommandDisposition::NotRun => None,
-        })
-        .collect()
-}
-
 /// Pure v4 replay verdict over request identity: the digest is only a fast
 /// pre-check, so the caller passes full typed input equality alongside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,7 +334,7 @@ impl WorldEngine {
         report: &WorldReportV4,
         issue: &EventIssue,
         queued: &[(u64, WorldCommand)],
-    ) -> (V4RunOutcome, Vec<BatchSettlement>) {
+    ) -> (V4RunOutcome, Vec<BatchDisposition>) {
         let result = self
             .handle_report_v4_batched_with_gate_and_prepare(
                 report,
@@ -371,10 +344,7 @@ impl WorldEngine {
                 |_| Ok::<(), std::convert::Infallible>(()),
             )
             .unwrap_or_else(|e| match e {});
-        (
-            result.outcome,
-            dispositions_to_legacy_settlements(&result.dispositions, queued),
-        )
+        (result.outcome, result.dispositions)
     }
 
     /// Test-only batched entry carrying a diagnostic sink for the run.
@@ -385,7 +355,7 @@ impl WorldEngine {
         issue: &EventIssue,
         queued: &[(u64, WorldCommand)],
         diagnostics: &mut dyn DiagnosticSink,
-    ) -> (V4RunOutcome, Vec<BatchSettlement>) {
+    ) -> (V4RunOutcome, Vec<BatchDisposition>) {
         let mut scratch = TransactionScratch::default();
         let result = self
             .admit_report_v4_with_roster_feedback_into(
@@ -399,10 +369,7 @@ impl WorldEngine {
                 Some(diagnostics),
             )
             .unwrap_or_else(|e| match e {});
-        (
-            result.outcome,
-            dispositions_to_legacy_settlements(&result.dispositions, queued),
-        )
+        (result.outcome, result.dispositions)
     }
 
     #[cfg(test)]

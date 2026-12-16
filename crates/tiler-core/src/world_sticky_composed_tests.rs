@@ -234,7 +234,10 @@ fn set_sticky_on_from_tiled_floats_with_false_prior_save() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(
         engine
             .world
@@ -326,7 +329,10 @@ fn sticky_on_from_tiled_takes_centered_sixty_percent_placement() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     // Intentional-float placement over the 800x560 work area, matching the
     // ordinary float toggle: no retained geometry exists yet, so the
     // centered 60% fallback wins (never the observed tile frame). The
@@ -398,8 +404,11 @@ fn sticky_on_from_tiled_reuses_retained_float_placement() {
         ),
     );
     assert_eq!(placed_settlements.len(), 1);
-    match &placed_settlements[0].result {
-        Some(CommandResult::Float { rect, .. }) => assert_eq!(
+    match &placed_settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
+            rect,
+            ..
+        })) => assert_eq!(
             *rect,
             Some(user),
             "explicit float carries the user placement"
@@ -675,7 +684,10 @@ fn set_same_state_consumes_without_a_repeat_save() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(reply.intent_desired.len(), 1, "retained projects again");
     assert_eq!(engine.world.intent.intent_desired, before);
     // A consumed duplicate never re-executes either: same command
@@ -761,12 +773,12 @@ fn toggle_float_clears_sticky_and_tiles_for_both_priors() {
             ),
         );
         assert_eq!(settlements.len(), 1);
-        match &settlements[0].result {
-            Some(CommandResult::Float {
+        match &settlements[0].disposition {
+            crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
                 window,
                 rect,
                 no_space,
-            }) => {
+            })) => {
                 assert_eq!(window.0, "win-a");
                 assert!(rect.is_none());
                 assert!(!no_space);
@@ -826,12 +838,12 @@ fn toggle_float_tiles_a_transient_origin_through_the_explicit_event() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match &settlements[0].result {
-        Some(CommandResult::Float {
+    match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
             window,
             rect,
             no_space,
-        }) => {
+        })) => {
             assert_eq!(window.0, "win-a");
             assert!(rect.is_none());
             assert!(!no_space);
@@ -1256,10 +1268,10 @@ fn unsupported_route_consumes_with_state_unsupported() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Rejected {
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Rejected {
             kind: CommandRejectKind::StateUnsupported
-        })
+        }))
     );
     assert!(engine.world.intent.restored_sticky.is_empty());
     assert!(
@@ -1283,7 +1295,10 @@ fn native_route_accepts_sticky_on_with_target() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(
         engine
             .world
@@ -1355,10 +1370,8 @@ fn held_scope_refuses_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::ScopeHeld
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(CommandRejectKind::ScopeHeld),
                 "expected held refusal"
             );
         }
@@ -1382,10 +1395,10 @@ fn minimized_and_excluded_subjects_refuse_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected refusal"
             );
         }
@@ -1397,10 +1410,10 @@ fn minimized_and_excluded_subjects_refuse_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected refusal"
             );
         }
@@ -1429,10 +1442,10 @@ fn unknown_window_refuses_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected refusal"
             );
         }
@@ -2364,12 +2377,12 @@ fn toggle_float_clears_sticky_on_the_current_workspace_for_both_priors() {
             ),
         );
         assert_eq!(settlements.len(), 1);
-        match &settlements[0].result {
-            Some(CommandResult::Float {
+        match &settlements[0].disposition {
+            crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
                 window,
                 rect,
                 no_space,
-            }) => {
+            })) => {
                 assert_eq!(window.0, "win-a");
                 assert!(rect.is_none());
                 assert!(!no_space);
@@ -2476,12 +2489,12 @@ fn toggle_float_from_a_floating_source_still_tiles_the_current_workspace() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match &settlements[0].result {
-        Some(CommandResult::Float {
+    match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
             rect: None,
             no_space: false,
             ..
-        }) => {}
+        })) => {}
         other => panic!("expected tile float result, got {other:?}"),
     }
     let id = WindowId("win-a".to_owned());
@@ -2552,12 +2565,12 @@ fn toggle_float_into_a_floating_destination_lands_float_with_tile_base() {
         ),
     );
     assert_eq!(settlements.len(), 1);
-    match &settlements[0].result {
-        Some(CommandResult::Float {
+    match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
             window,
             rect,
             no_space,
-        }) => {
+        })) => {
             assert_eq!(window.0, "win-a");
             assert!(rect.is_none());
             assert!(!no_space);
@@ -2668,7 +2681,10 @@ fn set_sticky_off_prior_false_with_transient_origin_tiles_via_explicit() {
     );
     assert_eq!(settlements.len(), 1);
     assert!(
-        settlements[0].result.is_none(),
+        matches!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ),
         "off carries no float result"
     );
     assert!(
@@ -2715,10 +2731,10 @@ fn sticky_on_refuses_when_the_joint_ledger_is_full_without_mutation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected joint-cap refusal"
             );
         }
@@ -2984,7 +3000,10 @@ fn sticky_on_replaces_superseded_block_at_exact_cap() {
     command.inventory_complete = false;
     let (_reply, settlements) = accepted_with_settlements(&mut engine, &command);
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert_eq!(
         engine
             .world
@@ -3115,10 +3134,10 @@ fn sticky_clear_refuses_whole_candidate_when_no_space_and_smaller_retry_wins() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected no-space refusal"
             );
         }
@@ -3152,12 +3171,12 @@ fn sticky_clear_refuses_whole_candidate_when_no_space_and_smaller_retry_wins() {
     let (retry, retry_settlements) =
         accepted_with_settlements(&mut engine, &tiny_cmd(4, 3, smaller, toggle_float(&victim)));
     assert_eq!(retry_settlements.len(), 1);
-    match &retry_settlements[0].result {
-        Some(CommandResult::Float {
+    match &retry_settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Float {
             rect: None,
             no_space: false,
             ..
-        }) => {}
+        })) => {}
         other => panic!("expected tile float result, got {other:?}"),
     }
     assert!(is_tiled(&engine, &victim));
@@ -3529,10 +3548,10 @@ fn null_null_first_then_valid_differs_latches_native_refuses() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected fail-closed native refusal"
             );
         }
@@ -3641,10 +3660,10 @@ fn valid_first_then_null_null_differs_latches_native_refuses() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected fail-closed native refusal"
             );
         }

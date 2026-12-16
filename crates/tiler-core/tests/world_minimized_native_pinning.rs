@@ -194,34 +194,14 @@ fn eval_report(
     report: &WorldReportV4,
 ) -> (
     tiler_core::world_engine::WorldOutcome,
-    Vec<tiler_core::world_report::BatchSettlement>,
+    Vec<tiler_core::world_report::BatchDisposition>,
 ) {
     let run = engine
         .handle_report_with_gate_and_prepare(report, &[], &TestGate, |_| {
             Ok::<(), std::convert::Infallible>(())
         })
         .unwrap_or_else(|e| match e {});
-    let settlements = run
-        .dispositions
-        .into_iter()
-        .filter_map(|d| match d.disposition {
-            tiler_core::world_report::CommandDisposition::Executed(result) => {
-                Some(tiler_core::world_report::BatchSettlement { seq: d.seq, result })
-            }
-            tiler_core::world_report::CommandDisposition::Refused(result) => {
-                Some(tiler_core::world_report::BatchSettlement {
-                    seq: d.seq,
-                    result: Some(tiler_core::world_report::CommandResult::Rejected {
-                        kind: result,
-                    }),
-                })
-            }
-            tiler_core::world_report::CommandDisposition::AlreadyConsumed
-            | tiler_core::world_report::CommandDisposition::NotRun
-            | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
-        })
-        .collect();
-    (run.outcome, settlements)
+    (run.outcome, run.dispositions)
 }
 
 fn accepted(
@@ -590,10 +570,10 @@ fn minimized_send_focus_and_directional_refuse_without_move() {
     send_report.foreground_known = true;
     match eval_report(&mut engine, &send_report) {
         (tiler_core::world_engine::WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(tiler_core::world_report::CommandResult::Rejected {
-                kind: tiler_core::world_report::CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(tiler_core::world_report::CommandDisposition::Refused(
+                tiler_core::world_report::CommandRejectKind::OperationRefused
+            )),
             "minimized send must refuse"
         ),
         (other, _) => panic!("minimized send must refuse, got {other:?}"),
@@ -617,10 +597,10 @@ fn minimized_send_focus_and_directional_refuse_without_move() {
     focus_report.foreground_known = true;
     match eval_report(&mut engine, &focus_report) {
         (tiler_core::world_engine::WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(tiler_core::world_report::CommandResult::Rejected {
-                kind: tiler_core::world_report::CommandRejectKind::FocusUnknown
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(tiler_core::world_report::CommandDisposition::Refused(
+                tiler_core::world_report::CommandRejectKind::FocusUnknown
+            )),
             "minimized focus must refuse"
         ),
         (other, _) => panic!("minimized focus must refuse, got {other:?}"),
@@ -650,10 +630,10 @@ fn minimized_send_focus_and_directional_refuse_without_move() {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => reply,
         other => panic!("expected accepted reply, got {other:?}"),
     };
-    let outcome = match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(tiler_core::world_report::CommandResult::Directional { outcome, .. }) => {
-            outcome.as_str()
-        }
+    let outcome = match settlements.first().map(|s| &s.disposition) {
+        Some(&tiler_core::world_report::CommandDisposition::Executed(Some(
+            tiler_core::world_report::CommandResult::Directional { outcome, .. },
+        ))) => outcome.as_str(),
         other => panic!("directional result, got {other:?}"),
     };
     assert_eq!(outcome, "focus-float-refused-stale");
@@ -1159,10 +1139,10 @@ fn pager_click_minimized_refuses_while_tiled_focus_succeeds() {
     click_minimized.foreground_known = true;
     match eval_report(&mut engine, &click_minimized) {
         (tiler_core::world_engine::WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(tiler_core::world_report::CommandResult::Rejected {
-                kind: tiler_core::world_report::CommandRejectKind::FocusUnknown
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(tiler_core::world_report::CommandDisposition::Refused(
+                tiler_core::world_report::CommandRejectKind::FocusUnknown
+            )),
             "pager click on minimized must refuse"
         ),
         (other, _) => panic!("pager click on minimized must refuse, got {other:?}"),

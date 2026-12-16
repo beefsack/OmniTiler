@@ -544,8 +544,11 @@ fn world_migration_selects_largest_edge_despite_window_centre() {
         reply.transfers
     );
     assert_eq!(migration.operation_id, "op-21", "stable command identity");
-    let Some(CommandResult::Migration { source, target, .. }) =
-        settlements.first().and_then(|s| s.result.clone())
+    let Some(crate::world_report::CommandDisposition::Executed(Some(CommandResult::Migration {
+        source,
+        target,
+        ..
+    }))) = settlements.first().map(|s| s.disposition.clone())
     else {
         panic!("expected migration result, got {settlements:?}");
     };
@@ -590,10 +593,10 @@ fn latest_home_edge_refuses_without_replacing_retained_move() {
     );
     match engine.handle_report(&again, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "up from the latest top output has no neighbor"
         ),
         (other, _) => panic!("latest-home edge move must refuse, got {other:?}"),
@@ -620,10 +623,10 @@ fn latest_home_edge_refuses_without_replacing_retained_move() {
     );
     match engine.handle_report(&again, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "gap-path latest-home edge move refuses"
         ),
         (other, _) => panic!("gap-path latest-home edge move must refuse, got {other:?}"),
@@ -1134,7 +1137,10 @@ fn move_and_resize_ride_the_snapshot() {
     );
     let (_, resize_settlements) = engine.handle_report(&resize, &[]);
     assert_eq!(resize_settlements.len(), 1);
-    assert!(resize_settlements[0].result.is_none());
+    assert!(matches!(
+        resize_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     let step = report(
         4,
         4,
@@ -1156,7 +1162,10 @@ fn move_and_resize_ride_the_snapshot() {
         other => panic!("expected accepted step, got {other:?}"),
     };
     assert_eq!(step_settlements.len(), 1);
-    assert!(step_settlements[0].result.is_none());
+    assert!(matches!(
+        step_settlements[0].disposition,
+        crate::world_report::CommandDisposition::Executed(None)
+    ));
     assert!(
         reply.windows.iter().all(|w| w.allocation.is_some()),
         "local move keeps managed geometry"
@@ -1271,10 +1280,10 @@ fn operation_send_retains_and_foreign_routes_refuse() {
     );
     match solo.handle_report(&refused, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::MigrationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::MigrationRefused
+            )),
             "expected migration refusal"
         ),
         (other, _) => panic!("expected operation refusal, got {other:?}"),
@@ -1340,10 +1349,10 @@ fn float_send_authorizes_membership_and_guarded_sends_refuse() {
         seq += 1;
         match engine.handle_report(&send, &[]) {
             (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-                settlements.first().and_then(|s| s.result.clone()),
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::SendRefused
-                }),
+                settlements.first().map(|s| s.disposition.clone()),
+                Some(crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::SendRefused
+                )),
                 "{window}: expected send-refused"
             ),
             (other, _) => panic!("{window}: expected send-refused, got {other:?}"),
@@ -1749,10 +1758,10 @@ fn hotplug_incomplete_survivor_holds_unit_and_full_report_recovers() {
     );
     match engine.handle_report(&fenced, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "crossing without topology refuses"
         ),
         (other, _) => panic!("crossing without topology refuses, got {other:?}"),
@@ -1954,10 +1963,10 @@ fn unknown_outputs_and_views_hold_fail_closed() {
     );
     match engine.handle_report(&focus_ghost, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::FocusUnknown
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::FocusUnknown
+            )),
             "unknown focus refuses fail-closed"
         ),
         (other, _) => panic!("unknown focus refuses fail-closed, got {other:?}"),

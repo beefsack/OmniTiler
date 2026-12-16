@@ -14,9 +14,8 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, FocusDirectionalSubject, PresentationIngressV4,
-    PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
-    WorldReportV4,
+    CommandRejectKind, FocusDirectionalSubject, PresentationIngressV4, PresentationRowV4,
+    ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -236,7 +235,7 @@ fn accepted_with_settlements(
     report: &WorldReportV4,
 ) -> (
     crate::world_report::WorldReplyV4,
-    Vec<crate::world_report::BatchSettlement>,
+    Vec<crate::world_report::BatchDisposition>,
 ) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -301,17 +300,17 @@ fn proven_no_focus(mut report: WorldReportV4) -> WorldReportV4 {
 }
 
 fn retained_outcome(
-    settlements: &[crate::world_report::BatchSettlement],
+    settlements: &[crate::world_report::BatchDisposition],
 ) -> (String, Option<String>) {
     assert_eq!(
         settlements.len(),
         1,
         "expected one settlement: {settlements:?}"
     );
-    match &settlements[0].result {
-        Some(crate::world_report::CommandResult::Directional { outcome, cause, .. }) => {
-            (outcome.as_str().to_owned(), cause.clone())
-        }
+    match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, cause, .. },
+        )) => (outcome.as_str().to_owned(), cause.clone()),
         other => panic!("expected directional result, got {other:?}"),
     }
 }
@@ -576,9 +575,12 @@ fn occupied_origin_route(route: FocusRoute) {
     assert_eq!(request.after_shown, None);
     assert_eq!(settlements.len(), 1);
     assert!(
-        settlements[0].result.is_none(),
+        matches!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(None)
+        ),
         "success rides the effect like focused crossing: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
         engine.retained_transfers().is_empty(),
@@ -1197,8 +1199,10 @@ fn no_focus_unknown_window_stays_stale() {
     );
     assert!(reply.focus_request.is_none());
     assert_eq!(settlements.len(), 1);
-    match &settlements[0].result {
-        Some(crate::world_report::CommandResult::Directional { outcome, cause, .. }) => {
+    match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, cause, .. },
+        )) => {
             assert_eq!(outcome.as_str(), "focus-float-refused-stale");
             assert_eq!(cause.as_deref(), Some("unknown-window"));
         }
@@ -1343,8 +1347,10 @@ fn floating_source_route(route: FocusRoute) {
     );
     assert!(reply.focus_request.is_none());
     assert_eq!(settlements.len(), 1);
-    match &settlements[0].result {
-        Some(crate::world_report::CommandResult::Directional { outcome, cause, .. }) => {
+    match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Directional { outcome, cause, .. },
+        )) => {
             assert_eq!(outcome.as_str(), "focus-refused-workspace-floating");
             assert!(cause.is_none());
         }
@@ -1458,10 +1464,10 @@ fn unreadable_source_route(route: FocusRoute) {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::OperationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
                 "expected operation refusal"
             );
         }
@@ -1585,7 +1591,7 @@ fn run_batched(
     queued: &[(u64, WorldCommand)],
 ) -> (
     crate::world_report::WorldReplyV4,
-    Vec<crate::world_report::BatchSettlement>,
+    Vec<crate::world_report::BatchDisposition>,
 ) {
     match engine.handle_report(report, queued) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -1639,9 +1645,12 @@ fn same_batch_windowless_crossing_feeds_the_next_directional_press() {
     );
     assert_eq!(settlements.len(), 2, "both presses settle: {settlements:?}");
     assert!(
-        !matches!(settlements[1].result, Some(CommandResult::Rejected { .. })),
+        !matches!(
+            settlements[1].disposition,
+            crate::world_report::CommandDisposition::Refused(_)
+        ),
         "the trailing press acts from the command-chosen target, not focus-unknown: {:?}",
-        settlements[1].result
+        settlements[1].disposition
     );
     let request = reply
         .focus_request

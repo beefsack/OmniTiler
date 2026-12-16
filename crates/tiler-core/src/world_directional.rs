@@ -373,7 +373,7 @@ pub(crate) mod tests {
     use crate::directional::{OutputId, WindowId};
     use crate::size_hints::WindowSizeHints;
     use crate::world_engine::WorldEngine;
-    use crate::world_report::{CommandResult, WindowFact, WorldCommand};
+    use crate::world_report::{CommandDisposition, CommandResult, WindowFact, WorldCommand};
     use crate::world_v4_support_tests::{
         accepted as accepted_v4, outcome_str, report as report_v4, report_full as report_full_v4,
     };
@@ -661,13 +661,16 @@ pub(crate) mod tests {
     fn accepted_v4_with_result(
         engine: &mut WorldEngine,
         report: &crate::world_report::WorldReportV4,
-    ) -> (crate::world_report::WorldReplyV4, Option<CommandResult>) {
+    ) -> (
+        crate::world_report::WorldReplyV4,
+        Option<CommandDisposition>,
+    ) {
         let (outcome, settlements) = engine.handle_report(report, &[]);
         let reply = match outcome {
             crate::world_engine::WorldOutcome::Accepted(reply) => reply,
             other => panic!("expected accepted report, got {other:?}"),
         };
-        let result = settlements.into_iter().next().and_then(|s| s.result);
+        let result = settlements.into_iter().next().map(|s| s.disposition);
         (reply, result)
     }
 
@@ -675,7 +678,10 @@ pub(crate) mod tests {
         engine: &mut WorldEngine,
         seq: u64,
         command: WorldCommand,
-    ) -> (crate::world_report::WorldReplyV4, Option<CommandResult>) {
+    ) -> (
+        crate::world_report::WorldReplyV4,
+        Option<CommandDisposition>,
+    ) {
         accepted_v4_with_result(
             engine,
             &report_v4(
@@ -706,9 +712,14 @@ pub(crate) mod tests {
                 direction: crate::directional::Direction::Right,
             },
         );
-        assert_eq!(outcome_str(&result), Some("focus-float-applied"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-applied")
+        );
         let target = match &result {
-            Some(CommandResult::Directional { target, .. }) => target.clone(),
+            Some(CommandDisposition::Executed(Some(CommandResult::Directional {
+                target, ..
+            }))) => target.clone(),
             other => panic!("directional result, got {other:?}"),
         };
         assert_eq!(target, Some(WindowId("win-target".to_owned())));
@@ -742,7 +753,10 @@ pub(crate) mod tests {
                 direction: crate::directional::Direction::Left,
             },
         );
-        assert_eq!(outcome_str(&result), Some("focus-float-retained"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-retained")
+        );
         // Right half-snap authorizes the bounded half in work-area
         // space; the adapter applies it exactly once.
         let (_reply, result) = directional(
@@ -757,7 +771,11 @@ pub(crate) mod tests {
             },
         );
         let half = match &result {
-            Some(CommandResult::Directional { outcome, rect, .. }) => {
+            Some(CommandDisposition::Executed(Some(CommandResult::Directional {
+                outcome,
+                rect,
+                ..
+            }))) => {
                 assert_eq!(outcome.as_str(), "move-float-applied");
                 rect.expect("authorized half")
             }
@@ -832,7 +850,10 @@ pub(crate) mod tests {
                 direction: crate::directional::Direction::Right,
             },
         );
-        assert_eq!(outcome_str(&result), Some("focus-refused-floating"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-refused-floating")
+        );
         let (_reply, result) = report2(
             3,
             WorldCommand::MoveDirectional {
@@ -841,7 +862,10 @@ pub(crate) mod tests {
                 same_axis: crate::directional::SameAxisMove::default(),
             },
         );
-        assert_eq!(outcome_str(&result), Some("move-refused-floating"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("move-refused-floating")
+        );
         // Fullscreen refuses the move but leaves focus to the float
         // lattice: from the rightmost float there is no target, so
         // focus retains instead of refusing.
@@ -853,7 +877,10 @@ pub(crate) mod tests {
                 same_axis: crate::directional::SameAxisMove::default(),
             },
         );
-        assert_eq!(outcome_str(&result), Some("move-refused-fullscreen"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("move-refused-fullscreen")
+        );
         let (_reply, result) = report2(
             5,
             WorldCommand::FocusDirectional {
@@ -863,7 +890,10 @@ pub(crate) mod tests {
                 direction: crate::directional::Direction::Right,
             },
         );
-        assert_eq!(outcome_str(&result), Some("focus-float-retained"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-retained")
+        );
     }
 
     #[test]
@@ -967,9 +997,14 @@ pub(crate) mod tests {
                 }),
             ),
         );
-        assert_eq!(outcome_str(&result), Some("move-float-applied"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("move-float-applied")
+        );
         let half = match &result {
-            Some(CommandResult::Directional { rect, .. }) => *rect,
+            Some(CommandDisposition::Executed(Some(CommandResult::Directional {
+                rect, ..
+            }))) => *rect,
             other => panic!("directional result, got {other:?}"),
         };
         assert_eq!(half, Some(rect(404, 8, 388, 544)));
@@ -1079,12 +1114,14 @@ pub(crate) mod tests {
             ),
         );
         assert_eq!(
-            outcome_str(&result),
+            outcome_str(result.as_ref().expect("directional disposition")),
             Some("focus-float-applied"),
             "sticky routes in displayed {spare}, not home {head}"
         );
         let target = match &result {
-            Some(CommandResult::Directional { target, .. }) => target.clone(),
+            Some(CommandDisposition::Executed(Some(CommandResult::Directional {
+                target, ..
+            }))) => target.clone(),
             other => panic!("directional result, got {other:?}"),
         };
         assert_eq!(target, Some(WindowId("win-new".to_owned())));
@@ -1138,7 +1175,7 @@ pub(crate) mod tests {
         // Tiled success carries no result: the transfer plus the single
         // follow-focus effect ARE the outcome.
         assert!(
-            result.is_none(),
+            matches!(result, Some(CommandDisposition::Executed(None))),
             "tiled success carries no result, got {:?}",
             result
         );
@@ -1210,7 +1247,10 @@ pub(crate) mod tests {
                 }),
             ),
         );
-        assert_eq!(outcome_str(&result), Some("focus-float-retained"));
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-retained")
+        );
         // Unknown windows refuse stale with the preserved cause and no
         // mutation: no continuation on stale lifetime evidence, one shared
         // vocabulary instead of a bare rejection.
@@ -1238,12 +1278,18 @@ pub(crate) mod tests {
             ),
         );
         assert!(reply.focus_request.is_none());
-        assert_eq!(outcome_str(&result), Some("focus-float-refused-stale"));
         assert_eq!(
-            result.as_ref().and_then(|result| match result {
-                CommandResult::Directional { cause, .. } => cause.clone(),
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-refused-stale")
+        );
+        assert_eq!(
+            match &result {
+                Some(CommandDisposition::Executed(Some(CommandResult::Directional {
+                    cause,
+                    ..
+                }))) => cause.clone(),
                 _ => None,
-            }),
+            },
             Some("unknown-window".to_owned())
         );
     }

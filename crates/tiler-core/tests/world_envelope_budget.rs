@@ -159,34 +159,14 @@ fn eval_report(
     report: &WorldReportV4,
 ) -> (
     tiler_core::world_engine::WorldOutcome,
-    Vec<tiler_core::world_report::BatchSettlement>,
+    Vec<tiler_core::world_report::BatchDisposition>,
 ) {
     let run = engine
         .handle_report_with_gate_and_prepare(report, &[], &TestGate, |_| {
             Ok::<(), std::convert::Infallible>(())
         })
         .unwrap_or_else(|e| match e {});
-    let settlements = run
-        .dispositions
-        .into_iter()
-        .filter_map(|d| match d.disposition {
-            tiler_core::world_report::CommandDisposition::Executed(result) => {
-                Some(tiler_core::world_report::BatchSettlement { seq: d.seq, result })
-            }
-            tiler_core::world_report::CommandDisposition::Refused(result) => {
-                Some(tiler_core::world_report::BatchSettlement {
-                    seq: d.seq,
-                    result: Some(tiler_core::world_report::CommandResult::Rejected {
-                        kind: result,
-                    }),
-                })
-            }
-            tiler_core::world_report::CommandDisposition::AlreadyConsumed
-            | tiler_core::world_report::CommandDisposition::NotRun
-            | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
-        })
-        .collect();
-    (run.outcome, settlements)
+    (run.outcome, run.dispositions)
 }
 
 fn accepted(
@@ -383,10 +363,10 @@ fn late_command_refusal_rolls_back_without_mutation() {
         ),
     ) {
         (tiler_core::world_engine::WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(tiler_core::world_report::CommandResult::Rejected {
-                kind: tiler_core::world_report::CommandRejectKind::SendTargetUnknown
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(tiler_core::world_report::CommandDisposition::Refused(
+                tiler_core::world_report::CommandRejectKind::SendTargetUnknown
+            )),
             "unknown workspace refuses with a typed result"
         ),
         (other, _) => panic!("unknown workspace must refuse, got {other:?}"),

@@ -390,7 +390,7 @@ fn accepted_with_settlements(
     report: &WorldReportV4,
 ) -> (
     crate::world_report::WorldReplyV4,
-    Vec<crate::world_report::BatchSettlement>,
+    Vec<crate::world_report::BatchDisposition>,
 ) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -2274,10 +2274,10 @@ fn directional_fences_carry_distinct_fixed_reasons() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "eastmost right must refuse no-target"
             );
         }
@@ -2300,10 +2300,10 @@ fn directional_fences_carry_distinct_fixed_reasons() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "incomplete inventory must refuse"
             );
         }
@@ -2330,10 +2330,10 @@ fn directional_fences_carry_distinct_fixed_reasons() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "ghost source must refuse"
             );
         }
@@ -2359,10 +2359,10 @@ fn directional_fences_carry_distinct_fixed_reasons() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "unreadable source must refuse"
             );
         }
@@ -2392,10 +2392,10 @@ fn directional_fences_carry_distinct_fixed_reasons() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "incomplete target must refuse"
             );
         }
@@ -2419,10 +2419,10 @@ fn directional_fences_carry_distinct_fixed_reasons() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "unreadable topology must refuse"
             );
         }
@@ -2475,14 +2475,13 @@ fn directional_fences_carry_distinct_fixed_reasons() {
     match flight_engine.handle_report(&again, &[]) {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
-            let source = settlements[0]
-                .result
-                .clone()
-                .and_then(|result| match result {
-                    crate::world_report::CommandResult::Migration { source, .. } => Some(source),
-                    _ => None,
-                })
-                .expect("migration provenance");
+            let source = match &settlements[0].disposition {
+                crate::world_report::CommandDisposition::Executed(Some(
+                    crate::world_report::CommandResult::Migration { source, .. },
+                )) => Some(source.clone()),
+                _ => None,
+            }
+            .expect("migration provenance");
             assert_eq!(source.output.0, "out-a", "resolves the live source");
         }
         (other, _) => panic!("second migrate after commit must apply current view, got {other:?}"),
@@ -3252,10 +3251,10 @@ fn migrate_directional_resolves_action_context_without_adapter_preselect() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "stale cache must refuse the source"
             );
         }
@@ -3288,10 +3287,10 @@ fn migrate_directional_resolves_action_context_without_adapter_preselect() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "empty registry must refuse the source"
             );
         }
@@ -3325,10 +3324,10 @@ fn migrate_directional_freezes_source_view_pre_observation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "unbootstrapped migration must refuse"
             );
         }
@@ -3438,10 +3437,10 @@ fn migrate_directional_ignores_same_report_view_creation() {
         (WorldOutcome::Accepted(_), settlements) => {
             assert_eq!(settlements.len(), 1);
             assert_eq!(
-                settlements[0].result,
-                Some(CommandResult::Rejected {
-                    kind: CommandRejectKind::MigrationRefused
-                }),
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::MigrationRefused
+                ),
                 "hotplug source must refuse without a pre-observation view"
             );
         }
@@ -3502,8 +3501,11 @@ fn migrate_directional_ignores_same_report_view_creation() {
     // membership to await, so the issuing reply carries no Migration
     // transfer.
     assert_eq!(settlements.len(), 1);
-    let target = match &settlements[0].result {
-        Some(CommandResult::Migration { target, .. }) => target.clone(),
+    let target = match &settlements[0].disposition {
+        crate::world_report::CommandDisposition::Executed(Some(CommandResult::Migration {
+            target,
+            ..
+        })) => target.clone(),
         other => panic!("migration applies once the view is retained: {:?}", other),
     };
     assert_eq!(target.output.0, "out-a");

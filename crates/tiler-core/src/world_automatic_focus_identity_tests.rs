@@ -1174,10 +1174,10 @@ fn rejected_command_keeps_admission_mapping_envelope_rejection_adopts_nothing() 
         other => panic!("expected accepted refused, got {other:?}"),
     };
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(crate::world_report::CommandResult::Rejected {
-            kind: crate::world_report::CommandRejectKind::FocusUnknown
-        })
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(crate::world_report::CommandDisposition::Refused(
+            crate::world_report::CommandRejectKind::FocusUnknown
+        ))
     );
     let admission = reply
         .focus_request

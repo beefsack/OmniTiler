@@ -26,9 +26,9 @@ New keys versus frozen `../stage5-v4` (all producer-genuine, never patched):
   The recorder retains each genuine request nonce.
 - Every capture reply carries the required nullable `focusRequest` lane
   (`null` here: no close intent rides these chains) and the required nullable
-  `dragPreview` lane, and omits `result` (command outcomes ride issuing
-  `Vec<BatchSettlement>` and requester-only `TakeCommandResult`). In `full`,
-  `reply-preview-0.json` carries a non-null live `dragPreview` (`id: "1"`,
+  `dragPreview` lane, and omits `result` (command outcomes ride the issuing
+  `TransitionResult.dispositions` and requester-only `TakeCommandResult`).
+  In `full`, `reply-preview-0.json` carries a non-null live `dragPreview` (`id: "1"`,
   `win: "win-b"`, with `frame_auth: "hold"` and `frame_hold: "gesture-barrier"`
   on `win-a`/`win-b`), and `reply-cover2-0.json` retains that same non-null
   `dragPreview` (`frame_auth: "controlled"`, `frame_hold: ""`); the

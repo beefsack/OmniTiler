@@ -9,8 +9,8 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, PresentationIngressV4, PresentationRowV4, ScopeAuthority,
-    ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    CommandRejectKind, PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -171,7 +171,7 @@ fn accepted_with_settlements(
     report: &WorldReportV4,
 ) -> (
     crate::world_report::WorldReplyV4,
-    Vec<crate::world_report::BatchSettlement>,
+    Vec<crate::world_report::BatchDisposition>,
 ) {
     match engine.handle_report(report, &[]) {
         (WorldOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -1183,10 +1183,10 @@ fn dialog_hints_null_stays_float_member_without_frame_write() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "hints-null toggle must refuse"
         ),
         other => panic!("hints-null toggle must refuse, got {other:?}"),
@@ -1286,9 +1286,11 @@ fn hints_null_float_move_refuses_without_side_effects() {
             }),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => assert_eq!(
-            *outcome,
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => assert_eq!(
+            outcome,
             DirectionalOutcome::MoveFloatRefusedConstraints,
             "unreadable hints refuse: {reply:?}"
         ),
@@ -1358,9 +1360,11 @@ fn hints_null_float_move_refuses_without_side_effects() {
             }),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => assert_eq!(
-            *outcome,
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => assert_eq!(
+            outcome,
             DirectionalOutcome::MoveFloatRefusedConstraints,
             "maximized unreadable refuses, never NeedClear: {reply:?}"
         ),
@@ -1402,9 +1406,11 @@ fn hints_null_float_move_refuses_without_side_effects() {
             }),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => assert_eq!(
-            *outcome,
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => assert_eq!(
+            outcome,
             DirectionalOutcome::MoveFloatApplied,
             "readable recovery: {reply:?}"
         ),
@@ -1458,9 +1464,11 @@ fn hints_null_float_move_refuses_without_side_effects() {
             }),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => assert_eq!(
-            *outcome,
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => assert_eq!(
+            outcome,
             DirectionalOutcome::MoveFloatRefusedConstraints,
             "constraining hints refuse: {reply:?}"
         ),
@@ -1738,9 +1746,11 @@ fn retained_float_tokens_withheld_while_hints_unreadable() {
             }),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => {
-            assert_eq!(*outcome, DirectionalOutcome::MoveFloatApplied, "{reply:?}")
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => {
+            assert_eq!(outcome, DirectionalOutcome::MoveFloatApplied, "{reply:?}")
         }
         other => panic!("expected applied, got {other:?}"),
     }
@@ -1872,9 +1882,11 @@ fn retained_float_tokens_withheld_while_hints_unreadable() {
             }),
         ),
     );
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(CommandResult::Directional { outcome, .. }) => {
-            assert_eq!(outcome, &DirectionalOutcome::NeedClear, "{reply:?}")
+    match settlements.first().map(|s| &s.disposition) {
+        Some(&crate::world_report::CommandDisposition::Executed(Some(
+            CommandResult::Directional { outcome, .. },
+        ))) => {
+            assert_eq!(outcome, DirectionalOutcome::NeedClear, "{reply:?}")
         }
         other => panic!("expected NeedClear, got {other:?}"),
     }

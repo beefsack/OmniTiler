@@ -191,34 +191,14 @@ fn eval_report(
     report: &WorldReportV4,
 ) -> (
     tiler_core::world_engine::WorldOutcome,
-    Vec<tiler_core::world_report::BatchSettlement>,
+    Vec<tiler_core::world_report::BatchDisposition>,
 ) {
     let run = engine
         .handle_report_with_gate_and_prepare(report, &[], &TestGate, |_| {
             Ok::<(), std::convert::Infallible>(())
         })
         .unwrap_or_else(|e| match e {});
-    let settlements = run
-        .dispositions
-        .into_iter()
-        .filter_map(|d| match d.disposition {
-            tiler_core::world_report::CommandDisposition::Executed(result) => {
-                Some(tiler_core::world_report::BatchSettlement { seq: d.seq, result })
-            }
-            tiler_core::world_report::CommandDisposition::Refused(result) => {
-                Some(tiler_core::world_report::BatchSettlement {
-                    seq: d.seq,
-                    result: Some(tiler_core::world_report::CommandResult::Rejected {
-                        kind: result,
-                    }),
-                })
-            }
-            tiler_core::world_report::CommandDisposition::AlreadyConsumed
-            | tiler_core::world_report::CommandDisposition::NotRun
-            | tiler_core::world_report::CommandDisposition::RedundantDetached(_) => None,
-        })
-        .collect();
-    (run.outcome, settlements)
+    (run.outcome, run.dispositions)
 }
 
 fn accepted(
@@ -839,8 +819,8 @@ fn known_raw_current_vetoes_despite_command_moved_view() {
     // current wins: the desired view stays on d2.
     assert!(
         matches!(
-            settlements.first().and_then(|s| s.result.as_ref()),
-            Some(tiler_core::world_report::CommandResult::Rejected { .. })
+            settlements.first().map(|s| &s.disposition),
+            Some(&tiler_core::world_report::CommandDisposition::Refused(_))
         ),
         "retiring target rejected: {settlements:?}"
     );

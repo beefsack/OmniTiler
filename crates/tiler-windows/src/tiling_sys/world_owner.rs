@@ -342,10 +342,11 @@ impl WorldOwner {
     }
 
     /// Correlated result of the most recent delivered report command: the
-    /// sequencer-owned settlement row for that command sequence. `None`
+    /// sequencer's typed disposition for that command sequence, normalized
+    /// at the sequencer boundary (admission refusal as `Rejected`). `None`
     /// when no command executed (observation tick, duplicate,
     /// already-consumed, or rejected).
-    pub(super) fn last_command_result(&self) -> Option<&tiler_core::world_report::CommandResult> {
+    pub(super) fn last_command_result(&self) -> Option<tiler_core::world_report::CommandResult> {
         self.seq.last_command_result()
     }
 

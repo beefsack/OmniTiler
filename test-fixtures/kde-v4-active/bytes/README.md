@@ -17,7 +17,8 @@ Boundary vs the preserved historical `test-fixtures/kde-v4/bytes` family:
 - `reply-observe.json` carries the required nullable `focusRequest` lane
   (`kwin/src/world-report.ts`) and required nullable `dragPreview` lane (`null`
   on this non-gesture path), with no `result` field (command outcomes ride
-  issuing `Vec<BatchSettlement>` and requester-only `TakeCommandResult`).
+  the issuing `TransitionResult.dispositions` and requester-only
+  `TakeCommandResult`).
 - Bound replies carry required nullable `gestureSettledAssoc`; the byte
   fixture's non-gesture path truthfully emits null.
 

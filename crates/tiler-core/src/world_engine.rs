@@ -995,18 +995,18 @@ impl WorldEngine {
     /// `(command sequence, command)` pairs, and the admitted boundary owns
     /// admission (bound owner plus request correlation) before delegating to
     /// the internal v4 run. An empty `queued` preserves the existing inline
-    /// report-command semantics. Returns the single admission outcome plus
-    /// one per-command settlement index-aligned with `queued`. Any refusal
-    /// adopts nothing, settles nothing, and returns empty settlements so the
-    /// caller reparks the whole batch. Missing bound owner refuses as
-    /// owner-invalid; an invalid request correlation refuses as
-    /// correlation-invalid.
+    /// report-command semantics. Returns the admission outcome and ordered
+    /// dispositions (inline command first, then `queued`). A whole-transition
+    /// refusal adopts nothing: a validated batch returns `NotRun` entries,
+    /// while refusal before batch validation returns no dispositions.
+    /// Missing bound owner refuses as owner-invalid; an invalid request
+    /// correlation refuses as correlation-invalid.
     #[cfg(any(test, feature = "structural-bench"))]
     pub fn handle_report(
         &mut self,
         report: &WorldReportV4,
         queued: &[(u64, WorldCommand)],
-    ) -> (V4RunOutcome, Vec<crate::world_report::BatchSettlement>) {
+    ) -> (V4RunOutcome, Vec<crate::world_report::BatchDisposition>) {
         self.handle_report_with_prepare(report, queued, |_| Ok::<(), std::convert::Infallible>(()))
             .unwrap_or_else(|e| match e {})
     }
@@ -1022,7 +1022,7 @@ impl WorldEngine {
         report: &WorldReportV4,
         queued: &[(u64, WorldCommand)],
         diagnostics: &mut dyn DiagnosticSink,
-    ) -> (V4RunOutcome, Vec<crate::world_report::BatchSettlement>) {
+    ) -> (V4RunOutcome, Vec<crate::world_report::BatchDisposition>) {
         let result = self
             .handle_report_with_gate_and_prepare_with_diagnostics(
                 report,
@@ -1032,10 +1032,7 @@ impl WorldEngine {
                 |_| Ok::<(), std::convert::Infallible>(()),
             )
             .unwrap_or_else(|e| match e {});
-        (
-            result.outcome,
-            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
-        )
+        (result.outcome, result.dispositions)
     }
 
     /// Same as [`WorldEngine::handle_report`], except `prepare` runs once on
@@ -1047,17 +1044,14 @@ impl WorldEngine {
         report: &WorldReportV4,
         queued: &[(u64, WorldCommand)],
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
-    ) -> Result<(V4RunOutcome, Vec<crate::world_report::BatchSettlement>), E> {
+    ) -> Result<(V4RunOutcome, Vec<crate::world_report::BatchDisposition>), E> {
         let result = self.handle_report_with_gate_and_prepare(
             report,
             queued,
             &crate::world_admit_v4::StructuralCoreAdmissionGate,
             prepare,
         )?;
-        Ok((
-            result.outcome,
-            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
-        ))
+        Ok((result.outcome, result.dispositions))
     }
 
     /// Prepared report transition without typed native roster feedback.
@@ -1259,7 +1253,7 @@ impl WorldEngine {
         queued: &[(u64, WorldCommand)],
     ) -> (
         V4RunOutcome,
-        Vec<crate::world_report::BatchSettlement>,
+        Vec<crate::world_report::BatchDisposition>,
         TransactionScratch,
     ) {
         let mut scratch = TransactionScratch::default();
@@ -1274,11 +1268,7 @@ impl WorldEngine {
                 None,
             )
             .unwrap_or_else(|e| match e {});
-        (
-            result.outcome,
-            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
-            scratch,
-        )
+        (result.outcome, result.dispositions, scratch)
     }
 
     /// Like [`WorldEngine::handle_report_with_scratch`], carrying
@@ -1290,7 +1280,7 @@ impl WorldEngine {
         diagnostics: &mut dyn DiagnosticSink,
     ) -> (
         V4RunOutcome,
-        Vec<crate::world_report::BatchSettlement>,
+        Vec<crate::world_report::BatchDisposition>,
         TransactionScratch,
     ) {
         let mut scratch = TransactionScratch::default();
@@ -1305,11 +1295,7 @@ impl WorldEngine {
                 Some(diagnostics),
             )
             .unwrap_or_else(|e| match e {});
-        (
-            result.outcome,
-            crate::world_admit_v4::dispositions_to_legacy_settlements(&result.dispositions, queued),
-            scratch,
-        )
+        (result.outcome, result.dispositions, scratch)
     }
 
     pub(crate) fn has_last_v4(&self) -> bool {

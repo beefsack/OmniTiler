@@ -16,7 +16,7 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{RetainedFloat, RetainedTransfer, WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, FrameSetter, HoldReason, ScopeAuthority, ScreenReport,
+    CommandDisposition, CommandRejectKind, FrameSetter, HoldReason, ScopeAuthority, ScreenReport,
     StateAttempt, StateProperty, TransferKind, TransferTarget, WindowFact, WorldCommand,
     WorldReportV4,
 };
@@ -2419,10 +2419,10 @@ fn toggle_float_on_maximized_birth_refuses_without_clear() {
         &[],
     ) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(CommandResult::Rejected {
-                kind: CommandRejectKind::OperationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(CommandDisposition::Refused(
+                CommandRejectKind::OperationRefused
+            )),
             "expected ToggleFloat refusal"
         ),
         (other, _) => panic!("expected ToggleFloat refusal, got {other:?}"),

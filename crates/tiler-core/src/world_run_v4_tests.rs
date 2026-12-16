@@ -11,12 +11,12 @@ use crate::ids::{CorrelationId, OwnerId};
 use crate::intent_data::{IntentData, encode_intent_data};
 use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_report::{
-    AttemptOutcome, AuthorityScope, BatchSettlement, CommandRejectKind, CommandResult,
-    FrameAttempt, FrameSetter, HeldPresentationRow, HeldWindowRow, IntentRecord, NativeObservation,
-    NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4, PresentationPagerFrameV4,
-    PresentationRowV4, RenderTarget, RendererInput, RowDiagnosticKind, ScopeAuthority,
-    ScreenReport, SendSource, StateAttempt, StateProperty, WORLD_CONTRACT_VERSION, WindowFact,
-    WorldCommand, WorldReportV4,
+    AttemptOutcome, AuthorityScope, BatchDisposition, CommandDisposition, CommandRejectKind,
+    CommandResult, FrameAttempt, FrameSetter, HeldPresentationRow, HeldWindowRow, IntentRecord,
+    NativeObservation, NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4,
+    PresentationPagerFrameV4, PresentationRowV4, RenderTarget, RendererInput, RowDiagnosticKind,
+    ScopeAuthority, ScreenReport, SendSource, StateAttempt, StateProperty, WORLD_CONTRACT_VERSION,
+    WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, float_fact, screen};
@@ -198,7 +198,7 @@ fn run_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
     consumed: bool,
-) -> (V4RunOutcome, Vec<BatchSettlement>) {
+) -> (V4RunOutcome, Vec<BatchDisposition>) {
     let issuing = engine
         .state_revision()
         .checked_add(1)
@@ -214,10 +214,7 @@ fn run_with_settlements(
             None,
         )
     });
-    (
-        outcome,
-        crate::world_admit_v4::dispositions_to_legacy_settlements(&dispositions, &[]),
-    )
+    (outcome, dispositions)
 }
 
 fn accepted_reply(report_seq: u64, outcome: V4RunOutcome) -> crate::world_report::WorldReplyV4 {
@@ -443,7 +440,10 @@ fn composed_sticky_clear_restages_and_keeps_tile_save() {
     );
     assert_eq!(set_on_settlements.len(), 1);
     assert!(
-        set_on_settlements[0].result.is_none(),
+        matches!(
+            set_on_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "set-on executes: {:?}",
         set_on_settlements
     );
@@ -474,8 +474,11 @@ fn composed_sticky_clear_restages_and_keeps_tile_save() {
     );
     assert!(
         matches!(
-            cleared_settlements.first().and_then(|s| s.result.as_ref()),
-            Some(CommandResult::Float { rect: None, .. })
+            cleared_settlements.first().map(|s| &s.disposition),
+            Some(&CommandDisposition::Executed(Some(CommandResult::Float {
+                rect: None,
+                ..
+            })))
         ),
         "toggle-float clear mints the tile result: {:?}",
         cleared_settlements
@@ -538,7 +541,10 @@ fn ordinary_focus_command_dispatches_effect() {
     );
     assert_eq!(request.cmd_seq, Some(1));
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        CommandDisposition::Executed(None)
+    ));
     assert_eq!(engine.world.command_highwater, Some(1));
 }
 
@@ -567,7 +573,14 @@ fn consumed_command_reconciles_without_reexecution() {
     match outcome {
         V4RunOutcome::CommandConsumed(reply) => {
             assert!(reply.command_consumed);
-            assert!(settlements.is_empty());
+            assert_eq!(
+                settlements,
+                vec![BatchDisposition {
+                    seq: 1,
+                    disposition: CommandDisposition::AlreadyConsumed,
+                }],
+                "consumed rerun settles AlreadyConsumed"
+            );
         }
         other => panic!("expected consumed v4 run, got {other:?}"),
     }
@@ -773,7 +786,10 @@ fn refused_command_preserves_observation_without_command_mutation() {
     );
     assert_eq!(sent_settlements.len(), 1);
     assert!(
-        sent_settlements[0].result.is_none(),
+        matches!(
+            sent_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "occupying send executes, got {:?}",
         sent_settlements
     );
@@ -822,10 +838,8 @@ fn refused_command_preserves_observation_without_command_mutation() {
     let (reply_outcome, reply_settlements) = run_with_settlements(&mut engine, &refused, false);
     let reply = accepted_reply(4, reply_outcome);
     assert_eq!(
-        reply_settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::SendRefused
-        }),
+        reply_settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(CommandRejectKind::SendRefused)),
         "sticky send refuses"
     );
     assert_eq!(engine.world.command_highwater, Some(3));
@@ -932,10 +946,10 @@ fn frozen_migration_source_refuses_without_fallback() {
     );
     let _reply = accepted_reply(2, outcome);
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::MigrationRefused
-        })
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::MigrationRefused
+        ))
     );
     assert_eq!(engine.world.command_highwater, Some(1));
 }
@@ -991,10 +1005,10 @@ fn frozen_new_view_refuses_despite_same_report_creation() {
     let (hotplug_outcome, hotplug_settlements) = run_with_settlements(&mut engine, &hotplug, false);
     let _reply = accepted_reply(2, hotplug_outcome);
     assert_eq!(
-        hotplug_settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::MigrationRefused
-        }),
+        hotplug_settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::MigrationRefused
+        )),
         "same-report view cannot authorize the frozen intent"
     );
     assert_eq!(engine.world.command_highwater, Some(1));
@@ -1044,10 +1058,8 @@ fn renderer_valid_target_proceeds_to_normal_command_gates() {
     );
     let _reply = accepted_reply(2, outcome);
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::FocusUnknown
-        }),
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(CommandRejectKind::FocusUnknown)),
         "valid renderer targets keep normal command gates"
     );
 }
@@ -1094,10 +1106,10 @@ fn renderer_unissued_revision_refuses_command() {
     let reply = accepted_reply(2, outcome);
     assert!(reply.focus_request.is_none());
     assert_eq!(
-        settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::StaleRenderTarget
-        })
+        settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::StaleRenderTarget
+        ))
     );
     assert_eq!(engine.world.command_highwater, Some(1));
     assert_eq!(
@@ -1157,7 +1169,10 @@ fn renderer_older_unchanged_target_executes_after_intervening_observation() {
     );
     let reply = accepted_reply(3, reply_outcome);
     assert_eq!(reply_settlements.len(), 1);
-    assert!(reply_settlements[0].result.is_none());
+    assert!(matches!(
+        reply_settlements[0].disposition,
+        CommandDisposition::Executed(None)
+    ));
     let request = reply
         .focus_request
         .as_ref()
@@ -1220,7 +1235,10 @@ fn renderer_target_rehomed_during_genuine_run_refuses_as_stale() {
     let _moved = accepted_reply(2, moved_outcome);
     assert_eq!(moved_settlements.len(), 1);
     assert!(
-        moved_settlements[0].result.is_none(),
+        matches!(
+            moved_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "old target is still valid pre-move, got {:?}",
         moved_settlements
     );
@@ -1248,10 +1266,10 @@ fn renderer_target_rehomed_during_genuine_run_refuses_as_stale() {
     );
     let reply = accepted_reply(3, reply_outcome);
     assert_eq!(
-        reply_settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::StaleRenderTarget
-        })
+        reply_settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::StaleRenderTarget
+        ))
     );
     assert_eq!(engine.world.command_highwater, Some(2));
     assert!(!reply.windows.is_empty(), "refusal still publishes rows");
@@ -1305,7 +1323,10 @@ fn renderer_equal_revision_with_exact_row_executes() {
     );
     let reply = accepted_reply(2, outcome);
     assert_eq!(settlements.len(), 1);
-    assert!(settlements[0].result.is_none());
+    assert!(matches!(
+        settlements[0].disposition,
+        CommandDisposition::Executed(None)
+    ));
     let request = reply
         .focus_request
         .as_ref()
@@ -1681,7 +1702,10 @@ fn creation_exhaustion_propagates_as_envelope_refusal() {
     );
     assert_eq!(occupy_settlements.len(), 1);
     assert!(
-        occupy_settlements[0].result.is_none(),
+        matches!(
+            occupy_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "occupying send executes, got {:?}",
         occupy_settlements
     );
@@ -1776,10 +1800,10 @@ fn migration_unknown_minimized_refuses_before_engine_commit() {
     let (reply_outcome, reply_settlements) = run_with_settlements(&mut engine, &refused, false);
     let reply = accepted_reply(2, reply_outcome);
     assert_eq!(
-        reply_settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::MigrationRefused
-        }),
+        reply_settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::MigrationRefused
+        )),
         "unknown minimized sticky refuses migration"
     );
     assert_eq!(engine.world.command_highwater, Some(1));
@@ -2011,7 +2035,10 @@ fn retained_all_desktop_core_sticky_on_off_roundtrip() {
     let on_reply = accepted_reply(2, on_outcome);
     assert_eq!(on_settlements.len(), 1);
     assert!(
-        on_settlements[0].result.is_none(),
+        matches!(
+            on_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "sticky-on executes: {:?}",
         on_settlements
     );
@@ -2093,7 +2120,10 @@ fn retained_all_desktop_core_sticky_on_off_roundtrip() {
     let off_reply = accepted_reply(4, off_outcome);
     assert_eq!(off_settlements.len(), 1);
     assert!(
-        off_settlements[0].result.is_none(),
+        matches!(
+            off_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "sticky-off executes, not scope-held: {:?}",
         off_settlements
     );
@@ -2361,7 +2391,10 @@ fn retained_all_desktop_native_sticky_off_no_prior_on() {
     let off_reply = accepted_reply(3, off_outcome);
     assert_eq!(off_settlements.len(), 1);
     assert!(
-        off_settlements[0].result.is_none(),
+        matches!(
+            off_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "native sticky-off executes, not scope-held: {:?}",
         off_settlements
     );
@@ -2491,7 +2524,7 @@ fn retained_all_desktop_unknown_sticky_missing_membership_still_fenced() {
 }
 
 #[test]
-fn q1b_queued_and_inline_handle_report_emit_batch_settlements_and_non_issuing_stay_empty() {
+fn q1b_inline_and_queued_commands_report_execution_and_replay_dispositions() {
     let mut engine = engine();
     let bootstrap = report(
         1,
@@ -2537,30 +2570,43 @@ fn q1b_queued_and_inline_handle_report_emit_batch_settlements_and_non_issuing_st
     assert_eq!(issuing_settlements.len(), 2);
     assert_eq!(issuing_settlements[0].seq, 1);
     assert!(
-        issuing_settlements[0].result.is_none(),
+        matches!(
+            issuing_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "inline SetSticky settles with None outcome: {:?}",
         issuing_settlements[0]
     );
     assert_eq!(issuing_settlements[1].seq, 2);
     assert!(
         matches!(
-            issuing_settlements[1].result,
-            Some(CommandResult::Float { .. })
+            issuing_settlements[1].disposition,
+            CommandDisposition::Executed(Some(CommandResult::Float { .. }))
         ),
         "queued ToggleFloat settles with Float outcome: {:?}",
         issuing_settlements[1]
     );
 
-    // Exact Duplicate (same observation_seq + request_id) does not rerun and
-    // returns empty settlements.
+    // Exact replay (same observation sequence and request ID) marks both
+    // supplied commands NotRun without executing them again.
     let (dup_outcome, dup_settlements) = engine.handle_report(&issuing_report, &queued);
     assert!(matches!(dup_outcome, V4RunOutcome::Duplicate(_)));
-    assert!(
-        dup_settlements.is_empty(),
-        "Duplicate must not rerun or reissue settlements: {dup_settlements:?}"
+    assert_eq!(
+        dup_settlements,
+        vec![
+            BatchDisposition {
+                seq: 1,
+                disposition: CommandDisposition::NotRun,
+            },
+            BatchDisposition {
+                seq: 2,
+                disposition: CommandDisposition::NotRun,
+            },
+        ],
+        "duplicate must mark both commands NotRun"
     );
 
-    // Later commandless handle_report returns empty settlements.
+    // A later commandless report returns no dispositions.
     let commandless = report(
         3,
         facts_pair(),
@@ -2578,8 +2624,8 @@ fn q1b_queued_and_inline_handle_report_emit_batch_settlements_and_non_issuing_st
         "commandless handle_report returns empty Vec: {quiet_settlements:?}"
     );
 
-    // CommandConsumed (newer observation_seq reusing consumed command_seq)
-    // does not rerun and returns empty settlements.
+    // A newer report reusing a consumed command sequence marks it
+    // AlreadyConsumed without re-executing it.
     let consumed_report = report(
         4,
         facts_pair(),
@@ -2597,9 +2643,13 @@ fn q1b_queued_and_inline_handle_report_emit_batch_settlements_and_non_issuing_st
     );
     let (consumed_outcome, consumed_settlements) = engine.handle_report(&consumed_report, &[]);
     assert!(matches!(consumed_outcome, V4RunOutcome::CommandConsumed(_)));
-    assert!(
-        consumed_settlements.is_empty(),
-        "CommandConsumed must not rerun or reissue settlements: {consumed_settlements:?}"
+    assert_eq!(
+        consumed_settlements,
+        vec![BatchDisposition {
+            seq: 2,
+            disposition: CommandDisposition::AlreadyConsumed,
+        }],
+        "fresh observation must mark the reused sequence AlreadyConsumed"
     );
 }
 

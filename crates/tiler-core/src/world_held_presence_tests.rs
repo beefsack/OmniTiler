@@ -779,12 +779,14 @@ fn excluded_fixed_tile_override_restores_after_safety_gap() {
     let WorldOutcome::Accepted(untiled) = untiled_outcome else {
         panic!("expected accepted, got {untiled_outcome:?}");
     };
-    match untiled_settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(crate::world_report::CommandResult::Float {
-            window,
-            rect,
-            no_space,
-        }) => {
+    match untiled_settlements.first().map(|s| &s.disposition) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float {
+                window,
+                rect,
+                no_space,
+            },
+        ))) => {
             assert_eq!(window.0, "wf");
             assert_eq!(*rect, None);
             assert!(!*no_space);
@@ -1004,10 +1006,10 @@ fn unknown_sticky_migration_rejects_without_partial_move() {
     });
     match eng.handle_report(&report, &[]) {
         (WorldOutcome::Accepted(_), settlements) => assert_eq!(
-            settlements.first().and_then(|s| s.result.clone()),
-            Some(crate::world_report::CommandResult::Rejected {
-                kind: crate::world_report::CommandRejectKind::MigrationRefused
-            }),
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                crate::world_report::CommandRejectKind::MigrationRefused
+            )),
             "unknown sticky must refuse"
         ),
         other => panic!("unknown sticky must refuse, got {other:?}"),
@@ -1047,8 +1049,10 @@ fn unknown_sticky_migration_rejects_without_partial_move() {
     });
     match sticky_engine.handle_report(&report, &[]) {
         (WorldOutcome::Accepted(_), settlements) => {
-            match settlements.first().and_then(|s| s.result.as_ref()) {
-                Some(crate::world_report::CommandResult::Migration { members, .. }) => {
+            match settlements.first().map(|s| &s.disposition) {
+                Some(crate::world_report::CommandDisposition::Executed(Some(
+                    crate::world_report::CommandResult::Migration { members, .. },
+                ))) => {
                     assert!(members.is_empty(), "sticky stays: {members:?}");
                 }
                 other => panic!("expected migration result, got {other:?}"),

@@ -10,7 +10,8 @@
 use crate::directional::{OutputId, WindowId};
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandResult, ScopeAuthority, ScreenReport, WindowFact, WorldCommand, WorldReportV4,
+    CommandDisposition, CommandResult, ScopeAuthority, ScreenReport, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 use crate::world_v4_support_tests::{
     accepted, accepted_with_settlements, accepted_with_sink, desire, fact, float_fact, outcome_str,
@@ -148,7 +149,7 @@ fn commandless_clear_continuation_float() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert_eq!(retained_clears(&engine).len(), 1);
@@ -275,7 +276,7 @@ fn tiled_maximize_publishes_clear_before_attempt() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert_eq!(
@@ -330,7 +331,7 @@ fn commandless_clear_continuation_tiled() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert!(!retained_clears(&engine)[0].float_route);
@@ -747,7 +748,7 @@ fn clear_ambiguous_throw_holds_without_retry_then_fresh_intent_supersedes() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-float-applied"),
         "fresh intent works independently under its own op"
     );
@@ -1366,7 +1367,7 @@ fn clear_close_prunes_and_abandoned_binding_never_reapplies() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert_eq!(retained_clears(&engine).len(), 1);
@@ -1433,7 +1434,7 @@ fn clear_same_window_new_intent_supersedes_without_consuming() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert_eq!(retained_clears(&engine).len(), 1);
@@ -1893,7 +1894,7 @@ fn clear_same_report_refused_intent_still_supersedes() {
     let (reply, settlements) = accepted_with_settlements(&mut engine, &both);
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-refused-fullscreen"),
         "new refusal stays truthful"
     );
@@ -2253,7 +2254,7 @@ fn maximized_clear_continuation_binds_lifetime_domain_view_focus() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("focus-float-retained")
     );
     assert!(
@@ -2279,7 +2280,7 @@ fn maximized_clear_continuation_binds_lifetime_domain_view_focus() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert_eq!(retained_clears(&engine).len(), 1);
@@ -2332,15 +2333,16 @@ fn maximized_clear_continuation_binds_lifetime_domain_view_focus() {
         );
         assert!(reply.focus_request.is_none());
         assert_eq!(settlements.len(), 1);
-        assert_eq!(outcome_str(&settlements[0].result), Some(outcome));
+        assert_eq!(outcome_str(&settlements[0].disposition), Some(outcome));
         assert_eq!(
-            settlements[0]
-                .result
-                .as_ref()
-                .and_then(|result| match result {
-                    CommandResult::Directional { cause, .. } => cause.clone(),
-                    _ => None,
-                }),
+            match &settlements[0].disposition {
+                CommandDisposition::Executed(Some(CommandResult::Directional {
+                    cause, ..
+                })) => {
+                    cause.clone()
+                }
+                _ => None,
+            },
             Some("unknown-window".to_owned())
         );
     }
@@ -2396,7 +2398,7 @@ fn sticky_maximize_publishes_clear_before_attempt() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert_eq!(
@@ -2450,7 +2452,7 @@ fn float_settled_outcomes_retain_and_replay_cached() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-float-applied")
     );
     assert!(reply.operation_settled.is_empty(), "bind emits nothing");
@@ -3074,7 +3076,7 @@ fn newer_clear_intent_supersedes_retained_float_placement() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     assert!(
@@ -3307,8 +3309,8 @@ fn q1_operation_clear_and_float_predecessor_remains_through_successor_pending() 
     );
     assert_eq!(refused_settlements.len(), 1);
     assert!(matches!(
-        refused_settlements[0].result,
-        Some(CommandResult::Rejected { .. })
+        refused_settlements[0].disposition,
+        CommandDisposition::Refused(_)
     ));
     assert_eq!(retained_clears(&engine).len(), 1);
     assert_eq!(refused_cmd.operation_settled, float_done.operation_settled);
@@ -3845,7 +3847,7 @@ fn directional_clear_uses_controlled_maximized_false_state_lane_and_feedback() {
     );
     assert_eq!(settlements.len(), 1);
     assert_eq!(
-        outcome_str(&settlements[0].result),
+        outcome_str(&settlements[0].disposition),
         Some("move-maximize-clear")
     );
     let target = desire(&reply, "win-max")

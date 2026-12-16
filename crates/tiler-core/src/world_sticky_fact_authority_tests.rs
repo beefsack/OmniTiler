@@ -729,12 +729,14 @@ fn native_false_null_toggle_float_save_preserved() {
         .layout
         .is_exception_window_any(&WindowId("win-a".to_owned()));
     assert!(floated, "toggle floats the composed-null window");
-    match settlements.first().and_then(|s| s.result.as_ref()) {
-        Some(crate::world_report::CommandResult::Float {
-            window,
-            rect,
-            no_space,
-        }) => {
+    match settlements.first().map(|s| &s.disposition) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Float {
+                window,
+                rect,
+                no_space,
+            },
+        ))) => {
             assert_eq!(window.0, "win-a");
             assert!(rect.is_some(), "float carries a rect");
             assert!(!no_space);

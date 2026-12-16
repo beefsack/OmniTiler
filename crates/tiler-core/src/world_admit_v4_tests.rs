@@ -17,12 +17,13 @@ use crate::world_engine::{
     MSG_REUSED, RawRouting, WorldEngine,
 };
 use crate::world_report::{
-    AfterShown, AfterShownMember, AfterShownScope, AttemptLaneV4, AuthorityScope, BatchSettlement,
-    CommandRejectKind, CommandResult, FocusRequest, FocusRequestCause, HeldAttemptRow,
-    HeldWindowRow, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED,
-    MAX_FOCUS_VIEWS, PresentationIngressV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind,
-    RowDiagnosticLane, ScreenReport, SendSource, WORLD_CONTRACT_VERSION, WarpRequest, WindowFact,
-    WorldCommand, WorldReportV4, validate_after_shown_reason, validate_focus_request_reason,
+    AfterShown, AfterShownMember, AfterShownScope, AttemptLaneV4, AuthorityScope, BatchDisposition,
+    CommandDisposition, CommandRejectKind, CommandResult, FocusRequest, FocusRequestCause,
+    HeldAttemptRow, HeldWindowRow, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS,
+    MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, PresentationIngressV4, PresentationRowV4, RowDiagnostic,
+    RowDiagnosticKind, RowDiagnosticLane, ScreenReport, SendSource, WORLD_CONTRACT_VERSION,
+    WarpRequest, WindowFact, WorldCommand, WorldReportV4, validate_after_shown_reason,
+    validate_focus_request_reason,
 };
 use crate::world_report_v4_checks::{graded_effective_v4, report_digest_v4};
 use crate::world_run_v4::V4RunOutcome;
@@ -59,7 +60,7 @@ fn admit(engine: &mut WorldEngine, report: &WorldReportV4) -> V4RunOutcome {
 fn admit_with_settlements(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-) -> (V4RunOutcome, Vec<BatchSettlement>) {
+) -> (V4RunOutcome, Vec<BatchDisposition>) {
     engine.handle_report_v4_batched(report, &issue(report), &[])
 }
 
@@ -395,7 +396,14 @@ fn fresh_consumed_command_reconciles_without_reexecution() {
                 "consumed sequences never re-execute: {:?}",
                 reply.focus_request
             );
-            assert!(settlements.is_empty());
+            assert_eq!(
+                settlements,
+                vec![BatchDisposition {
+                    seq: 1,
+                    disposition: CommandDisposition::AlreadyConsumed,
+                }],
+                "consumed rerun settles AlreadyConsumed"
+            );
         }
         (other, _) => panic!("expected consumed v4 admission, got {other:?}"),
     }
@@ -462,7 +470,14 @@ fn pre_ready_bootstrap_emits_no_authority() {
             assert!(!reply.command_consumed);
             assert_eq!(reply.state_revision, 0);
             assert_eq!(reply.presentation.rev, 0);
-            assert!(settlements.is_empty());
+            assert_eq!(
+                settlements,
+                vec![BatchDisposition {
+                    seq: 9,
+                    disposition: CommandDisposition::NotRun,
+                }],
+                "bootstrap settles nothing; the command does not run"
+            );
         }
         (other, _) => panic!("expected pre-ready bootstrap, got {other:?}"),
     }
@@ -686,8 +701,11 @@ fn late_import_ingests_but_admitted_latch_ignores() {
     let _cleared = accepted_reply(3, cleared_outcome);
     assert!(
         matches!(
-            cleared_settlements.first().and_then(|s| s.result.as_ref()),
-            Some(CommandResult::Float { rect: None, .. })
+            cleared_settlements.first().map(|s| &s.disposition),
+            Some(&CommandDisposition::Executed(Some(CommandResult::Float {
+                rect: None,
+                ..
+            })))
         ),
         "toggle-float clear mints the tile result: {:?}",
         cleared_settlements
@@ -1677,7 +1695,10 @@ fn refused_numbered_send_rolls_back_trailing_create_through_boundary() {
     let _sent = accepted_reply(3, sent_outcome);
     assert_eq!(sent_settlements.len(), 1);
     assert!(
-        sent_settlements[0].result.is_none(),
+        matches!(
+            sent_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "occupying send executes, got {:?}",
         sent_settlements
     );
@@ -1725,10 +1746,8 @@ fn refused_numbered_send_rolls_back_trailing_create_through_boundary() {
     let (reply_outcome, reply_settlements) = admit_with_settlements(&mut engine, &refused);
     let reply = accepted_reply(4, reply_outcome);
     assert_eq!(
-        reply_settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::SendRefused
-        }),
+        reply_settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(CommandRejectKind::SendRefused)),
         "sticky send refuses with its catalog kind"
     );
     assert_eq!(engine.world.command_highwater, Some(3));
@@ -1850,7 +1869,10 @@ fn ingest_sensor_counts_adopted_and_discarded_trials() {
     let _sent = accepted_reply(3, sent_outcome);
     assert_eq!(sent_settlements.len(), 1);
     assert!(
-        sent_settlements[0].result.is_none(),
+        matches!(
+            sent_settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "occupying send executes, got {:?}",
         sent_settlements
     );
@@ -4508,7 +4530,10 @@ fn numbered_send_moves_minimized_member_without_engine_carrier() {
     let reply = accepted_reply(3, outcome);
     assert_eq!(settlements.len(), 1);
     assert!(
-        settlements[0].result.is_none(),
+        matches!(
+            settlements[0].disposition,
+            CommandDisposition::Executed(None)
+        ),
         "membership-only send executes without a typed rejection, got {:?}",
         settlements
     );
@@ -4576,10 +4601,10 @@ fn numbered_send_moves_minimized_member_without_engine_carrier() {
     );
     let _unknown_reply = accepted_reply(4, unknown_outcome);
     assert_eq!(
-        unknown_settlements.first().and_then(|s| s.result.clone()),
-        Some(CommandResult::Rejected {
-            kind: CommandRejectKind::SendWindowUnknown
-        }),
+        unknown_settlements.first().map(|s| s.disposition.clone()),
+        Some(CommandDisposition::Refused(
+            CommandRejectKind::SendWindowUnknown
+        )),
         "unknown windows keep the send-window-unknown refusal"
     );
 }

@@ -29,9 +29,9 @@ use tiler_core::geometry::Rect;
 use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
-    ActivationPolicy, BatchSettlement, NativeObservation, NativeOccupancy, NativeWorkspaceFact,
-    OutputIdentity, PresentationIngressV4, PresentationRowV4, ScreenReport, VisibilityFact,
-    WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
+    ActivationPolicy, BatchDisposition, CommandDisposition, NativeObservation, NativeOccupancy,
+    NativeWorkspaceFact, OutputIdentity, PresentationIngressV4, PresentationRowV4, ScreenReport,
+    VisibilityFact, WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -595,7 +595,7 @@ fn call_command(
     engine: &mut WorldEngine,
     r: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
-) -> (f64, WorldReply, Vec<BatchSettlement>) {
+) -> (f64, WorldReply, Vec<BatchDisposition>) {
     let before = engine.state_revision();
     let start = Instant::now();
     let (outcome, settlements) = engine.handle_report(r, queued);
@@ -730,10 +730,13 @@ fn measure_case(case: &Case, samples: usize, shape: Shape) -> (f64, f64, f64, u6
                     case.name
                 );
                 assert!(
-                    settlements[0].result.is_none(),
+                    matches!(
+                        settlements[0].disposition,
+                        CommandDisposition::Executed(None)
+                    ),
                     "{}: command did not settle ready: {:?}",
                     case.name,
-                    settlements[0].result
+                    settlements[0].disposition
                 );
                 assert!(
                     reply.transfers.is_empty() && reply.focus_request.is_none(),

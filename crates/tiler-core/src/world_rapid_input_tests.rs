@@ -17,12 +17,12 @@ use crate::ids::{CorrelationId, OwnerId};
 use crate::intent_data::IntentData;
 use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_report::{
-    BatchSettlement, CommandResult, IntentDesire, NativeObservation, NativeOccupancy,
-    NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4, SendSource, TransferKind,
-    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    BatchDisposition, CommandDisposition, CommandResult, IntentDesire, NativeObservation,
+    NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4, SendSource,
+    TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
-use crate::world_v4_support_tests::{fact, screen};
+use crate::world_v4_support_tests::{command_was_rejected, fact, screen};
 
 fn engine() -> WorldEngine {
     WorldEngine::new_test_bound_with_initial_settings(
@@ -139,7 +139,7 @@ fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
-) -> (WorldReplyV4, Vec<BatchSettlement>) {
+) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report_v4_batched(report, &issue_for(report), queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
         (other, _) => panic!("expected accepted batch, got {other:?}"),
@@ -258,24 +258,21 @@ fn assert_admitted_left_right(reply: &WorldReplyV4, left: &str, right: &str) -> 
     (lx, rx)
 }
 
-fn assert_accepted(settlements: &[BatchSettlement], what: &str) {
+fn assert_accepted(settlements: &[BatchDisposition], what: &str) {
     assert!(
         !settlements
             .iter()
-            .any(|s| matches!(s.result, Some(CommandResult::Rejected { .. }))),
+            .any(|s| command_was_rejected(&s.disposition)),
         "{what} must not reject; got {settlements:?}"
     );
 }
 
-fn assert_ready_settlement(settlement: &BatchSettlement) {
+fn assert_ready_settlement(settlement: &BatchDisposition) {
     assert!(
-        settlement
-            .result
-            .as_ref()
-            .is_none_or(|result| !matches!(result, CommandResult::Rejected { .. })),
+        !command_was_rejected(&settlement.disposition),
         "seq {} must settle ready; got {:?}",
         settlement.seq,
-        settlement.result
+        settlement.disposition
     );
 }
 
@@ -353,9 +350,9 @@ fn rapid_input_explicit_maximize_keeps_settled_native_gate() {
     );
     assert_eq!(settlements.len(), 1);
     assert!(
-        matches!(settlements[0].result, Some(CommandResult::Rejected { .. })),
+        matches!(settlements[0].disposition, CommandDisposition::Refused(_)),
         "explicit maximize with stale native focus must keep the gate; got {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
 }
 
@@ -379,9 +376,9 @@ fn rapid_input_implicit_without_canonical_focus_rejects() {
     );
     assert_eq!(settlements.len(), 1);
     assert!(
-        matches!(settlements[0].result, Some(CommandResult::Rejected { .. })),
+        matches!(settlements[0].disposition, CommandDisposition::Refused(_)),
         "the refusal settles per-command: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert_eq!(
         reply.state_revision,
@@ -617,9 +614,9 @@ fn rapid_input_mixed_burst_preserves_explicit_subjects_and_close() {
     assert_eq!(more.len(), 3, "every follow-up settles");
     assert_ready_settlement(&more[0]);
     assert!(
-        matches!(more[1].result, Some(CommandResult::Rejected { .. })),
+        matches!(more[1].disposition, CommandDisposition::Refused(_)),
         "focus at the retired window must settle refused: {:?}",
-        more[1].result
+        more[1].disposition
     );
     assert_ready_settlement(&more[2]);
     // The refused middle command restores its pre-command image without
@@ -719,9 +716,9 @@ fn rapid_input_genuine_focus_loss_clears_implicit_subject() {
     );
     assert_eq!(settlements.len(), 1, "the command settles once");
     assert!(
-        matches!(settlements[0].result, Some(CommandResult::Rejected { .. })),
+        matches!(settlements[0].disposition, CommandDisposition::Refused(_)),
         "implicit subject after genuine focus loss must refuse: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
         focus_effects(&reply).is_empty(),
@@ -811,17 +808,14 @@ fn rapid_input_batch_refusal_keeps_rollback_and_command_saves() {
     );
     assert_eq!(settlements.len(), 3);
     assert!(
-        settlements[0]
-            .result
-            .as_ref()
-            .is_none_or(|result| !matches!(result, CommandResult::Rejected { .. })),
+        !command_was_rejected(&settlements[0].disposition),
         "sticky command settles: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
-        matches!(settlements[1].result, Some(CommandResult::Rejected { .. })),
+        matches!(settlements[1].disposition, CommandDisposition::Refused(_)),
         "unknown focus settles refused: {:?}",
-        settlements[1].result
+        settlements[1].disposition
     );
     assert_ready_settlement(&settlements[2]);
     let mut wins: Vec<String> = reply
@@ -851,8 +845,12 @@ fn rapid_input_pre_ready_batch_reparks_then_drains() {
     match engine.handle_report_v4_batched(&early, &issue_for(&early), &[(1, focus_cmd("win-b"))]) {
         (V4RunOutcome::Accepted(reply), settlements) => {
             assert!(!reply.ready, "bootstrap carries no authority");
-            assert!(
-                settlements.is_empty(),
+            assert_eq!(
+                settlements,
+                vec![BatchDisposition {
+                    seq: 1,
+                    disposition: CommandDisposition::NotRun,
+                }],
                 "bootstrap settles nothing; the batch reparks"
             );
         }
@@ -1274,17 +1272,14 @@ fn rapid_input_implicit_sticky_batch_keeps_command_and_rollback_saves() {
     );
     assert_eq!(settlements.len(), 3);
     assert!(
-        settlements[0]
-            .result
-            .as_ref()
-            .is_none_or(|result| !matches!(result, CommandResult::Rejected { .. })),
+        !command_was_rejected(&settlements[0].disposition),
         "implicit sticky command settles: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
-        matches!(settlements[1].result, Some(CommandResult::Rejected { .. })),
+        matches!(settlements[1].disposition, CommandDisposition::Refused(_)),
         "unknown focus settles refused: {:?}",
-        settlements[1].result
+        settlements[1].disposition
     );
     assert_ready_settlement(&settlements[2]);
     let mut wins: Vec<String> = reply
@@ -1392,11 +1387,11 @@ fn rapid_input_implicit_fixed_tile_unfloat_records_tile_save() {
     );
     assert_ready_settlement(&settlements[0]);
     assert_accepted(&settlements, "implicit fixed unfloat accepts");
-    match &settlements[0].result {
-        Some(CommandResult::Float { window, .. }) => assert_eq!(
+    match &settlements[0].disposition {
+        CommandDisposition::Executed(Some(CommandResult::Float { window, .. })) => assert_eq!(
             window.0, "win-a",
             "tile result targets the resolved window: {:?}",
-            settlements[0].result
+            settlements[0].disposition
         ),
         other => panic!("expected float result, got {other:?}"),
     }
@@ -1610,9 +1605,9 @@ fn rapid_input_implicit_send_same_report_rehome_refuses() {
         run_batched(&mut engine, &capture, &[(2, implicit_send_numbered_home())]);
     assert_eq!(settlements.len(), 1, "the send settles exactly once");
     assert!(
-        matches!(settlements[0].result, Some(CommandResult::Rejected { .. })),
+        matches!(settlements[0].disposition, CommandDisposition::Refused(_)),
         "rehomed mover must refuse, never retarget: {:?}",
-        settlements[0].result
+        settlements[0].disposition
     );
     assert!(
         !reply.transfers.iter().any(|row| matches!(&row.kind,
@@ -1836,8 +1831,12 @@ fn rapid_input_batch_rowcap_leaves_batch_unsettled() {
         (V4RunOutcome::Rejected { kind, message }, settlements) => {
             assert_eq!(kind, crate::world_engine::KIND_SNAPSHOT);
             assert_eq!(message, "section-over-cap");
-            assert!(
-                settlements.is_empty(),
+            assert_eq!(
+                settlements,
+                vec![BatchDisposition {
+                    seq: 1,
+                    disposition: CommandDisposition::NotRun,
+                }],
                 "refusal settles nothing; caller leaves the batch unsettled"
             );
         }
@@ -2064,20 +2063,20 @@ fn rapid_input_start_floating_unfloat_then_refloat_retains_moved_frame() {
     assert_ready_settlement(&settlements[1]);
     assert_accepted(&settlements, "unfloat then re-float batch accepts");
     assert_eq!(
-        settlements[0].result,
-        Some(CommandResult::Float {
+        settlements[0].disposition,
+        CommandDisposition::Executed(Some(CommandResult::Float {
             window: WindowId("win-a".to_owned()),
             rect: None,
             no_space: false,
-        })
+        }))
     );
     assert_eq!(
-        settlements[1].result,
-        Some(CommandResult::Float {
+        settlements[1].disposition,
+        CommandDisposition::Executed(Some(CommandResult::Float {
             window: WindowId("win-a".to_owned()),
             rect: Some(moved_rect),
             no_space: false,
-        })
+        }))
     );
     let row_a = reply
         .windows
@@ -2315,12 +2314,12 @@ fn cut_float_frame_comes_from_resolved_subject_until_its_float_state_changes() {
         let (reply, settled) = run_batched(&mut engine, &cut, &batch);
         assert_accepted(&settled, case);
         assert_eq!(
-            settled.last().unwrap().result,
-            Some(CommandResult::Float {
+            settled.last().unwrap().disposition,
+            CommandDisposition::Executed(Some(CommandResult::Float {
                 window: WindowId("win-b".to_owned()),
                 rect: Some(expected),
                 no_space: false,
-            }),
+            })),
             "{case}"
         );
         assert!(
@@ -2353,18 +2352,21 @@ fn cut_tiled_frame_becomes_first_float_geometry_in_place() {
         ],
     );
     assert_accepted(&settled, "float, unfloat, re-float");
-    let Some(CommandResult::Float {
+    let CommandDisposition::Executed(Some(CommandResult::Float {
         rect: Some(rect), ..
-    }) = settled[0].result
+    })) = settled[0].disposition.clone()
     else {
-        panic!("expected initial float frame, got {:?}", settled[0].result);
+        panic!(
+            "expected initial float frame, got {:?}",
+            settled[0].disposition
+        );
     };
     // A first float has no remembered placement: it lands at the tiled
     // subject's current frame, never the centered fallback.
     assert_eq!(Some(rect), cut.windows[0].rect);
     // The re-float after unfloat restores that same durable placement; the
     // pre-float cut frame is not re-adopted once the toggle changed state.
-    assert_eq!(settled[2].result, settled[0].result);
+    assert_eq!(settled[2].disposition, settled[0].disposition);
 }
 
 #[test]
@@ -2372,18 +2374,18 @@ fn rectless_refloat_restores_placement_instead_of_new_observed_tile_frame() {
     let mut engine = engine();
     run_batched(&mut engine, &observe(1, cut_frame_roster(), "win-a"), &[]);
     let remembered = cut_frame_roster()[0].rect.expect("readable first frame");
-    let expected = Some(CommandResult::Float {
+    let expected = CommandDisposition::Executed(Some(CommandResult::Float {
         window: WindowId("win-a".to_owned()),
         rect: Some(remembered),
         no_space: false,
-    });
+    }));
     let (_, floated) = run_batched(
         &mut engine,
         &observe(2, cut_frame_roster(), "win-a"),
         &[(1, implicit_toggle_float())],
     );
     assert_accepted(&floated, "first float");
-    assert_eq!(floated[0].result, expected);
+    assert_eq!(floated[0].disposition, expected);
     run_batched(&mut engine, &observe(3, cut_frame_roster(), "win-a"), &[]);
 
     let (unfloat_reply, unfloated) = run_batched(
@@ -2408,7 +2410,7 @@ fn rectless_refloat_restores_placement_instead_of_new_observed_tile_frame() {
         &[(3, implicit_toggle_float())],
     );
     assert_accepted(&refloated, "re-float after observing the new tile frame");
-    assert_eq!(refloated[0].result, expected);
+    assert_eq!(refloated[0].disposition, expected);
     let subject = reply
         .windows
         .iter()
