@@ -177,13 +177,11 @@ chooses one letter candidate. Relative selection is not relative send.
 ### Injected-input blocker and baseline contract
 
 The normal product hook intentionally passes injected keys through without
-dispatching shortcuts (`snapkey/sys/mod.rs`, `snapkey/classifier.rs` under
-`crates/tiler-windows/src/`); the separate shortcut-proof marker is not product
-acceptance. `tests/shortcut_proof.rs::product_never_accepts_injected` locks this
-boundary. The [live guide](../docs/live-windows-testing.md#agent-live-test-practice)
+dispatching shortcuts. The [product injection test](../crates/tiler-windows/src/snapkey/sys/sys_tests.rs)
+exercises this boundary through the keyboard callback without sending input.
+The [live guide](../docs/live-windows-testing.md#agent-live-test-practice)
 forbids weakening the filter. OS-owned chords can still execute outside the
-tiler: do not test the refusal with injected Win chords, never send Win+D and
-never use a proof owner as a substitute stress target.
+tiler: do not test the refusal with injected Win chords or send Win+D.
 
 Thus `injection_accepted: false` and `blocked_reason:
 normal-product-injected-filter` are source findings, not live probe results.

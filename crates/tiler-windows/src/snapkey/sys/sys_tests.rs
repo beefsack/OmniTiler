@@ -67,7 +67,7 @@ fn physical_esc_sets_edge_and_bumps_clock() {
 
 #[test]
 fn injected_esc_sets_no_edge() {
-    // Synthetic Esc (unmarked, like a `SendInput` cancel): never a
+    // Synthetic Esc (injected, like a `SendInput` cancel): never a
     // command, never the native edge, passes through untouched.
     // Serial guard: same global-edge race as the physical Esc test above.
     let _guard = crate::input_handoff::fence_test_serial();
@@ -165,18 +165,48 @@ fn publication_fence_refuses_fresh_chord_through_real_callback() {
 }
 
 #[test]
-fn proof_marker_matrix_accepts_only_the_exact_marker() {
-    assert!(!super::super::accept_proof_injected(0, None));
-    assert!(!super::super::accept_proof_injected(
-        super::super::SHORTCUT_PROOF_MARKER,
-        None
-    ));
-    assert!(!super::super::accept_proof_injected(
-        0,
-        Some(super::super::SHORTCUT_PROOF_MARKER)
-    ));
-    assert!(super::super::accept_proof_injected(
-        super::super::SHORTCUT_PROOF_MARKER,
-        Some(super::super::SHORTCUT_PROOF_MARKER)
-    ));
+fn product_never_accepts_injected() {
+    // Actual production dispatch (real trampoline + `handle_key_event` +
+    // classifier, no hooks, no `SendInput`): every injected event passes
+    // through untouched for any `dwExtraInfo`, including the formerly
+    // accepted marker value, and never tracks state or queues an
+    // intent. Chord/modifier VKs only here (never a Win-up, which is the
+    // mask-send path). The same physical sequence right after proves the
+    // rejection above is the injection filter, not a dead gate.
+    // Serial guard: the physical-consume contrast reads the shared
+    // publication fence (`keyboard_fresh_gate`), which the fence test
+    // mutates under the same guard.
+    let _guard = crate::input_handoff::fence_test_serial();
+    fresh_state();
+    SNAP.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.active = true;
+        }
+    });
+    for extra in [0, 0x544C52_50524F4F46, 0x1234] {
+        let verdict = test_drive_llproc(super::super::VK_LWIN, 0, LLKHF_INJECTED, extra);
+        assert_ne!(verdict, 1, "injected Win down must pass (extra={extra:#x})");
+    }
+    assert!(!SNAP.with(|s| { s.borrow().as_ref().is_some_and(|st| st.machine.win_held()) }));
+    // Physical Win down tracks state; injected catalog downs still pass
+    // untouched (no hold slot, no queued intent) for every extra value.
+    test_drive_llproc(super::super::VK_LWIN, 0, 0, 0);
+    assert!(SNAP.with(|s| { s.borrow().as_ref().is_some_and(|st| st.machine.win_held()) }));
+    for extra in [0, 0x544C52_50524F4F46, 0x1234] {
+        let verdict = test_drive_llproc(super::super::VK_H, 0, LLKHF_INJECTED, extra);
+        assert_ne!(verdict, 1, "injected H down must pass (extra={extra:#x})");
+    }
+    let (h_down, queued) = SNAP.with(|s| {
+        s.borrow().as_ref().map_or((true, 1), |st| {
+            (st.machine.key_is_down(super::super::VK_H), st.queue.len())
+        })
+    });
+    assert!(!h_down);
+    assert_eq!(queued, 0);
+    // The identical physical chord consumes and queues exactly one intent.
+    let verdict = test_drive_llproc(super::super::VK_H, 0, 0, 0);
+    assert_eq!(verdict, 1);
+    let queued = SNAP.with(|s| s.borrow().as_ref().map_or(0, |st| st.queue.len()));
+    assert_eq!(queued, 1);
+    test_clear_state();
 }

@@ -47,8 +47,8 @@ use self::cli_resize::poll_resize_cli_request;
 use self::cli_send_output::poll_send_output_cli_request;
 use self::cli_workspace::poll_workspace_cli_request;
 pub use self::commands::{
-    cmd_capture, cmd_directional, cmd_inventory, cmd_migrate_workspace, cmd_resize,
-    cmd_send_output, cmd_tile, cmd_workspace, load_normal_tile_base,
+    cmd_directional, cmd_inventory, cmd_migrate_workspace, cmd_resize, cmd_send_output, cmd_tile,
+    cmd_workspace, load_normal_tile_base,
 };
 use self::diag::{WindowDiagSample, diag_identity_broke, diag_identity_rebound, drop_diag_sample};
 use self::dir_watch::DirWatch;
@@ -89,7 +89,7 @@ use self::input::{
     InputBridge, log_input_faults, offer_input_control, offer_input_snapshot, poll_input_ack,
 };
 pub use self::inspection::{
-    cmd_border_inspect, cmd_children, cmd_inspect, cmd_preview_inspect, cmd_underlay_inspect,
+    cmd_border_inspect, cmd_children, cmd_preview_inspect, cmd_underlay_inspect,
 };
 use self::inspection::{hosted_gate_allows, medium_caller};
 use self::keyboard_resize::dispatch_resize_intent;
@@ -106,7 +106,7 @@ use self::observe::WaitWake;
 use self::observe::{
     HookEvent, InputWaitSplit, LoopEventSink, ObservedWindow, OwnerWaitCounts, RenderWaitSplit,
     class_of, drain_owner_messages, foreground_lifetime, hook_edges_pending, hook_queue,
-    observe_window, pump_wait_with_intent, pump_waits_line, verify_proof_owned, window_identity,
+    observe_window, pump_wait_with_intent, pump_waits_line, window_identity,
 };
 pub use self::observe::{KnownIdentity, ObserveFailure};
 use self::output_sync::{
@@ -133,9 +133,6 @@ use self::pending_seams::{
 use self::preview::{PreviewBound, PreviewStartBinding};
 pub use self::probes::live_overlay_flags;
 use self::probes::{is_zoomed_now, pid_current, restore_wake_probe, revalidate_target};
-pub use self::proof_commands::{
-    cmd_hide_proof, cmd_shortcut_proof, cmd_tile_proof, cmd_workspace_proof,
-};
 use self::reconcile::{reconcile_limited_tick, reconcile_tick};
 #[cfg(test)]
 use self::render_ack::{RENDER_FRAME_SCOPE, RENDER_SUMMARY_WINDOW, RenderFrameSample};
@@ -203,7 +200,7 @@ use crate::input_pump::READY_WAIT;
 use crate::input_pump::{FailEvent, InboxSender, InputHandle};
 use crate::lifecycle::{
     WORKSPACE_REQUEST_FILE, exe_paths_equal, is_medium_rid,
-    sys::{log_path_for, snap_resume, snap_suspend, stop_requested},
+    sys::{snap_resume, snap_suspend, stop_requested},
 };
 use crate::model::ProcessIdentity;
 use crate::native::HeldProcess;
@@ -215,24 +212,22 @@ use crate::render_pump::native::{RenderFailEvent, RenderHandle};
 use crate::render_pump::{FINISH_WAIT, RENDER_READY_WAIT, RENDER_STOP_WAIT};
 use crate::settings::LiveSettings;
 use crate::snapkey::{
-    KeyboardConfig, LaunchKind, MAX_DISPATCH_PER_TICK, OriginVerdict, QueuedFloatIntent,
-    QueuedLaunchIntent, QueuedSnapEvent, QueuedStickyIntent, QueuedWorkspaceHistoryIntent,
+    KeyboardConfig, LaunchKind, OriginVerdict, QueuedFloatIntent, QueuedLaunchIntent,
+    QueuedSnapEvent, QueuedStickyIntent, QueuedWorkspaceHistoryIntent,
     QueuedWorkspaceMigrateIntent, QueuedWorkspaceOutputIntent, QueuedWorkspaceSendIntent, SnapEdge,
     SnapOp, SnapOrigin, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, WorkspaceHistoryOp,
     WorkspaceOp, direction_name, resolve_origin,
 };
 use crate::storage::LedgerStore;
 use crate::tiling::{
-    AllowEntry, CaptureOptions, ChildrenOptions, ControlRequestRead, DIRECTIONAL_REQUEST_FILE,
-    DirectionalOptions, FrameInsets, HideProofOptions, INNER_GAP, InspectOptions,
-    MIGRATE_WORKSPACE_REQUEST_FILE, MigrateWorkspaceOptions, OUTER_GAP, OWNER_ID, ObservedTarget,
+    ChildrenOptions, ControlRequestRead, DIRECTIONAL_REQUEST_FILE, DirectionalOptions, FrameInsets,
+    MIGRATE_WORKSPACE_REQUEST_FILE, MigrateWorkspaceOptions, OWNER_ID, ObservedTarget,
     ObservedTargetRef, RESIZE_REQUEST_FILE, ResizeOptions, SEND_OUTPUT_REQUEST_FILE,
-    ScopeHostChild, SendOutputOptions, SkipReason, StatelessVerdict, TileOptions, TileProofOptions,
-    TokenMap, WindowFacts, WorkspaceAction, WorkspaceOptions, allow_match, allowlist_digest,
-    classify, hosted_child_allows, inspect_stateless_verdict, is_borderless_fullscreen,
-    parse_allowlist, parse_directional_request, parse_migrate_workspace_request,
-    parse_resize_request, parse_send_output_request, parse_workspace_request, read_control_request,
-    scope_allows, scope_exe_basename, tiling_domain_bounds_with,
+    ScopeHostChild, SendOutputOptions, SkipReason, TileOptions, TokenMap, WindowFacts,
+    WorkspaceAction, WorkspaceOptions, classify, hosted_child_allows, is_borderless_fullscreen,
+    parse_directional_request, parse_migrate_workspace_request, parse_resize_request,
+    parse_send_output_request, parse_workspace_request, read_control_request, scope_allows,
+    scope_exe_basename, tiling_domain_bounds_with,
 };
 use tiler_core::gesture::preview_prior_desc;
 type DynError = Box<dyn std::error::Error>;
@@ -290,7 +285,6 @@ struct TileLoop {
     gesture_start_key: HashMap<u64, crate::native_guards::WindowKey>,
     gesture_start_tag: HashMap<u64, Option<String>>,
     tick: u64,
-    allowlist: Option<Vec<AllowEntry>>,
     /// Explicit normal-mode scope filter (top-level exe basenames,
     /// normalized at parse). Empty means no filter: every eligible window is
     /// managed. Nonempty fences observation, geometry writes, workspace
@@ -313,7 +307,6 @@ struct TileLoop {
     /// and the R14 adoption baselines. Mechanical storage only: never a
     /// policy or native-write input.
     preimage_dir: std::path::PathBuf,
-    audit_path: Option<std::path::PathBuf>,
     /// Last per-tick observation skip set, used only to emit one
     /// `world-observation-skips` trace row when the reasons change (never a
     /// policy input). Held scopes otherwise repeat the same skip silently.
@@ -520,11 +513,6 @@ struct TileLoop {
     /// Last per-output pager refusal reason by device key: change-only
     /// `pager-refused` logging, never guessed positions.
     pager_refusals: HashMap<String, String>,
-    /// True only for the `workspace-proof` command: workspace hides are
-    /// allowed, but solely for frozen-allowlist helpers verified fresh via
-    /// `verify_proof_owned` before every write. Normal `tile` allows
-    /// ordinary-app hides; `shortcut-proof` and `tile-proof` never hide.
-    workspace_proof: bool,
     /// Born-fullscreen hold (KDE initial-fullscreen-hold parity): first-seen
     /// fullscreen windows without a retained tile slot, tracked slotless as a
     /// planner-only exception until their first exit. Keyed by full member
@@ -1076,8 +1064,6 @@ mod commands;
 mod cursor_wake;
 
 mod first_run;
-
-mod proof_commands;
 
 mod inspection;
 

@@ -73,9 +73,6 @@ pub(super) fn workspace_do_send(
         .find(|(_, token)| token.as_str() == origin_token)
         .and_then(|(key, _)| state.member_home(key))
         .map(|home| home.output);
-    if state.allowlist.is_some() && !state.workspace_proof {
-        return fail("workspace-disabled");
-    }
     let window = tiler_core::directional::WindowId(origin_token.to_owned());
     let command = match target {
         SendTarget::Numbered(index) => WorldCommand::SendNumbered {

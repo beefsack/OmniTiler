@@ -100,7 +100,7 @@ pub(super) fn dispatch_resize_intent(
         from,
         member_key,
         loc,
-    } = match resolve_chord_target(state, me, areas, &origin) {
+    } = match resolve_chord_target(state, areas, &origin) {
         Ok(target) => target,
         Err(reject) => {
             settle_chord_reject(&log_path, &settle, &origin, &reject);

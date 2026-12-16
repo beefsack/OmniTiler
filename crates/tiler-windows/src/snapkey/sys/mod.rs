@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 use super::{
     CallbackDiag, CallbackDiagBuf, CallbackReason, CallbackSource, ChordDisable, ChordRemap,
-    KeyboardConfig, MarkedDiagBuf, MarkedKeyDiag, ModDiagBuf, QueuedMask, QueuedSnapEvent,
-    SnapClassify, SnapOrigin, SnapQueue,
+    KeyboardConfig, QueuedMask, QueuedSnapEvent, SnapClassify, SnapOrigin, SnapQueue,
 };
 use crate::input_handoff::{SharedSnapshot, global_esc_clock, keyboard_fresh_gate};
 use std::cell::RefCell;
@@ -19,20 +18,7 @@ struct SnapHookState {
     /// callback only reads one entry. Owner recheck stays exact.
     origins: HashMap<u64, SnapOrigin>,
     active: bool,
-    /// Test-only injection marker. `None` on the product path (filter ALL
-    /// injected); `Some(SHORTCUT_PROOF_MARKER)` on the `shortcut-proof`
-    /// path (accept exactly the fixed marker, still origin-gated).
-    proof_marker: Option<u64>,
-    /// Proof-only callback diagnostics for accepted marked events. Always
-    /// empty on the product path (no marker, no accepted injected
-    /// events, nothing recorded).
-    diag: MarkedDiagBuf,
-    /// Proof-only callback diagnostics for NON-marked modifier events
-    /// (injected-filtered plus physical, modifiers only). Always empty
-    /// on the product path. Complements `diag` so live runs see the
-    /// actual callback modifier sequence, not just accepted synthetic.
-    mod_diag: ModDiagBuf,
-    /// Trace-only callback summary for product and proof paths (closed
+    /// Trace-only callback summary (closed
     /// vocabulary only, see [`super::CallbackDiag`]). Drained trace-only
     /// by the owner; never a synchronous log here.
     cb_diag: CallbackDiagBuf,
@@ -40,8 +26,7 @@ struct SnapHookState {
     /// aggregate below. False until the owner enables it right after
     /// install from `--trace`: with no trace the hook skips the timing
     /// read and all callback filter/push work, so a default run pays
-    /// one cheap flag read per event. Proof `diag`/`mod_diag` are
-    /// unaffected (proof-only audit path, always collected).
+    /// one cheap flag read per event.
     cb_diag_enabled: bool,
     /// Trace-only mask-send aggregate: saturating count of `SendInput`
     /// mask pairs plus the max observed send microseconds. Timed with no
@@ -55,7 +40,7 @@ struct SnapHookState {
     /// physical Esc down bumps `esc_seq`, and each gesture START snapshots
     /// the current sequence, so only edges with a newer sequence latch.
     /// An edge before START never cancels a later gesture. Hookless
-    /// proof paths never set this, so zero/no-change restore there stays
+    /// runs never set this, so zero/no-change restore there stays
     /// exactly as before.
     esc_edge: bool,
     /// Monotonic sequence of physical Esc down edges, bumped alongside
@@ -163,7 +148,7 @@ pub fn queue_dropped() -> u32 {
 /// a physical Esc down edge arrived since the last take. The owner latches
 /// it per open managed gesture whose START sequence predates the edge and
 /// treats a latched END as an explicit cancellation. Always false when
-/// the hook is not installed, so hookless proof paths keep their
+/// the hook is not installed, so hookless runs keep their
 /// existing zero/no-change semantics. The sequence counter is never
 /// reset here; compare with [`esc_seq`] for START/END coordination.
 pub fn take_esc_edge() -> bool {
@@ -248,11 +233,6 @@ fn callback_origin(st: &SnapHookState) -> Option<SnapOrigin> {
 /// with no raw pointer, and the verdict selects consume or pass-through.
 /// Injected-event filtering and the no-borrow-across-`SendInput`
 /// RefCell ordering are unchanged from the previous inline callback.
-///
-/// Proof-only diagnostics: accepted marked events (shortcut-proof only)
-/// record one bounded [`super::MarkedKeyDiag`] each, so live runs can
-/// distinguish actual callback modifier delivery from classifier state.
-/// Unmarked input is never recorded.
 fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
     use crate::ffi::HookVerdict;
     {
@@ -261,8 +241,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
         let flags = ev.flags;
         // Trace-only collection switch: one cheap flag read per event.
         // With no trace the hook skips the timing read and all callback
-        // filter/push work below (proof `diag`/`mod_diag` are separate
-        // and unaffected).
+        // filter/push work below.
         let diag_on = SNAP.with(|s| s.borrow().as_ref().is_some_and(|st| st.cb_diag_enabled));
         // Local callback start: `duration_us` below covers our own
         // classification/reserve work before passing onward, never the
@@ -281,112 +260,66 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
         // Own-injection guard BEFORE any SNAP borrow: the SendInput pair
         // below reenters this callback on the same thread, and
         // re-borrowing the RefCell would panic. Product filters ALL
-        // injected; shortcut-proof accepts exactly the fixed marker
-        // (mask pair uses dwExtraInfo 0, so it still passes through).
-        // Accepted marked events fall through as physical; everything
-        // else passes through untouched.
+        // injected events (any `dwExtraInfo`); they pass through
+        // untouched and never reach the classifier.
         if injected {
-            let extra = ev.extra;
-            let accepted = SNAP.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .is_some_and(|st| super::accept_proof_injected(extra, st.proof_marker))
-            });
-            if !accepted {
-                // Trace-only: record marker-rejected injected traffic for
-                // the closed vocabulary (modifiers/Win, E8, catalog
-                // chords with Win/armed), bounded with no state change,
-                // so live runs can tell hook-chain/OS echoes (including
-                // the untagged own E8 reentry) apart from classifier
-                // state. Ordinary keys skip without a borrow and leave no
-                // record. The borrow ends before `CallNextHookEx` below.
-                // Skipped entirely unless trace collection is enabled.
-                if diag_on && super::is_callback_diag_candidate(vk) {
-                    SNAP.with(|s| {
-                        let mut borrow = s.borrow_mut();
-                        let Some(st) = borrow.as_mut() else {
-                            return;
-                        };
-                        if !st.cb_diag_enabled {
-                            return;
-                        };
-                        let win_before = st.machine.win_held();
-                        let armed = st.machine.key_is_down(vk);
-                        if !super::callback_diag_allows(vk, win_before, armed, false) {
-                            st.cb_diag.note_filtered();
-                            return;
-                        }
-                        let (ctrl, alt, shift) = st.machine.tracked_modifiers();
-                        let elapsed = started
-                            .as_ref()
-                            .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
-                            .unwrap_or(0);
-                        st.cb_diag.push(CallbackDiag {
-                            vk,
-                            scan,
-                            is_up: flags & LLKHF_UP != 0,
-                            source: CallbackSource::InjectedFiltered,
-                            reason: CallbackReason::InjectedFiltered,
-                            win_before,
-                            win_after: win_before,
-                            shift,
-                            ctrl,
-                            alt,
-                            guard_disagree: false,
-                            win_untracked: super::callback_win_untracked(vk, win_before),
-                            consumed: false,
-                            duration_us: elapsed,
-                        });
+            // Trace-only: record injected traffic for the closed
+            // vocabulary (modifiers/Win, E8, catalog chords with
+            // Win/armed), bounded with no state change, so live runs can
+            // tell hook-chain/OS echoes (including the untagged own E8
+            // reentry) apart from classifier state. Ordinary keys skip
+            // without a borrow and leave no record. The borrow ends
+            // before `CallNextHookEx` below. Skipped entirely unless
+            // trace collection is enabled.
+            if diag_on && super::is_callback_diag_candidate(vk) {
+                SNAP.with(|s| {
+                    let mut borrow = s.borrow_mut();
+                    let Some(st) = borrow.as_mut() else {
+                        return;
+                    };
+                    if !st.cb_diag_enabled {
+                        return;
+                    };
+                    let win_before = st.machine.win_held();
+                    let armed = st.machine.key_is_down(vk);
+                    if !super::callback_diag_allows(vk, win_before, armed) {
+                        st.cb_diag.note_filtered();
+                        return;
+                    }
+                    let (ctrl, alt, shift) = st.machine.tracked_modifiers();
+                    let elapsed = started
+                        .as_ref()
+                        .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
+                        .unwrap_or(0);
+                    st.cb_diag.push(CallbackDiag {
+                        vk,
+                        scan,
+                        is_up: flags & LLKHF_UP != 0,
+                        source: CallbackSource::InjectedFiltered,
+                        reason: CallbackReason::InjectedFiltered,
+                        win_before,
+                        win_after: win_before,
+                        shift,
+                        ctrl,
+                        alt,
+                        guard_disagree: false,
+                        win_untracked: super::callback_win_untracked(vk, win_before),
+                        consumed: false,
+                        duration_us: elapsed,
                     });
-                }
-                // Proof-only: record marker-rejected injected MODIFIER
-                // traffic (modifiers only, bounded, no state change) so
-                // live runs can tell hook-chain/OS echoes apart from
-                // classifier state. The product path (no marker) records
-                // nothing there and still passes through untouched.
-                if super::is_proof_mod_vk(vk) {
-                    SNAP.with(|s| {
-                        let mut borrow = s.borrow_mut();
-                        let Some(st) = borrow.as_mut() else {
-                            return;
-                        };
-                        if st.proof_marker.is_none() {
-                            return;
-                        }
-                        let (ctrl, alt, shift) = st.machine.tracked_modifiers();
-                        let win = st.machine.win_held();
-                        st.mod_diag.push(super::ModTrafficDiag {
-                            vk,
-                            scan,
-                            is_up: flags & LLKHF_UP != 0,
-                            source: super::ModSource::InjectedFiltered,
-                            win_before: win,
-                            win_after: win,
-                            shift_before: shift,
-                            shift_after: shift,
-                            ctrl,
-                            alt,
-                        });
-                    });
-                }
-                return HookVerdict::Pass;
+                });
             }
+            return HookVerdict::Pass;
         }
-        // Reaching here with `injected` true means the fixed proof marker
-        // was accepted above, which is only possible in shortcut-proof:
-        // this is the sole condition that records a proof diagnostic.
-        // The trace-only callback summary below records closed-vocabulary
-        // events on both paths.
-        let marked = injected;
         let is_up = flags & LLKHF_UP != 0;
         // Explicit Esc-cancel edge for an open managed gesture: physical
         // Esc down only (auto-repeat re-sets an already-set edge and
         // bumps the sequence again, harmlessly), never consumed, never
-        // logged, never set from injected or proof-marked input. The
+        // logged, never set from injected input. The
         // owner snapshots the sequence at START and latches only newer
         // edges; hookless paths never set it so their semantics are
         // unchanged.
-        if !marked && !is_up && vk == super::VK_ESCAPE {
+        if !is_up && vk == super::VK_ESCAPE {
             SNAP.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.esc_edge = true;
@@ -405,22 +338,6 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             let fire = SNAP.with(|s| {
                 let mut s = s.borrow_mut();
                 let st = s.as_mut()?;
-                if marked {
-                    let (ctrl, alt, shift) = st.machine.tracked_modifiers();
-                    st.diag.push(MarkedKeyDiag {
-                        vk,
-                        scan,
-                        is_up: true,
-                        win: st.machine.win_held(),
-                        shift_before: shift,
-                        shift_after: shift,
-                        ctrl,
-                        alt,
-                        async_shift: false,
-                        guard_disagree: false,
-                        consumed: false,
-                    });
-                }
                 let installed = st.machine.enabled;
                 // Trace-only Win-up summary (closed Win vocabulary, always
                 // safe): Win-ups always pass; the mask reserve runs in
@@ -429,16 +346,6 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 // send (timed separately in the mask-send aggregate) plus
                 // the downstream chain.
                 let cb_win_before = st.machine.win_held();
-                // Proof-only: a non-injected Win-up classifies as physical
-                // below (via the reserve) while recording nothing
-                // elsewhere; capture its before/after here so the actual
-                // callback Win sequence stays complete. Marked Win-ups
-                // stay exclusively in the marked buffer above.
-                let win_before = if !marked && st.proof_marker.is_some() {
-                    Some(cb_win_before)
-                } else {
-                    None
-                };
                 let fire = Some(super::win_up_mask_reserve(
                     &mut st.machine,
                     &mut st.queue,
@@ -457,11 +364,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                             vk,
                             scan,
                             is_up: true,
-                            source: if marked {
-                                CallbackSource::ProofMarked
-                            } else {
-                                CallbackSource::Physical
-                            },
+                            source: CallbackSource::Physical,
                             reason: CallbackReason::WinUpPass,
                             win_before: cb_win_before,
                             win_after: st.machine.win_held(),
@@ -474,21 +377,6 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                             duration_us: elapsed,
                         });
                     }
-                }
-                if let Some(before) = win_before {
-                    let (ctrl, alt, shift) = st.machine.tracked_modifiers();
-                    st.mod_diag.push(super::ModTrafficDiag {
-                        vk,
-                        scan,
-                        is_up: true,
-                        source: super::ModSource::Physical,
-                        win_before: before,
-                        win_after: st.machine.win_held(),
-                        shift_before: shift,
-                        shift_after: shift,
-                        ctrl,
-                        alt,
-                    });
                 }
                 fire
             });
@@ -520,60 +408,40 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             }
             return HookVerdict::Pass;
         }
-        // Modifiers may already be held when the hook starts, or arrive
-        // injected past the callback guard: when the physical async state
-        // disagrees on Ctrl/Alt for a FRESH chord down, pass through
-        // untouched so preheld unowned modifiers cannot be swallowed.
-        // Armed-hold repeats skip the guard (paired-held check first) so
-        // a consumed sequence stays swallowed until its matching up.
-        // Supported Shift binds from the official async sample instead,
-        // so a preheld Shift correctly selects move/sticky/send (fresh
-        // downs only; armed holds keep their down-time op via stored
-        // origin).
+        // Modifiers may already be held when the hook starts: when the
+        // physical async state disagrees on Ctrl/Alt for a FRESH chord
+        // down, pass through untouched so preheld unowned modifiers
+        // cannot be swallowed. Armed-hold repeats skip the guard
+        // (paired-held check first) so a consumed sequence stays
+        // swallowed until its matching up. Supported Shift binds from
+        // the official async sample instead, so a preheld Shift
+        // correctly selects move/sticky/send (fresh downs only; armed
+        // holds keep their down-time op via stored origin).
         //
-        // The guard and the classification share one borrow so a marked
-        // catalog down records its async sample, tracked state, and final
-        // consume verdict in a single diagnostic.
+        // The guard and the classification share one borrow.
         let consume = SNAP.with(|s| {
             let mut s = s.borrow_mut();
             let st = s.as_mut()?;
-            let mut async_shift = false;
-            let mut guard_disagree = false;
             if !is_up && super::is_chord_vk(vk) {
                 let (ctrl, alt, shift) = st.machine.tracked_modifiers();
                 let async_down = |key: i32| crate::ffi::async_key_down(key as u32);
                 let async_ctrl = async_down(VK_CONTROL as i32);
                 let async_alt = async_down(VK_MENU as i32);
-                async_shift = async_down(VK_SHIFT as i32);
+                let async_shift = async_down(VK_SHIFT as i32);
                 let paired_held = st.machine.key_is_down(vk);
-                guard_disagree = ((async_ctrl && !ctrl) || (async_alt && !alt)) && !paired_held;
+                let guard_disagree = ((async_ctrl && !ctrl) || (async_alt && !alt)) && !paired_held;
                 if !guard_disagree && !paired_held && async_shift != shift {
                     st.machine.sync_shift_from_async(async_shift);
-                }
-                if marked {
-                    st.diag.push(MarkedKeyDiag {
-                        vk,
-                        scan,
-                        is_up: false,
-                        win: st.machine.win_held(),
-                        shift_before: shift,
-                        shift_after: shift,
-                        ctrl,
-                        alt,
-                        async_shift,
-                        guard_disagree,
-                        consumed: false,
-                    });
                 }
                 if guard_disagree {
                     // Trace-only preheld-guard evidence (chord VKs are
                     // candidates; the privacy gate still applies so a
-                    // guard without Win/armed/marked counts filtered).
+                    // guard without Win/armed counts filtered).
                     // Skipped unless trace collection is enabled.
                     if st.cb_diag_enabled {
                         let win_g = st.machine.win_held();
                         let armed_g = st.machine.key_is_down(vk);
-                        if super::callback_diag_allows(vk, win_g, armed_g, marked) {
+                        if super::callback_diag_allows(vk, win_g, armed_g) {
                             let elapsed = started
                                 .as_ref()
                                 .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
@@ -582,11 +450,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                                 vk,
                                 scan,
                                 is_up: false,
-                                source: if marked {
-                                    CallbackSource::ProofMarked
-                                } else {
-                                    CallbackSource::Physical
-                                },
+                                source: CallbackSource::Physical,
                                 reason: CallbackReason::ModifierGuard,
                                 win_before: win_g,
                                 win_after: win_g,
@@ -605,7 +469,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                     return None;
                 }
             }
-            let (ctrl_b, alt_b, shift_b) = st.machine.tracked_modifiers();
+            let (ctrl_b, alt_b, _) = st.machine.tracked_modifiers();
             let win_b = st.machine.win_held();
             // Armed-hold bit BEFORE `classify_and_queue` below: the
             // classifier clears the hold on chord-up, so reading after
@@ -626,9 +490,8 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             let gate = keyboard_fresh_gate(st.active);
             let fg = callback_origin(st);
             let tick = Instant::now();
-            // Reaching here with `injected` true means the fixed proof
-            // marker was accepted above: classify as physical. All other
-            // injected events returned early and never touch the queue.
+            // Injected events returned early above and never touch the
+            // queue; only physical events classify here.
             let out = super::classify_and_queue(
                 &mut st.machine,
                 &mut st.queue,
@@ -639,66 +502,18 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 tick,
                 gate,
             );
-            if marked {
-                let (_, _, shift_a) = st.machine.tracked_modifiers();
-                if !is_up && st.machine.is_owned_physical(vk) {
-                    // The guard record just pushed is the newest record:
-                    // stamp the consume verdict onto it (same borrow, no
-                    // interleaving; classify_and_queue cannot push diag).
-                    if let Some(last) = st.diag.back_mut() {
-                        last.consumed = out == Some(true);
-                        last.shift_after = shift_a;
-                    }
-                } else {
-                    st.diag.push(MarkedKeyDiag {
-                        vk,
-                        scan,
-                        is_up,
-                        win: win_b,
-                        shift_before: shift_b,
-                        shift_after: shift_a,
-                        ctrl: ctrl_b,
-                        alt: alt_b,
-                        async_shift,
-                        guard_disagree,
-                        consumed: out == Some(true),
-                    });
-                }
-            }
-            // Proof-only: a non-injected (physical) modifier reaches here
-            // with `marked == false`, classifies above (may move tracked
-            // state), and records nothing elsewhere. Capture its
-            // before/after so live runs see the actual callback modifier
-            // sequence. Non-modifier physical input is never recorded:
-            // modifiers carry no content. No async sample is taken here
-            // and the verdict below never selects focus/move from it.
-            if !marked && st.proof_marker.is_some() && super::is_proof_mod_vk(vk) {
-                let (_, _, shift_a) = st.machine.tracked_modifiers();
-                st.mod_diag.push(super::ModTrafficDiag {
-                    vk,
-                    scan,
-                    is_up,
-                    source: super::ModSource::Physical,
-                    win_before: win_b,
-                    win_after: st.machine.win_held(),
-                    shift_before: shift_b,
-                    shift_after: shift_a,
-                    ctrl: ctrl_b,
-                    alt: alt_b,
-                });
-            }
-            // Trace-only callback summary for the closed vocabulary
-            // (product and proof paths). Ordinary keys skip without a
-            // record; chord keys without Win/armed/marked count
-            // filtered (Win-not-tracked ambiguity volume without
-            // content). Same borrow, ends before `CallNextHookEx`.
+            // Trace-only callback summary for the closed vocabulary.
+            // Ordinary keys skip without a record; chord keys without
+            // Win/armed count filtered (Win-not-tracked ambiguity volume
+            // without content). Same borrow, ends before
+            // `CallNextHookEx`.
             // Skipped entirely unless trace collection is enabled.
             // `guard_disagree` is always false here (the guard returns
             // early above), so the reason mirrors `classify_and_queue`
             // only. `armed_before`/`win_b` are pre-classification so a
             // chord-up after an early Win-up stays diagnostic.
             if diag_on && st.cb_diag_enabled && super::is_callback_diag_candidate(vk) {
-                if !super::callback_diag_allows(vk, win_b, armed_before, marked) {
+                if !super::callback_diag_allows(vk, win_b, armed_before) {
                     st.cb_diag.note_filtered();
                 } else {
                     let (_, _, shift_a) = st.machine.tracked_modifiers();
@@ -717,11 +532,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                         vk,
                         scan,
                         is_up,
-                        source: if marked {
-                            CallbackSource::ProofMarked
-                        } else {
-                            CallbackSource::Physical
-                        },
+                        source: CallbackSource::Physical,
                         reason,
                         win_before: win_b,
                         win_after: st.machine.win_held(),
@@ -830,9 +641,6 @@ pub fn install(config: KeyboardConfig) -> std::result::Result<crate::ffi::SnapKe
             queue: SnapQueue::new(),
             origins: HashMap::new(),
             active: false,
-            proof_marker: None,
-            diag: MarkedDiagBuf::new(),
-            mod_diag: ModDiagBuf::new(),
             cb_diag: CallbackDiagBuf::new(),
             cb_diag_enabled: false,
             mask_sends: 0,
@@ -850,80 +658,6 @@ pub fn install(config: KeyboardConfig) -> std::result::Result<crate::ffi::SnapKe
             Err("error: SetWindowsHookExW(WH_KEYBOARD_LL) failed".to_owned())
         }
     }
-}
-
-/// Test-only install for `shortcut-proof`: identical callback, dispatcher,
-/// and mask routines, but synthetic input carrying exactly
-/// [`super::SHORTCUT_PROOF_MARKER`] in `dwExtraInfo` classifies as
-/// physical (still origin-gated by the owner recheck). All other injected
-/// input passes through. Never used by product `tile`.
-pub fn install_proof(
-    config: KeyboardConfig,
-) -> std::result::Result<crate::ffi::SnapKeyHook, String> {
-    SNAP.with(|s| {
-        *s.borrow_mut() = Some(SnapHookState {
-            machine: SnapClassify::new(config),
-            queue: SnapQueue::new(),
-            origins: HashMap::new(),
-            active: false,
-            proof_marker: Some(super::SHORTCUT_PROOF_MARKER),
-            diag: MarkedDiagBuf::new(),
-            mod_diag: ModDiagBuf::new(),
-            cb_diag: CallbackDiagBuf::new(),
-            cb_diag_enabled: false,
-            mask_sends: 0,
-            mask_send_max_us: 0,
-            esc_edge: false,
-            esc_seq: 0,
-        });
-    });
-    crate::ffi::set_snapkey_sink(handle_key_event);
-    match crate::ffi::install_snapkey_hook() {
-        Some(hook) => Ok(hook),
-        None => {
-            crate::ffi::clear_snapkey_sink();
-            SNAP.with(|s| *s.borrow_mut() = None);
-            Err("error: SetWindowsHookExW(WH_KEYBOARD_LL) failed".to_owned())
-        }
-    }
-}
-
-/// Owner drain: take all pending proof-only callback diagnostics, oldest
-/// first. Empty on the product path (nothing is ever recorded there).
-pub fn drain_marked_diag() -> Vec<super::MarkedKeyDiag> {
-    SNAP.with(|s| {
-        s.borrow_mut()
-            .as_mut()
-            .map(|st| st.diag.drain())
-            .unwrap_or_default()
-    })
-}
-
-/// Cumulative proof-diagnostic evictions (zero on the product path).
-pub fn marked_diag_dropped() -> u32 {
-    SNAP.with(|s| s.borrow().as_ref().map(|st| st.diag.dropped).unwrap_or(0))
-}
-
-/// Owner drain: take all pending proof-only modifier-traffic
-/// diagnostics, oldest first. Empty on the product path (nothing is ever
-/// recorded there).
-pub fn drain_mod_diag() -> Vec<super::ModTrafficDiag> {
-    SNAP.with(|s| {
-        s.borrow_mut()
-            .as_mut()
-            .map(|st| st.mod_diag.drain())
-            .unwrap_or_default()
-    })
-}
-
-/// Cumulative modifier-traffic evictions (zero on the product path).
-pub fn mod_diag_dropped() -> u32 {
-    SNAP.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|st| st.mod_diag.dropped)
-            .unwrap_or(0)
-    })
 }
 
 /// Owner drain: take all pending trace-only callback summaries, oldest
@@ -961,9 +695,8 @@ pub fn callback_diag_filtered() -> u32 {
 /// Owner switch for trace-only callback collection (`cb_diag` plus the
 /// mask-send aggregate). Applied immediately after install from the
 /// owner's `--trace` flag; the hook collects nothing until enabled.
-/// Proof `diag`/`mod_diag` are unaffected. Narrow setter (not an
-/// install signature change) so the portable product surface is
-/// untouched.
+/// Narrow setter (not an install signature change) so the portable
+/// product surface is untouched.
 pub fn set_callback_diag_enabled(enabled: bool) {
     SNAP.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
@@ -1060,9 +793,6 @@ pub fn test_ensure_state(config: KeyboardConfig) {
             queue: SnapQueue::new(),
             origins: HashMap::new(),
             active: false,
-            proof_marker: None,
-            diag: MarkedDiagBuf::new(),
-            mod_diag: ModDiagBuf::new(),
             cb_diag: CallbackDiagBuf::new(),
             cb_diag_enabled: false,
             mask_sends: 0,

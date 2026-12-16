@@ -66,6 +66,16 @@ pub struct ChildrenOptions {
     pub hwnds: Vec<u64>,
 }
 
+/// Parse a decimal or `0x`/`0X` hex HWND; zero is refused (no null target).
+fn parse_hwnd(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok().filter(|v| *v != 0)
+    } else {
+        t.parse::<u64>().ok().filter(|v| *v != 0)
+    }
+}
+
 /// Parse `children --hwnd HWND [--hwnd HWND ...]`. At least one `--hwnd`
 /// is required; zero targets is a refusal, never an all-window enumeration.
 pub fn parse_children_args(args: &[String]) -> Result<ChildrenOptions, String> {
@@ -77,7 +87,7 @@ pub fn parse_children_args(args: &[String]) -> Result<ChildrenOptions, String> {
             "--hwnd" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| usage.to_owned())?;
-                let hwnd = crate::test_window::parse_hwnd(value).ok_or_else(|| usage.to_owned())?;
+                let hwnd = parse_hwnd(value).ok_or_else(|| usage.to_owned())?;
                 if !hwnds.contains(&hwnd) {
                     hwnds.push(hwnd);
                 }
@@ -90,35 +100,6 @@ pub fn parse_children_args(args: &[String]) -> Result<ChildrenOptions, String> {
         return Err("refuse: children requires at least one --hwnd".to_owned());
     }
     Ok(ChildrenOptions { hwnds })
-}
-
-/// CLI options for the read-only `inspect` command: one frozen allowlist.
-/// Reports fresh identity, rectangles, and eligibility per entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InspectOptions {
-    pub allowlist: PathBuf,
-}
-
-/// Parse `inspect --allowlist PATH`.
-pub fn parse_inspect_args(args: &[String]) -> Result<InspectOptions, String> {
-    let usage = "usage: inspect --allowlist PATH";
-    let mut allowlist: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--allowlist" => {
-                i += 1;
-                let value = args.get(i).ok_or_else(|| usage.to_owned())?;
-                allowlist = Some(PathBuf::from(value));
-                i += 1;
-            }
-            _ => return Err(usage.to_owned()),
-        }
-    }
-    let Some(allowlist) = allowlist else {
-        return Err(usage.to_owned());
-    };
-    Ok(InspectOptions { allowlist })
 }
 
 /// Exact-owner `workspace` control action (normal `tile` only): `select`

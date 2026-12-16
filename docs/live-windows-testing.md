@@ -167,14 +167,11 @@ do not broaden cleanup or repeatedly restart the experiment.
   `mise exec -- just live-lib-mock` run offline parser/seam and fault-injection
   checks. Drivers must call leg cleanup and final cleanup from `finally`;
   the library does not launch a journey or replace its recovery procedure.
-- The legacy [mouse-drag driver](../scripts/windows-mouse-drag.ps1) is parked:
-  `-Live` refuses before effects, foreground/input helpers refuse, and native
-  injection methods are removed. `-Mock` proves containment, not a functioning
-  fixture. Keep input-dependent journeys manual until a replacement receives
+- The retired mouse-drag driver's mock covered containment, not live behavior.
+  Keep input-dependent journeys manual until a replacement receives
   independent invariant review and proves foreground/cursor/caption stability
-  on test-created Notepad/Paint under the scoped owner. Do not bypass the gate
-  by extracting legacy stages or restoring priming methods.
-  User 2026-10-20 accepted: retain these disabled fail-closed legacy stages.
+  on test-created windows under the scoped owner. Do not reuse the retired
+  driver's priming methods.
 - Never fall back to clicks: one pre-guard fallback click reached the operator
   terminal without injected keys. Park the leg instead.
 - A restorable preimage is an actual settings byte copy plus taskbar auto-hide
@@ -207,8 +204,8 @@ do not broaden cleanup or repeatedly restart the experiment.
 - User 2026-10-20 accepted: `directional (--move|--focus) --direction
   (left|right|up|down)` queues one exact-owner request on the normal owner,
   resolves the live foreground and invokes the production directional handler
-  without keyboard injection. It does not require keyboard takeover; proof
-  owners refuse and production origin/lifetime/scope/arrival gates remain.
+  without keyboard injection. It does not require keyboard takeover;
+  production origin/lifetime/scope/arrival gates remain.
   Use the exact running executable, one request at a time; join its
   `directional` / `edge: cli` dispatch line to the production outcome and
   independent readbacks. CLI stdout is queue acceptance, not completion or
@@ -228,7 +225,7 @@ do not broaden cleanup or repeatedly restart the experiment.
 - **User-approved 2026-10-26:** dev-only `migrate-workspace
   --direction (left|right|up|down)` mirrors the exact-owner, normal-owner-only
   control boundary and invokes the production whole-workspace migration
-  handler. Proof owners refuse; suspension, scope and topology fences remain.
+  handler. Suspension, scope and topology fences remain.
   Source resolution uses the same live output context as the migration chord.
   It adds no binding, default chord, input hook or injected-key exception.
   Join its serial `migrate-workspace` / `edge: cli` dispatch to
@@ -239,13 +236,6 @@ do not broaden cleanup or repeatedly restart the experiment.
   owner ticks; an idle queued request is not proof of dispatch. Do not use a
   post-migration numbered select as a supposedly harmless wake: indices refer
   to the changed ring and can switch views.
-- The agent-owned identity-tagged `tiler-test-window.exe` is retained only for
-  the proofs explicitly bound to it until ported: the non-hooking lifecycle
-  `run --hide` proof and the documented private cloak proof (`cloak HWND
-  --tag TAG --seconds N --stop-file PATH --log PATH`, `uncloak`,
-  `cloak-observe`). New Windows agent live legs use the live fixture, scoped with
-  `--scope-exe tiler-live-fixture.exe` (see Fixture-First Live Tests below).
-  Do not cite private proofs as fixture coverage.
 - Trace runs write run logs and provenance sidecars to
   `%LOCALAPPDATA%\omnitiler\session-1\`. Input queue age, owner work and
   render/drag-preview activity are summarized at most once per second, with
@@ -298,11 +288,6 @@ do not broaden cleanup or repeatedly restart the experiment.
   naming them explicitly. Rationale: fixture windows are predictable,
   controllable and observable (caller ids, observed predicates, per-field
   outcomes), and fixture-only scope protects the operator desktop.
-- The agent-owned `tiler-test-window.exe` helper is retained only for the
-  proofs explicitly bound to it until ported (the `run --hide` lifecycle proof
-  and the documented private cloak proof named above);
-  it is not the default for new agent legs. Do not cite private proofs
-  as fixture coverage.
 - Native Windows standalone and fixture-only integrated smoke passed on both
   outputs (2026-10-20): dynamic controls, directional focus/move, cross-output
   send/follow and workspace roundtrips, with independent native readbacks and
@@ -323,6 +308,19 @@ do not broaden cleanup or repeatedly restart the experiment.
   (`shutdown`, remove only the owned run dir -- the pipe endpoint is
   kernel-namespace, no file to delete -- `just stop`, verify owned resources
   and clean ledger).
+
+### Fixture window recovery check
+
+The opt-in lifecycle test commits one fixture window claim to an isolated
+ledger, hides the window through the fixture, then uses the product reveal
+path to verify the same window is visible at the original geometry and the
+claim is retired. It does not start the tiler owner or exercise forced loss.
+
+```powershell
+mise exec -- cargo build --locked -p tiler-live-fixture
+$env:TILER_LIVE_FIXTURE_EXE = (Resolve-Path target/debug/tiler-live-fixture.exe).Path
+mise exec -- cargo test --locked -p tiler-windows --lib hidden_fixture_window_revealed -- --ignored
+```
 
 ## Sandbox Registry And Policy Experiments (deferred to Phase 4)
 

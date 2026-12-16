@@ -332,59 +332,6 @@ pub const fn toggle_gate_outcome(suspended: bool, elevated: bool) -> Option<&'st
     }
 }
 
-/// Stateless pre-frame verdict for one allowlisted entry: frozen-identity
-/// matching plus window state, available before (and without) any frame
-/// query. This is the production decision path for the inspection report
-/// when geometry is absent: legitimately hidden (passive) or minimized exact
-/// helpers keep full identity match with an accurate skip, while a
-/// non-matching identity is a true unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatelessVerdict {
-    /// Verdict for this pass: report identity state with this skip and
-    /// perform no geometry read and no actuation.
-    Report {
-        identity_match: bool,
-        eligible: bool,
-        skip: SkipReason,
-    },
-    /// Identity matched a visible, non-minimized window: frame queries and
-    /// `classify` are still required.
-    NeedsGeometry,
-}
-
-/// Map `(identity_match, visible, minimized)` to the inspection verdict.
-/// Mismatch beats visibility (a foreign window at a frozen HWND is unknown
-/// even when visible); hidden beats minimized; minimized needs no frame.
-#[must_use]
-pub const fn inspect_stateless_verdict(
-    identity_match: bool,
-    visible: bool,
-    minimized: bool,
-) -> StatelessVerdict {
-    if !identity_match {
-        return StatelessVerdict::Report {
-            identity_match: false,
-            eligible: false,
-            skip: SkipReason::IdentityChanged,
-        };
-    }
-    if !visible {
-        return StatelessVerdict::Report {
-            identity_match: true,
-            eligible: false,
-            skip: SkipReason::Hidden,
-        };
-    }
-    if minimized {
-        return StatelessVerdict::Report {
-            identity_match: true,
-            eligible: false,
-            skip: SkipReason::Minimized,
-        };
-    }
-    StatelessVerdict::NeedsGeometry
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

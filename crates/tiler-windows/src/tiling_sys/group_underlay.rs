@@ -213,17 +213,6 @@ pub(super) fn refresh_group_underlay(
         hide_underlay(state, "idle");
         return;
     }
-    if let Some(entries) = state.allowlist.as_ref() {
-        let entry = entries.iter().find(|e| e.hwnd == foreground);
-        let Some(entry) = entry else {
-            hide_underlay(state, "allowlist-changed");
-            return;
-        };
-        if verify_proof_owned(foreground, entry, me).is_err() {
-            hide_underlay(state, "identity-changed");
-            return;
-        }
-    }
     let hwnd = foreground as isize as HWND;
     let window = match observe_window(hwnd, me, fulls, &mut state.tokens) {
         Ok(window) => window,

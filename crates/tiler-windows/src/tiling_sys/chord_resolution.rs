@@ -39,7 +39,6 @@ pub(super) struct ChordReject {
 /// fences. Drops stale membership as a side effect; the caller logs.
 pub(super) fn resolve_chord_target(
     state: &mut TileLoop,
-    me: &ProcessIdentity,
     areas: &[MonitorArea],
     origin: &SnapOrigin,
 ) -> std::result::Result<ChordTarget, ChordReject> {
@@ -89,15 +88,6 @@ pub(super) fn resolve_chord_target(
         state.snap_advance = None;
         return Err(reject("unmanaged"));
     };
-    if let Some(entries) = state.allowlist.as_ref() {
-        let owned = entries
-            .iter()
-            .find(|e| e.hwnd == member_key.hwnd)
-            .is_some_and(|entry| verify_proof_owned(member_key.hwnd, entry, me).is_ok());
-        if !owned {
-            return Err(reject("identity-changed"));
-        }
-    }
     if !scope_allows(&state.scope, &stored.exe_path)
         || !hosted_gate_allows(
             &stored.exe_path,

@@ -68,27 +68,6 @@ pub const VK_RMENU: u32 = 165;
 // looks like a naked Win tap, and no modifier state is perturbed.
 pub const VK_MASK: u32 = 0xE8;
 
-/// Fixed test-only injection marker for the `shortcut-proof` command
-/// (`dwExtraInfo` on the synthetic `SendInput` records). ASCII "TLRPROOF":
-/// recognizable in a debugger, never a real input tag. Product `tile`
-/// installs with no marker and filters ALL `LLKHF_INJECTED`; only
-/// `shortcut-proof` (frozen allowlist, owned helpers) accepts exactly this
-/// value, and the owner recheck still gates every intent against fresh
-/// observation. Never add marker acceptance to the product path.
-pub const SHORTCUT_PROOF_MARKER: u64 = 0x544C52_50524F4F46;
-
-/// Portable test-only injection decision: true only for the exact fixed
-/// marker. Product passes `None` (never accepts); `shortcut-proof` passes
-/// `Some(SHORTCUT_PROOF_MARKER)` and the caller additionally requires the
-/// event's `dwExtraInfo` to equal the marker. Any other value passes through.
-#[must_use]
-pub const fn accept_proof_injected(extra_info: u64, proof: Option<u64>) -> bool {
-    match proof {
-        Some(marker) => marker == SHORTCUT_PROOF_MARKER && extra_info == SHORTCUT_PROOF_MARKER,
-        None => false,
-    }
-}
-
 /// Bounded callback intent queue. Saturation fails closed (pass-through) with
 /// an explicit loss counter, so omissions can never masquerade as suppression.
 pub const INTENT_QUEUE_CAP: usize = 512;

@@ -79,7 +79,6 @@ fn observed_window() -> ObservedWindow {
             exe_path: "C:\\Apps\\app.exe".to_owned(),
             user_sid: "S-1-5-21-1000".to_owned(),
             session_id: 1,
-            tag: "tag-1".to_owned(),
         },
         facts: plain_facts(),
         member_tag: Some("tag-1".to_owned()),

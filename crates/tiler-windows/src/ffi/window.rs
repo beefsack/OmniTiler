@@ -5,7 +5,7 @@
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, RECT, SetLastError};
 use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetDesktopWindow,
@@ -65,10 +65,6 @@ pub fn window_thread_id(hwnd: u64) -> u32 {
 
 pub fn current_thread_id() -> u32 {
     unsafe { GetCurrentThreadId() }
-}
-
-pub fn attach_thread_input(from: u32, to: u32, attach: bool) -> bool {
-    unsafe { AttachThreadInput(from, to, attach as i32) != 0 }
 }
 
 /// Raw style-word read (no error discrimination, as before).
@@ -429,13 +425,6 @@ fn system_metric_for_dpi_local(index: i32, dpi: u32) -> i32 {
     } else {
         unsafe { GetSystemMetrics(index) }
     }
-}
-
-/// Synchronous show command reporting whether the window was previously
-/// visible (the `ShowWindow` return contract). The caller decides what a
-/// previously-invisible window means instead of trusting the call.
-pub fn show_window_prev_visible(hwnd: u64, cmd: i32) -> bool {
-    unsafe { ShowWindow(hwnd_of(hwnd), cmd) != 0 }
 }
 
 /// Exactly like `SetWindowPos` plus `GetLastError`: `(applied, err)`, so

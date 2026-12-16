@@ -1,5 +1,5 @@
 param(
-  [ValidateSet("lifecycle-smoke", "dev", "stop", "proof", "tile", "settings")]
+  [ValidateSet("lifecycle-smoke", "dev", "stop", "tile", "settings")]
   [string]$Action = "dev",
   [string]$Mode = "",
   [string]$TileArgs = ""
@@ -11,7 +11,6 @@ $Scripts = Join-Path $Repo "scripts"
 $DevDir = Join-Path $Target "windows-dev"
 $PointerFile = Join-Path $DevDir "current-dev-payload.txt"
 $OwnerName = "tiler-windows.exe"
-$HelperName = "tiler-test-window.exe"
 
 function Fail([string]$Msg) { throw $Msg }
 function Invoke-Native([string]$Exe, [string[]]$CliArgs) {
@@ -93,12 +92,6 @@ function Assert-OwnerReady([string]$Payload, [string]$Tag) {
   if (-not (Test-ExeEqual "$($ready.owner.exe_path)" "$Payload")) { Fail "$Tag owner peer mismatch" }
   Assert-ParentIsExplorer ([int]$ready.owner.pid)
   return $ready
-}
-function Stop-OwnerVerified([string]$Payload, [bool]$Force, [string]$Tag) {
-  if ($Force) { $st = Invoke-Native $Payload @("emergency-stop") | ConvertFrom-Json }
-  else { $st = Invoke-Native $Payload @("stop") | ConvertFrom-Json }
-  if (-not $st.owner_exited) { Fail "$Tag stop no exit" }
-  return $st
 }
 function Assert-DevMode([string]$Mode) {
   if ($Mode -ne "" -and $Mode -ne "verbose" -and $Mode -ne "trace") {
@@ -309,7 +302,6 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
     $debugExe = Join-Path $Target "debug\$OwnerName"
     if (-not (Test-Path -LiteralPath $debugExe -PathType Leaf)) { Fail "refuse: missing exe: $debugExe" }
     $DevSessionDir = ""
-    $helperDst = Join-Path $DevDir $HelperName
     if ($Action -eq "dev") {
       # Foreground dev runs from a fresh GUID child dir: the unique exe path
       # attributes the launch via the existing caller_owns exe equality.
@@ -319,7 +311,6 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
       $DevSessionDir = Join-Path $DevDir ([guid]::NewGuid().ToString("N"))
       New-Item -ItemType Directory -Force -Path $DevSessionDir | Out-Null
       $payload = Join-Path $DevSessionDir $OwnerName
-      $helperDst = Join-Path $DevSessionDir $HelperName
     } else {
       # tile/lifecycle-smoke keep the existing fixed-payload semantics: stop a
       # previous fixed-payload owner, never another exe (native caller_owns
@@ -328,7 +319,6 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
       New-Item -ItemType Directory -Force -Path $DevDir | Out-Null
     }
     Copy-Item (Join-Path $Target "debug\$OwnerName") $payload -Force
-    Copy-Item (Join-Path $Target "debug\$HelperName") $helperDst -Force
     # Launch provenance: source + artifact identity bound immediately after
     # build, before the owner starts. The launch commit is the build source,
     # never a claim about an embedded binary identity.
@@ -336,17 +326,14 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
     $provDirtyRaw = (& git -C $Repo status --short | Out-String).Trim()
     $provDirty = ($provDirtyRaw.Length -gt 0)
     $provOwnerHash = (Get-FileHash $payload -Algorithm SHA256).Hash
-    $provHelperHash = (Get-FileHash $helperDst -Algorithm SHA256).Hash
     if ($Action -eq "tile") {
       # Normal user tiling only (explicit user dogfood): requires
-      # `--user-start` in TileArgs and refuses any `--allowlist`. Proof uses
-      # `tile-proof` via scripts/windows-tiling.ps1 so lost arguments can
-      # never fall back to tiling the whole desktop.
+      # `--user-start` in TileArgs and refuses any `--allowlist`.
       if ($TileArgs -notmatch "(^|\s)--user-start(\s|$)") {
         Fail "refuse: tile requires explicit --user-start in TileArgs"
       }
       if ($TileArgs -match "(^|\s)--allowlist(\s|$)") {
-        Fail "refuse: tile never takes --allowlist; proof uses tile-proof"
+        Fail "refuse: tile never takes --allowlist"
       }
       $runArgs = "tile $TileArgs"
       $tag = "tile"
@@ -354,9 +341,9 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
       # Foreground dev: normal user tiling via the existing tile loop. The
       # script adds --user-start automatically; only trace mode adds --trace.
       # Extra TileArgs pass through as a raw string. --allowlist is refused
-      # here like tile (proof uses tile-proof).
+      # here like tile.
       if ($TileArgs -match "(^|\s)--allowlist(\s|$)") {
-        Fail "refuse: tile never takes --allowlist; proof uses tile-proof"
+        Fail "refuse: tile never takes --allowlist"
       }
       $runArgs = "tile $TileArgs"
       if ($runArgs -notmatch "(^|\s)--user-start(\s|$)") { $runArgs += " --user-start" }
@@ -395,7 +382,6 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
           dirty         = $provDirty
           dirty_detail  = $provDirtyRaw
           owner_sha256  = $provOwnerHash
-          helper_sha256 = $provHelperHash
           argv          = $runArgs
           payload_path  = $payload
           log_path      = "$($ready.log_path)"
@@ -439,7 +425,6 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
       dirty         = $provDirty
       dirty_detail  = $provDirtyRaw
       owner_sha256  = $provOwnerHash
-      helper_sha256 = $provHelperHash
       argv          = $runArgs
       payload_path  = $payload
       log_path      = "$($ready.log_path)"
@@ -481,83 +466,3 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
   }
   exit 0
 }
-if (-not (Test-Path $Target)) { Fail "missing target/ parent" }
-if (-not (Test-Path $Scripts)) { Fail "missing scripts/ parent" }
-$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$proofDir = Join-Path $Target "windows-proof\$stamp-$PID"
-New-Item -ItemType Directory -Force -Path $proofDir | Out-Null
-$steps = [System.Collections.ArrayList]@()
-function Rec([string]$Name, $Data) { $null = $steps.Add(@{ name = $Name; data = $Data }) }
-$commit = (& git rev-parse HEAD | Out-String).Trim()
-$dirty = (& git status --short | Out-String).Trim()
-$actorPid = $PID
-$actorExe = (Get-Process -Id $PID).Path
-$actorPar = (Get-CimProc $PID).ParentProcessId
-$devPayload = Join-Path $DevDir $OwnerName
-$devHelper = Join-Path $DevDir $HelperName
-if (-not (Test-Path $devPayload)) { Fail "no dev payload $devPayload" }
-if (-not (Test-Path $devHelper)) { Fail "no dev helper $devHelper" }
-$ident = (Invoke-Native $devPayload @("identity") | ConvertFrom-Json)
-$artHash = (Get-FileHash $devPayload -Algorithm SHA256).Hash
-$helpHash = (Get-FileHash $devHelper -Algorithm SHA256).Hash
-Rec "env" @{ commit = $commit; dirty = $dirty; actorPid = $actorPid; actorExe = $actorExe; actorParent = $actorPar; sid = $ident.process.user_sid; session = $ident.process.session_id; il = $ident.integrity_level; ownerHash = $artHash; helperHash = $helpHash; payloadPath = $devPayload; helperPath = $devHelper; ledgerDirectory = "$($ident.ledger_directory)" }
-function Proof-NoHide([string]$Payload, [bool]$Force) {
-  $tag = $Force ? "nohide-forced" : "nohide-grace"
-  Start-ExplorerGui $Payload "run --seconds 600" (Split-Path -Parent $Payload)
-  $ready = Assert-OwnerReady $Payload $tag
-  Rec "$tag-ready" $ready
-  $st = Stop-OwnerVerified $Payload $Force $tag
-  Rec "$tag-stop" $st
-  $alive = Test-ProcessAliveSameCreation ([int]$ready.owner.pid) "$($ready.owner.process_creation)"
-  if ($alive) { Fail "$tag owner alive" }
-  $r = Invoke-Native $Payload @("restore") | ConvertFrom-Json
-  Rec "$tag-restore" $r
-}
-Proof-NoHide $devPayload $false
-Proof-NoHide $devPayload $true
-$hBin = Join-Path $DevDir $HelperName
-$receipt = Join-Path $proofDir "window.json"
-if (Test-Path $receipt) { Fail "receipt preexists $receipt" }
-Start-ExplorerGui $hBin "run --seconds 600 --receipt `"$receipt`"" $proofDir
-$hDeadline = (Get-Date).AddSeconds(5)
-while (-not (Test-Path $receipt)) { if ((Get-Date) -gt $hDeadline) { Fail "helper receipt timeout" }; Start-Sleep -Milliseconds 200 }
-$hsnap = Get-Content $receipt -Raw | ConvertFrom-Json
-Rec "helper-baseline" $hsnap
-if (-not (Test-ExeEqual "$($hsnap.process.exe_path)" "$hBin")) { Fail "helper peer mismatch" }
-Assert-ParentIsExplorer ([int]$hsnap.process.pid)
-$insp = Invoke-Native $hBin @("inspect", "$($hsnap.hwnd)") | ConvertFrom-Json
-if ($insp.tag -ne $hsnap.tag -or "$($insp.process.process_creation)" -ne "$($hsnap.process.process_creation)") { Fail "helper baseline mismatch" }
-function Proof-Hide([string]$Payload, [string]$HBin, [object]$Base, [bool]$Force) {
-  $tag = $Force ? "hide-forced" : "hide-grace"
-  Start-ExplorerGui $Payload "run --seconds 120 --hide $($Base.hwnd)" (Split-Path -Parent $Payload)
-  $ready = Assert-OwnerReady $Payload $tag
-  Rec "$tag-ready" $ready
-  $hid = Invoke-Native $HBin @("inspect", "$($Base.hwnd)") | ConvertFrom-Json
-  if ($hid.visible -ne $false -or $hid.tag -ne $Base.tag) { Fail "$tag not hidden" }
-  $st = Stop-OwnerVerified $Payload $Force $tag
-  $alive = Test-ProcessAliveSameCreation ([int]$ready.owner.pid) "$($ready.owner.process_creation)"
-  if ($alive) { Fail "$tag owner alive" }
-  $still = Invoke-Native $HBin @("inspect", "$($Base.hwnd)") | ConvertFrom-Json
-  if ($still.visible -ne $false -or $still.tag -ne $Base.tag -or "$($still.process.process_creation)" -ne "$($Base.process.process_creation)") { Fail "$tag helper changed" }
-  Rec "$tag-stop" @{ stop = $st; helper = $still }
-  $r = Invoke-Native $Payload @("restore") | ConvertFrom-Json
-  $back = Invoke-Native $HBin @("inspect", "$($Base.hwnd)") | ConvertFrom-Json
-  if ($back.visible -ne $true -or $back.tag -ne $Base.tag -or [int]$back.process.pid -ne [int]$Base.process.pid -or "$($back.process.process_creation)" -ne "$($Base.process.process_creation)" -or "$($back.process.user_sid)" -ne "$($Base.process.user_sid)" -or [int]$back.process.session_id -ne [int]$Base.process.session_id -or -not (Test-ExeEqual "$($back.process.exe_path)" "$($Base.process.exe_path)")) { Fail "$tag restore readback" }
-  if ($back.left -ne $Base.left -or $back.top -ne $Base.top -or $back.right -ne $Base.right -or $back.bottom -ne $Base.bottom) { Fail "$tag rect changed" }
-  Rec "$tag-restore" @{ restore = $r; readback = $back }
-}
-Proof-Hide $devPayload $hBin $hsnap $false
-Proof-Hide $devPayload $hBin $hsnap $true
-$closed = Invoke-Native $hBin @("close", "$($hsnap.hwnd)", "--tag", "$($hsnap.tag)") | ConvertFrom-Json
-Rec "helper-close" $closed
-$exitDeadline = (Get-Date).AddSeconds(5)
-while ($true) {
-  $held = Test-ProcessAliveSameCreation ([int]$hsnap.process.pid) "$($hsnap.process.process_creation)"
-  if (-not $held) { break }
-  if ((Get-Date) -gt $exitDeadline) { Fail "helper exit timeout" }
-  Start-Sleep -Milliseconds 200
-}
-Assert-LedgerClean $devPayload
-$report = @{ steps = $steps }
-$report | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $proofDir "report.json")
-$report | ConvertTo-Json -Depth 8 | Write-Output

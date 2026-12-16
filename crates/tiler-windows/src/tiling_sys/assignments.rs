@@ -83,14 +83,6 @@ pub(super) fn ensure_workspace_assignments(
                 session_id: window.identity.session_id,
                 exe_path: window.identity.exe_path.clone(),
             };
-            if let Some(entries) = state.allowlist.as_ref() {
-                let Some(entry) = entries.iter().find(|e| e.hwnd == key.hwnd) else {
-                    continue;
-                };
-                if verify_proof_owned(key.hwnd, entry, me).is_err() {
-                    continue;
-                }
-            }
             let admitted = match crate::product_hide::sys::classify_candidate(window.hwnd, me) {
                 crate::product_hide::sys::CandidateStatus::Admissible(snap)
                 | crate::product_hide::sys::CandidateStatus::Retained(snap) => snap,

@@ -93,7 +93,6 @@ fn observed(hwnd: u64, token: &str) -> super::ObservedWindow {
             exe_path: me.exe_path,
             user_sid: me.user_sid,
             session_id: me.session_id,
-            tag: String::new(),
         },
         facts: crate::tiling::WindowFacts {
             visible: true,

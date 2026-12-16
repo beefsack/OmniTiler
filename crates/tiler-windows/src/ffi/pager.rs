@@ -327,8 +327,8 @@ impl PagerWindow {
         // while tracing (the host enables before the first pager operation);
         // the tiler-create event below carries the strip args plus DPI.
         // No extra native query runs here.
-        if let Some(token) = super::pager_trace::assign_window(hwnd) {
-            super::pager_trace::push_tiler_create(token, strip.x, strip.y, strip.w, strip.h, dpi);
+        if let Some(token) = crate::pager_trace::assign_window(hwnd) {
+            crate::pager_trace::push_tiler_create(token, strip.x, strip.y, strip.w, strip.h, dpi);
         }
         Some(Self { hwnd, dpi, state })
     }
@@ -349,7 +349,7 @@ impl PagerWindow {
     pub fn move_show(&self, strip: Rect) {
         // Trace before the native call so the batch keeps causal order;
         // the push holds no borrow over `SetWindowPos`.
-        super::pager_trace::push_tiler_move(self.hwnd, strip.x, strip.y, strip.w, strip.h);
+        crate::pager_trace::push_tiler_move(self.hwnd, strip.x, strip.y, strip.w, strip.h);
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -374,7 +374,7 @@ impl PagerWindow {
             // Only actual show effects trace: steady-state visible windows
             // stay silent. Push before `ShowWindow` (causal order, no
             // borrow held over the call); disabled tracing is a no-op.
-            super::pager_trace::push_tiler_ensure(self.hwnd);
+            crate::pager_trace::push_tiler_ensure(self.hwnd);
             unsafe {
                 ShowWindow(self.hwnd, SW_SHOWNA);
             }
@@ -387,7 +387,7 @@ impl PagerWindow {
     /// Hide (suppression turns): the window persists for the next safe
     /// turn, so no destroy/create churn hides information.
     pub fn hide(&self) {
-        super::pager_trace::push_tiler_hide(self.hwnd);
+        crate::pager_trace::push_tiler_hide(self.hwnd);
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -395,7 +395,7 @@ impl PagerWindow {
 
     /// Reassert topmost without moving, sizing, or activating.
     pub fn reassert_topmost(&self) {
-        super::pager_trace::push_tiler_reassert(self.hwnd);
+        crate::pager_trace::push_tiler_reassert(self.hwnd);
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -537,8 +537,8 @@ impl Drop for PagerWindow {
         // Trace the destroy effect with its token before unregistering: the
         // later OS `WM_DESTROY` then reads `unknown` honestly. Pushes hold
         // no borrow over `DestroyWindow`.
-        if let Some(token) = super::pager_trace::revoke_window(self.hwnd) {
-            super::pager_trace::push_tiler_destroy(token);
+        if let Some(token) = crate::pager_trace::revoke_window(self.hwnd) {
+            crate::pager_trace::push_tiler_destroy(token);
         }
         unregister_window(self.hwnd);
         unsafe {
@@ -797,7 +797,7 @@ unsafe extern "system" fn pager_wnd_proc(
     if msg == WM_CREATE {
         // Pre-registration native create: no lifecycle token yet, so the
         // trace records `unknown` explicitly. No borrow held.
-        super::pager_trace::push_os_create(hwnd);
+        crate::pager_trace::push_os_create(hwnd);
         let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -837,7 +837,7 @@ unsafe extern "system" fn pager_wnd_proc(
         want_stale_hide();
         // Calibration hide is an app-local native effect on this overlay:
         // trace before the call (causal order, no borrow held).
-        super::pager_trace::push_calib_hide(hwnd);
+        crate::pager_trace::push_calib_hide(hwnd);
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
             InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -853,7 +853,7 @@ unsafe extern "system" fn pager_wnd_proc(
         if lparam != 0 {
             let pos = unsafe { &*(lparam as *const WINDOWPOS) };
             if msg == WM_WINDOWPOSCHANGING {
-                super::pager_trace::push_pos_changing(
+                crate::pager_trace::push_pos_changing(
                     hwnd,
                     pos.flags,
                     pos.hwndInsertAfter,
@@ -863,7 +863,7 @@ unsafe extern "system" fn pager_wnd_proc(
                     pos.cy,
                 );
             } else {
-                super::pager_trace::push_pos_changed(
+                crate::pager_trace::push_pos_changed(
                     hwnd,
                     pos.flags,
                     pos.hwndInsertAfter,
@@ -874,29 +874,29 @@ unsafe extern "system" fn pager_wnd_proc(
                 );
             }
         } else if msg == WM_WINDOWPOSCHANGING {
-            super::pager_trace::push_pos_changing_unknown(hwnd);
+            crate::pager_trace::push_pos_changing_unknown(hwnd);
         } else {
-            super::pager_trace::push_pos_changed_unknown(hwnd);
+            crate::pager_trace::push_pos_changed_unknown(hwnd);
         }
     }
     if msg == WM_SHOWWINDOW {
-        super::pager_trace::push_show(hwnd, wparam != 0, lparam as u32);
+        crate::pager_trace::push_show(hwnd, wparam != 0, lparam as u32);
     }
     if msg == WM_ERASEBKGND {
         // Erase observes only: the HDC word never leaves, handling still
         // falls through to `DefWindowProcW` unchanged.
-        super::pager_trace::push_erase(hwnd);
+        crate::pager_trace::push_erase(hwnd);
     }
     if msg == WM_SIZE {
         let w = (lparam as u32 & 0xffff) as i32;
         let h = ((lparam as u32 >> 16) & 0xffff) as i32;
-        super::pager_trace::push_size(hwnd, wparam as u32, w, h);
+        crate::pager_trace::push_size(hwnd, wparam as u32, w, h);
     }
     if msg == WM_MOVE {
         let raw = lparam as u32;
         let x = (raw & 0xffff) as u16 as i16 as i32;
         let y = ((raw >> 16) & 0xffff) as u16 as i16 as i32;
-        super::pager_trace::push_move(hwnd, x, y);
+        crate::pager_trace::push_move(hwnd, x, y);
     }
     if msg == WM_MOUSEACTIVATE {
         return MA_NOACTIVATE as LRESULT;
@@ -905,7 +905,7 @@ unsafe extern "system" fn pager_wnd_proc(
         // Paint begin/end bracket the GDI path: begin pushes at entry,
         // end pushes after `EndPaint`. No borrow held over either native
         // call and no render behavior change.
-        super::pager_trace::push_paint_begin(hwnd);
+        crate::pager_trace::push_paint_begin(hwnd);
         // Clone the painted snapshot under validation, then paint with no
         // borrow held: nothing aliases the live state during GDI calls.
         if let Some((frame, font, dpi)) =
@@ -913,7 +913,7 @@ unsafe extern "system" fn pager_wnd_proc(
         {
             paint_frame(hwnd, &frame, font, dpi);
         }
-        super::pager_trace::push_paint_end(hwnd);
+        crate::pager_trace::push_paint_end(hwnd);
         return 0;
     }
     if msg == WM_LBUTTONDOWN {
@@ -934,7 +934,7 @@ unsafe extern "system" fn pager_wnd_proc(
         // Owned by the window value (unregister-then-destroy there): never
         // touch state here, so exactly one owner exists either way. The
         // token was revoked at destroy time, so this reads `unknown`.
-        super::pager_trace::push_os_destroy(hwnd);
+        crate::pager_trace::push_os_destroy(hwnd);
         let _ = wparam;
         return 0;
     }

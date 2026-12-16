@@ -38,7 +38,6 @@ fn idle_deadlines() -> OwnerDeadlines {
         restore_until: None,
         pending_until: None,
         pager_maintenance_at: None,
-        snap_retry_at: None,
         pager_retry_at: None,
         pager_icon_retry_at: None,
         gaming_due_at: None,
@@ -95,9 +94,6 @@ fn each_armed_deadline_bounds_the_wait() {
     let mut deadlines = idle_deadlines();
     deadlines.pager_maintenance_at = Some(now + Duration::from_secs(2));
     assert!((1900..=2000).contains(&owner_deadline_source(now, &deadlines).requested_ms));
-    let mut deadlines = idle_deadlines();
-    deadlines.snap_retry_at = Some(now + Duration::from_secs(5));
-    assert!((4900..=5000).contains(&owner_deadline_source(now, &deadlines).requested_ms));
     let mut deadlines = idle_deadlines();
     deadlines.pager_retry_at = Some(now + Duration::from_secs(5));
     assert!((4900..=5000).contains(&owner_deadline_source(now, &deadlines).requested_ms));
@@ -807,11 +803,11 @@ fn deadline_selection_is_deterministic_across_armed_sets() {
     });
     assert_eq!(sel.source, OwnerWaitSource::Pending);
     let sel = mixed(&|d| {
-        d.snap_retry_at = Some(now + Duration::from_secs(5));
         d.pager_retry_at = Some(now + Duration::from_secs(5));
+        d.pager_icon_retry_at = Some(now + Duration::from_secs(5));
     });
-    // Equal instants: `snap_retry` precedes `pager_retry` in order.
-    assert_eq!(sel.source, OwnerWaitSource::SnapRetry);
+    // Equal instants: `pager_retry` precedes `icon_retry` in order.
+    assert_eq!(sel.source, OwnerWaitSource::PagerRetry);
     let sel = mixed(&|d| {
         d.gesture_open = true;
         d.monitor_due_at = Some(now + Duration::from_secs(2));

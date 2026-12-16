@@ -38,9 +38,8 @@
 //! - [`shell`]: shell launch verbs.
 //! - [`sync`]: auto-reset event creation/signalling/probing.
 //! - [`fs`]: directory-change notification watches plus atomic file moves.
-//! - [`test_window`]: message-only and owned overlapped test windows (test
-//!   support only).
-//! - [`cloak`]: experimental owned-helper private COM cloak and taskbar calls.
+//! - `test_window`: message-only and owned overlapped test windows
+//!   (`cfg(test)` only; no test constructor in production).
 //! - [`overlay`]: owned layered-overlay carrier (active border, group
 //!   underlay, drop preview): class registration, the accent-version window
 //!   procedure, DIB presentation with caller painters, and placement.
@@ -50,7 +49,6 @@
 //! - [`icons`]: icon-handle ownership plus worker-rendered pixel buffers.
 
 pub mod accent;
-pub mod cloak;
 pub mod display_identity;
 pub mod dpi;
 pub mod enumeration;
@@ -62,7 +60,6 @@ pub mod input;
 pub mod llhook;
 pub mod overlay;
 pub mod pager;
-pub mod pager_trace;
 pub mod process;
 pub mod pump;
 pub mod raw_input;
@@ -72,15 +69,12 @@ pub mod settings_window;
 pub mod shell;
 pub mod sync;
 pub mod sysparam;
+#[cfg(test)]
 pub mod test_window;
 pub mod tray;
 pub mod window;
 
 pub use accent::{AccentStage, OwnerAccentSource, accent_version};
-pub use cloak::{
-    EXPECTED_BUILD as CLOAK_EXPECTED_BUILD, check_experimental_gate, cloak_hwnd, cloak_mask_of,
-    taskbar_add_tab, taskbar_delete_tab, uncloak_hwnd,
-};
 pub use display_identity::monitor_identities;
 pub(crate) use dpi::with_pm_v2;
 pub use dpi::{set_process_pm_v2, system_metric, system_metric_for_dpi, thread_pm_v2_active};
@@ -104,9 +98,8 @@ pub use input::{
 #[cfg(test)]
 pub use llhook::drive_snapkey;
 pub use llhook::{
-    HookVerdict, KeyEvent, SnapKeyHook, WinArrowHook, clear_snapkey_sink, clear_winarrow_sink,
-    install_snapkey_hook, install_winarrow_hook, set_snapkey_sink, set_winarrow_sink,
-    uninstall_snapkey_hook, uninstall_winarrow_hook,
+    HookVerdict, KeyEvent, SnapKeyHook, clear_snapkey_sink, install_snapkey_hook, set_snapkey_sink,
+    uninstall_snapkey_hook,
 };
 pub use overlay::{
     OverlayClass, create_overlay_window, destroy_overlay, hide_overlay, overlay_alive, place_above,
@@ -136,24 +129,22 @@ pub use settings_dialog::{DiscardEnd, PreviewEnd, ask_discard, ask_preview, show
 pub use shell::open_url;
 pub use sync::{create_auto_reset_event, event_signaled, signal_event};
 pub use sysparam::{get_win_arranging, set_win_arranging_session};
-pub use test_window::{
-    OwnedCreateError as FfiOwnedCreateError, OwnedWindow as FfiOwnedTestWindow,
-    PumpError as FfiPumpError, TestWindow,
-};
+#[cfg(test)]
+pub use test_window::TestWindow;
 pub use tray::{
     FIRST_RUN_WINDOW_CLASS, FirstRunOutcome, TrayWindow, first_run_dialog as ffi_first_run_dialog,
     remove_stale_icon as ffi_remove_stale_icon,
 };
 pub use window::{
-    GuiThreadFocus, MinmaxQuery, PositionAfter, attach_thread_input, class_name, cloaked,
-    current_thread_id, desktop_window, dpi_for_window, extended_frame_bounds, foreground_window,
-    get_prop, gui_thread_focus, hit_test_at, is_iconic, is_visible, is_window, is_zoomed,
-    move_size_active, owner_of, parent_of, post_close, query_minmax, reapply_frame, remove_prop,
-    root_of, seed_minmax_info, set_foreground_window, set_prop, set_topmost, set_window_placement,
+    GuiThreadFocus, MinmaxQuery, PositionAfter, class_name, cloaked, current_thread_id,
+    desktop_window, dpi_for_window, extended_frame_bounds, foreground_window, get_prop,
+    gui_thread_focus, hit_test_at, is_iconic, is_visible, is_window, is_zoomed, move_size_active,
+    owner_of, parent_of, post_close, query_minmax, reapply_frame, remove_prop, root_of,
+    seed_minmax_info, set_foreground_window, set_prop, set_topmost, set_window_placement,
     set_window_pos, set_window_pos_after, set_window_pos_detailed, set_window_style,
-    set_window_text, shell_window, show_window, show_window_async, show_window_prev_visible,
-    take_prop, try_class_name, window_at_point, window_exstyle, window_exstyle_checked, window_pid,
-    window_placement, window_rect, window_style, window_style_checked, window_thread_id,
+    set_window_text, shell_window, show_window, show_window_async, take_prop, try_class_name,
+    window_at_point, window_exstyle, window_exstyle_checked, window_pid, window_placement,
+    window_rect, window_style, window_style_checked, window_thread_id,
 };
 
 fn hwnd_of(hwnd: u64) -> windows_sys::Win32::Foundation::HWND {

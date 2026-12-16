@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 pub const LEDGER_SCHEMA_VERSION: u32 = 4;
 
 /// Project-specific window-lifetime property backing product (ordinary-app)
-/// hide claims. Distinct from the helper `OmniTilerLifetime` property so
-/// helper-only gates never mistake a product nonce for helper ownership.
+/// hide claims. Distinct from [`MEMBER_TAG_PROP`] so the domains never
+/// mistake each other's tags.
 pub const PRODUCT_CLAIM_PROP: &str = "OmniTilerProductClaim";
 
 /// Project-specific window-lifetime property backing visible workspace
@@ -13,26 +13,20 @@ pub const PRODUCT_CLAIM_PROP: &str = "OmniTilerProductClaim";
 /// across runs, never removed: the property dies with the window). A
 /// same-process HWND reuse starts without it, so the stored tag fails closed
 /// exactly where HWND/PID/creation all still agree. Distinct from
-/// [`PRODUCT_CLAIM_PROP`] (hidden claims) and the helper lifetime property so
-/// the three domains never mistake each other's tags.
+/// [`PRODUCT_CLAIM_PROP`] (hidden claims) so the domains never mistake each
+/// other's tags.
 pub const MEMBER_TAG_PROP: &str = "OmniTilerMember";
 
-/// Ownership domain of one hidden-window claim. Helper claims use the owned
-/// test-window lifetime property and helper-only gates; product claims use the
-/// product nonce property on ordinary windows. Serde default is helper so
-/// ledgers written before product work (v1/v2, no `kind` field) still parse as
-/// helper-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Ownership domain of one hidden-window claim. Only product claims exist:
+/// the retired owned-helper domain was cut, so ledgers carrying `helper`
+/// rows (or missing `kind`, as pre-product v1/v2 ledgers did) fail to parse
+/// and refuse fail-closed instead of ever being reinterpreted as product
+/// claims. Recovery of any real legacy residue belongs to the old
+/// executable, never this reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowClaimKind {
-    #[default]
-    Helper,
     Product,
-}
-
-#[must_use]
-pub fn default_claim_kind() -> WindowClaimKind {
-    WindowClaimKind::Helper
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +43,6 @@ pub struct WindowIdentity {
     pub hwnd: u64,
     pub process: ProcessIdentity,
     pub tag: String,
-    #[serde(default = "default_claim_kind")]
     pub kind: WindowClaimKind,
     /// Native show-state preimage captured fresh before hide (no geometry):
     /// whether the window was iconic (minimized) and whether it was
@@ -96,12 +89,6 @@ pub const fn product_show_restore(show: WindowShowState) -> ProductShowRestore {
     } else {
         ProductShowRestore::ShowNormal
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObservedWindow {
-    pub identity: WindowIdentity,
-    pub visible: bool,
 }
 
 /// Session-only mouse-Snap (`SPI_SETWINARRANGING`) preimage persisted in the
@@ -241,7 +228,7 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
             if ledger
                 .windows
                 .iter()
-                .any(|w| w.kind != WindowClaimKind::Helper)
+                .any(|w| w.kind == WindowClaimKind::Product)
             {
                 return Err(LedgerError::UnsupportedVersion);
             }
@@ -259,7 +246,7 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
             if ledger
                 .windows
                 .iter()
-                .any(|w| w.kind != WindowClaimKind::Helper)
+                .any(|w| w.kind == WindowClaimKind::Product)
             {
                 return Err(LedgerError::UnsupportedVersion);
             }
@@ -276,7 +263,7 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
         // v3 outright via the version gate, so they can never silently ignore
         // a product claim and delete the ledger.
         3 => {}
-        // Current writes: helper and product claims plus the show-state
+        // Current writes: product claims plus the show-state
         // preimage. Older v3-only readers refuse v4 outright via the version
         // gate, so they can never silently ignore the preimage, restore
         // retained windows unminimized, and delete the ledger.
@@ -292,14 +279,8 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
         // v3/v4 binds the window-lifetime nonce: a product tag must be a nonzero
         // 16-digit lowercase hex token, otherwise it cannot distinguish
         // same-process HWND reuse and must never commit.
-        if ledger.v == 3 || ledger.v == 4 {
-            if window.kind == WindowClaimKind::Product {
-                if !valid_claim_tag(&window.tag) {
-                    return Err(LedgerError::Malformed);
-                }
-            } else if window.tag.is_empty() {
-                return Err(LedgerError::Malformed);
-            }
+        if matches!(ledger.v, 3 | 4) && !valid_claim_tag(&window.tag) {
+            return Err(LedgerError::Malformed);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -318,8 +299,6 @@ pub fn parse_ledger(json: &str) -> Result<RecoveryLedger, LedgerError> {
 }
 
 /// Opaque window-lifetime nonce format: 16 lowercase hex digits, nonzero.
-/// Shared by helper lifetime tokens and product claim tags; the property name
-/// (helper vs [`PRODUCT_CLAIM_PROP`]) separates the domains, never the format.
 #[must_use]
 pub fn valid_claim_tag(tag: &str) -> bool {
     if tag.len() != 16 {
@@ -370,57 +349,4 @@ pub fn generate_claim_tag(pid: u32) -> String {
 #[must_use]
 pub fn watcher_may_restore(captured: &ProcessIdentity, ledger_owner: &ProcessIdentity) -> bool {
     captured == ledger_owner
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefuseReason {
-    MissingObservation,
-    AmbiguousObservation,
-    ProcessMismatch,
-    TagMismatch,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreDecision {
-    Reveal { hwnd: u64 },
-    SkipAlreadyVisible { hwnd: u64 },
-    Refuse { reason: RefuseReason },
-}
-
-#[must_use]
-pub fn restore_eligibility(
-    record: &WindowIdentity,
-    observations: &[ObservedWindow],
-) -> RestoreDecision {
-    let mut matched: Option<&ObservedWindow> = None;
-    for observed in observations {
-        if observed.identity.hwnd == record.hwnd {
-            if matched.is_some() {
-                return RestoreDecision::Refuse {
-                    reason: RefuseReason::AmbiguousObservation,
-                };
-            }
-            matched = Some(observed);
-        }
-    }
-    let Some(observed) = matched else {
-        return RestoreDecision::Refuse {
-            reason: RefuseReason::MissingObservation,
-        };
-    };
-    if observed.identity.process != record.process {
-        return RestoreDecision::Refuse {
-            reason: RefuseReason::ProcessMismatch,
-        };
-    }
-    if observed.identity.tag != record.tag {
-        return RestoreDecision::Refuse {
-            reason: RefuseReason::TagMismatch,
-        };
-    }
-    if observed.visible {
-        RestoreDecision::SkipAlreadyVisible { hwnd: record.hwnd }
-    } else {
-        RestoreDecision::Reveal { hwnd: record.hwnd }
-    }
 }

@@ -43,26 +43,6 @@ pub(super) fn poll_resize_cli_request(
         .as_ref()
         .map(|request| request.mode.clone())
         .unwrap_or_else(|| "unknown".to_owned());
-    // Proof owners never serve the normal control: consume once with an
-    // honest refusal and no native effect so the queue cannot wedge.
-    if state.allowlist.is_some() {
-        let _ = std::fs::remove_file(&path);
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(
-            &log_path,
-            serde_json::json!({
-                "event": "resize",
-                "tick": tick,
-                "mode": mode_hint,
-                "direction": direction_hint,
-                "edge": "cli",
-                "disposition": "consumed",
-                "outcome": "refused-proof",
-            }),
-        );
-        return;
-    }
     // Consume-before-dispatch: exactly once, never replayed, never timed out
     // and retried. A bad body is still consumed with a refused outcome.
     let _ = std::fs::remove_file(&path);

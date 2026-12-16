@@ -42,7 +42,6 @@ pub(super) fn overlay_expected(
             exe_path: stored.exe_path,
             user_sid: stored.user_sid,
             session_id: stored.session_id,
-            tag: String::new(),
         },
         facts: row.facts.unwrap_or(crate::tiling::WindowFacts {
             visible: true,

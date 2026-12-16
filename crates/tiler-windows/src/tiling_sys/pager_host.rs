@@ -873,7 +873,7 @@ pub(super) fn sync_taskbar_pager(
     // Enable the bounded native trace before the first pager operation of
     // this pump (stale-hide `hide_all` below is already a native effect).
     // Disabled tracing captures nothing and drains as a no-op.
-    crate::ffi::pager_trace::set_enabled(state.trace);
+    crate::pager_trace::set_enabled(state.trace);
     if rediscovered {
         // Retain the anchor invalidation across suspension/suppression: the
         // broadcast proves Explorer/taskbar identity changed even when this
@@ -2235,7 +2235,6 @@ mod pager_host_tests {
                 exe_path: "C:\\test\\app.exe".to_owned(),
                 user_sid: "S-1-5-test".to_owned(),
                 session_id: 1,
-                tag: String::new(),
             },
             facts: crate::tiling::WindowFacts {
                 visible: true,
@@ -2329,7 +2328,6 @@ mod pager_host_tests {
                 exe_path: "C:\\test\\app.exe".to_owned(),
                 user_sid: "S-1-5-test".to_owned(),
                 session_id: 1,
-                tag: String::new(),
             },
             facts: crate::tiling::WindowFacts {
                 visible: true,

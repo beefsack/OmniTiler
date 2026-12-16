@@ -302,7 +302,6 @@ pub(super) fn run_active_tick(
     ow_counts: &OwnerWaitCounts,
     snap_want: bool,
     snap_primed: &mut bool,
-    snap_retry_at: &mut Option<Instant>,
     ow_batch_total: u64,
     ow_wakes: u64,
     ow_starts: u64,
@@ -366,7 +365,6 @@ pub(super) fn run_active_tick(
                     "after": after,
                 }),
             );
-            *snap_retry_at = None;
             // A changed work area is a meaningful retry point for a
             // degraded Snap setup; quiet when the effect holds.
             if snap_want && !state.suspended {
@@ -585,8 +583,6 @@ pub(super) fn run_active_tick(
             log_path,
             serde_json::json!({"event":"resume","tick":state.tick,"suspended_ms":suspended_ms,"mode":suspend_mode(was_limited)}),
         );
-        // A fresh foreground may accept the hook now: retry soon.
-        *snap_retry_at = None;
         // Fresh Snap preimage when the setting drifted during
         // suspension (or setup degraded earlier); quiet when the
         // effect is still ours. This is also the deferred initial

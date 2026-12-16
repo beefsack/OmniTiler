@@ -6,11 +6,8 @@ them by caller id over versioned JSON-lines on a private local endpoint
 (Unix socket on Linux/macOS, owner-restricted named pipe on Windows).
 
 This crate is not product code and is never part of the shipping roots.
-Existing helpers stay for the proofs explicitly bound to them until ported:
-the Windows `tiler-test-window` binary (non-hooking lifecycle `run --hide`
-proof and the documented private cloak proof) and the
-macOS probe target (bound live legs). New agent live tests use this fixture;
-see the fixture-first rules in the
+Windows agent live tests use this fixture. The macOS probe target remains
+for the live legs explicitly bound to it. See the fixture-first rules in the
 [KDE](../../docs/live-kwin-testing.md#fixture-first-live-tests),
 [Windows](../../docs/live-windows-testing.md#fixture-first-live-tests) and
 [macOS](../../docs/live-macos-testing.md#fixture-first-live-tests) guides.
@@ -765,11 +762,8 @@ windows for hidden-membership tests would use the public DWM API:
 `DwmGetWindowAttribute(HWND, DWMWA_CLOAKED, ...)` to read back (the same
 public read the repo already uses in `tiler-windows` `ffi::window::cloaked`),
 with per-field outcomes and mask-readback honesty: a cleared mask is not
-proof of visibility restoration. No cloak action exists in this crate. The
-legacy `tiler-test-window cloak HWND --tag TAG --seconds N --stop-file PATH
---log PATH` / `uncloak` / `cloak-observe` spike uses the private
-`IApplicationView::SetCloak` pair, not the public DWM attribute; do not cite
-it as fixture cloak coverage or as game-behavior evidence.
+proof of visibility restoration. No cloak action exists in this crate; the
+retired private COM spike did not establish fixture or game coverage.
 
 ## Platform status
 

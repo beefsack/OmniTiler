@@ -4,10 +4,10 @@ use super::*;
 use super::owner_work::OwnerWorkGuard;
 use super::pager_host::sync_taskbar_pager;
 
-// Per-turn input intake for the tile loop: input-pump maintenance, snap hook
-// install, live settings, tray sync, snap batch takes with partition
-// and settle, plus trace summaries. Returns the partitioned batches with the
-// accumulated wake flag; the caller moves them into the active tick.
+// Per-turn input intake for the tile loop: input-pump maintenance, live
+// settings, tray sync, snap batch takes with partition and settle, plus
+// trace summaries. Returns the partitioned batches with the accumulated
+// wake flag; the caller moves them into the active tick.
 pub(super) struct Intake {
     pub woke: bool,
     pub snap: Vec<QueuedSnapEvent>,
@@ -29,13 +29,6 @@ pub(super) fn pump_intake(
     log_path: &Path,
     owner_work: &mut OwnerWorkGuard<'_>,
     now: Instant,
-    use_input_thread: bool,
-    proof: bool,
-    shortcut_proof: bool,
-    workspace_proof: bool,
-    snap_hook: &mut Option<crate::ffi::SnapKeyHook>,
-    snap_failures: &mut u32,
-    snap_retry_at: &mut Option<Instant>,
     snap_want: &mut bool,
     tray: &mut Option<crate::tray_sys::TrayOwner>,
     gaming: &mut Option<crate::gaming::GamingMonitor>,
@@ -44,15 +37,6 @@ pub(super) fn pump_intake(
     mut woke: bool,
     rediscovered: bool,
 ) -> Intake {
-    // Best-effort keyboard hook with bounded backoff retries (5s
-    // doubling, 60s cap): failure logs one `snap-unavailable` per
-    // attempt, never per-poll noise, and the loop keeps tiling with
-    // nothing consuming. Resume and work-area changes re-arm an
-    // immediate retry; there is no permanent disable. The gate
-    // follows the live takeover setting so a settings re-enable
-    // installs the hook, and a fresh install publishes the live
-    // rebound table immediately.
-    let takeover_live = (state.keyboard.takeover && !proof) || shortcut_proof || workspace_proof;
     if state.input_bridge.is_some() {
         // Product path: the pump owns install/retry for the keyboard hook.
         // Drain failure events for the owner writer; late readiness
@@ -93,51 +77,7 @@ pub(super) fn pump_intake(
     // above (before the ack-only branch), so ack accounting never
     // stalls behind the input gate: a failed input spawn must not
     // stall it, and an ack-only turn must not wait for it.
-    if !use_input_thread
-        && takeover_live
-        && snap_hook.is_none()
-        && snap_retry_at.is_none_or(|at| now >= at)
-    {
-        let installed = if shortcut_proof || workspace_proof {
-            crate::snapkey::sys::install_proof(state.keyboard)
-        } else {
-            crate::snapkey::sys::install(state.keyboard)
-        };
-        match installed {
-            Ok(hook) => {
-                *snap_hook = Some(hook);
-                // Trace-only collection starts here: the hook records
-                // nothing until this setter runs, so default runs pay
-                // no timing/filter/push work in the callback.
-                crate::snapkey::sys::set_callback_diag_enabled(state.trace);
-                // Publish the live policy plus the rebound/suppression
-                // tables onto the fresh machine (a fresh install never
-                // carries held keys, so nothing drains here).
-                let remap = state.last_remap.clone();
-                let disabled = state.last_disabled.clone();
-                crate::snapkey::sys::apply_live_config(state.keyboard, &remap, &disabled);
-                *snap_failures = 0;
-                *snap_retry_at = None;
-                log_json_at(log_path, serde_json::json!({"event":"snap-available"}));
-            }
-            Err(message) => {
-                *snap_failures += 1;
-                let backoff = (5u64 << (*snap_failures).min(4)).min(60);
-                *snap_retry_at = Some(now + Duration::from_secs(backoff));
-                log_json_at(
-                    log_path,
-                    serde_json::json!({
-                        "event": "snap-unavailable",
-                        "attempt": *snap_failures,
-                        "retry_secs": backoff,
-                        "cause": message,
-                    }),
-                );
-            }
-        }
-    }
-    // Live settings poll (normal owner only; proof owners never
-    // poll): validated edits apply BEFORE the hook-queue drain, so
+    // Live settings poll: validated edits apply BEFORE the hook-queue drain, so
     // `apply_live_config` drains stale intents before this pump
     // pulls them and nothing dispatches under the old config.
     // Invalid files keep last-good. A changed apply wakes the pump
@@ -155,8 +95,7 @@ pub(super) fn pump_intake(
             state.pager_gate_dirty = true;
         }
     }
-    // Cached gaming facts (normal owner only; proof owners carry no
-    // monitor): a changed settings revision re-arms detection, otherwise an
+    // Cached gaming facts: a changed settings revision re-arms detection, otherwise an
     // infrequent bounded interval covers Settings-made changes. The worker
     // holds at most one pass and is never waited on here.
     if let Some(monitor) = gaming.as_mut() {
@@ -277,14 +216,13 @@ pub(super) fn pump_intake(
             }
         }
     }
-    // Taskbar pager (normal owner only; proof owners stay deterministic
-    // with no overlays): per-output strips sync on this same pump, so frames
+    // Taskbar pager: per-output strips sync on this same pump, so frames
     // stay live on the event-driven cadence with change-gated repaints.
     // Secondary anchors revalidate only on the stale-anchor flag (scoped
     // Explorer edge, rediscovery broadcast, or topology change). A waiting
     // click wakes the pump; the tick dispatch drains it once (a gesture-held
     // turn leaves it queued there).
-    if !proof && sync_taskbar_pager(state, me, fulls, areas, log_path, now, rediscovered) {
+    if sync_taskbar_pager(state, me, fulls, areas, log_path, now, rediscovered) {
         woke = true;
     }
     // Shortcut-handling gate for the callback: fresh downs consume
@@ -404,13 +342,6 @@ pub(super) fn pump_intake(
             }
         }
         batch
-    } else if snap_hook.is_some() {
-        crate::snapkey::sys::publish_gate(&state.snap_origins, snap_gate_active);
-        let batch = crate::snapkey::sys::drain_up_to(MAX_DISPATCH_PER_TICK);
-        if !batch.is_empty() {
-            woke = true;
-        }
-        batch
     } else {
         Vec::new()
     };
@@ -418,8 +349,7 @@ pub(super) fn pump_intake(
     // history ride the same hook/queue/mask authority but dispatch
     // through the workspace owner, never the directional Engine
     // route. Partition here so each batch keeps its verdict
-    // vocabulary; `shortcut-proof` keeps workspace hides disabled
-    // inside `workspace_tick` via the proof gate.
+    // vocabulary.
     let mut workspace_events = Vec::new();
     let mut send_events = Vec::new();
     let mut output_events = Vec::new();
@@ -456,51 +386,7 @@ pub(super) fn pump_intake(
         woke = true;
     }
     let snap_events = directional_events;
-    // Proof-only callback diagnostics for shortcut-proof: accepted
-    // marked events as the callback saw them, drained to the proof
-    // audit (never production logs) so live runs can distinguish
-    // actual modifier delivery from classifier state. Product `tile`
-    // never records or writes these.
-    if (shortcut_proof || workspace_proof) && snap_hook.is_some() {
-        let diag = crate::snapkey::sys::drain_marked_diag();
-        if !diag.is_empty()
-            && let Some(audit) = state.audit_path.as_ref()
-        {
-            let entries: Vec<serde_json::Value> = diag
-                .iter()
-                .map(crate::snapkey::marked_diag_evidence)
-                .collect();
-            log_json_at(
-                audit,
-                serde_json::json!({
-                    "event": "proof-keys",
-                    "entries": entries,
-                    "dropped": crate::snapkey::sys::marked_diag_dropped(),
-                }),
-            );
-        }
-        // Proof-only complement: non-marked modifier traffic
-        // (injected-filtered plus physical, modifiers only) drained
-        // to the proof audit under its own event, so the actual
-        // callback modifier sequence is complete. Product `tile`
-        // never records or writes these.
-        let mods = crate::snapkey::sys::drain_mod_diag();
-        if !mods.is_empty()
-            && let Some(audit) = state.audit_path.as_ref()
-        {
-            let entries: Vec<serde_json::Value> =
-                mods.iter().map(crate::snapkey::mod_diag_evidence).collect();
-            log_json_at(
-                audit,
-                serde_json::json!({
-                    "event": "proof-mods",
-                    "entries": entries,
-                    "dropped": crate::snapkey::sys::mod_diag_dropped(),
-                }),
-            );
-        }
-    }
-    // Trace-only callback summary for product and proof paths: closed
+    // Trace-only callback summary for the product path: closed
     // vocabulary plus verdict/source/state/local-timing only (no
     // HWNDs, PIDs, tokens, titles). One bounded line per tick at
     // most; losses stay visible via dropped/filtered even when the
@@ -510,7 +396,7 @@ pub(super) fn pump_intake(
     // ride the pump `cb_outbox`; counts ride the diag slot. Neither
     // measures native delivery latency.
     let trace_has_pump = state.input_bridge.is_some();
-    if state.trace && (snap_hook.is_some() || trace_has_pump) {
+    if state.trace && trace_has_pump {
         let (diags, dropped, filtered, mask_sends, mask_send_max_us, cb_outbox_dropped) =
             if state.input_bridge.is_some() {
                 match state.input_bridge.as_ref() {

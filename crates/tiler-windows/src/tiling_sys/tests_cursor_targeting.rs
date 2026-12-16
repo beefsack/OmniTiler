@@ -94,7 +94,6 @@ fn observed_window(hwnd: u64, token: &str, pid: u32, creation: &str, x: i32) -> 
             exe_path: "C:\\Apps\\app.exe".to_owned(),
             user_sid: "S-1-5-21-1000".to_owned(),
             session_id: 1,
-            tag: format!("tag-{token}"),
         },
         facts: facts(),
         member_tag: Some(format!("tag-{token}")),

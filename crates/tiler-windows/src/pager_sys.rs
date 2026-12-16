@@ -390,7 +390,7 @@ pub fn native_pager_signature(facts: NativePagerFacts) -> String {
 /// or error strings.
 #[must_use]
 pub fn pager_trace_value(
-    events: &[crate::ffi::pager_trace::PagerTraceEvent],
+    events: &[crate::pager_trace::PagerTraceEvent],
     omitted: u64,
     tick: u64,
     request: &str,
@@ -429,7 +429,7 @@ pub fn emit_pager_trace(
     if !trace {
         return false;
     }
-    let (events, omitted) = crate::ffi::pager_trace::drain();
+    let (events, omitted) = crate::pager_trace::drain();
     if events.is_empty() && omitted == 0 {
         return false;
     }
@@ -1496,7 +1496,7 @@ mod tests {
         // drain context and the production triple ride one `pager-wnd`
         // line. Sequence tells observed order; the context is correlation
         // for queued OS messages, never causal attribution.
-        use crate::ffi::pager_trace::PagerTraceEvent;
+        use crate::pager_trace::PagerTraceEvent;
         let events = vec![
             PagerTraceEvent {
                 seq: 1,
@@ -1593,7 +1593,7 @@ mod tests {
         // writes the batch with its drain-context label, the second drain
         // stays silent. Unchanged presentation with live traffic still
         // reports via the batch itself.
-        use crate::ffi::pager_trace::{
+        use crate::pager_trace::{
             assign_window, drain, push_pos_changed, push_tiler_hide, set_enabled,
         };
         use windows_sys::Win32::Foundation::HWND;
@@ -1634,7 +1634,7 @@ mod tests {
     fn trace_emit_reports_overflow_and_suppressed_context() {
         // Overflow folds into an explicit omitted count; the suppressed
         // drain context labels correlation for queued OS traffic.
-        use crate::ffi::pager_trace::{TRACE_CAP, assign_window, drain, push_show, set_enabled};
+        use crate::pager_trace::{TRACE_CAP, assign_window, drain, push_show, set_enabled};
         use windows_sys::Win32::Foundation::HWND;
         set_enabled(true);
         let _ = drain();

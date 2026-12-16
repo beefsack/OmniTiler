@@ -39,20 +39,18 @@ pub mod sys;
 pub(crate) use chords::catalog_index;
 pub use chords::{
     ChordAction, ChordDisable, ChordRemap, INTENT_QUEUE_CAP, KeyboardConfig, MAX_DISPATCH_PER_TICK,
-    ResizeIntent, ResizeMode, SHORTCUT_PROOF_MARKER, SnapEdge, SnapIntent, SnapOp, VK_0, VK_9,
-    VK_B, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F11, VK_G, VK_H, VK_J, VK_K, VK_L, VK_LCONTROL,
-    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MASK, VK_MENU, VK_O, VK_RCONTROL, VK_RIGHT,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_Y, accept_proof_injected,
-    direction_name, history_index, history_op_for_vk, is_chord_vk, is_digit_vk, is_float_vk,
-    is_fullscreen_vk, is_history_vk, is_launch_browser_vk, is_launch_terminal_vk, is_maximize_vk,
-    is_orientation_vk, is_sticky_vk, is_win_vk, is_workspace_tiling_vk, migrate_index,
-    relative_send_delta, relative_send_index,
+    ResizeIntent, ResizeMode, SnapEdge, SnapIntent, SnapOp, VK_0, VK_9, VK_B, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_F11, VK_G, VK_H, VK_J, VK_K, VK_L, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_M, VK_MASK, VK_MENU, VK_O, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_Y, direction_name, history_index, history_op_for_vk,
+    is_chord_vk, is_digit_vk, is_float_vk, is_fullscreen_vk, is_history_vk, is_launch_browser_vk,
+    is_launch_terminal_vk, is_maximize_vk, is_orientation_vk, is_sticky_vk, is_win_vk,
+    is_workspace_tiling_vk, migrate_index, relative_send_delta, relative_send_index,
 };
 pub use diag::{
     CALLBACK_DIAG_CAP, CallbackDiag, CallbackDiagBuf, CallbackReason, CallbackSource,
-    MARKED_DIAG_CAP, MOD_DIAG_CAP, MarkedDiagBuf, MarkedKeyDiag, ModDiagBuf, ModSource,
-    ModTrafficDiag, callback_diag_allows, callback_diag_evidence, callback_win_untracked,
-    is_callback_diag_candidate, is_proof_mod_vk, marked_diag_evidence, mod_diag_evidence,
+    callback_diag_allows, callback_diag_evidence, callback_win_untracked,
+    is_callback_diag_candidate, is_win_or_modifier_vk,
 };
 pub use intents::{
     Classified, FloatIntent, FullscreenIntent, LaunchIntent, LaunchKind, MaskTrigger,

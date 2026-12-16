@@ -1358,10 +1358,8 @@ pub(super) struct ObservedWindow {
     pub(super) facts: WindowFacts,
     /// Fresh visible-membership lifetime tag (`MEMBER_TAG_PROP`), read with
     /// the same observation. This is the ONLY membership stamp the receipt
-    /// paths may compare against the stored tag: `identity.tag` is the
-    /// proof-only owned-helper token (`OmniTilerLifetime`, empty for generic
-    /// windows) and never proves managed membership. `None` reads as
-    /// unstamped (hold), never as proof.
+    /// paths may compare against the stored tag. `None` reads as unstamped
+    /// (hold), never as proof.
     pub(super) member_tag: Option<String>,
 }
 
@@ -1518,7 +1516,6 @@ pub(super) fn window_identity(
         exe_path: ident.exe_path,
         user_sid: ident.user_sid,
         session_id: ident.session_id,
-        tag: owned_tag(hwnd),
     })
 }
 
@@ -1655,52 +1652,6 @@ pub(super) fn foreground_lifetime(me: &ProcessIdentity) -> Option<WindowLifetime
         creation: identity.process_creation,
         member_tag: crate::product_hide::sys::read_member_tag(foreground),
     })
-}
-
-/// Owned-helper lifetime tag (`OmniTilerLifetime` property). Empty when
-/// absent: generic windows never carry it, so proof allowlists requiring a
-/// nonempty tag reject them before any write.
-fn owned_tag(hwnd: HWND) -> String {
-    let Some(token) =
-        crate::ffi::get_prop(hwnd as usize as u64, crate::test_window::TEST_WINDOW_PROP)
-    else {
-        return String::new();
-    };
-    if token == 0 {
-        return String::new();
-    }
-    format!("{token:016x}")
-}
-
-/// Proof-only owned-helper verification: sibling executable, owned class,
-/// lifetime tag, full process identity, and medium integrity via
-/// [`crate::test_window::sys::query_owned`]. Generic windows (including
-/// otherwise eligible ordinary apps) fail here even when their rectangles
-/// look tileable.
-pub(super) fn verify_proof_owned(
-    hwnd_u64: u64,
-    expected: &AllowEntry,
-    me: &ProcessIdentity,
-) -> std::result::Result<(), &'static str> {
-    let helper_exe =
-        crate::test_window::sys::sibling_helper_exe().map_err(|_| "identity-changed")?;
-    let snap =
-        crate::test_window::sys::query_owned(hwnd_u64, &helper_exe, &me.user_sid, me.session_id)
-            .map_err(|_| "identity-changed")?;
-    if snap.tag != expected.tag || snap.tag.is_empty() {
-        return Err("identity-changed");
-    }
-    if snap.process.pid != expected.pid
-        || snap.process.process_creation != expected.process_creation
-        || snap.process.user_sid != expected.user_sid
-        || snap.process.session_id != expected.session_id
-    {
-        return Err("identity-changed");
-    }
-    if !crate::lifecycle::exe_paths_equal(&snap.process.exe_path, &expected.exe_path) {
-        return Err("identity-changed");
-    }
-    Ok(())
 }
 
 /// Identity plus distinct window state known after identity resolution but

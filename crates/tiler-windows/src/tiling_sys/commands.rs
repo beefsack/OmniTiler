@@ -52,11 +52,6 @@ pub fn cmd_tile(
             TileRun {
                 seconds,
                 trace,
-                allowlist: None,
-                proof: false,
-                shortcut_proof: false,
-                workspace_proof: false,
-                raw_argv: Vec::new(),
                 keyboard,
                 mouse_snap,
                 first_run: None,
@@ -122,7 +117,7 @@ pub fn load_normal_tile_base() -> (
 /// / `workspace_do_send` resolvers (or the existing project-owned fullscreen
 /// toggle for `--fullscreen`). No window actuation here, no synthetic input,
 /// acceptance. Refuses when no normal owner runs, when the caller is not the
-/// same medium path (SID/session/exe), when the ledger owner is a proof run,
+/// same medium path (SID/session/exe),
 /// and when a request is already pending (single-pending queue, no overwrite,
 /// no replay). Stdout reports `dispatched` (queued) honestly; completion is
 /// the owner's `workspace` (or `fullscreen-toggle` for `--fullscreen`) log
@@ -152,15 +147,6 @@ pub fn cmd_workspace(options: &WorkspaceOptions) -> Result<String> {
     let exe = crate::native::current_exe_path().map_err(|e| err(format!("error: exe {e}")))?;
     if !exe_paths_equal(&exe, &record.owner.exe_path) {
         return Err(err("refuse: owner mismatch"));
-    }
-    // Proof owners never serve the normal control: a proof audit marker for
-    // this exact owner creation proves proof mode (normal runs write none).
-    let audit = dir.join(format!(
-        "proof-audit-{}.jsonl",
-        record.owner.process_creation
-    ));
-    if audit.exists() {
-        return Err(err("refuse: proof owner"));
     }
     // The ledger owner must be exactly alive (full identity, no PID reuse).
     let held = HeldProcess::open(record.owner.pid).map_err(|e| match e {
@@ -236,7 +222,7 @@ pub fn cmd_workspace(options: &WorkspaceOptions) -> Result<String> {
 /// loop only (tentative, pending user review; the product hook still filters
 /// injected chords, so synthetic input can never drive a resize). Mirrors
 /// `cmd_workspace` exactly: same-path medium caller, exact ledger-owner
-/// liveness, proof-owner refusal, and a bounded single-pending request file
+/// liveness and a bounded single-pending request file
 /// (`resize.request`). The owner consumes the request once, resolves the
 /// live foreground as the resize subject through the production origin/
 /// member/lifetime/scope gates, and dispatches through the real
@@ -267,15 +253,6 @@ pub fn cmd_resize(options: &ResizeOptions) -> Result<String> {
     let exe = crate::native::current_exe_path().map_err(|e| err(format!("error: exe {e}")))?;
     if !exe_paths_equal(&exe, &record.owner.exe_path) {
         return Err(err("refuse: owner mismatch"));
-    }
-    // Proof owners never serve the normal control: a proof audit marker for
-    // this exact owner creation proves proof mode (normal runs write none).
-    let audit = dir.join(format!(
-        "proof-audit-{}.jsonl",
-        record.owner.process_creation
-    ));
-    if audit.exists() {
-        return Err(err("refuse: proof owner"));
     }
     // The ledger owner must be exactly alive (full identity, no PID reuse).
     let held = HeldProcess::open(record.owner.pid).map_err(|e| match e {
@@ -353,7 +330,7 @@ pub fn cmd_resize(options: &ResizeOptions) -> Result<String> {
 /// `tile` loop only (tentative, pending user review; the product hook still
 /// filters injected chords, so synthetic input can never drive a move or a
 /// focus). Mirrors `cmd_resize` exactly: same-path medium caller, exact
-/// ledger-owner liveness, proof-owner refusal, and a bounded single-pending
+/// ledger-owner liveness and a bounded single-pending
 /// request file (`directional.request`). The owner consumes the request once,
 /// resolves the live foreground as the subject through the production
 /// origin/member/lifetime/scope gates, and dispatches through the real
@@ -386,15 +363,6 @@ pub fn cmd_directional(options: &DirectionalOptions) -> Result<String> {
     let exe = crate::native::current_exe_path().map_err(|e| err(format!("error: exe {e}")))?;
     if !exe_paths_equal(&exe, &record.owner.exe_path) {
         return Err(err("refuse: owner mismatch"));
-    }
-    // Proof owners never serve the normal control: a proof audit marker for
-    // this exact owner creation proves proof mode (normal runs write none).
-    let audit = dir.join(format!(
-        "proof-audit-{}.jsonl",
-        record.owner.process_creation
-    ));
-    if audit.exists() {
-        return Err(err("refuse: proof owner"));
     }
     // The ledger owner must be exactly alive (full identity, no PID reuse).
     let held = HeldProcess::open(record.owner.pid).map_err(|e| match e {
@@ -471,7 +439,7 @@ pub fn cmd_directional(options: &DirectionalOptions) -> Result<String> {
 /// `tile` loop only (tentative, pending user review; the product hook still
 /// filters injected chords, so synthetic input can never drive a send).
 /// Mirrors `cmd_directional` exactly: same-path medium caller, exact
-/// ledger-owner liveness, proof-owner refusal, and a bounded single-pending
+/// ledger-owner liveness and a bounded single-pending
 /// request file (`send-output.request`). The owner consumes the request once,
 /// resolves the live foreground as the subject through the production
 /// origin/member/lifetime/scope gates, and dispatches through the real
@@ -504,15 +472,6 @@ pub fn cmd_send_output(options: &SendOutputOptions) -> Result<String> {
     let exe = crate::native::current_exe_path().map_err(|e| err(format!("error: exe {e}")))?;
     if !exe_paths_equal(&exe, &record.owner.exe_path) {
         return Err(err("refuse: owner mismatch"));
-    }
-    // Proof owners never serve the normal control: a proof audit marker for
-    // this exact owner creation proves proof mode (normal runs write none).
-    let audit = dir.join(format!(
-        "proof-audit-{}.jsonl",
-        record.owner.process_creation
-    ));
-    if audit.exists() {
-        return Err(err("refuse: proof owner"));
     }
     // The ledger owner must be exactly alive (full identity, no PID reuse).
     let held = HeldProcess::open(record.owner.pid).map_err(|e| match e {
@@ -589,7 +548,7 @@ pub fn cmd_send_output(options: &SendOutputOptions) -> Result<String> {
 /// `tile` loop only (tentative, pending user review; the product hook still
 /// filters injected chords, so synthetic input can never drive a migration).
 /// Mirrors `cmd_send_output` exactly: same-path medium caller, exact
-/// ledger-owner liveness, proof-owner refusal, and a bounded single-pending
+/// ledger-owner liveness and a bounded single-pending
 /// request file (`migrate-workspace.request`). The owner consumes the request
 /// once and dispatches through the real production migration route without
 /// changing the hook classifier. The CLI carries direction only, never an
@@ -622,15 +581,6 @@ pub fn cmd_migrate_workspace(options: &MigrateWorkspaceOptions) -> Result<String
     let exe = crate::native::current_exe_path().map_err(|e| err(format!("error: exe {e}")))?;
     if !exe_paths_equal(&exe, &record.owner.exe_path) {
         return Err(err("refuse: owner mismatch"));
-    }
-    // Proof owners never serve the normal control: a proof audit marker for
-    // this exact owner creation proves proof mode (normal runs write none).
-    let audit = dir.join(format!(
-        "proof-audit-{}.jsonl",
-        record.owner.process_creation
-    ));
-    if audit.exists() {
-        return Err(err("refuse: proof owner"));
     }
     // The ledger owner must be exactly alive (full identity, no PID reuse).
     let held = HeldProcess::open(record.owner.pid).map_err(|e| match e {
@@ -700,80 +650,6 @@ pub fn cmd_migrate_workspace(options: &MigrateWorkspaceOptions) -> Result<String
         }
     }
     Ok(serde_json::json!({"dispatched": true, "op": "migrate-workspace", "direction": options.direction, "route": "test-needed-tentative"}).to_string())
-}
-
-/// `capture` command: read-only frozen-allowlist capture of explicitly listed
-/// owned-helper windows only. Each `--hwnd` target is fully validated
-/// (owned-helper identity with lifetime tag, proof-mode eligibility, fresh
-/// rectangles from one coherent observe pair); any ineligible or untagged
-/// target refuses the whole capture. The HWND pid is rechecked immediately
-/// before the receipt write. Receipts may carry raw native ids; production
-/// logs never do.
-pub fn cmd_capture(options: &CaptureOptions) -> Result<String> {
-    ensure_pm_v2()?;
-    let me = medium_caller()?;
-    let areas = all_monitors()?;
-    let fulls = monitor_fulls(&areas);
-    let mut tokens = TokenMap::default();
-    let mut entries = Vec::new();
-    let mut guarded: Vec<(u64, u32)> = Vec::new();
-    for hwnd_u64 in &options.hwnds {
-        let hwnd = *hwnd_u64 as isize as HWND;
-        let window = match observe_window(hwnd, &me, &fulls, &mut tokens) {
-            Ok(window) if window.hwnd == *hwnd_u64 => window,
-            _ => return Err(err("refuse: capture target ineligible")),
-        };
-        if window.identity.tag.is_empty() {
-            return Err(err("refuse: capture target ineligible"));
-        }
-        // Owned-helper binding: sibling exe/class/tag. Generic windows never
-        // capture even when otherwise eligible.
-        let helper_exe =
-            crate::test_window::sys::sibling_helper_exe().map_err(|e| err(e.to_string()))?;
-        let snap = crate::test_window::sys::query_owned(
-            window.hwnd,
-            &helper_exe,
-            &me.user_sid,
-            me.session_id,
-        )
-        .map_err(|_| err("refuse: capture target ineligible"))?;
-        if snap.tag != window.identity.tag || snap.tag.is_empty() {
-            return Err(err("refuse: capture target ineligible"));
-        }
-        if classify(&window.facts).is_err() {
-            return Err(err("refuse: capture target ineligible"));
-        }
-        guarded.push((window.hwnd, window.identity.pid));
-        entries.push(serde_json::json!({
-            "hwnd": window.hwnd,
-            "pid": window.identity.pid,
-            "process_creation": window.identity.process_creation,
-            "exe_path": window.identity.exe_path,
-            "user_sid": window.identity.user_sid,
-            "session_id": window.identity.session_id,
-            "tag": window.identity.tag,
-            "outer": [window.outer.x, window.outer.y, window.outer.w, window.outer.h],
-            "visible": [window.visible.x, window.visible.y, window.visible.w, window.visible.h],
-        }));
-    }
-    if options.hwnds.is_empty() {
-        return Err(err("refuse: capture requires at least one --hwnd"));
-    }
-    // Fresh per-HWND pid guard immediately before the write: a recycled
-    // HWND between observation and receipt refuses the whole capture.
-    for (hwnd_u64, pid) in &guarded {
-        let current = crate::ffi::window_pid(*hwnd_u64);
-        if current == 0 || current != *pid {
-            return Err(err("refuse: capture target identity changed"));
-        }
-    }
-    let receipt = serde_json::json!({ "windows": entries }).to_string();
-    if options.out.exists() {
-        return Err(err("refuse: receipt preexists"));
-    }
-    std::fs::write(&options.out, &receipt)
-        .map_err(|e| err(format!("error: receipt write: {e}")))?;
-    Ok(serde_json::json!({"captured": entries.len()}).to_string())
 }
 
 /// `inventory` command: read-only top-level window list for selecting capture

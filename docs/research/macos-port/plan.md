@@ -863,8 +863,8 @@ mapping, TCC/native IDs, and the event loop. Own-repo source baseline:
   `set_hidden`, `focus_target`, `eligible_focus_set`, `plan_cleanup`);
   committed ledger in
   [storage.rs](../../../crates/tiler-windows/src/storage.rs#L221-L253);
-  hook classification/queue in
-  [winarrow.rs](../../../crates/tiler-windows/src/winarrow.rs#L54-L451);
+  hook classification and queue in the
+  [retired Win+Arrow spike](https://github.com/beefsack/OmniTiler/blob/7bdecbcce94fdaeb805c20f1adb3c9edf66674ea/crates/tiler-windows/src/winarrow.rs#L54-L451);
   border/underlay geometry and eligibility in
   [active_border.rs](../../../crates/tiler-windows/src/active_border.rs#L42-L353)
   and

@@ -92,9 +92,6 @@ pub(super) fn observed_window(
             exe_path: EXE.to_owned(),
             user_sid: "S-1-5-21-1000".to_owned(),
             session_id: 1,
-            // Generic fixture-style identity: the proof-only helper tag is
-            // empty; managed membership rides `member_tag` below.
-            tag: String::new(),
         },
         facts,
         member_tag: Some("member-tag-1".to_owned()),
@@ -784,7 +781,6 @@ fn foreign_never_member_observed_does_not_fence_scoped_inventory() {
             exe_path: "C:\\Other\\foreign.exe".to_owned(),
             user_sid: "S-1-5-21-1000".to_owned(),
             session_id: 1,
-            tag: String::new(),
         },
         facts: plain_facts(),
         member_tag: None,

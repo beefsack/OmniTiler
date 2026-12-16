@@ -54,7 +54,7 @@ fn window(hwnd: u64, tag: &str) -> WindowIdentity {
             exe_path: "C:\\apps\\a.exe".to_owned(),
         },
         tag: tag.to_owned(),
-        kind: WindowClaimKind::Helper,
+        kind: WindowClaimKind::Product,
         show: tiler_windows::model::WindowShowState::default(),
     }
 }
@@ -63,7 +63,7 @@ fn ledger() -> RecoveryLedger {
     RecoveryLedger {
         v: LEDGER_SCHEMA_VERSION,
         owner: owner(),
-        windows: vec![window(0xABCD, "tag-1")],
+        windows: vec![window(0xABCD, "0123456789abcde1")],
         mouse_snap: None,
     }
 }
@@ -76,7 +76,7 @@ fn roundtrip() {
     store.commit(&ledger()).expect("commit");
     assert_eq!(store.committed().expect("read"), Some(ledger()));
     let mut updated = ledger();
-    updated.windows.push(window(0xABCE, "tag-2"));
+    updated.windows.push(window(0xABCE, "0123456789abcde2"));
     store.commit(&updated).expect("same-owner update");
     assert_eq!(store.committed().expect("read"), Some(updated));
 }

@@ -36,7 +36,6 @@ pub(super) fn test_state() -> TileLoop {
         gesture_seq: std::collections::HashMap::new(),
         next_gesture_seq: 0,
         tick: 0,
-        allowlist: None,
         scope: Vec::new(),
         scope_hosts: Vec::new(),
         trace: false,
@@ -49,7 +48,6 @@ pub(super) fn test_state() -> TileLoop {
         // No durable baseline writes in the synthetic harness: the device
         // path cannot host the atomic slot, and capture fails closed.
         preimage_dir: std::path::PathBuf::from("NUL"),
-        audit_path: None,
         last_observation_skips: Vec::new(),
         keyboard: crate::snapkey::KeyboardConfig::disabled(),
         inner_gap: crate::tiling::INNER_GAP,
@@ -104,7 +102,6 @@ pub(super) fn test_state() -> TileLoop {
         pager_gate_last: None,
         pager_cells_last: None,
         pager_refusals: std::collections::HashMap::new(),
-        workspace_proof: false,
         born_fullscreen: std::collections::BTreeSet::new(),
         seen_nonfullscreen: std::collections::BTreeSet::new(),
         last_foreground: 0,

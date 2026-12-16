@@ -25,46 +25,6 @@
       "count": 1,
       "backlog": "D3.4",
       "reason": "Live-proof harness synthetic post in production tree; D3.4 moves harness modules out of tiler-macos/src."
-    },
-    {
-      "rule": "windows-private-com",
-      "file": "crates/tiler-windows/src/ffi/cloak.rs",
-      "pattern": "IApplicationView",
-      "count": 3,
-      "backlog": "D4.3",
-      "reason": "Private ApplicationView COM type; ffi/cloak.rs is deleted in D4.3."
-    },
-    {
-      "rule": "windows-private-com",
-      "file": "crates/tiler-windows/src/ffi/cloak.rs",
-      "pattern": "IApplicationViewCollection",
-      "count": 3,
-      "backlog": "D4.3",
-      "reason": "Private ApplicationView COM collection; ffi/cloak.rs is deleted in D4.3."
-    },
-    {
-      "rule": "windows-private-com",
-      "file": "crates/tiler-windows/src/ffi/cloak.rs",
-      "pattern": "set_cloak",
-      "count": 2,
-      "backlog": "D4.3",
-      "reason": "Rust binding of the private SetCloak COM slot declared and invoked in ffi/cloak.rs."
-    },
-    {
-      "rule": "windows-synthetic-input",
-      "file": "crates/tiler-windows/src/winarrow/sys.rs",
-      "pattern": "send_key_pair",
-      "count": 1,
-      "backlog": "D4.3",
-      "reason": "Legacy winarrow mask sends the E8 pair outside the snapkey release path; D4.3 deletes winarrow."
-    },
-    {
-      "rule": "windows-thread-attach",
-      "file": "crates/tiler-windows/src/ffi/window.rs",
-      "pattern": "AttachThreadInput",
-      "count": 1,
-      "backlog": "D4.3",
-      "reason": "Dead attach_thread_input call; D4.3 deletes it from ffi/window.rs."
     }
   ]
 }

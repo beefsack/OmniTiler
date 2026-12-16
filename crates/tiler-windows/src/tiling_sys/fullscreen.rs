@@ -881,12 +881,6 @@ pub(super) fn holdable_key(
     if !hosted_gate_allows(&live.exe_path, hwnd_u64, pid, &state.scope_hosts) {
         return None;
     }
-    if let Some(entries) = state.allowlist.as_ref() {
-        let entry = entries.iter().find(|e| e.hwnd == hwnd_u64)?;
-        if verify_proof_owned(hwnd_u64, entry, me).is_err() {
-            return None;
-        }
-    }
     Some(crate::native_guards::WindowKey {
         hwnd: hwnd_u64,
         pid,

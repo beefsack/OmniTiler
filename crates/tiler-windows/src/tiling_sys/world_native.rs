@@ -18,7 +18,7 @@
 //! - Hide/reveal run the accepted `product_hide::sys` claim path
 //!   (`admit_managed_claim_for_hide` + `hide_managed_claim` /
 //!   `reveal_product_claim_to`) with the same admission fences as the hide
-//!   effects (allowlist/proof, scope, hosted child, visible lifetime,
+//!   effects (scope, hosted child, visible lifetime,
 //!   topmost exception). Commit owns the claim before any post; mechanical caches (`workspaces` assignment, `hidden_claims`)
 //!   update only at commit, and visibility proof afterwards decides the
 //!   receipt. A mismatch between cache and live visibility reads back as
@@ -78,7 +78,7 @@ pub(super) type RevealClaimFn = fn(
     Option<&mut VisibilityPostTrace>,
 ) -> Result<Revealed, String>;
 use super::visibility_diag::RevealRecord;
-use super::{AllowEntry, HiddenRecord, MonitorArea, ObservedWindow, ScopeHostChild, TokenMap};
+use super::{HiddenRecord, MonitorArea, ObservedWindow, ScopeHostChild, TokenMap};
 use crate::model::{ProcessIdentity, WindowIdentity};
 use crate::native::HeldProcess;
 use crate::native_guards::WindowKey;
@@ -94,7 +94,7 @@ use windows_sys::Win32::Foundation::HWND;
 mod frame;
 
 /// Outcome classes for one hide admission, mirroring the hide-effect
-/// admission fences without the owner borrow: proof-mode gate, scope,
+/// admission fences without the owner borrow: scope,
 /// hosted child, visible lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdmitOutcome {
@@ -486,7 +486,7 @@ enum HidePost {
 /// Holds the exact owner pieces the diff needs: shared identity/lifetime
 /// tables, the mutable mechanical caches (updated only at claim commit,
 /// never on desire), and the environment (owner identity, monitor fulls,
-/// allowlist/proof gates, ledger, stable dir, gesture set). The reverse
+/// ledger, stable dir, gesture set). The reverse
 /// token map is snapshotted at construction; generation rotation rebuilds
 /// the actuator, so stale tokens can never address a recycled lifetime.
 ///
@@ -570,8 +570,6 @@ pub(super) struct LiveNative<'a> {
     pub intent_storage: &'a BTreeMap<WindowKey, IntentStorage>,
     pub scope: &'a [String],
     pub scope_hosts: &'a [ScopeHostChild],
-    pub allowlist: Option<&'a Vec<AllowEntry>>,
-    pub workspace_proof: bool,
     pub store: &'a LedgerStore,
     pub dir: &'a Path,
     pub active: &'a HashSet<u64>,
@@ -617,8 +615,6 @@ impl<'a> LiveNative<'a> {
         intent_storage: &'a BTreeMap<WindowKey, IntentStorage>,
         scope: &'a [String],
         scope_hosts: &'a [ScopeHostChild],
-        allowlist: Option<&'a Vec<AllowEntry>>,
-        workspace_proof: bool,
         store: &'a LedgerStore,
         dir: &'a Path,
         active: &'a HashSet<u64>,
@@ -649,8 +645,6 @@ impl<'a> LiveNative<'a> {
             intent_storage,
             scope,
             scope_hosts,
-            allowlist,
-            workspace_proof,
             store,
             dir,
             active,
@@ -787,16 +781,13 @@ impl<'a> LiveNative<'a> {
         })
     }
 
-    /// Shared admission fences for one hide (proof-mode gate, scope,
+    /// Shared admission fences for one hide (scope,
     /// hosted child, visible lifetime).
     fn admit_gates(
         &mut self,
         key: &WindowKey,
         expected: &ProcessIdentity,
     ) -> Result<(), AdmitOutcome> {
-        if self.allowlist.is_some() && !self.workspace_proof {
-            return Err(AdmitOutcome::Refused);
-        }
         if !crate::tiling::scope_allows(self.scope, &expected.exe_path) {
             return Err(AdmitOutcome::Refused);
         }
@@ -815,14 +806,6 @@ impl<'a> LiveNative<'a> {
         let live = (self.prims.member_tag)(key.hwnd);
         if !crate::native_guards::visible_lifetime_ok(&stored, live.as_deref()) {
             return Err(AdmitOutcome::IdentityChanged);
-        }
-        if let Some(entries) = self.allowlist {
-            let Some(entry) = entries.iter().find(|e| e.hwnd == key.hwnd) else {
-                return Err(AdmitOutcome::IdentityChanged);
-            };
-            if super::observe::verify_proof_owned(key.hwnd, entry, self.me).is_err() {
-                return Err(AdmitOutcome::IdentityChanged);
-            }
         }
         Ok(())
     }
@@ -1436,17 +1419,6 @@ impl<'a> LiveNative<'a> {
         if !self.identity_ok(key, expected) {
             return Err(AdmitOutcome::IdentityChanged);
         }
-        if let Some(entries) = self.allowlist {
-            if !self.workspace_proof {
-                return Err(AdmitOutcome::Refused);
-            }
-            let Some(entry) = entries.iter().find(|e| e.hwnd == key.hwnd) else {
-                return Err(AdmitOutcome::IdentityChanged);
-            };
-            if super::observe::verify_proof_owned(key.hwnd, entry, self.me).is_err() {
-                return Err(AdmitOutcome::IdentityChanged);
-            }
-        }
         let iconic = record.iconic || (self.prims.is_iconic)(key.hwnd);
         let reveal = if nonactivating {
             self.prims.reveal_claim_na
@@ -2020,9 +1992,6 @@ impl NativeOps for LiveNative<'_> {
             ) {
                 return None;
             }
-            if self.allowlist.is_some() && !self.workspace_proof {
-                return None;
-            }
         }
         let active_live: Vec<WindowKey> = members
             .iter()
@@ -2261,9 +2230,6 @@ impl NativeOps for LiveNative<'_> {
             expected.pid,
             self.scope_hosts,
         ) {
-            return false;
-        }
-        if self.allowlist.is_some() && !self.workspace_proof {
             return false;
         }
         if (self.prims.is_iconic)(key.hwnd) {
@@ -2911,9 +2877,6 @@ impl<'a> LiveNative<'a> {
                 expected.pid,
                 self.scope_hosts,
             ) {
-                continue;
-            }
-            if self.allowlist.is_some() && !self.workspace_proof {
                 continue;
             }
             // Re-proof plus exact arrival: an unchanged homing re-proves

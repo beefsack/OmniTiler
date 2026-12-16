@@ -69,12 +69,6 @@ fn verified_snap_origin(
     if !hosted_gate_allows(&stored.exe_path, key.hwnd, stored.pid, &state.scope_hosts) {
         return None;
     }
-    if let Some(entries) = state.allowlist.as_ref() {
-        let entry = entries.iter().find(|e| e.hwnd == key.hwnd)?;
-        if verify_proof_owned(key.hwnd, entry, me).is_err() {
-            return None;
-        }
-    }
     Some(SnapOrigin {
         hwnd: key.hwnd,
         token: token.to_owned(),
@@ -318,20 +312,6 @@ pub(super) fn refresh_active_border(state: &mut TileLoop, me: &ProcessIdentity, 
         return;
     }
     let hwnd = foreground as isize as HWND;
-    // Proof gate before any frame read: frozen-allowlist membership plus
-    // owned-helper verification, mirroring the geometry gate. A foreign
-    // foreground in proof mode is never a border target.
-    if let Some(entries) = state.allowlist.as_ref() {
-        let entry = entries.iter().find(|e| e.hwnd == foreground);
-        let Some(entry) = entry else {
-            hide_border(state, "allowlist-changed");
-            return;
-        };
-        if verify_proof_owned(foreground, entry, me).is_err() {
-            hide_border(state, "identity-changed");
-            return;
-        }
-    }
     let window = match observe_window(hwnd, me, fulls, &mut state.tokens) {
         Ok(window) => window,
         Err(ObserveFailure::Known(_, reason)) => {

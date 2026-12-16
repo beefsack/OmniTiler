@@ -88,7 +88,6 @@ fn vd_observed(
             exe_path: "C:\\Apps\\VdApp\\vd.exe".to_owned(),
             user_sid: "S-1-5-vd".to_owned(),
             session_id: 1,
-            tag: String::new(),
         },
         facts: vd_facts(cloaked),
         member_tag: None,

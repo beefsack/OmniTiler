@@ -73,108 +73,6 @@ pub struct ProductSnapshot {
     pub class: String,
 }
 
-/// Admission read: HWND liveness, live PID, full process identity, nonce,
-/// plus the hide exclusions (same session/SID medium, no shell/parented/
-/// owned/tool/topmost/no-activate/dialog, no maximized or captionless
-/// fullscreen). Only visible, unclaimed windows pass the callers below.
-pub fn query_candidate(
-    hwnd_u64: u64,
-    owner: &ProcessIdentity,
-) -> std::result::Result<ProductSnapshot, DynError> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    };
-    if hwnd_u64 == 0 {
-        return Err(err("refuse: zero hwnd"));
-    }
-    if !crate::ffi::is_window(hwnd_u64) {
-        return Err(err("absent: hwnd destroyed"));
-    }
-    let pid = crate::ffi::window_pid(hwnd_u64);
-    if pid == 0 {
-        return Err(err("absent: hwnd no pid"));
-    }
-    if pid == owner.pid {
-        return Err(err("refuse: self-owned"));
-    }
-    let held = match HeldProcess::open(pid) {
-        Ok(h) => h,
-        Err(IdentityError::Absent) => return Err(err("absent: target pid absent")),
-        Err(e) => return Err(err(format!("error: target owner {e}"))),
-    };
-    let ident = match held.identity() {
-        Ok(id) => id,
-        Err(IdentityError::Absent) => return Err(err("absent: target pid absent")),
-        Err(IdentityError::AccessDenied) => return Err(err("uncertain: target access-denied")),
-        Err(e) => return Err(err(format!("error: target identity {e}"))),
-    };
-    if ident.pid != pid {
-        return Err(err("absent: pid reuse"));
-    }
-    if ident.user_sid != owner.user_sid || ident.session_id != owner.session_id {
-        return Err(err("refuse: sid/session mismatch"));
-    }
-    let rid = match held.integrity() {
-        Ok(r) => r,
-        Err(IdentityError::Absent) => return Err(err("absent: target pid absent")),
-        Err(IdentityError::AccessDenied) => {
-            return Err(err("uncertain: target integrity access-denied"));
-        }
-        Err(e) => return Err(err(format!("error: target integrity {e}"))),
-    };
-    if !is_medium_rid(rid) {
-        return Err(err(format!("refuse: target integrity {rid} is not medium")));
-    }
-    let class = crate::ffi::class_name(hwnd_u64);
-    if super::shell_class_excluded(&class) {
-        return Err(err("refuse: shell window"));
-    }
-    if crate::ffi::parent_of(hwnd_u64) != 0 {
-        return Err(err("refuse: parented"));
-    }
-    if crate::ffi::owner_of(hwnd_u64) != 0 {
-        return Err(err("refuse: owned dialog"));
-    }
-    let ex = crate::ffi::window_exstyle_checked(hwnd_u64)
-        .ok_or_else(|| err("uncertain: target extended style unreadable"))?;
-    if ex & WS_EX_TOOLWINDOW != 0 {
-        return Err(err("refuse: tool window"));
-    }
-    if ex & WS_EX_TOPMOST != 0 {
-        return Err(err("refuse: topmost"));
-    }
-    if ex & WS_EX_NOACTIVATE != 0 {
-        return Err(err("refuse: no-activate"));
-    }
-    // Own Settings is an ordinary slotless member (never a dialog);
-    // generic unowned `#32770` dialogs still refuse.
-    if crate::tiling::workspace_dialog_refuses(&class, false, &ident.exe_path, &owner.exe_path) {
-        return Err(err("refuse: dialog"));
-    }
-    {
-        if crate::ffi::is_zoomed(hwnd_u64) {
-            return Err(err("refuse: fullscreen"));
-        }
-        let style = crate::ffi::window_style(hwnd_u64);
-        if style & WS_CAPTION == 0 {
-            return Err(err("refuse: borderless (possible fullscreen)"));
-        }
-    }
-    let nonce = get_nonce(hwnd_u64).map_err(|e| err(format!("error: nonce read {e}")))?;
-    let visible = crate::ffi::is_visible(hwnd_u64);
-    let iconic = crate::ffi::is_iconic(hwnd_u64);
-    Ok(ProductSnapshot {
-        hwnd: hwnd_u64,
-        pid,
-        process: ident,
-        nonce,
-        visible,
-        iconic,
-        maximized: crate::ffi::is_zoomed(hwnd_u64),
-        class,
-    })
-}
-
 /// Recovery read: HWND liveness, live PID, full process identity, nonce,
 /// visibility. No admission exclusions: a safely hidden window may change
 /// maximized, captionless, topmost, or owned state while hidden, and
@@ -237,8 +135,8 @@ pub fn query_recovery(
 }
 
 /// Install a fresh random nonzero window-lifetime nonce, then read it
-/// back. Only call after [`query_candidate`] admitted the window; the
-/// caller commits the returned tag BEFORE hiding.
+/// back. Only call for a window admitted for product hiding; the caller
+/// commits the returned tag BEFORE hiding.
 pub fn install_nonce(hwnd_u64: u64, owner_pid: u32) -> Result<String> {
     #[cfg(test)]
     {
@@ -1789,38 +1687,6 @@ pub fn rehide_known_claim(
     Ok(true)
 }
 
-pub fn admit_product_target(hwnd_u64: u64, owner: &ProcessIdentity) -> Result<WindowIdentity> {
-    let snap = query_candidate(hwnd_u64, owner)?;
-    if !snap.visible || snap.iconic {
-        return Err(err("refuse: target not visible"));
-    }
-    if snap.nonce.is_some() {
-        return Err(err("refuse: target already claimed"));
-    }
-    let _held = hold_target_verified(snap.pid, &snap.process)?;
-    let tag = install_nonce(hwnd_u64, owner.pid)?;
-    let back = query_candidate(hwnd_u64, owner)?;
-    if back.pid != snap.pid
-        || back.process != snap.process
-        || back.nonce.as_deref() != Some(tag.as_str())
-        || !back.visible
-    {
-        let _ = remove_nonce_checked(hwnd_u64, &tag, &snap.process, owner);
-        return Err(err("refuse: admit readback mismatch"));
-    }
-    if !pid_current(hwnd_u64, snap.pid) {
-        let _ = remove_nonce_checked(hwnd_u64, &tag, &snap.process, owner);
-        return Err(err("refuse: admit pid changed"));
-    }
-    Ok(crate::model::WindowIdentity {
-        hwnd: hwnd_u64,
-        process: snap.process,
-        tag,
-        kind: WindowClaimKind::Product,
-        show: WindowShowState::default(),
-    })
-}
-
 /// Best-effort orphan cleanup for an admitted-but-uncommitted nonce.
 /// Removes the window-lifetime nonce ONLY when the fresh committed ledger
 /// proves no same-HWND product claim exists AND the live window still
@@ -1859,81 +1725,12 @@ fn maybe_cleanup_orphan(store: &LedgerStore, owner: &ProcessIdentity, claim: &Wi
     let _ = remove_nonce_checked(claim.hwnd, &claim.tag, &claim.process, owner);
 }
 
-pub fn hide_committed_product(
-    store: &LedgerStore,
-    owner: &ProcessIdentity,
-    claim: &WindowIdentity,
-    dir: &Path,
-) -> Result<()> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    if claim.kind != WindowClaimKind::Product {
-        return Err(err("refuse: not a product claim"));
-    }
-    if !valid_claim_tag(&claim.tag) {
-        return Err(err("refuse: bad product tag"));
-    }
-    if let Err(e) = verify_watcher_ready(dir, owner) {
-        maybe_cleanup_orphan(store, owner, claim);
-        return Err(e);
-    }
-    let pre = match query_candidate(claim.hwnd, owner) {
-        Ok(s) => s,
-        Err(e) => {
-            maybe_cleanup_orphan(store, owner, claim);
-            return Err(e);
-        }
-    };
-    if pre.pid != claim.process.pid
-        || pre.process != claim.process
-        || pre.nonce.as_deref() != Some(claim.tag.as_str())
-        || !pre.visible
-    {
-        maybe_cleanup_orphan(store, owner, claim);
-        return Err(err("refuse: hide pre-readback mismatch"));
-    }
-    let held = match hold_target_verified(pre.pid, &pre.process) {
-        Ok(h) => h,
-        Err(e) => {
-            maybe_cleanup_orphan(store, owner, claim);
-            return Err(e);
-        }
-    };
-    if let Err(e) = append_product_claim(store, owner, claim) {
-        maybe_cleanup_orphan(store, owner, claim);
-        return Err(e);
-    }
-    let _ = &held;
-    match post_visibility(claim.hwnd, SW_HIDE, false, HIDE_TIMEOUT_MS) {
-        Ok(()) => {}
-        Err(e) if e.to_string().starts_with("absent:") => {
-            let mut ledger_ms = 0;
-            let _ = remove_product_note(store, owner, claim.hwnd, &mut ledger_ms);
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    }
-    if !held.is_alive() || !pid_current(claim.hwnd, pre.pid) {
-        return Err(err("uncertain: hide post-pid changed"));
-    }
-    let back = query_recovery(claim.hwnd, owner)?;
-    if back.pid != claim.process.pid
-        || back.process != claim.process
-        || back.nonce.as_deref() != Some(claim.tag.as_str())
-        || back.visible
-    {
-        return Err(err("uncertain: hide readback mismatch (kept ledger)"));
-    }
-    Ok(())
-}
-
 /// Hide an already-managed claim admitted via [`admit_managed_claim`]:
 /// the caller holds the full expected process identity plus the exact
 /// window-lifetime nonce from that explicit admission, so the fresh
-/// pre/post reads are identity-only ([`query_recovery`]) rather than the
-/// strict ordinary admission ([`query_candidate`]). Retained
-/// minimized/maximized/captionless members admitted as managed hide here;
-/// ordinary targets stay on [`admit_product_target`] plus
-/// [`hide_committed_product`] with the strict gates. The fresh show state
+/// pre/post reads are identity-only ([`query_recovery`]) rather than a
+/// strict candidate admission. Retained minimized/maximized/captionless
+/// members admitted as managed hide here. The fresh show state
 /// (iconic, maximized) is captured from the pre-hide read and committed
 /// to the ledger BEFORE hiding, so independent restore (watcher,
 /// standalone, graceful teardown) returns the durable pre-hide state.
@@ -3419,5 +3216,195 @@ mod mode_tests {
             None,
             "an empty expected tag never reads"
         );
+    }
+}
+
+/// Live topmost-band classification on owned inactive top-level windows.
+/// Moved from the `native_topmost_hide` integration module in
+/// `tests/product_hide.rs` into library `cfg(test)` scope so it can use
+/// the `cfg(test)`-only owned-window fixture; production exposes no test
+/// constructor. The pure gate (`project_topmost_hide_allowed`) stays
+/// covered by the integration test of the same name.
+#[cfg(all(test, windows))]
+mod native_topmost_hide_tests {
+    use super::{
+        CandidateStatus, classify_candidate, classify_candidate_for_hide, install_member_tag,
+        read_window_intent, write_window_intent,
+    };
+    use crate::ffi::test_window::OwnedWindow;
+    use crate::model::ProcessIdentity;
+    use crate::product_hide::project_topmost_hide_allowed;
+
+    struct OwnedFixture {
+        owned: OwnedWindow,
+    }
+
+    impl OwnedFixture {
+        fn create(topmost: bool) -> OwnedFixture {
+            let owned = if topmost {
+                OwnedWindow::create_topmost("hide-topmost-test", 0, 0, 100, 100)
+            } else {
+                OwnedWindow::create("hide-topmost-test", 0, 0, 100, 100, false)
+            }
+            .expect("invisible own-process test window creates");
+            assert!(
+                owned.hwnd() != 0,
+                "invisible own-process test window creates"
+            );
+            OwnedFixture { owned }
+        }
+
+        fn hwnd(&self) -> u64 {
+            self.owned.hwnd()
+        }
+
+        fn refusal_code(status: CandidateStatus) -> Option<&'static str> {
+            match status {
+                CandidateStatus::Admissible(_)
+                | CandidateStatus::Retained(_)
+                | CandidateStatus::Absent
+                | CandidateStatus::Uncertain => None,
+                CandidateStatus::Refused(code) => Some(code),
+            }
+        }
+    }
+
+    fn fake_owner() -> ProcessIdentity {
+        let real = crate::native::current_identity().expect("current identity reads");
+        let pid = real.pid.wrapping_add(0x1_0000).max(1);
+        assert_ne!(pid, real.pid, "fake owner differs from window owner");
+        ProcessIdentity {
+            pid,
+            process_creation: real.process_creation.clone(),
+            user_sid: real.user_sid.clone(),
+            session_id: real.session_id,
+            exe_path: real.exe_path.clone(),
+        }
+    }
+
+    fn runner_is_medium() -> bool {
+        // Own-process windows inherit the runner integrity level, and the
+        // integrity gate (product_hide.rs) precedes the topmost/visibility
+        // gates. Medium runners reach those gates; elevated runners stop at
+        // "integrity" before them.
+        crate::native::current_integrity_level()
+            .ok()
+            .is_some_and(crate::lifecycle::is_medium_rid)
+    }
+
+    #[test]
+    fn normal_tile_without_band_never_hits_topmost_gate() {
+        let window = OwnedFixture::create(false);
+        let owner = fake_owner();
+        // Actual classification: an invisible non-topmost window reaches the
+        // visibility gate, proving no topmost refusal without a band.
+        // Non-medium runners stop at the earlier integrity gate instead.
+        let expected = if runner_is_medium() {
+            Some("not-visible")
+        } else {
+            Some("integrity")
+        };
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate(window.hwnd(), &owner)),
+            expected
+        );
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate_for_hide(window.hwnd(), &owner, false)),
+            expected
+        );
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate_for_hide(window.hwnd(), &owner, true)),
+            expected
+        );
+        assert!(!project_topmost_hide_allowed(None, false));
+    }
+
+    #[test]
+    fn preexisting_band_refuses_without_bypass() {
+        let window = OwnedFixture::create(true);
+        let owner = fake_owner();
+        // Blanket path and hide path without the flag both refuse topmost.
+        // Non-medium runners stop at the earlier integrity gate instead.
+        let expected = if runner_is_medium() {
+            Some("topmost")
+        } else {
+            Some("integrity")
+        };
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate(window.hwnd(), &owner)),
+            expected
+        );
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate_for_hide(window.hwnd(), &owner, false)),
+            expected
+        );
+        // Unknown history and preexisting prior never authenticate.
+        assert!(!project_topmost_hide_allowed(None, true));
+        assert!(!project_topmost_hide_allowed(Some(true), true));
+    }
+
+    #[test]
+    fn project_raised_band_bypasses_only_with_flag() {
+        let window = OwnedFixture::create(true);
+        let owner = fake_owner();
+        // Same live topmost window: the flag moves actual classification past
+        // the topmost gate to the next gate (invisible, so not-visible),
+        // proving the bypass without clearing the band. Non-medium runners
+        // stop at the earlier integrity gate even with the flag.
+        let expected = if runner_is_medium() {
+            Some("not-visible")
+        } else {
+            Some("integrity")
+        };
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate_for_hide(window.hwnd(), &owner, true)),
+            expected
+        );
+        assert!(project_topmost_hide_allowed(Some(false), true));
+    }
+
+    #[test]
+    fn marker_alone_never_authorizes_recycled_identity_refuses() {
+        let window = OwnedFixture::create(true);
+        let owner = fake_owner();
+        let _tag = install_member_tag(window.hwnd(), std::process::id())
+            .expect("member tag installs on the owned window");
+        write_window_intent(window.hwnd(), Some(true), None)
+            .expect("float intent writes on the owned window");
+        assert_eq!(
+            read_window_intent(window.hwnd()),
+            Some((Some(true), None)),
+            "the packed slot round-trips the explicit float intent"
+        );
+        // A present float marker without the runtime flag still refuses
+        // topmost: markers never authorize hiding. A recycled identity has no
+        // exact runtime key (`None`), so it refuses the same way. Non-medium
+        // runners stop at the earlier integrity gate instead.
+        let refused = if runner_is_medium() {
+            Some("topmost")
+        } else {
+            Some("integrity")
+        };
+        let bypassed = if runner_is_medium() {
+            Some("not-visible")
+        } else {
+            Some("integrity")
+        };
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate(window.hwnd(), &owner)),
+            refused
+        );
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate_for_hide(window.hwnd(), &owner, false)),
+            refused
+        );
+        assert!(!project_topmost_hide_allowed(None, true));
+        // The authenticated flag still bypasses with the marker present,
+        // proving the flag (not the marker) is the authority.
+        assert_eq!(
+            OwnedFixture::refusal_code(classify_candidate_for_hide(window.hwnd(), &owner, true)),
+            bypassed
+        );
+        let _ = write_window_intent(window.hwnd(), None, None);
     }
 }

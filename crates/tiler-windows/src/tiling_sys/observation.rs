@@ -93,15 +93,8 @@ impl TileLoop {
         }
     }
 
-    /// Full enumeration with per-window eligibility. Proof mode prefilters by
-    /// frozen-allowlist HWND before any per-window query, so non-owned windows
-    /// never mint tokens, churn the map, or enter logs; `EnumWindows` still
-    /// yields the complete raw count. Proof mode additionally requires
-    /// frozen-allowlist membership plus owned-helper verification (sibling
-    /// exe/class/lifetime-tag); malformed allowlist state is unreachable here
-    /// because `cmd_tile_proof` refuses it before the loop starts. Invisible
-    /// allowlist members stay frozen (not eligible) until an exact-bound
-    /// `show` admission. Normal mode with a nonempty scope additionally
+    /// Full enumeration with per-window eligibility. `EnumWindows` yields
+    /// the complete raw count. Normal mode with a nonempty scope additionally
     /// reports out-of-scope executables as `scope-excluded` with no
     /// membership, geometry, or focus. Returns `None` when enumeration itself
     /// failed: the tick is skipped with retained Engine state.
@@ -165,7 +158,6 @@ impl TileLoop {
             return Some(observed);
         }
         use ObserveFailure::{Known, Unknown};
-        let proof_mode = self.allowlist.is_some();
         let hwnds = enumerate_hwnds()?;
         self.last_enumerated = hwnds.len();
         self.last_hwnds = hwnds.iter().map(|raw| *raw as usize as u64).collect();
@@ -200,16 +192,6 @@ impl TileLoop {
                 continue;
             }
             let hwnd = raw as HWND;
-            if proof_mode {
-                // Frozen-HWND prefilter before any per-window query.
-                let entries = self.allowlist.as_ref().expect("proof mode has allowlist");
-                if !entries
-                    .iter()
-                    .any(|entry| entry.hwnd == raw as usize as u64)
-                {
-                    continue;
-                }
-            }
             let window = match observe_window(hwnd, me, fulls, &mut self.tokens) {
                 Ok(window) => window,
                 Err(Known(known, reason)) => {
@@ -259,23 +241,6 @@ impl TileLoop {
                 }
             };
             enumerated.push((window.hwnd, window.identity.process_creation.clone()));
-            if proof_mode {
-                let entries = self.allowlist.as_ref().expect("proof mode has allowlist");
-                let Some(entry) = entries
-                    .iter()
-                    .find(|entry| allow_match(entry, &window.identity))
-                else {
-                    continue;
-                };
-                // Owned-helper gate: non-owned windows never enter management
-                // even when otherwise eligible. Invisible frozen members are
-                // still verified (passive admission) but stay skipped until
-                // shown.
-                if verify_proof_owned(window.hwnd, entry, me).is_err() {
-                    skipped.push((window.token.clone(), "identity-changed".to_owned()));
-                    continue;
-                }
-            }
             match classify(&window.facts) {
                 Ok(()) => {
                     if !scope_allows(&self.scope, &window.identity.exe_path) {

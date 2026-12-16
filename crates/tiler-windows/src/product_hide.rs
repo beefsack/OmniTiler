@@ -3,9 +3,8 @@
 //! reveal, commit-before-hide, and a same-executable crash watcher.
 //!
 //! Product claims use [`crate::model::PRODUCT_CLAIM_PROP`] plus
-//! [`crate::model::WindowClaimKind::Product`], so helper proof gates never
-//! mistake them for helper ownership. The full process tuple alone does not
-//! protect same-process HWND reuse: every effect checks fresh HWND, live PID,
+//! [`crate::model::WindowClaimKind::Product`]. The full process tuple alone
+//! does not protect against same-process HWND reuse: every effect checks fresh HWND, live PID,
 //! full process identity, and the window-lifetime nonce before and after,
 //! committed to the ledger BEFORE hiding. The nonce leaves only after a
 //! verified reveal or release. Missing/destroyed/recycled windows retire with

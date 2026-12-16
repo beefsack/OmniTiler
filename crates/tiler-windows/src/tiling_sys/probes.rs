@@ -4,7 +4,7 @@ use super::*;
 
 /// Revalidate one write target immediately before `SetWindowPos`: fresh
 /// eligibility, scope, fresh full identity compared against the cached
-/// expectation and the frozen allowlist, with the process held open across
+/// expectation, with the process held open across
 /// the write (the guard drops when this returns).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn revalidate_target(
@@ -12,8 +12,6 @@ pub(super) fn revalidate_target(
     me: &ProcessIdentity,
     fulls: &[Rect],
     tokens: &mut TokenMap,
-    proof_mode: bool,
-    allowlist: Option<&Vec<AllowEntry>>,
     scope: &[String],
     member_tag: Option<&str>,
     scope_hosts: &[ScopeHostChild],
@@ -66,18 +64,6 @@ pub(super) fn revalidate_target(
         scope_hosts,
     ) {
         return Err("scope-excluded");
-    }
-    if proof_mode {
-        let entries = allowlist.ok_or("allowlist-missing")?;
-        let Some(entry) = entries
-            .iter()
-            .find(|entry| allow_match(entry, &fresh.identity))
-        else {
-            return Err("allowlist-changed");
-        };
-        // Owned-helper gate immediately before the setter: sibling
-        // exe/class/tag, no ordinary fallback.
-        verify_proof_owned(fresh.hwnd, entry, me)?;
     }
     // Focus carries no geometry write, so it stays allowed onto a maximized
     // or fullscreen member (KDE `requestFocus` overlay exemption); geometry

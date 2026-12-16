@@ -1509,17 +1509,6 @@ fn admit_observed(
         ) {
             continue;
         }
-        if let Some(entries) = state.allowlist.as_ref() {
-            let owned = entries
-                .iter()
-                .find(|e| e.hwnd == key.hwnd)
-                .is_some_and(|entry| {
-                    super::observe::verify_proof_owned(key.hwnd, entry, me).is_ok()
-                });
-            if !owned {
-                continue;
-            }
-        }
         let member_tag = match crate::product_hide::sys::ensure_member_tag(key.hwnd, me.pid) {
             Ok(tag) => tag,
             Err(_) => continue,
@@ -1718,8 +1707,6 @@ pub(super) fn run_observation_tick(
         ref mut applied_homing,
         ref mut applied_views,
         ref active,
-        ref allowlist,
-        workspace_proof,
         ..
     } = *state;
     // Canonical fullscreen ownership for this tick's bound lifetimes, built
@@ -1864,8 +1851,6 @@ pub(super) fn run_observation_tick(
         intent_snapshot,
         scope,
         scope_hosts,
-        allowlist.as_ref(),
-        workspace_proof,
         store,
         dir,
         active,
@@ -2396,8 +2381,6 @@ fn run_world_command_impl(
         ref mut applied_homing,
         ref mut applied_views,
         ref active,
-        ref allowlist,
-        workspace_proof,
         ..
     } = *state;
     // Canonical fullscreen ownership for this command tick's bound
@@ -2686,8 +2669,6 @@ fn run_world_command_impl(
         intent_snapshot,
         scope,
         scope_hosts,
-        allowlist.as_ref(),
-        workspace_proof,
         store,
         dir,
         active,
@@ -7434,7 +7415,6 @@ mod core_only_catchup_tests {
                 exe_path: "C:\\Apps\\app.exe".to_owned(),
                 user_sid: "S-1-5-21-1000".to_owned(),
                 session_id: 1,
-                tag: "tag-catchup".to_owned(),
             },
             facts: crate::tiling::WindowFacts {
                 visible: true,

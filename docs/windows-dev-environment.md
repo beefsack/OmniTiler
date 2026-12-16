@@ -352,7 +352,7 @@ mise exec -- where.exe cargo
 | Crate / gate | Native Windows recommendation |
 | --- | --- |
 | `tiler-core`, `tiler-protocol` | Build/test: pure Rust policy; zero normal core dependencies, protocol serde/serde_json. |
-| `tiler-windows` | Include build/tests/clippy; native APIs are Windows-gated, ledger tests portable. Build also produces the owned test-window binary. |
+| `tiler-windows` | Include build/tests/clippy; native APIs are Windows-gated, ledger tests portable. Use `tiler-live-fixture` for owned live test windows. |
 | `omnitiler` | Exclude: unguarded `rustix::process::geteuid` plus D-Bus/KDE service/tray integration. It cannot compile as-is on MSVC; Windows needs its own adapter. |
 | fmt / strict clippy | fmt all packages without compilation; clippy only the allowlist. |
 | KWin npm | `npm ci` and `typecheck` can use native Node >= 24. Current build/test scripts use POSIX `rm -rf`/`VAR=value`; tests also invoke `npx` with `execFileSync` (Windows `.cmd` issue). Keep build/tests on Linux unchanged. |
@@ -422,9 +422,10 @@ $env:INCLUDE
   user-owned. Do not claim deferred gates passed. `just dev` dispatches per OS
   from the root justfile (requires just >= 1.56; conditional imports of
   `just/linux.just`, `just/windows.just`, `just/macos.just`). Native Windows
-  loop: `just dev`, `just dev trace`, `just stop`; bounded owned-window
-  journey: `just proof`. `just lifecycle-smoke [trace]` covers the previous
-  non-tiling loop; `just tile` still requires explicit `--user-start`.
+  loop: `just dev`, `just dev trace`, `just stop`.
+  `just lifecycle-smoke [trace]` covers the non-tiling loop; `just tile`
+  still requires explicit `--user-start`. For live window subjects, follow the
+  [fixture-first guide](live-windows-testing.md#fixture-first-live-tests).
   `just dev [trace|verbose] [tile args]` forwards extra tile arguments (for
   example `--scope-exe`, `--group-underlay-color`). After Ctrl+C, `just`
   reports the recipe failed with exit code 1 even when the printed cleanup
@@ -526,11 +527,6 @@ git status --short
   Windows spike exists; static CRT/OS imports are supporting, not proof.
   Sandbox use stays deferred to Phase 4 clean-runtime and guest-only work.
   Host input/game gates remain pending until user-tested.
-- [ ] scripts/windows-hide-proof.ps1 source-hash manifest coverage
-  reviewed/updated after module splits/moves (especially moves outside the
-  recursive roots); per-file Get-FileHash rows are UPPERCASE and the
-  combined Sha256-String digest lowercase. Preserve exact casing in
-  reproduction/comparison: row text casing affects the combined digest.
 - [ ] Records and backlog can lag code; verify delivery in code before
   implementing an item (example: press-focus R-DRAG-08 was already
   delivered).

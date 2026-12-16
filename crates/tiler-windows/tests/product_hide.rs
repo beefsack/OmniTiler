@@ -120,14 +120,6 @@ fn orphan_cleanup_retains_only_same_hwnd_tag_claim() {
         0x1234,
         &claim.tag
     ));
-    // Same HWND+tag but helper kind does not retain a product orphan.
-    let mut helper = claim.clone();
-    helper.kind = WindowClaimKind::Helper;
-    assert!(!committed_has_same_claim(
-        std::slice::from_ref(&helper),
-        helper.hwnd,
-        &helper.tag
-    ));
     // Empty ledger never retains.
     assert!(!committed_has_same_claim(&[], claim.hwnd, &claim.tag));
 }
@@ -152,7 +144,8 @@ fn v4_roundtrip_and_older_refusal() {
     let mut confused = ledger.clone();
     confused.v = 2;
     assert!(validate_ledger(&confused).is_err());
-    // v2 helper-only fixtures without `kind` still parse as helper.
+    // Legacy helper-era rows (missing `kind`, or `kind: "helper"`) refuse at
+    // parse: never reinterpreted as product claims.
     let legacy = serde_json::json!({
         "v": 2,
         "owner": owner(),
@@ -162,14 +155,13 @@ fn v4_roundtrip_and_older_refusal() {
             "tag": "0123456789abcde3"}],
         "mouse_snap": null,
     });
-    let parsed = parse_ledger(&legacy.to_string()).expect("legacy v2 parses");
-    assert_eq!(parsed.windows[0].kind, WindowClaimKind::Helper);
+    assert!(parse_ledger(&legacy.to_string()).is_err());
 }
 
 #[test]
-fn v1_v2_v3_parse_with_normal_restore_default() {
-    // Ledgers written before show-state capture carry no `show` field and
-    // restore as normal; the reader accepts every prior version unchanged.
+fn helper_rows_refuse_but_v3_product_defaults_to_normal_restore() {
+    // A product claim written before show-state capture has no `show`
+    // field and restores as normal. Retired helper claims fail closed.
     // v1/v2 never carried product claims, so their fixtures stay helper-only.
     let helper_window = serde_json::json!({
         "hwnd": 1,
@@ -189,24 +181,28 @@ fn v1_v2_v3_parse_with_normal_restore_default() {
         "tag": "0123456789abcde3",
         "kind": "product",
     });
-    for (v, window) in [
-        (1, helper_window.clone()),
-        (2, helper_window.clone()),
-        (3, product_window_json),
-    ] {
+    // Helper-era v1/v2 fixtures refuse at parse (no compatibility body).
+    for v in [1, 2] {
         let fixture = serde_json::json!({
             "v": v,
             "owner": owner(),
-            "windows": [window],
+            "windows": [helper_window.clone()],
             "mouse_snap": null,
         });
-        let parsed = parse_ledger(&fixture.to_string()).expect("prior version parses");
-        assert_eq!(parsed.windows[0].show, WindowShowState::default());
-        assert_eq!(
-            product_show_restore(parsed.windows[0].show),
-            ProductShowRestore::ShowNormal
-        );
+        assert!(parse_ledger(&fixture.to_string()).is_err());
     }
+    let fixture = serde_json::json!({
+        "v": 3,
+        "owner": owner(),
+        "windows": [product_window_json],
+        "mouse_snap": null,
+    });
+    let parsed = parse_ledger(&fixture.to_string()).expect("prior version parses");
+    assert_eq!(parsed.windows[0].show, WindowShowState::default());
+    assert_eq!(
+        product_show_restore(parsed.windows[0].show),
+        ProductShowRestore::ShowNormal
+    );
 }
 
 #[test]
@@ -320,17 +316,6 @@ fn v3_product_tag_format_enforced() {
             "product tag must be rejected: {bad_tag:?}"
         );
     }
-    // Helper claims keep the nonempty rule on v4.
-    let mut helper = product_window();
-    helper.kind = WindowClaimKind::Helper;
-    helper.tag = "tag-1".to_owned();
-    let ledger = RecoveryLedger {
-        v: LEDGER_SCHEMA_VERSION,
-        owner: owner(),
-        windows: vec![helper],
-        mouse_snap: None,
-    };
-    validate_ledger(&ledger).expect("helper nonempty tag still valid on v3");
 }
 
 #[test]
@@ -344,208 +329,4 @@ fn project_topmost_gate_only_authenticates_raised_band() {
     // Preexisting topmost and unknown history refuse even when live.
     assert!(!project_topmost_hide_allowed(Some(true), true));
     assert!(!project_topmost_hide_allowed(None, true));
-}
-
-#[cfg(windows)]
-mod native_topmost_hide {
-    use tiler_windows::ffi::FfiOwnedTestWindow;
-    use tiler_windows::model::ProcessIdentity;
-    use tiler_windows::product_hide::{project_topmost_hide_allowed, sys};
-
-    struct TestWindow {
-        owned: FfiOwnedTestWindow,
-    }
-
-    impl TestWindow {
-        fn create(topmost: bool) -> TestWindow {
-            let owned = if topmost {
-                FfiOwnedTestWindow::create_topmost("hide-topmost-test", 0, 0, 100, 100)
-            } else {
-                FfiOwnedTestWindow::create("hide-topmost-test", 0, 0, 100, 100, false)
-            }
-            .expect("invisible own-process test window creates");
-            assert!(
-                owned.hwnd() != 0,
-                "invisible own-process test window creates"
-            );
-            TestWindow { owned }
-        }
-
-        fn hwnd(&self) -> u64 {
-            self.owned.hwnd()
-        }
-
-        fn refusal_code(status: sys::CandidateStatus) -> Option<&'static str> {
-            match status {
-                sys::CandidateStatus::Admissible(_)
-                | sys::CandidateStatus::Retained(_)
-                | sys::CandidateStatus::Absent
-                | sys::CandidateStatus::Uncertain => None,
-                sys::CandidateStatus::Refused(code) => Some(code),
-            }
-        }
-    }
-
-    fn fake_owner() -> ProcessIdentity {
-        let real = tiler_windows::native::current_identity().expect("current identity reads");
-        let pid = real.pid.wrapping_add(0x1_0000).max(1);
-        assert_ne!(pid, real.pid, "fake owner differs from window owner");
-        ProcessIdentity {
-            pid,
-            process_creation: real.process_creation.clone(),
-            user_sid: real.user_sid.clone(),
-            session_id: real.session_id,
-            exe_path: real.exe_path.clone(),
-        }
-    }
-
-    fn runner_is_medium() -> bool {
-        // Own-process windows inherit the runner integrity level, and the
-        // integrity gate (product_hide.rs) precedes the topmost/visibility
-        // gates. Medium runners reach those gates; elevated runners stop at
-        // "integrity" before them.
-        tiler_windows::native::current_integrity_level()
-            .ok()
-            .is_some_and(tiler_windows::lifecycle::is_medium_rid)
-    }
-
-    #[test]
-    fn normal_tile_without_band_never_hits_topmost_gate() {
-        let window = TestWindow::create(false);
-        let owner = fake_owner();
-        // Actual classification: an invisible non-topmost window reaches the
-        // visibility gate, proving no topmost refusal without a band.
-        // Non-medium runners stop at the earlier integrity gate instead.
-        let expected = if runner_is_medium() {
-            Some("not-visible")
-        } else {
-            Some("integrity")
-        };
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate(window.hwnd(), &owner)),
-            expected
-        );
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate_for_hide(
-                window.hwnd(),
-                &owner,
-                false
-            )),
-            expected
-        );
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate_for_hide(
-                window.hwnd(),
-                &owner,
-                true
-            )),
-            expected
-        );
-        assert!(!project_topmost_hide_allowed(None, false));
-    }
-
-    #[test]
-    fn preexisting_band_refuses_without_bypass() {
-        let window = TestWindow::create(true);
-        let owner = fake_owner();
-        // Blanket path and hide path without the flag both refuse topmost.
-        // Non-medium runners stop at the earlier integrity gate instead.
-        let expected = if runner_is_medium() {
-            Some("topmost")
-        } else {
-            Some("integrity")
-        };
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate(window.hwnd(), &owner)),
-            expected
-        );
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate_for_hide(
-                window.hwnd(),
-                &owner,
-                false
-            )),
-            expected
-        );
-        // Unknown history and preexisting prior never authenticate.
-        assert!(!project_topmost_hide_allowed(None, true));
-        assert!(!project_topmost_hide_allowed(Some(true), true));
-    }
-
-    #[test]
-    fn project_raised_band_bypasses_only_with_flag() {
-        let window = TestWindow::create(true);
-        let owner = fake_owner();
-        // Same live topmost window: the flag moves actual classification past
-        // the topmost gate to the next gate (invisible, so not-visible),
-        // proving the bypass without clearing the band. Non-medium runners
-        // stop at the earlier integrity gate even with the flag.
-        let expected = if runner_is_medium() {
-            Some("not-visible")
-        } else {
-            Some("integrity")
-        };
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate_for_hide(
-                window.hwnd(),
-                &owner,
-                true
-            )),
-            expected
-        );
-        assert!(project_topmost_hide_allowed(Some(false), true));
-    }
-
-    #[test]
-    fn marker_alone_never_authorizes_recycled_identity_refuses() {
-        let window = TestWindow::create(true);
-        let owner = fake_owner();
-        let _tag = sys::install_member_tag(window.hwnd(), std::process::id())
-            .expect("member tag installs on the owned window");
-        sys::write_window_intent(window.hwnd(), Some(true), None)
-            .expect("float intent writes on the owned window");
-        assert_eq!(
-            sys::read_window_intent(window.hwnd()),
-            Some((Some(true), None)),
-            "the packed slot round-trips the explicit float intent"
-        );
-        // A present float marker without the runtime flag still refuses
-        // topmost: markers never authorize hiding. A recycled identity has no
-        // exact runtime key (`None`), so it refuses the same way. Non-medium
-        // runners stop at the earlier integrity gate instead.
-        let refused = if runner_is_medium() {
-            Some("topmost")
-        } else {
-            Some("integrity")
-        };
-        let bypassed = if runner_is_medium() {
-            Some("not-visible")
-        } else {
-            Some("integrity")
-        };
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate(window.hwnd(), &owner)),
-            refused
-        );
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate_for_hide(
-                window.hwnd(),
-                &owner,
-                false
-            )),
-            refused
-        );
-        assert!(!project_topmost_hide_allowed(None, true));
-        // The authenticated flag still bypasses with the marker present,
-        // proving the flag (not the marker) is the authority.
-        assert_eq!(
-            TestWindow::refusal_code(sys::classify_candidate_for_hide(
-                window.hwnd(),
-                &owner,
-                true
-            )),
-            bypassed
-        );
-        let _ = sys::write_window_intent(window.hwnd(), None, None);
-    }
 }

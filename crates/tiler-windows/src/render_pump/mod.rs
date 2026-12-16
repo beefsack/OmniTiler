@@ -22,7 +22,7 @@
 //!   replacement can start; recovery is process exit.
 //!
 //! The portable [`RenderCore`] drives a [`Present`] seam: deterministic
-//! [`FakePresent`] fixtures cover races without native calls, while the
+//! `FakePresent` fixtures (test-only) cover races without native calls, while the
 //! `cfg(windows)` native backend owns the real carriers on the renderer
 //! thread. Pixels, follow and z-order are unchanged: the native backend
 //! calls the same carrier methods as the same-thread path, so raster
@@ -49,6 +49,7 @@ pub const RENDER_STOP_WAIT: Duration = Duration::from_secs(5);
 /// preventing any stale-show replay.
 pub const FINISH_WAIT: Duration = Duration::from_millis(500);
 
+#[cfg(test)]
 mod fake;
 #[cfg(windows)]
 pub mod native;
@@ -57,6 +58,7 @@ mod render_core;
 
 #[cfg(test)]
 use self::render_core::hide_backoff;
+#[cfg(test)]
 pub use fake::FakePresent;
 pub use present::{FreshQuery, Present, PresentOutcome, ResolvedAnchor};
 pub use render_core::RenderCore;

@@ -8,26 +8,21 @@ use tiler_core::window_policy::{
     should_hold_born_fullscreen,
 };
 use tiler_windows::tiling::{
-    CaptureOptions, DirectionalOp, DirectionalRequest, FrameInsets, FullscreenToggle,
-    OWN_SETTINGS_WINDOW_CLASS, ObservedTarget, ObservedTargetRef, ResizeOptions, ResizeRepeat,
-    ResizeRequest, ScopeHostChild, SendOutputRequest, ShellKind, SkipReason, StatelessVerdict,
-    TokenMap, WindowFacts, WorkspaceAction, WorkspaceRequest, allow_match, allowlist_digest,
-    canonical_retained_rect, classify, classify_focus, fingerprint, float_topmost_restore_needed,
-    fullscreen_toggle_decision, hosted_child_allows, inspect_stateless_verdict,
+    DirectionalOp, DirectionalRequest, FrameInsets, FullscreenToggle, OWN_SETTINGS_WINDOW_CLASS,
+    ObservedTargetRef, ResizeOptions, ResizeRepeat, ResizeRequest, ScopeHostChild,
+    SendOutputRequest, ShellKind, SkipReason, TokenMap, WindowFacts, WorkspaceAction,
+    WorkspaceRequest, canonical_retained_rect, classify, classify_focus, fingerprint,
+    float_topmost_restore_needed, fullscreen_toggle_decision, hosted_child_allows,
     is_borderless_fullscreen, is_own_settings_window, min_hints_from_outer, normalize_min_track,
-    parse_allowlist, parse_capture_args, parse_children_args, parse_directional_args,
-    parse_directional_request, parse_hide_proof_args, parse_inspect_args, parse_resize_args,
+    parse_children_args, parse_directional_args, parse_directional_request, parse_resize_args,
     parse_resize_request, parse_scope_host_child, parse_send_output_args,
-    parse_send_output_request, parse_shortcut_proof_args, parse_tile_args, parse_tile_proof_args,
-    parse_workspace_args, parse_workspace_proof_args, parse_workspace_request,
+    parse_send_output_request, parse_tile_args, parse_workspace_args, parse_workspace_request,
     render_directional_request, render_resize_request, render_send_output_request,
     render_workspace_request, resize_direction_valid, resize_mode_valid, resize_repeat_next,
     scope_allows, scope_exe_basename, send_flags_stable, tick_summary_signature,
     tiling_domain_bounds, toggle_gate_outcome, verify_directional_argv_consistency,
-    verify_hide_proof_argv_consistency, verify_proof_argv_consistency,
     verify_resize_argv_consistency, verify_send_output_argv_consistency,
-    verify_shortcut_proof_argv_consistency, verify_workspace_argv_consistency,
-    verify_workspace_proof_argv_consistency, visible_min_from_outer, workspace_dialog_refuses,
+    verify_workspace_argv_consistency, visible_min_from_outer, workspace_dialog_refuses,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1162,160 +1157,6 @@ fn token_reissue_breaks_engine_identity_after_reuse() {
 }
 
 #[test]
-fn allowlist_exact_match_and_rejections() {
-    let entry = tiler_windows::tiling::AllowEntry {
-        hwnd: 99,
-        pid: 7,
-        process_creation: "000000000000abcd".to_owned(),
-        exe_path: "C:\\apps\\Helper.EXE".to_owned(),
-        user_sid: "sid-1".to_owned(),
-        session_id: 1,
-        tag: "18da5b07aae82240".to_owned(),
-    };
-    let observed = ObservedTarget {
-        hwnd: 99,
-        pid: 7,
-        process_creation: "000000000000abcd".to_owned(),
-        exe_path: "c:/apps/helper.exe".to_owned(),
-        user_sid: "sid-1".to_owned(),
-        session_id: 1,
-        tag: "18da5b07aae82240".to_owned(),
-    };
-    assert!(allow_match(&entry, &observed));
-    let changed = ObservedTarget {
-        process_creation: "ffffffffffffffff".to_owned(),
-        ..observed.clone()
-    };
-    assert!(!allow_match(&entry, &changed), "pid reuse must not match");
-    // Stored pid equality: same creation/tag but a different pid never matches.
-    let repid = ObservedTarget {
-        pid: 8,
-        ..observed.clone()
-    };
-    assert!(!allow_match(&entry, &repid), "pid mismatch must not match");
-    // Recycled HWND in the same process carries a fresh tag and never matches.
-    let retagged = ObservedTarget {
-        tag: "ffffffffffffffff".to_owned(),
-        ..observed.clone()
-    };
-    assert!(!allow_match(&entry, &retagged), "tag reuse must not match");
-    let untagged = ObservedTarget {
-        tag: String::new(),
-        ..observed.clone()
-    };
-    assert!(!allow_match(&entry, &untagged), "empty tag must not match");
-}
-
-#[test]
-fn allowlist_identity_excludes_window_band() {
-    // Ownership identity is hwnd/pid/creation/exe/sid/session/tag only: the
-    // native topmost band (WS_EX_TOPMOST keep-above float/sticky state) is
-    // approved mutable product state and never part of the frozen identity.
-    // There is no band/topmost field on either side of the match, so a
-    // topmost transition cannot change matching; the digest binds the same
-    // seven components (pid/creation changes digest, proving full equality).
-    let entry = tiler_windows::tiling::AllowEntry {
-        hwnd: 99,
-        pid: 7,
-        process_creation: "000000000000abcd".to_owned(),
-        exe_path: "C:\\apps\\Helper.EXE".to_owned(),
-        user_sid: "sid-1".to_owned(),
-        session_id: 1,
-        tag: "18da5b07aae82240".to_owned(),
-    };
-    let observed = ObservedTarget {
-        hwnd: 99,
-        pid: 7,
-        process_creation: "000000000000abcd".to_owned(),
-        exe_path: "c:/apps/helper.exe".to_owned(),
-        user_sid: "sid-1".to_owned(),
-        session_id: 1,
-        tag: "18da5b07aae82240".to_owned(),
-    };
-    assert!(allow_match(&entry, &observed));
-    let base = allowlist_digest(std::slice::from_ref(&entry));
-    let repid = tiler_windows::tiling::AllowEntry {
-        pid: 8,
-        ..entry.clone()
-    };
-    let recreation = tiler_windows::tiling::AllowEntry {
-        process_creation: "ffffffffffffffff".to_owned(),
-        ..entry.clone()
-    };
-    assert_ne!(base, allowlist_digest(std::slice::from_ref(&repid)));
-    assert_ne!(base, allowlist_digest(std::slice::from_ref(&recreation)));
-}
-
-#[test]
-fn allowlist_malformed_and_empty_refused() {
-    assert!(parse_allowlist("not json").is_err());
-    assert!(parse_allowlist("{\"windows\": []}").is_err());
-    assert!(parse_allowlist("{\"windows\": [{\"hwnd\": 0}]}").is_err());
-    let ok = parse_allowlist(
-        "{\"windows\": [{\"hwnd\": 9, \"pid\": 3, \"process_creation\": \"a\", \"exe_path\": \"e\", \"user_sid\": \"s\", \"session_id\": 1, \"tag\": \"t1\"}]}",
-    )
-    .expect("valid");
-    assert_eq!(ok.len(), 1);
-    // Missing tag is malformed: never fall back to normal.
-    assert!(parse_allowlist(
-        "{\"windows\": [{\"hwnd\": 9, \"pid\": 3, \"process_creation\": \"a\", \"exe_path\": \"e\", \"user_sid\": \"s\", \"session_id\": 1}]}",
-    )
-    .is_err());
-    assert!(parse_allowlist(
-        "{\"windows\": [{\"hwnd\": 9, \"pid\": 3, \"process_creation\": \"a\", \"exe_path\": \"e\", \"user_sid\": \"s\", \"session_id\": 1, \"tag\": \"\"}]}",
-    )
-    .is_err());
-}
-
-#[test]
-fn allowlist_rejects_duplicates_and_empty_fields() {
-    let dup = "{\"windows\": [\
-        {\"hwnd\": 9, \"pid\": 3, \"process_creation\": \"a\", \"exe_path\": \"e\", \"user_sid\": \"s\", \"session_id\": 1, \"tag\": \"t1\"},\
-        {\"hwnd\": 9, \"pid\": 4, \"process_creation\": \"b\", \"exe_path\": \"e\", \"user_sid\": \"s\", \"session_id\": 1, \"tag\": \"t2\"}]}";
-    assert!(parse_allowlist(dup).is_err());
-    let empty = "{\"windows\": [\
-        {\"hwnd\": 9, \"pid\": 3, \"process_creation\": \"\", \"exe_path\": \"e\", \"user_sid\": \"s\", \"session_id\": 1, \"tag\": \"t1\"}]}";
-    assert!(parse_allowlist(empty).is_err());
-}
-
-#[test]
-fn allowlist_digest_stable_and_bound() {
-    let a = tiler_windows::tiling::AllowEntry {
-        hwnd: 9,
-        pid: 3,
-        process_creation: "a".to_owned(),
-        exe_path: "C:\\apps\\Helper.EXE".to_owned(),
-        user_sid: "s".to_owned(),
-        session_id: 1,
-        tag: "t1".to_owned(),
-    };
-    let b = tiler_windows::tiling::AllowEntry {
-        hwnd: 10,
-        pid: 4,
-        process_creation: "b".to_owned(),
-        exe_path: "e".to_owned(),
-        user_sid: "s".to_owned(),
-        session_id: 1,
-        tag: "t2".to_owned(),
-    };
-    // Order-independent: frozen set digest, not file order.
-    assert_eq!(
-        allowlist_digest(&[a.clone(), b.clone()]),
-        allowlist_digest(&[b.clone(), a.clone()])
-    );
-    // Any identity or tag change changes the digest.
-    let changed = tiler_windows::tiling::AllowEntry {
-        tag: "t9".to_owned(),
-        ..a.clone()
-    };
-    assert_ne!(
-        allowlist_digest(&[a.clone(), b.clone()]),
-        allowlist_digest(&[changed, b.clone()])
-    );
-    assert_eq!(allowlist_digest(&[]).len(), 16);
-}
-
-#[test]
 fn gesture_true_move_same_size() {
     let before = rect(0, 0, 800, 600);
     let after = rect(100, 100, 800, 600);
@@ -1450,14 +1291,6 @@ fn children_args_require_explicit_hwnd() {
 }
 
 #[test]
-fn inspect_args_require_allowlist() {
-    assert!(parse_inspect_args(&[]).is_err());
-    assert!(parse_inspect_args(&strings(&["--preimages", "p.json"])).is_err());
-    let options = parse_inspect_args(&strings(&["--allowlist", "a.json"])).expect("parsed");
-    assert_eq!(options.allowlist, std::path::PathBuf::from("a.json"));
-}
-
-#[test]
 fn tile_args_require_explicit_user_start() {
     // No silent normal runs: agents never invoke this path.
     assert!(parse_tile_args(&[]).is_err());
@@ -1472,8 +1305,8 @@ fn tile_args_require_explicit_user_start() {
     assert_eq!(options.seconds, Some(60));
     assert!(options.trace);
     assert!(options.scope_exes.is_empty());
-    // Allowlist never rides the normal path: proof uses tile-proof so lost
-    // arguments cannot fall back to tiling the whole desktop.
+    // Unknown flags never ride the normal path, so lost arguments cannot
+    // fall back to tiling the whole desktop.
     assert!(parse_tile_args(&strings(&["--user-start", "--allowlist", "a.json"])).is_err());
     assert!(parse_tile_args(&["--seconds".to_owned(), "0".to_owned()]).is_err());
     assert!(parse_tile_args(&["--bogus".to_owned()]).is_err());
@@ -1512,111 +1345,6 @@ fn tile_args_scope_exe_is_explicit_opt_in() {
     assert!(parse_tile_args(&strings(&["--user-start", "--scope-exe"])).is_err());
 }
 
-#[test]
-fn tile_proof_args_require_allowlist() {
-    // Missing allowlist refuses before any lease; never normal mode.
-    assert!(parse_tile_proof_args(&[]).is_err());
-    assert!(parse_tile_proof_args(&strings(&["--trace"])).is_err());
-    assert!(parse_tile_proof_args(&strings(&["--allowlist", ""])).is_err());
-    let options = parse_tile_proof_args(&strings(&["--allowlist", "a.json"])).expect("proof");
-    assert_eq!(options.allowlist, std::path::PathBuf::from("a.json"));
-    assert_eq!(options.seconds, None);
-    let options = parse_tile_proof_args(&strings(&[
-        "--allowlist",
-        "a.json",
-        "--seconds",
-        "60",
-        "--trace",
-    ]))
-    .expect("parsed");
-    assert_eq!(options.seconds, Some(60));
-    assert!(options.trace);
-    assert!(parse_tile_proof_args(&strings(&["--allowlist", "a.json", "--bogus"])).is_err());
-}
-
-#[test]
-fn proof_argv_consistency_evidences_every_flag() {
-    // Full delivery: allowlist path with spaces survives as one argv element,
-    // seconds and trace evidenced alongside.
-    let raw = strings(&[
-        "--allowlist",
-        "C:\\my dir\\a.json",
-        "--seconds",
-        "300",
-        "--trace",
-    ]);
-    let parsed = parse_tile_proof_args(&raw).expect("parsed");
-    assert!(verify_proof_argv_consistency(&raw, &parsed).is_ok());
-    // Untimed no-write form: absent seconds on both sides is consistent.
-    let raw = strings(&["--allowlist", "a.json", "--trace"]);
-    let parsed = parse_tile_proof_args(&raw).expect("parsed");
-    assert!(verify_proof_argv_consistency(&raw, &parsed).is_ok());
-    // Dropped trace flag on either side is an impossible error.
-    let parsed_no_trace =
-        parse_tile_proof_args(&strings(&["--allowlist", "a.json"])).expect("parsed");
-    assert!(verify_proof_argv_consistency(&raw, &parsed_no_trace).is_err());
-    // Dropped deadline on either side is an impossible error.
-    let raw_full = strings(&["--allowlist", "a.json", "--seconds", "300", "--trace"]);
-    assert!(verify_proof_argv_consistency(&raw_full, &parsed).is_err());
-    // Swapped path is an impossible error, never a silent retarget.
-    let raw_other = strings(&["--allowlist", "b.json", "--trace"]);
-    assert!(verify_proof_argv_consistency(&raw_other, &parsed).is_err());
-    // Unknown flags never verify.
-    let raw_bogus = strings(&["--allowlist", "a.json", "--bogus"]);
-    assert!(verify_proof_argv_consistency(&raw_bogus, &parsed).is_err());
-    // Missing allowlist never verifies.
-    assert!(verify_proof_argv_consistency(&strings(&["--trace"]), &parsed).is_err());
-}
-
-#[test]
-fn hide_proof_args_require_allowlist() {
-    assert!(parse_hide_proof_args(&[]).is_err());
-    assert!(parse_hide_proof_args(&strings(&["--trace"])).is_err());
-    assert!(parse_hide_proof_args(&strings(&["--allowlist", ""])).is_err());
-    let options = parse_hide_proof_args(&strings(&["--allowlist", "a.json"])).expect("proof");
-    assert_eq!(options.allowlist, std::path::PathBuf::from("a.json"));
-    assert_eq!(options.seconds, None);
-    assert!(!options.trace);
-    let options = parse_hide_proof_args(&strings(&[
-        "--allowlist",
-        "a.json",
-        "--seconds",
-        "60",
-        "--trace",
-    ]))
-    .expect("parsed");
-    assert_eq!(options.seconds, Some(60));
-    assert!(options.trace);
-    assert!(parse_hide_proof_args(&strings(&["--allowlist", "a.json", "--bogus"])).is_err());
-    // Never falls back: unknown flags and bad seconds refuse.
-    assert!(parse_hide_proof_args(&strings(&["--allowlist", "a.json", "--seconds", "0"])).is_err());
-}
-
-#[test]
-fn hide_proof_argv_consistency_evidences_every_flag() {
-    let raw = strings(&[
-        "--allowlist",
-        "C:\\my dir\\a.json",
-        "--seconds",
-        "300",
-        "--trace",
-    ]);
-    let parsed = parse_hide_proof_args(&raw).expect("parsed");
-    assert!(verify_hide_proof_argv_consistency(&raw, &parsed).is_ok());
-    let raw = strings(&["--allowlist", "a.json", "--trace"]);
-    let parsed = parse_hide_proof_args(&raw).expect("parsed");
-    assert!(verify_hide_proof_argv_consistency(&raw, &parsed).is_ok());
-    let parsed_no_trace =
-        parse_hide_proof_args(&strings(&["--allowlist", "a.json"])).expect("parsed");
-    assert!(verify_hide_proof_argv_consistency(&raw, &parsed_no_trace).is_err());
-    let raw_full = strings(&["--allowlist", "a.json", "--seconds", "300", "--trace"]);
-    assert!(verify_hide_proof_argv_consistency(&raw_full, &parsed).is_err());
-    let raw_other = strings(&["--allowlist", "b.json", "--trace"]);
-    assert!(verify_hide_proof_argv_consistency(&raw_other, &parsed).is_err());
-    let raw_bogus = strings(&["--allowlist", "a.json", "--bogus"]);
-    assert!(verify_hide_proof_argv_consistency(&raw_bogus, &parsed).is_err());
-}
-
 fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -1628,37 +1356,6 @@ fn domain_bounds_inset_outer_gap() {
         Some(rect(8, 8, 1584, 884))
     );
     assert_eq!(tiling_domain_bounds(rect(0, 0, 10, 10)), None);
-}
-
-#[test]
-fn capture_args_require_explicit_hwnd() {
-    assert!(parse_capture_args(&[]).is_err());
-    assert!(parse_capture_args(&strings(&["--out", "r.json"])).is_err());
-    assert!(parse_capture_args(&strings(&["--hwnd", "9"])).is_err());
-    let options = parse_capture_args(&strings(&[
-        "--out", "r.json", "--hwnd", "123", "--hwnd", "0xAB", "--hwnd", "123",
-    ]))
-    .expect("parsed");
-    assert_eq!(options.hwnds, vec![123, 0xAB]);
-    let _: CaptureOptions = options;
-}
-
-#[test]
-fn workspace_proof_parses_without_widening_product() {
-    let args: Vec<String> = ["--allowlist", "a.json"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    let ok = parse_workspace_proof_args(&args).expect("parsed");
-    assert_eq!(ok.allowlist.to_str().expect("path"), "a.json");
-    let raw = args.clone();
-    assert!(verify_workspace_proof_argv_consistency(&raw, &ok).is_ok());
-    // Product tile still refuses allowlists: no fallback into normal mode.
-    let tile: Vec<String> = ["--user-start", "--allowlist", "a.json"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    assert!(parse_tile_args(&tile).is_err());
 }
 
 #[test]
@@ -1724,60 +1421,6 @@ fn tick_summary_stable_noop_without_tick() {
     assert_eq!(a, b, "identical observations must dedupe across ticks");
     let changed = tick_summary_signature(5, 1, &skips, 1, "reconcile", 7);
     assert_ne!(a, changed);
-}
-
-#[test]
-fn stateless_verdict_keeps_identity_without_frames() {
-    use StatelessVerdict::{NeedsGeometry, Report};
-    // Non-matching identity is a true unknown even when visible: never a
-    // counted skip, never eligible.
-    assert_eq!(
-        inspect_stateless_verdict(false, true, false),
-        Report {
-            identity_match: false,
-            eligible: false,
-            skip: SkipReason::IdentityChanged,
-        }
-    );
-    assert_eq!(SkipReason::IdentityChanged.as_str(), "identity-changed");
-    // Hidden exact helper (passive, pre-admission): identity match stands.
-    assert_eq!(
-        inspect_stateless_verdict(true, false, false),
-        Report {
-            identity_match: true,
-            eligible: false,
-            skip: SkipReason::Hidden,
-        }
-    );
-    // Minimized exact helper: state skip with no frame read and no actuation.
-    assert_eq!(
-        inspect_stateless_verdict(true, true, true),
-        Report {
-            identity_match: true,
-            eligible: false,
-            skip: SkipReason::Minimized,
-        }
-    );
-    // Visible, non-minimized match still needs geometry and `classify`.
-    assert_eq!(inspect_stateless_verdict(true, true, false), NeedsGeometry);
-    // Mismatch beats visibility: a foreign window at a frozen HWND is
-    // unknown, and hidden beats minimized.
-    assert_eq!(
-        inspect_stateless_verdict(false, false, false),
-        Report {
-            identity_match: false,
-            eligible: false,
-            skip: SkipReason::IdentityChanged,
-        }
-    );
-    assert_eq!(
-        inspect_stateless_verdict(true, false, true),
-        Report {
-            identity_match: true,
-            eligible: false,
-            skip: SkipReason::Hidden,
-        }
-    );
 }
 
 #[test]
@@ -2256,14 +1899,6 @@ fn underlay_defaults_match_kde_parity() {
     assert_eq!(options.underlay.style.color, (0x2a, 0x82, 0xda));
     assert_eq!(options.underlay.style.alpha, 0x66);
     assert_eq!(options.underlay.style.extension, -1.0);
-    let options = parse_tile_proof_args(&strings(&["--allowlist", "a.json"])).expect("parsed");
-    assert!(options.underlay.enabled);
-    assert_eq!(options.underlay.style.extension, -1.0);
-    let options = parse_workspace_proof_args(&strings(&["--allowlist", "a.json"])).expect("parsed");
-    assert!(options.underlay.enabled);
-    assert_eq!(options.underlay.style.extension, -1.0);
-    let options = parse_shortcut_proof_args(&strings(&["--allowlist", "a.json"])).expect("parsed");
-    assert!(options.underlay.enabled);
 }
 
 #[test]
@@ -2313,42 +1948,6 @@ fn underlay_flags_parse_and_refuse() {
     );
     assert!(parse_tile_args(&strings(&["--user-start", "--group-underlay-color"])).is_err());
     assert!(parse_tile_args(&strings(&["--user-start", "--group-underlaybogus"])).is_err());
-}
-
-#[test]
-fn proof_argv_consistency_evidences_underlay_flags() {
-    // Full delivery with underlay flags verifies on every proof command.
-    let raw = strings(&[
-        "--allowlist",
-        "a.json",
-        "--trace",
-        "--no-group-underlay",
-        "--group-underlay-color",
-        "#40808080",
-        "--group-underlay-extension",
-        "5",
-    ]);
-    let parsed = parse_tile_proof_args(&raw).expect("parsed");
-    assert!(verify_proof_argv_consistency(&raw, &parsed).is_ok());
-    let parsed = parse_workspace_proof_args(&raw).expect("parsed");
-    assert!(verify_workspace_proof_argv_consistency(&raw, &parsed).is_ok());
-    let parsed = parse_shortcut_proof_args(&raw).expect("parsed");
-    assert!(verify_shortcut_proof_argv_consistency(&raw, &parsed).is_ok());
-    // Dropped underlay flags on either side are impossible errors.
-    let raw_bare = strings(&["--allowlist", "a.json", "--trace"]);
-    let parsed_bare = parse_tile_proof_args(&raw_bare).expect("parsed");
-    assert!(verify_proof_argv_consistency(&raw, &parsed_bare).is_err());
-    let parsed_tile = parse_tile_proof_args(&raw).expect("parsed");
-    assert!(verify_proof_argv_consistency(&raw_bare, &parsed_tile).is_err());
-    // Swapped colour value is an impossible error, never a silent retarget.
-    let raw_other = strings(&[
-        "--allowlist",
-        "a.json",
-        "--trace",
-        "--group-underlay-color",
-        "#ff112233",
-    ]);
-    assert!(verify_proof_argv_consistency(&raw_other, &parsed_tile).is_err());
 }
 
 #[test]

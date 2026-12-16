@@ -193,13 +193,6 @@ pub(super) fn refresh_drag_preview(
         state.preview_bound.remove(&hwnd);
         return;
     }
-    if let Some(entries) = state.allowlist.as_ref()
-        && entries.iter().all(|entry| entry.hwnd != hwnd)
-    {
-        hide_preview(state, "allowlist-changed");
-        state.preview_bound.remove(&hwnd);
-        return;
-    }
     // Fresh observation for the world preview below; enumeration
     // failure hides (never a lingering rectangle on incomplete input).
     let mut skipped: Vec<(String, String)> = Vec::new();

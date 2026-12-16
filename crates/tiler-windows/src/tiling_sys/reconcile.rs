@@ -150,18 +150,6 @@ pub(super) fn reconcile_tick(
             }),
         );
     }
-    if let Some(audit) = state.audit_path.clone() {
-        log_json_at(
-            &audit,
-            serde_json::json!({
-                "event": "proof-observe",
-                "tick": tick,
-                "op": "reconcile",
-                "enumerated": enumerated,
-                "managed": managed,
-            }),
-        );
-    }
     // One shared observation tick through the single world owner: the core
     // converges every monitor from this tick's screens plus window facts,
     // and the host diff applies every accepted reply with fresh proof.

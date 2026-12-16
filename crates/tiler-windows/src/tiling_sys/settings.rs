@@ -616,46 +616,30 @@ pub(super) fn suspend_limited(
 
 /// Owned inputs for one `run_tile_loop` invocation. Bundled so the loop
 /// entry keeps a narrow signature as keyboard policy joins the run.
-/// `mouse_snap` arms session-only `SPI_SETWINARRANGING FALSE` prevention for
-/// product runs; proof runs always pass false (no settings changes).
+/// `mouse_snap` arms session-only `SPI_SETWINARRANGING FALSE` prevention.
 pub(super) struct TileRun {
     pub(super) seconds: Option<u64>,
     pub(super) trace: bool,
-    pub(super) allowlist: Option<Vec<AllowEntry>>,
-    pub(super) proof: bool,
-    /// `shortcut-proof` only: proof geometry gate stays on, but the owner
-    /// installs the hook with test-only marker acceptance and drives the same
-    /// keyboard dispatcher plus session-only mouse routines. Product `tile`
-    /// and `tile-proof` always pass false.
-    pub(super) shortcut_proof: bool,
-    /// `workspace-proof` only: like `shortcut-proof` plus the workspace
-    /// dispatcher (select/send/follow with hide/reveal) for exactly the
-    /// frozen allowlist. Never enabled on the product path.
-    pub(super) workspace_proof: bool,
-    pub(super) raw_argv: Vec<String>,
     pub(super) keyboard: KeyboardConfig,
     pub(super) mouse_snap: bool,
-    /// First-run note for the `tile-start` log (`None` on proof paths, which
-    /// never prompt): the chosen preset plus whether it persisted.
+    /// First-run note for the `tile-start` log: the chosen preset plus
+    /// whether it persisted.
     pub(super) first_run: Option<String>,
-    /// Normal owner only (`None` on proof paths): the parsed options plus the
-    /// pre-lease settings state, resolved into the effective options under
+    /// The parsed options plus the pre-lease settings state, resolved into
+    /// the effective options under
     /// the owner lease before any effect or hook (so a refused second owner
     /// never prompts and a mid-prompt file race never overwrites).
     pub(super) first_run_pending: Option<FirstRunPending>,
     /// Live inner/outer gaps for this run (settings base, CLI overrides).
     pub(super) inner_gap: i32,
     pub(super) outer_gap: i32,
-    /// Settings directory for live polling (`None` disables polling: proof
-    /// owners never load the user's store).
+    /// Settings directory for live polling (`None` disables polling).
     pub(super) settings_dir: Option<std::path::PathBuf>,
     /// Initialized last-good live settings (`None` disables polling).
     pub(super) settings_live: Option<LiveSettings>,
-    /// Explicit startup CLI switches, authoritative for the whole run (empty
-    /// on proof paths, which never poll the file).
+    /// Explicit startup CLI switches, authoritative for the whole run.
     pub(super) cli_overrides: crate::tiling::CliOverrides,
-    /// Explicit normal-mode scope filter (empty means no filter). Proof runs
-    /// always pass empty (frozen allowlist is the gate there).
+    /// Explicit normal-mode scope filter (empty means no filter).
     pub(super) scope: Vec<String>,
     /// Explicit host-to-child scope pairs (empty means no child constraint).
     /// Proof runs always pass empty.

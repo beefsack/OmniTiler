@@ -3,7 +3,6 @@
 pub mod active_border;
 #[cfg(windows)]
 pub mod active_border_sys;
-pub mod cloak;
 #[cfg(windows)]
 pub mod ffi;
 pub mod gaming;
@@ -26,6 +25,8 @@ pub mod pager_icons;
 pub mod pager_icons_sys;
 #[cfg(windows)]
 pub mod pager_sys;
+#[cfg(windows)]
+pub mod pager_trace;
 pub mod panic_diag;
 pub mod product_hide;
 pub mod render_handoff;
@@ -35,7 +36,6 @@ pub mod settings;
 pub mod settings_ui;
 pub mod snapkey;
 pub mod storage;
-pub mod test_window;
 pub mod tiling;
 #[cfg(windows)]
 pub mod tiling_sys;
@@ -43,4 +43,3 @@ pub mod tray;
 pub mod tray_pager;
 #[cfg(windows)]
 pub mod tray_sys;
-pub mod winarrow;

@@ -119,34 +119,6 @@ fn migrate_workspace_request_roundtrip_and_refusals() {
 }
 
 #[test]
-fn migrate_workspace_proof_owner_consumes_with_refused_proof() {
-    // Proof owners never serve the normal control: the request is consumed
-    // once with an honest refusal and no native effect, so the queue cannot
-    // wedge. Fully hermetic: no native read runs before the proof fence.
-    let dir = log_dir("proof");
-    let mut state = test_state();
-    state.log_path = dir.join("owner.log");
-    state.allowlist = Some(Vec::new());
-    let me = fake_me();
-    write_request(&dir, &owner_body(&me, me.pid));
-    let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
-    poll_migrate_workspace_cli_request(&mut state, &me, &store, &dir, &[], &[]);
-    assert!(
-        !dir.join(crate::tiling::MIGRATE_WORKSPACE_REQUEST_FILE)
-            .exists(),
-        "proof refusal still consumes the request"
-    );
-    assert_eq!(state.tick, 1);
-    let lines = log_lines(&dir);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["event"], serde_json::json!("migrate-workspace"));
-    assert_eq!(lines[0]["direction"], serde_json::json!("right"));
-    assert_eq!(lines[0]["edge"], serde_json::json!("cli"));
-    assert_eq!(lines[0]["outcome"], serde_json::json!("refused-proof"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn migrate_workspace_malformed_body_consumes_with_refused() {
     // A bad body is still consumed exactly once with a refused outcome and
     // no dispatch. Fully hermetic: parsing precedes every native read.
@@ -433,7 +405,6 @@ fn migrate_workspace_applied_path_through_production_route() {
                 exe_path: me.exe_path.clone(),
                 user_sid: me.user_sid.clone(),
                 session_id: me.session_id,
-                tag: format!("tag-{hwnd}"),
             },
             facts: plain(),
             member_tag: Some(format!("tag-{hwnd}")),
@@ -569,7 +540,6 @@ fn migrate_workspace_refusal_logs_bounded_core_reason() {
             exe_path: me.exe_path.clone(),
             user_sid: me.user_sid.clone(),
             session_id: me.session_id,
-            tag: "tag-0x4201".to_owned(),
         },
         facts: crate::tiling::WindowFacts {
             visible: true,
@@ -863,7 +833,6 @@ fn migrate_workspace_dispatch_prefers_pointer_over_stale_cache() {
                     exe_path: me.exe_path.clone(),
                     user_sid: me.user_sid.clone(),
                     session_id: me.session_id,
-                    tag: format!("tag-{hwnd}"),
                 },
                 facts: plain(),
                 member_tag: Some(format!("tag-{hwnd}")),
@@ -1075,7 +1044,6 @@ fn migrate_workspace_tick_and_cli_share_core_resolution() {
             exe_path: me.exe_path.clone(),
             user_sid: me.user_sid.clone(),
             session_id: me.session_id,
-            tag: "tag-0x5201".to_owned(),
         },
         facts: crate::tiling::WindowFacts {
             visible: true,

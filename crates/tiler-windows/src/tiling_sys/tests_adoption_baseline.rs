@@ -89,7 +89,6 @@ fn observed(hwnd: u64, outer: Rect, facts: WindowFacts) -> super::ObservedWindow
             exe_path: String::new(),
             user_sid: String::new(),
             session_id: 0,
-            tag: String::new(),
         },
         facts,
         member_tag: None,
@@ -99,8 +98,8 @@ fn observed(hwnd: u64, outer: Rect, facts: WindowFacts) -> super::ObservedWindow
 /// Own crates's previewable overlapped window plus a real member tag: the
 /// same native reads production capture performs, on a window the project
 /// owns and never tiles.
-fn tagged_window(name: &str) -> (crate::ffi::FfiOwnedTestWindow, u64, String) {
-    let window = crate::ffi::FfiOwnedTestWindow::create(
+fn tagged_window(name: &str) -> (crate::ffi::test_window::OwnedWindow, u64, String) {
+    let window = crate::ffi::test_window::OwnedWindow::create(
         name, 100, 120, 800, 600,
         // The capture path trusts the observed visibility fact; the fixture
         // stays invisible so no real desktop window appears.

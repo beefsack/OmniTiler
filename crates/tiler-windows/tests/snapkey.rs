@@ -1,13 +1,11 @@
 #![forbid(unsafe_code)]
 use tiler_core::directional::Direction;
 use tiler_windows::snapkey::{
-    Classified, INTENT_QUEUE_CAP, KeyboardConfig, MARKED_DIAG_CAP, MOD_DIAG_CAP, MarkedDiagBuf,
-    MarkedKeyDiag, ModDiagBuf, ModSource, ModTrafficDiag, OriginVerdict, QueuedSnapEvent,
-    SnapClassify, SnapEdge, SnapIntent, SnapOp, SnapOrigin, SnapQueue, VK_0, VK_CONTROL, VK_DOWN,
-    VK_F11, VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MASK, VK_MENU,
-    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP, WorkspaceOp, classify_and_queue, direction_name,
-    is_chord_vk, is_fullscreen_vk, is_proof_mod_vk, is_win_vk, marked_diag_evidence,
-    mod_diag_evidence, resolve_origin, stamp_mask_result, win_up_mask_reserve,
+    Classified, INTENT_QUEUE_CAP, KeyboardConfig, OriginVerdict, QueuedSnapEvent, SnapClassify,
+    SnapEdge, SnapIntent, SnapOp, SnapOrigin, SnapQueue, VK_0, VK_CONTROL, VK_DOWN, VK_F11, VK_H,
+    VK_J, VK_K, VK_L, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MASK, VK_MENU, VK_RIGHT,
+    VK_RWIN, VK_SHIFT, VK_UP, WorkspaceOp, classify_and_queue, direction_name, is_chord_vk,
+    is_fullscreen_vk, is_win_vk, resolve_origin, stamp_mask_result, win_up_mask_reserve,
 };
 use tiler_windows::tiling::parse_tile_args;
 
@@ -297,10 +295,10 @@ fn exact_catalog_maps_all_sixteen_chords() {
 
 #[test]
 fn win_lshift_arrow_right_classifies_move() {
-    // Live regression anchor: a marked Win+Shift+Right stream reached the
+    // Live regression anchor: a Win+Shift+Right stream reached the
     // owner as consumed focus/right (run 20261002-024604-32652, tick 15).
     // The classifier half of that path must resolve LSHIFT-held RIGHT to
-    // Move; callback delivery is covered by proof-keys diagnostics.
+    // Move.
     let mut m = SnapClassify::new(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_LSHIFT, false, true, false);
@@ -314,178 +312,12 @@ fn win_lshift_arrow_right_classifies_move() {
 }
 
 #[test]
-fn marked_diag_buf_bounds_evict_oldest_and_counts_loss() {
-    let mut buf = MarkedDiagBuf::new();
-    assert!(buf.is_empty());
-    let rec = |vk: u32| MarkedKeyDiag {
-        vk,
-        scan: 0x2A,
-        is_up: false,
-        win: true,
-        shift_before: false,
-        shift_after: true,
-        ctrl: false,
-        alt: false,
-        async_shift: false,
-        guard_disagree: false,
-        consumed: false,
-    };
-    for vk in 0..(MARKED_DIAG_CAP as u32 + 5) {
-        buf.push(rec(vk));
-    }
-    assert_eq!(buf.len(), MARKED_DIAG_CAP);
-    assert_eq!(buf.dropped, 5);
-    let drained = buf.drain();
-    assert_eq!(drained.len(), MARKED_DIAG_CAP);
-    assert_eq!(drained[0].vk, 5, "oldest records evict first");
-    assert!(buf.is_empty());
-    assert_eq!(buf.dropped, 5, "drain keeps the loss count");
-}
-
-#[test]
-fn marked_diag_evidence_is_key_identity_only() {
-    let diag = MarkedKeyDiag {
-        vk: VK_LSHIFT,
-        scan: 0x2A,
-        is_up: false,
-        win: true,
-        shift_before: false,
-        shift_after: true,
-        ctrl: false,
-        alt: false,
-        async_shift: true,
-        guard_disagree: false,
-        consumed: false,
-    };
-    let ev = marked_diag_evidence(&diag);
-    assert_eq!(ev["vk"], serde_json::Value::from(VK_LSHIFT));
-    assert_eq!(ev["scan"], serde_json::Value::from(0x2Au32));
-    assert_eq!(ev["edge"], serde_json::Value::from("down"));
-    assert_eq!(ev["shift_before"], serde_json::Value::from(false));
-    assert_eq!(ev["shift_after"], serde_json::Value::from(true));
-    assert_eq!(ev["async_shift"], serde_json::Value::from(true));
-    let text = ev.to_string();
-    for banned in [
-        "hwnd",
-        "pid",
-        "process_creation",
-        "user_sid",
-        "exe_path",
-        "title",
-        "token",
-    ] {
-        assert!(
-            !text.contains(&format!("\"{banned}\"")),
-            "diag evidence must never carry {banned}"
-        );
-    }
-}
-
-#[test]
-fn proof_mod_vk_covers_only_win_and_modifier_families() {
-    use tiler_windows::snapkey::{VK_LCONTROL, VK_RCONTROL, VK_RMENU, VK_RSHIFT};
-    for vk in [
-        VK_LWIN,
-        VK_RWIN,
-        VK_SHIFT,
-        VK_LSHIFT,
-        VK_RSHIFT,
-        VK_CONTROL,
-        VK_LCONTROL,
-        VK_RCONTROL,
-        VK_MENU,
-        VK_LMENU,
-        VK_RMENU,
-    ] {
-        assert!(is_proof_mod_vk(vk), "modifier {vk} must be recordable");
-    }
-    for vk in [
-        VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_DOWN, VK_UP, VK_RIGHT, VK_MASK, 65, 90, 27,
-    ] {
-        assert!(!is_proof_mod_vk(vk), "non-modifier {vk} must never record");
-    }
-}
-
-#[test]
-fn mod_diag_buf_bounds_evict_oldest_and_counts_loss() {
-    let mut buf = ModDiagBuf::new();
-    assert!(buf.is_empty());
-    let rec = |vk: u32| ModTrafficDiag {
-        vk,
-        scan: 0x2A,
-        is_up: false,
-        source: ModSource::Physical,
-        win_before: true,
-        win_after: true,
-        shift_before: false,
-        shift_after: true,
-        ctrl: false,
-        alt: false,
-    };
-    for vk in 0..(MOD_DIAG_CAP as u32 + 5) {
-        buf.push(rec(vk));
-    }
-    assert_eq!(buf.len(), MOD_DIAG_CAP);
-    assert_eq!(buf.dropped, 5);
-    let drained = buf.drain();
-    assert_eq!(drained.len(), MOD_DIAG_CAP);
-    assert_eq!(drained[0].vk, 5, "oldest records evict first");
-    assert!(buf.is_empty());
-    assert_eq!(buf.dropped, 5, "drain keeps the loss count");
-}
-
-#[test]
-fn mod_diag_evidence_is_modifier_identity_only() {
-    let diag = ModTrafficDiag {
-        vk: VK_LSHIFT,
-        scan: 0x2A,
-        is_up: true,
-        source: ModSource::InjectedFiltered,
-        win_before: true,
-        win_after: true,
-        shift_before: true,
-        shift_after: false,
-        ctrl: false,
-        alt: false,
-    };
-    let ev = mod_diag_evidence(&diag);
-    assert_eq!(ev["vk"], serde_json::Value::from(VK_LSHIFT));
-    assert_eq!(ev["scan"], serde_json::Value::from(0x2Au32));
-    assert_eq!(ev["edge"], serde_json::Value::from("up"));
-    assert_eq!(ev["source"], serde_json::Value::from("injected-filtered"));
-    assert_eq!(ev["shift_before"], serde_json::Value::from(true));
-    assert_eq!(ev["shift_after"], serde_json::Value::from(false));
-    assert_eq!(
-        ModSource::Physical.as_str(),
-        "physical",
-        "physical source must serialize distinctly"
-    );
-    let text = ev.to_string();
-    for banned in [
-        "hwnd",
-        "pid",
-        "process_creation",
-        "user_sid",
-        "exe_path",
-        "title",
-        "token",
-    ] {
-        assert!(
-            !text.contains(&format!("\"{banned}\"")),
-            "mod evidence must never carry {banned}"
-        );
-    }
-}
-
-#[test]
 fn stray_shift_up_between_shift_down_and_chord_flips_move_to_focus() {
     // Mechanism anchor for the live move blocker: the classifier resolves
     // the op from its own tracked Shift at chord-down time. A Shift-up that
-    // reaches the callback between the marked Shift-down and the chord-down
-    // (e.g. unmarked/physical traffic the old proof-keys buffer could not
-    // see) clears tracked Shift, so Win+Shift+Right classifies focus/right.
-    // This test pins the mechanism; the live proof-mods buffer now captures
-    // whether such traffic actually occurs.
+    // reaches the callback between the Shift-down and the chord-down
+    // clears tracked Shift, so Win+Shift+Right classifies focus/right.
+    // This test pins the mechanism.
     let mut m = SnapClassify::new(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_LSHIFT, false, true, false);
@@ -981,15 +813,6 @@ fn tile_args_keyboard_defaults_and_flags() {
     assert!(l.allow_win_l);
     assert!(parse_tile_args(&strings(&["--user-start", "--allowlist", "a.json"])).is_err());
     assert!(parse_tile_args(&strings(&["--no-keyboard-snap-takeover"])).is_err());
-    // Proof parser takes no keyboard flags: the proof contract is unchanged.
-    assert!(
-        tiler_windows::tiling::parse_tile_proof_args(&strings(&[
-            "--allowlist",
-            "a.json",
-            "--allow-win-l"
-        ]))
-        .is_err()
-    );
 }
 
 #[test]
@@ -3007,23 +2830,22 @@ fn callback_diag_privacy_never_records_typed_letters_without_win() {
     };
     // Ordinary typing keys are never candidates: no borrow, no record.
     assert!(!is_callback_diag_candidate(0x41));
-    assert!(!callback_diag_allows(0x41, false, false, false));
+    assert!(!callback_diag_allows(0x41, false, false));
     // Win+B is a launcher chord key, so B is a candidate gated exactly like
     // the other letter catalog keys (typed B without Win still denied).
     assert!(is_callback_diag_candidate(0x42));
-    assert!(!callback_diag_allows(0x42, false, false, false));
-    assert!(callback_diag_allows(0x42, true, false, false));
-    // Letter catalog keys without Win/armed/marked are denied (typed-letter
+    assert!(!callback_diag_allows(0x42, false, false));
+    assert!(callback_diag_allows(0x42, true, false));
+    // Letter catalog keys without Win/armed are denied (typed-letter
     // risk); non-letter candidates stay gated the same way.
     assert!(is_callback_diag_candidate(VK_H));
-    assert!(!callback_diag_allows(VK_H, false, false, false));
-    assert!(callback_diag_allows(VK_H, true, false, false));
-    assert!(callback_diag_allows(VK_H, false, true, false));
-    assert!(callback_diag_allows(VK_H, false, false, true));
+    assert!(!callback_diag_allows(VK_H, false, false));
+    assert!(callback_diag_allows(VK_H, true, false));
+    assert!(callback_diag_allows(VK_H, false, true));
     // Modifiers/Win/E8 are always safe closed vocabulary.
-    assert!(callback_diag_allows(VK_SHIFT, false, false, false));
-    assert!(callback_diag_allows(VK_LWIN, false, false, false));
-    assert!(callback_diag_allows(VK_MASK, false, false, false));
+    assert!(callback_diag_allows(VK_SHIFT, false, false));
+    assert!(callback_diag_allows(VK_LWIN, false, false));
+    assert!(callback_diag_allows(VK_MASK, false, false));
     // Evidence carries closed key vocabulary plus state/timing only: no
     // HWNDs, PIDs, tokens, or titles.
     let diag = CallbackDiag {
@@ -3072,10 +2894,10 @@ fn callback_diag_privacy_never_records_typed_letters_without_win() {
 }
 
 #[test]
-fn callback_win_untracked_covers_physical_and_proof_paths() {
+fn callback_win_untracked_covers_chord_without_win() {
     use tiler_windows::snapkey::{VK_H, VK_LWIN, callback_win_untracked};
-    // Missing tracked Win is relevant on either path: proof-marking never
-    // supplies the missing Win edge, so no marked exemption.
+    // A catalog chord without tracked Win is flagged: nothing supplies
+    // the missing Win edge.
     assert!(callback_win_untracked(VK_H, false));
     assert!(!callback_win_untracked(VK_H, true));
     // Non-chord vocabulary never flags, even without Win.
@@ -3087,7 +2909,6 @@ fn callback_win_untracked_covers_physical_and_proof_paths() {
 fn callback_diag_reason_vocabulary_covers_pass_through() {
     use tiler_windows::snapkey::{CallbackReason, CallbackSource};
     assert_eq!(CallbackSource::Physical.as_str(), "physical");
-    assert_eq!(CallbackSource::ProofMarked.as_str(), "proof-marked");
     assert_eq!(
         CallbackSource::InjectedFiltered.as_str(),
         "injected-filtered"

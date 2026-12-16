@@ -17,11 +17,6 @@ pub(super) fn run_tile_loop(
     let TileRun {
         seconds,
         trace,
-        allowlist,
-        proof,
-        shortcut_proof,
-        workspace_proof,
-        raw_argv,
         mut keyboard,
         mut mouse_snap,
         mut first_run,
@@ -37,25 +32,19 @@ pub(super) fn run_tile_loop(
         mut pager_highlight,
         mut underlay,
     } = run;
-    // Prevention needs an active loop: proof never arms it, and the guarded
-    // setup already captured the preimage plus the initial effect. The live
-    // settings poll may flip this per pump (normal owner only).
-    let mut snap_want = mouse_snap && (!proof || shortcut_proof || workspace_proof);
+    // Prevention needs an active loop: the guarded setup already captured
+    // the preimage plus the initial effect. The live settings poll may flip
+    // this per pump.
+    let mut snap_want = mouse_snap;
     ensure_pm_v2()?;
     let owner = OwnerId::parse(OWNER_ID).expect("static owner token is valid");
     let generation =
         GenerationId::parse(&me.process_creation).ok_or_else(|| err("error: bad generation"))?;
     let log_path = crate::lifecycle::sys::log_path_for(dir, &me.process_creation);
-    let audit_path: Option<std::path::PathBuf> = if proof {
-        Some(dir.join(format!("proof-audit-{}.jsonl", me.process_creation)))
-    } else {
-        None
-    };
-    // First-run preset under the owner lease (normal owner only): the lease
-    // refusal already stopped a second owner before any UI, and the resolved
-    // choice reapplies every explicit CLI lane before effects or hooks.
-    // Proof paths carry no pending state and keep deterministic config.
-    if !proof && let Some(pending) = first_run_pending {
+    // First-run preset under the owner lease: the lease refusal already
+    // stopped a second owner before any UI, and the resolved choice
+    // reapplies every explicit CLI lane before effects or hooks.
+    if let Some(pending) = first_run_pending {
         let resolved = resolve_first_run(dir, me, pending, &cli_overrides, &log_path)?;
         keyboard = KeyboardConfig {
             takeover: !resolved.options.no_keyboard_snap_takeover,
@@ -73,75 +62,6 @@ pub(super) fn run_tile_loop(
         border = resolved.options.border;
         pager_highlight = resolved.options.pager_highlight;
         underlay = resolved.options.underlay;
-    }
-    // Proof audit starts before any geometry: raw received argv (elements
-    // stay separate strings so spaces survive without quoting), parsed
-    // seconds/trace/mode, and allowlist digest/count. The frozen identity
-    // record follows verification below. Raw argv carries flags and paths
-    // only (no titles or window content) and never enters production logs.
-    if let Some(audit) = audit_path.as_ref() {
-        if audit.exists() {
-            return Err(err("refuse: audit preexists, will not overwrite"));
-        }
-        let digest = allowlist
-            .as_ref()
-            .map(|entries| allowlist_digest(entries))
-            .unwrap_or_default();
-        let count = allowlist.as_ref().map(|e| e.len()).unwrap_or(0);
-        let line = serde_json::json!({
-            "event": "proof-start",
-            "argv": raw_argv,
-            "seconds": seconds,
-            "trace": trace,
-            "mode": if workspace_proof {
-                "workspace-proof"
-            } else if shortcut_proof {
-                "shortcut-proof"
-            } else {
-                "proof"
-            },
-            "allowlist_digest": digest,
-            "allowlist_count": count,
-        });
-        log_json_at(audit, line);
-    }
-    // Proof gate before first geometry: every frozen entry must verify as an
-    // owned helper (sibling exe/class/tag plus full identity). Invisible
-    // passive members verify here and stay frozen until `show`.
-    if proof {
-        let entries = allowlist
-            .as_ref()
-            .ok_or_else(|| err("refuse: allowlist missing"))?;
-        if entries.is_empty() {
-            return Err(err("refuse: empty allowlist"));
-        }
-        for (index, entry) in entries.iter().enumerate() {
-            verify_proof_owned(entry.hwnd, entry, me).map_err(|reason| {
-                err(format!(
-                    "refuse: proof allowlist non-owned index={index} {reason}"
-                ))
-            })?;
-        }
-        if let Some(audit) = audit_path.as_ref() {
-            let frozen: Vec<serde_json::Value> = entries
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "hwnd": e.hwnd,
-                        "pid": e.pid,
-                        "process_creation": e.process_creation,
-                        "exe_path": e.exe_path,
-                        "user_sid": e.user_sid,
-                        "session_id": e.session_id,
-                        "tag": e.tag,
-                    })
-                })
-                .collect();
-            log_json_at(
-                audit,
-                serde_json::json!({"event": "proof-frozen", "windows": frozen}),
-            );
-        }
     }
     // Recover chrome and topmost bands before any observation can classify
     // them as application-owned state or rotate the old membership tags.
@@ -177,8 +97,7 @@ pub(super) fn run_tile_loop(
     // switches applied, accepted at revision 1 by the genuine connection.
     // Restart-only `mode` therefore adopts at startup instead of latching
     // handshake defaults until a later revision core would refuse as
-    // restart-required. Proof owners (no settings document) keep core
-    // defaults through the empty snapshot.
+    // restart-required.
     let startup_core_values = settings_live
         .as_ref()
         .map(|live| crate::settings::core_setting_values(&live.settings, &cli_overrides))
@@ -202,7 +121,6 @@ pub(super) fn run_tile_loop(
         gesture_seq: HashMap::new(),
         next_gesture_seq: 0,
         tick: 0,
-        allowlist,
         scope,
         scope_hosts,
         trace,
@@ -210,7 +128,6 @@ pub(super) fn run_tile_loop(
         suspended_limited: false,
         log_path: log_path.clone(),
         preimage_dir: dir.to_path_buf(),
-        audit_path: audit_path.clone(),
         last_observation_skips: Vec::new(),
         keyboard,
         inner_gap,
@@ -265,7 +182,6 @@ pub(super) fn run_tile_loop(
         pager_gate_last: None,
         pager_cells_last: None,
         pager_refusals: HashMap::new(),
-        workspace_proof: false,
         born_fullscreen: BTreeSet::new(),
         seen_nonfullscreen: BTreeSet::new(),
         last_foreground: 0,
@@ -324,7 +240,6 @@ pub(super) fn run_tile_loop(
         cursor_wake: super::cursor_wake::CursorWake::new(),
         render_frames: RenderFrameHealth::default(),
     };
-    state.workspace_proof = workspace_proof;
     // Startup settings were applied at bootstrap revision 1 (settings
     // document plus explicit CLI switches), so this is the single startup
     // authority: no duplicate push that could drop CLI lanes. Surface the
@@ -377,18 +292,9 @@ pub(super) fn run_tile_loop(
     );
     let mut areas = all_monitors()?;
     let (mut monitor, mut monitor_count) = (areas[0].clone(), areas.len());
-    let mode = if workspace_proof {
-        "workspace-proof"
-    } else if shortcut_proof {
-        "shortcut-proof"
-    } else if state.allowlist.is_some() {
-        "proof"
-    } else {
-        "normal"
-    };
-    // Visible takeover state: default on, explicit off, proof never hooks
-    // except shortcut-proof/workspace-proof with test-only marker acceptance.
-    let takeover = (state.keyboard.takeover && !proof) || shortcut_proof || workspace_proof;
+    let mode = "normal";
+    // Visible takeover state: default on, explicit off.
+    let takeover = state.keyboard.takeover;
     // Per-output-local workspaces start from live monitors: the mechanical
     // device-to-wire map assigns stable wire ids, and the core mints its
     // logical rings/views from the first report screens. The cached output
@@ -485,31 +391,19 @@ pub(super) fn run_tile_loop(
     let Some(hooks) = hooks else {
         return Err(err("error: SetWinEventHook failed"));
     };
-    // Pid-scoped taskbar hooks (normal owner only; proof owners stay
-    // deterministic with no hooks beyond the global set above): the OS
+    // Pid-scoped taskbar hooks: the OS
     // delivers only the live Explorer identity here, so game and app
     // windows never reach the taskbar queue. The owner drain then validates
     // each edge against the taskbar window subtree, so ordinary File
     // Explorer traffic never invalidates anchors. The scope refreshes on
     // the rediscovery broadcast below; install failure degrades to
     // broadcast/topology invalidation.
-    let initial_scope = if proof {
-        None
-    } else {
-        crate::pager_sys::primary_taskbar_pid()
-    };
-    if !proof {
-        state.pager_hook_pid = initial_scope;
-    }
-    let mut taskbar_hooks = if proof {
-        Vec::new()
-    } else {
-        super::pager_host::install_taskbar_hooks(initial_scope)
-    };
+    let initial_scope = crate::pager_sys::primary_taskbar_pid();
+    state.pager_hook_pid = initial_scope;
+    let mut taskbar_hooks = super::pager_host::install_taskbar_hooks(initial_scope);
     // Any missing band (failed or partial install, partial sets never stand)
     // logs once here; the next broadcast retries a coherent full scope.
-    if !proof
-        && initial_scope.is_some()
+    if initial_scope.is_some()
         && taskbar_hooks.len() < super::pager_host::taskbar_hook_ranges().len()
     {
         log_json_at(
@@ -517,8 +411,7 @@ pub(super) fn run_tile_loop(
             serde_json::json!({"event":"taskbar-hook","outcome":"unavailable"}),
         );
     }
-    // Owner-owned notification tray (normal owner only; proof owners stay
-    // deterministic with no icon). Created after the hooks so no hook-failure
+    // Owner-owned notification tray. Created after the hooks so no hook-failure
     // early return can leak it, and RAII `Drop` covers every later path.
     // Creation failure degrades to tray-less tiling, never a refused run.
     // The hidden owner window rides the loop-thread pump below, so its
@@ -527,9 +420,7 @@ pub(super) fn run_tile_loop(
     // (takeover off passes everything through, so nothing warns; the Win+L
     // opt-in follows the runtime allow_win_l) over the CLI-overridden
     // settings base.
-    let mut tray: Option<crate::tray_sys::TrayOwner> = if proof {
-        None
-    } else {
+    let mut tray: Option<crate::tray_sys::TrayOwner> = {
         let (conflict_empty, settings_status) = match state.settings_live.as_ref() {
             Some(live) => (
                 // Startup seeding is chord-driven (unknown cached facts): the
@@ -591,8 +482,7 @@ pub(super) fn run_tile_loop(
             }
         }
     };
-    // Read-only gaming detection (normal owner only; proof owners stay
-    // deterministic with no worker thread): cached Xbox/Game Bar facts seed
+    // Read-only gaming detection: cached Xbox/Game Bar facts seed
     // one startup pass on a detached worker (at most one in flight, never
     // waited on), then re-arm on settings changes plus a bounded interval
     // inside `pump_intake`. Completed lines queue in the monitor and drain
@@ -600,9 +490,7 @@ pub(super) fn run_tile_loop(
     // log); probe/spawn failures keep conservative unknown facts and never
     // stop tiling. Only categorical source/outcome/state reaches the log,
     // never raw values or inventories.
-    let mut gaming: Option<crate::gaming::GamingMonitor> = if proof {
-        None
-    } else {
+    let mut gaming: Option<crate::gaming::GamingMonitor> = {
         let monitor = crate::gaming::GamingMonitor::new(std::sync::Arc::new(
             crate::tray_sys::gaming::probe_all,
         ));
@@ -615,28 +503,19 @@ pub(super) fn run_tile_loop(
         );
         Some(monitor)
     };
-    // Product keyboard takeover on the loop thread: the callback runs during
-    // pump_wait on this same thread, so install/uninstall bracket the loop
-    // with no join. Plain proof mode never installs a hook; shortcut-proof
-    // installs with test-only marker acceptance. Install is best-effort with
-    // bounded backoff retries below: failure degrades to keyboard-unavailable
-    // (nothing consumes) while tiling continues, never a refused run.
-    //
-    // Product `tile` runs the keyboard hook on one dedicated input pump
-    // instead (stage 1): the callback never runs on this owner thread, so
-    // owner observation, Engine, actuation and I/O cannot delay delivery.
-    // Proof commands keep the legacy same-thread hook below untouched.
-    let use_input_thread = !proof && !shortcut_proof && !workspace_proof;
-    let mut snap_hook = None;
-    let mut snap_failures: u32 = 0;
-    let mut snap_retry_at: Option<Instant> = None;
+    // Product keyboard takeover runs on one dedicated input pump: the
+    // callback never runs on this owner thread, so owner observation,
+    // Engine, actuation and I/O cannot delay delivery. Install is
+    // best-effort with bounded backoff retries on the pump: failure
+    // degrades to keyboard-unavailable (nothing consumes) while tiling
+    // continues, never a refused run.
     // Dedicated input pump for the product path: the LL keyboard hook
     // plus its synchronous classifier on one thread. Readiness uses a
     // bounded wait; install failures retry on the pump with the same
     // 5s-doubling/60s-cap vocabulary and the loop keeps tiling degraded
     // meanwhile. A spawn failure degrades the same way (no hooks, tiling
     // continues).
-    if use_input_thread {
+    {
         match InputHandle::spawn(state.keyboard) {
             Ok(mut handle) => {
                 let ready = handle.wait_ready(READY_WAIT, &mut |event: &FailEvent| {
@@ -702,9 +581,8 @@ pub(super) fn run_tile_loop(
     // Dedicated renderer for the product path: all three overlay carriers
     // move to one renderer thread (stage 2, option B). Readiness uses a
     // bounded wait; a spawn failure degrades to same-thread overlays while
-    // tiling continues, never a refused run. Proof paths keep `None` above
-    // and stay same-thread.
-    if use_input_thread {
+    // tiling continues, never a refused run.
+    {
         match RenderHandle::spawn() {
             Ok(mut handle) => {
                 let ready = handle.wait_ready(RENDER_READY_WAIT, &mut |event: &RenderFailEvent| {
@@ -986,8 +864,7 @@ pub(super) fn run_tile_loop(
                 // topology, settings) or by an applied reply revision must
                 // not strand behind an infinite idle wait. The predicate
                 // mirrors the sync gate, so parked/retry states stay idle.
-                || (!proof
-                    && super::pager_host::pager_sync_pending(&state, &areas, Instant::now()));
+                || super::pager_host::pager_sync_pending(&state, &areas, Instant::now());
             // Event-driven wait: infinite at healthy idle; otherwise the
             // minimum over the armed deadlines (retries, restore, gaming,
             // monitor fallback, bounded run, open-gesture sampling,
@@ -1029,7 +906,6 @@ pub(super) fn run_tile_loop(
                     } else {
                         None
                     },
-                    snap_retry_at,
                     pager_retry_at: state.pager_retry_at,
                     pager_icon_retry_at: state.pager_icon_retry_at,
                     gaming_due_at: gaming.as_ref().and_then(|m| m.interval_due_at()),
@@ -1234,7 +1110,7 @@ pub(super) fn run_tile_loop(
             // (fullscreen/elevation may have changed) and the presentation
             // (focus/geometry attribution). The same pump's intake consumes
             // both from cached facts; no read happens here.
-            if !proof && drain.pager_edge {
+            if drain.pager_edge {
                 state.pager_gate_dirty = true;
                 state.pager_present_dirty = true;
             }
@@ -1329,13 +1205,6 @@ pub(super) fn run_tile_loop(
                 &log_path,
                 &mut owner_work,
                 now,
-                use_input_thread,
-                proof,
-                shortcut_proof,
-                workspace_proof,
-                &mut snap_hook,
-                &mut snap_failures,
-                &mut snap_retry_at,
                 &mut snap_want,
                 &mut tray,
                 &mut gaming,
@@ -1366,7 +1235,6 @@ pub(super) fn run_tile_loop(
                 &ow_counts,
                 snap_want,
                 &mut snap_primed,
-                &mut snap_retry_at,
                 ow_batch_total,
                 ow_wakes,
                 ow_starts,
@@ -1391,7 +1259,7 @@ pub(super) fn run_tile_loop(
             // invalidation until the next broadcast or resume retries it.
             // Runs before the flow dispatch so every flow reaches it.
             let primary_appeared = !primary_had && state.pager_primary.is_some();
-            if !proof {
+            {
                 if state.suspended {
                     if !taskbar_hooks.is_empty() {
                         taskbar_hooks.clear();
@@ -1566,20 +1434,10 @@ pub(super) fn run_tile_loop(
         // The queue preserves every completed query; the ack slot cannot.
         super::render_ack::drain_accent_queries(&mut state);
     }
-    if let Some(mut snap) = snap_hook {
-        // Honest release accounting: process exit releases the hook in any
-        // case, but success is recorded, never fabricated.
-        let ok = crate::snapkey::sys::uninstall(&mut snap);
-        let mut release = serde_json::json!({"event":"snap-release","ok": ok});
-        if !ok {
-            release["note"] = serde_json::json!("release failed; process exit releases the hook");
-        }
-        log_json_at(&log_path, release);
-    }
     // Raw Input side-thread teardown: removes the registration, joins the
     // thread, and reports the final bounded outcome (a failed release
     // included). `Drop` on the state is the backstop for every other exit
-    // path. Never started on proof paths.
+    // path.
     state.cursor_wake.shutdown();
     if let Some(diag) = state.cursor_wake.take_diag() {
         log_json_at(

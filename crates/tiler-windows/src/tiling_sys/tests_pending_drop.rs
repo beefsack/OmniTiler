@@ -237,7 +237,6 @@ fn pd_observed(
             exe_path: me.exe_path.clone(),
             user_sid: me.user_sid.clone(),
             session_id: me.session_id,
-            tag: MOVER_TAG.to_owned(),
         },
         facts: pd_facts(),
         member_tag: Some(MOVER_TAG.to_owned()),

@@ -240,30 +240,6 @@ pub(super) fn dispatch_maximize_intent(
         );
         return;
     };
-    // Proof-mode ownership gate before the native write: helpers
-    // re-verify against the frozen allowlist exactly like the
-    // hide path.
-    if let Some(entries) = state.allowlist.as_ref() {
-        let owned = entries
-            .iter()
-            .find(|e| e.hwnd == member_key.hwnd)
-            .is_some_and(|entry| verify_proof_owned(member_key.hwnd, entry, me).is_ok());
-        if !owned {
-            log_json_at(
-                log_path,
-                serde_json::json!({
-                    "event": "maximize-toggle",
-                    "tick": tick,
-                    "correlation": correlation.as_str(),
-                    "edge": intent.edge.as_str(),
-                    "disposition": "consumed",
-                    "outcome": "identity-changed",
-                    "origin": origin.token,
-                }),
-            );
-            return;
-        }
-    }
     // Explicit scope fences before the native write: out-of-scope
     // members and listed hosts without a live matching child
     // refuse with no writes.
@@ -559,7 +535,6 @@ pub(super) fn dispatch_fullscreen_intent(
                 exe_path: stored.exe_path,
                 user_sid: stored.user_sid,
                 session_id: stored.session_id,
-                tag: String::new(),
             },
             facts: row.facts.unwrap_or(crate::tiling::WindowFacts {
                 visible: true,
@@ -581,15 +556,12 @@ pub(super) fn dispatch_fullscreen_intent(
         });
         owned_expected.as_ref().expect("retained expected built")
     };
-    let proof_mode = state.allowlist.is_some();
     let member_tag = state.member_tags.get(&member_key).map(String::as_str);
     if let Err(reason) = revalidate_target(
         expected,
         me,
         fulls,
         &mut state.tokens,
-        proof_mode,
-        state.allowlist.as_ref(),
         &state.scope,
         member_tag,
         &state.scope_hosts,

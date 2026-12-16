@@ -95,7 +95,6 @@ pub(super) struct OwnerDeadlines {
     /// recovery until an unrelated wake. Hidden/suppressed pagers arm
     /// nothing, so this is never a global poll.
     pub pager_maintenance_at: Option<Instant>,
-    pub snap_retry_at: Option<Instant>,
     pub pager_retry_at: Option<Instant>,
     pub pager_icon_retry_at: Option<Instant>,
     pub gaming_due_at: Option<Instant>,
@@ -117,25 +116,23 @@ pub(super) enum OwnerWaitSource {
     Restore = 1,
     Pending = 2,
     Pager = 3,
-    SnapRetry = 4,
-    PagerRetry = 5,
-    IconRetry = 6,
-    Gaming = 7,
-    Monitor = 8,
-    RunEnd = 9,
-    Gesture = 10,
-    DegradedPoll = 11,
-    NoneIdle = 12,
+    PagerRetry = 4,
+    IconRetry = 5,
+    Gaming = 6,
+    Monitor = 7,
+    RunEnd = 8,
+    Gesture = 9,
+    DegradedPoll = 10,
+    NoneIdle = 11,
 }
 
 /// JSON column order for the `owner_src_timeouts` array in `pump-waits`
 /// lines, parallel to [`OwnerWaitSource`] discriminants.
-pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 13] = [
+pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
     "staged",
     "restore",
     "pending",
     "pager",
-    "snap-retry",
     "pager-retry",
     "icon-retry",
     "gaming",
@@ -234,7 +231,6 @@ pub(super) fn owner_deadline_source(now: Instant, deadlines: &OwnerDeadlines) ->
     push(deadlines.restore_until, OwnerWaitSource::Restore);
     push(deadlines.pending_until, OwnerWaitSource::Pending);
     push(deadlines.pager_maintenance_at, OwnerWaitSource::Pager);
-    push(deadlines.snap_retry_at, OwnerWaitSource::SnapRetry);
     push(deadlines.pager_retry_at, OwnerWaitSource::PagerRetry);
     push(deadlines.pager_icon_retry_at, OwnerWaitSource::IconRetry);
     push(deadlines.gaming_due_at, OwnerWaitSource::Gaming);

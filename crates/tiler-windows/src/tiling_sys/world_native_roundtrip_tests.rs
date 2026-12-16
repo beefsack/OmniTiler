@@ -1852,8 +1852,6 @@ fn selection_return_core_effect_binds_exact_grant() {
         &env.state.intent_snapshot,
         &env.state.scope,
         &env.state.scope_hosts,
-        None,
-        false,
         &env.store,
         &env.dir,
         &env.state.active,

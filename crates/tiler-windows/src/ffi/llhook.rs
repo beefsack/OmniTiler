@@ -53,7 +53,6 @@ type KeyPolicy = fn(KeyEvent) -> HookVerdict;
 
 thread_local! {
     static SNAPKEY_SINK: RefCell<Option<KeyPolicy>> = const { RefCell::new(None) };
-    static WINARROW_SINK: RefCell<Option<KeyPolicy>> = const { RefCell::new(None) };
 }
 
 /// Install the snapkey classifier as this thread's keyboard policy. Called
@@ -65,16 +64,6 @@ pub fn set_snapkey_sink(sink: KeyPolicy) {
 /// Clear this thread's snapkey policy (after uninstall or failed install).
 pub fn clear_snapkey_sink() {
     SNAPKEY_SINK.with(|s| *s.borrow_mut() = None);
-}
-
-/// Install the winarrow classifier as this thread's keyboard policy.
-pub fn set_winarrow_sink(sink: KeyPolicy) {
-    WINARROW_SINK.with(|s| *s.borrow_mut() = Some(sink));
-}
-
-/// Clear this thread's winarrow policy.
-pub fn clear_winarrow_sink() {
-    WINARROW_SINK.with(|s| *s.borrow_mut() = None);
 }
 
 fn call_next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -109,29 +98,6 @@ unsafe extern "system" fn snapkey_trampoline(code: i32, wparam: WPARAM, lparam: 
     }
 }
 
-unsafe extern "system" fn winarrow_trampoline(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if code as u32 != HC_ACTION {
-        return call_next(code, wparam, lparam);
-    }
-    let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-    let event = KeyEvent {
-        vk: kb.vkCode,
-        scan: kb.scanCode,
-        flags: kb.flags,
-        time: kb.time,
-        extra: kb.dwExtraInfo as u64,
-    };
-    let sink = WINARROW_SINK.with(|s| *s.borrow());
-    match drive_key(sink, event) {
-        Some(HookVerdict::Consume) => 1,
-        _ => call_next(code, wparam, lparam),
-    }
-}
-
 fn install_ll(id: i32, proc: HOOKPROC) -> Option<HHOOK> {
     let hmod: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
     let hook = unsafe { SetWindowsHookExW(id, proc, hmod, 0) };
@@ -150,12 +116,6 @@ pub struct SnapKeyHook {
     _confine: PhantomData<Rc<()>>,
 }
 
-/// Installed winarrow keyboard hook; same confinement contract.
-pub struct WinArrowHook {
-    raw: HHOOK,
-    _confine: PhantomData<Rc<()>>,
-}
-
 /// Install the snapkey low-level keyboard hook on the calling thread; the
 /// caller must pump messages so the callback runs. `None` when the API
 /// refuses it (the caller degrades, as before).
@@ -166,28 +126,10 @@ pub fn install_snapkey_hook() -> Option<SnapKeyHook> {
     })
 }
 
-/// Install the winarrow low-level keyboard hook on the calling thread.
-/// `None` when the API refuses it.
-pub fn install_winarrow_hook() -> Option<WinArrowHook> {
-    install_ll(WH_KEYBOARD_LL, Some(winarrow_trampoline)).map(|raw| WinArrowHook {
-        raw,
-        _confine: PhantomData,
-    })
-}
-
 /// Release the snapkey hook. State mutates only on success: a failed
 /// unhook returns `false` with the handle retained for a creator-side
 /// retry.
 pub fn uninstall_snapkey_hook(hook: &mut SnapKeyHook) -> bool {
-    if !uninstall_ll(hook.raw) {
-        return false;
-    }
-    hook.raw = std::ptr::null_mut();
-    true
-}
-
-/// Release the winarrow hook; same retain-on-failure contract.
-pub fn uninstall_winarrow_hook(hook: &mut WinArrowHook) -> bool {
     if !uninstall_ll(hook.raw) {
         return false;
     }

@@ -113,34 +113,6 @@ fn send_output_request_roundtrip_and_refusals() {
 }
 
 #[test]
-fn send_output_proof_owner_consumes_with_refused_proof() {
-    // Proof owners never serve the normal control: the request is consumed
-    // once with an honest refusal and no native effect, so the queue cannot
-    // wedge. Fully hermetic: no native read runs before the proof fence.
-    let dir = log_dir("proof");
-    let mut state = test_state();
-    state.log_path = dir.join("owner.log");
-    state.allowlist = Some(Vec::new());
-    let me = fake_me();
-    write_request(&dir, &owner_body(&me, me.pid));
-    let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
-    poll_send_output_cli_request(&mut state, &me, &store, &dir, &[], &[]);
-    assert!(
-        !dir.join(crate::tiling::SEND_OUTPUT_REQUEST_FILE).exists(),
-        "proof refusal still consumes the request"
-    );
-    assert_eq!(state.tick, 1);
-    let lines = log_lines(&dir);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["event"], serde_json::json!("send-output"));
-    assert_eq!(lines[0]["follow"], serde_json::json!(true));
-    assert_eq!(lines[0]["direction"], serde_json::json!("right"));
-    assert_eq!(lines[0]["edge"], serde_json::json!("cli"));
-    assert_eq!(lines[0]["outcome"], serde_json::json!("refused-proof"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn send_output_malformed_body_consumes_with_refused() {
     // A bad body is still consumed exactly once with a refused outcome and
     // no dispatch. Fully hermetic: parsing precedes every native read.

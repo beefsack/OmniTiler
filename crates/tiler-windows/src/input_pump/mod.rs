@@ -31,8 +31,6 @@
 //! - Logging stays owner-side: the pump publishes bounded [`InputDiag`]
 //!   samples; queue age and heartbeat gaps carry explicit non-latency limits.
 //!
-//! Proof hook code (`install_proof`) is preserved untouched for the separate
-//! `shortcut-proof` command; the product run uses this pump.
 
 use std::collections::VecDeque;
 #[cfg(windows)]
@@ -47,6 +45,7 @@ use crate::snapkey::{KeyboardConfig, QueuedSnapEvent};
 
 mod backoff;
 mod channels;
+#[cfg(test)]
 mod fake;
 mod inbox_sender;
 #[cfg(windows)]
@@ -57,6 +56,7 @@ mod snapshot;
 pub(crate) use backoff::classify_input_wait;
 pub use backoff::{CONTENTION_RETRY, InputWaitReason, READY_WAIT, STOP_WAIT, install_backoff_secs};
 pub use channels::InputChannels;
+#[cfg(test)]
 pub use fake::FakeBackend;
 pub use inbox_sender::InboxSender;
 pub use snapshot::{shared_snapshot, snap_batch_age_us};

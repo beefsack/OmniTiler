@@ -52,7 +52,6 @@ fn revealed_window(me: &crate::model::ProcessIdentity) -> super::ObservedWindow 
             exe_path: me.exe_path.clone(),
             user_sid: me.user_sid.clone(),
             session_id: me.session_id,
-            tag: "tag-4311".to_owned(),
         },
         facts: crate::tiling::WindowFacts {
             visible: true,
@@ -119,34 +118,6 @@ fn log_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("log line"))
         .collect()
-}
-
-#[test]
-fn directional_proof_owner_consumes_with_refused_proof() {
-    // Proof owners never serve the normal control: the request is consumed
-    // once with an honest refusal and no native effect, so the queue cannot
-    // wedge. Fully hermetic: no native read runs before the proof fence.
-    let dir = log_dir("proof");
-    let mut state = test_state();
-    state.log_path = dir.join("owner.log");
-    state.allowlist = Some(Vec::new());
-    let me = fake_me();
-    write_request(&dir, &owner_body(&me, me.pid));
-    let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
-    poll_directional_cli_request(&mut state, &me, &store, &dir, &[], &[]);
-    assert!(
-        !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
-        "proof refusal still consumes the request"
-    );
-    assert_eq!(state.tick, 1);
-    let lines = log_lines(&dir);
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0]["event"], serde_json::json!("directional"));
-    assert_eq!(lines[0]["op"], serde_json::json!("move"));
-    assert_eq!(lines[0]["direction"], serde_json::json!("left"));
-    assert_eq!(lines[0]["edge"], serde_json::json!("cli"));
-    assert_eq!(lines[0]["outcome"], serde_json::json!("refused-proof"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -534,43 +505,6 @@ fn directional_cli_elevated_fence_runs_before_observation() {
     );
     assert!(state.member_tokens.is_empty(), "no admission side effects");
     assert!(state.world.last_reply().is_none(), "nothing accepted");
-    clear_pending_seams();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn directional_cli_proof_fence_runs_before_observation() {
-    // Proof owners refuse before any observation on the new path too: an
-    // injected eligible fixture must not refresh the cache or dispatch.
-    use super::{clear_pending_seams, inject_pending_observe};
-    clear_pending_seams();
-    let dir = log_dir("proof-fence");
-    let mut state = test_state();
-    state.log_path = dir.join("owner.log");
-    state.allowlist = Some(Vec::new());
-    state.snap_origins.insert(0x4311, stale_origin(0x4311));
-    let me = fake_me();
-    inject_pending_observe(vec![revealed_window(&me)], Vec::new(), false);
-    write_request(&dir, &focus_body(&me));
-    let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
-    poll_directional_cli_request(&mut state, &me, &store, &dir, &[], &[]);
-    assert!(
-        !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
-        "proof refusal still consumes the request"
-    );
-    let cli = directional_lines(&dir);
-    assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
-    assert_eq!(
-        cli[0]["outcome"],
-        serde_json::json!("refused-proof"),
-        "proof owners never reach observation"
-    );
-    assert_eq!(state.tick, 1, "no dispatch turn runs");
-    assert!(
-        stale_singleton(&state),
-        "no refresh ran for proof owners: {:?}",
-        state.snap_origins
-    );
     clear_pending_seams();
     let _ = std::fs::remove_dir_all(&dir);
 }

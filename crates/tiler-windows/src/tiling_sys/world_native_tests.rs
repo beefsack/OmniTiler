@@ -123,10 +123,6 @@ fn observed_for_with_exe(
             exe_path: exe.to_owned(),
             user_sid: "S-1-5-21-1000".to_owned(),
             session_id: 1,
-            // Generic fixture-style identity: the proof-only owned-helper
-            // tag is empty (never carried), exactly like the live fixture.
-            // Managed membership rides `member_tag` below, never this lane.
-            tag: String::new(),
         },
         facts,
         // Fresh visible-membership stamp, read independently of the proof
@@ -631,8 +627,6 @@ fn assemble_with_views<'e>(
         &env.state.intent_snapshot,
         &env.state.scope,
         &env.state.scope_hosts,
-        None,
-        false,
         &env.store,
         &env.dir,
         &env.state.active,
@@ -2854,8 +2848,6 @@ fn live_tick_cursor(
         &env.state.intent_snapshot,
         &env.state.scope,
         &env.state.scope_hosts,
-        None,
-        false,
         &env.store,
         &env.dir,
         &env.state.active,

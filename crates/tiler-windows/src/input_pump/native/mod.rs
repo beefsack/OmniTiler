@@ -5,6 +5,7 @@ use crate::input_handoff::{
     note_policy_applied, snapshot_policy_eq, take_delivery_gap_ms,
 };
 use crate::snapkey::{KeyboardConfig, QueuedSnapEvent};
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::os::windows::io::OwnedHandle;
 use std::sync::{
@@ -70,6 +71,7 @@ impl NativeHooks for RealHooks {
     }
 }
 
+#[cfg(test)]
 impl super::FakeBackend {
     fn next_scripted(
         script: &mut VecDeque<bool>,
@@ -85,6 +87,7 @@ impl super::FakeBackend {
     }
 }
 
+#[cfg(test)]
 impl NativeHooks for super::FakeBackend {
     type KeyboardHook = ();
 

@@ -6,7 +6,7 @@ use tiler_windows::model::{
     mouse_snap_restore_decision, mouse_snap_setup_decision, parse_ledger, validate_ledger,
 };
 use tiler_windows::storage::{LedgerStore, StorageError};
-use tiler_windows::tiling::{parse_tile_args, parse_tile_proof_args};
+use tiler_windows::tiling::parse_tile_args;
 
 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -444,18 +444,6 @@ fn tile_snap_prevention_default_on_with_visible_off() {
     // Existing keyboard surface is unchanged by the new flag.
     assert!(!base.no_keyboard_snap_takeover);
     assert!(!base.allow_win_l);
-}
-
-#[test]
-fn proof_takes_no_snap_setting() {
-    assert!(
-        parse_tile_proof_args(&strings(&[
-            "--allowlist",
-            "a.json",
-            "--no-mouse-snap-prevention"
-        ]))
-        .is_err()
-    );
 }
 
 #[test]

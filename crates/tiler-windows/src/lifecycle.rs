@@ -30,7 +30,6 @@ pub const MEDIUM_RID_MAX: u32 = 12288;
 pub struct RunOptions {
     pub seconds: u64,
     pub trace: bool,
-    pub hide_hwnd: Option<u64>,
 }
 
 #[must_use]
@@ -58,7 +57,6 @@ pub fn exe_paths_equal(a: &str, b: &str) -> bool {
 pub fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
     let mut seconds = DEFAULT_RUN_SECONDS;
     let mut trace = false;
-    let mut hide_hwnd: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -68,36 +66,19 @@ pub fn parse_run_args(args: &[String]) -> Result<RunOptions, String> {
             }
             "--seconds" => {
                 i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or("usage: run --seconds N [--trace] [--hide HWND]")?;
+                let value = args.get(i).ok_or("usage: run --seconds N [--trace]")?;
                 seconds = value
                     .parse::<u64>()
-                    .map_err(|_| "usage: run --seconds N [--trace] [--hide HWND]")?;
+                    .map_err(|_| "usage: run --seconds N [--trace]")?;
                 i += 1;
             }
-            "--hide" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or("usage: run --seconds N [--trace] [--hide HWND]")?;
-                hide_hwnd = Some(
-                    crate::test_window::parse_hwnd(value)
-                        .ok_or("usage: run --seconds N [--trace] [--hide HWND]")?,
-                );
-                i += 1;
-            }
-            _ => return Err("usage: run --seconds N [--trace] [--hide HWND]".to_owned()),
+            _ => return Err("usage: run --seconds N [--trace]".to_owned()),
         }
     }
     if seconds == 0 || seconds > MAX_RUN_SECONDS {
         return Err(format!("refuse: seconds must be 1..={MAX_RUN_SECONDS}"));
     }
-    Ok(RunOptions {
-        seconds,
-        trace,
-        hide_hwnd,
-    })
+    Ok(RunOptions { seconds, trace })
 }
 
 #[must_use]
@@ -113,14 +94,13 @@ pub mod sys {
     use crate::model::{
         LEDGER_SCHEMA_VERSION, MouseSnapPreimage, MouseSnapRestoreDecision, MouseSnapSetupDecision,
         RecoveryLedger, mouse_snap_owned, mouse_snap_restore_decision, mouse_snap_setup_decision,
-        parse_ledger, restore_eligibility, watcher_may_restore,
+        parse_ledger, watcher_may_restore,
     };
     use crate::native::{
         HeldProcess, IdentityError, current_exe_path, current_identity, current_integrity_level,
         ledger_directory,
     };
     use crate::storage::{LEDGER_FILE_NAME, LedgerStore};
-    use crate::test_window::{SnapshotError, WindowSnapshot};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -187,35 +167,6 @@ pub mod sys {
             Err(IdentityError::Absent) => Ok(None),
             Err(e) => Err(err(format!("error: owner {e}"))),
         }
-    }
-
-    fn owned(hwnd: u64, exe: &str, sid: &str, session: u32, ctx: &str) -> Result<WindowSnapshot> {
-        match crate::test_window::sys::query_owned(hwnd, exe, sid, session) {
-            Ok(s) => Ok(s),
-            Err(SnapshotError::Absent(msg)) => Err(err(format!("refuse: {ctx}{msg}"))),
-            Err(SnapshotError::Failed(msg)) => Err(err(format!("error: {ctx}{msg}"))),
-        }
-    }
-
-    fn owned_opt(hwnd: u64, exe: &str, sid: &str, session: u32) -> Result<Option<WindowSnapshot>> {
-        match crate::test_window::sys::query_owned(hwnd, exe, sid, session) {
-            Ok(s) => Ok(Some(s)),
-            Err(SnapshotError::Absent(_)) => Ok(None),
-            Err(SnapshotError::Failed(msg)) => Err(err(format!("error: {msg}"))),
-        }
-    }
-
-    /// Snapshot must equal the ledger entry; `visible` is the expected state.
-    fn snap_matches(
-        snap: &WindowSnapshot,
-        want: &crate::model::WindowIdentity,
-        hwnd: u64,
-        visible: bool,
-    ) -> bool {
-        snap.hwnd == hwnd
-            && snap.process == want.process
-            && snap.tag == want.tag
-            && snap.visible == visible
     }
 
     fn open_store(dir: &Path) -> Result<LedgerStore> {
@@ -368,28 +319,8 @@ pub mod sys {
         }
     }
 
-    fn hold_helper_verified(
-        pid: u32,
-        expected: &crate::model::ProcessIdentity,
-    ) -> Result<HeldProcess> {
-        let Some(held) = open_held(pid, "helper")? else {
-            return Err(err(format!("refuse: helper pid={pid} absent")));
-        };
-        let live = match held.identity() {
-            Ok(l) => l,
-            Err(IdentityError::Absent) => {
-                return Err(err(format!("refuse: helper pid={pid} absent")));
-            }
-            Err(e) => return Err(err(format!("error: helper {e}"))),
-        };
-        if live != *expected || !held.is_alive() {
-            return Err(err(format!("refuse: helper pid={pid} identity changed")));
-        }
-        Ok(held)
-    }
-
-    pub fn cmd_run(seconds: u64, trace: bool, hide_hwnd: Option<u64>) -> Result<String> {
-        run_with_callback(seconds, trace, hide_hwnd, |dir, me, _store| {
+    pub fn cmd_run(seconds: u64, trace: bool) -> Result<String> {
+        run_with_callback(seconds, trace, |dir, me, _store| {
             let deadline = Some(Instant::now() + Duration::from_secs(seconds));
             poll_stop(dir, me, deadline)
         })
@@ -447,7 +378,6 @@ pub mod sys {
             GuardConfig {
                 seconds: 0,
                 trace,
-                hide_hwnd: None,
                 product: true,
                 snap_prevention,
             },
@@ -477,7 +407,6 @@ pub mod sys {
     pub fn run_with_callback(
         seconds: u64,
         trace: bool,
-        hide_hwnd: Option<u64>,
         body: impl FnOnce(&Path, &crate::model::ProcessIdentity, &LedgerStore) -> Result<bool>,
     ) -> Result<String> {
         let dir = ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
@@ -488,7 +417,6 @@ pub mod sys {
             GuardConfig {
                 seconds,
                 trace,
-                hide_hwnd,
                 product: false,
                 snap_prevention: false,
             },
@@ -504,38 +432,6 @@ pub mod sys {
                 Err(e)
             }
         }
-    }
-
-    fn hide_once(
-        dir: &Path,
-        hwnd: u64,
-        me: &crate::model::ProcessIdentity,
-        expect: &crate::model::WindowIdentity,
-    ) -> Result<()> {
-        let helper_exe =
-            crate::test_window::sys::sibling_helper_exe().map_err(|e| err(e.to_string()))?;
-        let fresh = owned(hwnd, &helper_exe, &me.user_sid, me.session_id, "")?;
-        if !snap_matches(&fresh, expect, hwnd, true) {
-            return Err(err("refuse: hide pre-readback mismatch"));
-        }
-        let _held = hold_helper_verified(fresh.process.pid, &fresh.process)?;
-        // Write-before-hide: ledger commit precedes this ShowWindow.
-        if !crate::ffi::show_window_prev_visible(
-            hwnd,
-            windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-        ) {
-            return Err(err("refuse: hide not previously visible"));
-        }
-        let back = owned(hwnd, &helper_exe, &me.user_sid, me.session_id, "")?;
-        if !snap_matches(&back, expect, hwnd, false) {
-            return Err(err("refuse: hide readback mismatch"));
-        }
-        write_log_for(
-            dir,
-            &me.process_creation,
-            &format!("run hide tag={}", expect.tag),
-            false,
-        )
     }
 
     /// Session-only Snap prevention helpers. The ledger is the coordination
@@ -766,15 +662,13 @@ pub mod sys {
     struct GuardConfig {
         seconds: u64,
         trace: bool,
-        hide_hwnd: Option<u64>,
         product: bool,
         snap_prevention: bool,
     }
 
-    /// Graceful product teardown: reveal product claims on success AND error
-    /// paths. Helper claims are never touched here (Phase 1 proof semantics
-    /// leave them for independent restore). Structured JSON only, no native
-    /// ids. Never fails hard: the caller's result is preserved. Returns true
+    /// Graceful product teardown reveals claims on success and error paths.
+    /// Reports structured JSON without native IDs and preserves the caller's
+    /// result. Returns true
     /// when residue was kept (the watcher must stay running in that case so
     /// owner exit still triggers recovery).
     fn teardown_product_claims(
@@ -815,7 +709,6 @@ pub mod sys {
         let GuardConfig {
             seconds,
             trace,
-            hide_hwnd,
             product,
             snap_prevention,
         } = config;
@@ -834,23 +727,7 @@ pub mod sys {
         // a crash ghost through the stable GUID before this owner adds its
         // own (tolerant, unclaimed).
         let _ = crate::tray_sys::remove_stale_icon();
-        let windows = if let Some(hwnd) = hide_hwnd {
-            let helper_exe =
-                crate::test_window::sys::sibling_helper_exe().map_err(|e| err(e.to_string()))?;
-            let snap = owned(hwnd, &helper_exe, &me.user_sid, me.session_id, "")?;
-            if !snap.visible {
-                return Err(err("refuse: target not visible"));
-            }
-            vec![crate::model::WindowIdentity {
-                hwnd: snap.hwnd,
-                process: snap.process.clone(),
-                tag: snap.tag.clone(),
-                kind: crate::model::WindowClaimKind::Helper,
-                show: crate::model::WindowShowState::default(),
-            }]
-        } else {
-            Vec::new()
-        };
+        let windows: Vec<crate::model::WindowIdentity> = Vec::new();
         let span = if seconds == 0 {
             "untimed".to_owned()
         } else {
@@ -901,7 +778,7 @@ pub mod sys {
             .map_err(|e| err(format!("error: ledger commit: {e}")))?;
         // Product crash watcher starts after the commit and before the body
         // (no hide can precede it) so a crash past any later commit still
-        // auto-reveals. Spike/proof runs never spawn one.
+        // auto-reveals. Diagnostics-only runs never spawn one.
         let mut watcher: Option<std::process::Child> = None;
         if product {
             match crate::product_hide::sys::spawn_watcher(me, dir) {
@@ -921,15 +798,8 @@ pub mod sys {
         // fullscreen foreground is already holding the session, only to have
         // the loop immediately restore. The loop drives the first effect via
         // resume/setup phases; teardown below plus crash restore keep the
-        // lease-held guarantee. Proof and spike paths pass false.
+        // lease-held guarantee.
         let snap_want = product && snap_prevention;
-        if let Some(hwnd) = hide_hwnd {
-            let expect = record
-                .windows
-                .first()
-                .ok_or_else(|| err("error: ledger empty"))?;
-            hide_once(dir, hwnd, me, expect)?;
-        }
         // Scope-guard/finalizer shape: teardown runs on ordinary errors too.
         // It only restores while the live value is still ours and never
         // overwrites the body's result; uncertain reads retain the ledger.
@@ -1047,36 +917,18 @@ pub mod sys {
             Err(e) => return Err(e),
         }
         if !record.windows.is_empty() {
-            let helper_exe =
-                crate::test_window::sys::sibling_helper_exe().map_err(|e| err(e.to_string()))?;
             for w in &record.windows {
-                if w.kind == crate::model::WindowClaimKind::Product {
-                    // Hidden claims verify identity-only: a safely hidden
-                    // retained member may read maximized or captionless, which
-                    // the strict admission gates would refuse.
-                    let snap = match crate::product_hide::sys::query_recovery(w.hwnd, &record.owner)
-                    {
-                        Ok(s) => s,
-                        Err(_) => return not_ready(),
-                    };
-                    if snap.process != w.process
-                        || snap.nonce.as_deref() != Some(w.tag.as_str())
-                        || snap.visible
-                    {
-                        return not_ready();
-                    }
-                    continue;
-                }
-                let Some(snap) = owned_opt(
-                    w.hwnd,
-                    &helper_exe,
-                    &record.owner.user_sid,
-                    record.owner.session_id,
-                )?
-                else {
-                    return not_ready();
+                // Hidden claims verify identity-only: a safely hidden
+                // retained member may read maximized or captionless, which
+                // the strict admission gates would refuse.
+                let snap = match crate::product_hide::sys::query_recovery(w.hwnd, &record.owner) {
+                    Ok(s) => s,
+                    Err(_) => return not_ready(),
                 };
-                if !snap_matches(&snap, w, w.hwnd, false) {
+                if snap.process != w.process
+                    || snap.nonce.as_deref() != Some(w.tag.as_str())
+                    || snap.visible
+                {
                     return not_ready();
                 }
             }
@@ -1102,35 +954,6 @@ pub mod sys {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(err(format!("error: ledger read: {e}"))),
         }
-    }
-
-    fn reveal_once(
-        w: &crate::model::WindowIdentity,
-        helper_exe: &str,
-        owner: &crate::model::ProcessIdentity,
-    ) -> Result<()> {
-        let pre = format!("restore pre-read {} ", w.hwnd);
-        let fresh = owned(w.hwnd, helper_exe, &owner.user_sid, owner.session_id, &pre)?;
-        if !snap_matches(&fresh, w, w.hwnd, false) {
-            return Err(err(format!(
-                "refuse: restore pre-read mismatch hwnd={}",
-                w.hwnd
-            )));
-        }
-        let _held = hold_helper_verified(fresh.process.pid, &fresh.process)?;
-        crate::ffi::show_window(
-            w.hwnd,
-            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNA,
-        );
-        let ctx = format!("restore readback {} ", w.hwnd);
-        let back = owned(w.hwnd, helper_exe, &owner.user_sid, owner.session_id, &ctx)?;
-        if !snap_matches(&back, w, w.hwnd, true) {
-            return Err(err(format!(
-                "refuse: restore readback mismatch hwnd={}",
-                w.hwnd
-            )));
-        }
-        Ok(())
     }
 
     /// Strict owner-death check: absent pid or identity is dead; access and
@@ -1208,49 +1031,17 @@ pub mod sys {
         // ghost through the stable GUID before revealing windows (tolerant,
         // unclaimed; same-user trust like every recovery step here).
         let _ = crate::tray_sys::remove_stale_icon();
-        let helper_exe =
-            crate::test_window::sys::sibling_helper_exe().map_err(|e| err(e.to_string()))?;
         for w in &record.windows {
-            if w.kind == crate::model::WindowClaimKind::Product {
-                match crate::product_hide::sys::reveal_product_claim(store, &record.owner, w) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        let msg = e.to_string();
-                        // Retired claims already cleaned their ledger note;
-                        // uncertain identities keep the residue.
-                        if msg.starts_with("uncertain:") || msg.starts_with("error:") {
-                            return Err(e);
-                        }
-                        return Err(err(format!("refuse: restore hwnd={} {msg}", w.hwnd)));
+            match crate::product_hide::sys::reveal_product_claim(store, &record.owner, w) {
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = e.to_string();
+                    // Retired claims already cleaned their ledger note;
+                    // uncertain identities keep the residue.
+                    if msg.starts_with("uncertain:") || msg.starts_with("error:") {
+                        return Err(e);
                     }
-                }
-                continue;
-            }
-            let ctx = format!("restore hwnd={} ", w.hwnd);
-            let snap = owned(
-                w.hwnd,
-                &helper_exe,
-                &record.owner.user_sid,
-                record.owner.session_id,
-                &ctx,
-            )?;
-            let observed = crate::model::ObservedWindow {
-                identity: crate::model::WindowIdentity {
-                    hwnd: snap.hwnd,
-                    process: snap.process.clone(),
-                    tag: snap.tag.clone(),
-                    kind: crate::model::WindowClaimKind::Helper,
-                    show: crate::model::WindowShowState::default(),
-                },
-                visible: snap.visible,
-            };
-            match restore_eligibility(w, std::slice::from_ref(&observed)) {
-                crate::model::RestoreDecision::SkipAlreadyVisible { .. } => {}
-                crate::model::RestoreDecision::Reveal { .. } => {
-                    reveal_once(w, &helper_exe, &record.owner)?;
-                }
-                crate::model::RestoreDecision::Refuse { reason } => {
-                    return Err(err(format!("refuse: restore hwnd={} {reason:?}", w.hwnd)));
+                    return Err(err(format!("refuse: restore hwnd={} {msg}", w.hwnd)));
                 }
             }
         }
@@ -1388,6 +1179,9 @@ pub mod sys {
             .to_string()
     }
 }
+
+#[cfg(all(test, windows))]
+mod fixture_test;
 
 #[cfg(test)]
 mod tests {

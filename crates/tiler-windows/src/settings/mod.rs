@@ -214,7 +214,7 @@ pub fn core_setting_values(
 }
 
 /// Startup mode for one owner run: the validated saved mode, or the default
-/// local mode when there are no live settings (proof owners) or the document
+/// local mode when there are no live settings or the document
 /// carries the backfilled default.
 #[must_use]
 pub fn startup_mode(

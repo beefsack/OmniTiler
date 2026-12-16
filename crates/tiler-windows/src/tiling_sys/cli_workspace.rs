@@ -117,7 +117,6 @@ fn dispatch_fullscreen_cli_toggle(
                 exe_path: stored.exe_path,
                 user_sid: stored.user_sid,
                 session_id: stored.session_id,
-                tag: String::new(),
             },
             facts: row.facts.unwrap_or(crate::tiling::WindowFacts {
                 visible: true,
@@ -140,15 +139,12 @@ fn dispatch_fullscreen_cli_toggle(
         owned_expected.as_ref().expect("retained expected built")
     };
     let from = origin.token.clone();
-    let proof_mode = state.allowlist.is_some();
     let member_tag = state.member_tags.get(&member_key).map(String::as_str);
     if let Err(reason) = revalidate_target(
         expected,
         me,
         fulls,
         &mut state.tokens,
-        proof_mode,
-        state.allowlist.as_ref(),
         &state.scope,
         member_tag,
         &state.scope_hosts,
@@ -432,19 +428,6 @@ pub(super) fn poll_workspace_cli_request(
             })
             .unwrap_or_else(|| "select".to_owned())
     };
-    // Proof owners never serve the normal control: consume once with an
-    // honest refusal and no native effect so the queue cannot wedge.
-    if state.allowlist.is_some() {
-        let op = op_hint(text.trim());
-        let _ = std::fs::remove_file(&path);
-        state.tick += 1;
-        let tick = state.tick;
-        log_json_at(
-            &state.log_path,
-            workspace_log(state, tick, &op, 0, "cli", "refused-proof"),
-        );
-        return;
-    }
     let parsed = parse_workspace_request(text.trim());
     // Consume-before-dispatch: exactly once, never replayed, never timed out
     // and retried. A bad body is still consumed with a refused outcome.
