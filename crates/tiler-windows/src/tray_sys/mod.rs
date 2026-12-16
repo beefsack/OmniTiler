@@ -75,6 +75,42 @@ pub fn terminal_stop_token() -> Option<&'static str> {
     crate::ffi::tray::terminal_stop_token()
 }
 
+/// Whether an un-consumed power/session/desktop recovery landmark is
+/// latched (staged-wake predicate for the owner loop).
+#[must_use]
+pub fn landmark_pending() -> bool {
+    crate::ffi::tray::landmark_pending()
+}
+
+/// Take the latched landmark once: `(generation, kind,
+/// effective_recovery)` for diagnostics plus the discard/recovery
+/// decision. `None` when nothing is pending.
+#[must_use]
+pub fn take_landmark() -> Option<(u32, crate::tray::LandmarkKind, bool)> {
+    crate::ffi::tray::take_landmark()
+}
+
+/// Single-load landmark snapshot `(generation, kind,
+/// effective_recovery, state)` from the packed latch — the one
+/// source of truth the input pump consults at its hook/install
+/// claim. `None` when no landmark was ever noted.
+#[must_use]
+pub fn landmark_snapshot() -> Option<(
+    u32,
+    crate::tray::LandmarkKind,
+    bool,
+    crate::tray::LandmarkState,
+)> {
+    crate::ffi::tray::landmark_snapshot()
+}
+
+/// Latch a decoded landmark (accessibility desktop-switch sink). The
+/// native latch is atomic-only; the owner loop consumes it next turn
+/// and routes discard/recovery through the ordered pump inbox.
+pub fn note_landmark(kind: crate::tray::LandmarkKind) {
+    crate::ffi::tray::note_landmark(kind);
+}
+
 /// Console wake snapshot for the owner wait extras: the cloned `Arc`
 /// keeps the event valid for the borrower's wait even if the
 /// `run_product`-owned guard drops meanwhile. `None` when no guard is
@@ -110,11 +146,11 @@ pub fn tooltip_text(conflict: bool, settings_status: &str) -> String {
     tip.chars().take(120).collect()
 }
 
-/// Append one bounded JSON line to the tray log through the shared run-log
-/// sink (best-effort, never panics).
-pub(crate) fn append_tray_log(path: Option<std::path::PathBuf>, value: serde_json::Value) {
-    if let Some(path) = path.as_ref() {
-        let _ = crate::log_sink::append_json(path, &value);
+/// Append one bounded JSON line through the owner log bundle (proof lane
+/// in trace mode, daemon lane otherwise; best-effort, never panics).
+pub(crate) fn append_tray_log(owner: Option<crate::owner_log::OwnerLog>, value: serde_json::Value) {
+    if let Some(owner) = owner.as_ref() {
+        owner.append_value(&value);
     }
 }
 
@@ -164,7 +200,7 @@ impl TrayOwner {
     pub fn create(
         conflict_empty: bool,
         settings_status: &str,
-        log_path: Option<std::path::PathBuf>,
+        log_path: Option<crate::owner_log::OwnerLog>,
         toggle: &Arc<Mutex<Option<ToggleScope>>>,
         select: &Arc<Mutex<Option<SelectScope>>>,
         settings_dir: Option<std::path::PathBuf>,
@@ -173,12 +209,26 @@ impl TrayOwner {
         let native = crate::ffi::tray::TrayWindow::create(
             conflict_empty,
             settings_status,
-            log_path,
+            log_path.clone(),
             toggle,
             select,
             settings_dir,
             stop_poll,
         )?;
+        // Cold-path categorical degradation (startup only, never
+        // per-tick): same-session WTS registration refused, so
+        // lock/unlock/connect recovery degrades to power landmarks
+        // plus the desktop-switch event. No raw session ids, no hook
+        // facts, no polling/timer compensation.
+        if !native.session_notifications_registered() {
+            append_tray_log(
+                log_path.clone(),
+                serde_json::json!({
+                    "event": "landmark-session-registration-degraded",
+                    "note": "same-session notifications unavailable; power and desktop-switch recovery remain",
+                }),
+            );
+        }
         Ok(Self { native })
     }
 

@@ -433,7 +433,7 @@ pub(super) fn capture_with_trace(
     dir: &Path,
     window: &ObservedWindow,
     trace: bool,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) {
     let outcome = capture(dir, window);
     if trace {

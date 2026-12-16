@@ -25,11 +25,11 @@ use tiler_core::size_hints::WindowSizeHints;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND, EVENT_SYSTEM_SWITCHSTART, MINMAXINFO,
-    SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOZORDER, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_THICKFRAME,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND,
+    EVENT_SYSTEM_SWITCHSTART, MINMAXINFO, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 use self::action_context::{ActionCtx, ActionLine, ActionTimings, SelectEffect, SendEffect};
@@ -60,7 +60,6 @@ use self::dispatch::{
 };
 use self::drag_preview::refresh_drag_preview;
 use self::first_run::{FirstRunPending, resolve_first_run};
-pub use self::first_run::{FirstRunResolution, resolve_first_run_outcome};
 use self::focus::{hide_border, note_focus_advance, publish_managed, refresh_active_border};
 pub(crate) use self::focus_actuation::owner_snap_dropped;
 use self::focus_actuation::{overlay_expected, same_axis_move_for};
@@ -301,7 +300,7 @@ struct TileLoop {
     /// full suspension and when active. Lets the resume/transition logs
     /// name the mode that is ending without re-reading the foreground.
     suspended_limited: bool,
-    log_path: std::path::PathBuf,
+    log_path: crate::owner_log::OwnerLog,
     /// Adapter-owned ledger directory holding the durable R12 preimage slots
     /// and the R14 adoption baselines. Mechanical storage only: never a
     /// policy or native-write input.
@@ -1064,6 +1063,11 @@ mod run_loop_tick;
 mod run_loop_wait;
 
 mod commands;
+mod control_capture;
+mod control_owner;
+mod control_product;
+mod control_status;
+mod control_summary;
 
 mod cursor_wake;
 

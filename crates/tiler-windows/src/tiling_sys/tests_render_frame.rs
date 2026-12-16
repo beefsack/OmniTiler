@@ -108,7 +108,7 @@ fn refused_ack(generation: u64, reason: &'static str) -> CarrierAck {
 /// and a real temp log-file sink.
 fn bridged_state(log_path: &std::path::Path, trace: bool) -> super::TileLoop {
     let mut state = super::rmax03_adapter_tests::test_state();
-    state.log_path = log_path.to_owned();
+    state.log_path = crate::owner_log::OwnerLog::proof_at(log_path);
     state.trace = trace;
     state.render_bridge = Some(RenderBridge {
         channels: Arc::new(RenderChannels::new()),
@@ -358,6 +358,7 @@ fn file_sink_thousands_of_frames_bound_with_transition_and_failure() {
         );
         super::poll_render_acks(&mut state, start);
     }
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let applied: Vec<&serde_json::Value> = lines
         .iter()
@@ -380,6 +381,12 @@ fn file_sink_thousands_of_frames_bound_with_transition_and_failure() {
     assert_eq!(status.len(), 1, "only the transition keeps a status line");
     assert_eq!(status[0]["outcome"], "shown");
     assert!(summaries.is_empty(), "window not elapsed yet");
+    state.log_path = crate::owner_log::OwnerLog::open_in_append(
+        tiler_log::Level::Debug,
+        log_path.parent().unwrap(),
+        Some(&log_path),
+    )
+    .expect("append owner");
     // Target transition logs immediately, not into the window.
     post_ack(
         &state,
@@ -400,7 +407,14 @@ fn file_sink_thousands_of_frames_bound_with_transition_and_failure() {
         refused_ack(4003, "scope-excluded"),
     );
     super::poll_render_acks(&mut state, start);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
+    state.log_path = crate::owner_log::OwnerLog::open_in_append(
+        tiler_log::Level::Debug,
+        log_path.parent().unwrap(),
+        Some(&log_path),
+    )
+    .expect("append owner");
     let status: Vec<&serde_json::Value> = lines
         .iter()
         .filter(|l| l["event"] == "active-border")
@@ -417,6 +431,7 @@ fn file_sink_thousands_of_frames_bound_with_transition_and_failure() {
     assert_eq!(status[3]["outcome"], "hidden");
     // Window elapse flushes the routine backlog as one summary.
     super::poll_render_acks(&mut state, start + RENDER_SUMMARY_WINDOW);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let summaries: Vec<&serde_json::Value> = lines
         .iter()
@@ -467,6 +482,7 @@ fn file_sink_production_failure_gate_unchanged() {
         refused_ack(2, "scope-excluded"),
     );
     super::poll_render_acks(&mut state, start);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     assert_eq!(lines.len(), 1, "identical repeat stays quiet: {lines:?}");
     let _ = std::fs::remove_file(&log_path);
@@ -486,6 +502,7 @@ fn file_sink_preview_per_move_aggregates() {
         super::poll_render_acks(&mut state, start);
     }
     super::poll_render_acks(&mut state, start + RENDER_SUMMARY_WINDOW);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let status: Vec<&serde_json::Value> = lines
         .iter()
@@ -527,6 +544,7 @@ fn file_sink_coalesced_unchanged_changing_geometry_bounded() {
         super::poll_render_acks(&mut state, start);
     }
     super::poll_render_acks(&mut state, start + RENDER_SUMMARY_WINDOW);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let applied: Vec<&serde_json::Value> = lines
         .iter()
@@ -627,6 +645,7 @@ fn file_sink_accent_query_logs_every_completed_query_once() {
     // Repeat poll with no new query: nothing re-logs (the drain consumed
     // the queue, and steady state pushes nothing).
     super::poll_render_acks(&mut state, start);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let queries: Vec<&serde_json::Value> = lines
         .iter()
@@ -664,7 +683,14 @@ fn file_sink_accent_query_stop_drain_logs_pending_queries() {
     let mut state = bridged_state(&log_path, false);
     push_query(&state, 5);
     super::render_ack::drain_accent_queries(&mut state);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
+    state.log_path = crate::owner_log::OwnerLog::open_in_append(
+        tiler_log::Level::Debug,
+        log_path.parent().unwrap(),
+        Some(&log_path),
+    )
+    .expect("append owner");
     let queries: Vec<&serde_json::Value> = lines
         .iter()
         .filter(|l| l["event"] == "accent-query")
@@ -673,6 +699,7 @@ fn file_sink_accent_query_stop_drain_logs_pending_queries() {
     assert_eq!(queries[0]["version"], 5);
     // The drain consumed the queue: a second drain logs nothing.
     super::render_ack::drain_accent_queries(&mut state);
+    state.log_path.shutdown();
     assert_eq!(
         log_values(&log_path).len(),
         lines.len(),
@@ -711,6 +738,7 @@ fn file_sink_accent_source_flip_logs_even_at_equal_rgb() {
         ),
     );
     super::poll_render_acks(&mut state, start);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let status: Vec<&serde_json::Value> = lines
         .iter()
@@ -752,6 +780,7 @@ fn file_sink_same_source_repeats_stay_silent_at_equal_rgb() {
         );
         super::poll_render_acks(&mut state, start);
     }
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let status: Vec<&serde_json::Value> = lines
         .iter()
@@ -788,6 +817,7 @@ fn file_sink_alternating_routine_outcomes_aggregate() {
         super::poll_render_acks(&mut state, start);
     }
     super::poll_render_acks(&mut state, start + RENDER_SUMMARY_WINDOW);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let summaries: Vec<&serde_json::Value> = lines
         .iter()
@@ -858,6 +888,7 @@ fn file_sink_safety_and_proof_changes_are_immediate() {
     );
     super::poll_render_acks(&mut state, start);
     super::poll_render_acks(&mut state, start + RENDER_SUMMARY_WINDOW);
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     let applied: Vec<&serde_json::Value> = lines
         .iter()
@@ -884,7 +915,7 @@ fn same_thread_hide_then_show_preserves_lifecycle() {
     // against the stale show key.
     let log_path = temp_log("hide-show");
     let mut state = super::rmax03_adapter_tests::test_state();
-    state.log_path = log_path.clone();
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&log_path);
     let now = Instant::now();
     assert!(!super::render_same_thread_gate(
         &mut state,
@@ -932,6 +963,8 @@ fn same_thread_hide_then_show_preserves_lifecycle() {
             String::new()
         ),
     ));
+    state.log_path.shutdown();
+    state.log_path.shutdown();
     let lines = log_values(&log_path);
     assert!(
         lines.iter().any(|l| l["outcome"] == "hidden"),

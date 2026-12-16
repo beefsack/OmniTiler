@@ -26,12 +26,13 @@ pub(super) fn pump_intake(
     store: &LedgerStore,
     fulls: &[Rect],
     areas: &[MonitorArea],
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     owner_work: &mut OwnerWorkGuard<'_>,
     now: Instant,
     snap_want: &mut bool,
     tray: &mut Option<crate::tray_sys::TrayOwner>,
     gaming: &mut Option<crate::gaming::GamingMonitor>,
+    control: Option<&super::control_product::ProductControl>,
     trace_last_turns: &mut u64,
     trace_last_offers: &mut u64,
     mut woke: bool,
@@ -73,6 +74,48 @@ pub(super) fn pump_intake(
         }
         poll_input_ack(state);
     }
+    // Landmark recovery (power/session/desktop discontinuity): taken
+    // before any snapshot offer or batch take this turn, so the
+    // discard/recovery controls precede fresh policy in the pump FIFO
+    // and a batch classified before the landmark never dispatches.
+    // The forced fresh turn below re-observes windows, so origins
+    // republish from post-landmark observation only.
+    // Taken on every path (`offer_input_control` discards directly on
+    // the legacy same-thread path); never left latched behind a staged
+    // wait that would spin.
+    let landmark_taken = match crate::tray_sys::take_landmark() {
+        Some((generation, kind, effective_recovery)) => {
+            woke = true;
+            if let Some(control) = control {
+                control.retire_capture();
+            }
+            // Causal freshness: the latch already replaced any
+            // un-consumed earlier landmark and computed whether this
+            // note is a genuine blocked-to-interactive transition.
+            // Only an effective transition recovers; every other
+            // landmark (plain kinds, duplicate echoes, notifications
+            // while blocked) is a plain discard. The generation rides
+            // along as the inbox epoch so a later plain landmark
+            // supersedes this recovery anywhere in the handoff, and
+            // the plain epoch gate records this discard for the pump.
+            if effective_recovery {
+                offer_input_control(state, InboxItem::RecoverHook(generation));
+            } else {
+                offer_input_control(state, InboxItem::DiscardCarried(generation));
+            }
+            log_json_at(
+                log_path,
+                serde_json::json!({
+                    "event": "landmark",
+                    "kind": kind.token(),
+                    "recovery": effective_recovery,
+                    "generation": generation,
+                }),
+            );
+            true
+        }
+        None => false,
+    };
     // Renderer acknowledgements and lifecycle were already drained
     // above (before the ack-only branch), so ack accounting never
     // stalls behind the input gate: a failed input spawn must not
@@ -253,7 +296,14 @@ pub(super) fn pump_intake(
             trace: state.trace,
         };
         offer_input_snapshot(state, candidate);
-        let taken: Option<crate::input_handoff::TaggedBatch<QueuedSnapEvent>> =
+        // A landmark taken this turn drops the already-offered batch:
+        // it was classified across the discontinuity.
+        let taken: Option<crate::input_handoff::TaggedBatch<QueuedSnapEvent>> = if landmark_taken {
+            state
+                .input_bridge
+                .as_ref()
+                .and_then(|bridge| bridge.channels.snap_outbox.take())
+        } else {
             state.input_bridge.as_ref().and_then(|bridge| {
                 let taken = bridge.channels.snap_outbox.take();
                 // Freed outbox space: wake the pump so parked
@@ -263,12 +313,17 @@ pub(super) fn pump_intake(
                     bridge.channels.notify_work();
                 }
                 taken
-            });
+            })
+        };
         let mut batch = Vec::new();
         // Fresh take-time age for the health window (trace-only);
         // `None` unless a batch is taken below, so stale ages are
         // never recorded.
         let mut snap_age_us: Option<u64> = None;
+        // A landmark taken this turn drops the batch outright: taken
+        // above only to free the outbox (the pump parked work under
+        // the single-outstanding slot), never dispatched below.
+        let taken = if landmark_taken { None } else { taken };
         if let Some(tagged) = taken {
             if tagged.is_empty() {
                 // Keep-alive empty: nothing to dispatch.

@@ -35,6 +35,23 @@ pub enum CallbackReason {
     Consumed,
     Passed,
     WinUpPass,
+    /// Recorder lane relayed a fresh chord for the armed lease
+    /// (key values never enter the summary; only the closed Win-held
+    /// vocabulary records, exactly like a consumed catalog chord).
+    RecordRelayed,
+    /// Recorder lane swallowed a paired repeat/up of a relayed hold.
+    RecordSwallowed,
+    /// Recorder lane refused the secure-attention family (Ctrl+Alt):
+    /// fail-open, passed natively.
+    RecordSecureGate,
+    /// Recorder lane refused the unshifted Win+L lock chord: passed
+    /// natively for the OS lock gate.
+    RecordLockChord,
+    /// Recorder lane captured a fresh chord while capture applied but
+    /// the single outstanding slot was already occupied: the chord is
+    /// suppressed (no relay, no tiling dispatch, pair swallowed) and
+    /// manual entry is the fallback.
+    RecordSuppressedOccupied,
 }
 
 impl CallbackReason {
@@ -47,6 +64,11 @@ impl CallbackReason {
             Self::Consumed => "consumed",
             Self::Passed => "passed",
             Self::WinUpPass => "win-up-pass",
+            Self::RecordRelayed => "record-relayed",
+            Self::RecordSwallowed => "record-swallowed",
+            Self::RecordSecureGate => "record-secure-gate",
+            Self::RecordLockChord => "record-lock-chord",
+            Self::RecordSuppressedOccupied => "record-suppressed-occupied",
         }
     }
 }

@@ -937,6 +937,7 @@ fn run_renderer(
     ack_wake: OwnedHandle,
     work_wake: OwnedHandle,
 ) -> RenderStopReport {
+    crate::owner_log::set_thread_role(tiler_log::panic_hook::PanicRole::Renderer);
     let mut core = RenderCore::new(NativePresent::new(), Arc::clone(&channels));
     // Creation attempts ride bounded backoff (2s, 4s, 8s cap) with one
     // failure event per attempt (bounded cause included) for the owner

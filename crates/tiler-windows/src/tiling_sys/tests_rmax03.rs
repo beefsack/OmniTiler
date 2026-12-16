@@ -44,7 +44,7 @@ pub(super) fn test_state() -> TileLoop {
         // NUL log sink: no test asserts on log bytes, and a relative
         // file would interleave garbage across parallel tests into the
         // crate directory on every run.
-        log_path: std::path::PathBuf::from("NUL"),
+        log_path: crate::owner_log::OwnerLog::disabled(),
         // No durable baseline writes in the synthetic harness: the device
         // path cannot host the atomic slot, and capture fails closed.
         preimage_dir: std::path::PathBuf::from("NUL"),
@@ -171,12 +171,13 @@ fn observation_skip_trace_names_reasons_once_per_change() {
     ));
     let mut state = test_state();
     state.trace = true;
-    state.log_path = path.clone();
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&path);
     let skips = vec![
         ("w24".to_owned(), "fullscreen".to_owned()),
         ("w25".to_owned(), "minimized".to_owned()),
     ];
     state.note_observation_skips(&skips);
+    state.log_path.shutdown();
     let first = std::fs::read_to_string(&path).expect("first row");
     assert!(first.contains("\"event\":\"world-observation-skips\""));
     assert!(first.contains("\"w24\"") && first.contains("\"fullscreen\""));
@@ -184,10 +185,18 @@ fn observation_skip_trace_names_reasons_once_per_change() {
     // An unchanged set stays quiet; a cleared set re-arms without a row.
     state.note_observation_skips(&skips);
     state.note_observation_skips(&[]);
+    state.log_path.shutdown();
     let after_quiet = std::fs::read_to_string(&path).expect("quiet rows");
+    state.log_path = crate::owner_log::OwnerLog::open_in_append(
+        tiler_log::Level::Debug,
+        path.parent().unwrap(),
+        Some(&path),
+    )
+    .expect("append owner");
     assert_eq!(after_quiet, first);
     // A changed set emits exactly one more row.
     state.note_observation_skips(&[("w26".to_owned(), "hidden".to_owned())]);
+    state.log_path.shutdown();
     let changed = std::fs::read_to_string(&path).expect("changed row");
     assert_eq!(changed.lines().count(), 2);
     assert!(changed.contains("\"w26\"") && changed.contains("\"hidden\""));

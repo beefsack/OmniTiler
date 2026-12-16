@@ -43,12 +43,12 @@ pub(super) fn cursor_modes(state: &TileLoop) -> (bool, bool) {
 #[allow(clippy::too_many_arguments)]
 fn enter_suspend(
     state: &mut TileLoop,
-    dir: &Path,
+    _dir: &Path,
     me: &ProcessIdentity,
     store: &LedgerStore,
     snap_want: bool,
     now: Instant,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     limited: bool,
     location_sink: &super::observe::LocationEventSink,
 ) {
@@ -68,7 +68,7 @@ fn enter_suspend(
             serde_json::json!({"event":"suspend","tick":state.tick,"cause":"fullscreen-foreground","mode":suspend_mode(limited)}),
         );
         if snap_want {
-            snap_suspend(dir, me, store);
+            snap_suspend(&state.log_path, me, store);
         }
     } else {
         state.snap_advance = None;
@@ -247,7 +247,7 @@ pub(super) fn run_active_tick(
     trace_emit: bool,
     mut woke: bool,
     hook_drain_woke: bool,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     owner_work: &mut OwnerWorkGuard<'_>,
     ow_counts: &OwnerWaitCounts,
     snap_want: bool,
@@ -318,7 +318,7 @@ pub(super) fn run_active_tick(
             // A changed work area is a meaningful retry point for a
             // degraded Snap setup; quiet when the effect holds.
             if snap_want && !state.suspended {
-                snap_resume(dir, me, store);
+                snap_resume(&state.log_path, me, store);
                 *snap_primed = true;
             }
             woke = true;
@@ -539,13 +539,13 @@ pub(super) fn run_active_tick(
         // effect is still ours. This is also the deferred initial
         // effect when the run started suspended.
         if snap_want {
-            snap_resume(dir, me, store);
+            snap_resume(&state.log_path, me, store);
             *snap_primed = true;
         }
     } else if snap_want && !*snap_primed {
         // Deferred initial effect: the run started active but setup
         // no longer disables. Drive once on the first active tick.
-        snap_resume(dir, me, store);
+        snap_resume(&state.log_path, me, store);
         *snap_primed = true;
     }
     // Raw Input source: configured only after the suspend decision above, so

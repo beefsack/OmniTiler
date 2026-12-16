@@ -98,7 +98,7 @@ fn apply_history(
     dir: &Path,
     fulls: &[Rect],
     areas: &[MonitorArea],
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     op: WorkspaceHistoryOp,
     edge: crate::snapkey::SnapEdge,
     tick: u64,
@@ -162,7 +162,7 @@ fn supersede_history(
     dir: &Path,
     fulls: &[Rect],
     areas: &[MonitorArea],
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     op: WorkspaceHistoryOp,
     edge: crate::snapkey::SnapEdge,
     tick: u64,
@@ -351,7 +351,11 @@ pub(super) fn workspace_log(
     })
 }
 
-pub(super) fn log_workspace_action(_state: &TileLoop, log_path: &Path, line: &ActionLine<'_>) {
+pub(super) fn log_workspace_action(
+    _state: &TileLoop,
+    log_path: &crate::owner_log::OwnerLog,
+    line: &ActionLine<'_>,
+) {
     let queue_wait_ms = line
         .ctx
         .start

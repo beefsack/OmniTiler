@@ -118,7 +118,7 @@ fn send_output_malformed_body_consumes_with_refused() {
     // no dispatch. Fully hermetic: parsing precedes every native read.
     let dir = log_dir("malformed");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     write_request(&dir, "not json");
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -128,6 +128,7 @@ fn send_output_malformed_body_consumes_with_refused() {
         "malformed body still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("send-output"));
@@ -142,7 +143,7 @@ fn send_output_owner_mismatch_consumes_with_refused() {
     // check precedes every native read.
     let dir = log_dir("mismatch");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     write_request(&dir, &owner_body(&me, me.pid + 1));
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -152,6 +153,7 @@ fn send_output_owner_mismatch_consumes_with_refused() {
         "mismatched owner still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("send-output"));
@@ -169,7 +171,7 @@ fn send_output_cli_intent_routes_through_production_dispatch() {
     // member-lookup path runs before any observation or native read.
     let dir = log_dir("route");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let origin = crate::snapkey::SnapOrigin {
         hwnd: 0,
@@ -203,6 +205,7 @@ fn send_output_cli_intent_routes_through_production_dispatch() {
         1,
     );
     assert_eq!(outcome, "unmanaged");
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("workspace-output"));

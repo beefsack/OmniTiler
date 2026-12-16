@@ -43,7 +43,6 @@ pub(super) fn run_observation_core_only(
     fulls: &[tiler_core::geometry::Rect],
     cursor: Option<(i32, i32)>,
 ) -> Option<tiler_core::world_report::WorldReportV4> {
-    let trace = state.trace;
     let tick = state.tick;
     let log_path = state.log_path.clone();
     admit_observed(state, me, observed);
@@ -140,7 +139,7 @@ pub(super) fn run_observation_core_only(
         Ok(report) => report,
         Err(_) => return None,
     };
-    let outcome = world.deliver_production_traced(&report, trace);
+    let outcome = world.deliver_production_traced(&report, &log_path);
     let (delivery, reply) = match outcome {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
         tiler_core::world_engine::WorldOutcome::Duplicate(reply) => ("duplicate", reply),
@@ -407,7 +406,7 @@ pub(super) fn run_world_command_impl(
             }
         }
     };
-    let outcome = world.deliver_production_traced(&report, trace);
+    let outcome = world.deliver_production_traced(&report, &log_path);
     let result = world.last_command_result();
     let (delivery, reply) = match outcome {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
@@ -1069,7 +1068,6 @@ pub(in super::super) fn dispatch_test_observation(
     // production's fail-closed lane.
     let hidden_reads =
         super::super::world_capture::hidden_claim_reads(&state.hidden_claims, Some(observed));
-    let trace = state.trace;
     let TileLoop {
         ref mut world,
         ref member_tokens,
@@ -1093,6 +1091,7 @@ pub(in super::super) fn dispatch_test_observation(
         ref mut applied_views,
         ref active,
         ref intent_snapshot,
+        ref log_path,
         ..
     } = *state;
     world.invalidate();
@@ -1140,7 +1139,7 @@ pub(in super::super) fn dispatch_test_observation(
         Ok(report) => report,
         Err(_) => return world.last_reply().cloned(),
     };
-    let outcome = world.deliver_production_traced(&report, trace);
+    let outcome = world.deliver_production_traced(&report, log_path);
     let (delivery, reply) = match outcome {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
         tiler_core::world_engine::WorldOutcome::Duplicate(reply) => ("duplicate", reply),

@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+#[cfg(test)]
+#[path = "first_run_tests.rs"]
+mod tests;
+
 /// Deferred first-run inputs for the normal `tile` owner only. The parsed
 /// options plus the pre-lease settings state travel into the owned loop and
 /// resolve under the lease before any effect or hook.
@@ -13,11 +17,11 @@ pub(super) struct FirstRunPending {
 /// Resolved first-run state for the normal `tile` owner: the effective
 /// options plus the live settings state, directory, and `tile-start` note.
 #[derive(Debug, Clone)]
-pub struct FirstRunResolution {
-    pub options: TileOptions,
-    pub live: Option<LiveSettings>,
-    pub settings_dir: Option<std::path::PathBuf>,
-    pub first_run: Option<String>,
+pub(super) struct FirstRunResolution {
+    pub(super) options: TileOptions,
+    pub(super) live: Option<LiveSettings>,
+    pub(super) settings_dir: Option<std::path::PathBuf>,
+    pub(super) first_run: Option<String>,
 }
 
 /// Carry the CLI/run-only lanes over a settings base: explicit CLI switches
@@ -88,7 +92,7 @@ pub(super) fn resolve_first_run(
     me: &ProcessIdentity,
     pending: FirstRunPending,
     cli_overrides: &crate::tiling::CliOverrides,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) -> Result<FirstRunResolution> {
     let FirstRunPending {
         options,
@@ -140,7 +144,7 @@ pub(super) fn resolve_first_run(
 /// overwriting; an absent file publishes the choice through the atomic
 /// create-if-absent path. Every branch reports its `tile-start` note.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_first_run_outcome(
+fn resolve_first_run_outcome(
     sdir: &Path,
     choice: Option<crate::tray::FirstRunChoice>,
     file_missing_after: bool,
@@ -149,7 +153,7 @@ pub fn resolve_first_run_outcome(
     cli_overrides: &crate::tiling::CliOverrides,
     live: Option<LiveSettings>,
     settings_dir: Option<std::path::PathBuf>,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) -> Result<FirstRunResolution> {
     let done = |options, live, settings_dir, first_run| FirstRunResolution {
         options,

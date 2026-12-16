@@ -8,13 +8,13 @@ pub(super) fn run_tile_loop(
     store: &LedgerStore,
     run: TileRun,
 ) -> Result<()> {
-    super::world_sequencer::legacy_core_trace_enabled();
     // Before hooks and every early return: clears stale foreground
     // dedup on creation; its drop (stop after unhook, or any return)
     // clears again. Snapshot suspension needs no guard: the per-run
     // sink below starts unsuspended and dies with its joined pump.
     let foreground_guard = super::observe::ForegroundDeliveryGuard::new();
     let TileRun {
+        log_path,
         seconds,
         trace,
         mut keyboard,
@@ -40,7 +40,6 @@ pub(super) fn run_tile_loop(
     let owner = OwnerId::parse(OWNER_ID).expect("static owner token is valid");
     let generation =
         GenerationId::parse(&me.process_creation).ok_or_else(|| err("error: bad generation"))?;
-    let log_path = crate::lifecycle::sys::log_path_for(dir, &me.process_creation);
     // Console wake for this run: the `run_product`-owned guard (alive
     // through restoration after this loop returns) publishes the wake
     // event; this snapshot's cloned `Arc` keeps it valid for every wait
@@ -402,6 +401,9 @@ pub(super) fn run_tile_loop(
     super::observe::set_switch_diag_enabled(trace);
     let hooks = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        // Desktop-switch landmark (lock/UAC/virtual-desktop change):
+        // latches recovery on the owner thread, consumed next turn.
+        (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
         (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         (
             EVENT_OBJECT_CREATE,
@@ -768,6 +770,16 @@ pub(super) fn run_tile_loop(
     // clean-exit flush below can report the accumulated split even for
     // runs that never saw a monitor event.
     let mut ow_counts = OwnerWaitCounts::default();
+    let control = match super::control_product::ProductControl::bind(&log_path) {
+        Ok(control) => Some(control),
+        Err(_) => {
+            log_path.append_routine_json(&serde_json::json!({
+                "event": "control-pipe",
+                "outcome": "unavailable",
+            }));
+            None
+        }
+    };
     let result = (|| -> Result<()> {
         let fulls = monitor_fulls(&areas);
         // Mouse prevention is deferred until an actual active tick or resume:
@@ -822,7 +834,7 @@ pub(super) fn run_tile_loop(
                 serde_json::json!({"event":"suspend","tick":state.tick,"cause":"fullscreen-foreground","mode":if initial_limited {"limited"} else {"full"}}),
             );
             if snap_want {
-                snap_suspend(dir, me, store);
+                snap_suspend(&log_path, me, store);
             }
             if initial_limited {
                 reconcile_limited_tick(&mut state, me, store, dir, &fulls, &areas, initial_fg);
@@ -838,7 +850,7 @@ pub(super) fn run_tile_loop(
                 return Err(err("error: work area cannot carry outer gap"));
             }
             if snap_want {
-                snap_resume(dir, me, store);
+                snap_resume(&log_path, me, store);
                 snap_primed = true;
             }
             reconcile_tick(&mut state, me, store, dir, &fulls, &areas);
@@ -899,6 +911,7 @@ pub(super) fn run_tile_loop(
                 continue;
             }
             let staged = pre_messages
+                || crate::tray_sys::landmark_pending()
                 || hook_edges_pending()
                 || tray_staged_pending(&state, &tray)
                 // Dirty pager work armed by the previous tick (resume,
@@ -976,9 +989,9 @@ pub(super) fn run_tile_loop(
             };
             // Wait capacity: input + ack are the 2 reserved handles;
             // the extras are ledger, settings, pager icon, gaming,
-            // console wake, cursor, and location (7) — inside the
-            // pump's 16-handle cap with room to spare.
-            let mut extras = [std::ptr::null_mut(); 7];
+            // console wake, cursor, location, and control (8) —
+            // inside the pump's 16-handle cap with room to spare.
+            let mut extras = [std::ptr::null_mut(); 8];
             let mut extra_count: usize = 0;
             if let Some(watch) = ledger_watch.as_ref() {
                 extras[extra_count] = watch.raw();
@@ -1030,6 +1043,10 @@ pub(super) fn run_tile_loop(
             // pump/drain boundaries around this wait.
             if extra_count < extras.len() {
                 extras[extra_count] = location_pump.owner_raw();
+                extra_count += 1;
+            }
+            if let Some(control) = &control {
+                extras[extra_count] = control.wake().as_handle().as_raw_handle();
                 extra_count += 1;
             }
             // Trace-only wait-duration sample for early-vs-genuine timeout
@@ -1282,6 +1299,7 @@ pub(super) fn run_tile_loop(
                 &mut snap_want,
                 &mut tray,
                 &mut gaming,
+                control.as_ref(),
                 &mut trace_last_turns,
                 &mut trace_last_offers,
                 woke,
@@ -1328,6 +1346,11 @@ pub(super) fn run_tile_loop(
             // exits on the next pass.
             if crate::tray_sys::terminal_stop_requested() {
                 continue;
+            }
+            // Keep input and the ordinary settings/apply turn ahead of
+            // remote reads. A response borrows the last applied world.
+            if let Some(control) = &control {
+                control.service(&state, store, gaming.as_ref());
             }
             // Taskbar-scope management on the loop thread (normal owner;
             // proof installs no scope), after the tick owns the
@@ -1398,6 +1421,9 @@ pub(super) fn run_tile_loop(
             }
         }
     })();
+    if let Some(control) = control {
+        control.shutdown();
+    }
     // Detach the gaming completion hint now that the wait set is gone: a
     // delayed worker pass must not signal the torn-down event. The closure
     // owns a shared clone, so even a pass already past the detach still

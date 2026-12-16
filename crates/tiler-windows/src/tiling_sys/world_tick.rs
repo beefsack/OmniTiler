@@ -302,7 +302,7 @@ pub(super) fn run_observation_tick(
         // reply may stand in as this tick's outcome.
         Err(_) => return None,
     };
-    let outcome = world.deliver_production_traced(&report, trace);
+    let outcome = world.deliver_production_traced(&report, &log_path);
     let (delivery, reply) = match outcome {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
         tiler_core::world_engine::WorldOutcome::Duplicate(reply) => ("duplicate", reply),

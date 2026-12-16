@@ -332,12 +332,12 @@ pub(super) fn outer_rect_settled(expected: Rect, actual: Option<Rect>) -> bool {
 /// Best-effort degraded-slot line after a verified restore: the native state
 /// is already restored, so a failed durable removal is reported (a later
 /// startup re-checks the slot) and never turned into another window write.
-fn log_pending_durable_retire(dir: &Path, property: &str) {
-    let Ok(session) = crate::native::current_identity() else {
+fn log_pending_durable_retire(_dir: &Path, property: &str) {
+    let Some(owner) = crate::owner_log::installed() else {
         return;
     };
     super::trace::log_json_at(
-        &crate::lifecycle::sys::log_path_for(dir, &session.process_creation),
+        &owner,
         serde_json::json!({
             "event": "durable-preimage-retire",
             "property": property,

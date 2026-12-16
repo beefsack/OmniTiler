@@ -126,26 +126,22 @@ pub mod sys {
         Box::new(std::io::Error::other(msg.into()))
     }
 
-    /// First write creates the per-run file (refusing a preexisting one);
-    /// later writes share the bounded run-log sink. A bounded `Capped`
-    /// outcome is not an IO failure and never degrades the run.
-    fn write_log_at(path: &Path, line: &str, first: bool) -> Result<()> {
-        let result = if first {
-            crate::log_sink::create_line(path, line)
-        } else {
-            crate::log_sink::append_line(path, line).map(|_| ())
-        };
-        result.map_err(|e| err(format!("error: log write: {e}")))
-    }
-
-    /// Per-run unique log path persisted via the owner creation. Historical
-    /// logs are never overwritten: each run owns `run-<creation>.log`.
+    /// Per-run proof log path (`run-<creation>.log`). In trace mode this is
+    /// the per-run JSON proof file (created refusing a preexisting path);
+    /// in default mode no per-run file is opened and routine evidence goes
+    /// to the shared daemon log. `cmd_ready` derives the same path.
     pub fn log_path_for(dir: &Path, creation: &str) -> PathBuf {
         dir.join(run_log_file_name(creation))
     }
 
-    fn write_log_for(dir: &Path, creation: &str, line: &str, first: bool) -> Result<()> {
-        write_log_at(&log_path_for(dir, creation), line, first)
+    /// Drops the installed owner-log bundle (drain, join, panic-hook
+    /// restore) on every guarded-run exit path, including `?` returns.
+    struct OwnerLogShutdownGuard;
+
+    impl Drop for OwnerLogShutdownGuard {
+        fn drop(&mut self) {
+            crate::owner_log::shutdown_owner_log();
+        }
     }
 
     fn point_current(dir: &Path, creation: &str) -> Result<()> {
@@ -332,7 +328,7 @@ pub mod sys {
     }
 
     pub fn cmd_run(seconds: u64, trace: bool) -> Result<String> {
-        run_with_callback(seconds, trace, |dir, me, _store| {
+        run_with_callback(seconds, trace, |_owner, dir, me, _store| {
             let deadline = Some(Instant::now() + Duration::from_secs(seconds));
             poll_stop(dir, me, deadline)
         })
@@ -407,7 +403,12 @@ pub mod sys {
     pub fn run_product(
         trace: bool,
         snap_prevention: bool,
-        body: impl FnOnce(&Path, &crate::model::ProcessIdentity, &LedgerStore) -> Result<()>,
+        body: impl FnOnce(
+            &crate::owner_log::OwnerLog,
+            &Path,
+            &crate::model::ProcessIdentity,
+            &LedgerStore,
+        ) -> Result<()>,
     ) -> Result<String> {
         let dir = ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
         let me = medium_caller()?;
@@ -434,23 +435,15 @@ pub mod sys {
                 product: true,
                 snap_prevention,
             },
-            |dir, me, store| {
-                body(dir, me, store)?;
+            |owner, dir, me, store| {
+                body(owner, dir, me, store)?;
                 Ok(true)
             },
         ) {
             Ok(out) => Ok(out),
-            Err(e) => {
-                // Post-lease failures append to the per-run log; pre-lease
-                // refusals (no file yet) surface without writing.
-                let path = log_path_for(&dir, &me.process_creation);
-                if path.exists() {
-                    let msg = e.to_string();
-                    let line = serde_json::json!({"event": "run-error", "error": msg}).to_string();
-                    write_log_at(&path, &line, false)?;
-                }
-                Err(e)
-            }
+            // Body failures are already recorded by `run_guarded` in the
+            // lane this run selected; pre-lease refusals surface unwritten.
+            Err(e) => Err(e),
         }
     }
 
@@ -460,11 +453,16 @@ pub mod sys {
     pub fn run_with_callback(
         seconds: u64,
         trace: bool,
-        body: impl FnOnce(&Path, &crate::model::ProcessIdentity, &LedgerStore) -> Result<bool>,
+        body: impl FnOnce(
+            &crate::owner_log::OwnerLog,
+            &Path,
+            &crate::model::ProcessIdentity,
+            &LedgerStore,
+        ) -> Result<bool>,
     ) -> Result<String> {
         let dir = ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
         let me = medium_caller()?;
-        match run_guarded(
+        run_guarded(
             &dir,
             &me,
             GuardConfig {
@@ -474,17 +472,7 @@ pub mod sys {
                 snap_prevention: false,
             },
             body,
-        ) {
-            Ok(out) => Ok(out),
-            Err(e) => {
-                let path = log_path_for(&dir, &me.process_creation);
-                if path.exists() {
-                    let msg = e.to_string();
-                    write_log_at(&path, &format!("run failed: {msg}"), false)?;
-                }
-                Err(e)
-            }
-        }
+        )
     }
 
     /// Session-only Snap prevention helpers. The ledger is the coordination
@@ -493,14 +481,12 @@ pub mod sys {
     /// fresh live value, so in-process and independent restore always agree.
     /// Structured JSON only, no native ids: `{"event":"mouse-snap",
     /// "phase":..., "outcome":...}`.
-    fn snap_log(dir: &Path, me: &crate::model::ProcessIdentity, phase: &str, outcome: &str) {
-        let line = serde_json::json!({
+    fn snap_log(owner: &crate::owner_log::OwnerLog, phase: &str, outcome: &str) {
+        owner.append_value(&serde_json::json!({
             "event": "mouse-snap",
             "phase": phase,
             "outcome": outcome,
-        })
-        .to_string();
-        let _ = write_log_for(dir, &me.process_creation, &line, false);
+        }));
     }
 
     /// Same-owner Snap ledger note preserving the committed windows. Refuses
@@ -545,7 +531,7 @@ pub mod sys {
     /// honest outcome log; an uncertain readback retains the intent claim for
     /// later independent restore instead of downgrading it.
     fn snap_drive_disabled(
-        dir: &Path,
+        owner: &crate::owner_log::OwnerLog,
         me: &crate::model::ProcessIdentity,
         store: &LedgerStore,
         phase: &str,
@@ -553,14 +539,14 @@ pub mod sys {
         let live = match crate::mouse_snap::sys::get() {
             Ok(value) => value,
             Err(_) => {
-                snap_log(dir, me, phase, "unavailable");
+                snap_log(owner, phase, "unavailable");
                 return;
             }
         };
         let committed = match committed_or_none(store) {
             Ok(value) => value,
             Err(_) => {
-                snap_log(dir, me, phase, "unavailable");
+                snap_log(owner, phase, "unavailable");
                 return;
             }
         };
@@ -578,7 +564,7 @@ pub mod sys {
                 // followed by an explicit recapture may replace it; this drive
                 // is a retry within the same lease, not a new activation.
                 if claimed.is_some_and(|record| record.original) {
-                    snap_log(dir, me, phase, "preserve-preimage");
+                    snap_log(owner, phase, "preserve-preimage");
                     return;
                 }
                 if snap_note(
@@ -591,10 +577,10 @@ pub mod sys {
                 )
                 .is_err()
                 {
-                    snap_log(dir, me, phase, "note-failed");
+                    snap_log(owner, phase, "note-failed");
                     return;
                 }
-                snap_log(dir, me, phase, "already-off");
+                snap_log(owner, phase, "already-off");
             }
             MouseSnapSetupDecision::Disable => {
                 // Intent claim precedes the setter: a crash past this commit
@@ -610,11 +596,11 @@ pub mod sys {
                 )
                 .is_err()
                 {
-                    snap_log(dir, me, phase, "note-failed");
+                    snap_log(owner, phase, "note-failed");
                     return;
                 }
                 match crate::mouse_snap::sys::set_verified(false) {
-                    Ok(false) => snap_log(dir, me, phase, "disabled"),
+                    Ok(false) => snap_log(owner, phase, "disabled"),
                     Ok(true) => {
                         let _ = snap_note(
                             store,
@@ -624,13 +610,13 @@ pub mod sys {
                                 owned: false,
                             }),
                         );
-                        snap_log(dir, me, phase, "mismatch");
+                        snap_log(owner, phase, "mismatch");
                     }
-                    Err(_) => snap_log(dir, me, phase, "unverified"),
+                    Err(_) => snap_log(owner, phase, "unverified"),
                 }
             }
             MouseSnapSetupDecision::UnknownRetain => {
-                snap_log(dir, me, phase, "unavailable");
+                snap_log(owner, phase, "unavailable");
             }
         }
     }
@@ -646,7 +632,7 @@ pub mod sys {
     /// the caller's result is preserved and recovery evidence is kept while
     /// uncertain.
     fn snap_drive_restore(
-        dir: &Path,
+        owner: &crate::owner_log::OwnerLog,
         me: &crate::model::ProcessIdentity,
         store: &LedgerStore,
         phase: &str,
@@ -654,7 +640,7 @@ pub mod sys {
         let committed = match committed_or_none(store) {
             Ok(value) => value,
             Err(_) => {
-                snap_log(dir, me, phase, "unavailable");
+                snap_log(owner, phase, "unavailable");
                 return;
             }
         };
@@ -666,32 +652,32 @@ pub mod sys {
         match mouse_snap_restore_decision(preimage, live) {
             MouseSnapRestoreDecision::Restore => match crate::mouse_snap::sys::set_verified(true) {
                 Ok(true) => {
-                    snap_log(dir, me, phase, "restored");
+                    snap_log(owner, phase, "restored");
                     // Verified TRUE write completes this activation:
                     // relinquish atomically under the lease. A failed clear
                     // retains the claim with uncertainty (never imply safe
                     // recapture while history is uncertain); the next drive
                     // retries from the retained claim.
                     if snap_note(store, me, None).is_err() {
-                        snap_log(dir, me, phase, "note-failed");
+                        snap_log(owner, phase, "note-failed");
                     }
                 }
-                Ok(false) => snap_log(dir, me, phase, "mismatch"),
-                Err(_) => snap_log(dir, me, phase, "unavailable"),
+                Ok(false) => snap_log(owner, phase, "mismatch"),
+                Err(_) => snap_log(owner, phase, "unavailable"),
             },
             MouseSnapRestoreDecision::PreserveDrift => {
                 // Foreign TRUE drift ends this activation without a write;
                 // relinquish so the completed original-TRUE claim never
                 // blocks a later AlreadyOff recapture of FALSE.
                 if snap_note(store, me, None).is_err() {
-                    snap_log(dir, me, phase, "note-failed");
+                    snap_log(owner, phase, "note-failed");
                 } else {
-                    snap_log(dir, me, phase, "preserved-drift");
+                    snap_log(owner, phase, "preserved-drift");
                 }
             }
             MouseSnapRestoreDecision::NoOwnedMutation => {}
             MouseSnapRestoreDecision::UncertainRetain => {
-                snap_log(dir, me, phase, "unavailable");
+                snap_log(owner, phase, "unavailable");
             }
         }
     }
@@ -700,15 +686,23 @@ pub mod sys {
     /// conditionally while tiling holds no geometry. Resume re-drives through
     /// [`snap_drive_disabled`] with a fresh preimage when the setting drifted.
     /// No-ops unless prevention was armed for this run.
-    pub fn snap_suspend(dir: &Path, me: &crate::model::ProcessIdentity, store: &LedgerStore) {
-        snap_drive_restore(dir, me, store, "suspend");
+    pub fn snap_suspend(
+        owner: &crate::owner_log::OwnerLog,
+        me: &crate::model::ProcessIdentity,
+        store: &LedgerStore,
+    ) {
+        snap_drive_restore(owner, me, store, "suspend");
     }
 
     /// Resume entry: fresh preimage capture plus re-disable when the setting
     /// drifted during suspension (or setup degraded earlier). Retries only at
     /// these meaningful transitions, never per tick.
-    pub fn snap_resume(dir: &Path, me: &crate::model::ProcessIdentity, store: &LedgerStore) {
-        snap_drive_disabled(dir, me, store, "resume");
+    pub fn snap_resume(
+        owner: &crate::owner_log::OwnerLog,
+        me: &crate::model::ProcessIdentity,
+        store: &LedgerStore,
+    ) {
+        snap_drive_disabled(owner, me, store, "resume");
     }
 
     /// Bundled owner-run setup so the guarded entry keeps a narrow signature.
@@ -725,7 +719,7 @@ pub mod sys {
     /// when residue was kept (the watcher must stay running in that case so
     /// owner exit still triggers recovery).
     fn teardown_product_claims(
-        dir: &Path,
+        owner: &crate::owner_log::OwnerLog,
         me: &crate::model::ProcessIdentity,
         store: &LedgerStore,
     ) -> bool {
@@ -743,13 +737,11 @@ pub mod sys {
             })
             .collect();
         let uncertain = crate::product_hide::teardown_keep_ledger(&outcomes);
-        let line = serde_json::json!({
+        owner.append_value(&serde_json::json!({
             "event": "product-hide-teardown",
             "outcomes": summary,
             "residue": uncertain,
-        })
-        .to_string();
-        let _ = write_log_for(dir, &me.process_creation, &line, false);
+        }));
         uncertain
     }
 
@@ -757,7 +749,12 @@ pub mod sys {
         dir: &Path,
         me: &crate::model::ProcessIdentity,
         config: GuardConfig,
-        body: impl FnOnce(&Path, &crate::model::ProcessIdentity, &LedgerStore) -> Result<bool>,
+        body: impl FnOnce(
+            &crate::owner_log::OwnerLog,
+            &Path,
+            &crate::model::ProcessIdentity,
+            &LedgerStore,
+        ) -> Result<bool>,
     ) -> Result<String> {
         let GuardConfig {
             seconds,
@@ -786,39 +783,34 @@ pub mod sys {
         } else {
             format!("seconds={seconds}")
         };
-        // Per-run unique log: refuse when the file already exists so one
-        // owner run can never overwrite another. The ledger (committed below)
-        // persists the owner creation, and `cmd_ready` derives the same path.
+        // Open the owner log before the first row: in trace mode the
+        // per-run proof file is created refusing a preexisting path (one
+        // run never overwrites another; `cmd_ready` derives the same
+        // path); routine evidence lands in the shared daemon log. This
+        // also installs the shared panic guard (into the daemon directory
+        // `panic.log`) before worker threads/native startup below.
         let log_file = log_path_for(dir, &me.process_creation);
-        if log_file.exists() {
-            return Err(err("refuse: log preexists, will not overwrite"));
-        }
+        let proof_path = if trace {
+            Some(log_file.as_path())
+        } else {
+            None
+        };
+        let owner_log = crate::owner_log::open_owner_log(trace, proof_path)
+            .map_err(|e| err(format!("error: log open: {e}")))?;
+        let _log_shutdown = OwnerLogShutdownGuard;
         if product {
             // Product log vocabulary: structured JSON, no native ids (no pid,
             // creation, SID, or session). Legacy spike/dev lines stay below.
-            write_log_at(
-                &log_file,
-                "{\"event\":\"run-start\",\"mode\":\"product\"}",
-                true,
-            )?;
+            owner_log.append_line("{\"event\":\"run-start\",\"mode\":\"product\"}");
         } else {
-            write_log_at(&log_file, &format!("run start pid={} {span}", me.pid), true)?;
+            owner_log.append_line(&format!("run start pid={} {span}", me.pid));
         }
         if trace && !product {
-            write_log_at(
-                &log_file,
-                &format!(
-                    "run owner pid={} creation={} sid={} session={}",
-                    me.pid, me.process_creation, me.user_sid, me.session_id
-                ),
-                false,
-            )?;
+            owner_log.append_proof_line(&format!(
+                "run owner pid={} creation={} sid={} session={}",
+                me.pid, me.process_creation, me.user_sid, me.session_id
+            ));
         }
-        // Sanitized panic hook: installed after the owner log exists (the
-        // hook captures the path internally, never logs it) and before
-        // worker threads/native startup below. Restored on normal scope
-        // end when the guard drops; unwind/abort/exit policy unchanged.
-        let _panic_diag = crate::panic_diag::PanicDiagGuard::install(log_file.clone());
         point_current(dir, &me.process_creation)?;
         let record = RecoveryLedger {
             v: LEDGER_SCHEMA_VERSION,
@@ -856,19 +848,15 @@ pub mod sys {
         // Scope-guard/finalizer shape: teardown runs on ordinary errors too.
         // It only restores while the live value is still ours and never
         // overwrites the body's result; uncertain reads retain the ledger.
-        let body_result = body(dir, me, &store);
+        let body_result = body(&owner_log, dir, me, &store);
         // Ordinary callback-return marker: distinguishes a returned `Err`
         // from no return at all (abrupt termination leaves no marker, and
         // the existing `run-end` below is skipped on `Err`). Outcome only,
         // never the error content.
         let callback_outcome = if body_result.is_ok() { "ok" } else { "err" };
-        let _ = write_log_at(
-            &log_file,
-            &format!(
-                "{{\"event\":\"owner-exit\",\"phase\":\"callback-returned\",\"outcome\":\"{callback_outcome}\"}}"
-            ),
-            false,
-        );
+        owner_log.append_line(&format!(
+            "{{\"event\":\"owner-exit\",\"phase\":\"callback-returned\",\"outcome\":\"{callback_outcome}\"}}"
+        ));
         // The request queue never outlives its owner: drop our own pending
         // marker (exact creation match) on every teardown path so stop and
         // restore observe no residue.
@@ -877,7 +865,7 @@ pub mod sys {
         cleanup_own_send_output_request(dir, &me.process_creation);
         cleanup_own_migrate_workspace_request(dir, &me.process_creation);
         if snap_want {
-            snap_drive_restore(dir, me, &store, "teardown");
+            snap_drive_restore(&owner_log, me, &store, "teardown");
         }
         // Restore before stopping the watcher. Leave it available when an
         // exact durable preimage or hide claim could not be recovered.
@@ -886,30 +874,56 @@ pub mod sys {
             let (restored, pending) =
                 crate::tiling_sys::restore_current_preimages(dir, &me.process_creation);
             if restored > 0 || pending {
-                let line = serde_json::json!({
+                owner_log.append_value(&serde_json::json!({
                     "event": "durable-preimage-restore",
                     "phase": "teardown",
                     "outcome": if pending { "pending" } else { "restored" },
                     "count": restored,
-                });
-                let _ = write_log_at(&log_file, &line.to_string(), false);
+                }));
             }
-            keep_recovery = teardown_product_claims(dir, me, &store) || pending;
+            keep_recovery = teardown_product_claims(&owner_log, me, &store) || pending;
         }
         if let Some(mut child) = watcher
             && !keep_recovery
         {
             crate::product_hide::sys::stop_watcher(&mut child, dir, &me.process_creation);
         }
-        let stopped = body_result?;
-        let log_path = log_file.to_string_lossy().into_owned();
+        let stopped = match body_result {
+            Ok(stopped) => stopped,
+            Err(e) => {
+                // Record the body failure on the lane this run selected
+                // before surfacing it: verbatim on the proof lane (trace
+                // mode), outcome-only on the daemon lane (routine mode
+                // never carries error strings or paths).
+                if owner_log.has_proof() {
+                    let msg = e.to_string();
+                    if product {
+                        owner_log.append_proof_json(&serde_json::json!({
+                            "event": "run-error",
+                            "error": msg,
+                        }));
+                    } else {
+                        owner_log.append_proof_line(&format!("run failed: {msg}"));
+                    }
+                } else {
+                    owner_log.append_value(&serde_json::json!({
+                        "event": "run-error",
+                        "outcome": "err",
+                    }));
+                }
+                return Err(e);
+            }
+        };
+        let log_path = owner_log
+            .reported_path()
+            .unwrap_or_else(|| log_file.clone())
+            .to_string_lossy()
+            .into_owned();
         if product {
             let status = if stopped { "stopped" } else { "expired" };
-            write_log_at(
-                &log_file,
-                &format!("{{\"event\":\"run-end\",\"status\":\"{status}\"}}"),
-                false,
-            )?;
+            owner_log.append_line(&format!(
+                "{{\"event\":\"run-end\",\"status\":\"{status}\"}}"
+            ));
             Ok(serde_json::json!({"status": status, "log_path": log_path}).to_string())
         } else {
             let (status, message) = if stopped {
@@ -917,7 +931,7 @@ pub mod sys {
             } else {
                 ("expired", "run deadline expired")
             };
-            write_log_at(&log_file, message, false)?;
+            owner_log.append_line(message);
             Ok(
                 serde_json::json!({"status": status, "owner": me, "log_path": log_path})
                     .to_string(),
@@ -986,9 +1000,15 @@ pub mod sys {
                 }
             }
         }
-        let log_path = log_path_for(&dir, &record.owner.process_creation)
-            .to_string_lossy()
-            .into_owned();
+        // Report the lane this run actually writes: the per-run proof file
+        // in trace mode, otherwise the shared daemon log.
+        let proof_path = log_path_for(&dir, &record.owner.process_creation);
+        let reported = if proof_path.exists() {
+            proof_path
+        } else {
+            crate::owner_log::daemon_log_path().unwrap_or(proof_path)
+        };
+        let log_path = reported.to_string_lossy().into_owned();
         Ok(
             serde_json::json!({"ready": true, "owner": record.owner, "log_path": log_path})
                 .to_string(),

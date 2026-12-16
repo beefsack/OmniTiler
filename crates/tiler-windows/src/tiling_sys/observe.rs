@@ -770,6 +770,26 @@ impl LoopEventSink {
         if ev.event == EVENT_OBJECT_LOCATIONCHANGE {
             return;
         }
+        // Desktop switch (secure desktop, UAC, lock, virtual-desktop
+        // change): a recovery landmark. Latch atomically for the owner
+        // loop (which discards carried edges and rebinds the keyboard
+        // hook through the pump inbox) and queue the usual wake edge so
+        // the turn runs promptly. Handled first and returns: the event
+        // is system-scoped, never a window edge.
+        if let Some(kind) = crate::tray::landmark_kind_for_event(ev.event) {
+            crate::tray_sys::note_landmark(kind);
+            push_hook(HookEvent::Wake(WakeEdge {
+                hwnd: ev.hwnd as isize,
+                cause: HookCause::Other,
+                event: ev.event,
+                id_object: ev.id_object,
+                thread: ev.thread,
+                time: ev.time,
+                queued_mono_ms: super::trace::log_mono_ms(),
+                delivery: DeliverySnapshot::Unknown,
+            }));
+            return;
+        }
         if ev.event == EVENT_SYSTEM_FOREGROUND && note_foreground_delivery(ev.hwnd) {
             // Before queueing: intermediate deliveries (B accepted, then
             // keyboard back to A) advance the raw-input epoch even when a
@@ -2383,6 +2403,23 @@ mod cause_tests {
 mod switch_tests {
     use super::*;
     use crate::ffi::WinEventSink;
+
+    #[test]
+    fn desktop_switch_event_is_a_recovery_landmark() {
+        // The Win32 constant, the pure decode, and the recovery flag
+        // agree: a desktop switch latches full recovery, and no other
+        // system event in this sink decodes as a landmark.
+        assert_eq!(
+            EVENT_SYSTEM_DESKTOPSWITCH,
+            crate::tray::DESKTOP_SWITCH_EVENT
+        );
+        let kind = crate::tray::landmark_kind_for_event(EVENT_SYSTEM_DESKTOPSWITCH)
+            .expect("desktop switch decodes");
+        assert_eq!(kind, crate::tray::LandmarkKind::DesktopSwitch);
+        assert!(kind.needs_recovery());
+        assert!(crate::tray::landmark_kind_for_event(EVENT_SYSTEM_FOREGROUND).is_none());
+        assert!(crate::tray::landmark_kind_for_event(EVENT_SYSTEM_MOVESIZESTART).is_none());
+    }
 
     fn clear_switch() {
         if let Ok(mut queue) = switch_queue().lock() {

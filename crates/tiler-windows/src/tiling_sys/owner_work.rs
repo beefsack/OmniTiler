@@ -23,7 +23,7 @@ use super::trace::log_json_at;
 /// so no borrow is held across the rest of the loop.
 pub(super) struct OwnerWorkGuard<'h> {
     enabled: bool,
-    log_path: Option<std::path::PathBuf>,
+    log_path: Option<crate::owner_log::OwnerLog>,
     seq: u64,
     tick_at_start: u64,
     start: Option<Instant>,
@@ -45,7 +45,7 @@ impl<'h> OwnerWorkGuard<'h> {
     /// `Some` only when tracing: `None` keeps the guard fully inert.
     pub(super) fn begin(
         trace: bool,
-        log_path: &Path,
+        log_path: &crate::owner_log::OwnerLog,
         seq: u64,
         tick: u64,
         health: Option<&'h mut Health>,
@@ -68,7 +68,7 @@ impl<'h> OwnerWorkGuard<'h> {
         }
         Self {
             enabled: false,
-            log_path: Some(log_path.to_path_buf()),
+            log_path: Some(log_path.clone()),
             seq,
             tick_at_start: tick,
             start: Some(Instant::now()),

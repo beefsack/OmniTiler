@@ -38,7 +38,6 @@
 //! paths, or titles); creation failures retry forever on a fixed delay.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -418,7 +417,7 @@ pub fn pager_trace_value(
 /// owner-failed, safe) so OS-observed traffic never waits for the next
 /// safe turn.
 pub fn emit_pager_trace(
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     trace: bool,
     tick: u64,
     request: &str,
@@ -434,7 +433,7 @@ pub fn emit_pager_trace(
         return false;
     }
     PagerOverlays::write_line(
-        Some(log_path.to_owned()).as_ref(),
+        Some(log_path),
         pager_trace_value(
             &events,
             omitted,
@@ -457,7 +456,7 @@ pub struct PagerOverlays {
     frames: HashMap<String, OutputPager>,
     sink: PagerClickSink,
     calibration: PagerCalibrationSink,
-    log_path: Option<PathBuf>,
+    log_path: Option<crate::owner_log::OwnerLog>,
     retry_at: Option<Instant>,
     last_zassert: Option<Instant>,
     last_hash: u64,
@@ -479,7 +478,10 @@ impl PagerOverlays {
     /// PMv2 must precede overlay creation; this ensures it first (the loop
     /// already did, so this is normally a no-op verification). `queue` is
     /// the loop-owned latest-click slot every window overwrites.
-    pub fn new(log_path: Option<PathBuf>, queue: &PendingClick) -> Result<Self, DynError> {
+    pub fn new(
+        log_path: Option<crate::owner_log::OwnerLog>,
+        queue: &PendingClick,
+    ) -> Result<Self, DynError> {
         ensure_pm_v2()?;
         if !crate::ffi::ensure_pager_class() {
             return Err(err("error: pager RegisterClass failed"));
@@ -519,11 +521,12 @@ impl PagerOverlays {
         Self::write_line(self.log_path.as_ref(), value);
     }
 
-    /// Best-effort JSON line append through the bounded run-log sink.
-    /// Ignores all errors; never touches Win32 or channel locks.
-    fn write_line(path: Option<&PathBuf>, value: serde_json::Value) {
-        if let Some(path) = path {
-            let _ = crate::log_sink::append_json(path, &value);
+    /// Best-effort JSON line through the owner log bundle (proof lane in
+    /// trace mode, daemon lane otherwise). Never touches Win32 or
+    /// channel locks.
+    fn write_line(owner: Option<&crate::owner_log::OwnerLog>, value: serde_json::Value) {
+        if let Some(owner) = owner {
+            owner.append_value(&value);
         }
     }
 
@@ -1299,7 +1302,7 @@ mod tests {
             frames: HashMap::new(),
             sink: Arc::new(|_click: PagerClick| {}),
             calibration: Arc::new(|| {}),
-            log_path: Some(log.to_owned()),
+            log_path: Some(crate::owner_log::OwnerLog::proof_at(log)),
             retry_at: None,
             last_zassert: None,
             last_hash: 0,
@@ -1357,8 +1360,19 @@ mod tests {
         let (mut overlays, _dir, log) = native_log_rig();
         let baseline = shown_facts();
         assert!(overlays.emit_facts("shown", baseline));
+        assert!(!overlays.emit_facts("shown", baseline));
+        assert!(!overlays.emit_facts("reasserted", baseline));
+        let changed = NativePagerFacts {
+            visible: 0,
+            above: 0,
+            below: 1,
+            ..baseline
+        };
+        assert!(overlays.emit_facts("reasserted", changed));
+        assert!(overlays.emit_facts("shown", baseline));
+        overlays.log_path.as_ref().expect("proof writer").shutdown();
         let lines = native_log_lines(&log);
-        assert_eq!(lines.len(), 1, "baseline logs: {lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(
             lines[0].contains("\"event\":\"pager-native\""),
             "{}",
@@ -1374,21 +1388,6 @@ mod tests {
             "{}",
             lines[0]
         );
-        // Identical repeat emits nothing.
-        assert!(!overlays.emit_facts("shown", baseline));
-        assert!(!overlays.emit_facts("reasserted", baseline));
-        assert_eq!(native_log_lines(&log).len(), 1);
-        // Changed readback (visibility lost, fell below the taskbar)
-        // re-logs under the recovery stage.
-        let changed = NativePagerFacts {
-            visible: 0,
-            above: 0,
-            below: 1,
-            ..baseline
-        };
-        assert!(overlays.emit_facts("reasserted", changed));
-        let lines = native_log_lines(&log);
-        assert_eq!(lines.len(), 2, "change re-logs: {lines:?}");
         assert!(
             lines[1].contains("\"stage\":\"reasserted\""),
             "{}",
@@ -1396,11 +1395,9 @@ mod tests {
         );
         assert!(lines[1].contains("\"visible\":0"), "{}", lines[1]);
         assert!(lines[1].contains("\"below\":1"), "{}", lines[1]);
-        // Recovery to the baseline logs again.
-        assert!(overlays.emit_facts("shown", baseline));
-        assert_eq!(native_log_lines(&log).len(), 3);
+        assert!(lines[2].contains("\"stage\":\"shown\""), "{}", lines[2]);
         // Privacy on every line: no handles, paths, titles, or content.
-        for line in native_log_lines(&log) {
+        for line in lines {
             assert!(!line.contains("0x"), "{line}");
             assert!(!line.contains('\\'), "{line}");
             assert!(!line.contains("HWND"), "{line}");
@@ -1424,6 +1421,8 @@ mod tests {
             order_unknown: 2,
         };
         assert!(overlays.emit_facts("shown", unknown));
+        assert!(!overlays.emit_facts("shown", unknown));
+        overlays.log_path.as_ref().expect("proof writer").shutdown();
         let lines = native_log_lines(&log);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
@@ -1440,9 +1439,6 @@ mod tests {
         assert!(lines[0].contains("\"above\":0"), "{}", lines[0]);
         assert!(lines[0].contains("\"below\":0"), "{}", lines[0]);
         assert!(!lines[0].contains("0x"), "{}", lines[0]);
-        // Identical unknown repeats stay silent.
-        assert!(!overlays.emit_facts("shown", unknown));
-        assert_eq!(native_log_lines(&log).len(), 1);
     }
 
     #[test]
@@ -1604,7 +1600,9 @@ mod tests {
         push_tiler_hide(hwnd);
         push_pos_changed(hwnd, 0x0040, 0_isize as HWND, 0, 40, 144, 40);
         let (_dir, log) = trace_rig();
-        assert!(emit_pager_trace(&log, true, 9, "req-9", 3, 5, "safe"));
+        let owner = crate::owner_log::OwnerLog::proof_at(&log);
+        assert!(emit_pager_trace(&owner, true, 9, "req-9", 3, 5, "safe"));
+        owner.shutdown();
         let lines = native_log_lines(&log);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("\"event\":\"pager-wnd\""), "{}", lines[0]);
@@ -1613,14 +1611,14 @@ mod tests {
         assert!(lines[0].contains("tiler-hide"), "{}", lines[0]);
         assert!(lines[0].contains(&format!("pw{token}")), "{}", lines[0]);
         // Drained: the next pump is quiet even under trace.
-        assert!(!emit_pager_trace(&log, true, 10, "req-10", 3, 5, "safe"));
+        assert!(!emit_pager_trace(&owner, true, 10, "req-10", 3, 5, "safe"));
         assert_eq!(native_log_lines(&log).len(), 1);
         // Disabled tracing never writes: disable first so the pushes below
         // capture nothing, then prove no row and no pending batch.
         set_enabled(false);
         push_tiler_hide(hwnd);
         push_pos_changed(hwnd, 0x0040, 0_isize as HWND, 0, 40, 144, 40);
-        assert!(!emit_pager_trace(&log, false, 11, "req-11", 3, 5, "safe"));
+        assert!(!emit_pager_trace(&owner, false, 11, "req-11", 3, 5, "safe"));
         assert_eq!(native_log_lines(&log).len(), 1);
         set_enabled(true);
         let (events, omitted) = drain();
@@ -1644,7 +1642,17 @@ mod tests {
             push_show(hwnd, i % 2 == 0, 0);
         }
         let (_dir, log) = trace_rig();
-        assert!(emit_pager_trace(&log, true, 7, "req-s", 1, 2, "suppressed"));
+        let owner = crate::owner_log::OwnerLog::proof_at(&log);
+        assert!(emit_pager_trace(
+            &owner,
+            true,
+            7,
+            "req-s",
+            1,
+            2,
+            "suppressed"
+        ));
+        owner.shutdown();
         let lines = native_log_lines(&log);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(

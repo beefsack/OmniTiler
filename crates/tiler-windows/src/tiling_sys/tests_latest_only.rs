@@ -1061,7 +1061,7 @@ fn suspended_select_reaches_core_without_native_writes() {
     let areas = vec![area()];
     let observed = seed_two_windows(&mut state);
     seed_converged(&mut state, &dir, &store, &areas, &observed);
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     state.trace = true;
     reset_all_apply_counts();
     let cmd_before = state.world.next_command_seq();
@@ -1090,6 +1090,7 @@ fn suspended_select_reaches_core_without_native_writes() {
         1,
         "only the pending latest runs the post-core apply pass"
     );
+    state.log_path.shutdown();
     let text = std::fs::read_to_string(dir.join("owner.log")).expect("owner log");
     let applies: Vec<serde_json::Value> = text
         .lines()

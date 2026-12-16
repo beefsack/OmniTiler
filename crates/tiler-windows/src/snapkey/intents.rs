@@ -335,6 +335,15 @@ pub enum MaskTrigger {
     WorkspaceTiling,
     LaunchBrowser,
     LaunchTerminal,
+    /// A chord relayed to the recorder for an armed capture-pause
+    /// lease instead of dispatched: the `vkE8` mask still fires at
+    /// Win-up (the chord was explicitly consumed, `D4.1`), but no
+    /// tiling action rides the queue. `key` is the physical VK lowered
+    /// to the closed evidence vocabulary at log time (never logged as
+    /// typed content; see `mask_evidence`).
+    Recorded {
+        key: u32,
+    },
 }
 
 /// Pure product chord classifier. Tracks both Win keys plus the Shift family
@@ -469,6 +478,11 @@ pub struct SnapClassify {
     pub(super) mask_pending: bool,
     pub(super) mask_trigger: Option<MaskTrigger>,
     pub(super) hold_masked: bool,
+    /// Recorder-lane hold: a chord was relayed for the armed lease
+    /// during the current Win hold, so the mask trigger is
+    /// `Recorded` (mask fires, no tiling dispatch) instead of the
+    /// consumed chord's own trigger. Cleared with the mask at Win-up.
+    pub(super) mask_recorded: bool,
     pub mask_attempted: u32,
     pub mask_ok: u32,
     pub mask_failed: u32,

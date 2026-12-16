@@ -334,6 +334,71 @@ pub fn fence_test_allocate() -> u64 {
         .wrapping_add(1)
 }
 
+impl InboxItem {
+    /// True for safety controls (Esc clear, landmark discard/recovery):
+    /// never subsumed by a snapshot republish between equal controls.
+    #[must_use]
+    pub const fn is_safety_control(&self) -> bool {
+        matches!(
+            self,
+            Self::ClearEsc | Self::DiscardCarried(_) | Self::RecoverHook(_)
+        )
+    }
+
+    /// Landmark epoch carried by a landmark control (`None` for
+    /// snapshots and Esc clears). The epoch is the tray latch
+    /// generation at intake: a later plain landmark (higher epoch)
+    /// supersedes an earlier recovery (lower epoch) wherever it sits
+    /// in the sender/pump handoff.
+    #[must_use]
+    pub const fn landmark_epoch(&self) -> Option<u32> {
+        match self {
+            Self::DiscardCarried(epoch) | Self::RecoverHook(epoch) => Some(*epoch),
+            _ => None,
+        }
+    }
+}
+
+/// Test-only landmark epoch high-water mark. Production freshness
+/// authority is the packed tray latch itself (single-load snapshot
+/// consulted at the pump claim); there is deliberately NO separate
+/// production plain-epoch gate to interleave with the latch CAS.
+/// Tests allocate synthetic epochs above every real latch generation
+/// recorded through this counter so scripted inbox items order
+/// causally without mutating the production latch.
+#[cfg(test)]
+static LANDMARK_EPOCH_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static LANDMARK_EPOCH_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Serialize tests that mutate the process-global landmark epoch gate
+/// (cargo runs tests in parallel threads of one test binary). Tests
+/// allocate epochs via [`landmark_epoch_test_allocate`] under this guard
+/// and leave the gate at the last allocated plain epoch, which no later
+/// recovery test may target at or below.
+#[cfg(test)]
+pub fn landmark_epoch_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    // Poison-tolerant like the sibling test locks: a failed assert in
+    // one epoch test must not cascade-fail every later epoch test.
+    LANDMARK_EPOCH_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Allocate a fresh test landmark epoch above every epoch recorded so
+/// far. Call only while holding [`landmark_epoch_test_serial`]; also
+/// raises the high-water mark so later allocations stay above it.
+#[cfg(test)]
+pub fn landmark_epoch_test_allocate() -> u32 {
+    let next = LANDMARK_EPOCH_HIGH_WATER
+        .load(Ordering::SeqCst)
+        .saturating_add(1)
+        .min(u32::MAX as u64);
+    LANDMARK_EPOCH_HIGH_WATER.store(next, Ordering::SeqCst);
+    next as u32
+}
+
 /// One ordered owner -> input payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboxItem {
@@ -341,6 +406,21 @@ pub enum InboxItem {
     Snapshot(SharedSnapshot),
     /// Drop a stale unlatched Esc edge (suspend/teardown only).
     ClearEsc,
+    /// Discard every carried input edge across a power/session/desktop
+    /// landmark (suspend/lock/disconnect; also precedes `RecoverHook`):
+    /// classifier hold state, queued snap batches, and the pump Esc
+    /// edge drop on the pump thread. Unsafe carried edges never replay
+    /// across the discontinuity. Carries the tray latch generation
+    /// (epoch) at intake so a later plain landmark supersedes any
+    /// earlier recovery wherever it sits in the handoff.
+    DiscardCarried(u32),
+    /// Full landmark recovery (genuine resume/unlock/connect/desktop
+    /// transition): discard carried state, then rebind
+    /// `WH_KEYBOARD_LL` on the pump thread and reapply the retained
+    /// snapshot. Subsumes `DiscardCarried` in the sender slot only at
+    /// the same or a newer epoch; a plain landmark at a newer epoch
+    /// supersedes it. Carries the intake epoch.
+    RecoverHook(u32),
 }
 
 /// Bounded FIFO for [`InboxItem`]. Lossless: [`Inbox::push`] returns a
@@ -434,7 +514,7 @@ impl Inbox {
     #[must_use]
     pub fn has_safety(&self) -> bool {
         match self.inner.try_lock() {
-            Ok(guard) => guard.iter().any(|item| matches!(item, InboxItem::ClearEsc)),
+            Ok(guard) => guard.iter().any(|item| item.is_safety_control()),
             Err(_) => true,
         }
     }
@@ -922,6 +1002,12 @@ mod tests {
                     self.snap_origins = snap.snap_origins.clone();
                 }
                 InboxItem::ClearEsc => {}
+                // Landmark controls discard classifier state (the
+                // miniature has no hook handle to rebind).
+                InboxItem::DiscardCarried(_) | InboxItem::RecoverHook(_) => {
+                    self.machine.discard_carried();
+                    self.snap_origins.clear();
+                }
             }
         }
     }

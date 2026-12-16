@@ -108,15 +108,21 @@ pub use hooks::{
 };
 pub use icons::{AppIcon, IconPixels, class_icon, exe_icon, message_icon, render_icon};
 pub use input::{
-    KeyPairSend, async_key_down, cursor_pos, pack_mouse_lparam, send_key_pair, set_cursor_pos,
-    tick_count,
+    KeyPairSend, async_key_down, cursor_pos, ensure_recorder_wake, foreground_layout,
+    pack_mouse_lparam, recorder_wake_handle, send_key_pair, set_cursor_pos, signal_recorder_wake,
+    tick_count, translate_key_base_char, wait_recorder_wake,
+};
+#[cfg(test)]
+pub use input::{
+    test_clear_input_fakes, test_set_async_levels, test_set_foreground_layout, test_set_translate,
+    test_translate_args,
 };
 #[cfg(test)]
 pub use llhook::drive_snapkey;
 pub use llhook::{
-    HookVerdict, KeyEvent, SnapKeyHook, callback_duration_summary, clear_snapkey_sink,
-    install_snapkey_hook, reset_keyless_timing, set_keyless_timing_enabled, set_snapkey_sink,
-    uninstall_snapkey_hook,
+    HookVerdict, KeyEvent, RebindOutcome, SnapKeyHook, callback_duration_summary,
+    clear_snapkey_sink, install_snapkey_hook, rebind_snapkey_hook, reset_keyless_timing,
+    set_keyless_timing_enabled, set_snapkey_sink, uninstall_snapkey_hook,
 };
 pub use overlay::{
     OverlayClass, create_overlay_window, destroy_overlay, hide_overlay, overlay_alive, place_above,

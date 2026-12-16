@@ -1935,7 +1935,7 @@ fn nofocus_seeded(name: &str, source_windows: usize, with_target: bool) -> NoFoc
     clear_pending_seams();
     let dir = nofocus_log_dir(name);
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = nofocus_me();
     let (areas, fulls) = nofocus_areas();
     state.ensure_device("DEV1");
@@ -2098,7 +2098,7 @@ fn no_focus_keyboard_route_without_origin_reaches_core() {
     clear_pending_seams();
     let dir = nofocus_log_dir("nofocus-route");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = nofocus_me();
     let areas = vec![area()];
     let fulls: Vec<Rect> = areas.iter().map(|a| a.full).collect();
@@ -2152,6 +2152,7 @@ fn no_focus_keyboard_route_without_origin_reaches_core() {
     );
     assert_eq!(state.tick, 1, "production dispatch advances one tick");
     assert!(state.snap_advance.is_none());
+    state.log_path.shutdown();
     let text = std::fs::read_to_string(dir.join("owner.log")).expect("owner log");
     let lines: Vec<serde_json::Value> = text
         .lines()
@@ -2193,7 +2194,7 @@ fn no_focus_keyboard_route_reaches_core_under_suspend_and_elevation() {
         clear_pending_seams();
         let dir = nofocus_log_dir(name);
         let mut state = test_state();
-        state.log_path = dir.join("owner.log");
+        state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
         let me = nofocus_me();
         let areas = vec![area()];
         let fulls: Vec<Rect> = areas.iter().map(|a| a.full).collect();
@@ -2249,6 +2250,7 @@ fn no_focus_keyboard_route_reaches_core_under_suspend_and_elevation() {
             1,
             "explicit no-focus command must reach the core under suspend/elevation"
         );
+        state.log_path.shutdown();
         let text = std::fs::read_to_string(dir.join("owner.log")).expect("owner log");
         let lines: Vec<serde_json::Value> = text
             .lines()

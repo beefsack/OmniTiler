@@ -37,6 +37,95 @@ fn fake_backend_scripts_install_outcomes() {
 }
 
 #[test]
+fn sender_plain_landmark_supersedes_stale_recovery_in_pending() {
+    // Causal freshness at the sender: a recovery staged in pending,
+    // superseded by a plain suspend/lock at a newer epoch, is pruned
+    // before it can ever expand into the inbox; only the plain
+    // discard survives. Serial guard: the landmark epoch gate is
+    // process-global.
+    let _epoch_guard = crate::input_handoff::landmark_epoch_test_serial();
+    let stale = crate::input_handoff::landmark_epoch_test_allocate();
+    let plain = crate::input_handoff::landmark_epoch_test_allocate();
+    assert!(plain > stale);
+    let inbox = Arc::new(Inbox::new());
+    let mut sender = InboxSender::new(Arc::clone(&inbox));
+    // Fill the inbox so the recovery buffers in pending; the first
+    // overflow closes admission, so the plain successor slots (after
+    // pruning the pending recovery) rather than queueing behind it.
+    for _ in 0..crate::input_handoff::INBOX_CAP {
+        sender.offer(InboxItem::ClearEsc).expect("fits");
+    }
+    sender
+        .offer(InboxItem::RecoverHook(stale))
+        .expect("buffered");
+    assert_eq!(sender.pending_len(), 1);
+    assert!(sender.admission_closed);
+    // Newer plain landmark: the stale recovery prunes out of pending
+    // and the discard takes the slot (pending empties, one slotted).
+    sender
+        .offer(InboxItem::DiscardCarried(plain))
+        .expect("absorbed");
+    assert_eq!(sender.pending_len(), 0, "stale recovery pruned");
+    assert_eq!(sender.safety_len(), 1, "plain discard slotted");
+    // Owner drains the full inbox first (pump turn), then flush expands.
+    assert_eq!(inbox.drain().len(), crate::input_handoff::INBOX_CAP);
+    assert_eq!(sender.flush(), 0);
+    let drained = inbox.drain();
+    assert!(
+        drained.contains(&InboxItem::DiscardCarried(plain)),
+        "plain discard survives: {drained:?}"
+    );
+    assert!(
+        !drained.contains(&InboxItem::RecoverHook(stale)),
+        "stale recovery never expands: {drained:?}"
+    );
+}
+
+#[test]
+fn sender_slotted_recovery_superseded_by_newer_discard() {
+    // While stalled (admission closed), a slotted recovery at epoch N
+    // superseded by a plain discard at epoch N+1 expands as the plain
+    // discard only. Serial guard: the landmark epoch gate.
+    let _epoch_guard = crate::input_handoff::landmark_epoch_test_serial();
+    let stale = crate::input_handoff::landmark_epoch_test_allocate();
+    let plain = crate::input_handoff::landmark_epoch_test_allocate();
+    let inbox = Arc::new(Inbox::new());
+    let mut sender = InboxSender::new(Arc::clone(&inbox));
+    // Stall the transport: fill the inbox, overflow once to buffer and
+    // close admission. (Duplicate clears may collapse pending to one;
+    // the stall state is what matters, not the exact pending count.)
+    for _ in 0..crate::input_handoff::INBOX_CAP {
+        sender.offer(InboxItem::ClearEsc).expect("fits");
+    }
+    sender.offer(InboxItem::ClearEsc).expect("buffered");
+    assert!(sender.admission_closed, "transport stalled");
+    sender
+        .offer(InboxItem::RecoverHook(stale))
+        .expect("slotted");
+    assert_eq!(sender.safety_len(), 1);
+    sender
+        .offer(InboxItem::DiscardCarried(plain))
+        .expect("supersedes");
+    assert_eq!(sender.safety_len(), 1, "one landmark obligation");
+    // Pump turn drains the inbox; flush retries pending clears first
+    // (preserved FIFO), then expands the superseding discard — never
+    // the stale recovery.
+    assert_eq!(inbox.drain().len(), crate::input_handoff::INBOX_CAP);
+    assert_eq!(sender.flush(), 0);
+    let drained = inbox.drain();
+    assert!(!drained.is_empty(), "expanded work present: {drained:?}");
+    assert_eq!(
+        drained.last(),
+        Some(&InboxItem::DiscardCarried(plain)),
+        "plain discard expands last: {drained:?}"
+    );
+    assert!(
+        !drained.contains(&InboxItem::RecoverHook(stale)),
+        "stale recovery never expands: {drained:?}"
+    );
+}
+
+#[test]
 fn sender_fault_closes_admission_and_retries_in_order() {
     let inbox = Arc::new(Inbox::new());
     let mut sender = InboxSender::new(Arc::clone(&inbox));

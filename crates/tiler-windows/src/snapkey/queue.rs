@@ -350,6 +350,23 @@ impl SnapQueue {
         self.inner.pop_front()
     }
 
+    /// Drop the newest record when it is a tiling intent (any kind
+    /// except `Mask`): the recorder lane relays a consumed chord
+    /// instead of dispatching it, so the intent `classify_and_queue`
+    /// just pushed in this same callback borrow is removed before the
+    /// owner ever sees it. Mask records are never dropped here (the
+    /// `vkE8` obligation survives recording, `D4.1`). Returns whether
+    /// an intent was dropped. Synchronous same-borrow use only.
+    pub fn pop_back_intent(&mut self) -> bool {
+        match self.inner.back() {
+            Some(QueuedSnapEvent::Mask(_)) | None => false,
+            Some(_) => {
+                self.inner.pop_back();
+                true
+            }
+        }
+    }
+
     /// Newest record, for stamping a mask result right after its send. Safe
     /// because reserve, send, and stamp run synchronously on the hook thread
     /// with no drain interleaving; reentrant injected events never touch the

@@ -57,7 +57,7 @@ pub(super) fn dispatch_maximize_intent(
     fulls: &[Rect],
     areas: &[MonitorArea],
     intent: QueuedMaximizeIntent,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) {
     // Win+M toggle (KDE Meta+M parity): key-ups close the pair
     // and passed chords never dispatch, trace-only like the
@@ -299,7 +299,7 @@ pub(super) fn dispatch_fullscreen_intent(
     fulls: &[Rect],
     areas: &[MonitorArea],
     intent: QueuedFullscreenIntent,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) {
     // Win+F11 toggle (KDE Meta+F11 parity): key-ups close the pair
     // and passed chords never dispatch, trace-only like the

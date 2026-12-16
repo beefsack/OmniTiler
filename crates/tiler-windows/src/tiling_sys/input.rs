@@ -42,7 +42,7 @@ pub(super) struct InputBridge {
 
 /// Log sender fault/dedupe transitions with pending counts (once per
 /// transition, never per-tick noise).
-pub(super) fn log_input_faults(bridge: &mut InputBridge, log_path: &std::path::Path) {
+pub(super) fn log_input_faults(bridge: &mut InputBridge, log_path: &crate::owner_log::OwnerLog) {
     if bridge.sender.faults != bridge.last_faults {
         bridge.last_faults = bridge.sender.faults;
         log_json_at(
@@ -80,6 +80,12 @@ pub(super) fn offer_input_control(state: &mut TileLoop, item: InboxItem) -> bool
         // Proof/legacy paths: same-thread hooks, direct sys call.
         match item {
             InboxItem::ClearEsc => crate::snapkey::sys::clear_esc_edge(),
+            // Legacy same-thread path owns no pump-owned hook handle to
+            // rebind; discarding classifier state is the safe minimum
+            // and the product bridge path performs the full rebind.
+            InboxItem::DiscardCarried(_) | InboxItem::RecoverHook(_) => {
+                let _ = crate::snapkey::sys::discard_carried_state();
+            }
             InboxItem::Snapshot(_) => {}
         }
         return true;

@@ -618,6 +618,9 @@ pub(super) fn suspend_limited(
 /// entry keeps a narrow signature as keyboard policy joins the run.
 /// `mouse_snap` arms session-only `SPI_SETWINARRANGING FALSE` prevention.
 pub(super) struct TileRun {
+    /// Shared run log bundle opened by the guarded run (proof lane in
+    /// trace mode, daemon lane otherwise).
+    pub(super) log_path: crate::owner_log::OwnerLog,
     pub(super) seconds: Option<u64>,
     pub(super) trace: bool,
     pub(super) keyboard: KeyboardConfig,
@@ -675,7 +678,7 @@ pub(super) struct TileRun {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_live_settings(
     state: &mut TileLoop,
-    dir: &Path,
+    _dir: &Path,
     me: &ProcessIdentity,
     store: &LedgerStore,
     snap_want: &mut bool,
@@ -797,10 +800,10 @@ pub(super) fn apply_live_settings(
         // resume transition drives the effect.
         if want_snap {
             if !state.suspended {
-                snap_resume(dir, me, store);
+                snap_resume(&state.log_path, me, store);
             }
         } else if !state.suspended {
-            snap_suspend(dir, me, store);
+            snap_suspend(&state.log_path, me, store);
         }
         *snap_want = want_snap;
         lanes.push(if state.suspended {

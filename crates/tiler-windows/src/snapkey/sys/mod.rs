@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use super::{
     CallbackDiag, CallbackDiagBuf, CallbackDurationSummary, CallbackReason, CallbackSource,
-    ChordBindings, KeyboardConfig, QueuedMask, QueuedSnapEvent, SnapClassify, SnapOrigin,
-    SnapQueue,
+    ChordBindings, KeyboardConfig, QueuedMask, QueuedSnapEvent, RawRecordedKey, RecordLane,
+    RecordLaneDecision, RecordLaneEvent, SnapClassify, SnapOrigin, SnapQueue,
 };
 use crate::input_handoff::{SharedSnapshot, global_esc_clock, keyboard_fresh_gate};
 use std::cell::RefCell;
@@ -48,6 +48,16 @@ struct SnapHookState {
     /// `esc_edge`. Never reset by take/clear so START snapshots stay
     /// ordered across pumps.
     esc_seq: u64,
+    /// Recorder lane for the fail-open capture-pause lease: pure
+    /// hold/decision state for relayed chords. The lease scalars live
+    /// in the process-global [`super::recorder_lease`] (atomics, read
+    /// lock-free); this lane only tracks which physical holds were
+    /// relayed (and under which generation). Holds are deliberately
+    /// NOT cleared when the lease generation changes or the
+    /// foreground moves: a consumed hold's paired repeat/up must
+    /// close swallowed (never dispatch as tiling later), so only the
+    /// matching key-up (or hook teardown) clears a hold.
+    record_lane: RecordLane,
 }
 
 thread_local! {
@@ -211,6 +221,47 @@ pub fn apply_snapshot(snap: &SharedSnapshot, policy_changed: bool) -> usize {
 /// installed.
 pub fn esc_seq() -> u64 {
     SNAP.with(|s| s.borrow().as_ref().map(|st| st.esc_seq).unwrap_or(0))
+}
+
+// Test-only fake foreground pid at the native edge, so real-trampoline
+// recorder tests never depend on the developer's desktop focus.
+// Production reads the OS foreground window below.
+#[cfg(test)]
+thread_local! {
+    static TEST_FOREGROUND_PID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn test_set_foreground_pid(pid: u32) {
+    TEST_FOREGROUND_PID.with(|f| f.set(Some(pid)));
+}
+
+#[cfg(test)]
+fn test_clear_foreground_pid() {
+    TEST_FOREGROUND_PID.with(|f| f.set(None));
+}
+
+/// Foreground pid for the recorder lane check: one
+/// `GetForegroundWindow` + `GetWindowThreadProcessId` in production,
+/// the thread-local fake in tests (native edge only — the fake never
+/// touches classifier or queue state).
+fn foreground_pid() -> u32 {
+    #[cfg(test)]
+    if let Some(pid) = TEST_FOREGROUND_PID.with(|f| f.get()) {
+        return pid;
+    }
+    crate::ffi::window_pid(crate::ffi::foreground_window())
+}
+
+/// Whether capture currently applies to this event: a live lease
+/// whose verified client pid owns the foreground window. One snapshot
+/// plus one fg read; false means the recorder lane stays out of the
+/// event entirely (ordinary classifier behavior untouched).
+fn capture_applies(lease_snap: &super::CaptureLeaseSnapshot, now_ms: u64) -> bool {
+    lease_snap.live_at(now_ms)
+        && lease_snap.client_pid != 0
+        && foreground_pid() == lease_snap.client_pid
 }
 
 /// Bind the chord-time origin: the managed identity under the foreground
@@ -432,10 +483,91 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
         // holds keep their down-time op via stored origin).
         //
         // The guard and the classification share one borrow.
+        // Without a lease the recorder adds just one atomic probe, no
+        // clock or foreground lookup. Held pairs still close below.
+        let lease = super::recorder_lease();
+        let lease_snap = lease.callback_snapshot();
+        let now_ms = if lease_snap.lease_id == 0 {
+            0
+        } else {
+            super::recorder_now_ms()
+        };
+        let capture = capture_applies(&lease_snap, now_ms);
+        let refusal = if capture && !is_up {
+            SNAP.with(|s| {
+                let borrow = s.borrow();
+                let st = borrow.as_ref()?;
+                if st.record_lane.is_held(vk) {
+                    return None;
+                }
+                let (ctrl, alt, shift) = st.machine.tracked_modifiers();
+                RecordLane::refusal_pattern(&RecordLaneEvent {
+                    vk,
+                    is_up: false,
+                    win: st.machine.win_held(),
+                    ctrl,
+                    alt,
+                    shift,
+                    classifier_consumed: false,
+                    generation: lease_snap.generation,
+                })
+            })
+        } else {
+            None
+        };
+        if let Some(_reason) = refusal {
+            // Secure gate / lock chord while capture applies: fail
+            // open WITHOUT classification, so the classifier never
+            // consumes or masks these chords while capture applies
+            // and the OS path stays authoritative. Fresh downs only
+            // (held pairs and ups already returned above).
+            if diag_on {
+                SNAP.with(|s| {
+                    let mut borrow = s.borrow_mut();
+                    let Some(st) = borrow.as_mut() else { return };
+                    if !st.cb_diag_enabled {
+                        return;
+                    }
+                    let win_b = st.machine.win_held();
+                    let armed_b = st.machine.key_is_down(vk);
+                    if !super::callback_diag_allows(vk, win_b, armed_b) {
+                        st.cb_diag.note_filtered();
+                        return;
+                    }
+                    let (ctrl_b, alt_b, shift_b) = st.machine.tracked_modifiers();
+                    let reason = match refusal {
+                        Some(RecordLaneDecision::SecureGate) => CallbackReason::RecordSecureGate,
+                        Some(RecordLaneDecision::LockChord) => CallbackReason::RecordLockChord,
+                        _ => CallbackReason::RecordLockChord,
+                    };
+                    st.cb_diag.push(CallbackDiag {
+                        vk,
+                        scan,
+                        is_up: false,
+                        source: CallbackSource::Physical,
+                        reason,
+                        win_before: win_b,
+                        win_after: st.machine.win_held(),
+                        shift: shift_b,
+                        ctrl: ctrl_b,
+                        alt: alt_b,
+                        guard_disagree: false,
+                        win_untracked: super::callback_win_untracked(vk, win_b),
+                        consumed: false,
+                        duration_us: elapsed_us(&started),
+                    });
+                });
+            }
+            return HookVerdict::Pass;
+        }
+        let mut relayed = false;
+        let mut drop_this_intent = false;
         let consume = SNAP.with(|s| {
             let mut s = s.borrow_mut();
             let st = s.as_mut()?;
-            if !is_up && super::is_chord_vk(vk) {
+            let recorder_candidate =
+                capture && (super::is_chord_vk(vk) || st.machine.is_owned_physical(vk));
+            if !is_up && (super::is_chord_vk(vk) || recorder_candidate) {
                 let (ctrl, alt, shift) = st.machine.tracked_modifiers();
                 let async_down = |key: i32| crate::ffi::async_key_down(key as u32);
                 let async_ctrl = async_down(VK_CONTROL as i32);
@@ -500,8 +632,11 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             let gate = keyboard_fresh_gate(st.active);
             let fg = callback_origin(st);
             let tick = Instant::now();
-            // Injected events returned early above and never touch the
-            // queue; only physical events classify here.
+            // A consumed verdict can leave the queue unchanged (e.g.
+            // saturation). The recorder may remove only this event.
+            let lane_held_before = st.record_lane.is_held(vk);
+            let lane_applies = lane_held_before || capture;
+            let queued_before = lane_applies.then(|| st.queue.len());
             let out = super::classify_and_queue(
                 &mut st.machine,
                 &mut st.queue,
@@ -512,6 +647,92 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 tick,
                 gate,
             );
+            // Recorder lane (same borrow, after classification so the
+            // classifier's consumed verdict is authoritative, interim
+            // D4.1): only a `Some(true)` consumed verdict may relay.
+            // Two shapes run here: (a) a held pair this event just
+            // classified consumed — paired suppression follows the
+            // actual down verdict across lease-generation and
+            // foreground changes, so the lane decides on the held
+            // event regardless of current liveness/focus; (b) a fresh
+            // consumed down while capture applies (live lease +
+            // verified foreground). An unconsumed event carrying a
+            // held lane is a classifier state surprise (the hold's
+            // pin was lost): the lane pair still closes swallowed
+            // at its up without dispatching — the queued intent, if
+            // any, is dropped by the length-checked pop below and
+            // never reaches the owner. A *fresh* unconsumed chord
+            // never opens a hold and keeps the classifier verdict
+            // untouched (native + manual-entry fallback: nothing is
+            // consumed for recording).
+            let lane_out = if let Some(queued_before) = queued_before {
+                let queued_here = st.queue.len() > queued_before;
+                let (lc, la, _) = st.machine.tracked_modifiers();
+                let decision = st.record_lane.decide(
+                    RecordLaneEvent {
+                        vk,
+                        is_up,
+                        win: win_b,
+                        ctrl: lc,
+                        alt: la,
+                        shift: st.machine.tracked_modifiers().2,
+                        classifier_consumed: out == Some(true),
+                        generation: lease_snap.generation,
+                    },
+                    lease_snap.live_at(now_ms),
+                    capture,
+                );
+                match decision {
+                    RecordLaneDecision::Relayed => {
+                        drop_this_intent = queued_here && st.queue.pop_back_intent();
+                        let layout = crate::ffi::foreground_layout();
+                        relayed = lease.push_from_callback(
+                            RawRecordedKey {
+                                scan_code: scan,
+                                vk_code: vk,
+                                extended: flags & LLKHF_EXTENDED != 0,
+                                modifiers_super: win_b,
+                                modifiers_ctrl: lc,
+                                modifiers_alt: la,
+                                modifiers_shift: st.machine.tracked_modifiers().2,
+                                layout,
+                            },
+                            lease_snap.generation,
+                        );
+                        if relayed {
+                            // Only an in-slot down claims the recorded
+                            // mask trigger (E8 still fires, D4.1);
+                            // occupied-suppressed downs keep the
+                            // classifier's own trigger/repeat semantics
+                            // and never name a recording.
+                            st.machine.claim_recorded_mask(vk);
+                        } else {
+                            st.record_lane.mark_held_not_in_slot(vk);
+                        }
+                        Some(decision)
+                    }
+                    RecordLaneDecision::SwallowedPair => {
+                        drop_this_intent = queued_here && st.queue.pop_back_intent();
+                        if st.record_lane.held_in_slot(vk) && st.machine.win_held() {
+                            // Repeat of an in-slot hold re-affirms the
+                            // recorded mask (the classifier's consumed
+                            // repeat just overwrote the trigger with
+                            // its tiling shape; under capture the
+                            // recorded form owns the mask).
+                            st.machine.claim_recorded_mask(vk);
+                        }
+                        Some(decision)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let out = match lane_out {
+                Some(RecordLaneDecision::Relayed) => Some(true),
+                Some(RecordLaneDecision::SwallowedPair) => Some(true),
+                _ => out,
+            };
             // Trace-only callback summary for the closed vocabulary.
             // Ordinary keys skip without a record; chord keys without
             // Win/armed count filtered (Win-not-tracked ambiguity volume
@@ -529,12 +750,15 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                     st.cb_diag.note_filtered();
                 } else {
                     let (_, _, shift_a) = st.machine.tracked_modifiers();
-                    let reason = if out.is_none() {
-                        CallbackReason::Unclassified
-                    } else if out == Some(true) {
-                        CallbackReason::Consumed
-                    } else {
-                        CallbackReason::Passed
+                    let reason = match lane_out {
+                        Some(RecordLaneDecision::Relayed) if !relayed => {
+                            CallbackReason::RecordSuppressedOccupied
+                        }
+                        Some(RecordLaneDecision::Relayed) => CallbackReason::RecordRelayed,
+                        Some(RecordLaneDecision::SwallowedPair) => CallbackReason::RecordSwallowed,
+                        _ if out.is_none() => CallbackReason::Unclassified,
+                        _ if out == Some(true) => CallbackReason::Consumed,
+                        _ => CallbackReason::Passed,
                     };
                     let elapsed = elapsed_us(&started);
                     st.cb_diag.push(CallbackDiag {
@@ -557,6 +781,12 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             }
             out
         });
+        // Delivery wake rides outside the SNAP borrow (one `SetEvent`,
+        // no allocation, no wait): the owner blocks on it instead of
+        // polling for the deposited slot key.
+        if relayed {
+            crate::ffi::signal_recorder_wake();
+        }
         if consume == Some(true) {
             return HookVerdict::Consume;
         }
@@ -633,6 +863,12 @@ pub fn mask_evidence(mask: &QueuedMask) -> serde_json::Value {
         super::MaskTrigger::LaunchTerminal => serde_json::json!({
             "trigger_op": "launch-terminal",
         }),
+        super::MaskTrigger::Recorded { .. } => serde_json::json!({
+            // The recorded key's identity never enters the log: the
+            // recorder lane is named, its key is not (D4.1 closed
+            // vocabulary; key values live only in the lease delivery).
+            "trigger_op": "recorded-chord",
+        }),
     };
     value["inserted"] = serde_json::Value::from(mask.inserted);
     value["release_sent"] = serde_json::Value::from(mask.release_sent);
@@ -644,6 +880,9 @@ pub fn mask_evidence(mask: &QueuedMask) -> serde_json::Value {
 /// messages so the callback runs. Fails closed: install failure is an
 /// error, never a silent run without the visible takeover.
 pub fn install(config: KeyboardConfig) -> std::result::Result<crate::ffi::SnapKeyHook, String> {
+    // Create the recorder wake event here (owner thread) so the hook
+    // callback only ever signals it — never allocates.
+    crate::ffi::ensure_recorder_wake();
     SNAP.with(|s| {
         *s.borrow_mut() = Some(SnapHookState {
             machine: SnapClassify::new(config),
@@ -656,6 +895,7 @@ pub fn install(config: KeyboardConfig) -> std::result::Result<crate::ffi::SnapKe
             mask_send_max_us: 0,
             esc_edge: false,
             esc_seq: 0,
+            record_lane: RecordLane::new(),
         });
     });
     crate::ffi::reset_keyless_timing();
@@ -763,6 +1003,56 @@ pub fn uninstall(hook: &mut crate::ffi::SnapKeyHook) -> bool {
     true
 }
 
+/// Discard every carried edge across a landmark discontinuity (power
+/// suspend/resume, session lock/unlock/connect/disconnect, desktop
+/// switch): the classifier forgets all modifier levels, hold slots,
+/// pins, and the mask obligation; cached origins clear; the pump Esc
+/// edge drops (with `esc_seq` kept monotonic so START snapshots stay
+/// ordered); and the queued snap batch drains stale. Configuration,
+/// bindings, counters, and the keyless histogram survive — a following
+/// rebind republishes the retained snapshot over this same state, and
+/// no `reset_keyless_timing` runs here. Returns the drained stale
+/// count. Zero when no hook state lives on this thread (hookless runs
+/// nothing to discard).
+pub fn discard_carried_state() -> usize {
+    // The policy sink stays registered: a plain discard (suspend/lock/
+    // disconnect) keeps the live hook classifying from the clean slate,
+    // and a rebind re-registers it after the fresh install below.
+    SNAP.with(|s| {
+        let mut borrow = s.borrow_mut();
+        let Some(st) = borrow.as_mut() else {
+            return 0;
+        };
+        st.machine.discard_carried();
+        st.record_lane.clear();
+        st.origins.clear();
+        st.active = false;
+        st.esc_edge = false;
+        st.queue.drain_stale()
+    })
+}
+
+/// Landmark recovery rebind on the pump thread: discard carried state,
+/// then unhook-plus-install the carried handle through the same
+/// trampoline, then restore the policy sink. Deliberately NOT
+/// [`uninstall`] plus [`install`]: those reset the classifier, queue,
+/// config, counters, and the keyless histogram, which landmark
+/// recovery must preserve (only the OS hook handle is stale). The
+/// [`crate::ffi::RebindOutcome`] passes through: `Absent` (silent
+/// eviction or failed reinstall) drops the handle into the pump's
+/// install-retry path; `Retained` (real unhook failure) keeps the
+/// possibly-live handle for a rebind retry — never a duplicate
+/// install. Returns whether the hook is live again with discarded
+/// state.
+pub fn rebind_hook(hook: &mut crate::ffi::SnapKeyHook) -> crate::ffi::RebindOutcome {
+    discard_carried_state();
+    let outcome = crate::ffi::rebind_snapkey_hook(hook);
+    if outcome == crate::ffi::RebindOutcome::Live {
+        crate::ffi::set_snapkey_sink(handle_key_event);
+    }
+    outcome
+}
+
 /// Test-only mask-obligation probe (no hooks, no native calls): true
 /// while a consumed chord still owes the Win-up E8
 /// pair. Driven directly in callback tests that must not perform a real
@@ -802,6 +1092,111 @@ pub fn take_pump_esc_edge() -> bool {
         std::mem::replace(&mut st.esc_edge, false)
     })
 }
+/// Owner take for relayed recording keys: claims the single
+/// outstanding raw key under its deposit-time lease generation.
+/// While the returned claim is alive the slot stays occupied, so a
+/// blocked pipe write can never accumulate a second pending chord
+/// behind it (further deposits refuse to manual entry). The owner
+/// translates off-hook, validates with [`delivery_still_valid`]
+/// and again immediately before the send, then retires the claim
+/// via [`finish_recorded_claim`] (dropping it discards the key the
+/// same way). `None` when the slot is empty, mid-deposit, already
+/// claimed, or retiring. No allocation. The lease slot is
+/// process-global, so the take works from any thread regardless of
+/// which thread installed the hook. Connection Arc identity stays
+/// the glue's responsibility.
+pub fn take_recorded_key() -> Option<super::CaptureClaim<'static>> {
+    super::recorder_lease().take_for_delivery()
+}
+
+/// Retire a delivery claim without waiting: frees the claimed slot
+/// for the next chord and signals the recorder wake event so any
+/// thread blocked in [`wait_for_recorded_key`] re-peeks promptly
+/// (an empty slot simply re-waits on its remaining budget). The
+/// delivery glue calls this after the pipe send (or discard),
+/// instead of merely dropping the claim.
+pub fn finish_recorded_claim(claim: super::CaptureClaim<'_>) {
+    drop(claim);
+    crate::ffi::signal_recorder_wake();
+}
+
+/// Whether a key taken under `generation` may still be sent on the
+/// wire right now: the generation is still current (no
+/// release/re-arm raced the take), its lease is still live, and the
+/// foreground window still belongs to that lease's verified client
+/// pid. The owner calls this after off-hook layout translation and
+/// again immediately before the pipe send — a focus switch or lease
+/// end in between fails the check and the key is discarded, never
+/// sent. One snapshot plus one foreground read; no allocation.
+pub fn delivery_still_valid(generation: u64) -> bool {
+    let snap = super::recorder_lease().snapshot();
+    snap.generation == generation
+        && snap.live_at(super::recorder_now_ms())
+        && foreground_pid() == snap.client_pid
+}
+
+/// Block for the next deposited recording key up to `timeout_ms`
+/// (wake-event wait, no polling): returns the taken key with its
+/// generation when one lands in time, `None` on timeout or when the
+/// wake event is unavailable. A take racing the deposit retries the
+/// wait (the deposit's signal may have been consumed by the peek);
+/// a key already outstanding returns at once. Timeout `0` is a
+/// non-blocking probe. The caller still validates the generation
+/// with [`delivery_still_valid`] before sending.
+pub fn wait_for_recorded_key(timeout_ms: u32) -> Option<super::CaptureClaim<'static>> {
+    if let Some(taken) = take_recorded_key() {
+        return Some(taken);
+    }
+    if timeout_ms == 0 {
+        return crate::ffi::wait_recorder_wake(0)
+            .then(take_recorded_key)
+            .flatten();
+    }
+    let started = std::time::Instant::now();
+    loop {
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let remaining = timeout_ms.saturating_sub(elapsed_ms);
+        if remaining == 0 {
+            return take_recorded_key();
+        }
+        if !crate::ffi::wait_recorder_wake(remaining) {
+            return take_recorded_key();
+        }
+        if let Some(taken) = take_recorded_key() {
+            return Some(taken);
+        }
+        // A consumed signal with an empty slot is a stale wake (a
+        // racing take already retired it): keep waiting on the
+        // remaining budget for the next deposit.
+    }
+}
+
+/// Stable native handle of the recorder wake event for glue that
+/// already owns a wait set (`0` when creation failed). Signaled by
+/// the hook callback on each slot deposit; auto-reset.
+pub fn record_delivery_wake_handle() -> usize {
+    crate::ffi::recorder_wake_handle()
+}
+
+/// Owner-side release of the armed recording lease (peer disconnect
+/// through `release_any`, hook teardown): clears immediately and
+/// retires the outstanding slot key. Lane holds are NOT cleared
+/// here: a consumed hold's paired repeat/up must still close
+/// swallowed after release, never dispatch as tiling; the matching
+/// up clears its hold. Returns whether a lease was armed.
+pub fn release_recorder() -> bool {
+    super::recorder_lease().release_any()
+}
+
+/// Exact-generation release for the delivery/write-loss path: clears
+/// the lease only when it is still the lease taken under
+/// `generation`, so a failed pipe write can never clear a successor
+/// lease armed after this key was taken. Returns whether it
+/// released. Connection Arc identity stays with the glue.
+pub fn release_recorder_if_current(lease_id: std::num::NonZeroU64, generation: u64) -> bool {
+    super::recorder_lease().release_if_current(lease_id, generation)
+}
+
 /// Test-only hook-state installer (no `SetWindowsHookExW`, no native
 /// effects): mirrors [`install`](Self::install)'s TLS init so step tests
 /// drive the production apply/drain logic without hooks. Also registers
@@ -822,6 +1217,7 @@ pub fn test_ensure_state(config: KeyboardConfig) {
             mask_send_max_us: 0,
             esc_edge: false,
             esc_seq: 0,
+            record_lane: RecordLane::new(),
         });
     });
     crate::ffi::reset_keyless_timing();

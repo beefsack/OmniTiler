@@ -6,10 +6,28 @@ use crate::input_handoff::{
 use crate::snapkey::{KeyboardConfig, SnapClassify, SnapOrigin};
 use std::collections::HashMap;
 
-fn test_channels() -> (Arc<InputChannels>, Arc<PumpSignals>) {
+fn test_channels() -> (
+    std::sync::MutexGuard<'static, ()>,
+    Arc<InputChannels>,
+    Arc<PumpSignals>,
+) {
+    // Every core test holds the tray latch lock for its whole scope
+    // (the guard is returned and bound on the CALLER's stack — never
+    // stored in production signal/channel types) and starts from a
+    // reset latch: `install_due`/`next_timer` admission consults the
+    // live packed latch state, so a parallel latch test's transient
+    // blocked state must never gate (or un-gate) this test's steps.
+    let latch_guard = crate::ffi::tray::TERMINAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    crate::ffi::tray::reset_landmark_for_test();
     let channels = Arc::new(InputChannels::new());
     let (tx, _rx) = sync_channel(16);
-    (Arc::clone(&channels), Arc::new(PumpSignals::new(tx)))
+    (
+        latch_guard,
+        Arc::clone(&channels),
+        Arc::new(PumpSignals::new(tx)),
+    )
 }
 
 fn snapshot_with(policy_generation: u64, takeover: bool) -> SharedSnapshot {
@@ -32,7 +50,7 @@ fn snapshot_with(policy_generation: u64, takeover: bool) -> SharedSnapshot {
 fn install_retry_reports_then_readies_on_keyboard() {
     // Keyboard fails twice then succeeds: no readiness until it
     // installs; every failure is reported with its backoff.
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![false, false, true], true);
     let mut core = PumpCore::new(
         backend,
@@ -65,7 +83,7 @@ fn retry_uses_latest_snapshot_policy_not_spawn_config() {
     // Serial guard: the step applies generations to the
     // process-global fence, which races guarded fence tests.
     let _guard = crate::input_handoff::fence_test_serial();
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![false, true], true);
     let mut core = PumpCore::new(
         backend,
@@ -100,7 +118,7 @@ fn inbox_controls_apply_in_fifo_order() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -148,6 +166,689 @@ fn inbox_controls_apply_in_fifo_order() {
 }
 
 #[test]
+fn recover_hook_rebinds_and_reapplies_retained_snapshot() {
+    // Landmark recovery through the real step: the carried hook
+    // handle rebinds in place (one attempt), the retained snapshot
+    // reapplies over the discarded state (origins restored), and the
+    // hook stays installed. Serial guards: the step applies
+    // generations to the process-global fence, and the recovery epoch
+    // allocates above every plain epoch recorded so far.
+    let _guard = crate::input_handoff::fence_test_serial();
+    let _epoch_guard = crate::input_handoff::landmark_epoch_test_serial();
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let backend = super::super::FakeBackend::new(vec![true], true);
+    let mut core = PumpCore::new(
+        backend,
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    let mut snap = snapshot_with(21, true);
+    Arc::get_mut(&mut snap)
+        .expect("unique")
+        .snap_origins
+        .insert(
+            7,
+            SnapOrigin {
+                hwnd: 7,
+                token: "t".to_owned(),
+                pid: 1,
+                creation: "c".to_owned(),
+            },
+        );
+    channels
+        .inbox
+        .push(InboxItem::Snapshot(snap))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(crate::snapkey::sys::test_keyboard_origins().contains_key(&7));
+    core.backend.rebind_script.push_back(true);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1);
+    assert!(core.keyboard_hook.is_some(), "rebind keeps the hook live");
+    assert!(
+        crate::snapkey::sys::test_keyboard_origins().contains_key(&7),
+        "retained snapshot reapplies after the rebind discard"
+    );
+    assert!(signals.is_ready());
+    assert!(signals.hook_ready(), "live rebind re-arms readiness");
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn failed_rebind_schedules_install_retry_then_recovers() {
+    // A failed landmark rebind (Absent: evicted or failed reinstall)
+    // drops the stale handle and arms the normal install-retry
+    // backoff; the next due install recovers. Serial guards: the
+    // step applies generations to the process-global fence, and the
+    // recovery epoch allocates above every plain epoch so far.
+    let _guard = crate::input_handoff::fence_test_serial();
+    let _epoch_guard = crate::input_handoff::landmark_epoch_test_serial();
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let backend = super::super::FakeBackend::new(vec![true, true], true);
+    let mut core = PumpCore::new(
+        backend,
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    core.backend.rebind_script.push_back(false);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1);
+    assert!(
+        core.keyboard_hook.is_none(),
+        "failed rebind drops the handle"
+    );
+    assert!(
+        !signals.hook_ready(),
+        "a failed rebind must drop hook readiness (no stale armed claim)"
+    );
+    assert_eq!(core.keyboard_failures, 1);
+    assert!(core.keyboard_retry_at.is_some());
+    core.keyboard_retry_at = Some(Instant::now());
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some(), "install retry recovers");
+    assert_eq!(core.backend.keyboard_attempts, 2);
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn discard_carried_drops_queued_batch_and_origins_keeps_hook() {
+    // Plain landmark discard (suspend/lock/disconnect): queued snap
+    // work and cached origins drop, the hook stays installed, and no
+    // rebind is attempted. Serial guards: the step applies
+    // generations to the process-global fence, and the plain epoch
+    // allocates above every epoch recorded so far.
+    let _guard = crate::input_handoff::fence_test_serial();
+    let _epoch_guard = crate::input_handoff::landmark_epoch_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    crate::snapkey::sys::test_ensure_state(KeyboardConfig {
+        takeover: true,
+        allow_win_l: false,
+    });
+    let (_latch_guard, channels, signals) = test_channels();
+    let backend = super::super::FakeBackend::new(vec![true], true);
+    let mut core = PumpCore::new(
+        backend,
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    let mut snap = snapshot_with(22, true);
+    Arc::get_mut(&mut snap)
+        .expect("unique")
+        .snap_origins
+        .insert(
+            7,
+            SnapOrigin {
+                hwnd: 7,
+                token: "t".to_owned(),
+                pid: 1,
+                creation: "c".to_owned(),
+            },
+        );
+    channels
+        .inbox
+        .push(InboxItem::Snapshot(snap))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(crate::snapkey::sys::test_keyboard_origins().contains_key(&7));
+    assert!(crate::snapkey::sys::test_push_queued(dummy_snap()));
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.rebind_attempts, 0,
+        "plain discard never rebinds"
+    );
+    assert!(core.keyboard_hook.is_some(), "plain discard keeps the hook");
+    assert!(
+        !signals.hook_ready(),
+        "blocked suspend/lock must not claim armed readiness"
+    );
+    assert!(
+        crate::snapkey::sys::test_keyboard_origins().is_empty(),
+        "cached origins clear across the landmark"
+    );
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn stale_recovery_after_plain_landmark_degrades_to_discard() {
+    // Causal freshness through the REAL latch seam: a genuine resume
+    // is noted and consumed into `RecoverHook`, then a newer real
+    // suspend is noted in the latch (not yet consumed by any intake)
+    // and its `DiscardCarried` queues behind the recovery. The pump
+    // claim loads the packed snapshot once — generation past the
+    // recovery epoch, non-effective — so the recovery degrades to a
+    // plain discard and never rebinds, even though it applies first.
+    use crate::tray::LandmarkKind as K;
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    crate::snapkey::sys::test_ensure_state(KeyboardConfig {
+        takeover: true,
+        allow_win_l: false,
+    });
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    // Real suspend -> real resume (effective, consumed as intake
+    // would), then a NEWER real suspend noted after the recovery
+    // was queued.
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (recovery_epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(effective);
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    let (plain_epoch, _, plain_effective) =
+        crate::ffi::tray::take_landmark().expect("suspend latched");
+    assert!(!plain_effective);
+    assert!(plain_epoch > recovery_epoch);
+    // Recovery first, then the superseding plain landmark, one drain.
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(recovery_epoch))
+        .expect("fits");
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(plain_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.rebind_attempts, 0,
+        "a stale recovery after a newer suspend/lock must never rebind"
+    );
+    assert!(core.keyboard_hook.is_some(), "plain discard keeps the hook");
+    assert_eq!(core.backend.keyboard_attempts, 1, "no duplicate install");
+    assert!(
+        !signals.hook_ready(),
+        "the superseding plain landmark drops readiness too"
+    );
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn duplicate_resume_preserves_one_rebind_and_readiness() {
+    // Review regression through the real latch: suspend (discard),
+    // resume (effective, pending), then a DUPLICATE resume note. The
+    // duplicate changes no blocker, so the latch ignores it: the one
+    // pending recovery survives, exactly one rebind happens, and a
+    // further duplicate after the rebind leaves readiness untouched.
+    use crate::tray::LandmarkKind as K;
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    // Real suspend consumed into a plain discard.
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    let (plain_epoch, _, _) = crate::tray_sys::take_landmark().expect("suspend latched");
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(plain_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(!signals.hook_ready(), "blocked discard drops readiness");
+    // Real resume, then an identical duplicate resume note.
+    crate::tray_sys::note_landmark(K::PowerResume);
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(
+        effective,
+        "the single pending recovery survives the duplicate"
+    );
+    core.backend.rebind_script.push_back(true);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.rebind_attempts, 1,
+        "exactly one rebind for the real resume"
+    );
+    assert!(signals.hook_ready(), "rebind re-arms readiness");
+    // Duplicate resume AFTER the rebind: ignored, readiness preserved.
+    crate::tray_sys::note_landmark(K::PowerResume);
+    assert!(
+        crate::tray_sys::take_landmark().is_none(),
+        "duplicate after rebind latches nothing"
+    );
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1, "no second rebind");
+    assert!(
+        signals.hook_ready(),
+        "duplicate after rebind keeps the hook ready"
+    );
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn install_retry_does_not_install_while_blocked() {
+    // A due install retry (after a failed rebind) must not actually
+    // install while a plain landmark bars arming: the retry stays
+    // due, no attempt is made, and the first genuine recovery turn
+    // installs it.
+    use crate::tray::LandmarkKind as K;
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![true, true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    // Failed rebind (Absent) arms the install retry; make it due.
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    core.backend.rebind_script.push_back(false);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_none());
+    assert!(core.keyboard_retry_at.is_some());
+    core.keyboard_retry_at = Some(Instant::now());
+    // Real suspend bars arming: the due retry must NOT install.
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    let (plain_epoch, _, _) = crate::tray_sys::take_landmark().expect("suspend latched");
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(plain_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 1,
+        "blocked retry makes no install attempt"
+    );
+    assert!(
+        core.keyboard_hook.is_none(),
+        "still uninstalled while blocked"
+    );
+    assert!(!signals.hook_ready());
+    // Real resume: recovery clears the bar (no hook to rebind) and
+    // the same turn's due retry installs.
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (resume_epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(effective);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(resume_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 2,
+        "retry installs after recovery"
+    );
+    assert!(core.keyboard_hook.is_some());
+    assert!(signals.hook_ready());
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn absent_rebind_after_discard_recovers_via_retry() {
+    // Real discard -> real resume whose rebind reads Absent: the
+    // recovery clears the pump-local bar even though the handle
+    // drops, so the retry it arms actually installs when due
+    // (previously the stale bar stranded it forever).
+    use crate::tray::LandmarkKind as K;
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![true, true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    // Real suspend consumed into a plain discard: bar set.
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    let (plain_epoch, _, _) = crate::tray_sys::take_landmark().expect("suspend latched");
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(plain_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(!signals.hook_ready());
+    // Real resume; the rebind reads Absent and arms the retry.
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(effective);
+    core.backend.rebind_script.push_back(false);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1);
+    assert!(
+        core.keyboard_hook.is_none(),
+        "absent rebind drops the handle"
+    );
+    assert!(
+        core.keyboard_retry_at.is_some(),
+        "absent rebind arms the retry"
+    );
+    assert!(!signals.hook_ready());
+    // Due retry installs: the Absent recovery cleared the bar.
+    core.keyboard_retry_at = Some(Instant::now());
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 2,
+        "retry installs after Absent"
+    );
+    assert!(core.keyboard_hook.is_some());
+    assert!(signals.hook_ready(), "installed hook re-arms readiness");
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn recovery_without_hook_preserves_install_backoff() {
+    // Recovery with no handle to rebind clears the bar but preserves
+    // the EXISTING install backoff untouched: no early install, no
+    // stranded retry — the due turn installs.
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![false, true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    // Initial install fails: backoff armed in the future.
+    assert!(!core.step());
+    assert_eq!(core.backend.keyboard_attempts, 1);
+    assert!(core.keyboard_hook.is_none());
+    let retry_before = core.keyboard_retry_at.expect("backoff armed");
+    assert!(retry_before > Instant::now(), "backoff is in the future");
+    // Plain discard bars arming; a recovery with no handle clears
+    // the bar WITHOUT touching the backoff deadline.
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 1,
+        "preserved backoff: no early install attempt"
+    );
+    assert_eq!(
+        core.keyboard_retry_at,
+        Some(retry_before),
+        "existing retry deadline untouched by the no-handle recovery"
+    );
+    assert_eq!(
+        core.next_timer(),
+        Some(retry_before),
+        "the preserved deadline is the armed wake"
+    );
+    // The due turn installs (bar cleared, not stranded).
+    core.keyboard_retry_at = Some(Instant::now());
+    assert!(!core.step());
+    assert_eq!(core.backend.keyboard_attempts, 2, "retry installs when due");
+    assert!(core.keyboard_hook.is_some());
+    assert!(signals.hook_ready());
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn install_retry_waits_for_packed_blocked_state() {
+    // Live packed admission: a suspend noted in the latch blocks a
+    // due install retry even though NO discard reached this inbox
+    // (pump-local bar still clear), and no retry deadline is armed
+    // while blocked (no spin). A packed resume admits it again.
+    use crate::tray::LandmarkKind as K;
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![false, true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert_eq!(core.backend.keyboard_attempts, 1);
+    core.keyboard_retry_at = Some(Instant::now());
+    // Packed suspend only: nothing pushed, local bar clear.
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 1,
+        "packed-blocked retry makes no install attempt"
+    );
+    assert!(core.keyboard_hook.is_none());
+    assert_eq!(
+        core.next_timer(),
+        None,
+        "no retry timeout armed while packed-blocked (no spin)"
+    );
+    assert!(!signals.hook_ready());
+    // Packed resume admits the due retry again.
+    crate::tray_sys::note_landmark(K::PowerResume);
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 2,
+        "packed resume admits the retry"
+    );
+    assert!(core.keyboard_hook.is_some());
+    assert!(signals.hook_ready());
+    assert_eq!(core.next_timer(), None, "installed pump idles");
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn retained_rebind_keeps_handle_never_duplicate_installs() {
+    // A real unhook failure (Retained): the possibly-live handle goes
+    // back untouched, no install-retry is armed, and no duplicate
+    // install ever happens beside it. Serial guards: fence + epoch.
+    let _guard = crate::input_handoff::fence_test_serial();
+    let _epoch_guard = crate::input_handoff::landmark_epoch_test_serial();
+    let epoch = crate::input_handoff::landmark_epoch_test_allocate();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut core = PumpCore::new(
+        super::super::FakeBackend::new(vec![true, true], true),
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    core.backend.rebind_retained_script.push_back(true);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1);
+    assert!(
+        core.keyboard_hook.is_some(),
+        "retained rebind keeps the possibly-live handle"
+    );
+    assert!(
+        core.keyboard_retry_at.is_none(),
+        "no install retry beside a retained handle"
+    );
+    assert_eq!(
+        core.backend.keyboard_attempts, 1,
+        "never a duplicate install beside a retained hook"
+    );
+    assert_eq!(core.keyboard_failures, 1);
+    // The retained failure must NOT be re-armed by mere hook
+    // presence: further plain steps keep readiness dropped while
+    // the handle stays put and no duplicate install appears.
+    assert!(
+        !signals.hook_ready(),
+        "retained rebind failure drops readiness"
+    );
+    assert!(!core.step());
+    assert!(
+        !signals.hook_ready(),
+        "hook presence alone never re-asserts readiness after Retained"
+    );
+    assert_eq!(
+        core.backend.keyboard_attempts, 1,
+        "still no duplicate install"
+    );
+    assert!(
+        core.keyboard_hook.is_some(),
+        "retained handle still carried"
+    );
+    // Only a genuine later rebind success re-arms: real suspend ->
+    // real resume through the latch, Live rebind this time.
+    use crate::tray::LandmarkKind as K;
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(effective);
+    core.backend.rebind_script.push_back(true);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.rebind_attempts, 2,
+        "later recovery retries the rebind"
+    );
+    assert!(
+        signals.hook_ready(),
+        "genuine Live rebind re-arms readiness"
+    );
+    assert_eq!(core.keyboard_failures, 0, "live rebind clears failures");
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
+fn suspend_during_native_rebind_prevents_readiness_publication() {
+    use crate::tray::LandmarkKind as K;
+
+    let _fence = crate::input_handoff::fence_test_serial();
+    let (_latch, channels, signals) = test_channels();
+    let mut backend = super::super::FakeBackend::new(vec![true], true);
+    backend.during_rebind = Some(|| crate::tray_sys::note_landmark(K::PowerSuspend));
+    let mut core = PumpCore::new(
+        backend,
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig::disabled(),
+    );
+    assert!(!core.step());
+    assert!(signals.hook_ready());
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    assert!(
+        !signals.hook_ready(),
+        "latch blocks health before owner intake"
+    );
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(effective);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1);
+    assert!(
+        !signals.is_ready(),
+        "superseded rebind must not publish readiness"
+    );
+    assert!(!signals.hook_ready());
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (epoch, _, effective) = crate::tray_sys::take_landmark().expect("later resume latched");
+    assert!(effective);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(signals.hook_ready());
+    crate::ffi::tray::reset_landmark_for_test();
+}
+
+#[test]
 fn retained_snapshot_reapplies_after_initial_install() {
     // Snapshot applied while TLS is absent (install pending), then
     // the keyboard hook installs through the real step: the retained
@@ -157,7 +858,7 @@ fn retained_snapshot_reapplies_after_initial_install() {
     // guard: the step applies generations to the process-global fence.
     let _guard = crate::input_handoff::fence_test_serial();
     crate::snapkey::sys::test_clear_state();
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -207,7 +908,7 @@ fn retained_snapshot_reapplies_after_install_retry() {
     // to the process-global fence.
     let _guard = crate::input_handoff::fence_test_serial();
     crate::snapkey::sys::test_clear_state();
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![false, true], true);
     let mut core = PumpCore::new(
         backend,
@@ -259,7 +960,7 @@ fn revert_snapshot_advances_ack_with_equal_content() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -311,7 +1012,7 @@ fn stalled_clear_esc_applies_and_resumes_through_pump_seam() {
     use crate::snapkey::VK_ESCAPE;
     use crate::snapkey::sys::{take_esc_edge, test_drive_llproc};
     crate::snapkey::sys::test_clear_state();
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -385,7 +1086,7 @@ fn policy_change_drains_stale_once_with_ack() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -434,7 +1135,7 @@ fn pending_stall_preserves_tagged_order() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -484,7 +1185,7 @@ fn pending_stall_preserves_tagged_order() {
 fn stop_unhook_failure_retries_bounded_then_reports_unclean() {
     // Permanent unhook failure: bounded creator-side retry, then an
     // unclean terminal report (never claims clean, never hangs).
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![true], true);
     let mut core = PumpCore::new(
         backend,
@@ -750,7 +1451,7 @@ fn installed_core(
 fn intent_wake_created_nonsignaled() {
     // Lifecycle happy path: fresh channels carry a non-signaled
     // auto-reset wake (no spurious owner wake).
-    let (channels, _signals) = test_channels();
+    let (_latch_guard, channels, _signals) = test_channels();
     assert!(channels.intent_wake().is_some());
     assert!(!wake_signaled(&channels));
 }
@@ -764,7 +1465,7 @@ fn snap_offer_signals_single_publication() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     assert!(crate::snapkey::sys::test_push_queued(dummy_snap()));
     assert!(!core.step());
@@ -786,7 +1487,7 @@ fn take_republish_interleaving_delivers_next_wake() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     assert!(crate::snapkey::sys::test_push_queued(dummy_snap()));
     assert!(!core.step());
@@ -814,7 +1515,7 @@ fn occupied_snap_waits_without_wake_and_retry_signals() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     channels
         .snap_outbox
@@ -860,7 +1561,7 @@ fn chord_transition_signals_with_empty_batches_and_steady_stays_quiet() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     assert_eq!(crate::snapkey::sys::chord_levels(), (false, false));
     crate::snapkey::sys::test_drive_llproc(crate::snapkey::VK_LWIN, 0, 0, 0);
@@ -902,7 +1603,7 @@ fn esc_edge_signals_once_without_stealing_the_owner_latch() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     crate::snapkey::sys::test_drive_llproc(crate::snapkey::VK_ESCAPE, 1, 0, 0);
     assert!(!core.step());
@@ -943,7 +1644,7 @@ fn stalled_retry_wakes_once_on_capacity_freed() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     // Fill the inbox to its cap through the real bounded push.
     for _ in 0..crate::input_handoff::INBOX_CAP {
@@ -998,7 +1699,7 @@ fn stalled_retry_survives_drain_between_refusal_and_flag_store() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     for _ in 0..crate::input_handoff::INBOX_CAP {
         let mut slot = None;
@@ -1048,7 +1749,7 @@ fn work_signaled(channels: &InputChannels) -> bool {
 fn work_wake_created_nonsignaled() {
     // Owner-to-input direction: fresh channels carry a non-signaled
     // auto-reset work wake (no spurious pump wake).
-    let (channels, _signals) = test_channels();
+    let (_latch_guard, channels, _signals) = test_channels();
     assert!(channels.work_wake().is_some());
     assert!(!work_signaled(&channels));
 }
@@ -1083,7 +1784,7 @@ fn step_counts_native_waits_by_reason_with_turns_equal() {
     // completed-turn count stays equal (no stop short-circuit here).
     // Timeout holds the genuine deadline only; failures stay separate.
     use super::super::InputWaitReason;
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     let base_turns = channels.diag.snapshot().turns;
     core.backend.wait_script.push_back(InputWaitReason::Work);
@@ -1110,7 +1811,7 @@ fn next_timer_idles_without_deadline_and_retries_on_deadline() {
     // Deadline evidence through the production step: fully installed
     // idles with `u32::MAX` (INFINITE); a failed install schedules
     // its backoff as the wait deadline; recovery idles again.
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let backend = super::super::FakeBackend::new(vec![false], true);
     let mut core = PumpCore::new(
         backend,
@@ -1163,7 +1864,7 @@ fn publish_after_wait_race_applies_without_loss() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     channels.inbox.push(InboxItem::ClearEsc).expect("fits");
     channels.notify_work();
@@ -1182,7 +1883,7 @@ fn drain_wakes_parked_retry_after_backpressure() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     channels
         .snap_outbox
@@ -1204,7 +1905,7 @@ fn drain_wakes_parked_retry_after_backpressure() {
 fn stop_wakes_idle_pump() {
     // Stop path: the flag plus the work signal (what `request_stop`
     // publishes) makes the next turn report stop promptly.
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     assert_eq!(core.next_timer(), None, "installed pump idles");
     channels
@@ -1227,7 +1928,7 @@ fn pre_wait_callback_work_transfers_before_blocking() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     core.backend.assert_transferred_before_wait = true;
     core.backend.snap_on_drain.push(dummy_snap());
@@ -1252,7 +1953,7 @@ fn inbox_contention_arms_bounded_retry_without_loss() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     channels.inbox.push(InboxItem::ClearEsc).expect("fits");
     {
@@ -1293,7 +1994,7 @@ fn outbox_contention_parks_and_retries_without_loss() {
         takeover: true,
         allow_win_l: false,
     });
-    let (channels, signals) = test_channels();
+    let (_latch_guard, channels, signals) = test_channels();
     let mut core = installed_core(&channels, &signals);
     assert!(crate::snapkey::sys::test_push_queued(dummy_snap()));
     channels.snap_outbox.test_with_lock_held(|| {

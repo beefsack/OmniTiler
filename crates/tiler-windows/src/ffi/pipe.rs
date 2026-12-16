@@ -12,13 +12,18 @@
 //! same SID and a protected DACL. Remote clients are rejected
 //! (`PIPE_REJECT_REMOTE_CLIENTS`), so only local clients can connect.
 //!
-//! All pipe I/O is overlapped and waits on `[operation event, stop event]`:
-//! signalling the stop event (from any thread) cancels the pending
-//! operation and reaps it before returning, so a blocked accept/read/write
-//! is always stoppable without closing a handle under a pending operation
-//! or polling. Callers must hold their `Arc<PipeHandle>` across each call
-//! (the safe transport does); cancelling reaps the operation before the
-//! caller's buffers and stack overlapped become invalid.
+//! All pipe I/O is overlapped and waits on `[operation event, stop
+//! events…]`: signalling any listed stop event (from any thread) cancels
+//! the pending operation and reaps it before returning, so a blocked
+//! accept/read/write is always stoppable without closing a handle under a
+//! pending operation or polling. The multi-stop waits
+//! ([`PipeHandle::read_chunk_until`], [`PipeHandle::write_all_until`]) let
+//! a caller wait on a connection/server stop and a narrower stop (for
+//! example one per-capture token) in the same kernel wait, with no
+//! polling, timer, or capacity added. Callers must hold their
+//! `Arc<PipeHandle>` across each call (the safe transport does);
+//! cancelling reaps the operation before the caller's buffers and stack
+//! overlapped become invalid.
 
 use std::ffi::c_void;
 use std::io;
@@ -233,20 +238,36 @@ fn issue(ok: i32, transferred: u32) -> Issue {
     }
 }
 
-/// Wait for one pending operation or the stop event. On stop (or wait
-/// failure) the operation is cancelled and reaped, so the caller's stack
-/// overlapped and buffers are safe to drop on every return path.
-fn complete(
+/// Wait for one pending operation or any of the stop events. On stop (or
+/// wait failure) the operation is cancelled and reaped, so the caller's
+/// stack overlapped and buffers are safe to drop on every return path.
+/// The operation event is handle 0, so a completion that races a stop
+/// wins over the stop.
+fn complete_multi(
     handle: HANDLE,
     overlapped: *const OVERLAPPED,
     event: &OpEvent,
-    stop: &PipeStop,
+    stops: &[&PipeStop],
 ) -> Completion {
-    let handles: [HANDLE; 2] = [event.raw(), stop.raw()];
-    // SAFETY: `handles` holds two live events for the wait; `overlapped`
-    // points at the caller's live overlapped struct for this operation.
-    let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-    if waited == WAIT_OBJECT_0 + 1 {
+    // `WaitForMultipleObjects` accepts at most 64 handles; the stack
+    // buffer covers that ceiling, so no allocation is needed on the wait
+    // path (every caller here lists at most three stops).
+    let mut handles: [HANDLE; 64] = [std::ptr::null_mut(); 64];
+    handles[0] = event.raw();
+    debug_assert!(
+        stops.len() < handles.len(),
+        "stop list exceeds wait ceiling"
+    );
+    let listed = stops.len().min(handles.len() - 1);
+    for (slot, stop) in handles[1..=listed].iter_mut().zip(stops.iter()) {
+        *slot = stop.raw();
+    }
+    let count = listed as u32 + 1;
+    // SAFETY: `handles` holds `count` live events for the wait;
+    // `overlapped` points at the caller's live overlapped struct for
+    // this operation.
+    let waited = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX) };
+    if (WAIT_OBJECT_0 + 1..WAIT_OBJECT_0 + count).contains(&waited) {
         // SAFETY: cancelling our own pending operation; reaped just below
         // before the overlapped struct goes out of scope.
         unsafe {
@@ -318,7 +339,7 @@ impl PipeHandle {
             Issue::Done(_) => Ok(PipeConnect::Connected),
             Issue::Failed(code) if code == ERROR_PIPE_CONNECTED => Ok(PipeConnect::Connected),
             Issue::Failed(code) => Err(io_error(code)),
-            Issue::Pending => match complete(self.raw(), &overlapped, &event, stop) {
+            Issue::Pending => match complete_multi(self.raw(), &overlapped, &event, &[stop]) {
                 Completion::Done(_) => Ok(PipeConnect::Connected),
                 Completion::Stopped => Ok(PipeConnect::Stopped),
                 Completion::Failed(code) if code == ERROR_PIPE_CONNECTED => {
@@ -329,14 +350,29 @@ impl PipeHandle {
         }
     }
 
-    /// Read one chunk (at most `buf.len()` bytes). `Eof` is a clean peer
-    /// close; `Stopped` means `stop` was signaled and any partial chunk
-    /// was discarded by the kernel cancel, never delivered.
+    /// Read one chunk (at most `buf.len()` bytes) waiting on the single
+    /// `stop` event; see [`PipeHandle::read_chunk_until`].
     pub fn read_chunk(&self, buf: &mut [u8], stop: &PipeStop) -> io::Result<PipeRead> {
+        self.read_chunk_until(buf, &[stop])
+    }
+
+    /// Read one chunk (at most `buf.len()` bytes). `Eof` is a clean peer
+    /// close; `Stopped` means any listed stop was signaled and any
+    /// partial chunk was discarded by the kernel cancel, never
+    /// delivered. At most 63 stops may be listed (the
+    /// `WaitForMultipleObjects` ceiling); naming more is an error before
+    /// anything is submitted.
+    pub fn read_chunk_until(&self, buf: &mut [u8], stops: &[&PipeStop]) -> io::Result<PipeRead> {
         if buf.is_empty() {
             return Ok(PipeRead::Bytes(0));
         }
-        if stop.is_signaled() {
+        if stops.len() >= 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many pipe stop events",
+            ));
+        }
+        if stops.iter().any(|stop| stop.is_signaled()) {
             return Ok(PipeRead::Stopped);
         }
         let event = OpEvent::new()?;
@@ -358,7 +394,7 @@ impl PipeHandle {
             Issue::Done(n) => Ok(PipeRead::Bytes(n as usize)),
             Issue::Failed(code) if is_eof_code(code) => Ok(PipeRead::Eof),
             Issue::Failed(code) => Err(io_error(code)),
-            Issue::Pending => match complete(self.raw(), &overlapped, &event, stop) {
+            Issue::Pending => match complete_multi(self.raw(), &overlapped, &event, stops) {
                 Completion::Done(0) => Ok(PipeRead::Eof),
                 Completion::Done(n) => Ok(PipeRead::Bytes(n as usize)),
                 Completion::Stopped => Ok(PipeRead::Stopped),
@@ -368,11 +404,32 @@ impl PipeHandle {
         }
     }
 
-    /// Write all of `data`, looping over partial overlapped writes.
+    /// Write all of `data` waiting on the single `stop` event; see
+    /// [`PipeHandle::write_all_until`].
     pub fn write_all(&self, data: &[u8], stop: &PipeStop) -> io::Result<PipeWrite> {
+        self.write_all_until(data, &[stop])
+    }
+
+    /// Write all of `data`, looping over partial overlapped writes and
+    /// waiting on the operation plus every listed stop. `Stopped` means
+    /// a listed stop was signaled before all bytes were written: the
+    /// pending chunk was cancelled and reaped, but bytes already
+    /// transferred (an earlier chunk, or part of the cancelled chunk
+    /// that reached the peer before the cancel took effect) cannot be
+    /// retracted, so a caller framing records must treat `Stopped` from
+    /// a submitted write as a possibly-partial frame. At most 63 stops
+    /// may be listed; naming more is an error before anything is
+    /// submitted.
+    pub fn write_all_until(&self, data: &[u8], stops: &[&PipeStop]) -> io::Result<PipeWrite> {
+        if stops.len() >= 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many pipe stop events",
+            ));
+        }
         let mut written: usize = 0;
         while written < data.len() {
-            if stop.is_signaled() {
+            if stops.iter().any(|stop| stop.is_signaled()) {
                 return Ok(PipeWrite::Stopped);
             }
             let event = OpEvent::new()?;
@@ -399,7 +456,7 @@ impl PipeHandle {
                 }
                 Issue::Done(n) => written += n as usize,
                 Issue::Failed(code) => return Err(io_error(code)),
-                Issue::Pending => match complete(self.raw(), &overlapped, &event, stop) {
+                Issue::Pending => match complete_multi(self.raw(), &overlapped, &event, stops) {
                     Completion::Done(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,

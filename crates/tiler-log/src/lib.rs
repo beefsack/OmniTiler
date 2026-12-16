@@ -33,4 +33,7 @@ pub mod panic_hook;
 pub mod scrub;
 
 pub use format::{Component, Event, Field, FieldKey, LINE_CAP_BYTES, Level};
-pub use logger::{FILE_CAP_BYTES, Logger, LoggerHandle, RING_CAPACITY, Stream, default_log_dir};
+pub use logger::{
+    FILE_CAP_BYTES, Logger, LoggerHandle, RAW_FILE_CAP_BYTES, RAW_LINE_CAP_BYTES, RING_CAPACITY,
+    RawWriter, RawWriterHandle, Stream, default_log_dir,
+};

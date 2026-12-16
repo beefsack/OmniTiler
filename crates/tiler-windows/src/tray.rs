@@ -211,6 +211,293 @@ pub const fn apply_write_blocked(hook_pending: bool, terminal_stop: bool) -> boo
 }
 
 // ---------------------------------------------------------------------------
+// Power / session / desktop landmark recovery decoding (pure, no Win32).
+//
+// Message ids mirror the Win32 constants handled in `crate::ffi::tray`
+// (`WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`) and the accessibility
+// event in `crate::tiling_sys::observe` (`EVENT_SYSTEM_DESKTOPSWITCH`).
+// A landmark is a discontinuity the process cannot classify through: the
+// keyboard hook may have been silently evicted (Windows sends no explicit
+// eviction notification on an unchanged session — the low-level hook
+// timeout removes it silently), the secure desktop may have replaced the
+// interactive one, or carried modifier/hold state may no longer match the
+// physical keyboard. Recovery never replays carried edges across a
+// landmark: the input pump discards them, and real resume/unlock/connect
+// (and desktop switch) additionally rebind `WH_KEYBOARD_LL` on the pump
+// thread. Suspend/lock/disconnect only discard (the hook cannot be
+// usefully rebound while the session is going away, and the matching
+// resume/unlock/connect landmark performs the rebind). Decoding lives
+// here so the landmark contract is unit-testable without any window.
+// ---------------------------------------------------------------------------
+
+/// `WM_POWERBROADCAST`: power-state broadcast; `wParam` selects the kind.
+pub const POWER_BROADCAST_MESSAGE: u32 = 0x0218;
+/// `WM_WTSSESSION_CHANGE`: session notification (same session only, via
+/// `WTSRegisterSessionNotification` with `NOTIFY_FOR_THIS_SESSION`);
+/// `wParam` selects the change kind.
+pub const WTS_SESSION_CHANGE_MESSAGE: u32 = 0x02B1;
+/// Accessibility desktop-switch event (`EVENT_SYSTEM_DESKTOPSWITCH`):
+/// the interactive desktop changed (secure desktop, UAC, lock, or a
+/// virtual-desktop switch).
+pub const DESKTOP_SWITCH_EVENT: u32 = 0x0020;
+
+/// `PBT_APMSUSPEND`: system is suspending.
+pub const POWER_SUSPEND_ID: u32 = 4;
+/// `PBT_APMRESUMESUSPEND`: user-initiated resume from suspend.
+pub const POWER_RESUME_SUSPEND_ID: u32 = 7;
+/// `PBT_APMPOWERSTATUSCHANGE`: battery/AC status only; NOT a landmark.
+pub const POWER_STATUS_CHANGE_ID: u32 = 10;
+/// `PBT_APMRESUMEAUTOMATIC`: automatic resume from suspend.
+pub const POWER_RESUME_AUTOMATIC_ID: u32 = 18;
+
+/// `WTS_CONSOLE_CONNECT`: session connected to the console.
+pub const SESSION_CONSOLE_CONNECT_ID: u32 = 1;
+/// `WTS_CONSOLE_DISCONNECT`: session disconnected from the console.
+pub const SESSION_CONSOLE_DISCONNECT_ID: u32 = 2;
+/// `WTS_REMOTE_CONNECT`: session connected remotely.
+pub const SESSION_REMOTE_CONNECT_ID: u32 = 3;
+/// `WTS_REMOTE_DISCONNECT`: session disconnected remotely.
+pub const SESSION_REMOTE_DISCONNECT_ID: u32 = 4;
+/// `WTS_SESSION_LOGON`: session logon (NOT a recovery landmark here).
+pub const SESSION_LOGON_ID: u32 = 5;
+/// `WTS_SESSION_LOGOFF`: session logoff belongs to the terminal stop.
+pub const SESSION_LOGOFF_ID: u32 = 6;
+/// `WTS_SESSION_LOCK`: session locked (secure desktop shown).
+pub const SESSION_LOCK_ID: u32 = 7;
+/// `WTS_SESSION_UNLOCK`: session unlocked (interactive desktop back).
+pub const SESSION_UNLOCK_ID: u32 = 8;
+/// `WTS_SESSION_REMOTE_CONTROL`: remote-control change (NOT a landmark).
+pub const SESSION_REMOTE_CONTROL_ID: u32 = 9;
+/// `WTS_SESSION_CREATE`: session created (NOT a landmark here).
+pub const SESSION_CREATE_ID: u32 = 10;
+/// `WTS_SESSION_TERMINATE`: session terminating (terminal stop owns it).
+pub const SESSION_TERMINATE_ID: u32 = 11;
+
+/// One decoded recovery landmark. `DesktopSwitch` arrives through the
+/// owner-thread WinEvent sink, never a window message; the others mirror
+/// the `wParam` kinds above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandmarkKind {
+    /// `PBT_APMSUSPEND`.
+    PowerSuspend,
+    /// `PBT_APMRESUMEAUTOMATIC` or `PBT_APMRESUMESUSPEND`.
+    PowerResume,
+    /// `WTS_SESSION_LOCK`.
+    SessionLock,
+    /// `WTS_SESSION_UNLOCK`.
+    SessionUnlock,
+    /// `WTS_CONSOLE_DISCONNECT` or `WTS_REMOTE_DISCONNECT`.
+    SessionDisconnect,
+    /// `WTS_CONSOLE_CONNECT` or `WTS_REMOTE_CONNECT`.
+    SessionConnect,
+    /// `EVENT_SYSTEM_DESKTOPSWITCH`.
+    DesktopSwitch,
+}
+
+impl LandmarkKind {
+    /// Bounded log token (no paths, ids, or content).
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::PowerSuspend => "power-suspend",
+            Self::PowerResume => "power-resume",
+            Self::SessionLock => "session-lock",
+            Self::SessionUnlock => "session-unlock",
+            Self::SessionDisconnect => "session-disconnect",
+            Self::SessionConnect => "session-connect",
+            Self::DesktopSwitch => "desktop-switch",
+        }
+    }
+
+    /// Whether recovery must rebind the keyboard hook (real resume,
+    /// unlock, connect, or a desktop switch into an interactive desktop).
+    /// Suspend/lock/disconnect only discard carried state; their matching
+    /// resume/unlock/connect performs the rebind.
+    #[must_use]
+    pub const fn needs_recovery(self) -> bool {
+        match self {
+            Self::PowerResume
+            | Self::SessionUnlock
+            | Self::SessionConnect
+            | Self::DesktopSwitch => true,
+            Self::PowerSuspend | Self::SessionLock | Self::SessionDisconnect => false,
+        }
+    }
+
+    /// Compact latch code for the native atomic (0 reserved for none).
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::PowerSuspend => 1,
+            Self::PowerResume => 2,
+            Self::SessionLock => 3,
+            Self::SessionUnlock => 4,
+            Self::SessionDisconnect => 5,
+            Self::SessionConnect => 6,
+            Self::DesktopSwitch => 7,
+        }
+    }
+
+    /// Inverse of [`LandmarkKind::code`]; unknown codes read `None`.
+    #[must_use]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::PowerSuspend),
+            2 => Some(Self::PowerResume),
+            3 => Some(Self::SessionLock),
+            4 => Some(Self::SessionUnlock),
+            5 => Some(Self::SessionDisconnect),
+            6 => Some(Self::SessionConnect),
+            7 => Some(Self::DesktopSwitch),
+            _ => None,
+        }
+    }
+}
+
+/// Observed session-state transition for one landmark: the next packed
+/// state plus whether this note is a genuine transition into an
+/// interactive state (the only note that latches full recovery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LandmarkObservation {
+    /// State after applying the landmark kind.
+    pub state: LandmarkState,
+    /// True only on a real blocked-to-interactive transition (or the
+    /// first desktop switch in an interactive state): duplicate
+    /// resume/unlock/connect echoes and notifications while blocked
+    /// never recover.
+    pub effective_recovery: bool,
+    /// True when the kind changes no blocker (duplicate
+    /// suspend/resume/lock/unlock/connect/disconnect echo, or a
+    /// desktop switch while blocked). Such notes are ignored
+    /// entirely by the latch: they must neither cancel a pending
+    /// genuine recovery nor drop readiness. A desktop switch in an
+    /// interactive state changes no blocker either but IS effective
+    /// recovery, so it is never unchanged.
+    pub unchanged: bool,
+}
+
+/// Packed session state behind the landmark latch: which blockers are
+/// currently in force. Starts interactive (connected, awake, unlocked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LandmarkState {
+    /// System suspended (power).
+    pub suspended: bool,
+    /// Session locked (secure desktop).
+    pub locked: bool,
+    /// Session connected (console/remote).
+    pub connected: bool,
+}
+
+impl LandmarkState {
+    /// The initial interactive state at process start.
+    #[must_use]
+    pub const fn interactive() -> Self {
+        Self {
+            suspended: false,
+            locked: false,
+            connected: true,
+        }
+    }
+
+    /// True while any blocker is in force: suspend, lock, or disconnect.
+    #[must_use]
+    pub const fn blocked(self) -> bool {
+        self.suspended || self.locked || !self.connected
+    }
+
+    /// Apply one landmark kind to the packaged state.
+    ///
+    /// Plain kinds (suspend/lock/disconnect) set their blocker and
+    /// never recover. Recovery kinds (resume/unlock/connect) clear
+    /// their blocker and recover only when the state was blocked
+    /// before and is fully interactive after — a duplicate echo in an
+    /// already interactive state recovers nothing, and a recovery
+    /// that leaves another blocker in force (resume while still
+    /// locked) recovers nothing yet either. Desktop switch never
+    /// changes blockers: it recovers only in a fully interactive
+    /// state (a switch into the interactive desktop); while blocked
+    /// it is a plain discard echo of the earlier lock/suspend.
+    #[must_use]
+    pub const fn observe(self, kind: LandmarkKind) -> LandmarkObservation {
+        let mut next = self;
+        let mut effective = false;
+        match kind {
+            LandmarkKind::PowerSuspend => next.suspended = true,
+            LandmarkKind::PowerResume => {
+                let was = self.blocked();
+                next.suspended = false;
+                effective = was && !next.blocked();
+            }
+            LandmarkKind::SessionLock => next.locked = true,
+            LandmarkKind::SessionUnlock => {
+                let was = self.blocked();
+                next.locked = false;
+                effective = was && !next.blocked();
+            }
+            LandmarkKind::SessionDisconnect => next.connected = false,
+            LandmarkKind::SessionConnect => {
+                let was = self.blocked();
+                next.connected = true;
+                effective = was && !next.blocked();
+            }
+            LandmarkKind::DesktopSwitch => {
+                effective = !self.blocked();
+            }
+        }
+        let unchanged = !effective
+            && !(next.suspended ^ self.suspended)
+            && !(next.locked ^ self.locked)
+            && !(next.connected ^ self.connected);
+        LandmarkObservation {
+            state: next,
+            effective_recovery: effective,
+            unchanged,
+        }
+    }
+}
+
+/// Decode a power/session window message id plus its `wParam` into a
+/// landmark kind. Battery status changes, logon/logoff/create/remote-
+/// control/terminate session changes, and every other message are NOT
+/// landmarks (`None`): logoff/terminate belong to the terminal stop, and
+/// a status change carries no discontinuity.
+#[must_use]
+pub const fn landmark_kind(msg: u32, wparam: usize) -> Option<LandmarkKind> {
+    if msg == POWER_BROADCAST_MESSAGE {
+        match wparam as u32 {
+            POWER_SUSPEND_ID => Some(LandmarkKind::PowerSuspend),
+            POWER_RESUME_AUTOMATIC_ID | POWER_RESUME_SUSPEND_ID => Some(LandmarkKind::PowerResume),
+            _ => None,
+        }
+    } else if msg == WTS_SESSION_CHANGE_MESSAGE {
+        match wparam as u32 {
+            SESSION_CONSOLE_CONNECT_ID | SESSION_REMOTE_CONNECT_ID => {
+                Some(LandmarkKind::SessionConnect)
+            }
+            SESSION_CONSOLE_DISCONNECT_ID | SESSION_REMOTE_DISCONNECT_ID => {
+                Some(LandmarkKind::SessionDisconnect)
+            }
+            SESSION_LOCK_ID => Some(LandmarkKind::SessionLock),
+            SESSION_UNLOCK_ID => Some(LandmarkKind::SessionUnlock),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Decode an accessibility event id into a landmark kind: only the
+/// desktop-switch event is one; everything else is `None`.
+#[must_use]
+pub const fn landmark_kind_for_event(event: u32) -> Option<LandmarkKind> {
+    if event == DESKTOP_SWITCH_EVENT {
+        Some(LandmarkKind::DesktopSwitch)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unresolved conflicts.
 // ---------------------------------------------------------------------------
 
@@ -872,6 +1159,163 @@ mod tests {
 
     fn authentic() -> Settings {
         Settings::default()
+    }
+
+    #[test]
+    fn landmark_decode_covers_power_and_session_kinds() {
+        use LandmarkKind as K;
+        // Power: suspend discards, resume (both flavours) recovers, the
+        // battery status change is not a landmark.
+        assert_eq!(
+            landmark_kind(POWER_BROADCAST_MESSAGE, POWER_SUSPEND_ID as usize),
+            Some(K::PowerSuspend)
+        );
+        assert_eq!(
+            landmark_kind(POWER_BROADCAST_MESSAGE, POWER_RESUME_AUTOMATIC_ID as usize),
+            Some(K::PowerResume)
+        );
+        assert_eq!(
+            landmark_kind(POWER_BROADCAST_MESSAGE, POWER_RESUME_SUSPEND_ID as usize),
+            Some(K::PowerResume)
+        );
+        assert_eq!(
+            landmark_kind(POWER_BROADCAST_MESSAGE, POWER_STATUS_CHANGE_ID as usize),
+            None
+        );
+        // Session: lock/unlock and both connect/disconnect flavours.
+        assert_eq!(
+            landmark_kind(WTS_SESSION_CHANGE_MESSAGE, SESSION_LOCK_ID as usize),
+            Some(K::SessionLock)
+        );
+        assert_eq!(
+            landmark_kind(WTS_SESSION_CHANGE_MESSAGE, SESSION_UNLOCK_ID as usize),
+            Some(K::SessionUnlock)
+        );
+        assert_eq!(
+            landmark_kind(
+                WTS_SESSION_CHANGE_MESSAGE,
+                SESSION_CONSOLE_DISCONNECT_ID as usize
+            ),
+            Some(K::SessionDisconnect)
+        );
+        assert_eq!(
+            landmark_kind(
+                WTS_SESSION_CHANGE_MESSAGE,
+                SESSION_REMOTE_DISCONNECT_ID as usize
+            ),
+            Some(K::SessionDisconnect)
+        );
+        assert_eq!(
+            landmark_kind(
+                WTS_SESSION_CHANGE_MESSAGE,
+                SESSION_CONSOLE_CONNECT_ID as usize
+            ),
+            Some(K::SessionConnect)
+        );
+        assert_eq!(
+            landmark_kind(
+                WTS_SESSION_CHANGE_MESSAGE,
+                SESSION_REMOTE_CONNECT_ID as usize
+            ),
+            Some(K::SessionConnect)
+        );
+        // Logon/logoff/create/remote-control/terminate are not landmarks:
+        // logoff/terminate belong to the terminal stop, the rest carry no
+        // discontinuity for this process.
+        for id in [
+            SESSION_LOGON_ID,
+            SESSION_LOGOFF_ID,
+            SESSION_REMOTE_CONTROL_ID,
+            SESSION_CREATE_ID,
+            SESSION_TERMINATE_ID,
+        ] {
+            assert_eq!(landmark_kind(WTS_SESSION_CHANGE_MESSAGE, id as usize), None);
+        }
+        // Session-end messages and ordinary messages never decode.
+        assert_eq!(landmark_kind(QUERY_END_SESSION_MESSAGE, 0), None);
+        assert_eq!(landmark_kind(END_SESSION_MESSAGE, 1), None);
+        assert_eq!(landmark_kind(0x0201, 0), None);
+        // The desktop-switch accessibility event decodes; foreground does not.
+        assert_eq!(
+            landmark_kind_for_event(DESKTOP_SWITCH_EVENT),
+            Some(K::DesktopSwitch)
+        );
+        assert_eq!(landmark_kind_for_event(0x0003), None);
+    }
+
+    #[test]
+    fn landmark_recovery_flags_and_codes_round_trip() {
+        use LandmarkKind as K;
+        for kind in [
+            K::PowerSuspend,
+            K::PowerResume,
+            K::SessionLock,
+            K::SessionUnlock,
+            K::SessionDisconnect,
+            K::SessionConnect,
+            K::DesktopSwitch,
+        ] {
+            assert_eq!(K::from_code(kind.code()), Some(kind));
+            assert!(!kind.token().is_empty());
+        }
+        assert_eq!(K::from_code(0), None);
+        assert_eq!(K::from_code(99), None);
+        // Recovery (rebind) only on real resume/unlock/connect/desktop.
+        assert!(K::PowerResume.needs_recovery());
+        assert!(K::SessionUnlock.needs_recovery());
+        assert!(K::SessionConnect.needs_recovery());
+        assert!(K::DesktopSwitch.needs_recovery());
+        assert!(!K::PowerSuspend.needs_recovery());
+        assert!(!K::SessionLock.needs_recovery());
+        assert!(!K::SessionDisconnect.needs_recovery());
+    }
+
+    #[test]
+    fn landmark_state_recovers_only_on_real_transitions() {
+        use LandmarkKind as K;
+        let start = LandmarkState::interactive();
+        // Suspend then resume: real transition, effective.
+        let suspended = start.observe(K::PowerSuspend);
+        assert!(!suspended.effective_recovery);
+        assert!(suspended.state.blocked());
+        let resumed = suspended.state.observe(K::PowerResume);
+        assert!(resumed.effective_recovery);
+        assert!(!resumed.state.blocked());
+        // Duplicate resume while already awake: no recovery.
+        let dup = resumed.state.observe(K::PowerResume);
+        assert!(!dup.effective_recovery);
+        // Lock then unlock: real transition, effective. Duplicate
+        // unlock while already unlocked: no recovery.
+        let locked = start.observe(K::SessionLock);
+        assert!(!locked.effective_recovery);
+        let unlocked = locked.state.observe(K::SessionUnlock);
+        assert!(unlocked.effective_recovery);
+        assert!(!unlocked.state.observe(K::SessionUnlock).effective_recovery);
+        // Resume while still locked does not recover yet; the unlock
+        // after it does.
+        let both = start
+            .observe(K::SessionLock)
+            .state
+            .observe(K::PowerSuspend)
+            .state;
+        let resumed_locked = both.observe(K::PowerResume);
+        assert!(!resumed_locked.effective_recovery, "still locked");
+        assert!(resumed_locked.state.locked);
+        let finally = resumed_locked.state.observe(K::SessionUnlock);
+        assert!(finally.effective_recovery);
+        // Disconnect then reconnect: real transition, effective.
+        let disc = start.observe(K::SessionDisconnect);
+        assert!(!disc.effective_recovery);
+        assert!(disc.state.blocked());
+        assert!(disc.state.observe(K::SessionConnect).effective_recovery);
+        // Desktop switch (input desktop change: secure/UAC/lock):
+        // recovers only in a fully interactive state; while blocked
+        // it is a plain echo. Never conflated with a shell workspace
+        // (virtual desktop) switch, which carries no landmark here.
+        assert!(start.observe(K::DesktopSwitch).effective_recovery);
+        assert!(!locked.state.observe(K::DesktopSwitch).effective_recovery);
+        assert!(!suspended.state.observe(K::DesktopSwitch).effective_recovery);
+        assert!(!disc.state.observe(K::DesktopSwitch).effective_recovery);
     }
 
     #[test]

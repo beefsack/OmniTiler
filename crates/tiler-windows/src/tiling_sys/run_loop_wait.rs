@@ -335,7 +335,7 @@ pub(super) fn tray_staged_pending(
 pub(super) fn drain_hook_edges(
     state: &mut TileLoop,
     me: &ProcessIdentity,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) -> EdgeDrain {
     // Consuming-drain boundary: `run_loop` promoted the per-run
     // location inbox into the owner queue immediately before this
@@ -798,7 +798,7 @@ pub(super) fn log_wake_attribution(
     wait: super::observe::WaitWake,
     diag: OwnerWaitDiag,
     drain: &EdgeDrain,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) {
     let rows: Vec<serde_json::Value> = drain
         .foreground_detail
@@ -1059,8 +1059,9 @@ mod edge_kind_tests {
             seq
         ));
         std::fs::create_dir_all(&dir).expect("switch log dir");
-        let log = dir.join("run.log");
-        state.log_path = log.clone();
+        let log_path = dir.join("run.log");
+        state.log_path = crate::owner_log::OwnerLog::proof_at(&log_path);
+        let log = state.log_path.clone();
         if let Ok(mut queue) = hook_queue().lock() {
             queue.clear();
         }
@@ -1108,7 +1109,8 @@ mod edge_kind_tests {
         assert_eq!(drain.wakes, 0);
         assert_eq!(drain.kind_foreground, 0);
         assert!(take_switch_edges().is_empty());
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        state.log_path.shutdown();
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
         let line = text
             .lines()
             .find(|line| line.contains("\"event\":\"switch-journey\""))
@@ -1178,8 +1180,9 @@ mod edge_kind_tests {
             seq
         ));
         std::fs::create_dir_all(&dir).expect("switch omit log dir");
-        let log = dir.join("run.log");
-        state.log_path = log.clone();
+        let log_path = dir.join("run.log");
+        state.log_path = crate::owner_log::OwnerLog::proof_at(&log_path);
+        let log = state.log_path.clone();
         if let Ok(mut queue) = hook_queue().lock() {
             queue.clear();
         }
@@ -1212,7 +1215,8 @@ mod edge_kind_tests {
         assert!(!drain.woke);
         assert!(take_switch_edges().is_empty());
         let expected = 7 + (MAX_JOURNEY_QUEUE - MAX_SWITCH_TRACE_EDGES) as u64;
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        state.log_path.shutdown();
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
         let line = text
             .lines()
             .find(|line| line.contains("\"event\":\"switch-journey\""))
@@ -1264,7 +1268,9 @@ mod edge_kind_tests {
         assert_eq!(take_switch_edges().len(), 1);
         assert_eq!(take_journey_dropped(), 0);
         assert!(take_switch_edges().is_empty());
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        state.log_path.shutdown();
+        let text =
+            std::fs::read_to_string(log.reported_path().as_ref().unwrap()).unwrap_or_default();
         assert!(
             !text.contains("switch-journey"),
             "disabled must not log: {text}"

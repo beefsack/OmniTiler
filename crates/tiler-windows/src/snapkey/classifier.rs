@@ -78,11 +78,76 @@ impl SnapClassify {
             mask_pending: false,
             mask_trigger: None,
             hold_masked: false,
+            mask_recorded: false,
             mask_attempted: 0,
             mask_ok: 0,
             mask_failed: 0,
             mask_skipped: 0,
         }
+    }
+
+    /// Discard every carried key edge across a power/session/desktop
+    /// discontinuity (see `crate::tray::LandmarkKind`): modifier levels,
+    /// hold slots and origins, physical pins and collisions, and the
+    /// pending Start-menu mask obligation all reset so a key-up arriving
+    /// after the discontinuity passes through harmlessly and no stale
+    /// chord can dispatch. Configuration (`enabled`, `gate_active`,
+    /// `allow_win_l`, bindings) and every diagnostic counter survive:
+    /// bindings are republished by the retained snapshot after a
+    /// rebind, and the aggregate counts (including the keyless callback
+    /// histogram, owned by the ffi trampoline and never reset here)
+    /// remain the headroom evidence across the landmark. No mask pair
+    /// is owed after a discard — the secure desktop already consumed
+    /// the gesture's Win-up context.
+    pub fn discard_carried(&mut self) {
+        self.win_l = false;
+        self.win_r = false;
+        self.shift = false;
+        self.ctrl = false;
+        self.alt = false;
+        self.key_down.fill(false);
+        self.key_origin.fill(false);
+        self.key_op.fill(None);
+        self.digit_down.fill(false);
+        self.digit_origin.fill(false);
+        self.digit_op.fill(None);
+        self.digit_follow.fill(true);
+        self.send_down.fill(false);
+        self.send_origin.fill(false);
+        self.send_follow.fill(true);
+        self.send_delta.fill(0);
+        self.output_down.fill(false);
+        self.output_origin.fill(false);
+        self.output_follow.fill(true);
+        self.migrate_down.fill(false);
+        self.migrate_origin.fill(false);
+        self.maximize_down = false;
+        self.maximize_origin = false;
+        self.fullscreen_down = false;
+        self.fullscreen_origin = false;
+        self.float_down = false;
+        self.float_origin = false;
+        self.sticky_down = false;
+        self.sticky_origin = false;
+        self.orientation_down = false;
+        self.orientation_origin = false;
+        self.workspace_tiling_down = false;
+        self.workspace_tiling_origin = false;
+        self.launch_browser_down = false;
+        self.launch_browser_origin = false;
+        self.launch_terminal_down = false;
+        self.launch_terminal_origin = false;
+        self.resize_down.fill(false);
+        self.resize_origin.fill(false);
+        self.resize_mode.fill(None);
+        self.phys_pin.fill(None);
+        self.collide.fill(None);
+        self.hist_down.fill(false);
+        self.hist_origin.fill(false);
+        self.hist_op.fill(None);
+        self.mask_pending = false;
+        self.mask_trigger = None;
+        self.hold_masked = false;
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -502,6 +567,14 @@ impl SnapClassify {
             // Naked Win auto-repeat after our mask re-arms the Start trigger.
             self.hold_masked = false;
             self.mask_pending = true;
+            if self.mask_recorded {
+                // A fresh Win hold re-arms the recorder mask with no
+                // recorded key yet: restore trigger ownership to the
+                // recorded form only when the lane re-arms it; here the
+                // pending obligation is the remembered naked-Win one,
+                // so drop the recorded claim.
+                self.mask_recorded = false;
+            }
         }
         if vk == VK_LWIN {
             self.win_l = true;
@@ -533,8 +606,21 @@ impl SnapClassify {
             self.mask_pending = false;
             self.hold_masked = false;
             self.mask_trigger = None;
+            self.mask_recorded = false;
         }
         trigger
+    }
+
+    /// Recorder lane claim on the current Win hold's mask: the chord
+    /// for physical `vk` was relayed for the armed lease, so the E8
+    /// pair still fires at Win-up (explicitly consumed, `D4.1`) but
+    /// the queued mask evidence names the recording instead of a
+    /// tiling trigger, distinguishing it for the owner drain. Called
+    /// by the callback after classification consumed the chord.
+    pub fn claim_recorded_mask(&mut self, vk: u32) {
+        self.mask_pending = true;
+        self.mask_recorded = true;
+        self.mask_trigger = Some(MaskTrigger::Recorded { key: vk });
     }
 
     pub fn push(

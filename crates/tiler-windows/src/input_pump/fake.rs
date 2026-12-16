@@ -11,6 +11,19 @@ pub struct FakeBackend {
     pub keyboard_script: VecDeque<bool>,
     /// Scripted unhook results, consumed in order (defaults to success).
     pub unhook_script: VecDeque<bool>,
+    /// Scripted landmark-rebind results, consumed in order (defaults to
+    /// success when the script is empty): `true` reads `Live`, `false`
+    /// reads `Absent`. [`Self::rebind_retained_script`] queues a
+    /// `Retained` outcome (real unhook failure) at its position instead.
+    pub rebind_script: VecDeque<bool>,
+    /// Positions (consumed one per rebind attempt) that read `Retained`
+    /// instead of the scripted bool: `true` = retain the handle.
+    pub rebind_retained_script: VecDeque<bool>,
+    /// Landmark rebind attempts so far.
+    pub rebind_attempts: u32,
+    /// Optional transition at the native rebind boundary (Windows tests).
+    #[cfg(windows)]
+    pub during_rebind: Option<fn()>,
     /// Keyboard install attempts so far.
     pub keyboard_attempts: u32,
     /// Message drains requested (two per completed pump step).
@@ -45,6 +58,11 @@ impl FakeBackend {
         Self {
             keyboard_script: keyboard_script.into(),
             unhook_script,
+            rebind_script: VecDeque::new(),
+            rebind_retained_script: VecDeque::new(),
+            rebind_attempts: 0,
+            #[cfg(windows)]
+            during_rebind: None,
             keyboard_attempts: 0,
             pump_turns: 0,
             pump_timeouts: Vec::new(),

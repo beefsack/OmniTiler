@@ -36,13 +36,17 @@
 //!
 //! # Files and failure behavior
 //!
-//! The active file rotates at [`FILE_CAP_BYTES`] (5 MiB), at the earliest
-//! record boundary: before appending a record that would exceed the cap, the
-//! writer flushes and closes the active file, renames it over `<name>.1`
-//! (never unlinking the old `.1` first), and opens a fresh active file. The
-//! buffer stays open between records; a batch flushes once at its end, plus
-//! the necessary flush/close before each rename. Files this logger creates
-//! never exceed 5 MiB; for them, one stream retains at most 2 x 5 MiB.
+//! The active structured file rotates at [`FILE_CAP_BYTES`] (5 MiB), at the
+//! earliest record boundary: before appending a record that would exceed the
+//! cap, the writer flushes and closes the active file, renames it over
+//! `<name>.1` (never unlinking the old `.1` first), and opens a fresh active
+//! file. The buffer stays open between records; a batch flushes once at its
+//! end, plus the necessary flush/close before each rename. Files this logger
+//! creates never exceed 5 MiB; for them, one stream retains at most 2 x 5 MiB.
+//! The pre-formatted proof writer instead uses [`CapPolicy::StopAtCap`]: at
+//! its explicit 16 MiB cap it writes one `log-capped` marker and drops every
+//! later row, never creating `<name>.1`, because proof readers address the
+//! single run file by stable offsets.
 //!
 //! Pre-existing files are adopted without being read, copied, truncated, or
 //! rewritten. Their length is read once from metadata. An active file already
@@ -87,8 +91,74 @@ pub const RING_CAPACITY: usize = 512;
 /// Rotate a stream at 5 MiB; the previous generation is replaced.
 pub const FILE_CAP_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Single-row cap of the shared pre-formatted writer (the proof/legacy JSON
+/// grammar rows bounded exactly like the previous synchronous Windows sink).
+pub const RAW_LINE_CAP_BYTES: usize = 64 * 1024;
+
+/// File cap of the shared pre-formatted writer (its per-run proof file bound).
+pub const RAW_FILE_CAP_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Suffix of the one previous stream generation.
 const ROTATED_SUFFIX: &str = ".1";
+
+/// How the writer announces ring overflow. Structured streams use the
+/// schema marker; pre-formatted (proof) streams use a JSON row in their own
+/// grammar so their readers stay parseable without adopting the schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowMarker {
+    /// `WARN | log | lines-dropped | component=<c> dropped=<n>`.
+    Structured,
+    /// `{"event":"lines-dropped","dropped":<n>}` in the stream grammar.
+    Json,
+}
+
+/// What the writer does when the next record would cross the file cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapPolicy {
+    /// Rotate to one `.1` generation and continue in a fresh active file
+    /// (structured daemon streams).
+    Rotate,
+    /// Write one bounded capped marker, then drop all later records in this
+    /// writer's lifetime. Never creates `<name>.1` (per-run proof files:
+    /// stable-offset readers own the single file).
+    StopAtCap,
+}
+
+/// Writer bounds/marker policy for one writer thread.
+///
+/// [`WriterConfig::STRUCTURED`] preserves the production stream bounds
+/// byte-for-byte; [`WriterConfig::RAW_JSON`] carries the explicit
+/// opted-in proof grammar bounds (64 KiB rows, larger per-run file) with
+/// the same drop-oldest ring, zero-idle-wakeup writer mechanics, and a
+/// [`CapPolicy::StopAtCap`] stop instead of rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WriterConfig {
+    file_cap_bytes: u64,
+    line_cap_bytes: usize,
+    overflow: OverflowMarker,
+    cap_policy: CapPolicy,
+}
+
+impl WriterConfig {
+    /// Production structured stream: 512-line ring, 5 MiB rotation, 4 KiB
+    /// formatted-line cap (enforced by the formatter), schema drop marker.
+    const STRUCTURED: Self = Self {
+        file_cap_bytes: FILE_CAP_BYTES,
+        line_cap_bytes: crate::format::LINE_CAP_BYTES,
+        overflow: OverflowMarker::Structured,
+        cap_policy: CapPolicy::Rotate,
+    };
+
+    /// Opted-in proof JSON stream: 512-line ring, 16 MiB stop-at-cap file
+    /// bound, 64 KiB rows, JSON drop marker. Never rotates: the per-run
+    /// file's stable offsets are the reader contract.
+    const RAW_JSON: Self = Self {
+        file_cap_bytes: RAW_FILE_CAP_BYTES,
+        line_cap_bytes: RAW_LINE_CAP_BYTES,
+        overflow: OverflowMarker::Json,
+        cap_policy: CapPolicy::StopAtCap,
+    };
+}
 
 /// One host-managed log stream.
 ///
@@ -269,9 +339,24 @@ impl Logger {
         Self::open_path(stream, Some(stream.path_in(dir)))
     }
 
+    /// Inert logger: records are dropped, level changes are local no-ops,
+    /// and no file or thread is created. For seams constructed outside a
+    /// serving lifetime (direct fixtures, detached producers).
+    pub fn inert() -> (Self, LoggerHandle) {
+        let inner = Arc::new(LoggerInner {
+            level: AtomicU8::new(Level::DEFAULT.as_u8()),
+            stopped: AtomicBool::new(true),
+            shared: None,
+        });
+        let logger = Self {
+            inner: Arc::clone(&inner),
+        };
+        (logger, LoggerHandle { inner, join: None })
+    }
+
     fn open_path(stream: Stream, path: Option<PathBuf>) -> (Self, LoggerHandle) {
         let (shared, join) = match path {
-            Some(path) => start_writer(stream, path),
+            Some(path) => start_writer(stream.component(), WriterConfig::STRUCTURED, path),
             None => (None, None),
         };
         let inner = Arc::new(LoggerInner {
@@ -300,31 +385,12 @@ impl Logger {
         if self.inner.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let Some(shared) = self.inner.shared.as_ref() else {
+        if self.inner.shared.is_none() {
             return;
-        };
+        }
 
         let line = format_line(level, component, event, fields, SystemTime::now());
-        let evicted = {
-            let mut state = lock(&shared.state);
-            if state.shutdown {
-                return;
-            }
-            let evicted = if state.queue.len() >= RING_CAPACITY {
-                state.queue.pop_front()
-            } else {
-                None
-            };
-            if evicted.is_some() {
-                state.dropped_total = state.dropped_total.saturating_add(1);
-                state.dropped_since_marker = state.dropped_since_marker.saturating_add(1);
-            }
-            state.queue.push_back(line);
-            evicted
-        };
-        // Free an evicted line outside the ring lock.
-        drop(evicted);
-        shared.ready.notify_one();
+        enqueue(&self.inner, line);
     }
 
     /// Current live filtering threshold.
@@ -348,6 +414,149 @@ impl Logger {
             return 0;
         };
         lock(&shared.state).dropped_total
+    }
+}
+
+/// Pre-formatted line writer sharing the structured writer's ring, writer
+/// thread, rotation, and flush discipline under [`WriterConfig::RAW_JSON`]
+/// bounds.
+///
+/// Callers format one single-line JSON row themselves (proof/legacy
+/// grammar) and hand it over; this type adds the row termination, the
+/// 64 KiB per-row omission marker, the 512-line drop-oldest ring with its
+/// JSON drop marker, and the 16 MiB stop-at-cap bound on the writer
+/// thread. Producers never perform file I/O. Clones share one writer.
+/// Create exactly one owner per path, like [`Logger`].
+///
+/// The handle owns shutdown: [`RawWriterHandle::shutdown`] drains, flushes,
+/// and joins. Dropping the last owner signals shutdown without joining.
+/// Logging after shutdown is a no-op. There is no level gate: admission is
+/// the caller's opt-in, so disabled proof runs construct no writer at all.
+#[derive(Clone)]
+pub struct RawWriter {
+    inner: Arc<LoggerInner>,
+}
+
+/// Non-cloneable lifecycle handle for one [`RawWriter`] writer.
+pub struct RawWriterHandle {
+    inner: Arc<LoggerInner>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RawWriter {
+    /// Open the pre-formatted JSON stream at `path`, creating parent
+    /// directories and the file itself synchronously (refusing to reuse an
+    /// existing file, exactly like the previous Windows per-run proof log:
+    /// one run never overwrites another run's file).
+    ///
+    /// Never fails: any refusal (preexisting path, unusable directory, or
+    /// writer-thread spawn failure) yields an inert writer whose rows are
+    /// dropped. The synchronous creation is a startup-only operation, never
+    /// a per-row cost; every row after it flows through the async ring.
+    pub fn open_json_file(path: &Path) -> (Self, RawWriterHandle) {
+        Self::open_json_file_result(path).unwrap_or_else(|_| Self::inert())
+    }
+
+    /// [`Self::open_json_file`] returning the refusal: `AlreadyExists` when
+    /// `path` preexists (the one-run file rule), other errors for unusable
+    /// paths. On success the file exists and is empty.
+    pub fn open_json_file_result(path: &Path) -> io::Result<(Self, RawWriterHandle)> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            private_dir(parent)?;
+        }
+        // create_new refuses a preexisting file, matching the one-run rule.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        drop(file);
+        Ok(Self::open_raw_json(path))
+    }
+
+    /// Open the pre-formatted JSON stream at `path` without the create-new
+    /// refusal: an existing regular file under the cap is appended to, an
+    /// existing file at or over the cap stops at the cap (one marker if it
+    /// still fits, then drops); a missing file is created on first write.
+    /// For injected test directories and future proof surfaces that do not
+    /// need the one-run rule.
+    pub fn open_raw_json(path: &Path) -> (Self, RawWriterHandle) {
+        let (shared, join) = start_writer(
+            Component::Daemon,
+            WriterConfig::RAW_JSON,
+            path.to_path_buf(),
+        );
+        let inner = Arc::new(LoggerInner {
+            level: AtomicU8::new(Level::DEFAULT.as_u8()),
+            stopped: AtomicBool::new(false),
+            shared,
+        });
+        let writer = Self {
+            inner: Arc::clone(&inner),
+        };
+        (writer, RawWriterHandle { inner, join })
+    }
+
+    fn inert() -> (Self, RawWriterHandle) {
+        let inner = Arc::new(LoggerInner {
+            level: AtomicU8::new(Level::DEFAULT.as_u8()),
+            stopped: AtomicBool::new(true),
+            shared: None,
+        });
+        let writer = Self {
+            inner: Arc::clone(&inner),
+        };
+        (writer, RawWriterHandle { inner, join: None })
+    }
+
+    /// Enqueue one pre-formatted row (without trailing newline). Rows over
+    /// the 64 KiB cap are replaced by the bounded omission marker; the
+    /// marker names the rejected size, never the content. The row has
+    /// already been formatted by the caller, so this method only bounds,
+    /// copies (when oversized), and enqueues.
+    pub fn write_line(&self, line: &str) {
+        if self.inner.stopped.load(Ordering::Relaxed) || self.inner.shared.is_none() {
+            return;
+        }
+        let owned;
+        let terminated = if line.len() > RAW_LINE_CAP_BYTES {
+            owned = format!(
+                "{{\"event\":\"log-line-omitted\",\"bytes\":{},\"cap_bytes\":{}}}\n",
+                line.len(),
+                RAW_LINE_CAP_BYTES
+            );
+            owned.as_str()
+        } else if line.ends_with('\n') {
+            line
+        } else {
+            owned = format!("{line}\n");
+            owned.as_str()
+        };
+        enqueue(&self.inner, terminated.to_owned());
+    }
+
+    /// Cumulative ring-overflow evictions since this writer was opened.
+    /// Query-only and not on the logging hot path.
+    pub fn dropped_total(&self) -> u64 {
+        let Some(shared) = self.inner.shared.as_ref() else {
+            return 0;
+        };
+        lock(&shared.state).dropped_total
+    }
+}
+
+impl RawWriterHandle {
+    /// Request shutdown, drain queued rows, flush, and join the writer.
+    /// After this call the writer clones are inert.
+    pub fn shutdown(self) {
+        let Self { inner, join } = self;
+        inner.request_shutdown();
+        if let Some(join) = join
+            && join.thread().id() != std::thread::current().id()
+        {
+            let _ = join.join();
+        }
     }
 }
 
@@ -411,19 +620,48 @@ fn current_level(inner: &LoggerInner) -> Level {
 }
 
 fn start_writer(
-    stream: Stream,
+    component: Component,
+    config: WriterConfig,
     path: PathBuf,
 ) -> (Option<Arc<WriterShared>>, Option<JoinHandle<()>>) {
-    let shared = Arc::new(WriterShared::new());
+    let shared = Arc::new(WriterShared::new(RING_CAPACITY));
     let writer_shared = Arc::clone(&shared);
-    let component = stream.component();
     match std::thread::Builder::new()
         .name("omnitiler-log".to_owned())
-        .spawn(move || writer_loop(writer_shared, path, component))
+        .spawn(move || writer_loop(writer_shared, path, component, config))
     {
         Ok(join) => (Some(shared), Some(join)),
         Err(_) => (None, None),
     }
+}
+
+/// Enqueue one already-formatted line with drop-oldest accounting. Shared by
+/// the structured [`Logger`] and the pre-formatted raw writer: the ring lock
+/// covers only in-memory queue mutation, never formatting or file I/O.
+fn enqueue(inner: &LoggerInner, line: String) {
+    let Some(shared) = inner.shared.as_ref() else {
+        return;
+    };
+    let evicted = {
+        let mut state = lock(&shared.state);
+        if state.shutdown {
+            return;
+        }
+        let evicted = if state.queue.len() >= state.capacity {
+            state.queue.pop_front()
+        } else {
+            None
+        };
+        if evicted.is_some() {
+            state.dropped_total = state.dropped_total.saturating_add(1);
+            state.dropped_since_marker = state.dropped_since_marker.saturating_add(1);
+        }
+        state.queue.push_back(line);
+        evicted
+    };
+    // Free an evicted line outside the ring lock.
+    drop(evicted);
+    shared.ready.notify_one();
 }
 
 struct WriterShared {
@@ -434,9 +672,9 @@ struct WriterShared {
 }
 
 impl WriterShared {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
-            state: Mutex::new(RingState::new()),
+            state: Mutex::new(RingState::new(capacity)),
             ready: Condvar::new(),
             #[cfg(test)]
             test_gate: TestGate::default(),
@@ -446,18 +684,20 @@ impl WriterShared {
 
 struct RingState {
     queue: VecDeque<String>,
+    capacity: usize,
     shutdown: bool,
     dropped_total: u64,
     dropped_since_marker: u64,
 }
 
 impl RingState {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
             // Preallocated for the full ring: pushes never allocate while the
             // lock is held. The writer swaps in an equally preallocated empty
             // queue at each batch boundary.
-            queue: VecDeque::with_capacity(RING_CAPACITY),
+            queue: VecDeque::with_capacity(capacity),
+            capacity,
             shutdown: false,
             dropped_total: 0,
             dropped_since_marker: 0,
@@ -465,10 +705,15 @@ impl RingState {
     }
 }
 
-fn writer_loop(shared: Arc<WriterShared>, path: PathBuf, component: Component) {
+fn writer_loop(
+    shared: Arc<WriterShared>,
+    path: PathBuf,
+    component: Component,
+    config: WriterConfig,
+) {
     crate::panic_hook::set_current_thread_role(crate::panic_hook::PanicRole::Logger);
 
-    let mut writer = FileWriter::new(path, component);
+    let mut writer = FileWriter::new(path, component, config);
     let mut batch = VecDeque::with_capacity(RING_CAPACITY);
 
     loop {
@@ -518,22 +763,30 @@ fn writer_loop(shared: Arc<WriterShared>, path: PathBuf, component: Component) {
     }
 }
 
+/// Worst-case bytes of the proof `log-capped` marker plus newline, reserved
+/// on every StopAtCap admission check so the closing marker always fits.
+const CAPPED_MARKER_RESERVE_BYTES: u64 = 64;
+
 struct FileWriter {
     path: PathBuf,
     component: Component,
     file: Option<BufWriter<File>>,
     bytes: u64,
     pending_dropped: u64,
+    capped: bool,
+    config: WriterConfig,
 }
 
 impl FileWriter {
-    fn new(path: PathBuf, component: Component) -> Self {
+    fn new(path: PathBuf, component: Component, config: WriterConfig) -> Self {
         Self {
             path,
             component,
             file: None,
             bytes: 0,
             pending_dropped: 0,
+            capped: false,
+            config,
         }
     }
 
@@ -551,10 +804,20 @@ impl FileWriter {
             return;
         }
 
+        if self.capped {
+            // StopAtCap already closed the stream: the capped marker was
+            // the final row in this writer's lifetime.
+            self.pending_dropped = 0;
+            return;
+        }
         if self.pending_dropped > 0 {
-            let marker = lines_dropped_line(self.pending_dropped, self.component);
+            let marker = overflow_line(self.pending_dropped, self.component, self.config.overflow);
             if self.append_record(&marker).is_err() {
                 self.abandon();
+                return;
+            }
+            if self.capped {
+                self.pending_dropped = 0;
                 return;
             }
         }
@@ -563,6 +826,9 @@ impl FileWriter {
             if self.append_record(line).is_err() {
                 self.abandon();
                 return;
+            }
+            if self.capped {
+                break;
             }
         }
 
@@ -580,31 +846,70 @@ impl FileWriter {
         }
     }
 
-    /// Append one complete record, rotating first if it would cross the cap.
+    /// Append one complete record. Rotate policy: rotate first if the
+    /// record would cross the cap. StopAtCap policy: if admitting the
+    /// record (with the marker reserve) would cross the cap, write the
+    /// one `log-capped` marker instead, mark the writer capped, and drop
+    /// this and every later record.
     fn append_record(&mut self, record: &str) -> io::Result<()> {
         let len = record.len() as u64;
-        if len > FILE_CAP_BYTES {
+        if len > self.config.file_cap_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "log record exceeds the file cap",
             ));
         }
-        if self.bytes.saturating_add(len) > FILE_CAP_BYTES {
+        if self.capped {
+            return Ok(());
+        }
+        if self.config.cap_policy == CapPolicy::StopAtCap {
+            let needed = self
+                .bytes
+                .saturating_add(len)
+                .saturating_add(CAPPED_MARKER_RESERVE_BYTES);
+            if needed > self.config.file_cap_bytes {
+                return self.close_at_cap();
+            }
+        } else if self.bytes.saturating_add(len) > self.config.file_cap_bytes {
             self.rotate()?;
             // A fresh active file is normally empty; refuse to exceed the cap
             // if a concurrent creator planted an oversized file.
-            if self.bytes.saturating_add(len) > FILE_CAP_BYTES {
+            if self.bytes.saturating_add(len) > self.config.file_cap_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "fresh log file exceeds the cap",
                 ));
             }
         }
+        self.write_record(record)
+    }
+
+    fn write_record(&mut self, record: &str) -> io::Result<()> {
         let Some(file) = self.file.as_mut() else {
             return Err(io::Error::other("log file is not open"));
         };
         file.write_all(record.as_bytes())?;
-        self.bytes = self.bytes.saturating_add(len);
+        self.bytes = self.bytes.saturating_add(record.len() as u64);
+        Ok(())
+    }
+
+    /// StopAtCap closure: admit the bounded marker only while it fits the
+    /// raw cap (the reserve guarantees room for writer-owned files), then
+    /// stop admitting records for this writer's lifetime.
+    fn close_at_cap(&mut self) -> io::Result<()> {
+        match self.config.overflow {
+            OverflowMarker::Json => {
+                let marker = format!(
+                    "{{\"event\":\"log-capped\",\"cap_bytes\":{}}}\n",
+                    self.config.file_cap_bytes
+                );
+                if self.bytes.saturating_add(marker.len() as u64) <= self.config.file_cap_bytes {
+                    self.write_record(&marker)?;
+                }
+            }
+            OverflowMarker::Structured => {}
+        }
+        self.capped = true;
         Ok(())
     }
 
@@ -652,6 +957,8 @@ impl FileWriter {
     }
 
     fn abandon(&mut self) {
+        // Keep the capped latch: an I/O retry must never reopen admission
+        // (and never rotate) a proof file that already stopped at its cap.
         self.file = None;
         self.bytes = 0;
     }
@@ -663,18 +970,23 @@ fn rotated_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn lines_dropped_line(dropped: u64, component: Component) -> String {
-    let fields = [
-        Field::text(FieldKey::Component, component.as_str()),
-        Field::display(FieldKey::Dropped, &dropped),
-    ];
-    format_line(
-        Level::Warn,
-        Component::Log,
-        Event::LinesDropped,
-        &fields,
-        SystemTime::now(),
-    )
+fn overflow_line(dropped: u64, component: Component, overflow: OverflowMarker) -> String {
+    match overflow {
+        OverflowMarker::Structured => {
+            let fields = [
+                Field::text(FieldKey::Component, component.as_str()),
+                Field::display(FieldKey::Dropped, &dropped),
+            ];
+            format_line(
+                Level::Warn,
+                Component::Log,
+                Event::LinesDropped,
+                &fields,
+                SystemTime::now(),
+            )
+        }
+        OverflowMarker::Json => format!("{{\"event\":\"lines-dropped\",\"dropped\":{dropped}}}\n"),
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1037,7 +1349,7 @@ mod tests {
     fn file_writer_rotates_at_record_boundaries_and_replaces_generation() {
         let dir = TestDir::new();
         let path = dir.path.join("daemon.log");
-        let mut writer = FileWriter::new(path.clone(), Component::Daemon);
+        let mut writer = FileWriter::new(path.clone(), Component::Daemon, WriterConfig::STRUCTURED);
         let line = padded_line(4_000);
         let batch = batch_of(&line, RING_CAPACITY);
         let batch_bytes = (RING_CAPACITY * 4_000) as u64;
@@ -1074,12 +1386,51 @@ mod tests {
     }
 
     #[test]
+    fn stop_at_cap_proof_writer_never_rotates_and_stops_after_marker() {
+        let dir = TestDir::new();
+        let path = dir.path.join("run-proof.log");
+        let mut config = WriterConfig::RAW_JSON;
+        config.file_cap_bytes = 1_000;
+        let mut writer = FileWriter::new(path.clone(), Component::Daemon, config);
+        // 900 bytes fit with the marker reserve; the next row would cross,
+        // so it and every later row are replaced by the single marker.
+        let first = batch_of(&padded_line(900), 1);
+        let later = batch_of(&padded_line(100), 3);
+        writer.write_batch(&first, 0);
+        writer.write_batch(&later, 0);
+        writer.write_batch(&later, 0);
+        drop(writer);
+
+        let text = read(&path);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap().len(),
+            899,
+            "first row survives intact"
+        );
+        let marker: &str = lines.next().expect("one capped marker");
+        assert_eq!(marker, "{\"event\":\"log-capped\",\"cap_bytes\":1000}");
+        assert!(
+            lines.next().is_none(),
+            "later rows are dropped, not rotated"
+        );
+        assert!(
+            std::fs::metadata(&path).unwrap().len() <= 1_000,
+            "proof file stays at or under its explicit cap"
+        );
+        assert!(
+            !rotated_path(&path).exists(),
+            "proof contract: no .1 sibling is ever created"
+        );
+    }
+
+    #[test]
     fn oversized_preexisting_active_file_is_rotated_intact() {
         let dir = TestDir::new();
         let path = dir.path.join("daemon.log");
         let oversized = FILE_CAP_BYTES + 100;
         std::fs::write(&path, vec![b'x'; oversized as usize]).unwrap();
-        let mut writer = FileWriter::new(path.clone(), Component::Daemon);
+        let mut writer = FileWriter::new(path.clone(), Component::Daemon, WriterConfig::STRUCTURED);
         let line = padded_line(100);
         let batch = batch_of(&line, 1);
         writer.write_batch(&batch, 0);
@@ -1101,7 +1452,7 @@ mod tests {
         let blocked = dir.path.join("blocked");
         std::fs::write(&blocked, b"not a directory").unwrap();
         let path = blocked.join("daemon.log");
-        let mut writer = FileWriter::new(path.clone(), Component::Daemon);
+        let mut writer = FileWriter::new(path.clone(), Component::Daemon, WriterConfig::STRUCTURED);
         let line = padded_line(100);
         let batch = batch_of(&line, 1);
 
@@ -1182,7 +1533,8 @@ mod tests {
         let dir = TestDir::new();
         let socket = dir.path.join("daemon.log");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let mut writer = FileWriter::new(socket.clone(), Component::Daemon);
+        let mut writer =
+            FileWriter::new(socket.clone(), Component::Daemon, WriterConfig::STRUCTURED);
         let batch = batch_of(&padded_line(100), 1);
         writer.write_batch(&batch, 0);
         assert!(std::fs::metadata(&socket).unwrap().file_type().is_socket());

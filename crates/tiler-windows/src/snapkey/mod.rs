@@ -33,6 +33,10 @@ mod intents;
 mod push_command;
 mod push_select;
 mod queue;
+mod record_lane;
+mod record_lease;
+mod record_state;
+mod record_translate;
 #[cfg(windows)]
 pub mod sys;
 
@@ -68,6 +72,13 @@ pub use queue::{
     QueuedWorkspaceTilingIntent, SnapOrigin, SnapQueue, classify_and_queue, resolve_origin,
     stamp_mask_result, win_up_mask_reserve,
 };
+pub use record_lane::{RecordLane, RecordLaneDecision, RecordLaneEvent};
+pub use record_lease::{
+    CaptureClaim, CaptureLease, CaptureLeaseError, CaptureLeaseSnapshot, MAX_TTL_MS, MIN_TTL_MS,
+    RawRecordedKey, RecordSlot,
+};
+pub use record_state::{recorder_lease, recorder_now_ms};
+pub use record_translate::{RecordedModifiers, WindowsRecordedKey, translate_raw_key};
 
 #[cfg(test)]
 #[path = "tests_shift_sync.rs"]

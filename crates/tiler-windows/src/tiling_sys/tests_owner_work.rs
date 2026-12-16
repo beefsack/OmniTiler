@@ -25,7 +25,7 @@ fn log_lines(path: &std::path::Path) -> Vec<String> {
 fn hidden_hide_dedupes_identical_repeats_but_keeps_first_and_reason_change() {
     let log_path = temp_log("hide-dedup");
     let mut state = super::rmax03_adapter_tests::test_state();
-    state.log_path = log_path.clone();
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&log_path);
     state.trace = true;
     // First hide logs (proof scripts need the first hide, not repeats).
     hide_border(&mut state, "idle");
@@ -38,6 +38,7 @@ fn hidden_hide_dedupes_identical_repeats_but_keeps_first_and_reason_change() {
     // Reason changes still log.
     hide_border(&mut state, "suspended");
     hide_underlay(&mut state, "suspended");
+    state.log_path.shutdown();
     let lines = log_lines(&log_path);
     let _ = std::fs::remove_file(&log_path);
     let borders: Vec<&String> = lines
@@ -64,7 +65,8 @@ fn owner_work_guard_stays_silent_when_trace_disabled_or_quiet() {
     // Trace-disabled: arm is a no-op and no file appears.
     let log_path = temp_log("disabled");
     {
-        let mut guard = OwnerWorkGuard::begin(false, &log_path, 0, 7, None);
+        let mut guard =
+            OwnerWorkGuard::begin(false, &crate::owner_log::OwnerLog::disabled(), 0, 7, None);
         guard.arm(3, 1, 1, 1, true);
         guard.add_border_refresh(Duration::from_micros(5));
     }
@@ -76,7 +78,9 @@ fn owner_work_guard_stays_silent_when_trace_disabled_or_quiet() {
     let log_path = temp_log("quiet");
     {
         let mut health = Health::new();
-        let _guard = OwnerWorkGuard::begin(true, &log_path, 0, 7, Some(&mut health));
+        let owner = crate::owner_log::OwnerLog::proof_at(&log_path);
+        let _guard = OwnerWorkGuard::begin(true, &owner, 0, 7, Some(&mut health));
+        owner.shutdown();
         assert_eq!(log_lines(&log_path).len(), 0);
     }
     assert_eq!(log_lines(&log_path).len(), 0);
@@ -89,8 +93,9 @@ fn owner_work_guard_aggregates_instead_of_per_wake_writes() {
     // line; the early-return path still commits exactly once via RAII.
     let log_path = temp_log("aggregate");
     let mut health = Health::new();
+    let owner = crate::owner_log::OwnerLog::proof_at(&log_path);
     {
-        let mut guard = OwnerWorkGuard::begin(true, &log_path, 4, 9, Some(&mut health));
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 4, 9, Some(&mut health));
         assert!(
             !guard.timing_active(),
             "guard starts disarmed so quiet paths stay silent"
@@ -103,9 +108,10 @@ fn owner_work_guard_aggregates_instead_of_per_wake_writes() {
     }
     {
         // Early exit without `finish_turn`: `Drop` still commits.
-        let mut guard = OwnerWorkGuard::begin(true, &log_path, 5, 10, Some(&mut health));
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 5, 10, Some(&mut health));
         guard.arm(1, 0, 1, 0, false);
     }
+    owner.shutdown();
     assert_eq!(
         log_lines(&log_path).len(),
         0,
@@ -135,12 +141,14 @@ fn owner_work_guard_outlier_is_immediate_and_counted_in_summary() {
     // carries the outlier total (immediate records keep window data).
     let log_path = temp_log("outlier");
     let mut health = Health::new();
+    let owner = crate::owner_log::OwnerLog::proof_at(&log_path);
     {
-        let mut guard = OwnerWorkGuard::begin(true, &log_path, 6, 11, Some(&mut health));
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 6, 11, Some(&mut health));
         guard.arm(2, 1, 0, 0, false);
         std::thread::sleep(Duration::from_millis(60));
         guard.finish_turn(false);
     }
+    owner.shutdown();
     let lines = log_lines(&log_path);
     let _ = std::fs::remove_file(&log_path);
     assert_eq!(lines.len(), 1, "{lines:?}");

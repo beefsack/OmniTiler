@@ -110,7 +110,7 @@ pub(super) fn resolve_chord_target(
 
 /// Settle one rejected chord with its origin (and window when carried).
 pub(super) fn settle_chord_reject(
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     settle: &dyn Fn(&'static str) -> serde_json::Value,
     origin: &SnapOrigin,
     reject: &ChordReject,

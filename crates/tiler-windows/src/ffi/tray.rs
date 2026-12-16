@@ -54,6 +54,20 @@
 //! and returns FALSE only after cleanup — the OS shutdown timeout is
 //! the only deadline. Ctrl+C/Break return TRUE at once. This bounds
 //! nothing about `WM_ENDSESSION`, whose early-return limit stands above.
+//!
+//! Power/session/desktop landmarks (`WM_POWERBROADCAST`,
+//! `WM_WTSSESSION_CHANGE` for this session only, and the accessibility
+//! desktop-switch event) take the same atomic-only shape below: the
+//! procedure (or the WinEvent sink) only latches, never discards or
+//! rebinds inline — the owner loop consumes the latch on its next turn,
+//! drops carried input edges through the ordered pump inbox, and
+//! rebinds the keyboard hook on the pump thread after a real
+//! resume/unlock/connect. Windows sends no explicit notification when a
+//! low-level keyboard hook is silently evicted on an unchanged session
+//! (the `LowLevelHooksTimeout` removes it without telling the process),
+//! and no probe or timer here pretends otherwise: landmark recovery is
+//! the documented-detection path, and the preserved keyless callback
+//! histogram across a rebind is the headroom evidence, not a detector.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -61,7 +75,7 @@ use std::os::windows::io::OwnedHandle;
 use std::rc::Rc;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use windows_sys::Win32::Foundation::HWND;
@@ -116,7 +130,7 @@ struct Inner {
     stop: Arc<AtomicBool>,
     stop_poll: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     menu_tracking: bool,
-    log_path: Option<std::path::PathBuf>,
+    log_path: Option<crate::owner_log::OwnerLog>,
     workspace_current: Option<bool>,
     workspace_scope: Option<(String, String)>,
     workspace_default: bool,
@@ -127,6 +141,10 @@ struct Inner {
     pager_active: Option<String>,
     ordinal: Option<u32>,
     settings_dir: Option<std::path::PathBuf>,
+    /// `WTSRegisterSessionNotification` succeeded for this window
+    /// (`NOTIFY_FOR_THIS_SESSION`): same-session lock/unlock and
+    /// connect/disconnect notifications land on `tray_wnd_proc`.
+    session_registered: bool,
 }
 
 impl Inner {
@@ -387,6 +405,182 @@ pub(crate) fn reset_terminal_stop_for_test() {
 #[cfg(test)]
 pub(crate) static TERMINAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+// ---------------------------------------------------------------------------
+// Recovery landmark latch (power suspend/resume, session
+// lock/unlock/connect/disconnect, desktop switch).
+//
+// Pure decoding lives in `crate::tray`; this is the native-adjacent
+// latch only: one packed atomic (generation | kind code | active |
+// effective-recovery | suspended | locked | connected), no locks, no
+// allocation, no owner callouts on the signaling paths — safe from the
+// window procedure, the first-run procedure, and the WinEvent sink.
+// Noting a landmark never discards or rebinds inline: the owner loop
+// takes the latch on its next turn (the tray procedure runs on that
+// same thread, so the message wake already delivered it) and routes
+// discard/recovery through the ordered input inbox.
+//
+// Causal freshness: every note bumps the generation and REPLACES the
+// pending kind — a later suspend/lock/disconnect supersedes an
+// un-consumed resume/unlock/connect, never merely reorders a sticky
+// recovery bit after it. The packed session-state flags track the real
+// transitions (`crate::tray::LandmarkState::observe`): only a genuine
+// transition into an interactive state latches effective recovery, so
+// a duplicate unlock while already unlocked (or a locked-state
+// desktop notification echoing the earlier lock) recovers nothing.
+// Desktop-switch notifications while blocked (suspended/locked/
+// disconnected) update state without latching effective recovery.
+// ---------------------------------------------------------------------------
+
+/// Packed landmark latch: `generation<<32 | kind<<16 | flags<<8 | active`.
+/// Flag bits: 1 effective-recovery, 2 suspended, 4 locked, 8 connected.
+static LANDMARK_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn landmark_pack(
+    generation: u32,
+    code: u32,
+    effective_recovery: bool,
+    state: crate::tray::LandmarkState,
+    active: bool,
+) -> u64 {
+    let mut flags = 0u64;
+    if effective_recovery {
+        flags |= 1;
+    }
+    if state.suspended {
+        flags |= 2;
+    }
+    if state.locked {
+        flags |= 4;
+    }
+    if state.connected {
+        flags |= 8;
+    }
+    ((generation as u64) << 32) | (((code as u64) & 0xff) << 16) | (flags << 8) | (active as u64)
+}
+
+/// Decode the packed latch fields. Initialization is keyed on
+/// generation+code, NEVER on the flags byte: a plain disconnect with
+/// no lock/suspend legitimately packs flags == 0 (connected bit
+/// clear), which must not read back as the interactive initial
+/// state. Only the never-noted/reset value (generation 0, code 0)
+/// decodes interactive.
+fn landmark_decode(current: u64) -> (u32, u32, bool, crate::tray::LandmarkState) {
+    let generation = (current >> 32) as u32;
+    let code = (current >> 16) as u32 & 0xff;
+    let flags = (current >> 8) as u32 & 0xff;
+    let initialized = generation != 0 || code != 0;
+    let state = crate::tray::LandmarkState {
+        suspended: flags & 2 != 0,
+        locked: flags & 4 != 0,
+        connected: if initialized { flags & 8 != 0 } else { true },
+    };
+    (generation, code, flags & 1 != 0, state)
+}
+
+/// Single source of truth for landmark freshness: one load of the
+/// packed latch. The pump consults this at its hook/install claim
+/// (never a copied check-then-act barrier): a recovery claims only
+/// when the snapshot generation is at or before its epoch AND the
+/// snapshot state is interactive, so the newest real event — noted
+/// at any time before the claim, consumed or not — supersedes every
+/// older recovery. `None` when no landmark was ever noted.
+#[must_use]
+pub(crate) fn landmark_snapshot() -> Option<(
+    u32,
+    crate::tray::LandmarkKind,
+    bool,
+    crate::tray::LandmarkState,
+)> {
+    let current = LANDMARK_STATE.load(Ordering::SeqCst);
+    let (generation, code, effective, state) = landmark_decode(current);
+    crate::tray::LandmarkKind::from_code(code).map(|kind| (generation, kind, effective, state))
+}
+
+/// Latch one landmark causally: bump the generation, replace the
+/// pending kind with the latest, and latch effective recovery only on
+/// a genuine transition into an interactive state. A note that
+/// changes no blocker (duplicate echo, or a desktop switch while
+/// blocked) is IGNORED entirely: no generation bump, no pending
+/// replacement, no wake — an un-consumed genuine recovery stays
+/// pending and readiness is preserved. Atomic-only CAS loop: safe
+/// from the window procedure and the WinEvent sink on any thread.
+pub(crate) fn note_landmark(kind: crate::tray::LandmarkKind) {
+    loop {
+        let current = LANDMARK_STATE.load(Ordering::SeqCst);
+        let (generation, _, _, state) = landmark_decode(current);
+        let observed = state.observe(kind);
+        if observed.unchanged {
+            return;
+        }
+        let next = landmark_pack(
+            generation.wrapping_add(1),
+            kind.code(),
+            observed.effective_recovery,
+            observed.state,
+            true,
+        );
+        if LANDMARK_STATE
+            .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Whether an un-consumed landmark is latched (staged-wake predicate).
+#[must_use]
+pub(crate) fn landmark_pending() -> bool {
+    LANDMARK_STATE.load(Ordering::SeqCst) & 1 != 0
+}
+
+/// Take the latched landmark once: clears the active bit (the
+/// generation, kind, and session-state flags stay for diagnostics and
+/// state continuity) and returns `(generation, kind,
+/// effective_recovery)`. `None` when nothing is pending.
+#[must_use]
+pub(crate) fn take_landmark() -> Option<(u32, crate::tray::LandmarkKind, bool)> {
+    loop {
+        let current = LANDMARK_STATE.load(Ordering::SeqCst);
+        if current & 1 == 0 {
+            return None;
+        }
+        let cleared = current & !1u64;
+        if LANDMARK_STATE
+            .compare_exchange_weak(current, cleared, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let generation = (current >> 32) as u32;
+            let code = (current >> 16) as u32 & 0xff;
+            let effective_recovery = current & (1 << 8) != 0;
+            return crate::tray::LandmarkKind::from_code(code)
+                .map(|kind| (generation, kind, effective_recovery));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_landmark_for_test() {
+    LANDMARK_STATE.store(0, Ordering::SeqCst);
+}
+
+/// Decode-and-dispatch one power/session message. `Some(reply)` when
+/// the message is a landmark (handled: latched); `None` falls through
+/// to normal procedure handling. Replies follow the documented
+/// contract per message: `WM_POWERBROADCAST` returns `TRUE` (1) when
+/// handled (it must not return 0 after processing), while
+/// `WM_WTSSESSION_CHANGE` may return 0. Atomic-only: no borrow, lock,
+/// native write, or teardown on this path.
+pub(crate) fn handle_landmark_message(msg: u32, wparam: usize) -> Option<isize> {
+    let kind = crate::tray::landmark_kind(msg, wparam)?;
+    note_landmark(kind);
+    if msg == crate::tray::POWER_BROADCAST_MESSAGE {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
 /// Decode-and-dispatch one terminal message. `Some(reply)` means the
 /// message is handled here (query vote `1`; confirmed/canceled end and
 /// quit `0`); `None` falls through to normal procedure handling. Only a
@@ -567,7 +761,7 @@ struct MenuSnapshot {
     toggle: Arc<Mutex<Option<ToggleScope>>>,
     select: Arc<Mutex<Option<SelectScope>>>,
     settings_dir: Option<std::path::PathBuf>,
-    log_path: Option<std::path::PathBuf>,
+    log_path: Option<crate::owner_log::OwnerLog>,
     workspace_scope: Option<(String, String)>,
     workspace_current_raw: Option<bool>,
 }
@@ -833,6 +1027,11 @@ unsafe extern "system" fn tray_wnd_proc(
     if let Some(reply) = handle_terminal_message(msg, wparam) {
         return reply;
     }
+    // Power/session landmarks next, same atomic-only discipline: latch
+    // and return 0 without touching guards, locks, or native state.
+    if let Some(reply) = handle_landmark_message(msg, wparam) {
+        return reply;
+    }
     if msg == WM_CREATE {
         let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
         unsafe {
@@ -915,7 +1114,7 @@ impl TrayWindow {
     pub fn create(
         conflict_empty: bool,
         settings_status: &str,
-        log_path: Option<std::path::PathBuf>,
+        log_path: Option<crate::owner_log::OwnerLog>,
         toggle: &Arc<Mutex<Option<ToggleScope>>>,
         select: &Arc<Mutex<Option<SelectScope>>>,
         settings_dir: Option<std::path::PathBuf>,
@@ -979,6 +1178,7 @@ impl TrayWindow {
             pager_active: None,
             ordinal: None,
             settings_dir,
+            session_registered: false,
         }));
         let raw: *mut RefCell<Inner> = &mut *state as *mut RefCell<Inner>;
         let hwnd = unsafe {
@@ -1022,6 +1222,21 @@ impl TrayWindow {
             return Err(err("error: tray CreateWindow failed"));
         }
         register_window(hwnd, raw);
+        // Same-session notifications only (`NOTIFY_FOR_THIS_SESSION`):
+        // lock/unlock and console/remote connect/disconnect for this
+        // session land on `tray_wnd_proc`. Best-effort: a refusal
+        // degrades to power landmarks plus the desktop-switch event,
+        // never a refused run. Mirrored in `Inner::session_registered`
+        // so `Drop` unregisters exactly what was registered.
+        let session_registered = unsafe {
+            windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+                hwnd,
+                windows_sys::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+            ) != 0
+        };
+        if session_registered && let Ok(mut inner) = state.try_borrow_mut() {
+            inner.session_registered = true;
+        }
         Ok(Self {
             hwnd,
             stop,
@@ -1030,6 +1245,19 @@ impl TrayWindow {
             state,
             _confined: std::marker::PhantomData,
         })
+    }
+
+    /// Whether same-session WTS notifications were registered at
+    /// creation (`NOTIFY_FOR_THIS_SESSION`). Cold-path startup
+    /// evidence only: when false, lock/unlock/connect landmarks
+    /// degrade to power plus desktop-switch recovery (still no
+    /// polling, timers, or per-key probes).
+    #[must_use]
+    pub fn session_notifications_registered(&self) -> bool {
+        self.state
+            .try_borrow()
+            .map(|inner| inner.session_registered)
+            .unwrap_or(false)
     }
 
     pub fn sync(&self, conflict_empty: bool, settings_status: &str, ordinal: Option<u32>) {
@@ -1143,11 +1371,19 @@ impl Drop for TrayWindow {
         // synchronous destroy (whose `WM_DESTROY` path fails closed on the
         // live guard instead of aliasing).
         let icons = self.state.try_borrow_mut().ok().map(|mut inner| {
+            let registered = inner.session_registered;
             inner.remove();
-            (inner.icon_normal, inner.icon_warning)
+            (inner.icon_normal, inner.icon_warning, registered)
         });
+        if let Some((_, _, true)) = icons {
+            unsafe {
+                let _ = windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(
+                    self.hwnd,
+                );
+            }
+        }
         unsafe {
-            if let Some((normal, warning)) = icons {
+            if let Some((normal, warning, _)) = icons {
                 DestroyIcon(normal);
                 DestroyIcon(warning);
             }
@@ -1237,6 +1473,9 @@ unsafe extern "system" fn first_run_wnd_proc(
     // Same atomic-only terminal handling as the tray procedure; the
     // dialog loop below observes the latch and dismisses promptly.
     if let Some(reply) = handle_terminal_message(msg, wparam) {
+        return reply;
+    }
+    if let Some(reply) = handle_landmark_message(msg, wparam) {
         return reply;
     }
     match msg {
@@ -1640,6 +1879,198 @@ mod tests {
         assert_eq!(quit, 0);
         assert_eq!(terminal_stop_token(), Some("session-end"));
         reset_terminal_stop_for_test();
+    }
+
+    #[test]
+    fn landmark_latch_replaces_stale_recovery_causally() {
+        use crate::tray::LandmarkKind as K;
+        let _latch_guard = TERMINAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_landmark_for_test();
+        assert!(take_landmark().is_none());
+        assert!(!landmark_pending());
+
+        // Plain discard: noted, taken once, then empty. Suspend is a
+        // real transition into blocked, so the following resume is a
+        // genuine effective recovery.
+        note_landmark(K::PowerSuspend);
+        assert!(landmark_pending());
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerSuspend, false))
+        );
+        assert!(take_landmark().is_none());
+
+        // Stale resume followed by suspend, un-consumed: the LATEST
+        // note wins and recovers nothing (this was the sticky-bit
+        // reorder bug). The state is blocked from the suspend above,
+        // so the resume would be effective — but the suspend after
+        // it supersedes before any take.
+        note_landmark(K::PowerResume);
+        note_landmark(K::PowerSuspend);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerSuspend, false)),
+            "a later suspend supersedes an un-consumed resume"
+        );
+
+        // Resume out of the suspended state taken above (real
+        // transition), then lock/unlock delivers an effective unlock.
+        note_landmark(K::PowerResume);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerResume, true))
+        );
+        note_landmark(K::SessionLock);
+        note_landmark(K::SessionUnlock);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::SessionUnlock, true))
+        );
+
+        // Duplicate unlock while already unlocked is IGNORED entirely:
+        // no latch, nothing to take (it must never cancel a pending
+        // recovery or drop readiness).
+        note_landmark(K::SessionUnlock);
+        assert!(take_landmark().is_none());
+        assert!(!landmark_pending());
+
+        // A duplicate resume AFTER a real resume must not supersede
+        // the pending genuine recovery: suspend, resume (effective,
+        // pending), resume again (duplicate) — the single pending
+        // recovery survives untouched.
+        note_landmark(K::PowerSuspend);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerSuspend, false))
+        );
+        note_landmark(K::PowerResume);
+        note_landmark(K::PowerResume);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerResume, true)),
+            "duplicate resume preserves the one pending rebind"
+        );
+
+        // Desktop switch while blocked (locked) is likewise ignored:
+        // the pending plain lock remains the latest real note.
+        note_landmark(K::SessionLock);
+        note_landmark(K::DesktopSwitch);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::SessionLock, false))
+        );
+
+        // Plain disconnect packs flags == 0 (connected bit clear, no
+        // lock/suspend): the decode must still read blocked, so a
+        // desktop switch does not recover, and connect then recovers.
+        note_landmark(K::SessionUnlock);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::SessionUnlock, true))
+        );
+        note_landmark(K::SessionDisconnect);
+        note_landmark(K::DesktopSwitch);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::SessionDisconnect, false)),
+            "disconnect-only blocked state survives decode (flags == 0)"
+        );
+        note_landmark(K::SessionConnect);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::SessionConnect, true))
+        );
+        // Already interactive: a duplicate unlock is ignored and the
+        // desktop switch itself recovers.
+        note_landmark(K::SessionUnlock);
+        note_landmark(K::DesktopSwitch);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::DesktopSwitch, true))
+        );
+        reset_landmark_for_test();
+    }
+
+    #[test]
+    fn landmark_dispatch_answers_zero_and_ignores_non_landmarks() {
+        use crate::tray::LandmarkKind as K;
+        let _latch_guard = TERMINAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Pure ids mirror the Win32 constants exactly (typo guard).
+        assert_eq!(
+            crate::tray::POWER_BROADCAST_MESSAGE,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST
+        );
+        assert_eq!(
+            crate::tray::WTS_SESSION_CHANGE_MESSAGE,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE
+        );
+        reset_landmark_for_test();
+        // Production procedure seam with a null HWND: landmark messages
+        // are handled before any validated-cell access.
+        let resume = unsafe {
+            tray_wnd_proc(
+                std::ptr::null_mut(),
+                crate::tray::POWER_BROADCAST_MESSAGE,
+                crate::tray::POWER_RESUME_AUTOMATIC_ID as usize,
+                0,
+            )
+        };
+        // WM_POWERBROADCAST returns TRUE (1) when handled; returning 0
+        // after processing is explicitly wrong for this message.
+        assert_eq!(resume, 1);
+        // A resume with no preceding suspend is a duplicate echo:
+        // handled (reply 1) but ignored by the latch — nothing taken.
+        assert!(take_landmark().is_none());
+        assert_eq!(
+            handle_landmark_message(
+                crate::tray::POWER_BROADCAST_MESSAGE,
+                crate::tray::POWER_SUSPEND_ID as usize
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerSuspend, false))
+        );
+        let resume = unsafe {
+            tray_wnd_proc(
+                std::ptr::null_mut(),
+                crate::tray::POWER_BROADCAST_MESSAGE,
+                crate::tray::POWER_RESUME_AUTOMATIC_ID as usize,
+                0,
+            )
+        };
+        assert_eq!(resume, 1);
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::PowerResume, true))
+        );
+        // WM_WTSSESSION_CHANGE may return 0 when handled.
+        assert_eq!(
+            handle_landmark_message(
+                crate::tray::WTS_SESSION_CHANGE_MESSAGE,
+                crate::tray::SESSION_LOCK_ID as usize
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            take_landmark().map(|(_, k, eff)| (k, eff)),
+            Some((K::SessionLock, false))
+        );
+        // Battery status change is not a landmark: no latch.
+        assert_eq!(
+            handle_landmark_message(
+                crate::tray::POWER_BROADCAST_MESSAGE,
+                crate::tray::POWER_STATUS_CHANGE_ID as usize
+            ),
+            None
+        );
+        assert!(!landmark_pending());
+        reset_landmark_for_test();
     }
 
     #[test]

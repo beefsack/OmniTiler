@@ -205,6 +205,68 @@ pub fn uninstall_snapkey_hook(hook: &mut SnapKeyHook) -> bool {
     true
 }
 
+/// Outcome of [`rebind_snapkey_hook`]. `Live` means a fresh hook is
+/// installed in the handle. `Absent` means the carried handle was
+/// already gone (`ERROR_INVALID_HOOK_HANDLE`: the OS silently evicted
+/// it, so unhooking is a no-op) and a fresh install follows through
+/// the normal install path — no duplicate install is owed. `Retained`
+/// means the unhook failed for a real reason while the hook may still
+/// be live: the handle is kept (never dropped, never double-installed)
+/// and the caller retries the rebind itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindOutcome {
+    Live,
+    Absent,
+    Retained,
+}
+
+/// Rebind the snapkey hook in place on the installing (pump) thread:
+/// unhook the carried handle, then install a fresh one through the same
+/// trampoline. Landmark recovery (power resume, session unlock/connect,
+/// desktop switch — see `crate::tray::LandmarkKind`) calls this because
+/// Windows sends no explicit notification when a low-level keyboard
+/// hook is silently evicted on an unchanged session (the
+/// `LowLevelHooksTimeout` removes it without telling the process), the
+/// secure desktop may have replaced the interactive one, or the carried
+/// handle may be stale after a discontinuity. The poll alternative is
+/// rejected — no timer, probe, or per-key test is added anywhere.
+/// Semantics mirror install/uninstall with one special case: a failed
+/// unhook whose last error is `ERROR_INVALID_HOOK_HANDLE` (1404)
+/// means the OS already removed the hook (silent eviction) — the
+/// carried handle is already absent, so it reads [`RebindOutcome::Absent`]
+/// and the caller installs fresh through the normal path. Any other
+/// unhook failure reads [`RebindOutcome::Retained`] with the handle
+/// kept for a creator-side rebind retry (dropping it here would risk a
+/// duplicate install beside a still-live hook). A successful unhook
+/// followed by a failed install nulls the handle and reads
+/// [`RebindOutcome::Absent`] (the caller drops it and the install-retry
+/// path installs fresh). The keyless callback histogram is deliberately
+/// NOT reset: it stays the cross-landmark headroom evidence.
+pub fn rebind_snapkey_hook(hook: &mut SnapKeyHook) -> RebindOutcome {
+    if hook.raw.is_null() {
+        return RebindOutcome::Absent;
+    }
+    if !uninstall_ll(hook.raw) {
+        // `GetLastError` immediately after the failed call: invalid
+        // handle is the silent-eviction signature (already absent);
+        // every other failure retains the handle for retry.
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if err == windows_sys::Win32::Foundation::ERROR_INVALID_HOOK_HANDLE {
+            hook.raw = std::ptr::null_mut();
+            return RebindOutcome::Absent;
+        }
+        return RebindOutcome::Retained;
+    }
+    hook.raw = std::ptr::null_mut();
+    match install_ll(WH_KEYBOARD_LL, Some(snapkey_trampoline)) {
+        Some(raw) => {
+            hook.raw = raw;
+            RebindOutcome::Live
+        }
+        None => RebindOutcome::Absent,
+    }
+}
+
 /// Test-only keyboard drive (no hooks, no native input calls): feeds one
 /// fabricated low-level key event through the real trampoline, so the
 /// single-copy plus verdict mapping runs exactly as in production. Safe

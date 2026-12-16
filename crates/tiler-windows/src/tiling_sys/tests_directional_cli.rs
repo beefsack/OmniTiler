@@ -126,7 +126,7 @@ fn directional_malformed_body_consumes_with_refused() {
     // no dispatch. Fully hermetic: parsing precedes every native read.
     let dir = log_dir("malformed");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     write_request(&dir, "not json");
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -136,6 +136,7 @@ fn directional_malformed_body_consumes_with_refused() {
         "malformed body still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("directional"));
@@ -150,7 +151,7 @@ fn directional_owner_mismatch_consumes_with_refused() {
     // check precedes every native read.
     let dir = log_dir("mismatch");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     write_request(&dir, &owner_body(&me, me.pid + 1));
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -160,6 +161,7 @@ fn directional_owner_mismatch_consumes_with_refused() {
         "mismatched owner still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("directional"));
@@ -179,7 +181,7 @@ fn directional_cli_intent_routes_through_production_dispatch() {
     // before any observation or native read.
     let dir = log_dir("route");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
     keyboard_tick(
@@ -204,6 +206,7 @@ fn directional_cli_intent_routes_through_production_dispatch() {
     );
     assert_eq!(state.tick, 1, "production dispatch advances one tick");
     assert!(state.snap_advance.is_none());
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("snap"));
@@ -236,7 +239,7 @@ fn directional_cli_refreshes_stale_origins_after_reveal() {
     clear_pending_seams();
     let dir = log_dir("stale-reveal");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     assert!(
         state.snap_origins.is_empty(),
         "stale post-reveal cache starts empty"
@@ -255,6 +258,7 @@ fn directional_cli_refreshes_stale_origins_after_reveal() {
         !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
         "request consumed exactly once"
     );
+    state.log_path.shutdown();
     let cli = directional_lines(&dir);
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(cli[0]["op"], serde_json::json!("focus"));
@@ -313,7 +317,7 @@ fn directional_cli_foreign_foreground_stays_unmanaged_without_effects() {
     clear_pending_seams();
     let dir = log_dir("foreign-fg");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let window = revealed_window(&me);
     inject_pending_observe(vec![window], Vec::new(), false);
@@ -328,6 +332,7 @@ fn directional_cli_foreign_foreground_stays_unmanaged_without_effects() {
         !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
         "request consumed exactly once"
     );
+    state.log_path.shutdown();
     let cli = directional_lines(&dir);
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(
@@ -386,7 +391,7 @@ fn directional_cli_observation_failure_never_uses_stale_origins() {
     clear_pending_seams();
     let dir = log_dir("observe-failed");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     state.snap_origins.insert(0x4311, stale_origin(0x4311));
     let me = fake_me();
     inject_pending_observe(Vec::new(), Vec::new(), true);
@@ -400,6 +405,7 @@ fn directional_cli_observation_failure_never_uses_stale_origins() {
         !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
         "request consumed exactly once"
     );
+    state.log_path.shutdown();
     let cli = directional_lines(&dir);
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(
@@ -431,7 +437,7 @@ fn directional_cli_suspend_no_longer_fences_before_observation() {
     clear_pending_seams();
     let dir = log_dir("suspend-fence");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     state.snap_origins.insert(0x4311, stale_origin(0x4311));
     let me = fake_me();
     inject_pending_observe(vec![revealed_window(&me)], Vec::new(), false);
@@ -446,6 +452,7 @@ fn directional_cli_suspend_no_longer_fences_before_observation() {
         !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
         "request consumed exactly once"
     );
+    state.log_path.shutdown();
     let cli = directional_lines(&dir);
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(
@@ -475,7 +482,7 @@ fn directional_cli_elevated_no_longer_fences_before_observation() {
     clear_pending_seams();
     let dir = log_dir("elevated-fence");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     state.snap_origins.insert(0x4311, stale_origin(0x4311));
     let me = fake_me();
     inject_pending_observe(vec![revealed_window(&me)], Vec::new(), false);
@@ -490,6 +497,7 @@ fn directional_cli_elevated_no_longer_fences_before_observation() {
         !dir.join(crate::tiling::DIRECTIONAL_REQUEST_FILE).exists(),
         "request consumed exactly once"
     );
+    state.log_path.shutdown();
     let cli = directional_lines(&dir);
     assert_eq!(cli.len(), 1, "one cli verdict line: {cli:?}");
     assert_eq!(

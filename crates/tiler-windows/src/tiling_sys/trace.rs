@@ -17,13 +17,13 @@ pub(crate) fn log_mono_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-pub(super) fn log_json_at(path: &Path, mut value: serde_json::Value) {
+pub(super) fn log_json_at(owner: &crate::owner_log::OwnerLog, mut value: serde_json::Value) {
     if let Some(row) = value.as_object_mut()
         && row.get("mono_ms").is_none()
     {
         row.insert("mono_ms".to_owned(), serde_json::json!(log_mono_ms()));
     }
-    let _ = crate::log_sink::append_json(path, &value);
+    owner.append_value(&value);
 }
 
 /// Fresh-border refresh (foreground query plus overlay presentation together)
@@ -60,7 +60,9 @@ mod tests {
     #[test]
     fn trace_log_json_injects_mono_ms_and_writes_one_row() {
         let path = temp_log("mono");
-        log_json_at(&path, serde_json::json!({"event": "probe"}));
+        let owner = crate::owner_log::OwnerLog::proof_at(&path);
+        log_json_at(&owner, serde_json::json!({"event": "probe"}));
+        owner.shutdown();
         let text = std::fs::read_to_string(&path).expect("read log");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1);
@@ -113,13 +115,13 @@ mod tests {
                 .rsplit('/')
                 .next()
                 .is_some_and(|name| name.starts_with("tests_"));
-            if relative != "log_sink.rs" && !test_fixture {
+            if relative != "owner_log.rs" && !test_fixture {
                 direct.push(relative);
             }
         }
         assert!(
             direct.is_empty(),
-            "unbounded run-log append sites bypass log_sink: {direct:?}"
+            "unbounded run-log append sites bypass owner_log: {direct:?}"
         );
     }
 
@@ -127,7 +129,7 @@ mod tests {
     /// App identity and pid are allowed by decision, but these rows need
     /// neither; titles, content, paths, SIDs/sessions and raw native handles
     /// never appear in them. Trace-only native correlation rows are the
-    /// separate opt-in lane documented in `log_sink.rs`.
+    /// separate opt-in lane documented in `owner_log.rs`.
     #[test]
     fn trace_normal_diagnostic_payloads_stay_redacted() {
         let payloads = [

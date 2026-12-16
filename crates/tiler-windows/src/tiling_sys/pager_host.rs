@@ -441,7 +441,7 @@ fn pager_cells_trace_signature(value: &serde_json::Value) -> String {
 fn emit_pager_cells(
     state: &mut TileLoop,
     pagers: &[OutputPager],
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     tick: u64,
     observation: u64,
     revision: u64,
@@ -563,7 +563,11 @@ fn note_pager_suppress(last: &mut Option<String>, reason: Option<&str>) -> bool 
 /// recovery, and allowed-to-allowed fact changes. Identical repeats stay
 /// silent. The outcome is the suppression reason, or `allowed` for a passing
 /// gate (gate pass, not native rendering).
-fn emit_pager_gate(state: &mut TileLoop, facts: &PagerSuppressFacts, log_path: &Path) {
+fn emit_pager_gate(
+    state: &mut TileLoop,
+    facts: &PagerSuppressFacts,
+    log_path: &crate::owner_log::OwnerLog,
+) {
     let signature = pager_suppress_signature(facts);
     if state.pager_gate_last.as_deref() == Some(signature.as_str()) {
         return;
@@ -866,7 +870,7 @@ pub(super) fn sync_taskbar_pager(
     me: &ProcessIdentity,
     fulls: &[Rect],
     areas: &[MonitorArea],
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     now: Instant,
     rediscovered: bool,
 ) -> bool {
@@ -1077,7 +1081,7 @@ pub(super) fn sync_taskbar_pager(
             }
             return false;
         }
-        match crate::pager_sys::PagerOverlays::new(Some(log_path.to_owned()), &state.pager_clicks) {
+        match crate::pager_sys::PagerOverlays::new(Some(log_path.clone()), &state.pager_clicks) {
             Ok(overlays) => {
                 state.pager_overlays = Some(overlays);
                 state.pager_retry_at = None;
@@ -1293,7 +1297,7 @@ pub(super) fn sync_taskbar_pager(
 /// Spawn (or spawn-retry) the single icon worker on the safe path. A failed
 /// spawn logs once per retry and retries on a fixed cadence, never busy
 /// every pump.
-fn ensure_icon_service(state: &mut TileLoop, log_path: &Path, now: Instant) {
+fn ensure_icon_service(state: &mut TileLoop, log_path: &crate::owner_log::OwnerLog, now: Instant) {
     if state.pager_icon_service.is_some() {
         return;
     }
@@ -1326,7 +1330,7 @@ fn ensure_icon_service(state: &mut TileLoop, log_path: &Path, now: Instant) {
 fn drain_icon_cache(
     state: &mut TileLoop,
     now: Instant,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) -> HashMap<WindowKey, Arc<IconImage>> {
     let mut keys: Vec<WindowKey> = Vec::new();
     for output in state.output_devices() {
@@ -1982,18 +1986,19 @@ mod pager_host_tests {
         // Empty census (pre-rebuild): producer-shaped Explorer child edges
         // still mark anchors stale. Child HWNDs are fabricated ids, never
         // dereferenced; the object id carries the window shape.
-        let (mut state, me, _, dir, _, _, _) = pager_rig();
+        let (mut state, me, _, _, _, _, _) = pager_rig();
         assert!(state.pager_secondaries.is_empty());
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_CREATE, 901, 0, 11, 1);
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_SHOW, 902, 0, 11, 2);
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_LOCATIONCHANGE, 903, 0, 11, 3);
-        let drain = drain_hook_edges(&mut state, &me, &dir);
+        let log = state.log_path.clone();
+        let drain = drain_hook_edges(&mut state, &me, &log);
         assert!(drain.woke);
         assert!(state.pager_taskbar_dirty);
         // Unrelated main-queue traffic never marks anchors stale: game and
         // app wakes flow through the global queue only, so they can never
         // arm secondary enumeration however hot they get.
-        let (mut quiet, me, _, dir, _, _, _) = pager_rig();
+        let (mut quiet, me, _, _, _, _, _) = pager_rig();
         hook_queue()
             .lock()
             .map(|mut queue| {
@@ -2005,7 +2010,8 @@ mod pager_host_tests {
                 ));
             })
             .expect("hook queue");
-        drain_hook_edges(&mut quiet, &me, &dir);
+        let log = quiet.log_path.clone();
+        drain_hook_edges(&mut quiet, &me, &log);
         assert!(!quiet.pager_taskbar_dirty);
         clear_pending_seams();
     }
@@ -2017,10 +2023,11 @@ mod pager_host_tests {
         // Sub-object Explorer traffic (client/menu ids on real shapes)
         // reaches the scoped queue but the shared window-edge rule drops
         // it: no stale mark, no wake, no enumeration.
-        let (mut state, me, _, dir, _, _, _) = pager_rig();
+        let (mut state, me, _, _, _, _, _) = pager_rig();
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_SHOW, 911, -4, 11, 1);
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_LOCATIONCHANGE, 912, -3, 11, 2);
-        let drain = drain_hook_edges(&mut state, &me, &dir);
+        let log = state.log_path.clone();
+        let drain = drain_hook_edges(&mut state, &me, &log);
         assert!(!drain.woke);
         assert!(!state.pager_taskbar_dirty);
         clear_pending_seams();
@@ -2064,11 +2071,12 @@ mod pager_host_tests {
         // A fully readable ordinary File Explorer create reaches the scoped
         // queue (same Explorer pid) but validates unrelated: no stale mark,
         // no wake, no enumeration.
-        let (mut state, me, _, dir, _, _, _) = pager_rig();
+        let (mut state, me, _, _, _, _, _) = pager_rig();
         inject_pending_fg_class(920, Some("CabinetWClass".to_owned()));
         inject_pending_parents(vec![(920, 0)]);
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_CREATE, 920, 0, 11, 1);
-        let drain = drain_hook_edges(&mut state, &me, &dir);
+        let log = state.log_path.clone();
+        let drain = drain_hook_edges(&mut state, &me, &log);
         assert!(!drain.woke);
         assert!(!state.pager_taskbar_dirty);
         clear_pending_seams();
@@ -2079,22 +2087,24 @@ mod pager_host_tests {
         use super::drain_hook_edges;
         use super::{EVENT_OBJECT_SHOW, inject_pending_fg_class, inject_pending_parents};
         // A validated taskbar child marks stale and wakes the turn.
-        let (mut state, me, _, dir, _, _, _) = pager_rig();
+        let (mut state, me, _, _, _, _, _) = pager_rig();
         inject_pending_fg_class(930, Some("TrayNotifyWnd".to_owned()));
         inject_pending_fg_class(931, Some("Shell_TrayWnd".to_owned()));
         inject_pending_parents(vec![(930, 931), (931, 0)]);
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_SHOW, 930, 0, 11, 1);
-        let drain = drain_hook_edges(&mut state, &me, &dir);
+        let log = state.log_path.clone();
+        let drain = drain_hook_edges(&mut state, &me, &log);
         assert!(drain.woke);
         assert!(state.pager_taskbar_dirty);
         // While suspended no filter work runs: the batch only retains the
         // flag for resume (no validation, no wake from the scoped edge).
-        let (mut held, me, _, dir, _, _, _) = pager_rig();
+        let (mut held, me, _, _, _, _, _) = pager_rig();
         held.suspended = true;
         inject_pending_fg_class(940, Some("CabinetWClass".to_owned()));
         inject_pending_parents(vec![(940, 0)]);
         crate::ffi::hooks::drive_taskbar_event(EVENT_OBJECT_SHOW, 940, 0, 11, 2);
-        let drain = drain_hook_edges(&mut held, &me, &dir);
+        let log = held.log_path.clone();
+        let drain = drain_hook_edges(&mut held, &me, &log);
         assert!(!drain.woke);
         assert!(held.pager_taskbar_dirty);
         clear_pending_seams();
@@ -2167,7 +2177,7 @@ mod pager_host_tests {
     fn icon_spawn_retry_holds_fixed_delay() {
         clear_pending_seams();
         let mut state = test_state();
-        let log = std::path::PathBuf::from("NUL");
+        let log = crate::owner_log::OwnerLog::disabled();
         let now = std::time::Instant::now();
         // Future gate: no spawn attempt, service stays absent.
         state.pager_icon_retry_at = Some(now + std::time::Duration::from_secs(3600));
@@ -3415,28 +3425,33 @@ mod pager_host_tests {
         ));
         std::fs::create_dir_all(&dir).expect("trace log dir");
         let log = dir.join("run.log");
+        let mut owner = crate::owner_log::OwnerLog::proof_at(&log);
         assert_eq!(gate_state.pager_cells_last, None);
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&pager),
-            &log,
+            &owner,
             7,
             42,
             43,
             "req-cells",
         );
-        assert_eq!(gate_lines(&log).len(), 1, "baseline logs once");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            1,
+            "baseline logs once"
+        );
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&pager),
-            &log,
+            &owner,
             8,
             44,
             45,
             "req-cells",
         );
         assert_eq!(
-            gate_lines(&log).len(),
+            gate_lines_synced(&mut owner, &dir, &log).len(),
             1,
             "identical cells stay silent under a new tick and reply"
         );
@@ -3445,23 +3460,31 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&flipped),
-            &log,
+            &owner,
             8,
             44,
             45,
             "req-cells",
         );
-        assert_eq!(gate_lines(&log).len(), 2, "focus flip re-logs");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            2,
+            "focus flip re-logs"
+        );
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&flipped),
-            &log,
+            &owner,
             8,
             44,
             45,
             "req-cells",
         );
-        assert_eq!(gate_lines(&log).len(), 2, "repeat stays silent");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            2,
+            "repeat stays silent"
+        );
         // A focus flip at the SAME tick and reply still re-logs: the gate
         // keys on payload only, so a same-revision renderer update is never
         // swallowed by tick/reply identity.
@@ -3471,13 +3494,17 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&same_rev),
-            &log,
+            &owner,
             8,
             44,
             45,
             "req-cells",
         );
-        assert_eq!(gate_lines(&log).len(), 3, "same-revision flip re-logs");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            3,
+            "same-revision flip re-logs"
+        );
         // Omitted growth past the output cap re-logs even when the first
         // eight outputs are byte-identical: the top-level counts ride the
         // gate, while tick and reply identity never do.
@@ -3518,28 +3545,37 @@ mod pager_host_tests {
             .collect();
         let mut ten = nine.clone();
         ten.push(trace_only_pager("mon-9"));
-        emit_pager_cells(&mut gate_state, &nine, &log, 10, 50, 51, "req-cells");
-        assert_eq!(gate_lines(&log).len(), 4, "nine-output baseline logs");
-        emit_pager_cells(&mut gate_state, &ten, &log, 10, 50, 51, "req-cells");
+        emit_pager_cells(&mut gate_state, &nine, &owner, 10, 50, 51, "req-cells");
         assert_eq!(
-            gate_lines(&log).len(),
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            4,
+            "nine-output baseline logs"
+        );
+        emit_pager_cells(&mut gate_state, &ten, &owner, 10, 50, 51, "req-cells");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
             5,
             "omitted growth re-logs with identical first eight"
         );
-        emit_pager_cells(&mut gate_state, &ten, &log, 11, 52, 53, "req-cells");
-        assert_eq!(gate_lines(&log).len(), 5, "repeat stays silent");
+        emit_pager_cells(&mut gate_state, &ten, &owner, 11, 52, 53, "req-cells");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            5,
+            "repeat stays silent"
+        );
         // Trace off emits nothing and never arms the gate.
         gate_state.trace = false;
         gate_state.pager_cells_last = None;
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&flipped),
-            &log,
+            &owner,
             9,
             46,
             47,
             "req-cells",
         );
+        owner.shutdown();
         assert_eq!(gate_lines(&log).len(), 5, "trace off stays silent");
         assert_eq!(gate_state.pager_cells_last, None);
         clear_pending_seams();
@@ -3600,6 +3636,7 @@ mod pager_host_tests {
         ));
         std::fs::create_dir_all(&dir).expect("trace log dir");
         let log = dir.join("run.log");
+        let mut owner = crate::owner_log::OwnerLog::proof_at(&log);
         // A fresh accept's stored proof pairs with the payload change that
         // renders its snapshot: one cells line plus the exact stored row
         // marked paired, with the same revision/observation/request.
@@ -3607,13 +3644,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(false)),
-            &log,
+            &owner,
             7,
             42,
             43,
             "req-3",
         );
-        let lines = gate_lines(&log);
+        let lines = gate_lines_synced(&mut owner, &dir, &log);
         assert_eq!(lines.len(), 2, "baseline pairs cells with proof");
         let proof: serde_json::Value = serde_json::from_str(&lines[1]).expect("paired row parses");
         assert_eq!(proof["event"], serde_json::json!("world-apply"));
@@ -3626,24 +3663,28 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(false)),
-            &log,
+            &owner,
             8,
             42,
             43,
             "req-3",
         );
-        assert_eq!(gate_lines(&log).len(), 2, "repeat stays silent");
+        assert_eq!(
+            gate_lines_synced(&mut owner, &dir, &log).len(),
+            2,
+            "repeat stays silent"
+        );
         // Same-revision renderer change re-pairs to the same snapshot.
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(true)),
-            &log,
+            &owner,
             8,
             42,
             43,
             "req-3",
         );
-        let lines = gate_lines(&log);
+        let lines = gate_lines_synced(&mut owner, &dir, &log);
         assert_eq!(lines.len(), 4, "same-revision flip re-pairs");
         let repair: serde_json::Value =
             serde_json::from_str(&lines[3]).expect("repaired row parses");
@@ -3656,13 +3697,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(false)),
-            &log,
+            &owner,
             9,
             42,
             43,
             "req-3",
         );
-        let lines = gate_lines(&log);
+        let lines = gate_lines_synced(&mut owner, &dir, &log);
         assert_eq!(lines.len(), 5, "stale proof suppresses pairing");
         let lone: serde_json::Value = serde_json::from_str(&lines[4]).expect("lone row parses");
         assert_eq!(lone["event"], serde_json::json!("pager-cells"));
@@ -3673,13 +3714,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(true)),
-            &log,
+            &owner,
             11,
             42,
             43,
             "req-stale",
         );
-        let lines = gate_lines(&log);
+        let lines = gate_lines_synced(&mut owner, &dir, &log);
         assert_eq!(lines.len(), 6, "request mismatch suppresses pairing");
         let lone: serde_json::Value = serde_json::from_str(&lines[5]).expect("lone row parses");
         assert_eq!(lone["event"], serde_json::json!("pager-cells"));
@@ -3689,13 +3730,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(false)),
-            &log,
+            &owner,
             12,
             42,
             43,
             "req-3",
         );
-        let lines = gate_lines(&log);
+        let lines = gate_lines_synced(&mut owner, &dir, &log);
         assert_eq!(lines.len(), 7, "payload without proof logs alone");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&lines[6]).expect("row parses")["event"],
@@ -3706,12 +3747,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&one_pager(false)),
-            &log,
+            &owner,
             12,
             42,
             43,
             "req-3",
         );
+        owner.shutdown();
         let lines = gate_lines(&log);
         assert_eq!(lines.len(), 7, "payload without proof logs alone");
         assert_eq!(
@@ -3790,6 +3832,7 @@ mod pager_host_tests {
         ));
         std::fs::create_dir_all(&dir).expect("trace log dir");
         let log = dir.join("run.log");
+        let mut owner = crate::owner_log::OwnerLog::proof_at(&log);
         // Pump the exact revC snapshot the pagers were built from: one
         // cells line plus the revC proof, never the revB row.
         let pager = focus_pager_for(&state, &output, "tok-creation-fa");
@@ -3797,13 +3840,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&pager),
-            &log,
+            &owner,
             tick,
             reply_c.based_on_observation_seq,
             reply_c.state_revision,
             &reply_c.request_id,
         );
-        let lines = gate_lines(&log);
+        let lines = gate_lines_synced(&mut owner, &dir, &log);
         assert_eq!(lines.len(), 2, "revC snapshot pairs revC proof");
         let paired: serde_json::Value = serde_json::from_str(&lines[1]).expect("paired row parses");
         assert_eq!(paired["paired"], serde_json::json!(true));
@@ -3829,12 +3872,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut state,
             std::slice::from_ref(&skewed),
-            &log,
+            &owner,
             tick,
             reply_b.based_on_observation_seq,
             reply_b.state_revision,
             &reply_b.request_id,
         );
+        owner.shutdown();
         let lines = gate_lines(&log);
         assert_eq!(lines.len(), 3, "stale triple logs payload alone");
         let lone: serde_json::Value = serde_json::from_str(&lines[2]).expect("lone row parses");
@@ -3987,10 +4031,11 @@ mod pager_host_tests {
         ));
         std::fs::create_dir_all(&dir).expect("trace log dir");
         let log = dir.join("run.log");
+        let owner = crate::owner_log::OwnerLog::proof_at(&log);
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&first),
-            &log,
+            &owner,
             7,
             42,
             43,
@@ -3999,12 +4044,13 @@ mod pager_host_tests {
         emit_pager_cells(
             &mut gate_state,
             std::slice::from_ref(&second),
-            &log,
+            &owner,
             7,
             42,
             43,
             "req-cells",
         );
+        owner.shutdown();
         assert_eq!(gate_lines(&log).len(), 2, "1px source change re-logs");
         clear_pending_seams();
     }
@@ -4921,7 +4967,7 @@ mod pager_host_tests {
         ));
         std::fs::create_dir_all(&dir).expect("gate log dir");
         let log = dir.join("run.log");
-        state.log_path = log.clone();
+        state.log_path = crate::owner_log::OwnerLog::proof_at(&log);
         (state, pager_me(), vec![pager_full()], log)
     }
 
@@ -4931,6 +4977,22 @@ mod pager_host_tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Shut the async proof writer down so the file is fully flushed,
+    /// read it, then reopen the same log in append mode so later emits
+    /// in this test still land.
+    fn gate_lines_synced(
+        owner: &mut crate::owner_log::OwnerLog,
+        dir: &std::path::Path,
+        log: &std::path::Path,
+    ) -> Vec<String> {
+        owner.shutdown();
+        let lines = gate_lines(log);
+        *owner =
+            crate::owner_log::OwnerLog::open_in_append(tiler_log::Level::Debug, dir, Some(log))
+                .expect("append owner");
+        lines
     }
 
     fn emit_gate(
@@ -4953,8 +5015,10 @@ mod pager_host_tests {
         inject_pending_elev_probe(6101, 42, true, Some(Ok(8192)));
         inject_pending_fg_class(6101, Some("Notepad".to_owned()));
         emit_gate(&mut state, &me, &fulls, true, false);
+        emit_gate(&mut state, &me, &fulls, true, false);
+        state.log_path.shutdown();
         let lines = gate_lines(&log);
-        assert_eq!(lines.len(), 1, "first baseline logs: {lines:?}");
+        assert_eq!(lines.len(), 1, "the baseline logs once: {lines:?}");
         assert!(
             lines[0].contains("\"event\":\"pager-gate\""),
             "{}",
@@ -4971,9 +5035,6 @@ mod pager_host_tests {
             "{}",
             lines[0]
         );
-        // Identical repeat emits nothing.
-        emit_gate(&mut state, &me, &fulls, true, false);
-        assert_eq!(gate_lines(&log).len(), 1);
         clear_pending_seams();
     }
 
@@ -4984,11 +5045,11 @@ mod pager_host_tests {
         inject_pending_elev_probe(6101, 42, true, Some(Ok(8192)));
         inject_pending_fg_class(6101, Some("Notepad".to_owned()));
         emit_gate(&mut state, &me, &fulls, true, false);
-        assert_eq!(gate_lines(&log).len(), 1);
         // Same passing gate, new foreground surface: still `allowed`, but a
         // second line so the desktop-vs-shell transition is observable.
         inject_pending_fg_class(6101, Some("Progman".to_owned()));
         emit_gate(&mut state, &me, &fulls, true, false);
+        state.log_path.shutdown();
         let lines = gate_lines(&log);
         assert_eq!(lines.len(), 2, "surface change re-logs: {lines:?}");
         assert!(lines[1].contains("\"outcome\":\"allowed\""), "{}", lines[1]);
@@ -5009,6 +5070,8 @@ mod pager_host_tests {
         emit_gate(&mut state, &me, &fulls, true, false);
         inject_pending_elev_probe(6101, 42, true, None);
         emit_gate(&mut state, &me, &fulls, true, false);
+        emit_gate(&mut state, &me, &fulls, true, false);
+        state.log_path.shutdown();
         let lines = gate_lines(&log);
         assert_eq!(lines.len(), 2, "sub-outcome change re-logs: {lines:?}");
         for line in &lines {
@@ -5027,9 +5090,6 @@ mod pager_host_tests {
             "{}",
             lines[1]
         );
-        // An identical repeat emits nothing.
-        emit_gate(&mut state, &me, &fulls, true, false);
-        assert_eq!(gate_lines(&log).len(), 2);
         clear_pending_seams();
     }
 
@@ -5040,8 +5100,12 @@ mod pager_host_tests {
         inject_pending_fg_class(6101, Some("Notepad".to_owned()));
         inject_pending_elev_probe(6101, 42, true, Some(Ok(12288)));
         emit_gate(&mut state, &me, &fulls, true, false);
+        // Foreground back to medium: recovery logs `allowed`.
+        inject_pending_elev_probe(6101, 42, true, Some(Ok(8192)));
+        emit_gate(&mut state, &me, &fulls, true, false);
+        state.log_path.shutdown();
         let lines = gate_lines(&log);
-        assert_eq!(lines.len(), 1);
+        assert_eq!(lines.len(), 2, "recovery logs: {lines:?}");
         assert!(
             lines[0].contains("\"outcome\":\"elevated-foreground\""),
             "{}",
@@ -5052,11 +5116,6 @@ mod pager_host_tests {
             "{}",
             lines[0]
         );
-        // Foreground back to medium: recovery logs `allowed`.
-        inject_pending_elev_probe(6101, 42, true, Some(Ok(8192)));
-        emit_gate(&mut state, &me, &fulls, true, false);
-        let lines = gate_lines(&log);
-        assert_eq!(lines.len(), 2, "recovery logs: {lines:?}");
         assert!(lines[1].contains("\"outcome\":\"allowed\""), "{}", lines[1]);
         clear_pending_seams();
     }

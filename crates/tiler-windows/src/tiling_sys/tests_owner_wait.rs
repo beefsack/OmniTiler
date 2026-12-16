@@ -1172,7 +1172,9 @@ fn retained_detail_carries_the_stamped_elapsed() {
     let mut drain = empty_drain();
     drain.woke = true;
     assert!(!suppress_wake_detail(message_only_wake(), &diag, &drain));
-    log_wake_attribution(&state, message_only_wake(), diag, &drain, &log_path);
+    let owner = crate::owner_log::OwnerLog::proof_at(&log_path);
+    log_wake_attribution(&state, message_only_wake(), diag, &drain, &owner);
+    owner.shutdown();
     let text = std::fs::read_to_string(&log_path).expect("detail line");
     let value: serde_json::Value = serde_json::from_str(text.trim()).expect("json line");
     assert_eq!(value["event"], "wake-attribution");

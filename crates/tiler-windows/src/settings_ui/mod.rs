@@ -49,6 +49,7 @@ pub(crate) mod ctl;
 pub(crate) mod dialogs;
 pub(crate) mod draft;
 pub(crate) mod info;
+pub(crate) mod recorder;
 pub(crate) mod tabs;
 #[cfg(test)]
 mod tests;
@@ -131,6 +132,10 @@ pub const ID_PAGER_HIGHLIGHT_COLOR: u32 = 165;
 /// Autostart toggle (System page): host state read back from the Run
 /// entry, staged like every other control, executed only on Apply.
 pub const ID_AUTOSTART: u32 = 166;
+/// Relayed recording toggle (Shortcuts page binding editor): starts a
+/// capture-pause attempt on a worker thread or cancels the live one.
+/// Never blocks the UI thread and never replaces the manual chord edit.
+pub const ID_BIND_RECORD: u32 = 167;
 
 pub(crate) const GAMING_TIMER_ID: usize = 1;
 pub(crate) const GAMING_TIMER_MS: u32 = 1000;
@@ -167,6 +172,9 @@ pub(crate) struct App {
     pub(crate) groups: Vec<(usize, HWND)>,
     pub(crate) statics: Vec<(usize, HWND)>,
     pub(crate) window: HWND,
+    /// Live relayed-recording attempt, if any. Owned here so window
+    /// close (drop) cancels the worker and ends its lease off-thread.
+    recorder: Option<recorder::RecorderHandle>,
 }
 
 impl App {
@@ -213,6 +221,75 @@ pub(crate) fn refresh_badge_for(app: &App) {
     refresh_badge(app);
 }
 
+/// Pick up a finished recording attempt, if any, and present its outcome
+/// on the UI thread. Primary delivery is the worker's dedicated wake
+/// message to this window (handled in the FFI procedure). The only
+/// backstop is command entry, covering the one genuine lost-wake risk:
+/// a wake posted while an owned modal is open is dropped by the
+/// procedure, and the (already-cancelled) outcome must still surface
+/// after the modal closes. No new timer or polling is introduced here.
+/// A recorded chord lands in the manual editor with ordinary
+/// typed-chord semantics (pending until Set rebind stages it and Apply
+/// saves it); status text never echoes the chord.
+pub(crate) fn drain_recorder(app: &mut App) {
+    let Some(mut handle) = app.recorder.take() else {
+        return;
+    };
+    let Some(outcome) = handle.take_finished() else {
+        app.recorder = Some(handle);
+        return;
+    };
+    if let recorder::RecorderOutcome::Recorded(text) = &outcome {
+        set_text(app.ctl(ID_BIND_CHORD), text);
+        app.dirty = true;
+        if app.current_tab == tabs::TAB_SHORTCUTS {
+            crate::ffi::settings_controls::set_focus(app.ctl(ID_BIND_CHORD));
+        }
+    }
+    status(app, outcome.status_text());
+    refresh_record_button(app);
+}
+
+/// Ask the live recording attempt (if any) to cancel. The worker ends
+/// the lease on its own thread; this never blocks on pipe I/O.
+pub(crate) fn cancel_recording(app: &App) {
+    if let Some(handle) = &app.recorder {
+        handle.request_cancel();
+    }
+}
+
+fn refresh_record_button(app: &App) {
+    let recording = app
+        .recorder
+        .as_ref()
+        .is_some_and(recorder::RecorderHandle::is_active);
+    set_text(
+        app.ctl(ID_BIND_RECORD),
+        if recording {
+            "Cancel recording"
+        } else {
+            "Record chord"
+        },
+    );
+}
+
+/// Disable recorder wake posting (called from `WM_DESTROY` before the
+/// handle goes away; handle drop independently disables as a backstop).
+pub(crate) fn disable_recorder_wake(app: &App) {
+    if let Some(handle) = &app.recorder {
+        handle.disable_wake();
+    }
+}
+
+fn start_recording(app: &mut App) {
+    app.recorder = Some(recorder::RecorderHandle::start(app.window));
+    refresh_record_button(app);
+    status(
+        app,
+        "Recording: press a currently bound Win chord now. Only bound chords are relayed; anything else stays native and manual entry remains available. Recording ends on success, cancel, tab switch, or dialog/close.",
+    );
+}
+
 pub(crate) fn handle_timer(app: &mut App) {
     drop(app.gaming.drain_logs());
     app.gaming.maybe_refresh(Some(app.work.revision));
@@ -231,6 +308,11 @@ pub(crate) fn handle_command(app: &mut App, id: u32, notify: u32) -> bool {
 pub(crate) fn show_tab(app: &mut App, index: usize) {
     use crate::ffi::settings_controls::{enable, get_focus, set_focus, set_tab_sel, show_window};
     let index = index % tabs::TAB_COUNT;
+    if index != app.current_tab {
+        // Leaving the page that owns the editor ends any live recording
+        // (worker-side lease end); switching back never resumes it.
+        cancel_recording(app);
+    }
     app.current_tab = index;
     let strip = app.ctl(ID_TABS);
     if !strip.is_null() {
@@ -278,6 +360,10 @@ fn on_command(app: &mut App, id: u32, notify: u32) -> bool {
     const EN_CHANGE: u32 = 768;
     const BN_CLICKED: u32 = 0;
     const LBN_SELCHANGE: u32 = 1;
+    // A finished recording is presented before the command itself runs,
+    // so e.g. Apply right after a relayed chord sees the editor text
+    // exactly as if it had been typed.
+    drain_recorder(app);
     if notify == EN_CHANGE {
         match id {
             ID_INNER_GAP
@@ -300,6 +386,10 @@ fn on_command(app: &mut App, id: u32, notify: u32) -> bool {
         if notify == LBN_SELCHANGE {
             let picked = list_cur_sel(app.ctl(ID_BINDING_LIST));
             if picked >= 0 {
+                // Switching rows ends any live recording: the relayed
+                // chord must never land on a different row than the one
+                // the user was looking at when they pressed it.
+                cancel_recording(app);
                 let pending = get_text(app.ctl(ID_BIND_CHORD));
                 if !pending.trim().is_empty() {
                     if let Err(reason) = apply_rebind_text(app, &pending) {
@@ -382,7 +472,25 @@ fn on_command(app: &mut App, id: u32, notify: u32) -> bool {
             }
             true
         }
+        ID_BIND_RECORD => {
+            if app.recorder.is_some() {
+                // Retain the handle until the worker retires (see
+                // `drain_recorder`): re-arm stays refused meanwhile, so
+                // rapid start/cancel cannot accumulate workers behind a
+                // blocking Begin/connect.
+                cancel_recording(app);
+                status(
+                    app,
+                    "Recording cancellation requested; ending on the worker thread. Manual entry remains available.",
+                );
+            } else {
+                start_recording(app);
+            }
+            true
+        }
         ID_BIND_REBIND => {
+            // An explicit manual Set wins over any live recording.
+            cancel_recording(app);
             let text = get_text(app.ctl(ID_BIND_CHORD));
             if let Err(reason) = apply_rebind_text(app, &text) {
                 status(app, &format!("Error: {reason}."));
@@ -541,6 +649,7 @@ pub fn cmd_settings() -> Result<String, DynError> {
         groups: Vec::new(),
         statics: Vec::new(),
         window: std::ptr::null_mut(),
+        recorder: None,
     }));
     let style = window_style();
     let client_w = ctl::px(tabs::CLIENT_W, dpi);
@@ -592,6 +701,7 @@ pub fn cmd_settings() -> Result<String, DynError> {
             | ID_BIND_KEEP
             | ID_BIND_DISABLE
             | ID_BIND_REBIND
+            | ID_BIND_RECORD
             | ID_GAMING_OPEN_XBOX
             | ID_GAMING_OPEN_GAMEBAR
             | ID_GAMING_OPEN_APP

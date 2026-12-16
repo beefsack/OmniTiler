@@ -27,6 +27,15 @@ pub trait NativeHooks {
     fn install_keyboard(&mut self, config: KeyboardConfig) -> Result<Self::KeyboardHook, String>;
     /// Release the keyboard hook on the creator thread.
     fn uninstall_keyboard(&mut self, hook: &mut Self::KeyboardHook) -> bool;
+    /// Landmark recovery: discard carried state, then rebind the hook
+    /// handle in place on the pump thread (resume/unlock/connect/
+    /// desktop switch). The outcome distinguishes a live fresh hook, an
+    /// already-absent handle (silent eviction: fresh install through
+    /// the install-retry path), and a retained possibly-live handle
+    /// (real unhook failure: rebind retry, never a duplicate install).
+    /// Only the OS handle is replaced — classifier config, counters,
+    /// and the keyless histogram survive in the real backend.
+    fn rebind_keyboard(&mut self, hook: &mut Self::KeyboardHook) -> crate::ffi::RebindOutcome;
     /// Deliver pending messages (LL callbacks) on the creator thread
     /// without waiting. Callbacks queue classifier work that the core
     /// transfers before blocking, so the final callback never strands
@@ -56,6 +65,10 @@ impl NativeHooks for RealHooks {
 
     fn uninstall_keyboard(&mut self, hook: &mut Self::KeyboardHook) -> bool {
         crate::snapkey::sys::uninstall(hook)
+    }
+
+    fn rebind_keyboard(&mut self, hook: &mut Self::KeyboardHook) -> crate::ffi::RebindOutcome {
+        crate::snapkey::sys::rebind_hook(hook)
     }
 
     fn drain_messages(&mut self) {
@@ -112,6 +125,25 @@ impl NativeHooks for super::FakeBackend {
 
     fn uninstall_keyboard(&mut self, _hook: &mut Self::KeyboardHook) -> bool {
         self.unhook_script.pop_front().unwrap_or(true)
+    }
+
+    fn rebind_keyboard(&mut self, _hook: &mut Self::KeyboardHook) -> crate::ffi::RebindOutcome {
+        use crate::ffi::RebindOutcome;
+        self.rebind_attempts += 1;
+        // Mirror production discard on the test thread's hook state so
+        // core tests observe the clean slate (no native effects).
+        #[cfg(test)]
+        let _ = crate::snapkey::sys::discard_carried_state();
+        if let Some(during_rebind) = self.during_rebind.take() {
+            during_rebind();
+        }
+        if self.rebind_retained_script.pop_front().unwrap_or(false) {
+            return RebindOutcome::Retained;
+        }
+        match self.rebind_script.pop_front().unwrap_or(true) {
+            true => RebindOutcome::Live,
+            false => RebindOutcome::Absent,
+        }
     }
 
     fn drain_messages(&mut self) {
@@ -199,8 +231,32 @@ impl PumpSignals {
         self.ready.load(Ordering::SeqCst)
     }
 
+    /// Current hook-readiness probe (no channel drain): true only
+    /// while the latest landmark allows input and the pump considers the
+    /// keyboard hook installed and armed. It goes false on every
+    /// [`Self::note_failure`] (install/rebind failure) and on a plain
+    /// landmark discard (suspend/lock/disconnect: the hook may be
+    /// evicted or the session blocked, so readiness must never claim
+    /// armed), and true again only on [`Self::note_ready`] (a live
+    /// install or rebind). Health/CapturePause callers use this to
+    /// refuse capture claims while no hook is actually armed.
+    #[must_use]
+    pub fn hook_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+            && !crate::tray_sys::landmark_snapshot().is_some_and(|(_, _, _, state)| state.blocked())
+    }
+
+    /// Drop readiness (blocked landmark / unready): the next
+    /// [`Self::note_ready`] re-arms. Lossless single-slot store.
+    pub fn note_unready(&self) {
+        self.ready.store(false, Ordering::SeqCst);
+    }
+
     /// Record one install/retry event without blocking; counts drops.
+    /// A failure also drops readiness: a failed install or rebind
+    /// must never leave a stale armed claim behind.
     pub fn note_failure(&self, event: FailEvent) {
+        self.ready.store(false, Ordering::SeqCst);
         if self.failures.try_send(event).is_err() {
             self.events_dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -286,6 +342,17 @@ impl InputHandle {
     #[must_use]
     pub fn state(&self) -> crate::input_handoff::PumpState {
         self.lifecycle.state()
+    }
+
+    /// Current hook-readiness probe: true only while the keyboard hook is installed
+    /// and armed; false before the first install, on any
+    /// install/rebind failure, and during a blocked
+    /// suspend/lock/disconnect landmark until a genuine
+    /// resume/unlock/connect recovery re-arms it. Never drains the
+    /// failure channel and never waits.
+    #[must_use]
+    pub fn hook_ready(&self) -> bool {
+        self.signals.hook_ready()
     }
 
     /// Keyboard config the pump installed with.
@@ -475,6 +542,11 @@ pub(crate) struct PumpCore<B: NativeHooks> {
     contention_retry_at: Option<Instant>,
     /// Latest snapshot seen (install/apply source of truth).
     latest: Option<SharedSnapshot>,
+    /// Blocked-landmark readiness bar: set by a plain discard (or a
+    /// stale recovery degraded to one), cleared only by a genuine
+    /// recovery rebind. While set, `install_due` never re-arms
+    /// readiness merely because a hook is present.
+    landmark_unready: bool,
     /// Last applied snapshot (policy baseline for change detection).
     applied: Option<SharedSnapshot>,
     /// Last sampled Win+Shift chord level for the transition-only owner
@@ -518,6 +590,7 @@ impl<B: NativeHooks> PumpCore<B> {
             contention: false,
             contention_retry_at: None,
             latest: None,
+            landmark_unready: false,
             applied: None,
             last_chord: None,
             pending_snap: None,
@@ -549,6 +622,16 @@ impl<B: NativeHooks> PumpCore<B> {
             .unwrap_or(0)
     }
 
+    /// Blocked-session admission for install/retry claims: the
+    /// pump-local bar (`landmark_unready`, set when a plain discard
+    /// or a superseded recovery was applied here) OR the live packed
+    /// latch state (a suspend/lock/disconnect noted in the latch
+    /// whose discard has not reached this inbox yet). Either blocks.
+    fn landmark_blocked(&self) -> bool {
+        self.landmark_unready
+            || crate::tray_sys::landmark_snapshot().is_some_and(|(_, _, _, state)| state.blocked())
+    }
+
     /// One install attempt for the keyboard hook; `None` until due. A
     /// successful install reapplies the retained snapshot: install
     /// creates empty hook state, so without this a snapshot applied
@@ -556,7 +639,19 @@ impl<B: NativeHooks> PumpCore<B> {
     /// indefinitely under change-gated publication.
     fn install_due(&mut self, now: Instant) {
         let mut keyboard_new = false;
-        if self.keyboard_hook.is_none() && self.keyboard_retry_at.is_none_or(|at| now >= at) {
+        // Blocked gate at the ACTUAL install claim (not readiness
+        // reporting): while blocked (pump-local bar or live packed
+        // state), a due retry must NOT install at all — it stays due
+        // for the first turn after a genuine recovery clears both.
+        // The packed snapshot is consulted here, at claim time, from
+        // the same latch the recovery claim uses, so an install can
+        // never slip in beside a blocked session merely because the
+        // plain discard has not reached this inbox yet.
+        let blocked = self.landmark_blocked();
+        if !blocked
+            && self.keyboard_hook.is_none()
+            && self.keyboard_retry_at.is_none_or(|at| now >= at)
+        {
             match self.backend.install_keyboard(self.install_config()) {
                 Ok(hook) => {
                     self.keyboard_hook = Some(hook);
@@ -586,7 +681,14 @@ impl<B: NativeHooks> PumpCore<B> {
                 }
             }
         }
-        if self.keyboard_hook.is_some() {
+        // Readiness is landmark-aware, not hook-presence alone: during
+        // a blocked suspend/lock/disconnect the hook may still be
+        // installed, but it must never claim armed — only a genuine
+        // recovery's note_ready (recover_hook) re-arms after one.
+        // The latest plain epoch bars arming exactly as it bars a
+        // stale recovery; a recovery at a newer epoch (applied this
+        // turn) clears the bar by arming after the plain stamp.
+        if self.keyboard_hook.is_some() && !self.landmark_blocked() {
             self.signals.note_ready();
         }
         if keyboard_new && let Some(snap) = self.latest.clone() {
@@ -636,6 +738,144 @@ impl<B: NativeHooks> PumpCore<B> {
             InboxItem::ClearEsc => {
                 crate::snapkey::sys::clear_esc_edge();
                 crate::input_handoff::global_esc_edge().store(false, Ordering::SeqCst);
+            }
+            InboxItem::DiscardCarried(_epoch) => {
+                // Plain landmark (suspend/lock/disconnect): the live
+                // hook keeps classifying from a clean slate. Carried
+                // holds, queued batches, and the pump Esc edge drop;
+                // the matching resume/unlock/connect landmark performs
+                // the rebind. Snapshot application is untouched
+                // (config/bindings already live in the classifier).
+                // Blocked landmark: never claim armed while the
+                // session is suspended/locked/disconnected; only a
+                // genuine recovery re-arms (note_ready in recover_hook).
+                self.landmark_unready = true;
+                self.signals.note_unready();
+                let _ = crate::snapkey::sys::discard_carried_state();
+                crate::input_handoff::global_esc_edge().store(false, Ordering::SeqCst);
+                self.last_chord = None;
+                // A batch already parked thread-locally predates the
+                // landmark: drop it with the carried edges.
+                self.pending_snap = None;
+            }
+            InboxItem::RecoverHook(epoch) => {
+                // Causal claim against the single source of truth:
+                // load the packed latch snapshot ONCE here. This
+                // recovery claims the rebind only when the snapshot
+                // still describes THIS recovery — its generation is
+                // this epoch and it was effective — or no landmark
+                // was ever noted (scripted/pre-landmark items). Any
+                // newer real event in the latch (consumed or still
+                // pending behind the owner intake) supersedes it:
+                // degrade to a plain discard, never a rebind.
+                let superseded = match crate::tray_sys::landmark_snapshot() {
+                    Some((generation, _, effective, _)) => generation > *epoch || !effective,
+                    None => false,
+                };
+                if superseded {
+                    self.landmark_unready = true;
+                    self.signals.note_unready();
+                    let _ = crate::snapkey::sys::discard_carried_state();
+                    crate::input_handoff::global_esc_edge().store(false, Ordering::SeqCst);
+                    self.last_chord = None;
+                    self.pending_snap = None;
+                } else {
+                    self.recover_hook(*epoch);
+                }
+            }
+        }
+    }
+
+    /// Full landmark recovery on the pump thread: rebind the carried
+    /// hook handle (discarding carried state inside the backend),
+    /// then reapply the retained snapshot over the cleaned state.
+    /// With no hook installed the install-retry path already owns a
+    /// fresh install, which reapplies the retained snapshot itself,
+    /// so nothing more is owed. A rebind reading `Absent` (silent
+    /// eviction, or a failed reinstall after a successful unhook)
+    /// drops the handle and schedules the same install-retry backoff
+    /// as a failed install. A rebind reading `Retained` (real unhook
+    /// failure: the hook may still be live) puts the handle back and
+    /// counts a rebind failure — the next landmark recovery retries
+    /// the rebind itself, never a duplicate install beside it.
+    fn recover_hook(&mut self, epoch: u32) {
+        // A newer landmark can arrive while the native operation runs.
+        let superseded = || {
+            crate::tray_sys::landmark_snapshot()
+                .is_some_and(|(latest, _, _, state)| latest > epoch || state.blocked())
+        };
+        let Some(mut hook) = self.keyboard_hook.take() else {
+            // No handle to rebind: this genuine recovery still
+            // clears the pump-local bar. The install-retry path owns
+            // the fresh install (and reapplies the retained snapshot
+            // itself); its EXISTING backoff/retry deadline is
+            // preserved untouched, so the retry installs only when
+            // due — never stranded behind a stale bar, never early.
+            self.landmark_unready = superseded();
+            return;
+        };
+        use crate::ffi::RebindOutcome;
+        match self.backend.rebind_keyboard(&mut hook) {
+            RebindOutcome::Live => {
+                self.landmark_unready = superseded();
+                self.keyboard_hook = Some(hook);
+                self.keyboard_failures = 0;
+                self.keyboard_retry_at = None;
+                if self.landmark_unready {
+                    self.signals.note_unready();
+                } else {
+                    if let Some(snap) = self.latest.clone() {
+                        self.reapply_retained(&snap);
+                    }
+                    self.signals.note_ready();
+                }
+                self.last_chord = None;
+                self.pending_snap = None;
+            }
+            RebindOutcome::Absent => {
+                // Already-absent (evicted) or failed reinstall: the
+                // handle drops here; the fresh install path
+                // (install_due) owns recovery from this point. This
+                // genuine recovery clears the pump-local bar exactly
+                // like Live does — otherwise the deferred-retry gate
+                // would strand the retry it just armed forever. The
+                // backoff below still paces the install.
+                self.landmark_unready = false;
+                drop(hook);
+                self.keyboard_failures += 1;
+                let backoff = install_backoff_secs(self.keyboard_failures);
+                self.keyboard_retry_at = Some(Instant::now() + Duration::from_secs(backoff));
+                self.signals.note_failure(FailEvent {
+                    hook: "keyboard",
+                    attempt: self.keyboard_failures,
+                    retry_secs: backoff,
+                    recovered: false,
+                });
+                self.last_chord = None;
+                self.pending_snap = None;
+            }
+            RebindOutcome::Retained => {
+                // Real unhook failure: the hook may still be live, so
+                // the handle goes back untouched. Dropping it into the
+                // install-retry path would install a duplicate beside
+                // the live hook; instead count the rebind failure and
+                // let the next landmark recovery retry the rebind.
+                // The bar is PRESERVED (set here, cleared only by a
+                // later genuine rebind success): mere hook presence
+                // must never re-assert readiness after this failure —
+                // install_due's presence-based note_ready stays gated
+                // until a Live rebind proves the handle armed again.
+                self.landmark_unready = true;
+                self.keyboard_hook = Some(hook);
+                self.keyboard_failures += 1;
+                self.signals.note_failure(FailEvent {
+                    hook: "keyboard",
+                    attempt: self.keyboard_failures,
+                    retry_secs: 0,
+                    recovered: false,
+                });
+                self.last_chord = None;
+                self.pending_snap = None;
             }
         }
     }
@@ -804,7 +1044,12 @@ impl<B: NativeHooks> PumpCore<B> {
     /// A missing hook with no backoff scheduled is due immediately.
     pub(crate) fn next_timer(&self) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
-        if self.keyboard_hook.is_none() {
+        // No keyboard-retry deadline while blocked (pump-local bar
+        // or live packed state): a past-due retry must not spin the
+        // wait loop against a barred install. The genuine recovery
+        // arrives through the work wake (inbox offer), which breaks
+        // the wait and re-evaluates admission on that turn.
+        if self.keyboard_hook.is_none() && !self.landmark_blocked() {
             match self.keyboard_retry_at {
                 Some(due) => {
                     earliest = Some(earliest.map_or(due, |prev| prev.min(due)));
@@ -846,6 +1091,11 @@ impl<B: NativeHooks> PumpCore<B> {
         // (lock held by an owner offer) arms the bounded retry below.
         match self.channels.inbox.try_drain() {
             Some(items) => {
+                // No intra-drain pre-scan stamp: freshness is decided
+                // at each claim against the packed latch snapshot
+                // (the single source of truth), so a recovery applying
+                // first still loses to a newer suspend/lock noted in
+                // the latch — including one queued behind it here.
                 for item in &items {
                     self.apply_item(item);
                 }

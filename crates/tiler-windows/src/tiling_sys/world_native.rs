@@ -1797,9 +1797,10 @@ fn release_above(
     }
     if readback() == Some(row.prior_topmost)
         && super::above_preimage::clear(dir, key.hwnd, key.pid, &key.creation, tag).is_err()
+        && let Some(owner) = crate::owner_log::installed()
     {
         super::trace::log_json_at(
-            &crate::lifecycle::sys::log_path_for(dir, &row.session),
+            &owner,
             serde_json::json!({
                 "event": "durable-preimage-retire",
                 "property": "above",

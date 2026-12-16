@@ -124,7 +124,7 @@ fn migrate_workspace_malformed_body_consumes_with_refused() {
     // no dispatch. Fully hermetic: parsing precedes every native read.
     let dir = log_dir("malformed");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     write_request(&dir, "not json");
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -135,6 +135,7 @@ fn migrate_workspace_malformed_body_consumes_with_refused() {
         "malformed body still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("migrate-workspace"));
@@ -149,7 +150,7 @@ fn migrate_workspace_owner_mismatch_consumes_with_refused() {
     // check precedes every native read.
     let dir = log_dir("mismatch");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     write_request(&dir, &owner_body(&me, me.pid + 1));
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -160,6 +161,7 @@ fn migrate_workspace_owner_mismatch_consumes_with_refused() {
         "mismatched owner still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("migrate-workspace"));
@@ -177,7 +179,7 @@ fn migrate_workspace_cli_intent_routes_through_production_dispatch() {
     // view mutation.
     let dir = log_dir("route");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let intent = crate::snapkey::QueuedWorkspaceMigrateIntent {
         direction: tiler_core::directional::Direction::Right,
@@ -202,6 +204,7 @@ fn migrate_workspace_cli_intent_routes_through_production_dispatch() {
         1,
     );
     assert_eq!(outcome, "migrate-unverified");
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     // The core consumes the command with no migration result and no
     // rejection row; the CLI outcome is the only record.
@@ -233,7 +236,7 @@ fn migrate_workspace_applied_path_through_production_route() {
     clear_pending_seams();
     let dir = log_dir("applied");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let areas = vec![
         MonitorArea {
@@ -458,6 +461,7 @@ fn migrate_workspace_applied_path_through_production_route() {
         99,
     );
     assert_eq!(outcome, "migrate-applied", "healthy roster applies");
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert!(
         lines.iter().any(
@@ -481,7 +485,7 @@ fn migrate_workspace_refusal_logs_bounded_core_reason() {
     clear_pending_seams();
     let dir = log_dir("refusal");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let areas = vec![MonitorArea {
         device: "DEV1".to_owned(),
@@ -605,6 +609,7 @@ fn migrate_workspace_refusal_logs_bounded_core_reason() {
         outcome, "migrate-unverified",
         "no neighbor must not migrate"
     );
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     // A consumed no-effect command has no rejection row; the CLI outcome
     // is the only record.
@@ -730,7 +735,7 @@ fn migrate_workspace_dispatch_prefers_pointer_over_stale_cache() {
         clear_pending_seams();
         let dir = log_dir(name);
         let mut state = test_state();
-        state.log_path = dir.join("owner.log");
+        state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
         let me = fake_me();
         let areas = vec![
             MonitorArea {
@@ -987,7 +992,7 @@ fn migrate_workspace_tick_and_cli_share_core_resolution() {
     clear_pending_seams();
     let dir = log_dir("parity");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let areas = vec![MonitorArea {
         device: "DEV1".to_owned(),
@@ -1111,6 +1116,7 @@ fn migrate_workspace_tick_and_cli_share_core_resolution() {
     inject_pending_tag(0x5201, Some("tag-0x5201".to_owned()));
     write_request(&dir, &owner_body(&me, me.pid));
     poll_migrate_workspace_cli_request(&mut state, &me, &store, &dir, &fulls, &areas);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     let tick_outcomes: Vec<&serde_json::Value> = lines
         .iter()

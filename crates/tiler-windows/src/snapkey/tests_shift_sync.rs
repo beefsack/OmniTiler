@@ -88,3 +88,51 @@ fn armed_hold_keeps_down_time_op_across_sync() {
     assert_eq!(up.op, SnapOp::Focus);
     assert!(up.consumed);
 }
+
+#[test]
+fn discard_carried_forgets_holds_keeps_config_and_counts() {
+    // Landmark discard: a consumed chord held across the discontinuity
+    // forgets its modifier levels, hold slots, and pins — the paired
+    // key-up passes through with no intent — while config (enabled,
+    // bindings) and aggregate counters survive, and a fresh chord
+    // dispatches normally afterwards.
+    let mut m = bound();
+    super::SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    let down = super::SnapClassify::push(&mut m, super::VK_H, false, true, false)
+        .and_then(|ev| match ev {
+            super::Classified::Snap(intent) => Some(intent),
+            _ => None,
+        })
+        .expect("fresh down");
+    assert!(down.consumed);
+    let counts_before: u32 = m.counts.iter().map(|c| c.down).sum();
+    assert!(counts_before > 0);
+
+    m.discard_carried();
+    assert_eq!(m.tracked_modifiers(), (false, false, false));
+    assert!(!m.win_held());
+    assert!(m.enabled, "takeover policy survives the discard");
+    assert!(
+        m.is_owned_physical(super::VK_H),
+        "bindings survive the discard"
+    );
+    let counts_after: u32 = m.counts.iter().map(|c| c.down).sum();
+    assert_eq!(counts_after, counts_before, "counters survive the discard");
+
+    // The pre-landmark paired ups pass through: no intent, no mask owed.
+    assert!(
+        super::SnapClassify::push(&mut m, super::VK_H, true, true, false).is_none(),
+        "discarded hold's up must not dispatch"
+    );
+    assert!(!m.mask_pending, "no Start-menu mask is owed after discard");
+
+    // A fresh chord after the landmark dispatches normally.
+    super::SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    let fresh = super::SnapClassify::push(&mut m, super::VK_H, false, true, false)
+        .and_then(|ev| match ev {
+            super::Classified::Snap(intent) => Some(intent),
+            _ => None,
+        })
+        .expect("fresh down after discard");
+    assert!(fresh.consumed);
+}

@@ -358,7 +358,7 @@ pub(super) struct RevealRecord {
 /// `elapsed_ms` is the actuation-to-log offset, never a fabricated action
 /// duration.
 pub(super) fn emit_reveal_records(
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
     tick: u64,
     correlation: &str,
     records: &[RevealRecord],

@@ -1075,7 +1075,7 @@ pub(super) fn attach_warp_witness(
 // the call-site borrow split.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn log_apply_diag(
-    log_path: &std::path::Path,
+    log_path: &crate::owner_log::OwnerLog,
     trace: bool,
     tick: u64,
     reply: &WorldReplyV4,

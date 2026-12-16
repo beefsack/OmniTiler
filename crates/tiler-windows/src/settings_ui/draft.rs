@@ -329,6 +329,8 @@ pub(super) fn apply_rebind_text(app: &mut App, text: &str) -> Result<(), String>
 }
 
 pub(super) fn stage_state(app: &mut App, state: BindingState) -> Result<(), String> {
+    // An explicit Keep/Disable wins over any live recording attempt.
+    super::cancel_recording(app);
     let index = app
         .selected
         .ok_or_else(|| "select a binding row first".to_owned())?;
@@ -471,6 +473,9 @@ fn apply_stale_refusal(
 /// checked; `WM_CLOSE` during a modal is deferred by the owner `wnd_proc`
 /// (never run while borrowed), so OwnerGone is a backstop, not a path.
 pub(super) fn do_apply(app: &mut App) -> bool {
+    // Modals below are a focus-loss boundary: end any live recording
+    // (the worker ends its lease off-thread) before the first dialog.
+    super::cancel_recording(app);
     let owner = app.window;
     if app.invalid.is_some() {
         let detail = app.invalid.clone().unwrap_or_default();
@@ -573,6 +578,10 @@ pub(super) fn do_apply(app: &mut App) -> bool {
             app.work = draft.clone();
             app.base_present = true;
             refresh_all(app);
+            // Best-effort daemon nudge off the UI thread; the existing
+            // directory watcher remains the retained mechanism and this
+            // never invents a different settings path or timing.
+            spawn_settings_changed_notice(draft.revision);
             // Post-save autostart execute: recheck-then-write with readback
             // inside `apply_for_current`; the refresh re-reads the entry
             // so the toggle shows the confirmed state either way.
@@ -643,6 +652,24 @@ pub(super) fn do_apply(app: &mut App) -> bool {
     true
 }
 
+/// Fire-and-forget `NotifySettingsChanged` for one successful save, on a
+/// dedicated thread (the pipe call blocks its caller). Every failure is
+/// silent: the daemon's existing directory watcher still observes the
+/// save, so a refused or offline notice changes nothing.
+fn spawn_settings_changed_notice(revision: u64) {
+    use tiler_settings::daemon_control::DaemonControlClient;
+    let _ = std::thread::Builder::new()
+        .name("omnitiler-settings-notify".to_owned())
+        .spawn(move || {
+            if let Ok(client) =
+                crate::daemon_control_pipe::PipeDaemonControlClient::connect_default()
+            {
+                let _ = client.notify_settings_changed(revision);
+                client.close();
+            }
+        });
+}
+
 pub(super) fn load_base(dir: &std::path::Path) -> (Settings, bool, Option<String>) {
     match crate::settings::load_from_dir(dir) {
         LoadOutcome::Loaded(settings) => (settings, true, None),
@@ -652,6 +679,7 @@ pub(super) fn load_base(dir: &std::path::Path) -> (Settings, bool, Option<String
 }
 
 pub(super) fn do_revert(app: &mut App) -> bool {
+    super::cancel_recording(app);
     // Revert discards every unsaved edit and reloads saved/default; it never
     // writes and never undoes an already-applied save.
     let owner = app.window;
@@ -710,6 +738,7 @@ pub(super) fn do_revert(app: &mut App) -> bool {
 }
 
 pub(super) fn do_preset(app: &mut App, preset: crate::settings::Preset) {
+    super::cancel_recording(app);
     apply_preset(&mut app.work, preset);
     if let Err(error) = validate_settings(&app.work) {
         // Presets over a valid draft always validate; a failure here means the

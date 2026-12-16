@@ -25,7 +25,7 @@ pub(super) fn dispatch_directional_intent(
     fulls: &[Rect],
     areas: &[MonitorArea],
     intent: QueuedIntent,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) {
     if !intent.consumed || !intent.announce {
         // Key-ups close the pair and passed chords never dispatch:
@@ -739,7 +739,7 @@ fn dispatch_directional_no_focus(
     areas: &[MonitorArea],
     intent: QueuedIntent,
     tick: u64,
-    log_path: &Path,
+    log_path: &crate::owner_log::OwnerLog,
 ) {
     let correlation = state.correlation();
     let mut skipped: Vec<(String, String)> = Vec::new();

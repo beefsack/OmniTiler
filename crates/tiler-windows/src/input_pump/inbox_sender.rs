@@ -16,6 +16,14 @@ pub struct InboxSender {
     pending: VecDeque<InboxItem>,
     /// Stalled-transport suspend/teardown Esc clear.
     clear_esc: bool,
+    /// Stalled-transport landmark discard (suspend/lock/disconnect)
+    /// plus its intake epoch (`0` = none).
+    discard_pending: u32,
+    /// Stalled-transport landmark recovery (genuine resume/unlock/
+    /// connect/desktop transition) plus its intake epoch (`0` =
+    /// none). Subsumes a same-epoch-or-older discard; a plain
+    /// landmark at a NEWER epoch supersedes it (causal freshness).
+    recover_pending: u32,
     /// Fresh snapshots/controls must not be admitted while true (inbox fault
     /// outstanding). Ordered accepted controls/config already in the inbox or
     /// pending are preserved and retried.
@@ -34,6 +42,8 @@ impl InboxSender {
             inbox,
             pending: VecDeque::with_capacity(INBOX_CAP),
             clear_esc: false,
+            discard_pending: 0,
+            recover_pending: 0,
             admission_closed: false,
             faults: 0,
             deduped: 0,
@@ -43,11 +53,31 @@ impl InboxSender {
     /// Slotted safety obligations not yet expanded into the FIFO.
     #[must_use]
     pub fn safety_len(&self) -> usize {
-        usize::from(self.clear_esc)
+        usize::from(self.recover_pending != 0)
+            + usize::from(self.clear_esc)
+            + usize::from(self.discard_pending != 0 && self.recover_pending == 0)
     }
 
-    /// Pop one slotted obligation in expansion order.
+    /// Pop one slotted obligation in expansion order. Recovery first
+    /// (it discards internally), then plain discard, then Esc clear.
+    /// A plain discard at a newer epoch than the pending recovery
+    /// supersedes it (causal freshness); the recovery slot only ever
+    /// expands when its epoch is at least the discard epoch.
     fn next_slot_item(&mut self) -> Option<InboxItem> {
+        if self.recover_pending != 0 && self.recover_pending >= self.discard_pending {
+            let epoch = self.recover_pending;
+            self.recover_pending = 0;
+            self.discard_pending = 0;
+            return Some(InboxItem::RecoverHook(epoch));
+        }
+        if self.discard_pending != 0 {
+            // Newer plain landmark (or no recovery): the recovery is
+            // causally stale and drops with its subsumed discard.
+            let epoch = self.discard_pending;
+            self.discard_pending = 0;
+            self.recover_pending = 0;
+            return Some(InboxItem::DiscardCarried(epoch));
+        }
         if self.clear_esc {
             self.clear_esc = false;
             return Some(InboxItem::ClearEsc);
@@ -65,6 +95,25 @@ impl InboxSender {
                 self.clear_esc = true;
                 Ok(())
             }
+            InboxItem::DiscardCarried(epoch) => {
+                // A plain landmark supersedes a pending recovery only
+                // at a NEWER epoch; an older-or-equal discard is
+                // subsumed by the pending recovery (kept at its epoch).
+                if self.recover_pending == 0 || epoch > self.recover_pending {
+                    self.recover_pending = 0;
+                    self.discard_pending = epoch;
+                }
+                Ok(())
+            }
+            InboxItem::RecoverHook(epoch) => {
+                // Recovery subsumes the discard only at the same or a
+                // newer epoch; a newer pending plain discard wins.
+                if epoch >= self.discard_pending {
+                    self.recover_pending = epoch;
+                    self.discard_pending = 0;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -73,9 +122,10 @@ impl InboxSender {
         matches!(item, InboxItem::Snapshot(_))
     }
 
-    /// True for safety controls (suspend/teardown clears).
+    /// True for safety controls (suspend/teardown clears, landmark
+    /// discard/recovery).
     fn is_safety(item: &InboxItem) -> bool {
-        matches!(item, InboxItem::ClearEsc)
+        item.is_safety_control()
     }
 
     /// Offer one item. `Ok` for everything except snapshots refused while
@@ -109,15 +159,42 @@ impl InboxSender {
             self.deduped += 1;
             return Ok(());
         }
-        // Slot duplicates collapse the same way (counted).
+        // Slot duplicates collapse the same way (counted). Landmark
+        // slots collapse causally, not exactly: an older-or-equal
+        // discard under a pending recovery (or vice versa) is already
+        // subsumed, while a NEWER plain discard supersedes a pending
+        // recovery and must fall through to the slot merge below.
         if dedupe_safe {
             match &item {
                 InboxItem::ClearEsc if self.clear_esc => {
                     self.deduped += 1;
                     return Ok(());
                 }
+                InboxItem::DiscardCarried(epoch)
+                    if (self.discard_pending != 0 && self.discard_pending >= *epoch)
+                        || (self.recover_pending != 0 && self.recover_pending >= *epoch) =>
+                {
+                    self.deduped += 1;
+                    return Ok(());
+                }
+                InboxItem::RecoverHook(epoch)
+                    if self.recover_pending != 0 && self.recover_pending >= *epoch =>
+                {
+                    self.deduped += 1;
+                    return Ok(());
+                }
                 _ => {}
             }
+        }
+        // Causal supersede across the already-staged handoff: a plain
+        // landmark at a newer epoch than a recovery staged in pending
+        // (or already enqueued in the inbox, covered by the pump gate)
+        // drops the stale recovery here so it can never expand behind
+        // the plain discard or rebind after it. The plain discard
+        // itself stays ordered behind everything already staged.
+        if let InboxItem::DiscardCarried(epoch) = item {
+            self.pending
+                .retain(|staged| !matches!(staged, InboxItem::RecoverHook(old) if *old < epoch));
         }
         if self.admission_closed {
             let outcome = self.offer_slotted(item);
@@ -154,6 +231,22 @@ impl InboxSender {
     /// behind them. Returns items still outstanding (pending plus slots).
     /// Admission reopens once fully drained.
     pub fn flush(&mut self) -> usize {
+        // Causal prune before anything expands: a pending plain
+        // discard at a newer epoch than a pending recovery drops the
+        // stale recovery (the slot merge alone only covers slotted
+        // obligations; pending items expand verbatim otherwise).
+        if let Some(discard) = self
+            .pending
+            .iter()
+            .filter_map(|item| match item {
+                InboxItem::DiscardCarried(epoch) => Some(*epoch),
+                _ => None,
+            })
+            .max()
+        {
+            self.pending
+                .retain(|staged| !matches!(staged, InboxItem::RecoverHook(old) if *old < discard));
+        }
         loop {
             if self.pending.is_empty() {
                 let Some(next) = self.next_slot_item() else {

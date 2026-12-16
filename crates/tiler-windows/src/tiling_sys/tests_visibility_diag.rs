@@ -353,8 +353,10 @@ fn log_json_at_stamps_common_monotonic_time() {
             .unwrap_or(0)
     ));
     let _ = std::fs::remove_file(&path);
-    log_json_at(&path, serde_json::json!({"event": "a"}));
-    log_json_at(&path, serde_json::json!({"event": "b", "mono_ms": 7}));
+    let owner = crate::owner_log::OwnerLog::proof_at(&path);
+    log_json_at(&owner, serde_json::json!({"event": "a"}));
+    log_json_at(&owner, serde_json::json!({"event": "b", "mono_ms": 7}));
+    owner.shutdown();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     let lines: Vec<serde_json::Value> = text
@@ -826,7 +828,7 @@ fn shared_reveal_helper_bounds_through_one_cap() {
     let ws = f.ws.clone();
     let key = vd_member(&mut f.state, &output, &ws, "wr", 9861);
     f.state.tick = 78;
-    f.state.log_path = std::env::temp_dir().join(format!(
+    let cap_path = std::env::temp_dir().join(format!(
         "tiler-vis-cap-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -834,6 +836,8 @@ fn shared_reveal_helper_bounds_through_one_cap() {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
+    let _ = std::fs::remove_file(&cap_path);
+    f.state.log_path = crate::owner_log::OwnerLog::proof_at(&cap_path);
     let ctx = vd_ctx("act-78");
     let mut logged = 0;
     for _ in 0..REVEAL_DIAG_PER_SELECT + 10 {
@@ -848,8 +852,9 @@ fn shared_reveal_helper_bounds_through_one_cap() {
         );
     }
     assert_eq!(logged, REVEAL_DIAG_PER_SELECT, "one shared reveal cap");
-    let text = std::fs::read_to_string(&f.state.log_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&f.state.log_path);
+    f.state.log_path.shutdown();
+    let text = std::fs::read_to_string(&cap_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&cap_path);
     let lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())

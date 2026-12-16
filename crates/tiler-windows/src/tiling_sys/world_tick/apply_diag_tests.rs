@@ -862,8 +862,9 @@ fn quiet_accepted_row_stays_silent_without_presentation_forcing() {
     // content changed: presentation-only forcing is retired; the pump
     // pairs the stored proof with its own payload emission instead.
     let silent_log = dir.join("silent.log");
+    let silent_owner = crate::owner_log::OwnerLog::disabled();
     assert!(!log_apply_diag(
-        &silent_log,
+        &silent_owner,
         true,
         41,
         &moved,
@@ -891,7 +892,7 @@ fn quiet_accepted_row_stays_silent_without_presentation_forcing() {
     // settlement forces nothing.
     let quiet_log = dir.join("quiet.log");
     assert!(!log_apply_diag(
-        &quiet_log,
+        &silent_owner,
         true,
         42,
         &idle,
@@ -919,7 +920,7 @@ fn quiet_accepted_row_stays_silent_without_presentation_forcing() {
     // with a real presentation change.
     let dark_log = dir.join("dark.log");
     assert!(!log_apply_diag(
-        &dark_log,
+        &silent_owner,
         false,
         43,
         &moved,
@@ -1460,8 +1461,9 @@ fn diag_emitted_row_carries_command_receipt_stamp() {
     ));
     std::fs::create_dir_all(&dir).expect("dir");
     let log = dir.join("recv.log");
+    let recv_owner = crate::owner_log::OwnerLog::proof_at(&log);
     assert!(log_apply_diag(
-        &log,
+        &recv_owner,
         true,
         9,
         &reply_shell(),
@@ -1484,6 +1486,7 @@ fn diag_emitted_row_carries_command_receipt_stamp() {
         false,
         4242,
     ));
+    recv_owner.shutdown();
     let text = std::fs::read_to_string(&log).expect("row");
     let row: serde_json::Value = serde_json::from_str(text.trim()).expect("row is one JSON line");
     assert_eq!(row["recv_mono_ms"], serde_json::json!(4242));
@@ -3628,10 +3631,23 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
     ));
     std::fs::create_dir_all(&dir).expect("dir");
     let log = dir.join("apply.log");
-    let count_rows = || {
-        std::fs::read_to_string(&log)
+    let mut owner = crate::owner_log::OwnerLog::proof_at(&log);
+    // Shutting the proof writer down flushes the file for a stable count;
+    // reopen in append mode so later emits in this sequence still land.
+    let count_rows = |owner: &mut crate::owner_log::OwnerLog, reopen: bool| {
+        owner.shutdown();
+        let rows = std::fs::read_to_string(&log)
             .map(|text| text.lines().filter(|line| !line.is_empty()).count())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if reopen {
+            *owner = crate::owner_log::OwnerLog::open_in_append(
+                tiler_log::Level::Debug,
+                log.parent().unwrap(),
+                Some(&log),
+            )
+            .expect("append owner");
+        }
+        rows
     };
     let empty: Vec<(String, String)> = Vec::new();
     let proven = vec![("o1".to_owned(), "ws2".to_owned())];
@@ -3655,7 +3671,7 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
     );
     assert!(receipt_proof_changed(&empty, &[], 0, None));
     assert!(log_apply_diag(
-        &log,
+        &owner,
         true,
         10,
         &reply,
@@ -3678,10 +3694,10 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
         true,
         0,
     ));
-    assert_eq!(count_rows(), 1);
+    assert_eq!(count_rows(&mut owner, true), 1);
     assert!(!receipt_proof_changed(&empty, &[], 0, Some(&first)));
     assert!(!log_apply_diag(
-        &log,
+        &owner,
         true,
         11,
         &reply,
@@ -3704,10 +3720,10 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
         false,
         0,
     ));
-    assert_eq!(count_rows(), 1);
+    assert_eq!(count_rows(&mut owner, true), 1);
     assert!(receipt_proof_changed(&proven, &[], 0, Some(&first)));
     assert!(log_apply_diag(
-        &log,
+        &owner,
         true,
         12,
         &reply,
@@ -3730,7 +3746,7 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
         true,
         0,
     ));
-    assert_eq!(count_rows(), 2);
+    assert_eq!(count_rows(&mut owner, true), 2);
     let second = apply_diag_value(
         12,
         &reply,
@@ -3751,7 +3767,7 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
     );
     assert!(!receipt_proof_changed(&proven, &[], 0, Some(&second)));
     assert!(!log_apply_diag(
-        &log,
+        &owner,
         true,
         13,
         &reply,
@@ -3774,10 +3790,10 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
         false,
         0,
     ));
-    assert_eq!(count_rows(), 2);
+    assert_eq!(count_rows(&mut owner, true), 2);
     assert!(receipt_proof_changed(&empty, &[], 0, Some(&second)));
     assert!(log_apply_diag(
-        &log,
+        &owner,
         true,
         14,
         &reply,
@@ -3800,7 +3816,7 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
         true,
         0,
     ));
-    assert_eq!(count_rows(), 3);
+    assert_eq!(count_rows(&mut owner, false), 3);
     assert!(!log.join("extra").exists());
 }
 
@@ -3819,8 +3835,9 @@ fn trace_off_builds_no_receipt_payload_or_file_even_on_change() {
     ));
     std::fs::create_dir_all(&dir).expect("dir");
     let log = dir.join("dark.log");
+    let dark_owner = crate::owner_log::OwnerLog::disabled();
     assert!(!log_apply_diag(
-        &log,
+        &dark_owner,
         false,
         20,
         &reply,

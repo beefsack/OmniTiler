@@ -453,15 +453,15 @@ impl WorldOwner {
         outcome
     }
 
-    /// Production delivery carrying this delivery's `--trace` control so
-    /// core trace records are formatted only while trace holds; refusal
-    /// records reach the driver sink either way.
+    /// Production delivery carrying the run's owner log so core trace
+    /// records are formatted only while the live level enables Debug;
+    /// refusal records reach the daemon lane either way.
     pub(super) fn deliver_production_traced(
         &mut self,
         report: &WorldReportV4,
-        trace: bool,
+        owner: &crate::owner_log::OwnerLog,
     ) -> WorldOutcome {
-        let outcome = self.seq.deliver_production_traced(report, trace);
+        let outcome = self.seq.deliver_production_traced(report, owner);
         self.after_delivery();
         outcome
     }

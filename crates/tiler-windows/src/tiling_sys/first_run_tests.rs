@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
-#![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use tiler_windows::settings::{
+
+use super::{FirstRunResolution, resolve_first_run_outcome};
+use crate::owner_log::OwnerLog;
+use crate::settings::{
     BindingState, LiveSettings, LoadOutcome, SETTINGS_FILE_NAME, Settings, compatible_disabled_ids,
     compatible_rebinds, load_from_dir, validate_settings,
 };
-use tiler_windows::tiling::{CliOverrides, tile_options_defaults};
-use tiler_windows::tiling_sys::resolve_first_run_outcome;
-use tiler_windows::tray::{FirstRunChoice, settings_for_choice, unresolved_conflicts};
+use crate::tiling::{CliOverrides, tile_options_defaults};
+use crate::tray::{FirstRunChoice, settings_for_choice, unresolved_conflicts};
 
 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -68,12 +69,13 @@ fn run_outcome(
     file_missing_after: bool,
     stop_during: bool,
     seed: Option<&[u8]>,
-) -> tiler_windows::tiling_sys::FirstRunResolution {
+) -> FirstRunResolution {
     if let Some(bytes) = seed {
         std::fs::write(sdir.join(SETTINGS_FILE_NAME), bytes).expect("seed");
     }
     let options = tile_options_defaults();
-    resolve_first_run_outcome(
+    let owner = OwnerLog::proof_at(log);
+    let result = resolve_first_run_outcome(
         sdir,
         choice,
         file_missing_after,
@@ -82,9 +84,11 @@ fn run_outcome(
         &CliOverrides::default(),
         Some(LiveSettings::fresh(Settings::default(), None)),
         Some(sdir.to_path_buf()),
-        log,
+        &owner,
     )
-    .expect("outcome resolves")
+    .expect("outcome resolves");
+    owner.shutdown();
+    result
 }
 
 #[test]
@@ -270,7 +274,7 @@ fn first_run_concurrent_publish_has_single_winner() {
             .enumerate()
             .map(|(i, body)| {
                 scope.spawn(move || {
-                    tiler_windows::storage::publish_no_overwrite(
+                    crate::storage::publish_no_overwrite(
                         dir,
                         SETTINGS_FILE_NAME,
                         body,

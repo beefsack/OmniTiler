@@ -223,7 +223,7 @@ fn sticky_markers_readopt_through_real_tileloop_twice() {
         seed_intent(win.hwnd, &tag, sticky_intent(prior));
         for restart in 1..=2 {
             let mut state = test_state();
-            state.log_path = std::path::PathBuf::from("NUL");
+            state.log_path = crate::owner_log::OwnerLog::disabled();
             let (key, token, output, active) = seed_member(&mut state, win.hwnd, &tag);
             let observed = vec![observed(win.hwnd, &token)];
             adopt_seeded(&mut state, &observed, &[], &areas_for(&output));
@@ -258,7 +258,7 @@ fn tile_override_marker_hydrates_override_without_writes_or_float() {
     seed_intent(win.hwnd, &tag, tile_intent());
     for restart in 1..=2 {
         let mut state = test_state();
-        state.log_path = std::path::PathBuf::from("NUL");
+        state.log_path = crate::owner_log::OwnerLog::disabled();
         let (key, token, output, active) = seed_member(&mut state, win.hwnd, &tag);
         let observed = vec![observed(win.hwnd, &token)];
         adopt_seeded(&mut state, &observed, &[], &areas_for(&output));
@@ -482,7 +482,7 @@ fn float_marker_readopts_through_real_tileloop() {
         .expect("member tag installs on the owned window");
     seed_intent(win.hwnd, &tag, float_intent());
     let mut state = test_state();
-    state.log_path = std::path::PathBuf::from("NUL");
+    state.log_path = crate::owner_log::OwnerLog::disabled();
     let (key, token, output, active) = seed_member(&mut state, win.hwnd, &tag);
     let observed = vec![observed(win.hwnd, &token)];
     adopt_seeded(&mut state, &observed, &[], &areas_for(&output));
@@ -533,7 +533,7 @@ fn mixed_markers_readopt_through_real_tileloop_in_any_order() {
             reverse as u8
         ));
         let _ = std::fs::remove_file(&log_path);
-        state.log_path = log_path.clone();
+        state.log_path = crate::owner_log::OwnerLog::proof_at(&log_path);
         let (key_a, token_a, output, active) = seed_member(&mut state, a.hwnd, &tag_a);
         let (key_b, token_b, _, _) = seed_member(&mut state, b.hwnd, &tag_b);
         let (key_c, token_c, _, _) = seed_member(&mut state, c.hwnd, &tag_c);
@@ -548,6 +548,7 @@ fn mixed_markers_readopt_through_real_tileloop_in_any_order() {
             ordered.reverse();
         }
         adopt_seeded(&mut state, &ordered, &[], &areas_for(&output));
+        state.log_path.shutdown();
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
         let _ = std::fs::remove_file(&log_path);
         assert_eq!(
@@ -669,7 +670,7 @@ fn corrupt_marker_adopts_nothing_without_side_effects() {
     let ok = crate::ffi::set_prop(win.hwnd, crate::product_hide::sys::INTENT_SLOT_PROP, 99);
     assert!(ok, "foreign value plants on the owned window");
     let mut state = test_state();
-    state.log_path = std::path::PathBuf::from("NUL");
+    state.log_path = crate::owner_log::OwnerLog::disabled();
     let (key, token, output, _active) = seed_member(&mut state, win.hwnd, &tag);
     let observed = vec![observed(win.hwnd, &token)];
     adopt_seeded(&mut state, &observed, &[], &areas_for(&output));
@@ -682,7 +683,7 @@ fn absent_markers_adopt_nothing_without_side_effects() {
     // A fabricated HWND exercises only failing reads: no adoption, no
     // state change, no writes, no panic.
     let mut state = test_state();
-    state.log_path = std::path::PathBuf::from("NUL");
+    state.log_path = crate::owner_log::OwnerLog::disabled();
     let hwnd = 0x00BEEF42u64;
     let (key, token, output, _active) = seed_member(&mut state, hwnd, "9f2c41aa07bd33e0");
     let observed = vec![observed(hwnd, &token)];
@@ -924,7 +925,7 @@ fn reject_rig() -> RejectRig {
     ];
     let pid = std::process::id();
     let mut state = test_state();
-    state.log_path = std::path::PathBuf::from("NUL");
+    state.log_path = crate::owner_log::OwnerLog::disabled();
     let mut keys = Vec::new();
     let mut tokens = Vec::new();
     let mut output = String::new();
@@ -1222,7 +1223,7 @@ fn invalid_slot_and_replaced_lifetime_do_not_preserve_cached_intent() {
             crate::ffi::set_prop(win.hwnd, crate::product_hide::sys::INTENT_SLOT_PROP, 99);
         assert!(planted, "foreign value plants on the owned window");
         let mut state = test_state();
-        state.log_path = std::path::PathBuf::from("NUL");
+        state.log_path = crate::owner_log::OwnerLog::disabled();
         let (key, token, output, _) = seed_member(&mut state, win.hwnd, &tag);
         state.intent_snapshot.insert(key.clone(), float_intent());
         let observed = vec![observed(win.hwnd, &token)];
@@ -1245,7 +1246,7 @@ fn invalid_slot_and_replaced_lifetime_do_not_preserve_cached_intent() {
             .expect("member tag installs on the owned window");
         seed_intent(win.hwnd, &stale, float_intent());
         let mut state = test_state();
-        state.log_path = std::path::PathBuf::from("NUL");
+        state.log_path = crate::owner_log::OwnerLog::disabled();
         let (key, token, output, _) = seed_member(&mut state, win.hwnd, &stale);
         crate::product_hide::sys::install_member_tag(win.hwnd, pid)
             .expect("replacement tag installs on the owned window");

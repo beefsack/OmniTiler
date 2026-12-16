@@ -44,12 +44,13 @@ pub fn cmd_tile(
         live: live.clone(),
         settings_dir: settings_dir.clone(),
     };
-    crate::lifecycle::sys::run_product(trace, mouse_snap, move |dir, me, store| {
+    crate::lifecycle::sys::run_product(trace, mouse_snap, move |owner_log, dir, me, store| {
         run_tile_loop(
             dir,
             me,
             store,
             TileRun {
+                log_path: owner_log.clone(),
                 seconds,
                 trace,
                 keyboard,

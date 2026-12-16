@@ -184,7 +184,7 @@ fn control_unknown_field_ingress_consumes_with_refused() {
     // consumed exactly once and refused; no dispatch path runs.
     let dir = control_dir("unknown-field");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
     let body = valid_request_bodies()
@@ -202,6 +202,7 @@ fn control_unknown_field_ingress_consumes_with_refused() {
         "unknown-field body still consumes the request"
     );
     assert_eq!(state.tick, 1);
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], serde_json::json!("workspace"));
@@ -214,7 +215,7 @@ fn control_unknown_field_ingress_consumes_with_refused() {
 fn control_oversized_bodies_are_consumed_once_with_bounded_refusal() {
     let dir = control_dir("oversized");
     let mut state = test_state();
-    state.log_path = dir.join("owner.log");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     let me = fake_me();
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
     let secret = format!(
@@ -256,6 +257,7 @@ fn control_oversized_bodies_are_consumed_once_with_bounded_refusal() {
     );
 
     assert_eq!(state.tick, 5, "one bounded refusal per verb");
+    state.log_path.shutdown();
     let lines = log_lines(&dir);
     let events: Vec<&str> = lines
         .iter()

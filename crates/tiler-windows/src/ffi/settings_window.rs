@@ -38,6 +38,30 @@ fn hwnd_key(hwnd: HWND) -> u64 {
     hwnd as usize as u64
 }
 
+/// Dedicated `WM_APP`-range wake for the relayed-recording worker: the
+/// worker publishes its outcome into recorder-owned shared state and
+/// posts this message to the one owned Settings window; the procedure
+/// then drains on the UI thread. The message carries no payload and can
+/// only ever wake that window instance (posting is revalidated against
+/// the registry and disabled before destroy).
+pub(crate) const RECORDER_WAKE_MSG: u32 = 0x8000 + 0x21;
+
+/// Post [`RECORDER_WAKE_MSG`] to the owned Settings window for
+/// `hwnd_value` (0 = none). Revalidates provenance first so a stale
+/// handle from a dead instance never posts; failure is silent (the
+/// result stays queued for the window's existing backstop drains).
+pub(crate) fn post_recorder_wake(hwnd_value: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    if hwnd_value == 0 {
+        return false;
+    }
+    let hwnd = hwnd_value as HWND;
+    if validated_cell(hwnd).is_none() {
+        return false;
+    }
+    unsafe { PostMessageW(hwnd, RECORDER_WAKE_MSG, 0, 0) != 0 }
+}
+
 fn validated_cell(hwnd: HWND) -> Option<*mut RefCell<App>> {
     let user = unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
@@ -121,8 +145,8 @@ unsafe extern "system" fn wnd_proc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, SIZE_MINIMIZED,
-        SetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NOTIFY, WM_SIZE,
-        WM_TIMER,
+        SetWindowLongPtrW, WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NOTIFY,
+        WM_SIZE, WM_TIMER,
     };
     if msg == WM_CREATE {
         let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
@@ -233,8 +257,37 @@ unsafe extern "system" fn wnd_proc(
             }));
         });
         0
+    } else if msg == WM_ACTIVATEAPP {
+        // Ordinary foreground loss (another app became active): end any
+        // live recording. Provenance is the registry-checked borrow
+        // below; a live guard (e.g. an owned modal already cancelled
+        // recording) fails closed to a no-op.
+        if wparam == 0 {
+            let _ = with_app_mut(hwnd, |app| {
+                crate::settings_ui::cancel_recording(app);
+            });
+        }
+        0
+    } else if msg == RECORDER_WAKE_MSG {
+        // Recorder worker finished: drain its published outcome here on
+        // the UI thread. During an owned modal the message is dropped;
+        // the outcome (already-cancelled recording) then surfaces
+        // through the next command-entry backstop drain.
+        if !crate::ffi::settings_dialog::dialog_open() {
+            let _ = with_app_mut(hwnd, |app| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::settings_ui::drain_recorder(app);
+                }));
+            });
+        }
+        0
     } else if msg == WM_DESTROY {
         use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PostQuitMessage};
+        // Disable recorder wake posting before the handle goes away, so
+        // a finishing worker can no longer post to this instance.
+        let _ = with_app_mut(hwnd, |app| {
+            crate::settings_ui::disable_recorder_wake(app);
+        });
         unsafe {
             KillTimer(hwnd, crate::settings_ui::GAMING_TIMER_ID);
             PostQuitMessage(0);
