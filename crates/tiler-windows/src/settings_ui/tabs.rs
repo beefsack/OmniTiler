@@ -23,19 +23,19 @@ use tiler_core::settings_catalog::{
 use crate::settings::{NATIVE_PANELS, WINDOWS_SECTIONS, windows_field_def};
 
 use super::{
-    ID_ALLOW_WIN_L, ID_APPLY, ID_BIND_CHORD, ID_BIND_DISABLE, ID_BIND_KEEP, ID_BIND_REBIND,
-    ID_BINDING_INFO, ID_BINDING_LIST, ID_BORDER_COLOR, ID_BORDER_ENABLED, ID_BORDER_GAP,
-    ID_BORDER_RADIUS, ID_BORDER_THEME, ID_BORDER_WIDTH, ID_BORN_MAX_OVERLAY, ID_BORN_MAX_TILE,
-    ID_CLOSE, ID_CURSOR_WARP, ID_DEFAULT_FLOATING, ID_DEFAULT_TILED, ID_FIXED_SIZE_BOTH,
-    ID_FIXED_SIZE_EITHER, ID_FOCUS_FOLLOWS, ID_GAMING_OPEN_APP, ID_GAMING_OPEN_GAMEBAR,
-    ID_GAMING_OPEN_XBOX, ID_GAMING_RECHECK, ID_INNER_GAP, ID_KEYBOARD_TAKEOVER, ID_LOCK_WARNING,
-    ID_MIGRATION_REFILL_LAST, ID_MIGRATION_REFILL_MRU, ID_MOUSE_SNAP, ID_OUTER_GAP,
-    ID_PAGER_HIGHLIGHT_COLOR, ID_PAGER_HIGHLIGHT_THEME, ID_PLACE_CURSOR_CLOSEST,
-    ID_PLACE_CURSOR_MRU, ID_PLACE_FOCUSED_MRU, ID_PRESET_AUTHENTIC, ID_PRESET_COMPATIBLE,
-    ID_PRESET_EXPLAIN, ID_REBIND_NOTE, ID_REVERT, ID_SAME_AXIS_GROUP, ID_SAME_AXIS_SWAP,
-    ID_SNAP_MEANING, ID_STATUS, ID_SWITCH_CURSOR, ID_SWITCH_FOCUSED, ID_TASKBAR_PAGER,
-    ID_UNDERLAY_COLOR, ID_UNDERLAY_ENABLED, ID_UNDERLAY_EXTENSION, ID_WORKSPACE_MODE_GLOBAL,
-    ID_WORKSPACE_MODE_LOCAL, ID_WORKSPACE_MODE_SHARED,
+    ID_ALLOW_WIN_L, ID_APPLY, ID_AUTOSTART, ID_BIND_CHORD, ID_BIND_DISABLE, ID_BIND_KEEP,
+    ID_BIND_REBIND, ID_BINDING_INFO, ID_BINDING_LIST, ID_BORDER_COLOR, ID_BORDER_ENABLED,
+    ID_BORDER_GAP, ID_BORDER_RADIUS, ID_BORDER_THEME, ID_BORDER_WIDTH, ID_BORN_MAX_OVERLAY,
+    ID_BORN_MAX_TILE, ID_CLOSE, ID_CURSOR_WARP, ID_DEFAULT_FLOATING, ID_DEFAULT_TILED,
+    ID_FIXED_SIZE_BOTH, ID_FIXED_SIZE_EITHER, ID_FOCUS_FOLLOWS, ID_GAMING_OPEN_APP,
+    ID_GAMING_OPEN_GAMEBAR, ID_GAMING_OPEN_XBOX, ID_GAMING_RECHECK, ID_INNER_GAP,
+    ID_KEYBOARD_TAKEOVER, ID_LOCK_WARNING, ID_MIGRATION_REFILL_LAST, ID_MIGRATION_REFILL_MRU,
+    ID_MOUSE_SNAP, ID_OUTER_GAP, ID_PAGER_HIGHLIGHT_COLOR, ID_PAGER_HIGHLIGHT_THEME,
+    ID_PLACE_CURSOR_CLOSEST, ID_PLACE_CURSOR_MRU, ID_PLACE_FOCUSED_MRU, ID_PRESET_AUTHENTIC,
+    ID_PRESET_COMPATIBLE, ID_PRESET_EXPLAIN, ID_REBIND_NOTE, ID_REVERT, ID_SAME_AXIS_GROUP,
+    ID_SAME_AXIS_SWAP, ID_SNAP_MEANING, ID_STATUS, ID_SWITCH_CURSOR, ID_SWITCH_FOCUSED,
+    ID_TASKBAR_PAGER, ID_UNDERLAY_COLOR, ID_UNDERLAY_ENABLED, ID_UNDERLAY_EXTENSION,
+    ID_WORKSPACE_MODE_GLOBAL, ID_WORKSPACE_MODE_LOCAL, ID_WORKSPACE_MODE_SHARED,
 };
 use super::{ID_TAB_BADGE, ID_TABS};
 
@@ -242,6 +242,7 @@ pub const fn control_panel(id: u32) -> Option<&'static str> {
             Some("native.gaming-operations")
         }
         ID_MOUSE_SNAP | ID_SNAP_MEANING => Some("native.snap-policy"),
+        ID_AUTOSTART => Some("native.autostart"),
         _ => None,
     }
 }
@@ -314,12 +315,13 @@ pub const fn control_rect(id: u32) -> Option<(i32, i32, i32, i32)> {
         ID_GAMING_OPEN_GAMEBAR => Some((243, 448, 205, 24)),
         ID_GAMING_OPEN_APP => Some((458, 448, 215, 24)),
         ID_GAMING_RECHECK => Some((683, 448, 201, 24)),
-        // Desktop Integration: snap block plus pager block.
+        // Desktop Integration: snap block, pager block, autostart block.
         ID_MOUSE_SNAP => Some((28, 66, 560, 20)),
         ID_SNAP_MEANING => Some((28, 90, 856, 44)),
         ID_TASKBAR_PAGER => Some((28, 234, 560, 20)),
         ID_PAGER_HIGHLIGHT_THEME => Some((28, 258, 560, 20)),
         ID_PAGER_HIGHLIGHT_COLOR => Some((298, 282, 120, 22)),
+        ID_AUTOSTART => Some((28, 396, 560, 20)),
         _ => None,
     }
 }
@@ -363,6 +365,7 @@ pub const fn control_class(id: u32) -> Option<&'static str> {
         | ID_KEYBOARD_TAKEOVER
         | ID_ALLOW_WIN_L
         | ID_MOUSE_SNAP
+        | ID_AUTOSTART
         | ID_TASKBAR_PAGER
         | ID_PAGER_HIGHLIGHT_THEME
         | ID_FOCUS_FOLLOWS
@@ -467,6 +470,7 @@ pub const GROUPS: &[(GroupKey, i32, i32, i32, i32)] = &[
     ),
     (GroupKey::Panel("native.snap-policy"), 18, 44, 886, 160),
     (GroupKey::Section("desktop.pager"), 18, 212, 886, 150),
+    (GroupKey::Panel("native.autostart"), 18, 372, 886, 84),
 ];
 
 /// Tab index for one group key, derived through the same section tables
@@ -543,6 +547,8 @@ pub const LABEL_RECTS: &[(usize, i32, i32, i32, i32)] = &[
     // Shortcuts: rebind-chord buddy label, ahead of its editor.
     (TAB_SHORTCUTS, 558, 330, 150, 16),
     (TAB_DESKTOP, 28, 282, 260, 24),
+    // Desktop: autostart note inside its group, below the toggle.
+    (TAB_DESKTOP, 28, 420, 856, 32),
 ];
 
 /// Label index of the rebind-chord buddy label (no catalog field; the
@@ -551,6 +557,10 @@ pub const LABEL_CHORD: usize = 17;
 
 /// Index of the pager highlight colour buddy label.
 pub const LABEL_PAGER_HIGHLIGHT_COLOR: usize = 18;
+
+/// Index of the autostart note label (native wording; the operation is
+/// host state with no catalog field behind it).
+pub const LABEL_AUTOSTART_NOTE: usize = 19;
 
 /// Catalog field behind a label-static index above.
 const LABEL_FIELDS: &[&str] = &[
@@ -573,6 +583,7 @@ const LABEL_FIELDS: &[&str] = &[
     "desktop.taskbar-pager",
     "",
     FIELD_PAGER_HIGHLIGHT_COLOR,
+    "",
 ];
 
 /// Win32 class for one label index: the two long workspace notes scroll
@@ -665,6 +676,7 @@ pub fn control_text(id: u32) -> String {
         ID_GAMING_OPEN_GAMEBAR => "Open Game Bar settings".to_owned(),
         ID_GAMING_OPEN_APP => "Open Game Bar app settings".to_owned(),
         ID_GAMING_RECHECK => "Recheck gaming status".to_owned(),
+        ID_AUTOSTART => "Start OmniTiler automatically on sign-in".to_owned(),
         // Native-panel notes keep existing wording and scroll instead of
         // clipping; catalog timing truth rides the neighboring statics.
         ID_SNAP_MEANING => "Off restores native keyboard chords / captured mouse-Snap value. Keyboard takeover follows individual bindings. Snap Layouts coverage is unverified.".to_owned(),
@@ -684,6 +696,9 @@ pub fn control_text(id: u32) -> String {
 pub fn label_text(index: usize) -> String {
     if index == LABEL_CHORD {
         return "New chord:".to_owned();
+    }
+    if index == LABEL_AUTOSTART_NOTE {
+        return "On Apply, OmniTiler writes or removes only its exact current-user Run entry; any different entry is left untouched and reported.".to_owned();
     }
     let field_id = LABEL_FIELDS.get(index).copied().unwrap_or("");
     let def = windows_field_def(field_id).expect("label field has a descriptor");
@@ -1104,6 +1119,7 @@ pub const ALL_CONTROL_IDS: &[u32] = &[
     ID_GAMING_OPEN_GAMEBAR,
     ID_GAMING_OPEN_APP,
     ID_GAMING_RECHECK,
+    ID_AUTOSTART,
     ID_TAB_BADGE,
 ];
 

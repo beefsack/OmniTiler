@@ -3,8 +3,9 @@
 //!
 //! Mechanism: one overlapped settings window with four native tab pages
 //! (`SysTabControl32`) plus plain Win32 child controls (`STATIC`, `EDIT`,
-//! `BUTTON`, `LISTBOX`) created through the FFI route. No registry/policy
-//! writes, no tray.
+//! `BUTTON`, `LISTBOX`) created through the FFI route. No tray, and no
+//! registry/policy writes except the explicit autostart Run toggle,
+//! which executes only on Apply (see [`crate::autostart`]).
 //! The window edits a draft [`crate::settings::Settings`]; Apply validates the
 //! whole draft (including the selected binding editor) and saves atomically,
 //! Revert reloads the last saved values without writing, and Close never
@@ -127,6 +128,9 @@ pub const ID_CURSOR_WARP: u32 = 163;
 /// Pager highlight controls: system-accent switch plus explicit colour.
 pub const ID_PAGER_HIGHLIGHT_THEME: u32 = 164;
 pub const ID_PAGER_HIGHLIGHT_COLOR: u32 = 165;
+/// Autostart toggle (System page): host state read back from the Run
+/// entry, staged like every other control, executed only on Apply.
+pub const ID_AUTOSTART: u32 = 166;
 
 pub(crate) const GAMING_TIMER_ID: usize = 1;
 pub(crate) const GAMING_TIMER_MS: u32 = 1000;
@@ -157,6 +161,9 @@ pub(crate) struct App {
     pub(crate) gaming_generation: u64,
     pub(crate) current_tab: usize,
     pub(crate) dirty: bool,
+    /// Autostart status read back at the last refresh; the checkbox is
+    /// staged against this snapshot and Apply executes only a flip.
+    pub(crate) autostart_saved: crate::autostart::AutostartStatus,
     pub(crate) groups: Vec<(usize, HWND)>,
     pub(crate) statics: Vec<(usize, HWND)>,
     pub(crate) window: HWND,
@@ -325,6 +332,7 @@ fn on_command(app: &mut App, id: u32, notify: u32) -> bool {
         | ID_KEYBOARD_TAKEOVER
         | ID_ALLOW_WIN_L
         | ID_MOUSE_SNAP
+        | ID_AUTOSTART
         | ID_TASKBAR_PAGER
         | ID_PAGER_HIGHLIGHT_THEME
         | ID_DEFAULT_TILED
@@ -529,6 +537,7 @@ pub fn cmd_settings() -> Result<String, DynError> {
         gaming_generation: 0,
         current_tab: 0,
         dirty: false,
+        autostart_saved: crate::autostart::AutostartStatus::Disabled,
         groups: Vec::new(),
         statics: Vec::new(),
         window: std::ptr::null_mut(),
@@ -607,6 +616,7 @@ pub fn cmd_settings() -> Result<String, DynError> {
             | ID_KEYBOARD_TAKEOVER
             | ID_ALLOW_WIN_L
             | ID_MOUSE_SNAP
+            | ID_AUTOSTART
             | ID_TASKBAR_PAGER
             | ID_PAGER_HIGHLIGHT_THEME => return check | tab,
             ID_BINDING_LIST => return list_style | tab,

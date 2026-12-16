@@ -32,6 +32,8 @@ pub const SECTION_SHORTCUTS_GAMING: &str = "shortcuts.gaming";
 pub const SECTION_DESKTOP_SNAP: &str = "desktop.snap";
 /// Taskbar pager section on the System page.
 pub const SECTION_DESKTOP_PAGER: &str = "desktop.pager";
+/// Autostart section on the System page.
+pub const SECTION_DESKTOP_AUTOSTART: &str = "desktop.autostart";
 
 /// Windows-only sections in stable order. Lets renderers derive each
 /// Windows field/panel legacy tab from its section page (like the
@@ -67,6 +69,11 @@ pub const WINDOWS_SECTIONS: &[SectionDef] = &[
         id: SECTION_DESKTOP_PAGER,
         page: SettingsPageId::System,
         label: "Taskbar pager",
+    },
+    SectionDef {
+        id: SECTION_DESKTOP_AUTOSTART,
+        page: SettingsPageId::System,
+        label: "Autostart",
     },
 ];
 
@@ -320,6 +327,12 @@ pub const NATIVE_PANELS: &[PanelSlot] = &[
         page: SettingsPageId::System,
         section: SECTION_DESKTOP_SNAP,
         label: "Snap policy",
+    },
+    PanelSlot {
+        id: "native.autostart",
+        page: SettingsPageId::System,
+        section: SECTION_DESKTOP_AUTOSTART,
+        label: "Autostart",
     },
 ];
 
@@ -824,7 +837,7 @@ mod tests {
             );
             assert!(!section.label.is_empty(), "{}", section.id);
         }
-        assert_eq!(WINDOWS_SECTIONS.len(), 6);
+        assert_eq!(WINDOWS_SECTIONS.len(), 7);
         let sections: BTreeSet<&str> = ALL_SECTIONS
             .iter()
             .map(|section| section.id)
@@ -881,9 +894,10 @@ mod tests {
                 SECTION_SHORTCUTS_GAMING,
                 SECTION_DESKTOP_SNAP,
                 SECTION_DESKTOP_PAGER,
+                SECTION_DESKTOP_AUTOSTART,
             ])
             .collect();
-        assert_eq!(sections.len(), ALL_SECTIONS.len() + 6);
+        assert_eq!(sections.len(), ALL_SECTIONS.len() + 7);
         let mut seen = BTreeSet::new();
         for panel in NATIVE_PANELS {
             assert!(seen.insert(panel.id), "duplicate {}", panel.id);
@@ -891,7 +905,7 @@ mod tests {
             assert!(sections.contains(panel.section), "{}", panel.id);
             assert!(!panel.label.is_empty(), "{}", panel.id);
         }
-        assert_eq!(NATIVE_PANELS.len(), 6);
+        assert_eq!(NATIVE_PANELS.len(), 7);
         for wanted in [
             "native.takeover-policy",
             "native.win-l-remediation",
@@ -899,6 +913,7 @@ mod tests {
             "native.binding-editor",
             "native.gaming-operations",
             "native.snap-policy",
+            "native.autostart",
         ] {
             assert!(seen.contains(wanted), "{wanted}");
         }

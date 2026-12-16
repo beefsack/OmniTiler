@@ -1,7 +1,9 @@
 //! Draft editing for the settings window: pushing saved values into controls,
 //! collecting them back into a validated document, and the binding editor,
 //! Apply/Revert/preset staging. Nothing here writes except `do_apply`'s
-//! single atomic save (after stale-content refusal).
+//! single atomic save (after stale-content refusal) and its staged
+//! autostart change, executed through [`crate::autostart`] only after
+//! that save succeeds.
 //!
 //! All control effects delegate to [`crate::ffi::settings_controls`];
 //! dialogs go through [`super::dialogs`]; no Win32 lives here.
@@ -24,9 +26,9 @@ use super::dialogs::{DiscardEnd, PreviewEnd};
 use super::info::refresh_list;
 use super::{App, status};
 use super::{
-    ID_ALLOW_WIN_L, ID_APPLY, ID_BIND_CHORD, ID_BORDER_COLOR, ID_BORDER_ENABLED, ID_BORDER_GAP,
-    ID_BORDER_RADIUS, ID_BORDER_THEME, ID_BORDER_WIDTH, ID_BORN_MAX_OVERLAY, ID_BORN_MAX_TILE,
-    ID_CURSOR_WARP, ID_DEFAULT_FLOATING, ID_DEFAULT_TILED, ID_FIXED_SIZE_BOTH,
+    ID_ALLOW_WIN_L, ID_APPLY, ID_AUTOSTART, ID_BIND_CHORD, ID_BORDER_COLOR, ID_BORDER_ENABLED,
+    ID_BORDER_GAP, ID_BORDER_RADIUS, ID_BORDER_THEME, ID_BORDER_WIDTH, ID_BORN_MAX_OVERLAY,
+    ID_BORN_MAX_TILE, ID_CURSOR_WARP, ID_DEFAULT_FLOATING, ID_DEFAULT_TILED, ID_FIXED_SIZE_BOTH,
     ID_FIXED_SIZE_EITHER, ID_FOCUS_FOLLOWS, ID_INNER_GAP, ID_KEYBOARD_TAKEOVER,
     ID_MIGRATION_REFILL_LAST, ID_MIGRATION_REFILL_MRU, ID_MOUSE_SNAP, ID_OUTER_GAP,
     ID_PAGER_HIGHLIGHT_COLOR, ID_PAGER_HIGHLIGHT_THEME, ID_PLACE_CURSOR_CLOSEST,
@@ -60,6 +62,15 @@ pub(super) fn refresh_all(app: &mut App) {
     );
     set_checked(app.ctl(ID_KEYBOARD_TAKEOVER), core.keyboard.takeover);
     set_checked(app.ctl(ID_MOUSE_SNAP), core.mouse.snap_prevention);
+    // Autostart is host state, not a saved scalar: every refresh reads
+    // the Run entry back and stages the toggle from that status, so
+    // Revert (and post-Apply refresh) always show the live registration.
+    let autostart_status = crate::autostart::sys::read_status_current();
+    app.autostart_saved = autostart_status;
+    set_checked(
+        app.ctl(ID_AUTOSTART),
+        autostart_status == crate::autostart::AutostartStatus::Enabled,
+    );
     set_checked(app.ctl(ID_ALLOW_WIN_L), core.keyboard.allow_win_l);
     set_checked(app.ctl(ID_DEFAULT_TILED), core.workspace.default_tiled);
     set_checked(app.ctl(ID_DEFAULT_FLOATING), !core.workspace.default_tiled);
@@ -532,27 +543,88 @@ pub(super) fn do_apply(app: &mut App) -> bool {
             }
         }
     }
+    // Host-mutating autostart lane: only a staged flip against the status
+    // read back at load reaches the registry plan. Validate that plan
+    // before the save below so a refusal (drift, unreadable, foreign
+    // image) writes nothing at all; the recheck-then-write plus readback
+    // itself runs only after a successful save, in the `Ok` arm.
+    let autostart_change =
+        crate::autostart::staged_change(checked(app.ctl(ID_AUTOSTART)), app.autostart_saved);
+    if let Some(desired) = autostart_change
+        && let Err(reason) =
+            crate::autostart::sys::plan_for_current(desired).and_then(|plan| match plan {
+                crate::autostart::AutostartPlan::Refuse { reason } => Err(reason),
+                _ => Ok(()),
+            })
+    {
+        status(app, &format!("Error: {reason}. Nothing was written."));
+        if !super::dialogs::show_info(
+            owner,
+            super::dialogs::APPLY_TITLE,
+            &super::dialogs::error_body(&reason.to_string()),
+        ) {
+            return false;
+        }
+        return true;
+    }
     match crate::settings::save_to_dir(&app.dir, &mut draft) {
         Ok(()) => {
             app.base = draft.clone();
             app.work = draft.clone();
             app.base_present = true;
             refresh_all(app);
+            // Post-save autostart execute: recheck-then-write with readback
+            // inside `apply_for_current`; the refresh re-reads the entry
+            // so the toggle shows the confirmed state either way.
+            let mut autostart_note = String::new();
+            if let Some(desired) = autostart_change {
+                match crate::autostart::sys::apply_for_current(desired) {
+                    Ok(outcome) => {
+                        autostart_note = format!(
+                            " Autostart {} (readback confirmed).",
+                            if outcome.status == crate::autostart::AutostartStatus::Enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        );
+                        refresh_all(app);
+                    }
+                    Err(error) => {
+                        refresh_all(app);
+                        status(
+                            app,
+                            &format!(
+                                "Saved revision {}. Error: autostart change failed ({error}); shown status is the re-read Run entry. Save is not native-effect confirmation.",
+                                draft.revision
+                            ),
+                        );
+                        if !super::dialogs::show_info(
+                            owner,
+                            super::dialogs::APPLY_TITLE,
+                            &super::dialogs::error_body(&format!(
+                                "Settings saved, but the autostart change failed: {error}"
+                            )),
+                        ) {
+                            return false;
+                        }
+                        return true;
+                    }
+                }
+            }
             // Unconditional wording: the save never verifies a live owner
             // (ledger presence alone proves nothing) and never confirms a
-            // native effect.
+            // native effect — except the autostart readback above, which
+            // is the one effect this Apply verifies before reporting it.
             status(
                 app,
                 &format!(
-                    "Saved revision {}. Workspace scope requires owner restart; other settings load live. Explicit CLI overrides still apply. Save is not native-effect confirmation.",
+                    "Saved revision {}. Workspace scope requires owner restart; other settings load live. Explicit CLI overrides still apply. Save is not native-effect confirmation.{autostart_note}",
                     draft.revision
                 ),
             );
-            if !super::dialogs::show_info(
-                owner,
-                super::dialogs::APPLY_TITLE,
-                super::dialogs::APPLY_SUCCESS,
-            ) {
+            let success_body = format!("{}{autostart_note}", super::dialogs::APPLY_SUCCESS);
+            if !super::dialogs::show_info(owner, super::dialogs::APPLY_TITLE, &success_body) {
                 return false;
             }
         }

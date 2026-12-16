@@ -15,6 +15,9 @@
 //!
 //! Responsibility split (each file owns its protocol only, no policy):
 //!
+//! - [`autostart`]: raw HKCU Run-key reads plus recheck-then-write
+//!   operations for the one owned autostart value (non-atomic; no
+//!   policy classification).
 //! - [`named_mutex`]: per-user/per-session named-mutex reservation
 //!   (Settings singleton pattern generalized; atomic kernel-namespace
 //!   acquisition, released by the OS on holder death).
@@ -54,6 +57,7 @@
 //! - [`icons`]: icon-handle ownership plus worker-rendered pixel buffers.
 
 pub mod accent;
+pub mod autostart;
 pub mod console;
 pub mod display_identity;
 pub mod dpi;
@@ -82,6 +86,7 @@ pub mod tray;
 pub mod window;
 
 pub use accent::{AccentStage, OwnerAccentSource, accent_version};
+pub use autostart::{RawRunValue, RawWriteOutcome, read_run_value, recheck_and_write_run_value};
 pub use display_identity::monitor_identities;
 pub(crate) use dpi::with_pm_v2;
 pub use dpi::{set_process_pm_v2, system_metric, system_metric_for_dpi, thread_pm_v2_active};

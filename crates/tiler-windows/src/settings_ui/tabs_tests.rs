@@ -36,7 +36,7 @@ fn legacy_tabs_group_canonical_pages() {
 
 #[test]
 fn windows_sections_point_at_known_tabs() {
-    assert_eq!(WINDOWS_SECTIONS.len(), 6);
+    assert_eq!(WINDOWS_SECTIONS.len(), 7);
     let mut seen = BTreeSet::new();
     for section in WINDOWS_SECTIONS {
         assert!(seen.insert(section.id), "duplicate {}", section.id);
@@ -104,7 +104,7 @@ fn every_scalar_field_renders_exactly_once() {
 
 #[test]
 fn native_slots_consumed_once_each() {
-    assert_eq!(NATIVE_PANELS.len(), 6);
+    assert_eq!(NATIVE_PANELS.len(), 7);
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for id in ALL_CONTROL_IDS {
         if let Some(panel) = control_panel(*id) {
@@ -229,6 +229,7 @@ fn control_tabs_derive_from_sections_not_parallel_lists() {
     assert_eq!(control_tab(ID_BINDING_LIST), Some(TAB_SHORTCUTS));
     assert_eq!(control_tab(ID_GAMING_RECHECK), Some(TAB_SHORTCUTS));
     assert_eq!(control_tab(ID_MOUSE_SNAP), Some(TAB_DESKTOP));
+    assert_eq!(control_tab(ID_AUTOSTART), Some(TAB_DESKTOP));
     assert_eq!(control_tab(ID_TASKBAR_PAGER), Some(TAB_DESKTOP));
     assert_eq!(control_tab(ID_PAGER_HIGHLIGHT_THEME), Some(TAB_DESKTOP));
     assert_eq!(control_tab(ID_PAGER_HIGHLIGHT_COLOR), Some(TAB_DESKTOP));
