@@ -51,7 +51,11 @@ remains in [Windows decisions](./decisions/platforms.md#platform-scope).
   and Win+F11 (Xbox full screen experience). Scope runs so Terminal is never
   managed; close only windows whose origin the run proved. Capture window
   preimages before moving test windows; restart Explorer only by exact shell
-  PID.
+  PID. Do not rely on automatic relaunch: it did not occur within 30 s in
+  the [pager recheck](../crates/tiler-live-fixture/README.md#windows-p0-fixture-recheck-2026-12-16).
+  Plan one ordinary same-session relaunch if the shell remains absent. Verify a
+  new same-session `Shell_TrayWnd` and visible taskbar; keep the scoped owner
+  alive across recovery when measuring pager freshness.
 - Games/anti-cheat, elevated or protected windows and the secure desktop are
   outside these experiments. Run at ordinary medium integrity, not elevated.
   Stop the experiment if those classes enter its scope; do not probe takeover.

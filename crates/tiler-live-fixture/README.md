@@ -239,6 +239,29 @@ are not per-record wake counts. The separate location thread still
 receives cursor callbacks; these owner-wait measurements do not establish
 process-wide idle, physical 1,000 Hz, or full G3 gaming sign-off.
 
+### Windows P0 fixture recheck (2026-12-16)
+
+Native Windows 11, trace build from `8e0d8223`, fixture-only management. The
+motion and focus runs used stock 8 px logical gaps, focus-follows-cursor on,
+and cursor warp off. The restart run used the normal pager with auto-hide off.
+
+| Check | Observed result | Limit |
+| --- | --- | --- |
+| Background CLI focus-right | Production directional dispatch (`edge: cli`) reached the right-hand fixture in the native foreground readback within 153 ms. Start was not foreground at readback; the driver sent no input and the production focus path has no input prime or retry. | No physical chord or OS-wide API audit. |
+| Guarded synthetic pointer motion | Eight in-window moves, then one absolute move to the other fixture, with exact native cursor readbacks. Foreground followed the crossing and the Raw Input witness advanced. The crossing interval recorded 10 owner waits in 4.017 s (2.49/s). | An endpoint jump does not test motion through the gap, rapid successive crossings, or border jitter. The in-window moves did not get a separate wait-rate sample. |
+| Borderless fullscreen | The unscoped fixture triggered limited suspension; both 16-move batches were accepted with exact end-position readback. The same owner resumed on return to windowed mode and focus followed another guarded crossing; the witness advanced again. The enclosing resume/crossing interval was 11 owner waits in 2.047 s (5.37/s). | This interval includes foreground and fixture boundary work, not a 1,000 Hz sweep. No separate suspended burst wait-rate sample was available. |
+| Idle and CPU | The motion run recorded 7 waits in 6.014 s (1.16/s) before motion and 1 wait in 2.008 s (0.50/s) at final idle. Owner process CPU deltas at the sample boundaries were 15 ms idle, 31 ms crossing and 78 ms resume/crossing; the suspended burst registered no CPU-time increment. | Owner waits are not process wakes and a zero CPU delta is resolution-limited. The thread counter query returned no usable sample; these short trace runs do not establish the 2.0/s process steady gate or the CPU gate. |
+| Explorer restart | Exact Explorer termination did not auto-relaunch the shell within 30 s. On a fresh leg, one ordinary same-session relaunch restored the shell while the same owner and fixture stayed live. The trace showed taskbar disappearance, rediscovery and hook reinstall. A new visible primary pager was 2 physical px left of the independently read tray edge before and after restart; the edge itself did not move. | Native restart and primary freshness proven; not a repeat of secondary-display or changing-edge acceptance. |
+
+Graceful stop and independent restore left no owned processes, ledger or
+pending control files. Settings bytes, Mouse Snap and taskbar state matched
+their preimages. The elevated G1-B audit was not run: the audit shell requires
+elevation while the tiler remains at medium integrity. Source inspection
+distinguished an uncached open denial (retried on later observation) from a
+readable elevated process (query handle cached, window rejected by the integrity
+gate). The runtime cases and counts still need the
+[G1-B audit](../../docs/changes/gaming-verification-protocol.md#22-part-g1-b-dynamic-runtime-anti-cheat-verification-30-s-game--1000-hz-sweep).
+
 ### macOS bundle launch and scope
 
 Standalone Cargo/direct-executable launch works, but has no LaunchServices
