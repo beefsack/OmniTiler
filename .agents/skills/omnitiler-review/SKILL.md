@@ -76,6 +76,7 @@ something looks subtle or surprising.
 
 ### D. Rust First, Memory Safety & Simplicity (`docs/principles.md#simplicity`, `#rust-and-memory-safety`, `#file-size`)
 - Safe Rust crates preserve `#![forbid(unsafe_code)]`; any unavoidable `unsafe` stays minimal and isolated behind safe APIs.
+- Flag any `unsafe impl Send`/`Sync` in Windows FFI (forbidden by `docs/decisions/windows.md#rust-unsafe-guardrail`) and verify condvar wait loops check a mutex-guarded arrival flag/sequence rather than relying on an unlocked external poll.
 - For manually `dlsym`'d / `transmute`'d FFI function pointers, verify every parameter and return width against the host SDK C header (especially `unsigned long` / `size_t` / `UniCharCount` vs `u32` on 64-bit targets), particularly when the call site lacks live execution coverage.
 - Required C++ uses RAII (no owning raw `new` pointers) and runs under ASan/UBSan in CI.
 - Replaced code, shims, and compatibility paths are deleted in the same change (or tracked in `docs/backlog.md`).
