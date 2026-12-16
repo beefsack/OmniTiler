@@ -765,6 +765,18 @@ impl<B: NativeHooks> PumpCore<B> {
         let (sends, max_us) = crate::snapkey::sys::mask_send_stats();
         self.diag.mask_sends = sends;
         self.diag.mask_send_max_us = max_us;
+        // Keyless duration aggregate rides this same per-turn publish
+        // (no wake/deadline of its own, exactly like the mask counts).
+        let timing = if trace {
+            crate::snapkey::sys::callback_duration_summary()
+        } else {
+            crate::snapkey::CallbackDurationSummary::default()
+        };
+        self.diag.cb_timing_count = timing.count;
+        self.diag.cb_timing_p99_us = timing.p99_us;
+        self.diag.cb_timing_max_us = timing.max_us;
+        self.diag.cb_timing_saturated = timing.saturated;
+        self.diag.cb_timing_bands = timing.bands;
         self.diag.turns = self.turns;
         self.diag.waits = self
             .wait_work

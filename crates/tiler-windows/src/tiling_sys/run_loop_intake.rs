@@ -395,58 +395,84 @@ pub(super) fn pump_intake(
     // `duration_us`, never the downstream hook chain). Product entries
     // ride the pump `cb_outbox`; counts ride the diag slot. Neither
     // measures native delivery latency.
-    let trace_has_pump = state.input_bridge.is_some();
-    if state.trace && trace_has_pump {
-        let (diags, dropped, filtered, mask_sends, mask_send_max_us, cb_outbox_dropped) =
-            if state.input_bridge.is_some() {
-                match state.input_bridge.as_ref() {
-                    Some(bridge) => {
-                        let diag = bridge.channels.diag.snapshot();
-                        let batch = bridge.channels.cb_outbox.take();
-                        // Freed trace slot: wake the pump so a parked
-                        // callback summary retries promptly.
-                        if batch.is_some() {
-                            bridge.channels.notify_work();
-                        }
-                        let batch = batch.unwrap_or_default();
-                        (
-                            batch,
-                            diag.cb_dropped,
-                            diag.cb_filtered,
-                            diag.mask_sends,
-                            diag.mask_send_max_us,
-                            diag.cb_outbox_dropped,
-                        )
-                    }
-                    None => (Vec::new(), 0, 0, 0, 0, 0),
-                }
-            } else {
-                (
-                    crate::snapkey::sys::drain_callback_diag(),
-                    crate::snapkey::sys::callback_diag_dropped(),
-                    crate::snapkey::sys::callback_diag_filtered(),
-                    crate::snapkey::sys::mask_send_stats().0,
-                    crate::snapkey::sys::mask_send_stats().1,
-                    0,
-                )
-            };
+    //
+    // The keyless `cb_timing_*` fields are the all-invocation gate
+    // evidence: cumulative count/p99/max/saturated over every
+    // `WH_KEYBOARD_LL` trampoline invocation while trace was on
+    // (naked WASD/Space, passthrough, and non-`HC_ACTION` forwarding
+    // included, zero key identity). Durations are ceiling microseconds
+    // from trampoline entry through `CallNextHookEx` to return, so
+    // they include the downstream chain segment below ours. They ride
+    // the diag slot on existing pump turns — no diagnostics-only wake
+    // or deadline — and the line emits only when something changed on
+    // this tick's ordinary intake, never per event. Collection note:
+    // the pump publishes the summary right after each message-drain
+    // turn, so after a key-only burst it is already in the slot; if
+    // the owner is idle-blocked, the final line appears on its next
+    // ordinary tick/wake (e.g. the next keypress) — there is
+    // deliberately no diagnostics-only wake to force it sooner.
+    // `max_duration_us` remains the max over THIS batch's privacy-gated
+    // entries only; the gate maximum is `cb_timing_max_us`.
+    // `cb_timing_bands` publishes the cumulative coarse histogram
+    // beside p99/max: one `{le_us, count}` per edge in
+    // `CALLBACK_DURATION_BAND_EDGES_US` (includes 50 and 500).
+    // Product and legacy paths both ride the pump bridge here (this
+    // block only runs with one); the same-thread sys drain APIs stay
+    // available for their other callers.
+    if state.trace
+        && let Some(bridge) = state.input_bridge.as_ref()
+    {
+        let diag = bridge.channels.diag.snapshot();
+        let batch = bridge.channels.cb_outbox.take();
+        // Freed trace slot: wake the pump so a parked callback
+        // summary retries promptly.
+        if batch.is_some() {
+            bridge.channels.notify_work();
+        }
+        let diags = batch.unwrap_or_default();
+        let dropped = diag.cb_dropped;
+        let filtered = diag.cb_filtered;
+        let mask_sends = diag.mask_sends;
+        let mask_send_max_us = diag.mask_send_max_us;
+        let cb_outbox_dropped = diag.cb_outbox_dropped;
+        let cb_timing_count = diag.cb_timing_count;
+        let cb_timing_p99_us = diag.cb_timing_p99_us;
+        let cb_timing_max_us = diag.cb_timing_max_us;
+        let cb_timing_saturated = diag.cb_timing_saturated;
+        let cb_timing_bands = diag.cb_timing_bands;
         if !diags.is_empty()
             || dropped != state.cb_diag_dropped
             || filtered != state.cb_diag_filtered
             || mask_sends != state.mask_sends
             || mask_send_max_us != state.mask_send_max_us
             || cb_outbox_dropped != state.cb_outbox_dropped
+            || cb_timing_count != state.cb_timing_count
+            || cb_timing_p99_us != state.cb_timing_p99_us
+            || cb_timing_max_us != state.cb_timing_max_us
+            || cb_timing_saturated != state.cb_timing_saturated
+            || cb_timing_bands != state.cb_timing_bands
         {
             state.cb_diag_dropped = dropped;
             state.cb_diag_filtered = filtered;
             state.mask_sends = mask_sends;
             state.mask_send_max_us = mask_send_max_us;
             state.cb_outbox_dropped = cb_outbox_dropped;
+            state.cb_timing_count = cb_timing_count;
+            state.cb_timing_p99_us = cb_timing_p99_us;
+            state.cb_timing_max_us = cb_timing_max_us;
+            state.cb_timing_saturated = cb_timing_saturated;
+            state.cb_timing_bands = cb_timing_bands;
             let max_duration_us = diags.iter().map(|d| d.duration_us).max().unwrap_or(0);
             let entries: Vec<serde_json::Value> = diags
                 .iter()
                 .map(crate::snapkey::callback_diag_evidence)
                 .collect();
+            let cb_timing_bands: Vec<serde_json::Value> =
+                crate::snapkey::CALLBACK_DURATION_BAND_EDGES_US
+                    .iter()
+                    .zip(cb_timing_bands.iter())
+                    .map(|(edge_us, count)| serde_json::json!({ "le_us": edge_us, "count": count }))
+                    .collect();
             log_json_at(
                 log_path,
                 serde_json::json!({
@@ -458,6 +484,11 @@ pub(super) fn pump_intake(
                     "max_duration_us": max_duration_us,
                     "mask_sends": mask_sends,
                     "mask_send_max_us": mask_send_max_us,
+                    "cb_timing_count": cb_timing_count,
+                    "cb_timing_p99_us": cb_timing_p99_us,
+                    "cb_timing_max_us": cb_timing_max_us,
+                    "cb_timing_saturated": cb_timing_saturated,
+                    "cb_timing_bands": cb_timing_bands,
                 }),
             );
         }

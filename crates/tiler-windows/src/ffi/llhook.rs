@@ -17,9 +17,12 @@
 //! boundary: both ride the Raw Input side thread in [`super::raw_input`],
 //! where no mouse low-level hook is installed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use crate::snapkey::{CallbackDurationAgg, CallbackDurationSummary};
 
 use windows_sys::Win32::Foundation::{HMODULE, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -66,6 +69,49 @@ pub fn clear_snapkey_sink() {
     SNAPKEY_SINK.with(|s| *s.borrow_mut() = None);
 }
 
+// Trace-gated keyless timing for this thread's trampoline (see
+// `snapkey_trampoline`). One `Cell` flag read at entry; no borrow is
+// ever held across the policy or `CallNextHookEx`, so mask-`SendInput`
+// reentry on this thread records cleanly in nested invocations.
+thread_local! {
+    static KEYLESS_TIMING_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static KEYLESS_TIMING: RefCell<CallbackDurationAgg> =
+        const { RefCell::new(CallbackDurationAgg::new()) };
+}
+
+/// Owner switch for keyless trampoline timing, published beside the
+/// policy diag switch from `snap.trace`. Off means the trampoline takes
+/// no clock read at all.
+pub fn set_keyless_timing_enabled(enabled: bool) {
+    KEYLESS_TIMING_ENABLED.with(|f| f.set(enabled));
+}
+
+/// Reset the keyless aggregate and disable sampling (fresh hook
+/// lifetime at install / test-state setup).
+pub fn reset_keyless_timing() {
+    KEYLESS_TIMING_ENABLED.with(|f| f.set(false));
+    KEYLESS_TIMING.with(|a| *a.borrow_mut() = CallbackDurationAgg::new());
+}
+
+/// Cumulative keyless summary for this thread: count, p99/max ceiling
+/// microseconds, saturation drops over EVERY trampoline invocation
+/// sampled while enabled. Read-only brief borrow, called off-callback.
+#[must_use]
+pub fn callback_duration_summary() -> CallbackDurationSummary {
+    KEYLESS_TIMING.with(|a| a.borrow().summary())
+}
+
+/// Ceiling microseconds for the hard gate: any nonzero sub-microsecond
+/// remainder rounds up, so a reported bound never understates elapsed.
+fn ceiling_us(elapsed: Duration) -> u32 {
+    elapsed
+        .as_nanos()
+        .saturating_add(999)
+        .checked_div(1000)
+        .map(|us| us.min(u128::from(u32::MAX)) as u32)
+        .unwrap_or(u32::MAX)
+}
+
 fn call_next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
@@ -75,7 +121,29 @@ fn drive_key(sink: Option<KeyPolicy>, event: KeyEvent) -> Option<HookVerdict> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(event))).ok()
 }
 
+/// The hook procedure itself. One trace-gated stamp at entry, one
+/// keyless record at return: EVERY invocation counts — non-`HC_ACTION`
+/// early forwarding, no-sink fail-open, panic-caught policy, consumed,
+/// and passthrough alike. The measured elapsed is the honest
+/// callback-return latency: trampoline copy + policy (including any
+/// mask `SendInput` reentry the policy performs) + `CallNextHookEx`
+/// for passthrough, i.e. it includes downstream hook-chain time below
+/// ours. That downstream contribution is not our classifier's work and
+/// is unobservable separately here; the policy's per-entry
+/// `duration_us` remains the local-only attribution. No aggregate
+/// borrow is held across the inner call, so downstream/reentrant
+/// invocations on this thread record independently.
 unsafe extern "system" fn snapkey_trampoline(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let started = KEYLESS_TIMING_ENABLED.with(|f| f.get()).then(Instant::now);
+    let result = unsafe { snapkey_trampoline_inner(code, wparam, lparam) };
+    if let Some(t0) = started {
+        let us = ceiling_us(t0.elapsed());
+        KEYLESS_TIMING.with(|a| a.borrow_mut().record(us));
+    }
+    result
+}
+
+unsafe fn snapkey_trampoline_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code as u32 != HC_ACTION {
         return call_next(code, wparam, lparam);
     }
@@ -177,6 +245,59 @@ mod tests {
         clear_snapkey_sink();
         // No sink: fail-open pass-through, never consume.
         assert_ne!(drive_snapkey(0x41, 0, 0, 0), 1);
+    }
+
+    #[test]
+    fn ceiling_us_rounds_any_remainder_up() {
+        assert_eq!(ceiling_us(Duration::ZERO), 0);
+        assert_eq!(ceiling_us(Duration::from_nanos(1)), 1);
+        assert_eq!(ceiling_us(Duration::from_nanos(1000)), 1);
+        assert_eq!(ceiling_us(Duration::from_nanos(1001)), 2);
+        assert_eq!(ceiling_us(Duration::from_micros(42)), 42);
+    }
+
+    #[test]
+    fn keyless_timing_covers_every_trampoline_invocation() {
+        // Real trampoline (via the test drive + direct non-action call):
+        // trace off samples nothing; trace on counts consumed,
+        // passthrough, no-sink fail-open, and non-`HC_ACTION` early
+        // forwarding exactly once each, verdicts unchanged.
+        reset_keyless_timing();
+        set_snapkey_sink(consume_key);
+        assert_eq!(drive_snapkey(0x41, 0, 0, 0), 1);
+        assert_eq!(callback_duration_summary().count, 0);
+
+        set_keyless_timing_enabled(true);
+        // Consumed HC_ACTION.
+        assert_eq!(drive_snapkey(0x41, 0, 0, 0), 1);
+        // Passthrough HC_ACTION reaches the chain.
+        set_snapkey_sink(pass_key);
+        assert_ne!(drive_snapkey(0x20, 0, 0, 0), 1);
+        // No sink: fail-open passthrough, still an invocation.
+        clear_snapkey_sink();
+        assert_ne!(drive_snapkey(0x57, 0, 0, 0), 1);
+        // Non-HC_ACTION early forwarding under a consuming policy.
+        set_snapkey_sink(consume_key);
+        let kb = KBDLLHOOKSTRUCT {
+            vkCode: 0x41,
+            scanCode: 0,
+            flags: 0,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        let verdict = unsafe { snapkey_trampoline(1, 0, &kb as *const KBDLLHOOKSTRUCT as isize) };
+        assert_ne!(verdict, 1);
+
+        let summary = callback_duration_summary();
+        assert_eq!(summary.count, 4);
+        assert_eq!(summary.saturated, 0);
+        assert!(summary.p99_us <= summary.max_us);
+
+        set_keyless_timing_enabled(false);
+        assert_eq!(drive_snapkey(0x41, 0, 0, 0), 1);
+        assert_eq!(callback_duration_summary().count, 4);
+        clear_snapkey_sink();
+        reset_keyless_timing();
     }
 
     #[test]

@@ -11,6 +11,70 @@ fn fresh_state() {
 }
 
 #[test]
+fn keyless_timing_covers_every_trace_on_event_without_recording_keys() {
+    // Production path (real trampoline + policy, no hooks): with trace
+    // off, naked keys pass through and no timing sample is taken. With
+    // trace on, EVERY trampoline invocation joins the keyless
+    // aggregate exactly once (timed in the ffi trampoline through
+    // `CallNextHookEx`) — naked WASD/Space down+up and an injected
+    // ordinary key here, an untracked Win-up passthrough below —
+    // while verdicts stay pass-through (chain preserved) and the
+    // privacy-gated entries keep recording nothing for the
+    // naked/injected ordinary keys. Non-`HC_ACTION` early forwarding
+    // coverage lives in the ffi trampoline tests.
+    fresh_state();
+    const W: u32 = 0x57;
+    const A: u32 = 0x41;
+    const S: u32 = 0x53;
+    const D: u32 = 0x44;
+    const SPACE: u32 = 0x20;
+    assert_ne!(test_drive_llproc(W, 0x11, 0, 0), 1);
+    assert_eq!(callback_duration_summary().count, 0);
+
+    set_callback_diag_enabled(true);
+    for vk in [W, A, S, D, SPACE] {
+        assert_ne!(
+            test_drive_llproc(vk, 0x11, 0, 0),
+            1,
+            "naked down vk={vk:#x}"
+        );
+        assert_ne!(
+            test_drive_llproc(vk, 0x11, LLKHF_UP, 0),
+            1,
+            "naked up vk={vk:#x}"
+        );
+    }
+    assert_ne!(test_drive_llproc(SPACE, 0x39, LLKHF_INJECTED, 0), 1);
+    let summary = callback_duration_summary();
+    assert_eq!(summary.count, 11);
+    assert_eq!(summary.saturated, 0);
+    assert!(summary.p99_us <= summary.max_us);
+    // Published cumulative bands: bounded by count, non-decreasing.
+    assert!(summary.bands.iter().all(|b| *b <= summary.count));
+    assert!(summary.bands.windows(2).all(|w| w[0] <= w[1]));
+    // Privacy for existing entries is unchanged: naked and injected
+    // ordinary keys are non-candidates — no entries, no filtered bump.
+    assert!(drain_callback_diag().is_empty());
+    assert_eq!(callback_diag_filtered(), 0);
+
+    // Untracked Win-up always passes through (no mask reserve fires, so
+    // no real `SendInput`), still joins the aggregate, and still earns
+    // its closed-vocabulary entry exactly as before.
+    assert_ne!(test_drive_llproc(super::super::VK_LWIN, 0, LLKHF_UP, 0), 1);
+    let summary = callback_duration_summary();
+    assert_eq!(summary.count, 12);
+    let diags = drain_callback_diag();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].reason, CallbackReason::WinUpPass);
+
+    // Trace off again: passthrough unchanged, sampling stops.
+    set_callback_diag_enabled(false);
+    assert_ne!(test_drive_llproc(W, 0x11, 0, 0), 1);
+    assert_eq!(callback_duration_summary().count, 12);
+    test_clear_state();
+}
+
+#[test]
 fn own_e8_reentry_passes_through_with_no_state_change() {
     // The mask `SendInput` pair reenters this callback on the same
     // thread as injected E8 with `dwExtraInfo` 0: product filters ALL

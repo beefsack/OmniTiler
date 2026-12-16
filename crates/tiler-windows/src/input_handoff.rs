@@ -596,6 +596,24 @@ pub struct InputDiag {
     pub mask_sends: u32,
     /// Max observed mask-send microseconds.
     pub mask_send_max_us: u32,
+    /// Keyless callback-duration aggregate, cumulative for the hook
+    /// lifetime: invocations sampled while trace was on (every
+    /// `WH_KEYBOARD_LL` trampoline invocation, naked/passthrough and
+    /// non-`HC_ACTION` forwarding included), and the
+    /// p99/max/saturated-drop summary of their ceiling-microsecond
+    /// callback-return durations (trampoline entry through
+    /// `CallNextHookEx`, downstream chain segment included). No key
+    /// identity exists in these fields. Published zero whenever trace
+    /// is off. Rides this slot on existing pump turns only: no
+    /// diagnostics-only wake or deadline.
+    pub cb_timing_count: u64,
+    pub cb_timing_p99_us: u32,
+    pub cb_timing_max_us: u32,
+    pub cb_timing_saturated: u32,
+    /// Cumulative published duration-band counts in
+    /// `crate::snapkey::CALLBACK_DURATION_BAND_EDGES_US` order
+    /// (`<=` edge each; edges include the 50µs/500µs gate bounds).
+    pub cb_timing_bands: [u64; crate::snapkey::CALLBACK_DURATION_PUBLISHED_BAND_COUNT],
     /// Oldest queued item age at the last offer, microseconds. Snap batches
     /// only; the owner measures take-time age itself for dispatch decisions.
     pub queue_age_us: u64,

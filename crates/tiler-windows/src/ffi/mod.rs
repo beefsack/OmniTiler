@@ -98,7 +98,8 @@ pub use input::{
 #[cfg(test)]
 pub use llhook::drive_snapkey;
 pub use llhook::{
-    HookVerdict, KeyEvent, SnapKeyHook, clear_snapkey_sink, install_snapkey_hook, set_snapkey_sink,
+    HookVerdict, KeyEvent, SnapKeyHook, callback_duration_summary, clear_snapkey_sink,
+    install_snapkey_hook, reset_keyless_timing, set_keyless_timing_enabled, set_snapkey_sink,
     uninstall_snapkey_hook,
 };
 pub use overlay::{

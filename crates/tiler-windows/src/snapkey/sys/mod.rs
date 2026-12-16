@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 use super::{
-    CallbackDiag, CallbackDiagBuf, CallbackReason, CallbackSource, ChordDisable, ChordRemap,
-    KeyboardConfig, QueuedMask, QueuedSnapEvent, SnapClassify, SnapOrigin, SnapQueue,
+    CallbackDiag, CallbackDiagBuf, CallbackDurationSummary, CallbackReason, CallbackSource,
+    ChordDisable, ChordRemap, KeyboardConfig, QueuedMask, QueuedSnapEvent, SnapClassify,
+    SnapOrigin, SnapQueue,
 };
 use crate::input_handoff::{SharedSnapshot, global_esc_clock, keyboard_fresh_gate};
 use std::cell::RefCell;
@@ -182,6 +183,10 @@ pub fn clear_esc_edge() {
 /// verdicts and the mask obligation survives either way. Returns the
 /// stale-drained count for the owner ack.
 pub fn apply_snapshot(snap: &SharedSnapshot, policy_changed: bool) -> usize {
+    // Trampoline keyless timing follows the same trace switch on this
+    // (pump) thread; set before the state borrow so a retained snapshot
+    // reapplied after install enables sampling on the hook thread.
+    crate::ffi::set_keyless_timing_enabled(snap.trace);
     SNAP.with(|s| {
         let mut borrow = s.borrow_mut();
         let Some(st) = borrow.as_mut() else {
@@ -224,6 +229,17 @@ fn callback_origin(st: &SnapHookState) -> Option<SnapOrigin> {
     st.origins.get(&foreground).cloned()
 }
 
+/// Elapsed microseconds for one trace-only timing stamp, capped at
+/// `u32::MAX`. `None` (trace collection off at policy entry) is zero and
+/// callers gate recording on the same-entry trace flag, so a disabled
+/// run never pays a clock read.
+fn elapsed_us(started: &Option<Instant>) -> u32 {
+    started
+        .as_ref()
+        .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
+        .unwrap_or(0)
+}
+
 /// Minimal callback: classification plus one bounded queue push. No
 /// Engine, geometry, or log I/O here. A physical Win-up that closes a
 /// hold with a consumed chord sends the E8 mask pair first (with no SNAP
@@ -244,10 +260,14 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
         // filter/push work below.
         let diag_on = SNAP.with(|s| s.borrow().as_ref().is_some_and(|st| st.cb_diag_enabled));
         // Local callback start: `duration_us` below covers our own
-        // classification/reserve work before passing onward, never the
-        // downstream hook chain (nor any mask `SendInput`, which runs
-        // with no borrow held after the reserve and is timed
-        // separately in the mask-send aggregate).
+        // policy work — classification/reserve — before passing onward,
+        // never the downstream hook chain (nor any mask `SendInput`,
+        // which runs with no borrow held after the reserve and is timed
+        // separately in the mask-send aggregate, nor the trampoline
+        // copy that precedes this policy). The keyless all-invocation
+        // aggregate is timed separately in the ffi trampoline with its
+        // own stamp through `CallNextHookEx`; this policy-local stamp
+        // feeds only the per-entry metric, unchanged.
         let started: Option<Instant> = diag_on.then(Instant::now);
         // Trace-only native delivery gap: native event timestamp to
         // callback entry, tick-count domain. No timing work unless
@@ -268,9 +288,11 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             // Win/armed), bounded with no state change, so live runs can
             // tell hook-chain/OS echoes (including the untagged own E8
             // reentry) apart from classifier state. Ordinary keys skip
-            // without a borrow and leave no record. The borrow ends
-            // before `CallNextHookEx` below. Skipped entirely unless
-            // trace collection is enabled.
+            // without a borrow and leave no entry record. The borrow
+            // ends before `CallNextHookEx` below. Skipped entirely
+            // unless trace collection is enabled. (The keyless
+            // all-invocation aggregate lives in the ffi trampoline,
+            // not here; per-entry metrics are unchanged.)
             if diag_on && super::is_callback_diag_candidate(vk) {
                 SNAP.with(|s| {
                     let mut borrow = s.borrow_mut();
@@ -287,10 +309,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                         return;
                     }
                     let (ctrl, alt, shift) = st.machine.tracked_modifiers();
-                    let elapsed = started
-                        .as_ref()
-                        .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
-                        .unwrap_or(0);
+                    let elapsed = elapsed_us(&started);
                     st.cb_diag.push(CallbackDiag {
                         vk,
                         scan,
@@ -356,10 +375,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 {
                     if st.cb_diag_enabled {
                         let (ctrl, alt, shift) = st.machine.tracked_modifiers();
-                        let elapsed = started
-                            .as_ref()
-                            .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
-                            .unwrap_or(0);
+                        let elapsed = elapsed_us(&started);
                         st.cb_diag.push(CallbackDiag {
                             vk,
                             scan,
@@ -386,8 +402,8 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 // aggregate), never inside `duration_us`.
                 let send_started: Option<Instant> = diag_on.then(Instant::now);
                 let sent = send_mask_pair();
-                if let Some(t0) = send_started.as_ref() {
-                    let send_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                if send_started.is_some() {
+                    let send_us = elapsed_us(&send_started);
                     SNAP.with(|s| {
                         if let Some(st) = s.borrow_mut().as_mut() {
                             st.mask_sends = st.mask_sends.saturating_add(1);
@@ -441,11 +457,8 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                     if st.cb_diag_enabled {
                         let win_g = st.machine.win_held();
                         let armed_g = st.machine.key_is_down(vk);
+                        let elapsed = elapsed_us(&started);
                         if super::callback_diag_allows(vk, win_g, armed_g) {
-                            let elapsed = started
-                                .as_ref()
-                                .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
-                                .unwrap_or(0);
                             st.cb_diag.push(CallbackDiag {
                                 vk,
                                 scan,
@@ -506,7 +519,9 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             // Ordinary keys skip without a record; chord keys without
             // Win/armed count filtered (Win-not-tracked ambiguity volume
             // without content). Same borrow, ends before
-            // `CallNextHookEx`.
+            // `CallNextHookEx`. The keyless all-invocation aggregate is
+            // timed in the ffi trampoline instead and is unchanged by
+            // anything here.
             // Skipped entirely unless trace collection is enabled.
             // `guard_disagree` is always false here (the guard returns
             // early above), so the reason mirrors `classify_and_queue`
@@ -524,10 +539,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                     } else {
                         CallbackReason::Passed
                     };
-                    let elapsed = started
-                        .as_ref()
-                        .map(|t| t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
-                        .unwrap_or(0);
+                    let elapsed = elapsed_us(&started);
                     st.cb_diag.push(CallbackDiag {
                         vk,
                         scan,
@@ -649,6 +661,7 @@ pub fn install(config: KeyboardConfig) -> std::result::Result<crate::ffi::SnapKe
             esc_seq: 0,
         });
     });
+    crate::ffi::reset_keyless_timing();
     crate::ffi::set_snapkey_sink(handle_key_event);
     match crate::ffi::install_snapkey_hook() {
         Some(hook) => Ok(hook),
@@ -703,6 +716,7 @@ pub fn set_callback_diag_enabled(enabled: bool) {
             st.cb_diag_enabled = enabled;
         }
     });
+    crate::ffi::set_keyless_timing_enabled(enabled);
 }
 
 /// Trace-only mask-send aggregate: `(sends, max_send_us)`. Sends counts
@@ -718,6 +732,17 @@ pub fn mask_send_stats() -> (u32, u32) {
     })
 }
 
+/// Trace-only keyless callback-duration summary, forwarded from the
+/// ffi trampoline aggregate: cumulative count, p99/max ceiling
+/// microseconds, and saturation drops over EVERY `WH_KEYBOARD_LL`
+/// invocation while trace was on (see `crate::ffi::llhook`). Zero
+/// when trace never ran. Read-only; the owner publishes it through
+/// the existing diag slot with no wake or deadline of its own.
+#[must_use]
+pub fn callback_duration_summary() -> CallbackDurationSummary {
+    crate::ffi::callback_duration_summary()
+}
+
 /// Uninstall and drop hook state. Returns the actual unhook result:
 /// process exit releases the hook in any case, but success is never
 /// fabricated here. State mutates only on success: a failed unhook
@@ -731,6 +756,7 @@ pub fn uninstall(hook: &mut crate::ffi::SnapKeyHook) -> bool {
         return false;
     }
     crate::ffi::clear_snapkey_sink();
+    crate::ffi::set_keyless_timing_enabled(false);
     SNAP.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
             st.machine.set_enabled(false);
@@ -801,12 +827,14 @@ pub fn test_ensure_state(config: KeyboardConfig) {
             esc_seq: 0,
         });
     });
+    crate::ffi::reset_keyless_timing();
 }
 
 /// Test-only state teardown (no native calls).
 #[cfg(test)]
 pub fn test_clear_state() {
     crate::ffi::clear_snapkey_sink();
+    crate::ffi::set_keyless_timing_enabled(false);
     SNAP.with(|s| *s.borrow_mut() = None);
 }
 

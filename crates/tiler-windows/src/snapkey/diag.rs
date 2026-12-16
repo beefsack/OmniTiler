@@ -136,6 +136,201 @@ impl CallbackDiagBuf {
     }
 }
 
+/// Upper edge of the keyless duration histogram, microseconds. Durations
+/// above this share the overflow bucket; the exact maximum still records
+/// separately (see [`CallbackDurationAgg::summary`]).
+pub const CALLBACK_DURATION_HISTOGRAM_MAX_US: u32 = 1024;
+
+/// Fine 1µs resolution only up to the G3 p99 gate edge, so the
+/// nearest-rank p99 stays exact wherever the gate can pass. Above it,
+/// coarse bands (edges below) bound the summary walk to ~65 buckets —
+/// a per-pump-turn publish must not scan 1025 entries and distort the
+/// very load it measures.
+const CALLBACK_DURATION_FINE_MAX_US: u32 = 50;
+
+/// Coarse internal band upper edges (µs) above the fine range, ending
+/// at [`CALLBACK_DURATION_HISTOGRAM_MAX_US`]; one overflow bucket
+/// follows. The 50µs and 500µs G3 gate boundaries are bucket edges.
+const CALLBACK_DURATION_COARSE_EDGES_US: [u32; 13] = [
+    64, 80, 100, 128, 160, 200, 256, 320, 400, 500, 640, 800, 1024,
+];
+
+const CALLBACK_DURATION_BUCKETS: usize =
+    CALLBACK_DURATION_FINE_MAX_US as usize + 1 + CALLBACK_DURATION_COARSE_EDGES_US.len() + 1;
+
+/// Published cumulative band edges (µs): `bands[i]` counts sampled
+/// durations `<= edges[i]`. Every edge is an internal bucket boundary,
+/// so published counts are exact cumulative sums of internal buckets.
+/// Includes both G3 gate boundaries (50 and 500).
+pub const CALLBACK_DURATION_BAND_EDGES_US: [u32; 14] = [
+    5, 10, 20, 35, 50, 64, 100, 128, 200, 256, 400, 500, 800, 1024,
+];
+
+/// Number of published cumulative bands (see
+/// [`CALLBACK_DURATION_BAND_EDGES_US`]).
+pub const CALLBACK_DURATION_PUBLISHED_BAND_COUNT: usize = CALLBACK_DURATION_BAND_EDGES_US.len();
+
+fn callback_duration_bucket_index(duration_us: u32) -> usize {
+    if duration_us <= CALLBACK_DURATION_FINE_MAX_US {
+        return duration_us as usize;
+    }
+    match CALLBACK_DURATION_COARSE_EDGES_US
+        .iter()
+        .position(|edge| duration_us <= *edge)
+    {
+        Some(pos) => CALLBACK_DURATION_FINE_MAX_US as usize + 1 + pos,
+        None => CALLBACK_DURATION_BUCKETS - 1,
+    }
+}
+
+/// Upper edge of one internal bucket; `u32::MAX` for the overflow
+/// bucket, which has no finite edge.
+fn callback_duration_bucket_upper(idx: usize) -> u32 {
+    if (idx as u32) <= CALLBACK_DURATION_FINE_MAX_US {
+        idx as u32
+    } else if idx < CALLBACK_DURATION_BUCKETS - 1 {
+        CALLBACK_DURATION_COARSE_EDGES_US[idx - (CALLBACK_DURATION_FINE_MAX_US as usize + 1)]
+    } else {
+        u32::MAX
+    }
+}
+
+/// Keyless trace-only aggregate of callback-return durations. Records NO
+/// key identity of any kind: no VKs, scan codes, sources, or verdicts —
+/// only durations, so ordinary typed keys (naked WASD/Space) are covered
+/// exactly like every other `WH_KEYBOARD_LL` invocation (including
+/// non-`HC_ACTION` early forwarding and passthrough) while trace
+/// collection is enabled, without ever entering the privacy-gated
+/// [`CallbackDiagBuf`] entries above.
+///
+/// What a recorded duration measures is defined by the caller; the
+/// production caller is the ffi trampoline, which supplies ceiling
+/// microseconds from trampoline entry through `CallNextHookEx` to
+/// return. That includes the downstream hook-chain segment below ours
+/// (and any mask `SendInput` the policy performs) — honest total
+/// callback-return latency, not solely our classifier's work. The
+/// downstream contribution cannot be separated here; the policy's
+/// per-entry `duration_us` remains the local-only attribution.
+///
+/// Fixed-size buckets: exact 1µs to 50µs, coarse bands to
+/// [`CALLBACK_DURATION_HISTOGRAM_MAX_US`], then one overflow bucket
+/// (65 total). Updates are checked increments in place: no allocation,
+/// no logging, no waiting, safe to call per event. The aggregate is
+/// cumulative for the hook-state lifetime (drains never reset it), so
+/// the latest published summary supersedes earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackDurationAgg {
+    count: u64,
+    max_us: u32,
+    /// Events not fully recorded because a counter saturated. Zero in
+    /// any reachable run; nonzero stays visible as drop evidence instead
+    /// of silently vanishing.
+    saturated: u32,
+    buckets: [u64; CALLBACK_DURATION_BUCKETS],
+}
+
+impl CallbackDurationAgg {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            max_us: 0,
+            saturated: 0,
+            buckets: [0; CALLBACK_DURATION_BUCKETS],
+        }
+    }
+
+    /// Record one local duration. Saturation increments are the only
+    /// failure mode and are counted in `saturated`, never panicked.
+    pub fn record(&mut self, duration_us: u32) {
+        match self.count.checked_add(1) {
+            Some(count) => self.count = count,
+            None => {
+                self.saturated = self.saturated.saturating_add(1);
+                return;
+            }
+        }
+        self.max_us = self.max_us.max(duration_us);
+        let idx = callback_duration_bucket_index(duration_us);
+        match self.buckets[idx].checked_add(1) {
+            Some(bucket) => self.buckets[idx] = bucket,
+            None => {
+                self.saturated = self.saturated.saturating_add(1);
+            }
+        }
+    }
+
+    /// Cumulative summary: total count, exact maximum, saturation drops,
+    /// published cumulative band counts (see
+    /// [`CALLBACK_DURATION_BAND_EDGES_US`]), and the p99 nearest-rank
+    /// order statistic at `ceil(0.99 * count)` (1-based, the same
+    /// definition as the broker burst report). Exact at 1µs resolution
+    /// in the fine range (<= 50µs, the G3 gate region); above it,
+    /// `p99_us` is the containing band's upper edge capped at the exact
+    /// maximum — a conservative upper bound, never understated. When
+    /// the rank lands in overflow, `p99_us` is `max_us` itself.
+    /// `p99_us <= max_us` always. Zero count is all-zero. One pass
+    /// over the 65 internal buckets (~79 steps with band edges).
+    #[must_use]
+    pub fn summary(&self) -> CallbackDurationSummary {
+        if self.count == 0 {
+            return CallbackDurationSummary::default();
+        }
+        // ceil(0.99 * count) 1-based == count - count / 100 for count >= 1.
+        let rank = self.count - self.count / 100;
+        let mut cumulative: u64 = 0;
+        let mut p99_us = self.max_us;
+        let mut p99_found = false;
+        let mut bands = [0; CALLBACK_DURATION_PUBLISHED_BAND_COUNT];
+        let mut band_pos = 0;
+        for (idx, bucket) in self.buckets.iter().enumerate() {
+            cumulative = cumulative.saturating_add(*bucket);
+            let upper = callback_duration_bucket_upper(idx);
+            if !p99_found && cumulative >= rank {
+                p99_us = if upper == u32::MAX {
+                    self.max_us
+                } else {
+                    upper.min(self.max_us)
+                };
+                p99_found = true;
+            }
+            while band_pos < CALLBACK_DURATION_BAND_EDGES_US.len()
+                && CALLBACK_DURATION_BAND_EDGES_US[band_pos] == upper
+            {
+                bands[band_pos] = cumulative;
+                band_pos += 1;
+            }
+        }
+        CallbackDurationSummary {
+            count: self.count,
+            p99_us,
+            max_us: self.max_us,
+            saturated: self.saturated,
+            bands,
+        }
+    }
+}
+
+impl Default for CallbackDurationAgg {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Point-in-time keyless callback-duration summary (see
+/// [`CallbackDurationAgg::summary`]). Plain counts only: no key identity
+/// can appear here by construction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallbackDurationSummary {
+    pub count: u64,
+    pub p99_us: u32,
+    pub max_us: u32,
+    pub saturated: u32,
+    /// Cumulative published band counts in
+    /// [`CALLBACK_DURATION_BAND_EDGES_US`] order (`<=` edge each).
+    pub bands: [u64; CALLBACK_DURATION_PUBLISHED_BAND_COUNT],
+}
+
 /// True for Win keys plus the Shift/Ctrl/Alt families: the closed modifier
 /// vocabulary the trace-only callback buffer may record. Everything else
 /// (catalog keys, E8 mask, ordinary keys) is never recorded there.
@@ -198,4 +393,91 @@ pub fn callback_diag_evidence(diag: &CallbackDiag) -> serde_json::Value {
         "consumed": diag.consumed,
         "duration_us": diag.duration_us,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(durations: &[u32]) -> CallbackDurationSummary {
+        let mut agg = CallbackDurationAgg::new();
+        for duration in durations {
+            agg.record(*duration);
+        }
+        agg.summary()
+    }
+
+    #[test]
+    fn callback_duration_empty_summary_is_zero() {
+        assert_eq!(
+            CallbackDurationAgg::new().summary(),
+            CallbackDurationSummary::default()
+        );
+    }
+
+    #[test]
+    fn callback_duration_p99_is_nearest_rank_ceil() {
+        // 99 samples at 10µs plus one at 600µs: rank ceil(0.99*100)=99
+        // lands on the 10µs order statistic, max stays exact.
+        let mut durations = vec![10; 99];
+        durations.push(600);
+        let summary = recorded(&durations);
+        assert_eq!(summary.count, 100);
+        assert_eq!(summary.p99_us, 10);
+        assert_eq!(summary.max_us, 600);
+        assert_eq!(summary.saturated, 0);
+        // n=101: rank ceil(0.99*101)=100 (1-based) is the first 7µs
+        // sample; a truncating index would wrongly report 5µs.
+        let mut durations = vec![5; 99];
+        durations.extend([7, 7]);
+        let summary = recorded(&durations);
+        assert_eq!(summary.count, 101);
+        assert_eq!(summary.p99_us, 7);
+        assert_eq!(summary.max_us, 7);
+    }
+
+    #[test]
+    fn callback_duration_overflow_reports_max_as_conservative_p99() {
+        // Every sample overflows the histogram edge: p99 is the exact
+        // maximum (an upper bound), never the bucket edge understated.
+        let summary = recorded(&[5000, 5000, 5000]);
+        assert_eq!(summary.p99_us, 5000);
+        assert_eq!(summary.max_us, 5000);
+        // A lone overflow sample does not move p99 off the fine buckets.
+        let mut durations = vec![3; 100];
+        durations.push(5000);
+        let summary = recorded(&durations);
+        assert_eq!(summary.p99_us, 3);
+        assert_eq!(summary.max_us, 5000);
+        // The histogram edge itself stays exact on both sides (band
+        // upper capped at the exact maximum).
+        assert_eq!(recorded(&[1023]).p99_us, 1023);
+        assert_eq!(recorded(&[1024]).p99_us, 1024);
+        assert_eq!(recorded(&[2000]).p99_us, 2000);
+    }
+
+    #[test]
+    fn callback_duration_coarse_p99_is_band_upper_above_gate() {
+        // 99 samples at 90µs (coarse band (80,100]) plus one outlier:
+        // rank 99 lands in that band, so p99 is its upper edge 100 —
+        // a conservative upper bound, still capped by max.
+        let mut durations = vec![90; 99];
+        durations.push(5000);
+        let summary = recorded(&durations);
+        assert_eq!(summary.p99_us, 100);
+        assert_eq!(summary.max_us, 5000);
+        // With no outlier the cap makes it exact again.
+        assert_eq!(recorded(&[90; 100]).p99_us, 90);
+    }
+
+    #[test]
+    fn callback_duration_bands_are_cumulative_with_gate_edges() {
+        // Edges: [5,10,20,35,50,64,100,128,200,256,400,500,800,1024]
+        let summary = recorded(&[0, 5, 10, 50, 51, 64, 100, 500, 501, 1024, 1025, 5000]);
+        assert_eq!(summary.count, 12);
+        assert_eq!(summary.bands, [2, 3, 3, 3, 4, 6, 7, 7, 7, 7, 7, 8, 9, 10]);
+        // Bands never exceed count and never decrease.
+        assert!(summary.bands.windows(2).all(|w| w[0] <= w[1]));
+        assert!(summary.bands.iter().all(|b| *b <= summary.count));
+    }
 }

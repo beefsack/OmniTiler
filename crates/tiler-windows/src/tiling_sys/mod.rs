@@ -347,6 +347,14 @@ struct TileLoop {
     /// Last published trace-only mask-send aggregate (`sends`, `max_us`).
     mask_sends: u32,
     mask_send_max_us: u32,
+    /// Last published keyless callback-duration aggregate (cumulative
+    /// count/p99/max/saturated for the hook lifetime; see
+    /// `InputDiag::cb_timing_count`).
+    cb_timing_count: u64,
+    cb_timing_p99_us: u32,
+    cb_timing_max_us: u32,
+    cb_timing_saturated: u32,
+    cb_timing_bands: [u64; crate::snapkey::CALLBACK_DURATION_PUBLISHED_BAND_COUNT],
     /// Chord-time origin snapshots for the keyboard callback, refreshed with
     /// every complete observation alongside `managed`.
     snap_origins: HashMap<u64, SnapOrigin>,

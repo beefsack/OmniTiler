@@ -48,9 +48,11 @@ pub use chords::{
     is_workspace_tiling_vk, migrate_index, relative_send_delta, relative_send_index,
 };
 pub use diag::{
-    CALLBACK_DIAG_CAP, CallbackDiag, CallbackDiagBuf, CallbackReason, CallbackSource,
-    callback_diag_allows, callback_diag_evidence, callback_win_untracked,
-    is_callback_diag_candidate, is_win_or_modifier_vk,
+    CALLBACK_DIAG_CAP, CALLBACK_DURATION_BAND_EDGES_US, CALLBACK_DURATION_HISTOGRAM_MAX_US,
+    CALLBACK_DURATION_PUBLISHED_BAND_COUNT, CallbackDiag, CallbackDiagBuf, CallbackDurationAgg,
+    CallbackDurationSummary, CallbackReason, CallbackSource, callback_diag_allows,
+    callback_diag_evidence, callback_win_untracked, is_callback_diag_candidate,
+    is_win_or_modifier_vk,
 };
 pub use intents::{
     Classified, FloatIntent, FullscreenIntent, LaunchIntent, LaunchKind, MaskTrigger,

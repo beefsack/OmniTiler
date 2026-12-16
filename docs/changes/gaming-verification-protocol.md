@@ -299,14 +299,20 @@ on Windows/macOS and host Linux gaming tools; see Approved Decision `GD.2`).
       SweepCswPerSec  = [math]::Round(($csw[25..34] | ForEach-Object { ($_.CounterSamples.CookedValue | Measure-Object -Sum).Sum } | Measure-Object -Average).Average, 2)
   }
   ```
-- **Hook callback p99 latency** (separate 15 s diagnostic pass with `--trace`
-  ON during 10 s rapid WASD + Space, never combined with A/B/A/B frame-time
-  runs): because `callback_diag_allows` (`snapkey/diag.rs:388-396`) deliberately
-  excludes non-`Win` ordinary keys from `snap-callback` `entries[]` for privacy,
-  gate `p99_us <= 50` and `max_duration_us <= 500` on a **privacy-safe
-  keyless callback-duration histogram** covering ALL `WH_KEYBOARD_LL`
-  invocations (recording zero key identity/VKs), alongside `dropped == 0`,
-  `cb_outbox_dropped == 0`, and `mask_sends == 0`.
+- **Hook callback p99 latency** (separate 15 s diagnostic pass in a fresh
+  `--trace` owner, with 10 s rapid WASD + Space, never combined with A/B/A/B
+  frame-time runs): read the cumulative keyless histogram on the final
+  `snap-callback` line. Require `cb_timing_count > 0`, `cb_timing_p99_us <= 50`,
+  `cb_timing_max_us <= 500`, and zero `dropped`, `cb_outbox_dropped`,
+  `cb_timing_saturated` and `mask_sends`. `cb_timing_bands` contains cumulative
+  counts at inclusive upper bounds in ceiling microseconds; elapsed time
+  includes the downstream hook chain on pass-through. The histogram covers all
+  `WH_KEYBOARD_LL` invocations while armed and records no key identities.
+  `entries[]` and its `max_duration_us` cover only the existing privacy-filtered
+  diagnostic entries, not ordinary typing. Counts publish on ordinary owner
+  turns, with no diagnostic wake; if needed, use a window/focus event after
+  the typing window to flush the final summary before stopping the owner.
+  Zero reported drops alone does not establish absence of silent hook eviction.
 
 #### KDE Plasma (Wayland, KWin 6.6+, `34 M`)
 
