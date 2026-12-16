@@ -92,6 +92,11 @@ impl RecorderOutcome {
 struct RecorderFlags {
     cancelled: bool,
     disconnected: bool,
+    /// Bumped (under this mutex) by every recorded-key wake. Bridges
+    /// the client queue — drained outside the lock — to the condvar:
+    /// the worker snapshots it before draining and re-checks it before
+    /// waiting, closing the lost-wakeup window between the two.
+    wake_seq: u64,
 }
 
 struct RecorderShared {
@@ -195,12 +200,15 @@ impl Drop for RecorderHandle {
 }
 
 fn wake(shared: &RecorderShared) {
-    // Taking the flags lock first closes the lost-wakeup race: the
-    // worker checks its predicate under this lock and `Condvar::wait`
-    // releases it atomically with blocking, so a notify here can only
-    // land while the worker is already waiting (or before its check,
-    // which then observes the queued event itself).
-    let _guard = lock(&shared.flags);
+    // Bump the sequence under the flags lock, then notify: the worker
+    // snapshots the sequence under the same lock before draining the
+    // (unlocked) client queue and re-checks it under the lock before
+    // `wait_timeout`, which releases the lock atomically with blocking.
+    // A wake arriving after an empty drain therefore either lands
+    // while the worker waits (notify) or changes the sequence the
+    // pre-wait re-check observes (redrain) — never neither.
+    let mut flags = lock(&shared.flags);
+    flags.wake_seq = flags.wake_seq.wrapping_add(1);
     shared.ready.notify_all();
 }
 
@@ -271,16 +279,7 @@ fn run_session(shared: Arc<RecorderShared>) -> RecorderOutcome {
     }
 
     let deadline = Instant::now() + Duration::from_millis(u64::from(RECORDING_TTL_MS));
-    let outcome = loop {
-        {
-            let flags = lock(&shared.flags);
-            if flags.cancelled {
-                break RecorderOutcome::Cancelled;
-            }
-            if flags.disconnected {
-                break RecorderOutcome::Offline;
-            }
-        }
+    let outcome = wait_for_recorded_chord(&shared, deadline, || {
         // Drain every accepted record queued for this lease; the first
         // convertible chord wins. Unconvertible presses (modifier-only,
         // non-Win, unknown key) are ignored and recording continues.
@@ -294,26 +293,8 @@ fn run_session(shared: Arc<RecorderShared>) -> RecorderOutcome {
                 break;
             }
         }
-        if let Some(chord) = recorded {
-            break RecorderOutcome::Recorded(chord);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break RecorderOutcome::TimedOut;
-        }
-        // Single bounded block (no polling loop): wakes on recorded key,
-        // disconnect, cancel, or lease deadline, then re-checks.
-        let flags = lock(&shared.flags);
-        if flags.cancelled || flags.disconnected {
-            continue;
-        }
-        match shared.ready.wait_timeout(flags, remaining) {
-            Ok(_) => {}
-            Err(poisoned) => {
-                let _ = poisoned.into_inner();
-            }
-        }
-    };
+        recorded
+    });
 
     // End the lease on this worker thread (never the UI thread), except
     // after a disconnect where the connection is already gone and an End
@@ -325,6 +306,61 @@ fn run_session(shared: Arc<RecorderShared>) -> RecorderOutcome {
     clear_handlers(&client);
     client.close();
     outcome
+}
+
+/// Wait loop for one recording attempt: `drain` returns the first
+/// convertible chord queued for the lease (`None` when a drain found
+/// nothing convertible), then the worker blocks on `ready` until a
+/// wake, cancellation, disconnect, or the deadline. Returns the
+/// attempt's terminal outcome.
+fn wait_for_recorded_chord<F>(
+    shared: &RecorderShared,
+    deadline: Instant,
+    mut drain: F,
+) -> RecorderOutcome
+where
+    F: FnMut() -> Option<String>,
+{
+    loop {
+        // Snapshot the wake sequence under `flags` before draining:
+        // the drain reads the client queue outside this lock, so a
+        // recorded key enqueued and woken during the drain shows up
+        // here only as a sequence change.
+        let wake_snapshot = {
+            let flags = lock(&shared.flags);
+            if flags.cancelled {
+                return RecorderOutcome::Cancelled;
+            }
+            if flags.disconnected {
+                return RecorderOutcome::Offline;
+            }
+            flags.wake_seq
+        };
+        if let Some(chord) = drain() {
+            return RecorderOutcome::Recorded(chord);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return RecorderOutcome::TimedOut;
+        }
+        // Single bounded block (no polling loop): wakes on recorded key,
+        // disconnect, cancel, or lease deadline, then re-checks. A wake
+        // that landed during the drain (sequence changed) skips the
+        // wait entirely and redrains above, so its notify is never lost.
+        let flags = lock(&shared.flags);
+        if flags.cancelled || flags.disconnected {
+            continue;
+        }
+        if flags.wake_seq != wake_snapshot {
+            continue;
+        }
+        match shared.ready.wait_timeout(flags, remaining) {
+            Ok(_) => {}
+            Err(poisoned) => {
+                let _ = poisoned.into_inner();
+            }
+        }
+    }
 }
 
 fn finish_disconnected(
@@ -540,6 +576,7 @@ mod tests {
                 flags: Mutex::new(RecorderFlags {
                     cancelled: true,
                     disconnected: false,
+                    wake_seq: 0,
                 }),
                 ready: Condvar::new(),
                 outcome: Mutex::new(Some(RecorderOutcome::Recorded("Win+A".to_owned()))),
@@ -575,6 +612,7 @@ mod tests {
                 flags: Mutex::new(RecorderFlags {
                     cancelled: true,
                     disconnected: false,
+                    wake_seq: 0,
                 }),
                 ready: Condvar::new(),
                 outcome: Mutex::new(Some(RecorderOutcome::Offline)),
@@ -591,5 +629,78 @@ mod tests {
         let second = next_lease_id();
         assert_ne!(first, second);
         assert!(first.get() > 0 && second.get() > 0);
+    }
+
+    #[test]
+    fn recorded_key_arriving_between_empty_drain_and_wait_is_not_lost() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        // Watchdog only: synchronization below is channel-ordered (no
+        // sleeps, no polling). Correct code redrains immediately after
+        // the release; a lost wake instead blocks in the wait until the
+        // worker's far deadline, blowing this bound.
+        const WATCHDOG: Duration = Duration::from_secs(5);
+
+        let shared = Arc::new(RecorderShared {
+            flags: Mutex::new(RecorderFlags::default()),
+            ready: Condvar::new(),
+            outcome: Mutex::new(None),
+            wake_hwnd: 0,
+            wake_enabled: AtomicBool::new(false),
+        });
+        let queued: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let drains = Arc::new(AtomicUsize::new(0));
+
+        let (empty_tx, empty_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (result_tx, result_rx) = mpsc::channel::<RecorderOutcome>();
+
+        let worker_shared = Arc::clone(&shared);
+        let worker_queued = Arc::clone(&queued);
+        let worker_drains = Arc::clone(&drains);
+        std::thread::spawn(move || {
+            let mut first_drain = true;
+            let outcome = wait_for_recorded_chord(
+                &worker_shared,
+                Instant::now() + Duration::from_secs(60),
+                move || {
+                    worker_drains.fetch_add(1, Ordering::SeqCst);
+                    if first_drain {
+                        first_drain = false;
+                        // The queue is empty (nothing was ever queued
+                        // before this drain). Pause here — the exact
+                        // window between the empty drain and the wait —
+                        // until the test has enqueued a key and woken
+                        // the worker, then report the drain as empty.
+                        let _ = empty_tx.send(());
+                        let _ = release_rx.recv();
+                        return None;
+                    }
+                    lock(&worker_queued).take()
+                },
+            );
+            let _ = result_tx.send(outcome);
+        });
+
+        empty_rx
+            .recv_timeout(WATCHDOG)
+            .expect("worker must report its empty drain");
+        // Reader-thread arrival precisely in the window: the valid key
+        // is enqueued first, then the recorded-key handler wakes the
+        // worker — both before the worker can wait.
+        *lock(&queued) = Some("Win+A".to_owned());
+        wake(&shared);
+        release_tx.send(()).expect("worker is paused in its drain");
+
+        let outcome = result_rx.recv_timeout(WATCHDOG).expect(
+            "a key arriving between the empty drain and the wait must be drained at once, not lost until the deadline",
+        );
+        assert_eq!(outcome, RecorderOutcome::Recorded("Win+A".to_owned()));
+        assert_eq!(
+            drains.load(Ordering::SeqCst),
+            2,
+            "the woken worker must drain again instead of waiting"
+        );
     }
 }
