@@ -4989,6 +4989,120 @@ fn consumed_command_reconciles_without_replay() {
     }
 }
 
+// REQ-FLT-01 through the real sequencer/producer path: a rect-less first
+// float of a tiled subject adopts its execution-time frame in place with no
+// subject frame write and no jump to the centered fallback; unfloat is a
+// fresh admission (never old-slot restoration).
+#[test]
+fn first_float_in_place_then_fresh_admission_unfloat() {
+    use tiler_core::boundary::CoreCommand;
+    let rig = rig();
+    let mut seq = WorldSequencer::bootstrap(ADAPTER, GENERATION).expect("bootstrap");
+    let report = dispatch_obs(&mut seq, &rig, 1001, 1000);
+    let booted = seq_deliver(&mut seq, &report);
+    seq_ack(&mut seq, &booted);
+    // Centered 60% of the 1920x1040 work area: the stale first-float oracle.
+    let centered = rect(384, 208, 1152, 624);
+    assert_ne!(rig.observed[0].visible, centered, "capture is not the fallback");
+
+    // Production rect-less ToggleFloat (dispatch.rs float_toggle_command
+    // sends None for a tiled subject): core owns placement.
+    seq.invalidate();
+    let command = WorldCommand::Operation(CoreCommand::ToggleFloat {
+        window: WindowSubject::Window(WindowId("w1".to_owned())),
+        float_rect: None,
+    });
+    let report = seq
+        .try_dispatch_with_command(
+            &rig.state.inputs(),
+            Some(&rig.observed),
+            &rig.retained,
+            &rig.areas,
+            1001,
+            2000,
+            command,
+            None,
+        )
+        .expect("float dispatch");
+    assert_eq!(report.command_seq, Some(1));
+    let reply = seq_deliver(&mut seq, &report);
+    let subject = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w1")
+        .expect("floated row");
+    assert!(subject.floating, "subject floats: {subject:?}");
+    assert_eq!(
+        subject.effective_frame,
+        Some(rig.observed[0].visible),
+        "first float lands in place at the execution-time capture"
+    );
+    assert_ne!(
+        subject.effective_frame,
+        Some(centered),
+        "never the centered 60% fallback with a truthful frame"
+    );
+    assert_eq!(
+        subject.frame_authority,
+        Auth::Untouched,
+        "in-place placement needs no subject frame write: {subject:?}"
+    );
+    seq_ack(&mut seq, &reply);
+
+    // Unfloat: fresh admission through a rect-less toggle. The subject
+    // re-enters tiling at a fresh controlled slot; siblings reflow but the
+    // pre-float slot is not restored by construction.
+    seq.invalidate();
+    let unfloat = WorldCommand::Operation(CoreCommand::ToggleFloat {
+        window: WindowSubject::Window(WindowId("w1".to_owned())),
+        float_rect: None,
+    });
+    let report = seq
+        .try_dispatch_with_command(
+            &rig.state.inputs(),
+            Some(&rig.observed),
+            &rig.retained,
+            &rig.areas,
+            1001,
+            3000,
+            unfloat,
+            None,
+        )
+        .expect("unfloat dispatch");
+    assert_eq!(report.command_seq, Some(2));
+    let reply = seq_deliver(&mut seq, &report);
+    let readmitted = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w1")
+        .expect("readmitted row");
+    assert!(!readmitted.floating, "subject re-tiles: {readmitted:?}");
+    assert_eq!(
+        readmitted.frame_authority,
+        Auth::Controlled,
+        "fresh admission carries a controlled tile slot: {readmitted:?}"
+    );
+    let fresh_slot = readmitted.effective_frame.expect("fresh tile slot");
+    let sibling_after = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w2")
+        .and_then(|row| row.effective_frame)
+        .expect("sibling after unfloat");
+    assert_ne!(
+        fresh_slot, sibling_after,
+        "fresh admission tiles beside the sibling, never overlapping it"
+    );
+    assert!(
+        fresh_slot.x >= 0
+            && fresh_slot.y >= 0
+            && fresh_slot.x + fresh_slot.w <= 1920
+            && fresh_slot.y + fresh_slot.h <= 1040,
+        "fresh slot inside the work area: {fresh_slot:?}"
+    );
+    seq_ack(&mut seq, &reply);
+}
+
 // Production float path: the correlated setter receipt spends the write
 // token, but an ambiguous placement remains outstanding until native proof.
 #[test]

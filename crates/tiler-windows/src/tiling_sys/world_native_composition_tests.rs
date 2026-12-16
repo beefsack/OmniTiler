@@ -2546,7 +2546,7 @@ fn floating_cross_output_send_preserves_rectangle_and_settles() {
     script_live(&stay2, "w2", rect(2000, 100, 400, 300), plain_facts());
     let mut owner = WorldOwner::bootstrap_ids(ADAPTER, GENERATION).expect("owner");
     let observed = live_visible_observed();
-    live_tick(
+    let booted = live_tick(
         &mut env,
         &mut owner,
         &observed,
@@ -2557,8 +2557,17 @@ fn floating_cross_output_send_preserves_rectangle_and_settles() {
         0,
         None,
     );
+    let booted_slot = booted
+        .reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w1")
+        .and_then(|row| row.effective_frame)
+        .expect("bootstrapped tile slot");
     // Real core-owned float: the adapter's `floated` cache is never the
-    // source of truth, so toggle through the production command.
+    // source of truth, so toggle through the production rect-less command.
+    // REQ-FLT-01: the first float adopts the execution-time tile frame in
+    // place, so the retained placement equals the bootstrapped slot.
     let observed = live_visible_observed();
     let floated = live_tick(
         &mut env,
@@ -2572,11 +2581,25 @@ fn floating_cross_output_send_preserves_rectangle_and_settles() {
         Some(WorldCommand::Operation(
             tiler_core::boundary::CoreCommand::ToggleFloat {
                 window: tiler_core::directional::WindowSubject::Window(WindowId("w1".to_owned())),
-                float_rect: Some(float_rect),
+                float_rect: None,
             },
         )),
     );
     assert!(floated.reply.ready, "float toggle accepted");
+    let floated_row = floated
+        .reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w1")
+        .expect("floated row");
+    assert!(floated_row.floating, "subject floats: {floated_row:?}");
+    // REQ-FLT-01: the rect-less first float adopts the executed tiled slot
+    // (the bootstrap reply's allocation), never the centered fallback.
+    assert_eq!(
+        floated_row.effective_frame,
+        Some(booted_slot),
+        "first float lands in place at the executed tile slot"
+    );
     let target_b = cross_output_target(&owner, &o2);
     let mover_writes_before =
         S_SET_CALLS.with(|m| m.borrow().iter().filter(|(h, _)| *h == key.hwnd).count());
@@ -2647,7 +2670,7 @@ fn floating_cross_output_send_preserves_rectangle_and_settles() {
         .find(|w| w.token == "w1")
         .expect("floater stays visible");
     assert_eq!(
-        w1live.visible, float_rect,
+        w1live.visible, booted_slot,
         "physical rectangle preserved across the logical crossing"
     );
     // The untouched fresh frame proves the no-effect crossing, so the

@@ -683,16 +683,23 @@ mod tests {
     }
 
     #[test]
-    fn win_g_on_a_tile_leaves_placement_to_core() {
+    fn first_float_sends_rectless_and_lands_in_place() {
+        // REQ-FLT-01 production seam: a tiled subject rides rect-less so the
+        // core adopts its execution-time frame in place through the real
+        // producer/dispatch path. The centered 60% fallback is core-owned
+        // for subjects without a truthful current frame; the adapter must
+        // never preselect it.
         let command = float_toggle_command("win-a", false, || {
             panic!("tiled geometry must not override float placement")
         });
-        assert!(matches!(
-            command,
-            tiler_core::world_report::WorldCommand::Operation(CoreCommand::ToggleFloat {
-                float_rect: None,
-                ..
-            })
-        ));
+        let tiler_core::world_report::WorldCommand::Operation(CoreCommand::ToggleFloat {
+            window: tiler_core::directional::WindowSubject::Window(window),
+            float_rect,
+        }) = command
+        else {
+            panic!("Win+G must map to ToggleFloat only");
+        };
+        assert_eq!(window.0, "win-a");
+        assert_eq!(float_rect, None, "core owns first-float placement");
     }
 }

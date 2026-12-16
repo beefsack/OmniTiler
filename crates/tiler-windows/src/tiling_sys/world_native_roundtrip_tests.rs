@@ -1072,6 +1072,9 @@ fn floating_source_migration_writes_core_slot_and_preserves_float() {
     let ws = owner.engine().logical_view(&o1).expect("source view");
     // Toggle the source workspace to floating: the layout session releases,
     // so the later migration carries by sessionless core membership.
+    // Intentional native floating mode must not jump to centered geometry:
+    // every member keeps its truthful capture with no frame writes.
+    let mode_writes_before = S_SET_CALLS.with(|m| m.borrow().len());
     let observed = live_visible_observed();
     live_tick(
         &mut env,
@@ -1087,6 +1090,20 @@ fn floating_source_migration_writes_core_slot_and_preserves_float() {
             workspace: tiler_core::directional::WorkspaceId(ws.clone()),
             tiled: false,
         }),
+    );
+    assert_eq!(
+        S_SET_CALLS.with(|m| m.borrow().len()),
+        mode_writes_before,
+        "workspace floating-mode release writes no frames"
+    );
+    assert_eq!(
+        live_visible_observed()
+            .iter()
+            .find(|w| w.token == "wf")
+            .expect("float member stays visible")
+            .visible,
+        float_rect,
+        "intentional float keeps its truthful frame through the mode toggle"
     );
     // The bootstrap tick tiles w1 into the roomy source slot; reposition
     // it like an external app move so the migrate tick places from a
