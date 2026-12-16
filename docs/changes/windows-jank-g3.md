@@ -48,6 +48,16 @@ The [approved async API](../decisions/windows.md#windows-async-window-positionin
 
 Keep the current synchronous lane pending a proof/retirement design. A delayed/mixed-DPI fixture must discriminate pending A then B (including B=F0), clamping/no-op, and foreign motion; a successful async post is never the oracle.
 
+## Windows workspace visibility settlement — pending decision
+
+A durable hide claim authorizes recovery; it does not identify the direction or completion of a queued native post. If an async hide has not landed and a newer target wants the HWND shown, an `AlreadyVisible` read can retire the nonce and ledger note before the old hide lands, leaving no recovery claim. The reverse race is also unsafe: if a queued show has not landed, the new hide can be skipped because the HWND still looks hidden. Neither result can count as proof of the latest target. A fresh readback protects focus only if it also excludes conflicting outstanding writes.
+
+- **Batch durability without changing settlement:** combine writes to the recovery ledger within an existing actuation phase, while retaining current proof and opposite-target behavior. Preserve fresh per-window admission at posting, durable commit before the first hide, and recovery of each successful partial post. This can remove repeated durable commits, not the owner wait.
+- **Nonblocking settlement (recommended design to prove):** first check whether the existing per-window visibility attempt lane can retain one outstanding native write per exact lifetime and fence a conflicting target before settlement, without moving policy out of core. Consume fresh evidence on native visibility or lifetime events; keep the recovery obligation through supersession and only retire it when a pending hide cannot land later. Agree on behavior for missing proof, hung applications, scope changes and shutdown before extending the lane. No inferred success, settle sleep or implicit retry.
+- **Use post success or a single visibility snapshot as settlement:** reject; neither prevents the opposite-post races above.
+
+Keep the current lane until the new one can discriminate both opposite directions on a delayed fixture. Verify recovery survives uncertain posts and that focus still requires proved arrival.
+
 ## Verification
 
 Verify each production path with a focused regression, then Windows package format/strict lint/tests and the anti-cheat scanner. Use owned fixture windows for geometry, visibility and motion evidence; the separate protocol-defined physical G3 pass is not established by fixture or offline results.
