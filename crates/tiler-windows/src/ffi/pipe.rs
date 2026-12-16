@@ -27,7 +27,9 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ,
@@ -103,16 +105,13 @@ impl PipeStop {
 }
 
 /// Owned absolute-format security descriptor: owner-only DACL.
+/// Thread-confined like `named_mutex::Guard`: created, used, and dropped
+/// on one thread (`!Send`/`!Sync` via `PhantomData<Rc<()>>`; no
+/// `unsafe impl Send`/`Sync`, per the Rust unsafe guardrail).
 pub struct PipeSecurity {
     sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    _confined: PhantomData<Rc<()>>,
 }
-
-// SAFETY: the pointer owns a heap blob from
-// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, freed once in
-// `Drop`. It is never aliased mutably and never dereferenced outside the
-// creating Win32 call, so sharing it across threads is sound.
-unsafe impl Send for PipeSecurity {}
-unsafe impl Sync for PipeSecurity {}
 
 impl Drop for PipeSecurity {
     fn drop(&mut self) {
@@ -151,7 +150,10 @@ impl PipeSecurity {
             if sd.is_null() {
                 return Err(io::Error::other("security descriptor list unavailable"));
             }
-            Ok(Self { sd })
+            Ok(Self {
+                sd,
+                _confined: PhantomData,
+            })
         }
     }
 

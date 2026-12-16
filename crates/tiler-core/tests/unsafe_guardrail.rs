@@ -21,6 +21,15 @@
 //!    in `APPROVED_ALLOW_ROOTS` passes; `deny`/`forbid` strengthening passes
 //!    anywhere. Real `unsafe` blocks are the compiler's job (deny/forbid
 //!    rejects them); this gate owns the lint attributes that would silence it.
+//! 4. Every member `.rs` file is also rejected if it contains an
+//!    `unsafe impl Send` or `unsafe impl Sync` anywhere (no approved-root
+//!    exception), in any legal spelling: arbitrary spacing/comments between
+//!    tokens, impl generics before the trait, qualified trait paths
+//!    (`std::marker::Send`, `::core::marker::Sync`), or a negative header
+//!    (`unsafe impl<T> !Send for …`). This enforces the "no unsafe Send/Sync"
+//!    rule in `docs/decisions/windows.md#rust-unsafe-guardrail`; safe bounds
+//!    (`T: Send`, `dyn Send`, `impl Send` parameters) are not impls and pass.
+//!    Name-resolution boundaries are documented under scanner limits below.
 //!
 //! A member whose manifest cannot be read or parsed (or yields no crate
 //! name) is not scanned: its approved roots are exempt from the
@@ -53,7 +62,18 @@
 //! char literals (with a lifetime-vs-literal heuristic), then matches balanced
 //! `[...]` attribute bodies. Raw identifiers (`r#allow`) are recognized. An
 //! unbalanced attribute or unterminated string/comment is a hard error, never
-//! a silent pass.
+//! a silent pass. The `unsafe impl Send`/`Sync` scan is a token pattern over
+//! the same stripped text (`unsafe` `impl` `[<generics>] [!] trait-path`
+//! `for`, last trait segment exactly `Send`/`Sync`); macro token trees
+//! containing the pattern are flagged too (fail-closed: this gate cannot
+//! expand macros or distinguish inert macro arguments such as `stringify!`),
+//! while a macro invocation that generates the pattern from input not
+//! containing it textually is missed. Name resolution is likewise out of
+//! scope: an imported alias (`use std::marker::Send as S;` then
+//! `unsafe impl S for …`) or a trait/type alias whose last segment is not
+//! literally `Send`/`Sync` evades this lexical scan. Turning this std-only
+//! text gate into a resolver for those forms is disproportionate; revisit
+//! only if such a use appears (none exists in the tree today).
 
 use std::env;
 use std::fs;
@@ -427,15 +447,15 @@ fn body_weakening(body: &str) -> Vec<String> {
     hits
 }
 
-fn scan_source_text(text: &str) -> Result<Vec<(usize, Finding)>, String> {
-    let cleaned = strip_code(text)?;
+/// Lint-weakening findings in already-stripped text (see `strip_code`).
+fn lint_findings(cleaned: &str) -> Result<Vec<(usize, Finding)>, String> {
     let mut findings = Vec::new();
-    for (hash_idx, inner, body) in attribute_bodies(&cleaned)? {
+    for (hash_idx, inner, body) in attribute_bodies(cleaned)? {
         for level in body_weakening(&body) {
             findings.push((
                 hash_idx,
                 Finding {
-                    line: line_of(&cleaned, hash_idx),
+                    line: line_of(cleaned, hash_idx),
                     level,
                     inner,
                 },
@@ -443,6 +463,164 @@ fn scan_source_text(text: &str) -> Result<Vec<(usize, Finding)>, String> {
         }
     }
     Ok(findings)
+}
+
+fn scan_source_text(text: &str) -> Result<Vec<(usize, Finding)>, String> {
+    let cleaned = strip_code(text)?;
+    lint_findings(&cleaned)
+}
+
+/// Advance past whitespace (comments are already blanked to spaces by
+/// `strip_code`, so comment-separated tokens are covered). `i` must be a
+/// char boundary, which holds for every position derived from ASCII tokens.
+fn skip_ws(text: &str, mut i: usize) -> usize {
+    while i < text.len() {
+        let ch = text[i..].chars().next().expect("in-bounds char");
+        if !ch.is_whitespace() {
+            break;
+        }
+        i += ch.len_utf8();
+    }
+    i
+}
+
+/// Index just past the `>` matching the `<` at `open`, or `None` if the
+/// angle brackets never balance. `->` and `=>` arrows do not close generics,
+/// and `<`/`>` inside a const-generic `{ … }` block are expression operators,
+/// not generic delimiters.
+fn skip_angle(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'-' if b.get(i + 1) == Some(&b'>') => {
+                i += 2;
+                continue;
+            }
+            b'=' if b.get(i + 1) == Some(&b'>') => {
+                i += 2;
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'<' if brace_depth == 0 => depth += 1,
+            b'>' if brace_depth == 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Every `unsafe impl Send`/`Sync` in stripped text, as `(byte index of
+/// `unsafe`, trait name)`. Matches the legal trait-impl header in any
+/// spelling: `unsafe` `impl` `[<generics>] [!] trait-path [<args>]` `for`
+/// (generics precede the optional negative `!`, per Rust's impl grammar),
+/// where the trait path's last segment is exactly `Send` or `Sync`
+/// (unqualified, qualified, or `::`-leading, with whitespace/comments around
+/// `::`). Bounds, inherent impls, and other traits (including trait paths
+/// merely containing `Send`/`Sync` as a non-final segment or a longer
+/// identifier) do not match.
+fn find_unsafe_send_sync_impls(cleaned: &str) -> Vec<(usize, &'static str)> {
+    let b = cleaned.as_bytes();
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let Some((word, end)) = read_ident(cleaned, i) else {
+            i += 1;
+            continue;
+        };
+        // Byte-stepping the fallback above can land inside a non-ASCII
+        // identifier; only a token-aligned `unsafe` starts a candidate.
+        let boundary = i == 0 || !(is_ident_continue(b[i - 1]) || b[i - 1] >= 128);
+        if word != "unsafe" || !boundary {
+            i = end;
+            continue;
+        }
+        let unsafe_idx = i;
+        let mut k = skip_ws(cleaned, end);
+        let Some((impl_word, impl_end)) = read_ident(cleaned, k) else {
+            i = end;
+            continue;
+        };
+        if impl_word != "impl" {
+            i = impl_end;
+            continue;
+        }
+        k = skip_ws(cleaned, impl_end);
+        // Impl generics come before the trait, and the negative marker
+        // sits between the generics and the trait path
+        // (`unsafe impl<T> !Send for …`).
+        if b.get(k) == Some(&b'<') {
+            let Some(after) = skip_angle(cleaned, k) else {
+                i = impl_end;
+                continue;
+            };
+            k = skip_ws(cleaned, after);
+        }
+        if b.get(k) == Some(&b'!') {
+            k = skip_ws(cleaned, k + 1);
+        }
+        if cleaned[k..].starts_with("::") {
+            k = skip_ws(cleaned, k + 2);
+        }
+        let mut last = None;
+        let mut path_ok = true;
+        loop {
+            let Some((segment, seg_end)) = read_ident(cleaned, k) else {
+                path_ok = false;
+                break;
+            };
+            last = Some(segment);
+            let m = skip_ws(cleaned, seg_end);
+            if cleaned[m..].starts_with("::") {
+                k = skip_ws(cleaned, m + 2);
+                continue;
+            }
+            k = m;
+            break;
+        }
+        if !path_ok {
+            i = impl_end;
+            continue;
+        }
+        let trait_name = match last {
+            Some("Send") => "Send",
+            Some("Sync") => "Sync",
+            _ => {
+                i = impl_end;
+                continue;
+            }
+        };
+        // Tolerate (fail-closed) generic arguments on the trait path itself.
+        if b.get(k) == Some(&b'<')
+            && let Some(after) = skip_angle(cleaned, k)
+        {
+            k = skip_ws(cleaned, after);
+        }
+        let Some((for_word, _)) = read_ident(cleaned, k) else {
+            i = impl_end;
+            continue;
+        };
+        if for_word == "for" {
+            hits.push((unsafe_idx, trait_name));
+        }
+        i = impl_end;
+    }
+    hits
+}
+
+/// `unsafe impl Send`/`Sync` hits in raw source (comments/literals stripped).
+fn scan_unsafe_send_sync(text: &str) -> Result<Vec<(usize, &'static str)>, String> {
+    let cleaned = strip_code(text)?;
+    Ok(find_unsafe_send_sync_impls(&cleaned))
 }
 
 // ---------- restricted manifest parser ----------
@@ -1113,7 +1291,16 @@ fn check_workspace(root: &Path) -> Vec<String> {
                     continue;
                 }
             };
-            let findings = match scan_source_text(&text) {
+            let cleaned = match strip_code(&text) {
+                Ok(cleaned) => cleaned,
+                Err(e) => {
+                    errors.push(format!(
+                        "{rel}: cannot tokenize ({e}); fix the source so the gate can verify it"
+                    ));
+                    continue;
+                }
+            };
+            let findings = match lint_findings(&cleaned) {
                 Ok(findings) => findings,
                 Err(e) => {
                     errors.push(format!(
@@ -1137,6 +1324,12 @@ fn check_workspace(root: &Path) -> Vec<String> {
                     shape,
                     finding.level,
                     APPROVED_ALLOW_ROOTS.join(" and ")
+                ));
+            }
+            for (idx, trait_name) in find_unsafe_send_sync_impls(&cleaned) {
+                errors.push(format!(
+                    "{rel}:{}: `unsafe impl {trait_name}` violates the unsafe guardrail (docs/decisions/windows.md#rust-unsafe-guardrail: no unsafe Send/Sync); use safe primitives/owned handles or thread confinement instead",
+                    line_of(&cleaned, idx)
                 ));
             }
         }
@@ -1176,7 +1369,7 @@ fn workspace_unsafe_posture() {
 
 #[cfg(test)]
 mod scanner_tests {
-    use super::scan_source_text;
+    use super::{scan_source_text, scan_unsafe_send_sync};
 
     fn levels(source: &str) -> Vec<String> {
         scan_source_text(source)
@@ -1193,6 +1386,24 @@ mod scanner_tests {
     fn expect_clean(sources: &[&str]) {
         for source in sources {
             assert!(levels(source).is_empty(), "{source}");
+        }
+    }
+
+    fn send_sync(source: &str) -> Vec<String> {
+        scan_unsafe_send_sync(source)
+            .expect("fixture must tokenize")
+            .into_iter()
+            .map(|(_, trait_name)| trait_name.to_string())
+            .collect()
+    }
+
+    fn expect_send_sync(source: &str, want: &[&str]) {
+        assert_eq!(send_sync(source), want, "{source}");
+    }
+
+    fn expect_send_sync_clean(sources: &[&str]) {
+        for source in sources {
+            assert!(send_sync(source).is_empty(), "{source}");
         }
     }
 
@@ -1317,6 +1528,85 @@ mod scanner_tests {
         ] {
             assert!(scan_source_text(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn unsafe_send_sync_impls_found() {
+        expect_send_sync("unsafe impl Send for Foo {}", &["Send"]);
+        expect_send_sync("unsafe impl Sync for Foo {}", &["Sync"]);
+        expect_send_sync(
+            "unsafe impl Send for Foo {}\nunsafe impl Sync for Bar {}",
+            &["Send", "Sync"],
+        );
+        // Arbitrary spacing and comments (block and line) between tokens.
+        expect_send_sync(
+            "unsafe\n\timpl /* block */ Send // line comment\n for Foo {}",
+            &["Send"],
+        );
+        expect_send_sync("unsafe/**/impl/**/Sync/**/for/**/Foo{}", &["Sync"]);
+    }
+
+    #[test]
+    fn unsafe_send_sync_qualified_and_generic_forms_found() {
+        for (source, want) in [
+            ("unsafe impl<T> Send for Foo<T> {}", "Send"),
+            ("unsafe impl<'a, T: Clone> Sync for Foo<T> {}", "Sync"),
+            (
+                "unsafe impl<T: for<'a> Fn(&'a u8) -> u8> Send for Foo<T> {}",
+                "Send",
+            ),
+            ("unsafe impl std::marker::Send for Foo {}", "Send"),
+            ("unsafe impl ::core::marker::Sync for Foo {}", "Sync"),
+            ("unsafe impl std :: marker :: Send for Foo {}", "Send"),
+            ("unsafe impl :: std :: marker :: Sync for Foo {}", "Sync"),
+            (
+                "unsafe impl Send for crate::Foo<u8> where u8: Clone {}",
+                "Send",
+            ),
+            ("unsafe impl !Sync for Foo {}", "Sync"),
+            ("unsafe impl<T> !Send for Foo<T> {}", "Send"),
+            ("unsafe impl<T> !::core::marker::Send for Foo<T> {}", "Send"),
+            (
+                "unsafe impl<'a, T: for<'b> Fn(&'b u8) -> u8> !Sync for Foo<T> {}",
+                "Sync",
+            ),
+            (
+                "unsafe impl<T> ! std :: marker :: Sync for Foo<T> {}",
+                "Sync",
+            ),
+        ] {
+            expect_send_sync(source, &[want]);
+        }
+    }
+
+    #[test]
+    fn send_sync_non_impl_uses_ignored() {
+        expect_send_sync_clean(&[
+            "fn f(x: impl Send) {}",
+            "fn f<T: Send + Sync>(x: T) {}",
+            "fn f(x: &dyn Send) {}",
+            "struct Foo<T>(T); impl<T: Send> Foo<T> {}",
+            "impl Foo<u8> { fn m(&self, y: impl Sync) {} }",
+            "unsafe fn f() {}",
+            "fn f() { unsafe { g(); } }",
+            "unsafe impl Sendable for Foo {}",
+            "unsafe impl Foo for Send {}",
+            "struct SyncFoo; impl SyncFoo {}",
+            "let unsafe_impl_send = 1; let send_sync = 2;",
+        ]);
+    }
+
+    #[test]
+    fn send_sync_in_literals_and_comments_ignored() {
+        expect_send_sync_clean(&[
+            "// unsafe impl Send for Foo {}\nfn f() {}",
+            "/* unsafe impl Sync for Foo {} */\nfn f() {}",
+            "/* outer /* unsafe impl Send for Foo {} */ still comment */\nfn f() {}",
+            "let s = \"unsafe impl Send for Foo {}\";",
+            "let s = r#\"unsafe impl Sync for Foo {}\"#;",
+            "#[doc = \"unsafe impl Send for Foo {}\"]\nfn f() {}",
+            "/// unsafe impl Send for Foo {}\nfn f() {}",
+        ]);
     }
 }
 
@@ -1660,6 +1950,40 @@ mod e2e_tests {
         assert!(
             errors.iter().any(|e| e.contains("sneaky")),
             "undeclared crate missed: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn unsafe_send_sync_rejected_in_approved_and_ordinary_files() {
+        // The ban has no approved-root exception: the same spelling fails in
+        // an ordinary crate file and inside an approved `allow` root.
+        let root = e2e_tree(
+            "unsafe-impl",
+            &[
+                (
+                    "crates/ok/src/bad.rs",
+                    "pub struct Foo;\nunsafe impl Send for Foo {}\n",
+                ),
+                (
+                    "crates/tiler-windows/src/ffi/mod.rs",
+                    "#![allow(unsafe_code)]\nunsafe impl Sync for Foo {}\n",
+                ),
+            ],
+        );
+        let errors = check_workspace(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("crates/ok/src/bad.rs:2") && e.contains("`unsafe impl Send`")),
+            "ordinary-file unsafe impl Send missed: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("crates/tiler-windows/src/ffi/mod.rs:2")
+                    && e.contains("`unsafe impl Sync`")),
+            "approved-root unsafe impl Sync missed: {errors:?}"
         );
     }
 }

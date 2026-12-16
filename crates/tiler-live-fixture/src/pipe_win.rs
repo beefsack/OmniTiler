@@ -37,8 +37,10 @@
 
 use std::ffi::OsStr;
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
@@ -128,16 +130,13 @@ pub fn current_user_sid() -> io::Result<String> {
 }
 
 /// Owned absolute-format security descriptor: owner-only DACL.
+/// Thread-confined: created, used, and dropped on one thread
+/// (`!Send`/`!Sync` via `PhantomData<Rc<()>>`; no `unsafe impl Send`/`Sync`,
+/// per the Rust unsafe guardrail in `docs/decisions/windows.md`).
 pub struct PipeSecurity {
     sd: PSECURITY_DESCRIPTOR,
+    _confined: PhantomData<Rc<()>>,
 }
-
-// SAFETY: the pointer owns a heap blob from
-// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, freed once in
-// `Drop`. It is never aliased mutably and never dereferenced outside the
-// creating Win32 call, so sharing it across threads is sound.
-unsafe impl Send for PipeSecurity {}
-unsafe impl Sync for PipeSecurity {}
 
 impl Drop for PipeSecurity {
     fn drop(&mut self) {
@@ -176,7 +175,10 @@ impl PipeSecurity {
                     "security descriptor converter returned null",
                 ));
             }
-            Ok(Self { sd })
+            Ok(Self {
+                sd,
+                _confined: PhantomData,
+            })
         }
     }
 
