@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use super::{
     CallbackDiag, CallbackDiagBuf, CallbackDurationSummary, CallbackReason, CallbackSource,
-    ChordDisable, ChordRemap, KeyboardConfig, QueuedMask, QueuedSnapEvent, SnapClassify,
-    SnapOrigin, SnapQueue,
+    ChordBindings, KeyboardConfig, QueuedMask, QueuedSnapEvent, SnapClassify, SnapOrigin,
+    SnapQueue,
 };
 use crate::input_handoff::{SharedSnapshot, global_esc_clock, keyboard_fresh_gate};
 use std::cell::RefCell;
@@ -94,9 +94,9 @@ pub fn publish_gate(origins: &HashMap<u64, SnapOrigin>, active: bool) {
 
 /// Owner-side live config apply for settings changes (takeover/binding
 /// updates through the ~100ms pump, never the hook callback): publishes
-/// the new takeover/Win+L policy plus the rebound-chord and suppression
-/// tables, and drains queued stale actions so nothing dispatches under the
-/// new config. In-flight held keys keep their down-time slots: consumed
+/// the new takeover policy plus the flat bindings, and drains queued
+/// stale actions so nothing dispatches under the new config. In-flight
+/// held keys keep their down-time slots: consumed
 /// holds ride their stored verdict to the paired key-up (no orphan ups
 /// reach the OS) and the Start-menu mask obligation survives the change;
 /// repeats ride the stored verdict and only announce while the live
@@ -106,8 +106,7 @@ pub fn publish_gate(origins: &HashMap<u64, SnapOrigin>, active: bool) {
 /// fresh config).
 pub fn apply_live_config(
     config: KeyboardConfig,
-    remap: &[ChordRemap],
-    disabled: &[ChordDisable],
+    bindings: &std::sync::Arc<ChordBindings>,
 ) -> usize {
     SNAP.with(|s| {
         let mut borrow = s.borrow_mut();
@@ -116,8 +115,7 @@ pub fn apply_live_config(
         };
         st.machine.set_enabled(config.takeover);
         st.machine.allow_win_l = config.allow_win_l;
-        st.machine.set_remap(remap.to_vec());
-        st.machine.set_disabled(disabled.to_vec());
+        st.machine.set_bindings(bindings.clone());
         st.queue.drain_stale()
     })
 }
@@ -196,8 +194,7 @@ pub fn apply_snapshot(snap: &SharedSnapshot, policy_changed: bool) -> usize {
         if policy_changed {
             st.machine.set_enabled(snap.keyboard.takeover);
             st.machine.allow_win_l = snap.keyboard.allow_win_l;
-            st.machine.set_remap(snap.remap.clone());
-            st.machine.set_disabled(snap.disabled.clone());
+            st.machine.set_bindings(snap.bindings.clone());
             drained = st.queue.drain_stale();
         }
         st.origins = snap.snap_origins.clone();

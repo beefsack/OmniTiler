@@ -45,8 +45,7 @@ pub fn snap_batch_age_us(batch: &[QueuedSnapEvent], now: Instant) -> u64 {
 pub fn shared_snapshot(
     generation: u64,
     keyboard: KeyboardConfig,
-    remap: Vec<crate::snapkey::ChordRemap>,
-    disabled: Vec<crate::snapkey::ChordDisable>,
+    bindings: std::sync::Arc<crate::snapkey::ChordBindings>,
     snap_origins: std::collections::HashMap<u64, crate::snapkey::SnapOrigin>,
     active: bool,
     trace: bool,
@@ -54,8 +53,7 @@ pub fn shared_snapshot(
     Arc::new(InputSnapshot {
         generation,
         keyboard,
-        remap,
-        disabled,
+        bindings,
         snap_origins,
         active,
         trace,

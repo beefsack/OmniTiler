@@ -16,6 +16,16 @@ fn takeover() -> KeyboardConfig {
     }
 }
 
+/// Classifier with the default catalog compiled in: the flat bindings are
+/// the only route source, so tests install the production builder's map.
+fn machine(config: KeyboardConfig) -> SnapClassify {
+    let mut m = SnapClassify::new(config);
+    m.set_bindings(tiler_windows::settings::build_bindings(
+        &tiler_windows::settings::Settings::default(),
+    ));
+    m
+}
+
 fn origin_of(hwnd: u64, token: &str) -> SnapOrigin {
     SnapOrigin {
         hwnd,
@@ -266,7 +276,7 @@ fn exact_catalog_maps_all_sixteen_chords() {
     ];
     for (vk, direction) in cases {
         // Focus: Win+key.
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         let focus = push_snap(&mut m, *vk, false, true, false).expect("focus down");
         assert_eq!(focus.op, SnapOp::Focus);
@@ -279,7 +289,7 @@ fn exact_catalog_maps_all_sixteen_chords() {
             (SnapOp::Focus, SnapEdge::Up, true)
         );
         // Move: Win+Shift+key.
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_RWIN);
         push_snap(&mut m, VK_SHIFT, false, true, false);
         let mv = push_snap(&mut m, *vk, false, true, false).expect("move down");
@@ -299,7 +309,7 @@ fn win_lshift_arrow_right_classifies_move() {
     // owner as consumed focus/right (run 20261002-024604-32652, tick 15).
     // The classifier half of that path must resolve LSHIFT-held RIGHT to
     // Move.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_LSHIFT, false, true, false);
     assert!(m.tracked_modifiers().2, "lshift down must track shift");
@@ -318,7 +328,7 @@ fn stray_shift_up_between_shift_down_and_chord_flips_move_to_focus() {
     // reaches the callback between the Shift-down and the chord-down
     // clears tracked Shift, so Win+Shift+Right classifies focus/right.
     // This test pins the mechanism.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_LSHIFT, false, true, false);
     assert!(m.tracked_modifiers().2);
@@ -332,7 +342,7 @@ fn stray_shift_up_between_shift_down_and_chord_flips_move_to_focus() {
 #[test]
 fn both_win_keys_count() {
     for win in [VK_LWIN, VK_RWIN] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, win);
         let down = push_snap(&mut m, VK_J, false, true, false).expect("down");
         assert_eq!(down.direction, Direction::Down);
@@ -344,13 +354,13 @@ fn both_win_keys_count() {
 #[test]
 fn unshifted_win_l_needs_explicit_opt_in() {
     // Default: unshifted Win+L passes through untracked, paired up too.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_snap(&mut m, VK_L, false, true, false), None);
     assert_eq!(push_snap(&mut m, VK_L, true, true, false), None);
     assert_eq!((m.counts[3].down, m.counts[3].up), (0, 0));
     // Opt-in: Win+L focuses right like the catalog says.
-    let mut m = SnapClassify::new(KeyboardConfig {
+    let mut m = machine(KeyboardConfig {
         takeover: true,
         allow_win_l: true,
     });
@@ -358,7 +368,7 @@ fn unshifted_win_l_needs_explicit_opt_in() {
     let down = push_snap(&mut m, VK_L, false, true, false).expect("win+l down");
     assert_eq!((down.op, down.direction), (SnapOp::Focus, Direction::Right));
     // Win+Shift+L stays approved without the opt-in.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_LSHIFT, false, true, false);
     let mv = push_snap(&mut m, VK_L, false, true, false).expect("win+shift+l down");
@@ -371,7 +381,7 @@ fn extra_modifiers_and_injected_pass_untracked() {
     // as resize-out (dedicated intent, never a directional move). Alt on a
     // non-catalog key (Win+Alt+M) still passes through untracked with no hold.
     for mod_vk in [VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         match SnapClassify::push(&mut m, VK_H, false, true, false).expect("resize down") {
@@ -398,7 +408,7 @@ fn extra_modifiers_and_injected_pass_untracked() {
         push_snap(&mut m, mod_vk, true, true, false);
         // Non-catalog Alt chord still passes with no pin, so its paired up
         // passes too.
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         assert_eq!(SnapClassify::push(&mut m, VK_M, false, true, false), None);
@@ -409,7 +419,7 @@ fn extra_modifiers_and_injected_pass_untracked() {
     // classifies as history-prev (consumed), with its pair closing consumed.
     {
         use tiler_windows::snapkey::VK_CONTROL;
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         SnapClassify::push(&mut m, VK_CONTROL, false, true, false);
         match SnapClassify::push(&mut m, VK_H, false, true, false).expect("history down") {
@@ -426,7 +436,7 @@ fn extra_modifiers_and_injected_pass_untracked() {
         SnapClassify::push(&mut m, VK_CONTROL, true, true, false);
     }
     // Injected chords never classify, never arm the mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_snap(&mut m, VK_H, false, true, true), None);
@@ -439,7 +449,7 @@ fn extra_modifiers_and_injected_pass_untracked() {
     ));
     assert!(q.is_empty());
     // Unrelated keys and bare arrows (no Win) pass untracked.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_snap(&mut m, 65, false, true, false), None);
     assert_eq!(push_snap(&mut m, VK_LEFT, false, true, false), None);
     assert_eq!(push_snap(&mut m, VK_LEFT, true, true, false), None);
@@ -448,14 +458,14 @@ fn extra_modifiers_and_injected_pass_untracked() {
 #[test]
 fn origin_pairing_repeats_and_background() {
     // Win released before the key-up still pairs by origin.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_H, false, true, false);
     push_snap(&mut m, VK_LWIN, true, true, false);
     let up = push_snap(&mut m, VK_H, true, true, false).expect("paired up");
     assert!(up.consumed);
     // Authentic: a consumed hold stays consumed across foreground changes.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_K, false, true, false);
     let rep = push_snap(&mut m, VK_K, false, true, false).expect("repeat");
@@ -469,7 +479,7 @@ fn origin_pairing_repeats_and_background() {
     assert!(up.consumed);
     // Unmanaged-origin holds consume at interception (owner rechecks fresh
     // identity before any action, never manipulates protected windows).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_snap(&mut m, VK_J, false, false, false).expect("unmanaged down");
     assert!(down.consumed);
@@ -482,7 +492,7 @@ fn origin_pairing_repeats_and_background() {
 
 #[test]
 fn takeover_off_passes_but_logs() {
-    let mut m = SnapClassify::new(KeyboardConfig {
+    let mut m = machine(KeyboardConfig {
         takeover: false,
         allow_win_l: false,
     });
@@ -496,7 +506,7 @@ fn takeover_off_passes_but_logs() {
 
 #[test]
 fn saturated_queue_swallows_and_counts_loss() {
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     push_snap(&mut m, VK_LWIN, false, true, false);
     let tick = std::time::Instant::now();
@@ -565,7 +575,7 @@ fn saturated_queue_preserves_earlier_consumed_mask() {
     // A consumed chord arms the Start-menu mask; a later saturated chord
     // still swallows (dropping only evidence) and must not disarm the
     // earlier mask. A redundant E8 pair is safe, a naked Win Start is not.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     push_snap(&mut m, VK_LWIN, false, true, false);
     let tick = std::time::Instant::now();
@@ -654,7 +664,7 @@ fn origin_continuation_survives_across_bounded_drains() {
 #[test]
 fn mask_key_is_unassigned_e8_and_fires_once() {
     assert_eq!(VK_MASK, 0xE8);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     // Plain Win tap never masks.
@@ -820,12 +830,12 @@ fn digit_chords_select_and_send_on_same_vk() {
     // US symbols share the digit VK: Shift flips select into send.
     for index in [0u8, 1, 5, 9] {
         let vk = VK_0 + u32::from(index);
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         let select = push_workspace(&mut m, vk, false, true, false).expect("select down");
         assert_eq!((select.op, select.index), (WorkspaceOp::Select, index));
         assert!(select.consumed && select.announce);
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_RWIN);
         push_snap(&mut m, tiler_windows::snapkey::VK_SHIFT, false, true, false);
         let send = push_workspace(&mut m, vk, false, true, false).expect("send down");
@@ -838,14 +848,14 @@ fn digit_chords_select_and_send_on_same_vk() {
 fn digit_chords_share_modifier_mask_and_origin_authority() {
     // One machine: Ctrl/Alt or missing Win refuse, injected never classifies,
     // the op fixes at down time, and a consumed digit arms the E8 mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_CONTROL, false, true, false);
     assert_eq!(push_workspace(&mut m, VK_0 + 1, false, true, false), None);
     push_snap(&mut m, VK_CONTROL, true, true, false);
     assert_eq!(push_workspace(&mut m, VK_0 + 2, true, true, false), None);
     assert_eq!(push_workspace(&mut m, VK_0 + 3, false, true, true), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_LSHIFT, false, true, false);
     let down = push_workspace(&mut m, VK_0 + 3, false, true, false).expect("send down");
@@ -857,7 +867,7 @@ fn digit_chords_share_modifier_mask_and_origin_authority() {
     // Authentic: both select and send consume unmanaged at interception;
     // the owner rechecks fresh identity before any send acts (unmanaged send
     // settles as unmanaged, never manipulates).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_workspace(&mut m, VK_0 + 4, false, false, false).expect("global select down");
     assert_eq!(down.op, WorkspaceOp::Select);
@@ -865,7 +875,7 @@ fn digit_chords_share_modifier_mask_and_origin_authority() {
     let repeat =
         push_workspace(&mut m, VK_0 + 4, false, false, false).expect("global select repeat");
     assert!(repeat.consumed && repeat.announce);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let down = push_workspace(&mut m, VK_0 + 4, false, false, false).expect("unmanaged send down");
@@ -874,7 +884,7 @@ fn digit_chords_share_modifier_mask_and_origin_authority() {
     let repeat = push_workspace(&mut m, VK_0 + 4, false, true, false).expect("repeat");
     assert!(repeat.consumed);
     // Takeover off passes everything through without consuming.
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_workspace(&mut m, VK_0 + 5, false, true, false).expect("off down");
     assert!(!down.consumed);
@@ -884,7 +894,7 @@ fn digit_chords_share_modifier_mask_and_origin_authority() {
 fn global_select_consumes_without_managed_origin() {
     // Authentic: both Win+1 and Win+Shift+1 from unmanaged foreground consume
     // with no origin; the owner settles send as unmanaged without acting.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -903,7 +913,7 @@ fn global_select_consumes_without_managed_origin() {
         }
         _ => panic!("expected workspace intent"),
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     assert_eq!(
         classify_and_queue(&mut m, &mut q, VK_LWIN, false, None, false, tick, true),
@@ -923,7 +933,7 @@ fn global_select_consumes_without_managed_origin() {
 fn digit_mask_roundtrip_and_queue_saturation() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedWorkspaceIntent};
     // A consumed digit reserves the mask at Win-up and stamps the result.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -960,7 +970,7 @@ fn digit_mask_roundtrip_and_queue_saturation() {
         _ => panic!("expected mask"),
     }
     // Authentic saturation: the digit still swallows and counts loss.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     push_snap(&mut m, VK_LWIN, false, true, false);
     while q.len() < INTENT_QUEUE_CAP {
@@ -998,7 +1008,7 @@ fn gate_disabled_select_passes_through() {
     // tiling (suspended/fullscreen/elevated/gesture, unmanaged foreground)
     // never clears this gate - publication stays takeover-only - so those
     // chords still swallow while the gate holds (see the unmanaged tests).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1027,7 +1037,7 @@ fn gate_disabled_select_passes_through() {
 fn active_unmanaged_select_consumes_without_origin() {
     // Authentic: both select and send consume unmanaged at interception;
     // send without an origin settles as unmanaged without acting.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1047,7 +1057,7 @@ fn active_unmanaged_select_consumes_without_origin() {
         _ => panic!("expected workspace intent"),
     }
     // Same gate, same unmanaged foreground: send still swallows.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     assert_eq!(
         classify_and_queue(&mut m, &mut q, VK_LWIN, false, None, false, tick, true),
@@ -1071,7 +1081,7 @@ fn maximize_toggle_consumes_down_repeat_up_with_origin_pairing() {
     // origin.
     assert!(is_chord_vk(VK_M));
     assert_eq!(VK_M, 0x4D);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(m.win_held());
     assert!(!m.key_is_down(VK_M));
@@ -1103,7 +1113,7 @@ fn maximize_modifier_exactness_passes_untracked() {
     // Shift selects the directional move arm: Win+Shift+M passes through
     // untracked, and its paired key-up passes too. Ctrl/Alt, missing Win,
     // bare M, and injected M never classify and never arm the mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_maximize(&mut m, false, true, false), None);
@@ -1111,17 +1121,17 @@ fn maximize_modifier_exactness_passes_untracked() {
     push_snap(&mut m, VK_SHIFT, true, true, false);
     assert_eq!((m.max_counts.down, m.max_counts.up), (0, 0));
     for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         assert_eq!(push_maximize(&mut m, false, true, false), None);
         assert_eq!(push_maximize(&mut m, true, true, false), None);
         push_snap(&mut m, mod_vk, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_maximize(&mut m, false, true, false), None);
     assert_eq!(push_maximize(&mut m, false, true, true), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_maximize(&mut m, false, true, true), None);
     assert!(!win_up_mask_reserve(
@@ -1138,7 +1148,7 @@ fn maximize_unmanaged_consumes_gate_off_passes() {
     // Unmanaged foreground with the gate on still swallows at interception
     // (the owner settles without acting); takeover off stays passthrough,
     // and a fresh chord with the shortcut gate off passes through.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_maximize(&mut m, false, false, false).expect("unmanaged down");
     assert!(down.consumed && down.announce);
@@ -1146,11 +1156,11 @@ fn maximize_unmanaged_consumes_gate_off_passes() {
     assert!(repeat.consumed);
     let up = push_maximize(&mut m, true, true, false).expect("paired up");
     assert!(up.consumed);
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_maximize(&mut m, false, true, false).expect("logged");
     assert!(!down.consumed && !down.announce);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1171,7 +1181,7 @@ fn maximize_unmanaged_consumes_gate_off_passes() {
 fn maximize_arms_start_menu_mask_and_survives_saturation() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedMaximizeIntent, SnapQueue};
     // A consumed Win+M reserves the E8 mask at Win-up with trigger evidence.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1205,7 +1215,7 @@ fn maximize_arms_start_menu_mask_and_survives_saturation() {
     // Authentic saturation: the toggle still swallows and counts loss,
     // while an earlier consumed toggle's mask stays armed (mask reservation
     // makes room when full).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     push_snap(&mut m, VK_LWIN, false, true, false);
     assert_eq!(
@@ -1258,7 +1268,7 @@ fn orientation_toggle_consumes_down_repeat_up_with_origin_pairing() {
     assert!(is_chord_vk(VK_O));
     assert!(is_orientation_vk(VK_O));
     assert_eq!(VK_O, 0x4F);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(m.win_held());
     assert!(!m.key_is_down(VK_O));
@@ -1293,7 +1303,7 @@ fn orientation_toggle_consumes_down_repeat_up_with_origin_pairing() {
 fn orientation_modifier_exactness_passes_untracked() {
     // Only exact unshifted Win+O classifies: Shift/Ctrl/Alt, missing Win,
     // bare O, and injected O never classify and never arm the mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_orientation(&mut m, false, true, false), None);
@@ -1301,17 +1311,17 @@ fn orientation_modifier_exactness_passes_untracked() {
     push_snap(&mut m, VK_SHIFT, true, true, false);
     assert_eq!((m.orientation_counts.down, m.orientation_counts.up), (0, 0));
     for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         assert_eq!(push_orientation(&mut m, false, true, false), None);
         assert_eq!(push_orientation(&mut m, true, true, false), None);
         push_snap(&mut m, mod_vk, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_orientation(&mut m, false, true, false), None);
     assert_eq!(push_orientation(&mut m, false, true, true), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_orientation(&mut m, false, true, true), None);
     assert!(!win_up_mask_reserve(
@@ -1332,7 +1342,7 @@ fn workspace_tiling_toggle_consumes_down_repeat_up_with_origin_pairing() {
     assert!(is_chord_vk(VK_Y));
     assert!(is_workspace_tiling_vk(VK_Y));
     assert_eq!(VK_Y, 0x59);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(m.win_held());
     assert!(!m.key_is_down(VK_Y));
@@ -1367,7 +1377,7 @@ fn workspace_tiling_toggle_consumes_down_repeat_up_with_origin_pairing() {
 fn workspace_tiling_modifier_exactness_passes_untracked() {
     // Only exact unshifted Win+Y classifies: Shift/Ctrl/Alt, missing Win,
     // bare Y, and injected Y never classify and never arm the mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_workspace_tiling(&mut m, false, true, false), None);
@@ -1378,17 +1388,17 @@ fn workspace_tiling_modifier_exactness_passes_untracked() {
         (0, 0)
     );
     for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         assert_eq!(push_workspace_tiling(&mut m, false, true, false), None);
         assert_eq!(push_workspace_tiling(&mut m, true, true, false), None);
         push_snap(&mut m, mod_vk, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_workspace_tiling(&mut m, false, true, false), None);
     assert_eq!(push_workspace_tiling(&mut m, false, true, true), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_workspace_tiling(&mut m, false, true, true), None);
     assert!(!win_up_mask_reserve(
@@ -1406,7 +1416,7 @@ fn workspace_tiling_unmanaged_consumes_gate_off_passes() {
     // (the owner settles without acting); takeover off stays passthrough,
     // and a fresh chord with the shortcut gate off passes through.
     use tiler_windows::snapkey::VK_Y;
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_workspace_tiling(&mut m, false, false, false).expect("unmanaged down");
     assert!(down.consumed && down.announce);
@@ -1414,11 +1424,11 @@ fn workspace_tiling_unmanaged_consumes_gate_off_passes() {
     assert!(repeat.consumed);
     let up = push_workspace_tiling(&mut m, true, true, false).expect("paired up");
     assert!(up.consumed);
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_workspace_tiling(&mut m, false, true, false).expect("logged");
     assert!(!down.consumed && !down.announce);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1439,7 +1449,7 @@ fn workspace_tiling_unmanaged_consumes_gate_off_passes() {
 fn workspace_tiling_arms_start_menu_mask() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedWorkspaceTilingIntent, SnapQueue, VK_Y};
     // A consumed Win+Y reserves the E8 mask at Win-up with trigger evidence.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1477,29 +1487,32 @@ fn workspace_tiling_held_rebind_disable_gate_repeat_but_keep_pair() {
     // Rebound workspace-tiling (Win+U -> WorkspaceTiling/Y) dispatches;
     // disabling the canonical mid-hold gates repeat dispatch but keeps the
     // consumed pair. Mirrors the orientation rebind refusal shape.
-    use tiler_windows::snapkey::{ChordAction, ChordDisable, ChordRemap, VK_Y};
     const VK_U: u32 = 0x55;
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: ChordAction::WorkspaceTiling,
-        to_vk: VK_Y,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "toggle-workspace-tiling".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+U".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     let down = match SnapClassify::push(&mut m, VK_U, false, true, false).expect("down") {
         Classified::WorkspaceTiling(intent) => intent,
         other => panic!("expected workspace-tiling, got {other:?}"),
     };
     assert!(down.consumed && down.announce);
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_Y,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    let mut disabled = tiler_windows::settings::Settings::default();
+    disabled.bindings.insert(
+        "toggle-workspace-tiling".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Disabled,
+            chord: None,
+        },
+    );
+    m.set_bindings(tiler_windows::settings::build_bindings(&disabled));
     let repeat = match SnapClassify::push(&mut m, VK_U, false, true, false).expect("repeat") {
         Classified::WorkspaceTiling(intent) => intent,
         other => panic!("expected workspace-tiling, got {other:?}"),
@@ -1517,7 +1530,7 @@ fn orientation_unmanaged_consumes_gate_off_passes() {
     // (the owner settles without acting); takeover off stays passthrough,
     // and a fresh chord with the shortcut gate off passes through.
     use tiler_windows::snapkey::VK_O;
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_orientation(&mut m, false, false, false).expect("unmanaged down");
     assert!(down.consumed && down.announce);
@@ -1525,11 +1538,11 @@ fn orientation_unmanaged_consumes_gate_off_passes() {
     assert!(repeat.consumed);
     let up = push_orientation(&mut m, true, true, false).expect("paired up");
     assert!(up.consumed);
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_orientation(&mut m, false, true, false).expect("logged");
     assert!(!down.consumed && !down.announce);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1552,7 +1565,7 @@ fn orientation_arms_start_menu_mask_and_survives_saturation() {
         MaskTrigger, QueuedMask, QueuedOrientationIntent, SnapQueue, VK_O,
     };
     // A consumed Win+O reserves the E8 mask at Win-up with trigger evidence.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1586,7 +1599,7 @@ fn orientation_arms_start_menu_mask_and_survives_saturation() {
     // Authentic saturation: the toggle still swallows and counts loss,
     // while an earlier consumed toggle's mask stays armed (mask reservation
     // makes room when full).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     push_snap(&mut m, VK_LWIN, false, true, false);
     assert_eq!(
@@ -1634,42 +1647,42 @@ fn orientation_held_rebind_disable_gate_repeat_but_keep_pair() {
     // mapping mid-hold swallows repeats without dispatching while the pair
     // still closes consumed; disabling the canonical mid-hold does the same;
     // fresh presses afterwards pass through.
-    use tiler_windows::snapkey::{ChordAction, ChordDisable, ChordRemap, VK_O};
     const VK_U: u32 = 0x55;
-    let remap = || {
-        vec![ChordRemap {
-            from_vk: VK_U,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: false,
-            action: ChordAction::Orientation,
-            to_vk: VK_O,
-        }]
-    };
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap());
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "toggle-orientation".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+U".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     match SnapClassify::push(&mut m, VK_U, false, true, false).expect("rebound down") {
         Classified::Orientation(intent) => assert!(intent.consumed && intent.announce),
         other => panic!("expected orientation, got {other:?}"),
     }
-    m.set_remap(Vec::new());
+    m.set_bindings(tiler_windows::snapkey::ChordBindings::default());
     let repeat = SnapClassify::push(&mut m, VK_U, false, true, false).expect("repeat");
     assert!(repeat.consumed() && !repeat.announce());
     let up = SnapClassify::push(&mut m, VK_U, true, true, false).expect("up");
     assert!(up.consumed());
     assert_eq!(SnapClassify::push(&mut m, VK_U, false, true, false), None);
     // Canonical disable mid-hold gates dispatch but keeps the pair.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_orientation(&mut m, false, true, false).expect("down");
     assert!(down.consumed && down.announce);
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_O,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    let mut disabled = tiler_windows::settings::Settings::default();
+    disabled.bindings.insert(
+        "toggle-orientation".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Disabled,
+            chord: None,
+        },
+    );
+    m.set_bindings(tiler_windows::settings::build_bindings(&disabled));
     let repeat = push_orientation(&mut m, false, true, false).expect("repeat");
     assert!(repeat.consumed && !repeat.announce);
     let up = push_orientation(&mut m, true, true, false).expect("up");
@@ -1685,7 +1698,7 @@ fn fullscreen_toggle_consumes_down_repeat_up_with_origin_pairing() {
     assert!(is_chord_vk(VK_F11));
     assert!(is_fullscreen_vk(VK_F11));
     assert_eq!(VK_F11, 0x7A);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(m.win_held());
     assert!(!m.key_is_down(VK_F11));
@@ -1721,7 +1734,7 @@ fn fullscreen_toggle_consumes_down_repeat_up_with_origin_pairing() {
 fn fullscreen_modifier_exactness_passes_untracked() {
     // Any Shift/Ctrl/Alt, missing Win, bare F11, and injected F11 never
     // classify and never arm the mask: there is no shifted fullscreen arm.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_fullscreen(&mut m, false, true, false), None);
@@ -1729,17 +1742,17 @@ fn fullscreen_modifier_exactness_passes_untracked() {
     push_snap(&mut m, VK_SHIFT, true, true, false);
     assert_eq!((m.fullscreen_counts.down, m.fullscreen_counts.up), (0, 0));
     for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         assert_eq!(push_fullscreen(&mut m, false, true, false), None);
         assert_eq!(push_fullscreen(&mut m, true, true, false), None);
         push_snap(&mut m, mod_vk, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_fullscreen(&mut m, false, true, false), None);
     assert_eq!(push_fullscreen(&mut m, false, true, true), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_fullscreen(&mut m, false, true, true), None);
     assert!(!win_up_mask_reserve(
@@ -1756,7 +1769,7 @@ fn fullscreen_unmanaged_consumes_gate_off_passes() {
     // Unmanaged foreground with the gate on still swallows at interception
     // (the owner settles without acting); takeover off stays passthrough,
     // and a fresh chord with the shortcut gate off passes through.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_fullscreen(&mut m, false, false, false).expect("unmanaged down");
     assert!(down.consumed && down.announce);
@@ -1764,11 +1777,11 @@ fn fullscreen_unmanaged_consumes_gate_off_passes() {
     assert!(repeat.consumed);
     let up = push_fullscreen(&mut m, true, true, false).expect("paired up");
     assert!(up.consumed);
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_fullscreen(&mut m, false, true, false).expect("logged");
     assert!(!down.consumed && !down.announce);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1789,7 +1802,7 @@ fn fullscreen_unmanaged_consumes_gate_off_passes() {
 fn fullscreen_arms_start_menu_mask() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedFullscreenIntent, SnapQueue};
     // A consumed Win+F11 reserves the E8 mask at Win-up with trigger evidence.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1831,7 +1844,7 @@ fn float_toggle_consumes_down_repeat_up_with_origin_pairing() {
     // origin.
     assert!(is_chord_vk(VK_G));
     assert_eq!(VK_G, 0x47);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(m.win_held());
     assert!(!m.key_is_down(VK_G));
@@ -1868,7 +1881,7 @@ fn float_modifier_exactness_passes_untracked() {
     // Shifted G routes to the sticky arm (never the float arm): the float
     // helper sees no float chord here. Ctrl/Alt, missing Win, bare G, and
     // injected G never classify and never arm the mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_float(&mut m, false, true, false), None);
@@ -1880,17 +1893,17 @@ fn float_modifier_exactness_passes_untracked() {
     assert_eq!(m.sticky_counts.down, 1);
     assert_eq!(m.sticky_counts.up, 1);
     for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         assert_eq!(push_float(&mut m, false, true, false), None);
         assert_eq!(push_float(&mut m, true, true, false), None);
         push_snap(&mut m, mod_vk, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_float(&mut m, false, true, false), None);
     assert_eq!(push_float(&mut m, false, true, true), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_float(&mut m, false, true, true), None);
     assert!(!win_up_mask_reserve(
@@ -1908,7 +1921,7 @@ fn float_unmanaged_consumes_gate_off_passes() {
     // Unmanaged foreground with the gate on still swallows at interception
     // (the owner settles without acting); takeover off stays passthrough,
     // and a fresh chord with the shortcut gate off passes through.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_float(&mut m, false, false, false).expect("unmanaged down");
     assert!(down.consumed && down.announce);
@@ -1916,11 +1929,11 @@ fn float_unmanaged_consumes_gate_off_passes() {
     assert!(repeat.consumed);
     let up = push_float(&mut m, true, true, false).expect("paired up");
     assert!(up.consumed);
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_float(&mut m, false, true, false).expect("logged");
     assert!(!down.consumed && !down.announce);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1941,7 +1954,7 @@ fn float_unmanaged_consumes_gate_off_passes() {
 fn float_arms_start_menu_mask() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedFloatIntent, SnapQueue, VK_G};
     // A consumed Win+G reserves the E8 mask at Win-up with trigger evidence.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -1981,7 +1994,7 @@ fn sticky_toggle_consumes_down_repeat_up_with_origin_pairing() {
     // held repeat is swallowed (no re-toggle), up closes the pair without
     // announce. Shift released before the key-up still pairs by origin.
     assert!(is_chord_vk(VK_G));
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert!(!m.key_is_down(VK_G));
@@ -2018,13 +2031,13 @@ fn sticky_modifier_exactness_and_mask() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedStickyIntent, SnapQueue, VK_G};
     // Unshifted G never arms sticky; Ctrl/Alt, missing Win, bare G, and
     // injected G never classify sticky and never arm the mask.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_sticky(&mut m, false, true, false), None);
     assert_eq!(push_sticky(&mut m, true, true, false), None);
     assert_eq!((m.sticky_counts.down, m.sticky_counts.up), (0, 0));
     for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, mod_vk, false, true, false);
         push_snap(&mut m, VK_SHIFT, false, true, false);
@@ -2033,11 +2046,11 @@ fn sticky_modifier_exactness_and_mask() {
         push_snap(&mut m, mod_vk, true, true, false);
         push_snap(&mut m, VK_SHIFT, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_sticky(&mut m, false, true, false), None);
     push_snap(&mut m, VK_SHIFT, true, true, false);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_sticky(&mut m, false, true, true), None);
@@ -2049,7 +2062,7 @@ fn sticky_modifier_exactness_and_mask() {
         std::time::Instant::now()
     ));
     // A consumed Win+Shift+G reserves the E8 mask with sticky evidence.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -2091,7 +2104,7 @@ fn sticky_unmanaged_consumes_gate_off_passes() {
     // Unmanaged foreground with the gate on still swallows at interception
     // (the owner settles without acting); a fresh chord with the shortcut
     // gate off passes through and never arms a hold.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let down = push_sticky(&mut m, false, false, false).expect("unmanaged down");
@@ -2100,7 +2113,7 @@ fn sticky_unmanaged_consumes_gate_off_passes() {
     assert!(repeat.consumed);
     let up = push_sticky(&mut m, true, true, false).expect("paired up");
     assert!(up.consumed);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     m.set_gate_active(false);
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
@@ -2115,7 +2128,7 @@ fn authentic_matrix_every_arm_consumes_unmanaged() {
     use tiler_windows::snapkey::{VK_G, VK_M};
     // Directional focus arms (except default Win+L): unmanaged still swallows.
     for vk in [VK_H, VK_J, VK_K, VK_LEFT, VK_DOWN, VK_UP, VK_RIGHT] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         let down = push_snap(&mut m, vk, false, false, false).expect("unmanaged focus down");
         assert!(
@@ -2127,7 +2140,7 @@ fn authentic_matrix_every_arm_consumes_unmanaged() {
     }
     // Directional move arms including Shift+L: unmanaged still swallows.
     for vk in [VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_DOWN, VK_UP, VK_RIGHT] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, VK_SHIFT, false, false, false);
         let down = push_snap(&mut m, vk, false, false, false).expect("unmanaged move down");
@@ -2137,12 +2150,12 @@ fn authentic_matrix_every_arm_consumes_unmanaged() {
     // Digits select/send unmanaged.
     for index in [0u8, 1, 5, 9] {
         let vk = VK_0 + u32::from(index);
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         let select = push_workspace(&mut m, vk, false, false, false).expect("select down");
         assert_eq!(select.op, WorkspaceOp::Select);
         assert!(select.consumed);
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, VK_SHIFT, false, false, false);
         let send = push_workspace(&mut m, vk, false, false, false).expect("send down");
@@ -2150,28 +2163,28 @@ fn authentic_matrix_every_arm_consumes_unmanaged() {
         assert!(send.consumed, "send {index} must swallow unmanaged");
     }
     // Toggles unmanaged: M/F11/G/Sticky all swallow.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(
         push_maximize(&mut m, false, false, false)
             .expect("m down")
             .consumed
     );
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(
         push_fullscreen(&mut m, false, false, false)
             .expect("f11 down")
             .consumed
     );
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(
         push_float(&mut m, false, false, false)
             .expect("g down")
             .consumed
     );
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, false, false);
     assert!(
@@ -2186,7 +2199,7 @@ fn authentic_matrix_every_arm_consumes_unmanaged() {
 fn authentic_hold_persists_across_foreground_gate_and_win_order() {
     // Consumed hold stays swallowed across foreground loss, gate closure,
     // extra modifiers, and both up orderings; op fixed at down.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -2232,7 +2245,7 @@ fn authentic_hold_persists_across_foreground_gate_and_win_order() {
         Some(true)
     );
     // Key-first ordering on a fresh hold.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     assert_eq!(
         classify_and_queue(&mut m, &mut q, VK_LWIN, false, None, false, tick, true),
@@ -2262,7 +2275,7 @@ fn authentic_hold_persists_across_foreground_gate_and_win_order() {
 #[test]
 fn authentic_takeover_off_hold_never_starts_dispatch() {
     // Hold began with takeover off: reenabling mid-hold must not start dispatch.
-    let mut m = SnapClassify::new(KeyboardConfig::disabled());
+    let mut m = machine(KeyboardConfig::disabled());
     win_down(&mut m, VK_LWIN);
     let down = push_snap(&mut m, VK_H, false, true, false).expect("off down");
     assert!(!down.consumed);
@@ -2281,13 +2294,13 @@ fn authentic_mask_plain_unowned_consumed_and_saturation() {
     use tiler_windows::snapkey::{MaskTrigger, VK_G};
     let tick = std::time::Instant::now();
     // Plain Win tap never masks.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert!(!win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
     // Unowned chords never arm the mask (Alt on a non-catalog key still
     // passes; Ctrl now owns the history arm, covered below).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_MENU, false, true, false);
@@ -2295,7 +2308,7 @@ fn authentic_mask_plain_unowned_consumed_and_saturation() {
     push_snap(&mut m, VK_MENU, true, true, false);
     assert!(!win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
     // Consumed hold arms exactly one mask per Win hold.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     assert_eq!(
         classify_and_queue(&mut m, &mut q, VK_LWIN, false, None, false, tick, true),
@@ -2327,7 +2340,7 @@ fn authentic_mask_plain_unowned_consumed_and_saturation() {
     stamp_mask_result(&mut m, &mut q, 2, false);
     assert_eq!((m.mask_ok, m.mask_failed), (1, 0));
     // Saturation: still swallows, drops evidence, mask makes room.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     push_snap(&mut m, VK_LWIN, false, true, false);
     while q.len() < INTENT_QUEUE_CAP {
@@ -2365,7 +2378,7 @@ fn gate_disabled_hold_never_starts_dispatch() {
     // Shortcut gate off at down: the hold starts passed and reenabling the
     // gate mid-hold must not steal it - repeats and the paired up stay
     // passed. A fresh chord after reenabling consumes normally.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     m.set_gate_active(false);
     win_down(&mut m, VK_LWIN);
     let down = push_snap(&mut m, VK_H, false, true, false).expect("gate-off down");
@@ -2388,7 +2401,7 @@ fn gate_off_pair_completes_consumed_hold() {
     // verdict (swallowed), the mask survives the transition, and a managed
     // origin with the gate off still passes fresh while the gate holds with
     // no origin still swallows.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -2435,7 +2448,7 @@ fn gate_off_pair_completes_consumed_hold() {
         "mask survives the gate transition"
     );
     // Fresh chords while the gate is off pass, even with a managed origin.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     assert_eq!(
         classify_and_queue(&mut m, &mut q, VK_LWIN, false, None, false, tick, true),
@@ -2457,7 +2470,7 @@ fn gate_off_pair_completes_consumed_hold() {
     );
     // ... while no origin with the gate on still swallows (inactive tiling
     // never clears the gate; the owner settles without acting).
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     assert_eq!(
         classify_and_queue(&mut m, &mut q, VK_LWIN, false, None, false, tick, true),
@@ -2477,7 +2490,7 @@ fn owned_hold_modifier_transition_matrix() {
     // unowned chords still pass through untracked. No timeout recovery: only
     // the matching up closes a hold.
     // Directional focus: Ctrl/Alt/Shift/Win-up transitions swallow silently.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_snap(&mut m, VK_H, false, true, false).expect("focus down");
     assert_eq!(down.op, SnapOp::Focus);
@@ -2504,7 +2517,7 @@ fn owned_hold_modifier_transition_matrix() {
     assert!(up.consumed);
     assert_eq!(push_snap(&mut m, VK_H, true, true, false), None);
     // Directional move: releasing Shift keeps the pinned move op swallowed.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let down = push_snap(&mut m, VK_H, false, true, false).expect("move down");
@@ -2518,7 +2531,7 @@ fn owned_hold_modifier_transition_matrix() {
     assert!(up.consumed);
     // Shift+L to Win+L (default gate): the move hold swallows its repeats
     // without dispatching once Shift leaves, and the up stays swallowed.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let down = push_snap(&mut m, VK_L, false, true, false).expect("shift+l down");
@@ -2534,12 +2547,12 @@ fn owned_hold_modifier_transition_matrix() {
     let up = push_snap(&mut m, VK_L, true, true, false).expect("paired up");
     assert!(up.consumed);
     // Default Win+L without Shift still passes through untracked entirely.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_snap(&mut m, VK_L, false, true, false), None);
     assert_eq!(push_snap(&mut m, VK_L, true, true, false), None);
     // Digit select: Shift mid-hold pins select, swallows silently.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     let down = push_workspace(&mut m, VK_0 + 1, false, true, false).expect("select down");
     assert_eq!(down.op, WorkspaceOp::Select);
@@ -2552,7 +2565,7 @@ fn owned_hold_modifier_transition_matrix() {
     assert_eq!(up.op, WorkspaceOp::Select);
     assert!(up.consumed);
     // Digit send: releasing Shift pins send, swallows silently.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let down = push_workspace(&mut m, VK_0 + 2, false, true, false).expect("send down");
@@ -2565,7 +2578,7 @@ fn owned_hold_modifier_transition_matrix() {
     assert_eq!(up.op, WorkspaceOp::Send);
     assert!(up.consumed);
     // Maximize: Shift/Ctrl/Win transitions all swallow, never re-dispatch.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(
         push_maximize(&mut m, false, true, false)
@@ -2589,7 +2602,7 @@ fn owned_hold_modifier_transition_matrix() {
             .consumed
     );
     // Fullscreen: same contract across Shift and Win transitions.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(
         push_fullscreen(&mut m, false, true, false)
@@ -2609,7 +2622,7 @@ fn owned_hold_modifier_transition_matrix() {
             .consumed
     );
     // Float: Shift mid-hold never flips into sticky; Win-up keeps swallowing.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(
         push_float(&mut m, false, true, false)
@@ -2630,7 +2643,7 @@ fn owned_hold_modifier_transition_matrix() {
     );
     assert_eq!((m.sticky_counts.down, m.sticky_counts.up), (0, 0));
     // Sticky: releasing Shift never flips into float.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert!(
@@ -2647,7 +2660,7 @@ fn owned_hold_modifier_transition_matrix() {
     // Fresh unowned chords still pass through untracked with no hold armed
     // (Alt on a non-catalog key). Ctrl owns the history arm: Win+Ctrl+H
     // classifies history-prev with its pair closing consumed.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_MENU, false, true, false);
     assert_eq!(SnapClassify::push(&mut m, VK_M, false, true, false), None);
@@ -2655,7 +2668,7 @@ fn owned_hold_modifier_transition_matrix() {
     push_snap(&mut m, VK_MENU, true, true, false);
     {
         use tiler_windows::snapkey::VK_CONTROL;
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         SnapClassify::push(&mut m, VK_CONTROL, false, true, false);
         match SnapClassify::push(&mut m, VK_H, false, true, false).expect("history down") {
@@ -2668,7 +2681,7 @@ fn owned_hold_modifier_transition_matrix() {
         }
         SnapClassify::push(&mut m, VK_CONTROL, true, true, false);
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     assert_eq!(push_snap(&mut m, VK_H, false, true, false), None);
 }
 
@@ -2680,7 +2693,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
     // hold, and a later naked Win tap never masks Start.
     let tick = std::time::Instant::now();
     for vk in [VK_H, VK_J, VK_K, VK_LEFT, VK_DOWN, VK_UP, VK_RIGHT] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         let mut q = SnapQueue::new();
         win_down(&mut m, VK_LWIN);
         assert!(
@@ -2704,7 +2717,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
     }
     for index in [1u32, 5, 9] {
         let vk = VK_0 + index;
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         let mut q = SnapQueue::new();
         win_down(&mut m, VK_LWIN);
         assert!(
@@ -2723,7 +2736,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
         win_down(&mut m, VK_LWIN);
         assert!(!win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert!(
@@ -2741,7 +2754,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
     );
     win_down(&mut m, VK_LWIN);
     assert!(!win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert!(
@@ -2759,7 +2772,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
     );
     win_down(&mut m, VK_LWIN);
     assert!(!win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert!(
@@ -2773,7 +2786,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
     assert!(push_float(&mut m, true, true, false).expect("up").consumed);
     win_down(&mut m, VK_LWIN);
     assert!(!win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
@@ -2792,7 +2805,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
     assert!(is_chord_vk(VK_M) && is_chord_vk(VK_G));
     // Key-first order still masks exactly once: key-up while Win is held,
     // then Win-up fires.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert!(
@@ -2806,7 +2819,7 @@ fn bare_repeat_after_win_up_never_rearms_mask() {
             .consumed
     );
     assert!(win_up_mask_reserve(&mut m, &mut q, VK_LWIN, true, tick));
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     assert!(
@@ -2976,7 +2989,7 @@ fn relative_follow_direct_chords_route_all_eight_keys() {
         (VK_DOWN, 1),
         (VK_RIGHT, 1),
     ] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         ctrl_shift_down(&mut m);
         let down = push_send(&mut m, vk, false, true, false).expect("relative down");
@@ -2990,7 +3003,7 @@ fn relative_follow_direct_chords_route_all_eight_keys() {
         assert!(!m.key_is_down(vk));
     }
     // Tab with Ctrl+Shift is not a send arm.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     ctrl_shift_down(&mut m);
     assert_eq!(
@@ -3003,7 +3016,7 @@ fn relative_follow_direct_chords_route_all_eight_keys() {
 fn relative_send_repeat_gates_on_live_modifiers() {
     // Shift released mid-hold: the repeat stays swallowed without dispatch,
     // and the paired up still closes consumed.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     ctrl_shift_down(&mut m);
     let down = push_send(&mut m, VK_J, false, true, false).expect("down");
@@ -3021,7 +3034,7 @@ fn numbered_send_direct_chord_follows_and_stay_needs_its_action() {
     // without their explicit rebind action.
     for index in [0u8, 1, 5, 9] {
         let vk = VK_0 + u32::from(index);
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, VK_SHIFT, false, true, false);
         let send = push_workspace(&mut m, vk, false, true, false).expect("send down");
@@ -3036,10 +3049,7 @@ fn numbered_stay_rebind_routes_stay_with_shift_arm() {
     // stay-workspace-2 rebound to Win+Shift+F6 routes stay (follow=false);
     // the direct Win+Shift+2 chord still follows (stay rows carry no default
     // to suppress).
-    use tiler_windows::settings::{
-        BindingSetting, BindingState, Settings, build_disabled, build_remap, validate_settings,
-    };
-    use tiler_windows::snapkey::ChordAction;
+    use tiler_windows::settings::{BindingSetting, BindingState, Settings, validate_settings};
     let mut settings = Settings::default();
     settings.bindings.insert(
         "stay-workspace-2".to_owned(),
@@ -3049,12 +3059,8 @@ fn numbered_stay_rebind_routes_stay_with_shift_arm() {
         },
     );
     validate_settings(&settings).expect("stay rebind validates");
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap[0].action, ChordAction::WorkspaceStayDigit);
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap);
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let stay = push_workspace(&mut m, 0x75, false, true, false).expect("stay down");
@@ -3064,9 +3070,8 @@ fn numbered_stay_rebind_routes_stay_with_shift_arm() {
     let up = push_workspace(&mut m, 0x75, true, true, false).expect("stay up");
     assert!(!up.follow && up.consumed);
     // Direct chord unaffected: still follow.
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&settings));
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let direct = push_workspace(&mut m, VK_0 + 2, false, true, false).expect("direct");
@@ -3091,10 +3096,7 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
     // Backlog journey example: stay-workspace-2 rebound to Win+Ctrl+Shift+F6
     // routes stay (follow=false) with the pinned Ctrl arm; the plain
     // Win+Shift stay rebind capability is untouched (see the previous test).
-    use tiler_windows::settings::{
-        BindingSetting, BindingState, Settings, build_disabled, build_remap, validate_settings,
-    };
-    use tiler_windows::snapkey::ChordAction;
+    use tiler_windows::settings::{BindingSetting, BindingState, Settings, validate_settings};
     let mut settings = Settings::default();
     settings.bindings.insert(
         "stay-workspace-2".to_owned(),
@@ -3104,29 +3106,8 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
         },
     );
     validate_settings(&settings).expect("ctrl+shift stay rebind validates");
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(
-        (
-            remap[0].from_vk,
-            remap[0].from_shift,
-            remap[0].from_ctrl,
-            remap[0].from_alt,
-            remap[0].action,
-            remap[0].to_vk,
-        ),
-        (
-            0x75,
-            true,
-            true,
-            false,
-            ChordAction::WorkspaceStayDigit,
-            VK_0 + 2
-        )
-    );
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap);
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     ctrl_shift_down(&mut m);
     let stay = push_workspace(&mut m, 0x75, false, true, false).expect("stay down");
@@ -3147,16 +3128,14 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
     assert!(up.consumed && !up.announce);
     // Wrong modifiers pass through untracked with their pairs: Win+Shift+F6
     // without Ctrl is not the rebound chord, and Alt never arms stay.
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&settings));
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     assert_eq!(push_workspace(&mut m, 0x75, false, true, false), None);
     assert_eq!(push_workspace(&mut m, 0x75, true, true, false), None);
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&settings));
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     push_snap(&mut m, VK_CONTROL, false, true, false);
@@ -3165,9 +3144,8 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
     assert_eq!(push_workspace(&mut m, 0x75, true, true, false), None);
     // Rebind-away pins remain: the direct Win+Shift+2 chord still follows
     // (stay rows carry no default to suppress).
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&settings));
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     let direct = push_workspace(&mut m, VK_0 + 2, false, true, false).expect("direct");
@@ -3181,16 +3159,15 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
             chord: None,
         },
     );
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&settings));
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     ctrl_shift_down(&mut m);
     assert_eq!(push_workspace(&mut m, 0x75, false, true, false), None);
     assert_eq!(push_workspace(&mut m, 0x75, true, true, false), None);
     // A consumed Ctrl+Shift stay arms the Start-menu mask at Win-up.
     use tiler_windows::snapkey::MaskTrigger;
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -3205,8 +3182,9 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
         classify_and_queue(&mut m, &mut q, VK_CONTROL, false, None, false, tick, true),
         None
     );
-    m.set_remap(build_remap(&settings_default_with_ctrl_shift_stay()));
-    m.set_disabled(build_disabled(&settings_default_with_ctrl_shift_stay()));
+    m.set_bindings(tiler_windows::settings::build_bindings(
+        &settings_default_with_ctrl_shift_stay(),
+    ));
     assert_eq!(
         classify_and_queue(
             &mut m,
@@ -3246,10 +3224,7 @@ fn numbered_stay_ctrl_shift_arm_routes_stay() {
 fn relative_follow_rebind_away_passes_old_default_through() {
     // send-prev-h rebound to Win+Ctrl+Shift+F6: the new chord follows prev,
     // the rebound-away Win+Ctrl+Shift+H passes through with its pair.
-    use tiler_windows::settings::{
-        BindingSetting, BindingState, Settings, build_disabled, build_remap, validate_settings,
-    };
-    use tiler_windows::snapkey::ChordAction;
+    use tiler_windows::settings::{BindingSetting, BindingState, Settings, validate_settings};
     let mut settings = Settings::default();
     settings.bindings.insert(
         "send-prev-h".to_owned(),
@@ -3259,21 +3234,16 @@ fn relative_follow_rebind_away_passes_old_default_through() {
         },
     );
     validate_settings(&settings).expect("relative rebind validates");
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap[0].action, ChordAction::WorkspaceSendPrev);
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap);
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     ctrl_shift_down(&mut m);
     let rebound = push_send(&mut m, 0x75, false, true, false).expect("rebound");
     assert_eq!((rebound.delta, rebound.follow), (-1, true));
     assert!(rebound.consumed && rebound.announce);
     // Rebound-away canonical passes through on a fresh machine.
-    let mut plain = SnapClassify::new(takeover());
-    plain.set_remap(build_remap(&settings));
-    plain.set_disabled(build_disabled(&settings));
+    let mut plain = machine(takeover());
+    plain.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut plain, VK_LWIN);
     ctrl_shift_down(&mut plain);
     assert_eq!(
@@ -3290,10 +3260,7 @@ fn relative_follow_rebind_away_passes_old_default_through() {
 fn relative_stay_rebind_routes_stay_without_touching_follow() {
     // send-stay-next-j rebound to Win+Ctrl+Shift+F6 routes stay-next; the
     // direct Win+Ctrl+Shift+J follow still fires on a live machine.
-    use tiler_windows::settings::{
-        BindingSetting, BindingState, Settings, build_disabled, build_remap, validate_settings,
-    };
-    use tiler_windows::snapkey::ChordAction;
+    use tiler_windows::settings::{BindingSetting, BindingState, Settings, validate_settings};
     let mut settings = Settings::default();
     settings.bindings.insert(
         "send-stay-next-j".to_owned(),
@@ -3303,12 +3270,8 @@ fn relative_stay_rebind_routes_stay_without_touching_follow() {
         },
     );
     validate_settings(&settings).expect("stay rebind validates");
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap[0].action, ChordAction::WorkspaceSendStayNext);
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap);
-    m.set_disabled(build_disabled(&settings));
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     ctrl_shift_down(&mut m);
     let stay = push_send(&mut m, 0x75, false, true, false).expect("stay");
@@ -3333,7 +3296,7 @@ fn relative_send_queue_carries_delta_follow_and_masks() {
     // The queued record pins delta/follow/origin for the owner; a consumed
     // relative send arms the Start-menu mask at Win-up like digits.
     use tiler_windows::snapkey::{MaskTrigger, QueuedWorkspaceSendIntent};
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -3435,7 +3398,7 @@ fn resize_exact_modifiers_mode_and_aliases() {
     for (letter, arrow, direction) in cases {
         for vk in [*letter, *arrow] {
             // Outwards: Win+Alt+key.
-            let mut m = SnapClassify::new(takeover());
+            let mut m = machine(takeover());
             win_down(&mut m, VK_LWIN);
             alt_down(&mut m);
             let down = push_resize(&mut m, vk, false, true, false).expect("out down");
@@ -3449,7 +3412,7 @@ fn resize_exact_modifiers_mode_and_aliases() {
                 (ResizeMode::Outwards, SnapEdge::Up, true)
             );
             // Inwards: Win+Shift+Alt+key.
-            let mut m = SnapClassify::new(takeover());
+            let mut m = machine(takeover());
             win_down(&mut m, VK_LWIN);
             push_snap(&mut m, VK_SHIFT, false, true, false);
             alt_down(&mut m);
@@ -3474,7 +3437,7 @@ fn resize_exact_modifiers_mode_and_aliases() {
 #[test]
 fn resize_repeat_pins_mode_modifiers_and_action() {
     use tiler_windows::snapkey::ResizeMode;
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     alt_down(&mut m);
     let down = push_resize(&mut m, VK_H, false, true, false).expect("down");
@@ -3516,7 +3479,7 @@ fn resize_repeat_pins_mode_modifiers_and_action() {
 fn resize_unknown_modifiers_pass_untracked() {
     // Win+Ctrl+Alt+H dispatches the output follow arm, leaving resize
     // counts untouched.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_CONTROL, false, true, false);
     alt_down(&mut m);
@@ -3533,10 +3496,10 @@ fn resize_unknown_modifiers_pass_untracked() {
         (1, 1)
     );
     // Bare Alt+H without Win passes; injected resize never classifies.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     push_snap(&mut m, VK_MENU, false, true, false);
     assert_eq!(SnapClassify::push(&mut m, VK_H, false, true, false), None);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     alt_down(&mut m);
     assert_eq!(push_resize(&mut m, VK_H, false, true, true), None);
@@ -3554,19 +3517,16 @@ fn resize_unknown_modifiers_pass_untracked() {
 // pair; fresh presses afterwards pass through.
 #[test]
 fn resize_held_rebind_disable_gate_repeat_but_keep_pair() {
-    use tiler_windows::snapkey::{ChordAction, ChordDisable, ChordRemap};
-    let remap = || {
-        vec![ChordRemap {
-            from_vk: 0x55,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: true,
-            action: ChordAction::ResizeOut,
-            to_vk: VK_H,
-        }]
-    };
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap());
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "resize-out-left".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+Alt+U".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     alt_down(&mut m);
     match SnapClassify::push(&mut m, 0x55, false, true, false).expect("rebound down") {
@@ -3576,7 +3536,7 @@ fn resize_held_rebind_disable_gate_repeat_but_keep_pair() {
         }
         other => panic!("expected resize, got {other:?}"),
     }
-    m.set_remap(Vec::new());
+    m.set_bindings(tiler_windows::snapkey::ChordBindings::default());
     match SnapClassify::push(&mut m, 0x55, false, true, false).expect("repeat") {
         Classified::Resize(intent) => assert!(intent.consumed && !intent.announce),
         other => panic!("expected swallowed repeat, got {other:?}"),
@@ -3587,16 +3547,19 @@ fn resize_held_rebind_disable_gate_repeat_but_keep_pair() {
     }
     assert_eq!(SnapClassify::push(&mut m, 0x55, false, true, false), None);
     // Canonical disable mid-hold gates dispatch but keeps the pair.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     alt_down(&mut m);
     push_resize(&mut m, VK_H, false, true, false).expect("down");
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: false,
-        alt: true,
-    }]);
+    let mut disabled = tiler_windows::settings::Settings::default();
+    disabled.bindings.insert(
+        "resize-out-left".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Disabled,
+            chord: None,
+        },
+    );
+    m.set_bindings(tiler_windows::settings::build_bindings(&disabled));
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("repeat") {
         Classified::Resize(intent) => assert!(intent.consumed && !intent.announce),
         other => panic!("expected swallowed repeat, got {other:?}"),
@@ -3612,7 +3575,7 @@ fn resize_held_rebind_disable_gate_repeat_but_keep_pair() {
 #[test]
 fn resize_queue_carries_mode_and_masks_with_saturation() {
     use tiler_windows::snapkey::{MaskTrigger, QueuedResizeIntent, ResizeMode};
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -3660,7 +3623,7 @@ fn resize_queue_carries_mode_and_masks_with_saturation() {
         other => panic!("expected mask, got {other:?}"),
     }
     // Saturation: an owned resize still swallows and counts the loss.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     win_down(&mut m, VK_LWIN);
     alt_down(&mut m);
@@ -3727,7 +3690,7 @@ fn launch_browser_consumes_down_repeat_up() {
     assert!(is_chord_vk(VK_B));
     assert!(is_launch_browser_vk(VK_B));
     assert_eq!(VK_B, 0x42);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     assert!(!m.key_is_down(VK_B));
     let down = push_launch(&mut m, VK_B, false, true, false).expect("browser down");
@@ -3761,7 +3724,7 @@ fn launch_terminal_consumes_down_with_kind() {
     assert!(is_chord_vk(VK_T));
     assert!(is_launch_terminal_vk(VK_T));
     assert_eq!(VK_T, 0x54);
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -3796,24 +3759,24 @@ fn launch_modifier_exactness_passes_untracked() {
     // classify and never arm the mask: there is no shifted launcher arm.
     use tiler_windows::snapkey::{SnapQueue, VK_B, VK_T};
     for vk in [VK_B, VK_T] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         push_snap(&mut m, VK_SHIFT, false, true, false);
         assert_eq!(push_launch(&mut m, vk, false, true, false), None);
         assert_eq!(push_launch(&mut m, vk, true, true, false), None);
         push_snap(&mut m, VK_SHIFT, true, true, false);
         for mod_vk in [VK_CONTROL, VK_MENU, VK_LMENU] {
-            let mut m = SnapClassify::new(takeover());
+            let mut m = machine(takeover());
             win_down(&mut m, VK_LWIN);
             push_snap(&mut m, mod_vk, false, true, false);
             assert_eq!(push_launch(&mut m, vk, false, true, false), None);
             assert_eq!(push_launch(&mut m, vk, true, true, false), None);
             push_snap(&mut m, mod_vk, true, true, false);
         }
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         assert_eq!(push_launch(&mut m, vk, false, true, false), None);
         assert_eq!(push_launch(&mut m, vk, false, true, true), None);
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         win_down(&mut m, VK_LWIN);
         assert_eq!(push_launch(&mut m, vk, false, true, true), None);
         assert!(!win_up_mask_reserve(
@@ -3835,7 +3798,7 @@ fn launch_arms_start_menu_mask() {
         (VK_B, MaskTrigger::LaunchBrowser),
         (VK_T, MaskTrigger::LaunchTerminal),
     ] {
-        let mut m = SnapClassify::new(takeover());
+        let mut m = machine(takeover());
         let mut q = SnapQueue::new();
         let tick = std::time::Instant::now();
         assert_eq!(
@@ -3874,20 +3837,19 @@ fn launch_rebind_and_disable_flow() {
     // Rebound launcher (Win+U -> browser/B) dispatches through the rebound
     // table; disabling the canonical Win+B suppresses fresh downs while the
     // rebound still routes (rebound wins over suppression).
-    use tiler_windows::snapkey::{
-        ChordAction, ChordDisable, ChordRemap, LaunchKind, VK_B, is_launch_browser_vk,
-    };
+    use tiler_windows::snapkey::{LaunchKind, VK_B, is_launch_browser_vk};
     const VK_U: u32 = 0x55;
     assert!(is_launch_browser_vk(VK_B));
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: ChordAction::LaunchBrowser,
-        to_vk: VK_B,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "launch-browser".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+U".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     match SnapClassify::push(&mut m, VK_U, false, true, false).expect("rebound down") {
         Classified::Launch(intent) => {
@@ -3897,13 +3859,16 @@ fn launch_rebind_and_disable_flow() {
         other => panic!("expected launch, got {other:?}"),
     }
     // Disabled canonical passes fresh downs through; the rebound still routes.
-    let mut m = SnapClassify::new(takeover());
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_B,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    let mut disabled = tiler_windows::settings::Settings::default();
+    disabled.bindings.insert(
+        "launch-browser".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Disabled,
+            chord: None,
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&disabled));
     win_down(&mut m, VK_LWIN);
     assert_eq!(push_launch(&mut m, VK_B, false, true, false), None);
     assert_eq!(push_launch(&mut m, VK_B, true, true, false), None);
@@ -3958,7 +3923,7 @@ fn output_follow_direct_chords_route_all_eight_keys() {
     ];
     for (letter, arrow, direction) in cases {
         for vk in [*letter, *arrow] {
-            let mut m = SnapClassify::new(takeover());
+            let mut m = machine(takeover());
             win_down(&mut m, VK_LWIN);
             ctrl_alt_down(&mut m);
             let down = push_output(&mut m, vk, false, true, false).expect("down");
@@ -3980,7 +3945,7 @@ fn output_follow_direct_chords_route_all_eight_keys() {
 fn output_shifted_direct_chord_refuses_without_pin() {
     // Win+Ctrl+Alt+Shift+H refuses with no pin (only an explicit stay rebind
     // routes shifted chords), so the paired key-up passes through as well.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     ctrl_alt_down(&mut m);
@@ -3993,7 +3958,7 @@ fn output_modifier_arms_do_not_cross() {
     // Each modifier combination on one catalog key dispatches exactly its own
     // arm: directional, history, resize, relative send and output send never
     // leak into each other.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("focus") {
         Classified::Snap(intent) => assert_eq!(intent.op, SnapOp::Focus),
@@ -4007,21 +3972,21 @@ fn output_modifier_arms_do_not_cross() {
         other => panic!("expected pinned focus repeat, got {other:?}"),
     }
     // Fresh arms, one modifier shape each.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_CONTROL, false, true, false);
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("history") {
         Classified::WorkspaceHistory(_) => {}
         other => panic!("expected history, got {other:?}"),
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     alt_down(&mut m);
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("resize") {
         Classified::Resize(_) => {}
         other => panic!("expected resize, got {other:?}"),
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     push_snap(&mut m, VK_CONTROL, false, true, false);
@@ -4029,7 +3994,7 @@ fn output_modifier_arms_do_not_cross() {
         Classified::WorkspaceSend(intent) => assert!(intent.follow),
         other => panic!("expected relative send, got {other:?}"),
     }
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     ctrl_alt_down(&mut m);
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("output") {
@@ -4045,17 +4010,17 @@ fn output_modifier_arms_do_not_cross() {
 fn output_stay_rebind_routes_unshifted_and_shifted() {
     // A stay row rebound without Shift (Win+Ctrl+Alt+F6) dispatches stay;
     // a stay row rebound with Shift pins Shift for repeat gating.
-    use tiler_windows::snapkey::{ChordAction, ChordRemap};
     const VK_F6: u32 = 0x75;
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_F6,
-        from_shift: false,
-        from_ctrl: true,
-        from_alt: true,
-        action: ChordAction::WorkspaceOutputStay,
-        to_vk: VK_L,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "send-output-right-stay".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+F6".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     ctrl_alt_down(&mut m);
     let down = push_output(&mut m, VK_F6, false, true, false).expect("stay down");
@@ -4065,15 +4030,16 @@ fn output_stay_rebind_routes_unshifted_and_shifted() {
     let up = push_output(&mut m, VK_F6, true, true, false).expect("stay up");
     assert!(!up.follow && up.consumed);
     // Shifted stay rebind dispatches stay and gates repeats on Shift.
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_F6,
-        from_shift: true,
-        from_ctrl: true,
-        from_alt: true,
-        action: ChordAction::WorkspaceOutputStay,
-        to_vk: VK_L,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "send-output-right-stay".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+Shift+F6".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     push_snap(&mut m, VK_SHIFT, false, true, false);
     ctrl_alt_down(&mut m);
@@ -4092,8 +4058,7 @@ fn output_repeat_rides_pinned_arm_and_suppression() {
     // Held repeats dispatch while the live Win+Ctrl+Alt combination still
     // matches the pinned arm; a mid-hold modifier flip or suppression
     // swallows without dispatching while the pair still closes consumed.
-    use tiler_windows::snapkey::ChordDisable;
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     ctrl_alt_down(&mut m);
     let down = push_output(&mut m, VK_H, false, true, false).expect("down");
@@ -4109,13 +4074,8 @@ fn output_repeat_rides_pinned_arm_and_suppression() {
     alt_down(&mut m);
     let repeat = push_output(&mut m, VK_H, false, true, false).expect("repeat");
     assert!(repeat.consumed && repeat.announce);
-    // Mid-hold suppression gates dispatch but keeps the pair.
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: true,
-        alt: true,
-    }]);
+    // Mid-hold route removal gates dispatch but keeps the pair.
+    m.set_bindings(tiler_windows::snapkey::ChordBindings::default());
     let repeat = push_output(&mut m, VK_H, false, true, false).expect("repeat");
     assert!(repeat.consumed && !repeat.announce);
     let up = push_output(&mut m, VK_H, true, true, false).expect("up");
@@ -4131,7 +4091,7 @@ fn output_queue_carries_origin_and_mask_trigger() {
     use tiler_windows::snapkey::{
         MaskTrigger, QueuedWorkspaceOutputIntent, SnapQueue, win_up_mask_reserve,
     };
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -4231,7 +4191,7 @@ fn shift_ctrl_alt_down(m: &mut SnapClassify) {
 fn migrate_direct_full_modifier_chord_refuses_without_rebind() {
     // Win+Ctrl+Alt+Shift+H passes through untracked with no pin (migration
     // is rebind-only), so the paired key-up passes through as well.
-    let mut m = SnapClassify::new(takeover());
+    let mut m = machine(takeover());
     win_down(&mut m, VK_LWIN);
     shift_ctrl_alt_down(&mut m);
     assert_eq!(SnapClassify::push(&mut m, VK_H, false, true, false), None);
@@ -4244,27 +4204,34 @@ fn migrate_rebind_routes_all_four_directions() {
     // Four rebound chords (one per direction, distinct physical keys) route
     // into their canonical letter slots with the exact direction; partial
     // modifiers never route.
-    use tiler_windows::snapkey::{ChordAction, ChordRemap};
     const VK_F6: u32 = 0x75;
     const VK_F7: u32 = 0x76;
     const VK_F8: u32 = 0x77;
     const VK_F9: u32 = 0x78;
-    let cases: &[(u32, u32, Direction)] = &[
-        (VK_F6, VK_H, Direction::Left),
-        (VK_F7, VK_L, Direction::Right),
-        (VK_F8, VK_K, Direction::Up),
-        (VK_F9, VK_J, Direction::Down),
+    let mut settings = tiler_windows::settings::Settings::default();
+    for (id, chord) in [
+        ("migrate-workspace-left", "Win+Ctrl+Alt+Shift+F6"),
+        ("migrate-workspace-right", "Win+Ctrl+Alt+Shift+F7"),
+        ("migrate-workspace-up", "Win+Ctrl+Alt+Shift+F8"),
+        ("migrate-workspace-down", "Win+Ctrl+Alt+Shift+F9"),
+    ] {
+        settings.bindings.insert(
+            id.to_owned(),
+            tiler_windows::settings::BindingSetting {
+                state: tiler_windows::settings::BindingState::Rebind,
+                chord: Some(chord.to_owned()),
+            },
+        );
+    }
+    let cases: &[(u32, Direction)] = &[
+        (VK_F6, Direction::Left),
+        (VK_F7, Direction::Right),
+        (VK_F8, Direction::Up),
+        (VK_F9, Direction::Down),
     ];
-    for (physical, canon, direction) in cases {
-        let mut m = SnapClassify::new(takeover());
-        m.set_remap(vec![ChordRemap {
-            from_vk: *physical,
-            from_shift: true,
-            from_ctrl: true,
-            from_alt: true,
-            action: ChordAction::WorkspaceMigrate,
-            to_vk: *canon,
-        }]);
+    for (physical, direction) in cases {
+        let mut m = machine(takeover());
+        m.set_bindings(tiler_windows::settings::build_bindings(&settings));
         win_down(&mut m, VK_LWIN);
         shift_ctrl_alt_down(&mut m);
         let down = push_migrate(&mut m, *physical, false, true, false).expect("down");
@@ -4288,32 +4255,25 @@ fn migrate_rebind_routes_all_four_directions() {
 fn migrate_partial_modifiers_never_route_even_rebound() {
     // A rebound expecting the full Win+Ctrl+Alt+Shift arm never fires on a
     // partial chord: the physical routes as itself and passes untracked.
-    use tiler_windows::snapkey::{ChordAction, ChordRemap};
     const VK_F6: u32 = 0x75;
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_F6,
-        from_shift: true,
-        from_ctrl: true,
-        from_alt: true,
-        action: ChordAction::WorkspaceMigrate,
-        to_vk: VK_H,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "migrate-workspace-left".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+Shift+F6".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     // Missing Shift: F6 is no catalog key, so nothing classifies.
     push_snap(&mut m, VK_CONTROL, false, true, false);
     alt_down(&mut m);
     assert_eq!(SnapClassify::push(&mut m, VK_F6, false, true, false), None);
     // Missing Win entirely: passes untracked too.
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_F6,
-        from_shift: true,
-        from_ctrl: true,
-        from_alt: true,
-        action: ChordAction::WorkspaceMigrate,
-        to_vk: VK_H,
-    }]);
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     push_snap(&mut m, VK_SHIFT, false, true, false);
     push_snap(&mut m, VK_CONTROL, false, true, false);
     alt_down(&mut m);
@@ -4324,39 +4284,27 @@ fn migrate_partial_modifiers_never_route_even_rebound() {
 fn migrate_repeat_swallowed_and_suppression_keeps_pair() {
     // Mid-hold suppression gates dispatch (already swallowed) but keeps the
     // consumed pair; fresh presses afterwards pass through.
-    use tiler_windows::snapkey::{ChordAction, ChordDisable, ChordRemap};
     const VK_F6: u32 = 0x75;
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_F6,
-        from_shift: true,
-        from_ctrl: true,
-        from_alt: true,
-        action: ChordAction::WorkspaceMigrate,
-        to_vk: VK_H,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "migrate-workspace-left".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+Shift+F6".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_down(&mut m, VK_LWIN);
     shift_ctrl_alt_down(&mut m);
     let down = push_migrate(&mut m, VK_F6, false, true, false).expect("down");
     assert!(down.consumed && down.announce);
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_F6,
-        shift: true,
-        ctrl: true,
-        alt: true,
-    }]);
+    m.set_bindings(tiler_windows::snapkey::ChordBindings::default());
     let repeat = push_migrate(&mut m, VK_F6, false, true, false).expect("repeat");
     assert!(repeat.consumed && !repeat.announce);
     let up = push_migrate(&mut m, VK_F6, true, true, false).expect("up");
     assert!(up.consumed);
-    // The rebound table wins over suppression for fresh downs, so the next
-    // press still routes; removing the rebind lets the suppression pass the
-    // physical through.
-    let down = push_migrate(&mut m, VK_F6, false, true, false).expect("down");
-    assert!(down.consumed && down.announce);
-    let up = push_migrate(&mut m, VK_F6, true, true, false).expect("up");
-    assert!(up.consumed);
-    m.set_remap(Vec::new());
+    // Fresh presses afterwards pass through with no route compiled.
     assert_eq!(SnapClassify::push(&mut m, VK_F6, false, true, false), None);
 }
 
@@ -4365,19 +4313,19 @@ fn migrate_queue_carries_direction_and_mask_trigger() {
     // Queue/mask routing: migration classifies and queues with announce, and
     // a consumed chord arms the Start-menu mask with the migrate trigger.
     use tiler_windows::snapkey::{
-        ChordAction, ChordRemap, MaskTrigger, QueuedWorkspaceMigrateIntent, SnapQueue,
-        win_up_mask_reserve,
+        MaskTrigger, QueuedWorkspaceMigrateIntent, SnapQueue, win_up_mask_reserve,
     };
     const VK_F6: u32 = 0x75;
-    let mut m = SnapClassify::new(takeover());
-    m.set_remap(vec![ChordRemap {
-        from_vk: VK_F6,
-        from_shift: true,
-        from_ctrl: true,
-        from_alt: true,
-        action: ChordAction::WorkspaceMigrate,
-        to_vk: VK_H,
-    }]);
+    let mut settings = tiler_windows::settings::Settings::default();
+    settings.bindings.insert(
+        "migrate-workspace-left".to_owned(),
+        tiler_windows::settings::BindingSetting {
+            state: tiler_windows::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+Shift+F6".to_owned()),
+        },
+    );
+    let mut m = machine(takeover());
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(

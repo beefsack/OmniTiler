@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
-use super::chords::{
-    index_direction, migrate_direction, output_repeat_live, relative_send_repeat_live,
-};
+use super::chords::{index_direction, migrate_direction};
 use super::intents::GArm;
 use super::*;
 
@@ -21,28 +19,14 @@ impl SnapClassify {
     /// dispatching until its matching up.
     pub(super) fn push_relative_send(
         &mut self,
-        vk: u32,
-        action: ChordAction,
+        hold_slot: u32,
+        delta: i32,
+        follow: bool,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
-        let idx = relative_send_index(vk)?;
-        let follow = matches!(
-            action,
-            ChordAction::WorkspaceSendPrev | ChordAction::WorkspaceSendNext
-        );
-        let delta = relative_send_delta(vk)?;
-        // Defensive: the action's prev/next must agree with the canonical
-        // key's direction; a mismatched rebind (prev action onto a next key)
-        // refuses instead of sending the wrong way.
-        let action_prev = matches!(
-            action,
-            ChordAction::WorkspaceSendPrev | ChordAction::WorkspaceSendStayPrev
-        );
-        if (delta < 0) != action_prev {
-            return None;
-        }
+        let idx = relative_send_index(hold_slot)?;
         let intent = |edge: SnapEdge, consumed: bool, announce: bool| {
             Classified::WorkspaceSend(WorkspaceSendIntent {
                 delta,
@@ -82,15 +66,7 @@ impl SnapClassify {
             });
             let _ = pinned;
             if self.send_origin[idx] {
-                let live = self.enabled
-                    && self.gate_active
-                    && route_live
-                    && relative_send_repeat_live(
-                        self.ctrl,
-                        self.shift,
-                        self.alt,
-                        self.win_l || self.win_r,
-                    );
+                let live = self.enabled && self.gate_active && route_live;
                 if self.win_l || self.win_r {
                     self.mask_pending = true;
                     self.mask_trigger = Some(MaskTrigger::WorkspaceSend {
@@ -115,9 +91,6 @@ impl SnapClassify {
                 consumed: false,
                 announce: false,
             }));
-        }
-        if !self.ctrl || !self.shift || self.alt || !(self.win_l || self.win_r) {
-            return None;
         }
         self.send_down[idx] = true;
         let origin = self.enabled && self.gate_active && route_live;
@@ -149,19 +122,14 @@ impl SnapClassify {
     /// dispatching until its matching up.
     pub(super) fn push_output(
         &mut self,
-        vk: u32,
-        action: ChordAction,
+        hold_slot: u32,
+        follow: bool,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
-        let idx = catalog_index(vk)?;
+        let idx = catalog_index(hold_slot)?;
         let direction = index_direction(idx);
-        let follow = action == ChordAction::WorkspaceOutputFollow;
-        let stay = action == ChordAction::WorkspaceOutputStay;
-        if !follow && !stay {
-            return None;
-        }
         let intent = |edge: SnapEdge, consumed: bool, announce: bool| {
             Classified::WorkspaceOutput(WorkspaceOutputIntent {
                 direction,
@@ -180,7 +148,6 @@ impl SnapClassify {
             let origin = self.output_origin[idx];
             self.output_origin[idx] = false;
             self.output_follow[idx] = true;
-            self.output_shift[idx] = false;
             self.output_counts[idx].up += 1;
             if origin {
                 self.output_counts[idx].consumed += 1;
@@ -192,18 +159,8 @@ impl SnapClassify {
         if self.output_down[idx] {
             self.output_counts[idx].repeat += 1;
             let pinned_follow = self.output_follow[idx];
-            let pinned_shift = self.output_shift[idx];
             if self.output_origin[idx] {
-                let live = self.enabled
-                    && self.gate_active
-                    && route_live
-                    && output_repeat_live(
-                        self.ctrl,
-                        self.shift,
-                        self.alt,
-                        self.win_l || self.win_r,
-                        pinned_shift,
-                    );
+                let live = self.enabled && self.gate_active && route_live;
                 if self.win_l || self.win_r {
                     self.mask_pending = true;
                     self.mask_trigger = Some(MaskTrigger::WorkspaceOutput {
@@ -231,22 +188,10 @@ impl SnapClassify {
                 announce: false,
             }));
         }
-        if !self.ctrl || !self.alt || !(self.win_l || self.win_r) {
-            return None;
-        }
-        // Direct follow rides unshifted Win+Ctrl+Alt exactly; a shifted chord
-        // refuses unless the stay action claims it through an explicit rebind.
-        // Stay accepts either Shift state so a stay row rebound without Shift
-        // (e.g. Win+Ctrl+Alt+F6) still routes; the Shift state pins with the
-        // hold for repeat gating.
-        if follow && self.shift {
-            return None;
-        }
         self.output_down[idx] = true;
         let origin = self.enabled && self.gate_active && route_live;
         self.output_origin[idx] = origin;
         self.output_follow[idx] = follow;
-        self.output_shift[idx] = self.shift;
         self.output_counts[idx].down += 1;
         if origin {
             self.output_counts[idx].consumed += 1;
@@ -275,12 +220,12 @@ impl SnapClassify {
     /// its matching up.
     pub(super) fn push_migrate(
         &mut self,
-        vk: u32,
+        hold_slot: u32,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
-        let idx = migrate_index(vk)?;
+        let idx = migrate_index(hold_slot)?;
         let direction = migrate_direction(idx);
         let intent = |edge: SnapEdge, consumed: bool, announce: bool| {
             Classified::WorkspaceMigrate(WorkspaceMigrateIntent {
@@ -322,9 +267,6 @@ impl SnapClassify {
             }
             self.migrate_counts[idx].passed += 1;
             return Some(intent(SnapEdge::Repeat, false, false));
-        }
-        if !self.ctrl || !self.shift || !self.alt || !(self.win_l || self.win_r) {
-            return None;
         }
         self.migrate_down[idx] = true;
         let origin = self.enabled && self.gate_active && route_live;
@@ -415,9 +357,6 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                if self.ctrl || self.alt || self.shift || !(self.win_l || self.win_r) {
-                    return None;
-                }
                 self.maximize_down = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.maximize_origin = origin;
@@ -519,9 +458,6 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                if self.ctrl || self.alt || self.shift || !(self.win_l || self.win_r) {
-                    return None;
-                }
                 self.orientation_down = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.orientation_origin = origin;
@@ -622,9 +558,6 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                if self.ctrl || self.alt || self.shift || !(self.win_l || self.win_r) {
-                    return None;
-                }
                 self.workspace_tiling_down = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.workspace_tiling_origin = origin;
@@ -729,12 +662,6 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                // Compatible Ctrl arm: Ctrl rides the rebound chord via the
-                // remap table (direct Ctrl+F11 still refuses in
-                // `direct_action`, so fresh unbound Ctrl stays unowned).
-                if self.alt || self.shift || !(self.win_l || self.win_r) {
-                    return None;
-                }
                 self.fullscreen_down = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.fullscreen_origin = origin;
@@ -762,40 +689,6 @@ impl SnapClassify {
         }
     }
 
-    /// Shared G-key dispatcher (Win+G float authentic, Win+Ctrl+G float
-    /// Compatible via its explicit rebind, Win+Shift+G sticky, KDE
-    /// Meta+G / Meta+Shift+G parity). The op is fixed at down time from the
-    /// Shift state, so releasing Shift before the key-up cannot flip float
-    /// into sticky (or vice versa); repeats ride the armed hold regardless of
-    /// later Shift. Direct Ctrl/Alt or a missing Win passes through untracked.
-    /// Ups close whichever hold is armed; untracked ups return `None`.
-    pub(super) fn push_g(
-        &mut self,
-        is_up: bool,
-        foreground: bool,
-        route_live: bool,
-    ) -> Option<Classified> {
-        if is_up {
-            if self.float_down {
-                return self.push_g_arm(GArm::Float, is_up, foreground, route_live);
-            }
-            if self.sticky_down {
-                return self.push_g_arm(GArm::Sticky, is_up, foreground, route_live);
-            }
-            return None;
-        }
-        if self.float_down {
-            return self.push_g_arm(GArm::Float, is_up, foreground, route_live);
-        }
-        if self.sticky_down {
-            return self.push_g_arm(GArm::Sticky, is_up, foreground, route_live);
-        }
-        if self.shift {
-            return self.push_g_arm(GArm::Sticky, is_up, foreground, route_live);
-        }
-        self.push_g_arm(GArm::Float, is_up, foreground, route_live)
-    }
-
     /// Shared G-key arm (float and sticky halves): same Win/Alt/
     /// armed-hold/gate/mask contract as the maximize arm, except the float
     /// half additionally accepts the Compatible Win+Ctrl arm. A fresh down
@@ -807,7 +700,7 @@ impl SnapClassify {
     /// action. Fresh Ctrl+Win+G without an explicit rebind never arrives
     /// here: `direct_action` refuses Ctrl, so only the rebound chord routes
     /// via the remap table. The sticky half still refuses Ctrl.
-    fn push_g_arm(
+    pub(super) fn push_g_arm(
         &mut self,
         arm: GArm,
         is_up: bool,
@@ -815,7 +708,6 @@ impl SnapClassify {
         route_live: bool,
     ) -> Option<Classified> {
         let sticky = arm == GArm::Sticky;
-        let shift = self.shift;
         let trigger = if sticky {
             MaskTrigger::Sticky
         } else {
@@ -889,19 +781,6 @@ impl SnapClassify {
                     Some(intent(SnapEdge::Repeat, false, false))
                 }
             } else {
-                if self.alt || !(self.win_l || self.win_r) {
-                    return None;
-                }
-                if shift != sticky {
-                    // The other arm owns this Shift state: the dispatcher
-                    // routes fresh downs there, never here.
-                    return None;
-                }
-                if sticky && self.ctrl {
-                    // No shifted Ctrl sticky arm: Win+Ctrl+Shift+G passes
-                    // through untracked.
-                    return None;
-                }
                 *down = true;
                 let has_origin = self.enabled && self.gate_active && route_live;
                 *origin = has_origin;
@@ -998,9 +877,6 @@ impl SnapClassify {
                     Some(intent(SnapEdge::Repeat, false, false))
                 }
             } else {
-                if self.ctrl || self.alt || self.shift || !(self.win_l || self.win_r) {
-                    return None;
-                }
                 *down = true;
                 let has_origin = self.enabled && self.gate_active && route_live;
                 *origin = has_origin;

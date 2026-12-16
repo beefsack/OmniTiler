@@ -327,12 +327,9 @@ struct TileLoop {
     settings_live: Option<LiveSettings>,
     /// Settings directory for live polling (mirrors `settings_live`).
     settings_dir: Option<std::path::PathBuf>,
-    /// Last applied rebound-chord table, so binding-only edits re-apply even
-    /// when the keyboard policy is unchanged.
-    last_remap: Vec<crate::snapkey::ChordRemap>,
-    /// Last applied suppression table (disabled or rebound-away chords), same
-    /// re-apply contract as the rebound table.
-    last_disabled: Vec<crate::snapkey::ChordDisable>,
+    /// Last applied flat bindings, so binding-only edits re-apply even when
+    /// the keyboard policy is unchanged.
+    last_bindings: std::sync::Arc<crate::snapkey::ChordBindings>,
     /// Explicit startup CLI switches, authoritative for the whole run: every
     /// live settings-file apply re-applies these lanes over the file base.
     cli_overrides: crate::tiling::CliOverrides,

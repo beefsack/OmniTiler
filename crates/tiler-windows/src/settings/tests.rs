@@ -829,8 +829,8 @@ fn catalog_covers_kde_actions_without_collisions() {
     assert!(!binding_wants_ctrl(resize_out));
     assert!(binding_wants_alt(resize_out));
     assert_eq!(
-        binding_action(resize_out),
-        crate::snapkey::ChordAction::ResizeOut
+        binding_action_id(resize_out),
+        tiler_core::shortcuts::ActionId::ResizeGrowLeft
     );
     let resize_in = catalog
         .iter()
@@ -843,8 +843,8 @@ fn catalog_covers_kde_actions_without_collisions() {
     assert!(binding_wants_shift(resize_in));
     assert!(binding_wants_alt(resize_in));
     assert_eq!(
-        binding_action(resize_in),
-        crate::snapkey::ChordAction::ResizeIn
+        binding_action_id(resize_in),
+        tiler_core::shortcuts::ActionId::ResizeShrinkLeft
     );
     assert_eq!(binding_arm_text(resize_out), "Win+Alt");
     assert_eq!(binding_arm_text(resize_in), "Win+Shift+Alt");
@@ -1107,8 +1107,14 @@ fn validation_rejects_unknown_incoherent_and_unsafe_bindings() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    assert!(build_remap(&settings).is_empty());
-    assert!(build_disabled(&settings).is_empty());
+    let map = build_bindings(&settings);
+    assert_eq!(
+        map.get(&flat_key("Win+H")),
+        Some(&crate::snapkey::BindingRoute {
+            action: tiler_core::shortcuts::ActionId::FocusLeft,
+            hold_slot: 0x48,
+        })
+    );
     settings.bindings.clear();
     // Resize rebinds ride the dedicated Alt arms: outwards needs Win+Alt,
     // inwards needs Win+Shift+Alt, each carrying its mode. The wrong
@@ -1121,34 +1127,18 @@ fn validation_rejects_unknown_incoherent_and_unsafe_bindings() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
+    let map = build_bindings(&settings);
+    // The true rebind pins the row's canonical letter slot; both old
+    // defaults (letter and arrow) no longer route.
     assert_eq!(
-        remap[0],
-        ChordRemap {
-            from_vk: 0x55,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: true,
-            action: crate::snapkey::ChordAction::ResizeOut,
-            to_vk: 0x48,
-        }
+        map.get(&flat_key("Win+Alt+U")),
+        Some(&crate::snapkey::BindingRoute {
+            action: tiler_core::shortcuts::ActionId::ResizeGrowLeft,
+            hold_slot: 0x48,
+        })
     );
-    // The rebound-away defaults pass through via suppression (both the
-    // letter and arrow defaults of the rebound row).
-    let disabled = build_disabled(&settings);
-    assert!(disabled.contains(&ChordDisable {
-        vk: 0x48,
-        shift: false,
-        ctrl: false,
-        alt: true,
-    }));
-    assert!(disabled.contains(&ChordDisable {
-        vk: VK_LEFT,
-        shift: false,
-        ctrl: false,
-        alt: true,
-    }));
+    assert_eq!(map.get(&flat_key("Win+Alt+H")), None);
+    assert_eq!(map.get(&flat_key("Win+Alt+Left")), None);
     settings.bindings.clear();
     for bad in ["Win+U", "Win+Shift+U", "Win+Ctrl+Alt+U", "Win+Alt+Shift+U"] {
         settings.bindings.clear();
@@ -1392,32 +1382,18 @@ fn remap_routes_win_family_rebinds_only() {
             chord: Some("Win+U".to_owned()),
         },
     );
-    // One full-modifier entry: the unshifted rebound routes to focus.
-    // The shifted chord on the same key stays native (no unintended move).
-    let remap = build_remap(&settings);
+    // One full-modifier entry: the unshifted rebound routes to focus at
+    // the canonical slot; the rebound-away default no longer routes.
+    let map = build_bindings(&settings);
     assert_eq!(
-        remap,
-        vec![ChordRemap {
-            from_vk: 0x55,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: false,
-            action: crate::snapkey::ChordAction::Directional,
-            to_vk: 0x48
-        },]
+        map.get(&flat_key("Win+U")),
+        Some(&crate::snapkey::BindingRoute {
+            action: tiler_core::shortcuts::ActionId::FocusLeft,
+            hold_slot: 0x48,
+        })
     );
-    // The rebound-away default passes through via the suppression table.
-    let disabled = build_disabled(&settings);
-    assert_eq!(
-        disabled,
-        vec![ChordDisable {
-            vk: 0x48,
-            shift: false,
-            ctrl: false,
-            alt: false
-        }]
-    );
-    // Rebinding onto the canonical key is a valid no-op (no entry).
+    assert_eq!(map.get(&flat_key("Win+H")), None);
+    // Rebinding onto the canonical key is a valid no-op (native route).
     let mut same = Settings::default();
     same.bindings.insert(
         "focus-left".to_owned(),
@@ -1427,7 +1403,14 @@ fn remap_routes_win_family_rebinds_only() {
         },
     );
     assert!(validate_settings(&same).is_ok());
-    assert!(build_remap(&same).is_empty());
+    let map = build_bindings(&same);
+    assert_eq!(
+        map.get(&flat_key("Win+H")),
+        Some(&crate::snapkey::BindingRoute {
+            action: tiler_core::shortcuts::ActionId::FocusLeft,
+            hold_slot: 0x48,
+        })
+    );
 }
 
 #[test]
@@ -1448,26 +1431,18 @@ fn disabled_rows_suppress_their_chords_and_rebinds_free_theirs() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    // Win+G unshifted and Win+Left unshifted pass through; the Win+H
+    // Win+G unshifted and Win+Left unshifted no longer route; the Win+H
     // letter row is untouched (per-chord rows).
+    let map = build_bindings(&settings);
+    assert_eq!(map.get(&flat_key("Win+G")), None);
+    assert_eq!(map.get(&flat_key("Win+Left")), None);
     assert_eq!(
-        build_disabled(&settings),
-        vec![
-            ChordDisable {
-                vk: VK_LEFT,
-                shift: false,
-                ctrl: false,
-                alt: false
-            },
-            ChordDisable {
-                vk: 0x47,
-                shift: false,
-                ctrl: false,
-                alt: false
-            },
-        ]
+        map.get(&flat_key("Win+H")),
+        Some(&crate::snapkey::BindingRoute {
+            action: tiler_core::shortcuts::ActionId::FocusLeft,
+            hold_slot: 0x48,
+        })
     );
-    assert!(build_remap(&settings).is_empty());
 }
 
 #[test]
@@ -1509,11 +1484,14 @@ fn history_rebind_needs_ctrl_and_shares_vk_across_actions() {
     // History shares H with the directional focus arm across separate
     // slots: keeping Win+H focus while rebound history rides Win+Ctrl+U
     // validates (distinct explicit actions).
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap[0].from_vk, 0x55);
-    assert!(remap[0].from_ctrl);
-    assert_eq!(remap[0].action, crate::snapkey::ChordAction::WorkspacePrev);
+    let map = build_bindings(&settings);
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+U")),
+        Some(&crate::snapkey::BindingRoute {
+            action: tiler_core::shortcuts::ActionId::WorkspaceSelectPrev,
+            hold_slot: 0x48,
+        })
+    );
     // Two history prev rows share no canonical slot (distinct VKs), but
     // two rebinds onto the same history action+VK refuse.
     settings.bindings.insert(
@@ -1717,4 +1695,224 @@ fn cursor_targeting_presets_leave_core_fields_unchanged() {
         assert!(settings.core.cursor_warp);
         assert!(validate_settings(&settings).is_ok());
     }
+}
+
+fn flat_key(text: &str) -> (tiler_core::shortcuts::ModifierMask, u32) {
+    let parsed = parse_chord(text).expect("test chord parses");
+    (
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: parsed.ctrl,
+            alt: parsed.alt,
+            shift: parsed.shift,
+        },
+        parsed.vk,
+    )
+}
+
+#[test]
+fn flat_map_default_catalog_routes_every_implemented_arm() {
+    use tiler_core::shortcuts::ActionId;
+    let settings = Settings::default();
+    assert!(validate_settings(&settings).is_ok());
+    let map = build_bindings(&settings);
+    // Every catalog default chord is present (unshifted Win+L included;
+    // the runtime fence gates it); unbound stay/migrate rows none.
+    let defaults: usize = binding_catalog()
+        .iter()
+        .filter(|def| def.implemented)
+        .map(|def| def.defaults.len())
+        .sum();
+    assert_eq!(map.len(), defaults);
+    let at = |text: &str| map.get(&flat_key(text)).map(|route| route.action);
+    assert_eq!(at("Win+H"), Some(ActionId::FocusLeft));
+    assert_eq!(at("Win+Left"), Some(ActionId::FocusLeft));
+    assert_eq!(at("Win+Shift+Down"), Some(ActionId::MoveDown));
+    assert_eq!(at("Win+Alt+J"), Some(ActionId::ResizeGrowDown));
+    assert_eq!(at("Win+Alt+Shift+Up"), Some(ActionId::ResizeShrinkUp));
+    assert_eq!(at("Win+1"), Some(ActionId::WorkspaceSelect1));
+    assert_eq!(at("Win+Shift+0"), Some(ActionId::WorkspaceSendTrailing));
+    assert_eq!(at("Win+G"), Some(ActionId::ToggleFloat));
+    assert_eq!(at("Win+Shift+G"), Some(ActionId::ToggleSticky));
+    assert_eq!(at("Win+M"), Some(ActionId::ToggleMaximize));
+    assert_eq!(at("Win+F11"), Some(ActionId::ToggleFullscreen));
+    assert_eq!(at("Win+O"), Some(ActionId::ToggleOrientation));
+    assert_eq!(at("Win+Y"), Some(ActionId::ToggleWorkspaceTiling));
+    assert_eq!(at("Win+B"), Some(ActionId::LaunchBrowser));
+    assert_eq!(at("Win+T"), Some(ActionId::LaunchTerminal));
+    assert_eq!(at("Win+Ctrl+Tab"), Some(ActionId::WorkspacePrevious));
+    assert_eq!(at("Win+Ctrl+H"), Some(ActionId::WorkspaceSelectPrev));
+    assert_eq!(at("Win+Ctrl+Right"), Some(ActionId::WorkspaceSelectNext));
+    assert_eq!(at("Win+Ctrl+Shift+J"), Some(ActionId::WorkspaceSendNext));
+    assert_eq!(at("Win+Ctrl+Shift+Up"), Some(ActionId::WorkspaceSendPrev));
+    assert_eq!(at("Win+Ctrl+Alt+Down"), Some(ActionId::SendOutputDown));
+    // Shifted Ctrl+Alt refuses natively (only an explicit stay/migrate
+    // rebind routes there), and unbound rows claim nothing by default.
+    assert_eq!(at("Win+Ctrl+Alt+Shift+H"), None);
+    assert_eq!(at("Win+Shift+1"), Some(ActionId::WorkspaceSend1));
+    assert_eq!(at("Win+Ctrl+Shift+1"), None);
+}
+
+#[test]
+fn flat_map_win_l_always_compiled_runtime_fence_gates_it() {
+    use tiler_core::shortcuts::ActionId;
+    // The route is always compiled (the classifier's runtime fence passes
+    // the OS lock chord unless opted in), so a CLI opt-in survives reloads
+    // independent of the persisted value.
+    let settings = Settings::default();
+    let map = build_bindings(&settings);
+    assert_eq!(
+        map.get(&flat_key("Win+L")).map(|route| route.action),
+        Some(ActionId::FocusRight)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Shift+L")).map(|route| route.action),
+        Some(ActionId::MoveRight)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Right")).map(|route| route.action),
+        Some(ActionId::FocusRight)
+    );
+}
+
+#[test]
+fn flat_map_rebind_replaces_defaults_including_keep_equivalent_alias() {
+    use tiler_core::shortcuts::ActionId;
+    let mut settings = Settings::default();
+    settings.bindings.insert(
+        "resize-out-left".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+Alt+U".to_owned()),
+        },
+    );
+    assert!(validate_settings(&settings).is_ok());
+    let map = build_bindings(&settings);
+    assert_eq!(
+        map.get(&flat_key("Win+Alt+U")),
+        Some(&crate::snapkey::BindingRoute {
+            action: ActionId::ResizeGrowLeft,
+            hold_slot: 0x48,
+        })
+    );
+    // Both old defaults (letter and arrow) are gone: only the custom
+    // chord routes.
+    assert_eq!(map.get(&flat_key("Win+Alt+H")), None);
+    assert_eq!(map.get(&flat_key("Win+Alt+Left")), None);
+    // Keep-equivalent rebind onto the letter default: the letter routes,
+    // the arrow alias is still suppressed.
+    let mut same = Settings::default();
+    same.bindings.insert(
+        "resize-out-left".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+Alt+H".to_owned()),
+        },
+    );
+    assert!(validate_settings(&same).is_ok());
+    let map = build_bindings(&same);
+    assert_eq!(
+        map.get(&flat_key("Win+Alt+H")),
+        Some(&crate::snapkey::BindingRoute {
+            action: ActionId::ResizeGrowLeft,
+            hold_slot: 0x48,
+        })
+    );
+    assert_eq!(map.get(&flat_key("Win+Alt+Left")), None);
+}
+
+#[test]
+fn flat_map_disabled_and_unbound_action_rebinds() {
+    use tiler_core::shortcuts::ActionId;
+    let mut settings = Settings::default();
+    settings.bindings.insert(
+        "toggle-float".to_owned(),
+        BindingSetting {
+            state: BindingState::Disabled,
+            chord: None,
+        },
+    );
+    settings.bindings.insert(
+        "stay-workspace-1".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+Ctrl+Shift+U".to_owned()),
+        },
+    );
+    settings.bindings.insert(
+        "migrate-workspace-left".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+Shift+U".to_owned()),
+        },
+    );
+    settings.bindings.insert(
+        "send-output-left-stay".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+Ctrl+Alt+Shift+V".to_owned()),
+        },
+    );
+    assert!(validate_settings(&settings).is_ok());
+    let map = build_bindings(&settings);
+    // Disabled float frees Win+G; sticky on the same key stays routed.
+    assert_eq!(map.get(&flat_key("Win+G")), None);
+    assert_eq!(
+        map.get(&flat_key("Win+Shift+G")).map(|r| r.action),
+        Some(ActionId::ToggleSticky)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+Shift+U")).map(|r| r.action),
+        Some(ActionId::WorkspaceStay1)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+Alt+Shift+U")).map(|r| r.action),
+        Some(ActionId::MigrateWorkspaceLeft)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+Alt+Shift+V")).map(|r| r.action),
+        Some(ActionId::SendOutputLeftStay)
+    );
+    // The follow output arm on the same direction is untouched.
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+Alt+H")).map(|r| r.action),
+        Some(ActionId::SendOutputLeft)
+    );
+}
+
+#[test]
+fn flat_map_compatible_preset_matches_documented_disables_and_ctrl_rebinds() {
+    use tiler_core::shortcuts::ActionId;
+    let mut settings = Settings::default();
+    apply_preset(&mut settings, Preset::Compatible);
+    assert!(validate_settings(&settings).is_ok());
+    let map = build_bindings(&settings);
+    // Documented conflicts disabled (spot checks across families).
+    assert_eq!(map.get(&flat_key("Win+H")), None);
+    assert_eq!(map.get(&flat_key("Win+L")), None);
+    assert_eq!(map.get(&flat_key("Win+1")), None);
+    assert_eq!(map.get(&flat_key("Win+M")), None);
+    // Xbox chords rebind to the Compatible Ctrl arms.
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+G")).map(|r| r.action),
+        Some(ActionId::ToggleFloat)
+    );
+    assert_eq!(map.get(&flat_key("Win+G")), None);
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+F11")).map(|r| r.action),
+        Some(ActionId::ToggleFullscreen)
+    );
+    // Undocumented arms keep their defaults under both presets.
+    assert_eq!(
+        map.get(&flat_key("Win+Shift+H")).map(|r| r.action),
+        Some(ActionId::MoveLeft)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Alt+H")).map(|r| r.action),
+        Some(ActionId::ResizeGrowLeft)
+    );
+    assert_eq!(
+        map.get(&flat_key("Win+Ctrl+Alt+H")).map(|r| r.action),
+        Some(ActionId::SendOutputLeft)
+    );
 }

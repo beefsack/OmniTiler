@@ -122,10 +122,9 @@ fn compatible_preset_disables_os_conflicting_rows() {
 #[test]
 fn catalog_exposes_item2_rows_with_exact_modifiers() {
     use tiler_windows::settings::{
-        binding_action, binding_canonical_vk, binding_catalog, binding_wants_ctrl,
+        binding_action_id, binding_canonical_vk, binding_catalog, binding_wants_ctrl,
         binding_wants_shift,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     assert_eq!(catalog.len(), 103);
     // Numbered stay: ten unbound rows on the shifted digit arm through the
@@ -137,7 +136,13 @@ fn catalog_exposes_item2_rows_with_exact_modifiers() {
         assert!(def.implemented, "{id}");
         assert!(binding_wants_shift(def), "{id}");
         assert!(!binding_wants_ctrl(def), "{id}");
-        assert_eq!(binding_action(def), ChordAction::WorkspaceStayDigit);
+        let expected = match index {
+            1 => tiler_core::shortcuts::ActionId::WorkspaceStay1,
+            2 => tiler_core::shortcuts::ActionId::WorkspaceStay2,
+            9 => tiler_core::shortcuts::ActionId::WorkspaceStay9,
+            _ => tiler_core::shortcuts::ActionId::WorkspaceStayTrailing,
+        };
+        assert_eq!(binding_action_id(def), expected);
         assert_eq!(
             binding_canonical_vk(def),
             Some(0x30 + u32::from(index)),
@@ -149,48 +154,48 @@ fn catalog_exposes_item2_rows_with_exact_modifiers() {
         (
             "send-prev-h",
             "Win+Ctrl+Shift+H",
-            ChordAction::WorkspaceSendPrev,
+            tiler_core::shortcuts::ActionId::WorkspaceSendPrev,
         ),
         (
             "send-prev-k",
             "Win+Ctrl+Shift+K",
-            ChordAction::WorkspaceSendPrev,
+            tiler_core::shortcuts::ActionId::WorkspaceSendPrev,
         ),
         (
             "send-prev-left-arrow",
             "Win+Ctrl+Shift+Left",
-            ChordAction::WorkspaceSendPrev,
+            tiler_core::shortcuts::ActionId::WorkspaceSendPrev,
         ),
         (
             "send-prev-up-arrow",
             "Win+Ctrl+Shift+Up",
-            ChordAction::WorkspaceSendPrev,
+            tiler_core::shortcuts::ActionId::WorkspaceSendPrev,
         ),
         (
             "send-next-j",
             "Win+Ctrl+Shift+J",
-            ChordAction::WorkspaceSendNext,
+            tiler_core::shortcuts::ActionId::WorkspaceSendNext,
         ),
         (
             "send-next-l",
             "Win+Ctrl+Shift+L",
-            ChordAction::WorkspaceSendNext,
+            tiler_core::shortcuts::ActionId::WorkspaceSendNext,
         ),
         (
             "send-next-down-arrow",
             "Win+Ctrl+Shift+Down",
-            ChordAction::WorkspaceSendNext,
+            tiler_core::shortcuts::ActionId::WorkspaceSendNext,
         ),
         (
             "send-next-right-arrow",
             "Win+Ctrl+Shift+Right",
-            ChordAction::WorkspaceSendNext,
+            tiler_core::shortcuts::ActionId::WorkspaceSendNext,
         ),
     ] {
         let def = catalog.iter().find(|def| def.id == id).expect("row");
         assert_eq!(def.defaults, &[chord]);
         assert!(binding_wants_shift(def) && binding_wants_ctrl(def), "{id}");
-        assert_eq!(binding_action(def), action);
+        assert_eq!(binding_action_id(def), action);
         let conflict = def.conflict.expect("honest ownership text");
         assert!(
             conflict.contains("ownership unknown") && conflict.contains("unproven live"),
@@ -199,31 +204,43 @@ fn catalog_exposes_item2_rows_with_exact_modifiers() {
     }
     // Relative stay: eight unbound rows on the same arm with stay actions.
     for (id, action) in [
-        ("send-stay-prev-h", ChordAction::WorkspaceSendStayPrev),
-        ("send-stay-prev-k", ChordAction::WorkspaceSendStayPrev),
+        (
+            "send-stay-prev-h",
+            tiler_core::shortcuts::ActionId::WorkspaceStayPrev,
+        ),
+        (
+            "send-stay-prev-k",
+            tiler_core::shortcuts::ActionId::WorkspaceStayPrev,
+        ),
         (
             "send-stay-prev-left-arrow",
-            ChordAction::WorkspaceSendStayPrev,
+            tiler_core::shortcuts::ActionId::WorkspaceStayPrev,
         ),
         (
             "send-stay-prev-up-arrow",
-            ChordAction::WorkspaceSendStayPrev,
+            tiler_core::shortcuts::ActionId::WorkspaceStayPrev,
         ),
-        ("send-stay-next-j", ChordAction::WorkspaceSendStayNext),
-        ("send-stay-next-l", ChordAction::WorkspaceSendStayNext),
+        (
+            "send-stay-next-j",
+            tiler_core::shortcuts::ActionId::WorkspaceStayNext,
+        ),
+        (
+            "send-stay-next-l",
+            tiler_core::shortcuts::ActionId::WorkspaceStayNext,
+        ),
         (
             "send-stay-next-down-arrow",
-            ChordAction::WorkspaceSendStayNext,
+            tiler_core::shortcuts::ActionId::WorkspaceStayNext,
         ),
         (
             "send-stay-next-right-arrow",
-            ChordAction::WorkspaceSendStayNext,
+            tiler_core::shortcuts::ActionId::WorkspaceStayNext,
         ),
     ] {
         let def = catalog.iter().find(|def| def.id == id).expect("row");
         assert!(def.defaults.is_empty(), "{id} unbound by default");
         assert!(binding_wants_shift(def) && binding_wants_ctrl(def), "{id}");
-        assert_eq!(binding_action(def), action);
+        assert_eq!(binding_action_id(def), action);
         assert!(binding_canonical_vk(def).is_some(), "{id} has a slot");
     }
 }
@@ -234,12 +251,11 @@ fn catalog_exposes_item2_rows_with_exact_modifiers() {
 #[test]
 fn catalog_exposes_orientation_row_with_exact_modifiers() {
     use tiler_windows::settings::{
-        BindingSetting, BindingState, Preset, Settings, apply_preset, binding_action,
+        BindingSetting, BindingState, Preset, Settings, apply_preset, binding_action_id,
         binding_canonical_vk, binding_catalog, binding_modifiers_ok, binding_wants_ctrl,
         binding_wants_shift, compatible_disabled_ids, effective_bindings, parse_chord,
         validate_settings,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     let def = catalog
         .iter()
@@ -249,7 +265,10 @@ fn catalog_exposes_orientation_row_with_exact_modifiers() {
     assert!(def.implemented);
     assert!(!binding_wants_shift(def));
     assert!(!binding_wants_ctrl(def));
-    assert_eq!(binding_action(def), ChordAction::Orientation);
+    assert_eq!(
+        binding_action_id(def),
+        tiler_core::shortcuts::ActionId::ToggleOrientation
+    );
     assert_eq!(binding_canonical_vk(def), Some(0x4F));
     let conflict = def.conflict.expect("orientation-lock text");
     assert!(
@@ -414,7 +433,7 @@ fn item2_rebind_arms_and_duplicates_refuse() {
 #[test]
 fn item2_numbered_stay_accepts_ctrl_shift_arm() {
     use tiler_windows::settings::{
-        Settings, binding_arm_text, binding_catalog, binding_modifiers_ok, build_remap,
+        Settings, binding_arm_text, binding_catalog, binding_modifiers_ok, build_bindings,
         effective_bindings, validate_settings,
     };
     // Backlog journey example: stay-workspace-2 rebound to Win+Ctrl+Shift+F6
@@ -449,16 +468,18 @@ fn item2_numbered_stay_accepts_ctrl_shift_arm() {
     // Remap carries the full Ctrl+Shift modifiers into the explicit stay
     // action at the shared digit slot; the effective row reports the honest
     // unknown-ownership conflict of the rebound chord.
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
+    let bindings = build_bindings(&settings);
+    let ctrl_shift = tiler_core::shortcuts::ModifierMask {
+        primary: true,
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
     assert_eq!(
-        (
-            remap[0].from_vk,
-            remap[0].from_shift,
-            remap[0].from_ctrl,
-            remap[0].from_alt
-        ),
-        (0x75, true, true, false)
+        bindings
+            .get(&(ctrl_shift, 0x75))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((tiler_core::shortcuts::ActionId::WorkspaceStay2, 0x32u32))
     );
     let effective = effective_bindings(&settings);
     let row = effective

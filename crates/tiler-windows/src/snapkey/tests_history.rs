@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use super::{
-    ChordAction, ChordDisable, ChordRemap, Classified, KeyboardConfig, MaskTrigger, SnapClassify,
-    SnapEdge, VK_CONTROL, VK_DOWN, VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT,
-    VK_SHIFT, VK_TAB, VK_UP, WorkspaceHistoryOp,
+    Classified, KeyboardConfig, MaskTrigger, SnapClassify, SnapEdge, VK_0, VK_CONTROL, VK_DOWN,
+    VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    WorkspaceHistoryOp, WorkspaceOp,
 };
 use tiler_core::directional::Direction;
 
@@ -11,6 +11,23 @@ fn enabled() -> KeyboardConfig {
         takeover: true,
         allow_win_l: false,
     }
+}
+
+/// Classifier with the default catalog compiled in: the flat bindings are
+/// the only route source now, so direct chords dispatch only once the
+/// production builder's map is installed.
+fn bound() -> SnapClassify {
+    let mut m = SnapClassify::new(enabled());
+    m.set_bindings(crate::settings::build_bindings(
+        &crate::settings::Settings::default(),
+    ));
+    m
+}
+
+fn bound_settings(settings: &crate::settings::Settings) -> SnapClassify {
+    let mut m = SnapClassify::new(enabled());
+    m.set_bindings(crate::settings::build_bindings(settings));
+    m
 }
 
 fn ctrl_down(m: &mut SnapClassify) {
@@ -46,7 +63,7 @@ fn exact_ctrl_tab_routing_with_op_per_key() {
         (VK_DOWN, WorkspaceHistoryOp::Next),
         (VK_RIGHT, WorkspaceHistoryOp::Next),
     ] {
-        let mut m = SnapClassify::new(enabled());
+        let mut m = bound();
         SnapClassify::push(&mut m, VK_LWIN, false, true, false);
         ctrl_down(&mut m);
         assert_eq!(history_op(&mut m, vk), op);
@@ -65,10 +82,10 @@ fn exact_ctrl_tab_routing_with_op_per_key() {
     // item 2 routes Win+Ctrl+Shift+H to the relative-send follow arm
     // (history itself still demands unshifted Win+Ctrl), and item 5
     // routes Win+Ctrl+Alt+H to the output follow arm.
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     assert_eq!(SnapClassify::push(&mut m, VK_TAB, false, true, false), None);
     assert_eq!(SnapClassify::push(&mut m, VK_TAB, true, true, false), None);
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     SnapClassify::push(&mut m, VK_SHIFT, false, true, false);
     ctrl_down(&mut m);
@@ -79,7 +96,7 @@ fn exact_ctrl_tab_routing_with_op_per_key() {
         }
         other => panic!("expected relative send, got {other:?}"),
     }
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     SnapClassify::push(&mut m, VK_MENU, false, true, false);
     ctrl_down(&mut m);
@@ -92,7 +109,7 @@ fn exact_ctrl_tab_routing_with_op_per_key() {
     }
     // A non-catalog key under the same modifiers still refuses with no
     // pin, so its paired up passes too.
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     SnapClassify::push(&mut m, VK_MENU, false, true, false);
     ctrl_down(&mut m);
@@ -104,7 +121,7 @@ fn exact_ctrl_tab_routing_with_op_per_key() {
 fn history_repeat_dispatches_while_ctrl_live() {
     // Held-key autorepeat: repeats dispatch while Win+Ctrl holds, stay
     // swallowed (no dispatch) once Ctrl leaves, pair closes consumed.
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     ctrl_down(&mut m);
     assert_eq!(history_op(&mut m, VK_J), WorkspaceHistoryOp::Next);
@@ -135,7 +152,7 @@ fn previous_hold_repeat_swallows_without_pingpong() {
     // masked but never re-dispatch (maximize parity: otherwise the hold
     // would pingpong between the two views). The paired release closes
     // consumed with no orphan hold behind it.
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     ctrl_down(&mut m);
     assert_eq!(history_op(&mut m, VK_TAB), WorkspaceHistoryOp::Previous);
@@ -161,7 +178,7 @@ fn previous_hold_repeat_swallows_without_pingpong() {
     assert!(!m.key_is_down(VK_TAB));
     assert_eq!(SnapClassify::push(&mut m, VK_TAB, true, true, false), None);
     // Relative steps still re-dispatch while live (control case).
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     ctrl_down(&mut m);
     assert_eq!(history_op(&mut m, VK_J), WorkspaceHistoryOp::Next);
@@ -174,25 +191,22 @@ fn previous_hold_repeat_swallows_without_pingpong() {
 #[test]
 fn history_held_rebind_disable_gate_repeat_but_keep_pair() {
     // Rebound history (Win+Ctrl+U -> Prev/H) dispatches; removing the
-    // mapping mid-hold swallows repeats without dispatching while the
-    // pair still closes consumed; disabling the canonical mid-hold does
-    // the same; fresh presses afterwards pass through.
-    let remap = || {
-        vec![ChordRemap {
-            from_vk: 0x55,
-            from_shift: false,
-            from_ctrl: true,
-            from_alt: false,
-            action: ChordAction::WorkspacePrev,
-            to_vk: VK_H,
-        }]
-    };
-    let mut m = SnapClassify::new(enabled());
-    m.set_remap(remap());
+    // route mid-hold swallows repeats without dispatching while the pair
+    // still closes consumed; disabling the row mid-hold does the same;
+    // fresh presses afterwards pass through.
+    let mut settings = crate::settings::Settings::default();
+    settings.bindings.insert(
+        "workspace-prev-h".to_owned(),
+        crate::settings::BindingSetting {
+            state: crate::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+U".to_owned()),
+        },
+    );
+    let mut m = bound_settings(&settings);
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     ctrl_down(&mut m);
     assert_eq!(history_op(&mut m, 0x55), WorkspaceHistoryOp::Prev);
-    m.set_remap(Vec::new());
+    m.set_bindings(crate::snapkey::ChordBindings::default());
     match SnapClassify::push(&mut m, 0x55, false, true, false).expect("repeat") {
         Classified::WorkspaceHistory(intent) => assert!(intent.consumed && !intent.announce),
         other => panic!("expected swallowed repeat, got {other:?}"),
@@ -202,17 +216,20 @@ fn history_held_rebind_disable_gate_repeat_but_keep_pair() {
         other => panic!("expected up, got {other:?}"),
     }
     assert_eq!(SnapClassify::push(&mut m, 0x55, false, true, false), None);
-    // Canonical disable mid-hold gates dispatch but keeps the pair.
-    let mut m = SnapClassify::new(enabled());
+    // Row disabled mid-hold gates dispatch but keeps the pair.
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     ctrl_down(&mut m);
     assert_eq!(history_op(&mut m, VK_H), WorkspaceHistoryOp::Prev);
-    m.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: true,
-        alt: false,
-    }]);
+    let mut disabled = crate::settings::Settings::default();
+    disabled.bindings.insert(
+        "workspace-prev-h".to_owned(),
+        crate::settings::BindingSetting {
+            state: crate::settings::BindingState::Disabled,
+            chord: None,
+        },
+    );
+    m.set_bindings(crate::settings::build_bindings(&disabled));
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("repeat") {
         Classified::WorkspaceHistory(intent) => assert!(intent.consumed && !intent.announce),
         other => panic!("expected swallowed repeat, got {other:?}"),
@@ -228,7 +245,7 @@ fn history_arms_mask_and_survives_saturation() {
     // A consumed history chord arms the Start-menu mask; saturation drops
     // only queued evidence while the verdict still swallows.
     use super::{SnapQueue, classify_and_queue, win_up_mask_reserve};
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     let mut q = SnapQueue::new();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     ctrl_down(&mut m);
@@ -253,7 +270,7 @@ fn history_arms_mask_and_survives_saturation() {
         other => panic!("expected mask, got {other:?}"),
     }
     // Queue/mask routing: history classifies and queues with announce.
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     let mut q = SnapQueue::new();
     let tick = std::time::Instant::now();
     assert_eq!(
@@ -281,7 +298,7 @@ fn history_arms_mask_and_survives_saturation() {
 fn history_cross_arm_holds_never_collide() {
     // Win+H (focus) and Win+Ctrl+H (history-prev) share VK_H across
     // separate slots: both hold independently, release in any order.
-    let mut m = SnapClassify::new(enabled());
+    let mut m = bound();
     SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     match SnapClassify::push(&mut m, VK_H, false, true, false).expect("focus") {
         Classified::Snap(intent) => assert!(intent.consumed),
@@ -302,4 +319,142 @@ fn history_cross_arm_holds_never_collide() {
     // Fresh history after the focus hold closed.
     ctrl_down(&mut m);
     assert_eq!(history_op(&mut m, VK_H), WorkspaceHistoryOp::Prev);
+}
+
+#[test]
+fn alias_default_resize_holds_stay_distinct() {
+    // Default Win+Alt+H and Win+Alt+Left both grow left through distinct
+    // physical hold slots: holding both dispatches both downs, and each
+    // key-up closes only its own pair.
+    let mut m = bound();
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    SnapClassify::push(&mut m, VK_MENU, false, true, false);
+    for vk in [VK_H, VK_LEFT] {
+        match SnapClassify::push(&mut m, vk, false, true, false).expect("resize down") {
+            Classified::Resize(intent) => {
+                assert!(intent.consumed && intent.announce, "{intent:?}");
+                assert_eq!(intent.direction, Direction::Left);
+            }
+            other => panic!("expected resize, got {other:?}"),
+        }
+    }
+    for vk in [VK_H, VK_LEFT] {
+        match SnapClassify::push(&mut m, vk, true, true, false).expect("resize up") {
+            Classified::Resize(intent) => assert!(intent.consumed && !intent.announce),
+            other => panic!("expected resize up, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn rebound_resize_shares_canonical_slot_and_collides() {
+    // resize-out-left rebound to Win+Alt+U pins the canonical H slot.
+    // A concurrent Win+Alt+Shift+H (resize-shrink-left default, also
+    // pinning H) is a consumed refusal, never an owner repeat; ups close
+    // their own pairs.
+    let mut settings = crate::settings::Settings::default();
+    settings.bindings.insert(
+        "resize-out-left".to_owned(),
+        crate::settings::BindingSetting {
+            state: crate::settings::BindingState::Rebind,
+            chord: Some("Win+Alt+U".to_owned()),
+        },
+    );
+    assert!(crate::settings::validate_settings(&settings).is_ok());
+    let mut m = bound_settings(&settings);
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    SnapClassify::push(&mut m, VK_MENU, false, true, false);
+    match SnapClassify::push(&mut m, 0x55, false, true, false).expect("grow down") {
+        Classified::Resize(intent) => assert!(intent.consumed && intent.announce),
+        other => panic!("expected grow, got {other:?}"),
+    }
+    SnapClassify::push(&mut m, VK_SHIFT, false, true, false);
+    match SnapClassify::push(&mut m, VK_H, false, true, false).expect("collider") {
+        Classified::Resize(intent) => assert!(intent.consumed && !intent.announce),
+        other => panic!("expected consumed refusal, got {other:?}"),
+    }
+    match SnapClassify::push(&mut m, VK_H, false, true, false).expect("collider repeat") {
+        Classified::Resize(intent) => assert!(intent.consumed && !intent.announce),
+        other => panic!("expected swallowed collider repeat, got {other:?}"),
+    }
+    match SnapClassify::push(&mut m, VK_H, true, true, false).expect("collider up") {
+        Classified::Resize(intent) => assert!(intent.consumed),
+        other => panic!("expected collider up, got {other:?}"),
+    }
+    match SnapClassify::push(&mut m, 0x55, true, true, false).expect("grow up") {
+        Classified::Resize(intent) => assert!(intent.consumed),
+        other => panic!("expected grow up, got {other:?}"),
+    }
+}
+
+#[test]
+fn rebound_stay_digit_collides_with_held_send_digit() {
+    // Win+Shift+1 holds the send slot for digit 1; a stay rebind pinned
+    // to the same digit slot (Win+Ctrl+Shift+U) refuses consumed instead
+    // of flipping the held send into a stay.
+    const VK_U: u32 = 0x55;
+    let mut settings = crate::settings::Settings::default();
+    settings.bindings.insert(
+        "stay-workspace-1".to_owned(),
+        crate::settings::BindingSetting {
+            state: crate::settings::BindingState::Rebind,
+            chord: Some("Win+Ctrl+Shift+U".to_owned()),
+        },
+    );
+    assert!(crate::settings::validate_settings(&settings).is_ok());
+    let mut m = bound_settings(&settings);
+    let digit1 = VK_0 + 1;
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    SnapClassify::push(&mut m, VK_SHIFT, false, true, false);
+    match SnapClassify::push(&mut m, digit1, false, true, false).expect("send down") {
+        Classified::Workspace(intent) => {
+            assert!(intent.consumed && intent.announce);
+            assert_eq!(intent.op, WorkspaceOp::Send);
+        }
+        other => panic!("expected send, got {other:?}"),
+    }
+    ctrl_down(&mut m);
+    match SnapClassify::push(&mut m, VK_U, false, true, false).expect("collider") {
+        Classified::Workspace(intent) => assert!(intent.consumed && !intent.announce),
+        other => panic!("expected consumed refusal, got {other:?}"),
+    }
+    match SnapClassify::push(&mut m, VK_U, true, true, false).expect("collider up") {
+        Classified::Workspace(intent) => assert!(intent.consumed),
+        other => panic!("expected collider up, got {other:?}"),
+    }
+    ctrl_up(&mut m);
+    match SnapClassify::push(&mut m, digit1, true, true, false).expect("send up") {
+        Classified::Workspace(intent) => assert!(intent.consumed),
+        other => panic!("expected send up, got {other:?}"),
+    }
+}
+
+#[test]
+fn win_l_runtime_opt_in_survives_rebuilt_bindings() {
+    // The Win+L route is always compiled; the runtime opt-in (merged
+    // CLI/persisted policy) fences it. Rebuilding bindings from raw
+    // persisted settings (opt-in off) never drops a CLI opt-in.
+    let mut opted = SnapClassify::new(KeyboardConfig {
+        takeover: true,
+        allow_win_l: true,
+    });
+    opted.set_bindings(crate::settings::build_bindings(
+        &crate::settings::Settings::default(),
+    ));
+    SnapClassify::push(&mut opted, VK_LWIN, false, true, false);
+    match SnapClassify::push(&mut opted, VK_L, false, true, false).expect("win l") {
+        Classified::Snap(intent) => assert!(intent.consumed && intent.announce),
+        other => panic!("expected focus right, got {other:?}"),
+    }
+    assert!(SnapClassify::push(&mut opted, VK_L, true, true, false).is_some());
+    let mut fenced = bound();
+    SnapClassify::push(&mut fenced, VK_LWIN, false, true, false);
+    assert_eq!(
+        SnapClassify::push(&mut fenced, VK_L, false, true, false),
+        None
+    );
+    assert_eq!(
+        SnapClassify::push(&mut fenced, VK_L, true, true, false),
+        None
+    );
 }

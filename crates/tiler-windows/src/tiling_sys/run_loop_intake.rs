@@ -247,8 +247,7 @@ pub(super) fn pump_intake(
         let candidate = crate::input_handoff::InputSnapshot {
             generation: 0,
             keyboard: state.keyboard,
-            remap: state.last_remap.clone(),
-            disabled: state.last_disabled.clone(),
+            bindings: state.last_bindings.clone(),
             snap_origins: state.snap_origins.clone(),
             active: snap_gate_active,
             trace: state.trace,

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::chords::PinnedRoute;
+use super::chords::{ChordBindings, PinnedRoute};
 use super::*;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -375,12 +375,6 @@ pub struct SnapClassify {
     pub(super) digit_origin: [bool; 10],
     pub(super) digit_op: [Option<WorkspaceOp>; 10],
     pub(super) digit_follow: [bool; 10],
-    /// Pinned Ctrl state per digit hold: numbered stay rides Win+Shift and
-    /// additionally the Win+Ctrl+Shift backlog arm, so the repeat dispatch
-    /// must follow the pinned arm (a mid-hold Ctrl flip swallows without
-    /// dispatching, never leaking a repeat or flipping into follow).
-    /// Follow/select holds always pin false via the fresh-down guard.
-    pub(super) digit_ctrl: [bool; 10],
     pub(super) send_down: [bool; 8],
     pub(super) send_origin: [bool; 8],
     pub(super) send_follow: [bool; 8],
@@ -388,12 +382,6 @@ pub struct SnapClassify {
     pub(super) output_down: [bool; 8],
     pub(super) output_origin: [bool; 8],
     pub(super) output_follow: [bool; 8],
-    /// Pinned Shift state per output hold: follow rides Win+Ctrl+Alt unshifted
-    /// while a stay row rebound with Shift pins Shift, so the repeat dispatch
-    /// follows the pinned arm (a mid-hold Shift flip swallows without
-    /// dispatching, never leaking a repeat or flipping follow into stay).
-    /// Direct follow holds always pin false via the fresh-down guard.
-    pub(super) output_shift: [bool; 8],
     /// Item 14 migration holds per direction slot (letter canonicals H/L/K/J):
     /// follow-only, so no intent pin is needed beyond the slot itself. Held
     /// repeats stay swallowed, never re-dispatched.
@@ -427,18 +415,23 @@ pub struct SnapClassify {
     /// classifier tests keep working; the hook path sets it per event from
     /// the cached publish.
     pub gate_active: bool,
+    /// Runtime Win+L opt-in (merged CLI/persisted policy): unshifted
+    /// physical Win+L passes through untracked unless set. Independent of
+    /// the compiled bindings, which always carry the route.
     pub allow_win_l: bool,
-    /// Owner-published rebound-chord table (empty means no rebinds): one rebound
-    /// physical chord translates to its canonical virtual key plus explicit
-    /// action on entry, so physical tracking, pairing, release, and repeat
-    /// safety ride the existing per-key slots unchanged. Full-modifier: the
-    /// rebind's Shift/Ctrl/Alt must match the binding's native arm.
-    pub(super) vk_remap: Vec<ChordRemap>,
-    /// Owner-published suppression table (empty means everything kept):
-    /// disabled or rebound-away physical chords pass through untracked.
-    /// Checked after the rebound table, fresh downs only; paired key-ups ride
-    /// their stored down verdict.
-    pub(super) vk_disabled: Vec<ChordDisable>,
+    /// Owner-published flat bindings (empty means nothing routes): one
+    /// compiled route per effective physical chord. Fresh downs look the
+    /// live chord up once; pinned holds ride their down-time route, with
+    /// repeat dispatch gated on the live chord still resolving to the same
+    /// route. Full-modifier: the mask must match the binding's native arm
+    /// exactly, so a mid-hold modifier flip stops dispatch without ever
+    /// orphaning the paired release.
+    pub(super) bindings: std::sync::Arc<ChordBindings>,
+    /// Fixed 256-key membership derived from `bindings` whenever they are
+    /// published: the callback's owned-key guard reads one byte instead of
+    /// scanning the table per keystroke. Keys outside the 256-key range
+    /// are never bound.
+    pub(super) bound_vk: [bool; 256],
     /// Down-time physical routing pinned through the matching up: index by
     /// physical virtual key (all chord keys fit in one byte), value is the
     /// canonical key plus explicit action the down routed to. A mid-hold

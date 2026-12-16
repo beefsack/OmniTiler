@@ -27,11 +27,6 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-/// One classifier remap entry: a rebound physical chord routes into the
-/// existing action classifier at its canonical virtual key plus explicit
-/// action (see [`crate::snapkey::ChordRemap`]).
-use crate::snapkey::{ChordDisable, ChordRemap};
-
 mod catalog;
 mod chords;
 mod effective;
@@ -43,7 +38,7 @@ mod windows_catalog;
 
 pub use catalog::{
     BindingDef, BindingFamily, LaunchKind, OUTPUT_SEND_CONFLICT, RESIZE_CONFLICT, SnapFamilyOp,
-    ToggleKind, WorkspaceHistoryKind, binding_action, binding_arm_text, binding_canonical_vk,
+    ToggleKind, WorkspaceHistoryKind, binding_action_id, binding_arm_text, binding_canonical_vk,
     binding_catalog, binding_modifiers_ok, binding_wants_alt, binding_wants_ctrl,
     binding_wants_shift, chord_conflict,
 };
@@ -51,7 +46,7 @@ pub use chords::{
     Chord, VK_0, VK_DOWN, VK_G, VK_LEFT, VK_RIGHT, VK_TAB, VK_UP, is_lock_chord, parse_chord,
     render_chord, vk_for_key_name,
 };
-pub use effective::{EffectiveBinding, build_disabled, build_remap, effective_bindings};
+pub use effective::{EffectiveBinding, build_bindings, effective_bindings};
 pub use persistence::{
     LiveSettings, LoadOutcome, PollOutcome, load_from_dir, poll_for_change, save_to_dir,
     settings_file_path,

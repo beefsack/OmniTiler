@@ -13,8 +13,7 @@ use tiler_windows::settings::{
     compatible_disabled_ids,
 };
 use tiler_windows::snapkey::{
-    ChordAction, Classified, KeyboardConfig, SnapClassify, VK_CONTROL, VK_H, VK_LWIN, VK_TAB,
-    WorkspaceHistoryOp,
+    Classified, KeyboardConfig, SnapClassify, VK_CONTROL, VK_H, VK_LWIN, VK_TAB, WorkspaceHistoryOp,
 };
 
 fn takeover() -> KeyboardConfig {
@@ -193,18 +192,13 @@ fn classifier_routes_history_through_remap_and_suppression() {
         },
     );
     tiler_windows::settings::validate_settings(&settings).expect("valid");
-    let remap = tiler_windows::settings::build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap[0].action, ChordAction::WorkspacePrev);
     let mut m = SnapClassify::new(takeover());
-    m.set_remap(remap);
-    m.set_disabled(tiler_windows::settings::build_disabled(&settings));
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_ctrl(&mut m);
     assert_eq!(history_down(&mut m, 0x55), WorkspaceHistoryOp::Prev);
     // Rebound-away canonical passes through on a fresh machine.
     let mut plain = SnapClassify::new(takeover());
-    plain.set_remap(tiler_windows::settings::build_remap(&settings));
-    plain.set_disabled(tiler_windows::settings::build_disabled(&settings));
+    plain.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_ctrl(&mut plain);
     assert_eq!(
         SnapClassify::push(&mut plain, VK_H, false, true, false),
@@ -220,7 +214,7 @@ fn classifier_routes_history_through_remap_and_suppression() {
         },
     );
     let mut m = SnapClassify::new(takeover());
-    m.set_disabled(tiler_windows::settings::build_disabled(&settings));
+    m.set_bindings(tiler_windows::settings::build_bindings(&settings));
     win_ctrl(&mut m);
     assert_eq!(SnapClassify::push(&mut m, VK_TAB, false, true, false), None);
     assert_eq!(SnapClassify::push(&mut m, VK_TAB, true, true, false), None);

@@ -1,81 +1,149 @@
 #![forbid(unsafe_code)]
-use super::chords::{
-    digit_repeat_live, history_repeat_live, index_direction, is_letter_l, resize_mode_for_action,
-    resize_repeat_live, snap_op_admits, snap_repeat_live,
-};
+use super::chords::index_direction;
+use super::intents::GArm;
 use super::*;
 
+use tiler_core::shortcuts::ActionId;
+
 impl SnapClassify {
-    /// Owned-chord dispatch for [`SnapClassify::push`]: `physical` opened the
-    /// hold (or repeats it), `vk` is its down-time canonical key and `action`
-    /// its explicit arm. Family pairing, op pinning, gate riding, and mask
-    /// semantics are unchanged; the central guard above guarantees only true
-    /// owners arrive here.
+    /// Owned-chord dispatch for [`SnapClassify::push`]: `hold_slot` is the
+    /// down-time canonical key the compiled route pinned and `action` its
+    /// core action. Every arm is already validated by the bindings lookup
+    /// that opened (or repeats) the hold, so family bodies only pair slots,
+    /// pin ops, and ride the gate. Repeats dispatch only while `route_live`
+    /// still resolves the physical chord to the pinned route.
     pub(super) fn push_owned(
         &mut self,
-        physical: u32,
-        vk: u32,
-        action: ChordAction,
+        hold_slot: u32,
+        action: ActionId,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
         match action {
-            ChordAction::WorkspacePrevious
-            | ChordAction::WorkspacePrev
-            | ChordAction::WorkspaceNext => {
-                return self.push_history(physical, vk, action, is_up, foreground, route_live);
+            a if (ActionId::FocusLeft..=ActionId::FocusRight).contains(&a)
+                || (ActionId::MoveLeft..=ActionId::MoveRight).contains(&a) => {}
+            a if (ActionId::ResizeGrowLeft..=ActionId::ResizeGrowRight).contains(&a)
+                || (ActionId::ResizeShrinkLeft..=ActionId::ResizeShrinkRight).contains(&a) =>
+            {
+                let mode =
+                    if (ActionId::ResizeGrowLeft..=ActionId::ResizeGrowRight).contains(&action) {
+                        ResizeMode::Outwards
+                    } else {
+                        ResizeMode::Inwards
+                    };
+                return self.push_resize(hold_slot, mode, is_up, foreground, route_live);
             }
-            ChordAction::WorkspaceDigit | ChordAction::WorkspaceStayDigit => {
-                return self.push_digit(vk, action, is_up, foreground, route_live);
+            a if (ActionId::WorkspaceSelect1..=ActionId::WorkspaceSelectTrailing).contains(&a) => {
+                return self.push_digit(
+                    hold_slot,
+                    WorkspaceOp::Select,
+                    true,
+                    is_up,
+                    foreground,
+                    route_live,
+                );
             }
-            ChordAction::WorkspaceSendPrev
-            | ChordAction::WorkspaceSendNext
-            | ChordAction::WorkspaceSendStayPrev
-            | ChordAction::WorkspaceSendStayNext => {
-                return self.push_relative_send(vk, action, is_up, foreground, route_live);
+            a if (ActionId::WorkspaceSend1..=ActionId::WorkspaceSendTrailing).contains(&a) => {
+                return self.push_digit(
+                    hold_slot,
+                    WorkspaceOp::Send,
+                    true,
+                    is_up,
+                    foreground,
+                    route_live,
+                );
             }
-            ChordAction::WorkspaceOutputFollow | ChordAction::WorkspaceOutputStay => {
-                return self.push_output(vk, action, is_up, foreground, route_live);
+            a if (ActionId::WorkspaceStay1..=ActionId::WorkspaceStayTrailing).contains(&a) => {
+                return self.push_digit(
+                    hold_slot,
+                    WorkspaceOp::Send,
+                    false,
+                    is_up,
+                    foreground,
+                    route_live,
+                );
             }
-            ChordAction::WorkspaceMigrate => {
-                return self.push_migrate(vk, is_up, foreground, route_live);
+            ActionId::WorkspaceSendPrev => {
+                return self.push_relative_send(hold_slot, -1, true, is_up, foreground, route_live);
             }
-            ChordAction::Maximize => {
+            ActionId::WorkspaceSendNext => {
+                return self.push_relative_send(hold_slot, 1, true, is_up, foreground, route_live);
+            }
+            ActionId::WorkspaceStayPrev => {
+                return self
+                    .push_relative_send(hold_slot, -1, false, is_up, foreground, route_live);
+            }
+            ActionId::WorkspaceStayNext => {
+                return self.push_relative_send(hold_slot, 1, false, is_up, foreground, route_live);
+            }
+            a if (ActionId::SendOutputLeft..=ActionId::SendOutputRight).contains(&a) => {
+                return self.push_output(hold_slot, true, is_up, foreground, route_live);
+            }
+            a if (ActionId::SendOutputLeftStay..=ActionId::SendOutputRightStay).contains(&a) => {
+                return self.push_output(hold_slot, false, is_up, foreground, route_live);
+            }
+            a if (ActionId::MigrateWorkspaceLeft..=ActionId::MigrateWorkspaceRight)
+                .contains(&a) =>
+            {
+                return self.push_migrate(hold_slot, is_up, foreground, route_live);
+            }
+            ActionId::WorkspacePrevious => {
+                return self.push_history(
+                    hold_slot,
+                    WorkspaceHistoryOp::Previous,
+                    is_up,
+                    foreground,
+                    route_live,
+                );
+            }
+            ActionId::WorkspaceSelectPrev => {
+                return self.push_history(
+                    hold_slot,
+                    WorkspaceHistoryOp::Prev,
+                    is_up,
+                    foreground,
+                    route_live,
+                );
+            }
+            ActionId::WorkspaceSelectNext => {
+                return self.push_history(
+                    hold_slot,
+                    WorkspaceHistoryOp::Next,
+                    is_up,
+                    foreground,
+                    route_live,
+                );
+            }
+            ActionId::ToggleMaximize => {
                 return self.push_maximize(is_up, foreground, route_live);
             }
-            ChordAction::Orientation => {
+            ActionId::ToggleOrientation => {
                 return self.push_orientation(is_up, foreground, route_live);
             }
-            ChordAction::WorkspaceTiling => {
+            ActionId::ToggleWorkspaceTiling => {
                 return self.push_workspace_tiling(is_up, foreground, route_live);
             }
-            ChordAction::Fullscreen => {
+            ActionId::ToggleFullscreen => {
                 return self.push_fullscreen(is_up, foreground, route_live);
             }
-            ChordAction::Float => {
-                debug_assert!(is_float_vk(vk) || is_sticky_vk(vk));
-                return self.push_g(is_up, foreground, route_live);
+            ActionId::ToggleFloat => {
+                return self.push_g_arm(GArm::Float, is_up, foreground, route_live);
             }
-            ChordAction::Sticky => {
-                debug_assert!(is_float_vk(vk) || is_sticky_vk(vk));
-                return self.push_g(is_up, foreground, route_live);
+            ActionId::ToggleSticky => {
+                return self.push_g_arm(GArm::Sticky, is_up, foreground, route_live);
             }
-            ChordAction::LaunchBrowser => {
-                debug_assert!(is_launch_browser_vk(vk));
+            ActionId::LaunchBrowser => {
                 return self.push_launch(LaunchKind::Browser, is_up, foreground, route_live);
             }
-            ChordAction::LaunchTerminal => {
-                debug_assert!(is_launch_terminal_vk(vk));
+            ActionId::LaunchTerminal => {
                 return self.push_launch(LaunchKind::Terminal, is_up, foreground, route_live);
             }
-            ChordAction::ResizeOut | ChordAction::ResizeIn => {
-                return self.push_resize(vk, action, is_up, foreground, route_live);
-            }
-            ChordAction::Directional => {}
+            // Every catalog action routes above; this only satisfies
+            // exhaustiveness for the guard patterns.
+            _ => {}
         }
-        let physical_lock = physical == VK_L;
-        let idx = catalog_index(vk)?;
+        let idx = catalog_index(hold_slot)?;
         let direction = index_direction(idx);
         if is_up {
             if !self.key_down[idx] {
@@ -118,17 +186,7 @@ impl SnapClassify {
                 self.counts[idx].repeat += 1;
                 let op = self.key_op[idx].unwrap_or(SnapOp::Focus);
                 if self.key_origin[idx] {
-                    let live = self.enabled
-                        && self.gate_active
-                        && route_live
-                        && snap_repeat_live(
-                            self.shift,
-                            self.ctrl,
-                            self.alt,
-                            self.win_l || self.win_r,
-                            op,
-                        )
-                        && snap_op_admits(physical, op, self.allow_win_l);
+                    let live = self.enabled && self.gate_active && route_live;
                     self.counts[idx].consumed += 1;
                     // Only a Win-held repeat rearms the Start-menu mask: a
                     // bare repeat after Win-up stays swallowed but must not
@@ -158,23 +216,11 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                if self.ctrl || self.alt || !(self.win_l || self.win_r) {
-                    return None;
-                }
-                let op = if self.shift {
+                let op = if (ActionId::MoveLeft..=ActionId::MoveRight).contains(&action) {
                     SnapOp::Move
                 } else {
                     SnapOp::Focus
                 };
-                // Unshifted physical Win+L is the OS lock chord: without explicit
-                // opt-in it passes through untracked, so its paired key-up also
-                // passes. The fence keys on the physical chord: a safe rebound
-                // into the canonical L slot works without opt-in.
-                // Established opt-in exception: an ordinary LL hook cannot
-                // reliably intercept it; left unchanged.
-                if op == SnapOp::Focus && is_letter_l(idx) && physical_lock && !self.allow_win_l {
-                    return None;
-                }
                 self.key_down[idx] = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.key_origin[idx] = origin;
@@ -223,14 +269,13 @@ impl SnapClassify {
     /// mid-hold) stays swallowed without dispatching until its matching up.
     fn push_resize(
         &mut self,
-        vk: u32,
-        action: ChordAction,
+        hold_slot: u32,
+        mode: ResizeMode,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
-        let idx = catalog_index(vk)?;
-        let mode = resize_mode_for_action(action)?;
+        let idx = catalog_index(hold_slot)?;
         let direction = index_direction(idx);
         if is_up {
             if !self.resize_down[idx] {
@@ -273,16 +318,7 @@ impl SnapClassify {
                 self.resize_counts[idx].repeat += 1;
                 let pinned = self.resize_mode[idx].unwrap_or(mode);
                 if self.resize_origin[idx] {
-                    let live = self.enabled
-                        && self.gate_active
-                        && route_live
-                        && resize_repeat_live(
-                            self.shift,
-                            self.ctrl,
-                            self.alt,
-                            self.win_l || self.win_r,
-                            pinned,
-                        );
+                    let live = self.enabled && self.gate_active && route_live;
                     self.resize_counts[idx].consumed += 1;
                     // Only a Win-held repeat rearms the Start-menu mask: a
                     // bare repeat after Win-up stays swallowed but must not
@@ -314,16 +350,6 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                // Fresh down: Win+Alt with no Ctrl; Shift must select the
-                // bound mode (outwards unshifted, inwards shifted). The Alt
-                // arm is exact: unknown extra Ctrl or a missing Win/Alt
-                // refuses with no pin, so the paired key-up passes too.
-                if !(self.win_l || self.win_r) || !self.alt || self.ctrl {
-                    return None;
-                }
-                if self.shift != (mode == ResizeMode::Inwards) {
-                    return None;
-                }
                 self.resize_down[idx] = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.resize_origin[idx] = origin;
@@ -372,20 +398,13 @@ impl SnapClassify {
     /// dispatching until its matching up.
     fn push_history(
         &mut self,
-        _physical: u32,
-        vk: u32,
-        action: ChordAction,
+        hold_slot: u32,
+        op: WorkspaceHistoryOp,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
-        let idx = history_index(vk)?;
-        let op = match action {
-            ChordAction::WorkspacePrevious => WorkspaceHistoryOp::Previous,
-            ChordAction::WorkspacePrev => WorkspaceHistoryOp::Prev,
-            ChordAction::WorkspaceNext => WorkspaceHistoryOp::Next,
-            _ => return None,
-        };
+        let idx = history_index(hold_slot)?;
         if is_up {
             if !self.hist_down[idx] {
                 return None;
@@ -423,15 +442,7 @@ impl SnapClassify {
                 self.hist_counts[idx].repeat += 1;
                 let pinned = self.hist_op[idx].unwrap_or(op);
                 if self.hist_origin[idx] {
-                    let live = self.enabled
-                        && self.gate_active
-                        && route_live
-                        && history_repeat_live(
-                            self.ctrl,
-                            self.shift,
-                            self.alt,
-                            self.win_l || self.win_r,
-                        );
+                    let live = self.enabled && self.gate_active && route_live;
                     self.hist_counts[idx].consumed += 1;
                     if self.win_l || self.win_r {
                         self.mask_pending = true;
@@ -460,9 +471,6 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                if !self.ctrl || self.shift || self.alt || !(self.win_l || self.win_r) {
-                    return None;
-                }
                 self.hist_down[idx] = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.hist_origin[idx] = origin;
@@ -507,19 +515,17 @@ impl SnapClassify {
     /// dispatching until its matching up.
     fn push_digit(
         &mut self,
-        vk: u32,
-        action: ChordAction,
+        hold_slot: u32,
+        op: WorkspaceOp,
+        follow: bool,
         is_up: bool,
         foreground: bool,
         route_live: bool,
     ) -> Option<Classified> {
-        if !(VK_0..=VK_9).contains(&vk) {
+        if !(VK_0..=VK_9).contains(&hold_slot) {
             return None;
         }
-        let slot = (vk - VK_0) as usize;
-        // Explicit stay action pins follow=false; the direct digit arm pins
-        // follow from Shift (Shift sends and follows, unshifted selects).
-        let stay = action == ChordAction::WorkspaceStayDigit;
+        let slot = (hold_slot - VK_0) as usize;
         if is_up {
             if !self.digit_down[slot] {
                 return None;
@@ -531,7 +537,6 @@ impl SnapClassify {
             self.digit_op[slot] = None;
             let follow = self.digit_follow[slot];
             self.digit_follow[slot] = true;
-            self.digit_ctrl[slot] = false;
             self.digit_counts[slot].up += 1;
             if origin {
                 self.digit_counts[slot].consumed += 1;
@@ -567,29 +572,11 @@ impl SnapClassify {
                 let op = self.digit_op[slot].unwrap_or(WorkspaceOp::Select);
                 let follow = self.digit_follow[slot];
                 if self.digit_origin[slot] {
-                    // Stay repeats dispatch only while the live combination
-                    // still matches the pinned arm (Win+Shift plus the pinned
-                    // Ctrl); follow/select repeats ride `digit_repeat_live`,
-                    // which refuses Ctrl. Either way a mid-hold modifier flip
-                    // swallows without dispatching, leaking no repeat and
-                    // never flipping a stay into a follow.
-                    let live = self.enabled
-                        && self.gate_active
-                        && route_live
-                        && if follow {
-                            digit_repeat_live(
-                                self.shift,
-                                self.ctrl,
-                                self.alt,
-                                self.win_l || self.win_r,
-                                op,
-                            )
-                        } else {
-                            self.shift
-                                && self.ctrl == self.digit_ctrl[slot]
-                                && !self.alt
-                                && (self.win_l || self.win_r)
-                        };
+                    // Repeats dispatch only while the live chord still
+                    // resolves to this route; a mid-hold modifier flip
+                    // resolves elsewhere (or nowhere), so it swallows
+                    // without dispatching and never flips arms.
+                    let live = self.enabled && self.gate_active && route_live;
                     self.digit_counts[slot].consumed += 1;
                     // Win-held repeats only rearm the mask; bare repeats
                     // after Win-up stay swallowed without a new obligation.
@@ -622,35 +609,11 @@ impl SnapClassify {
                     }))
                 }
             } else {
-                // Digit follow/select refuse Ctrl/Alt outright; numbered stay
-                // additionally accepts the Win+Ctrl+Shift backlog arm (Shift
-                // required, Alt never). Direct Ctrl+Shift+digit chords still
-                // refuse above in `direct_action`: only an explicit stay
-                // rebind routes here.
-                if !(self.win_l || self.win_r) || self.alt {
-                    return None;
-                }
-                if stay {
-                    if !self.shift {
-                        return None;
-                    }
-                } else if self.ctrl {
-                    return None;
-                }
-                let op = if self.shift {
-                    WorkspaceOp::Send
-                } else {
-                    WorkspaceOp::Select
-                };
-                // Unshifted chords never stay: only shifted sends carry the
-                // follow/stay distinction.
-                let follow = if op == WorkspaceOp::Send { !stay } else { true };
                 self.digit_down[slot] = true;
                 let origin = self.enabled && self.gate_active && route_live;
                 self.digit_origin[slot] = origin;
                 self.digit_op[slot] = Some(op);
                 self.digit_follow[slot] = follow;
-                self.digit_ctrl[slot] = self.ctrl;
                 self.digit_counts[slot].down += 1;
                 if origin {
                     self.digit_counts[slot].consumed += 1;

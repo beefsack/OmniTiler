@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+use tiler_core::shortcuts::{ActionId, ModifierMask};
+
 /// Snapshot of the product keyboard policy for one owner run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardConfig {
     /// Master takeover switch (CLI `--no-keyboard-snap-takeover` clears it).
     /// Default on; when off the hook is never installed.
     pub takeover: bool,
-    /// Explicit opt-in for unshifted Win+L (CLI `--allow-win-l`).
-    /// Default off; Win+Shift+L is unaffected.
+    /// Explicit opt-in for unshifted Win+L (CLI `--allow-win-l`, merged over
+    /// the persisted value at owner build time). Default off; Win+Shift+L
+    /// is unaffected. The flat bindings always carry the Win+L route; this
+    /// runtime flag fences it in the classifier, so a CLI opt-in survives
+    /// settings reloads exactly like the persisted one.
     pub allow_win_l: bool,
 }
 
@@ -129,133 +134,47 @@ pub struct ResizeIntent {
     pub consumed: bool,
     pub announce: bool,
 }
-/// One classifier remap entry for a rebound shortcut binding: one rebound
-/// physical chord routes into the existing action classifier at its canonical
-/// virtual key plus explicit action. Entries carry the full modifier shape
-/// (Shift/Ctrl/Alt): the rebind's modifiers must match the binding's native
-/// arm, so the classifier's modifier-derived op keeps meaning what the
-/// binding says. Downs match the entry strictly; ups resolve through the
-/// down-time pin, so a mid-hold modifier flip still closes the pair instead
-/// of orphaning a stuck down slot (see [`SnapClassify::push`]). Entries are
-/// owner state, never callback state: the owner publishes the table and the
-/// callback only reads it through the machine (one cheap scan per event).
-/// `action` carries the explicit target arm (item 1 history vs item 2
-/// follow/stay vs focus/move/digit/toggle arms sharing one VK); unbound stay
-/// rows route into their canonical slot (shared with the follow arm on the
-/// same key) through the stay action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChordRemap {
-    pub from_vk: u32,
-    pub from_shift: bool,
-    pub from_ctrl: bool,
-    pub from_alt: bool,
-    pub action: ChordAction,
-    pub to_vk: u32,
-}
+/// Native virtual key: the low-level hook's key code, as parsed by the
+/// settings grammar. Plain `u32` — the classifier already works in native
+/// virtual keys end to end.
+pub type VirtualKey = u32;
 
-/// One classifier suppression entry for a disabled or rebound-away chord: a
-/// physical chord the owner no longer intercepts passes through untracked.
-/// Entries are full-modifier physical chords (virtual key plus the Shift/Ctrl/
-/// Alt state that selects the arm). Fresh downs check the rebound table first
-/// (a rebound claims its physical chord even when the old default is
-/// suppressed), then this table; in-flight consumed holds ride their stored
-/// down verdict to their paired key-up regardless of later table changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChordDisable {
-    pub vk: u32,
-    pub shift: bool,
-    pub ctrl: bool,
-    pub alt: bool,
-}
-
-/// Explicit action routing for one rebound chord: which classifier arm the
-/// physical chord enters. VK alone cannot identify focus vs relative select
-/// vs relative follow vs output follow arms sharing one key; the action pins
-/// it. Item 1 uses the three history actions; item 2 adds numbered stay plus
-/// relative follow/stay (prev/next each); item 5 adds output follow/stay
-/// (direction from the canonical key); existing arms keep their
-/// meaning through the same plumbing for later items (unbound stay rows ride
-/// their canonical slot through the stay action).
+/// Compiled route for one effective physical chord: the canonical core
+/// action plus the hold slot the down pins to. The slot preserves the old
+/// routing identity exactly: default chords (and keep-equivalent rebinds)
+/// pin the physical key, so alias rows (letter plus arrow) keep distinct
+/// holds; a true rebind pins its row's canonical slot
+/// (`binding_canonical_vk`), sharing it with kept defaults on that key, so
+/// concurrent holds collide or dispatch exactly as they did when the
+/// classifier derived the arm from live modifiers. That identity cannot be
+/// recovered from the action alone — two rows route to one action through
+/// two slots — which is why it is compiled into the value at build time
+/// instead of derived at callback time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChordAction {
-    Directional,
-    WorkspaceDigit,
-    WorkspaceStayDigit,
-    WorkspaceSendPrev,
-    WorkspaceSendNext,
-    WorkspaceSendStayPrev,
-    WorkspaceSendStayNext,
-    WorkspaceOutputFollow,
-    WorkspaceOutputStay,
-    WorkspaceMigrate,
-    Maximize,
-    Fullscreen,
-    Float,
-    Sticky,
-    Orientation,
-    WorkspaceTiling,
-    LaunchBrowser,
-    LaunchTerminal,
-    WorkspacePrevious,
-    WorkspacePrev,
-    WorkspaceNext,
-    ResizeOut,
-    ResizeIn,
+pub struct BindingRoute {
+    pub action: ActionId,
+    pub hold_slot: VirtualKey,
 }
 
-impl ChordAction {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Directional => "directional",
-            Self::WorkspaceDigit => "workspace-digit",
-            Self::WorkspaceStayDigit => "workspace-stay-digit",
-            Self::WorkspaceSendPrev => "workspace-send-prev",
-            Self::WorkspaceSendNext => "workspace-send-next",
-            Self::WorkspaceSendStayPrev => "workspace-send-stay-prev",
-            Self::WorkspaceSendStayNext => "workspace-send-stay-next",
-            Self::WorkspaceOutputFollow => "workspace-output-follow",
-            Self::WorkspaceOutputStay => "workspace-output-stay",
-            Self::WorkspaceMigrate => "workspace-migrate",
-            Self::Maximize => "maximize",
-            Self::Fullscreen => "fullscreen",
-            Self::Float => "float",
-            Self::Sticky => "sticky",
-            Self::Orientation => "orientation",
-            Self::WorkspaceTiling => "workspace-tiling",
-            Self::LaunchBrowser => "launch-browser",
-            Self::LaunchTerminal => "launch-terminal",
-            Self::WorkspacePrevious => "workspace-previous",
-            Self::WorkspacePrev => "workspace-prev",
-            Self::WorkspaceNext => "workspace-next",
-            Self::ResizeOut => "resize-out",
-            Self::ResizeIn => "resize-in",
-        }
-    }
-}
+/// Flat effective binding map: one compiled route per effective physical
+/// chord, keyed by the full logical modifier mask (`Primary` is the
+/// mandatory Win) plus the physical virtual key. A miss — no Win held, an
+/// unbound chord, a disabled or rebound-away default — passes through
+/// untracked. Built once per published settings snapshot; the callback
+/// only reads it.
+pub type ChordBindings = std::collections::HashMap<(ModifierMask, VirtualKey), BindingRoute>;
 
 /// Down-time physical routing pinned through the matching up: the canonical
 /// key plus the explicit action the down routed to. A mid-hold table change
 /// can neither orphan the hold nor leak its pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PinnedRoute {
-    pub(super) canon: u32,
-    pub(super) action: ChordAction,
+    pub(super) hold_slot: VirtualKey,
+    pub(super) action: ActionId,
 }
 
 /// Physical routing-table size: every chord virtual key fits in one byte.
 pub(super) const PIN_KEYS: usize = 256;
-
-/// Fresh-down routing outcome for one physical chord (see
-/// [`SnapClassify::fresh_route`], a private helper).
-pub(super) enum Route {
-    /// Routes into the classifier at the canonical key plus explicit action.
-    Remap(ChordAction, u32),
-    /// Passes through untracked.
-    Suppressed,
-    /// Classifies as itself.
-    Direct,
-}
 
 /// Which key edge an approved chord represents. Repeats are held-key
 /// auto-repeats; only downs and repeats dispatch, ups just close the pair.
@@ -417,17 +336,9 @@ pub const fn relative_send_delta(vk: u32) -> Option<i32> {
     }
 }
 
-/// Whether a live modifier/Win combination still matches a pinned relative
-/// send: Win+Ctrl+Shift held, no Alt, Win still held. Same
-/// swallow-but-don't-dispatch contract as digit repeats; follow/stay rides
-/// the pinned intent, never the live modifiers.
-pub(super) fn relative_send_repeat_live(ctrl: bool, shift: bool, alt: bool, win: bool) -> bool {
-    ctrl && shift && !alt && win
-}
-
 /// Item 14 migration slot index for a canonical letter key: 0 H (left),
 /// 1 L (right), 2 K (up), 3 J (down). Arrow aliases route into their
-/// direction's letter slot through the rebound table, so they share the
+/// direction's letter slot through the compiled bindings, so they share the
 /// letter's hold; a bare arrow canonical never arrives here (direct
 /// Win+Ctrl+Alt+Shift chords refuse) and refuses.
 #[must_use]
@@ -450,21 +361,6 @@ pub(super) fn migrate_direction(idx: usize) -> Direction {
         2 => Direction::Up,
         _ => Direction::Down,
     }
-}
-
-/// Whether a live modifier/Win combination still matches a pinned output
-/// send (item 5): Win+Ctrl+Alt held, Win still held, Shift still matching the
-/// pinned arm (direct follow pins unshifted; a stay row rebound with Shift
-/// pins Shift). Same swallow-but-don't-dispatch contract as relative sends;
-/// follow/stay rides the pinned intent, never the live modifiers.
-pub(super) fn output_repeat_live(
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    win: bool,
-    pinned_shift: bool,
-) -> bool {
-    ctrl && alt && win && (shift == pinned_shift)
 }
 
 /// True only for the maximize-toggle chord key (Win+M, KDE Meta+M parity).
@@ -539,91 +435,6 @@ pub(super) fn index_direction(idx: usize) -> Direction {
         2 | 6 => Direction::Up,
         _ => Direction::Right,
     }
-}
-
-/// True only for the letter L slot (unshifted Win+L is the OS lock chord).
-pub(super) fn is_letter_l(idx: usize) -> bool {
-    idx == 3
-}
-
-/// Whether a live modifier/Win combination still matches a pinned directional
-/// op: no extra modifiers, Win still held, Shift still selecting the pinned
-/// op, and the Win+L opt-in still satisfied. Consumed-hold repeats stay
-/// swallowed regardless; only this decides the repeat `announce` (dispatch).
-pub(super) fn snap_repeat_live(shift: bool, ctrl: bool, alt: bool, win: bool, op: SnapOp) -> bool {
-    !ctrl && !alt && win && (shift == (op == SnapOp::Move))
-}
-
-/// Physical Win+L opt-in fence for a pinned directional op: an unshifted
-/// (focus) physical L without opt-in never dispatches, so a Shift+L move hold
-/// whose Shift is released mid-hold swallows its repeats without dispatching.
-/// Takes the physical chord key: a safe rebound into the canonical L slot is
-/// not the OS lock chord and always admits.
-pub(super) fn snap_op_admits(physical_vk: u32, op: SnapOp, allow_win_l: bool) -> bool {
-    !(op == SnapOp::Focus && physical_vk == VK_L && !allow_win_l)
-}
-
-/// Whether a live modifier/Win combination still matches a pinned workspace
-/// op: no extra modifiers, Win still held, Shift still selecting the pinned
-/// op. Same swallow-but-don't-dispatch contract as [`snap_repeat_live`].
-pub(super) fn digit_repeat_live(
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-    win: bool,
-    op: WorkspaceOp,
-) -> bool {
-    !ctrl && !alt && win && (shift == (op == WorkspaceOp::Send))
-}
-
-/// Whether a live modifier/Win combination still matches a pinned resize
-/// mode: Win+Alt held, no Ctrl, Win still held, Shift still selecting the
-/// pinned mode (unshifted outwards, Shifted inwards). Same
-/// swallow-but-don't-dispatch contract as [`snap_repeat_live`]: the repeat
-/// arm stays pinned to the required modifiers/action.
-pub(super) fn resize_repeat_live(
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-    win: bool,
-    mode: ResizeMode,
-) -> bool {
-    alt && !ctrl && win && (shift == (mode == ResizeMode::Inwards))
-}
-
-/// Resize mode for a Shift state: unshifted Alt grows outwards, Shift+Alt
-/// shrinks inwards.
-pub(super) fn resize_mode_for_shift(shift: bool) -> ResizeMode {
-    if shift {
-        ResizeMode::Inwards
-    } else {
-        ResizeMode::Outwards
-    }
-}
-
-/// Explicit resize action for a mode: the bound action carries the mode, so
-/// a resize intent can never be disguised as a move.
-pub(super) fn resize_action_for_mode(mode: ResizeMode) -> ChordAction {
-    match mode {
-        ResizeMode::Outwards => ChordAction::ResizeOut,
-        ResizeMode::Inwards => ChordAction::ResizeIn,
-    }
-}
-
-/// Resize mode for an explicit bound action.
-pub(super) fn resize_mode_for_action(action: ChordAction) -> Option<ResizeMode> {
-    match action {
-        ChordAction::ResizeOut => Some(ResizeMode::Outwards),
-        ChordAction::ResizeIn => Some(ResizeMode::Inwards),
-        _ => None,
-    }
-}
-
-/// Whether a live modifier/Win combination still matches a pinned history
-/// op: Win+Ctrl held, no Shift/Alt, Win still held. Same
-/// swallow-but-don't-dispatch contract as directional repeats.
-pub(super) fn history_repeat_live(ctrl: bool, shift: bool, alt: bool, win: bool) -> bool {
-    ctrl && !shift && !alt && win
 }
 
 /// Collision refusal from the live owner's hold shape: same variant and

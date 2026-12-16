@@ -8,11 +8,20 @@ fn enabled() -> KeyboardConfig {
     }
 }
 
+/// Classifier with the default catalog compiled in (see tests_history).
+fn bound() -> super::SnapClassify {
+    let mut m = super::SnapClassify::new(enabled());
+    m.set_bindings(crate::settings::build_bindings(
+        &crate::settings::Settings::default(),
+    ));
+    m
+}
+
 #[test]
 fn preheld_shift_selects_move_on_fresh_down() {
     // Preheld Shift (held before install, tracked state clear) binds from
     // the async sample so the fresh down resolves move, not focus.
-    let mut m = super::SnapClassify::new(enabled());
+    let mut m = bound();
     super::SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     assert!(!m.tracked_modifiers().2);
     m.sync_shift_from_async(true);
@@ -30,7 +39,7 @@ fn preheld_shift_selects_move_on_fresh_down() {
 fn missed_shift_up_resolves_focus_on_fresh_down() {
     // Missed Shift-up (tracked held, physical released) syncs back so a
     // fresh down resolves focus, not a stale move.
-    let mut m = super::SnapClassify::new(enabled());
+    let mut m = bound();
     super::SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     super::SnapClassify::push(&mut m, super::VK_SHIFT, false, true, false);
     assert!(m.tracked_modifiers().2);
@@ -48,7 +57,7 @@ fn missed_shift_up_resolves_focus_on_fresh_down() {
 fn armed_hold_keeps_down_time_op_across_sync() {
     // Syncing Shift mid-hold never flips the armed op: repeats and the
     // paired up ride the pinned down-time op.
-    let mut m = super::SnapClassify::new(enabled());
+    let mut m = bound();
     super::SnapClassify::push(&mut m, VK_LWIN, false, true, false);
     let down = super::SnapClassify::push(&mut m, super::VK_H, false, true, false)
         .and_then(|ev| match ev {

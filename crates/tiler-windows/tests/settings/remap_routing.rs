@@ -1,6 +1,18 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+fn focus_left_u_settings() -> Settings {
+    let mut settings = Settings::default();
+    settings.bindings.insert(
+        "focus-left".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+U".to_owned()),
+        },
+    );
+    settings
+}
+
 #[test]
 fn rebind_routes_single_arm_and_old_default_passes_through() {
     // focus-left rebound Win+H -> Win+U: unshifted Win+U focuses left, the
@@ -15,31 +27,32 @@ fn rebind_routes_single_arm_and_old_default_passes_through() {
         },
     );
     tiler_windows::settings::validate_settings(&settings).expect("valid");
-    let remap = tiler_windows::settings::build_remap(&settings);
+    let bindings = build_bindings(&settings);
     assert_eq!(
-        remap,
-        vec![ChordRemap {
-            from_vk: VK_U,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: false,
-            action: tiler_windows::snapkey::ChordAction::Directional,
-            to_vk: VK_H
-        },]
+        bindings
+            .get(&(
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                VK_U
+            ))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((tiler_core::shortcuts::ActionId::FocusLeft, VK_H))
     );
-    let disabled = build_disabled(&settings);
-    assert_eq!(
-        disabled,
-        vec![ChordDisable {
-            vk: VK_H,
-            shift: false,
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
             ctrl: false,
-            alt: false
-        }]
-    );
+            alt: false,
+            shift: false,
+        },
+        VK_H
+    )));
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(remap);
-    machine.set_disabled(disabled);
+    machine.set_bindings(bindings);
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("down");
     let Classified::Snap(intent) = down else {
@@ -52,20 +65,7 @@ fn rebind_routes_single_arm_and_old_default_passes_through() {
     assert!(up.consumed() && !up.announce());
     // Shifted Win+U is not the rebound: passes through untracked.
     let mut shifted = SnapClassify::new(takeover());
-    shifted.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: tiler_windows::snapkey::ChordAction::Directional,
-        to_vk: VK_H,
-    }]);
-    shifted.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    shifted.set_bindings(build_bindings(&settings));
     SnapClassify::push(&mut shifted, VK_LWIN, false, true, false);
     SnapClassify::push(&mut shifted, VK_SHIFT, false, true, false);
     assert_eq!(
@@ -102,8 +102,7 @@ fn focus_right_safe_rebind_needs_no_win_l_opt_in() {
     );
     tiler_windows::settings::validate_settings(&settings).expect("valid");
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(tiler_windows::settings::build_remap(&settings));
-    machine.set_disabled(build_disabled(&settings));
+    machine.set_bindings(build_bindings(&settings));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("down");
     let Classified::Snap(intent) = down else {
@@ -124,7 +123,9 @@ fn focus_right_safe_rebind_needs_no_win_l_opt_in() {
 
 #[test]
 fn takeover_off_preserves_consumed_release_and_mask() {
+    let bindings = build_bindings(&Settings::default());
     let mut machine = SnapClassify::new(takeover());
+    machine.set_bindings(bindings.clone());
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_H, false, true, false).expect("down");
     assert!(down.consumed());
@@ -140,6 +141,7 @@ fn takeover_off_preserves_consumed_release_and_mask() {
     );
     // A fresh chord while off passes through with its pair, never consuming.
     let mut off = SnapClassify::new(KeyboardConfig::disabled());
+    off.set_bindings(bindings);
     SnapClassify::push(&mut off, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut off, VK_H, false, true, false).expect("down");
     assert!(!down.consumed() && !down.announce());
@@ -153,19 +155,12 @@ fn mid_hold_remap_removal_pins_pairing_and_swallows() {
     // without dispatching, the pair still closes consumed, and a fresh
     // press afterwards passes through (no orphan slot, no leaked up).
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: tiler_windows::snapkey::ChordAction::Directional,
-        to_vk: VK_H,
-    }]);
+    machine.set_bindings(build_bindings(&focus_left_u_settings()));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("down");
     assert!(down.consumed() && down.announce());
     assert!(machine.key_is_down(VK_U));
-    machine.set_remap(Vec::new());
+    machine.set_bindings(tiler_windows::snapkey::ChordBindings::default());
     // Pinned repeat: swallowed, never re-dispatched under the new tables.
     let repeat = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("repeat");
     assert!(repeat.consumed() && !repeat.announce());
@@ -189,15 +184,19 @@ fn mid_hold_disable_gates_repeat_dispatch_but_keeps_pair() {
     // Consumed Win+H, default disabled mid-hold: the repeat stays swallowed
     // without dispatching (no stale action), the pair still closes consumed.
     let mut machine = SnapClassify::new(takeover());
+    machine.set_bindings(build_bindings(&Settings::default()));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_H, false, true, false).expect("down");
     assert!(down.consumed() && down.announce());
-    machine.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    let mut disabled_settings = Settings::default();
+    disabled_settings.bindings.insert(
+        "focus-left".to_owned(),
+        BindingSetting {
+            state: BindingState::Disabled,
+            chord: None,
+        },
+    );
+    machine.set_bindings(build_bindings(&disabled_settings));
     let repeat = SnapClassify::push(&mut machine, VK_H, false, true, false).expect("repeat");
     assert!(repeat.consumed() && !repeat.announce());
     let up = SnapClassify::push(&mut machine, VK_H, true, true, false).expect("up");
@@ -221,11 +220,32 @@ fn keep_equivalent_rebind_routes_natively() {
         },
     );
     tiler_windows::settings::validate_settings(&settings).expect("valid");
-    assert!(tiler_windows::settings::build_remap(&settings).is_empty());
-    assert!(build_disabled(&settings).is_empty());
+    let bindings = build_bindings(&settings);
+    assert_eq!(
+        bindings
+            .get(&(
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                VK_H
+            ))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((tiler_core::shortcuts::ActionId::FocusLeft, VK_H))
+    );
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        VK_U
+    )));
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(tiler_windows::settings::build_remap(&settings));
-    machine.set_disabled(build_disabled(&settings));
+    machine.set_bindings(bindings);
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_H, false, true, false).expect("down");
     let Classified::Snap(intent) = down else {
@@ -240,15 +260,16 @@ fn remap_up_survives_mid_hold_shift_flip() {
     // Sticky rebound onto Win+Shift+Q: a Shift release before key-up must
     // still close the pair instead of orphaning a stuck hold. Single-polarity:
     // the custom chord matches the sticky (shifted) arm.
+    let mut sticky_settings = Settings::default();
+    sticky_settings.bindings.insert(
+        "toggle-sticky".to_owned(),
+        BindingSetting {
+            state: BindingState::Rebind,
+            chord: Some("Win+Shift+Q".to_owned()),
+        },
+    );
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(vec![ChordRemap {
-        from_vk: VK_Q,
-        from_shift: true,
-        from_ctrl: false,
-        from_alt: false,
-        action: tiler_windows::snapkey::ChordAction::Sticky,
-        to_vk: VK_G,
-    }]);
+    machine.set_bindings(build_bindings(&sticky_settings));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     SnapClassify::push(&mut machine, VK_SHIFT, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_Q, false, true, false).expect("down");
@@ -275,20 +296,7 @@ fn rebound_collision_shifted_native_never_repeats_owner() {
     // stay consumed with no stuck slot.
     use tiler_windows::snapkey::{SnapEdge, SnapOp};
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: tiler_windows::snapkey::ChordAction::Directional,
-        to_vk: VK_H,
-    }]);
-    machine.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    machine.set_bindings(build_bindings(&focus_left_u_settings()));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("U down");
     let Classified::Snap(focus) = down else {
@@ -333,20 +341,7 @@ fn suppressed_rebound_away_up_never_steals_owner_pair() {
     // must PASS untracked without closing U's slot; U up still consumed.
     // Old unpinned-up fallback mapped H up to canonical H and stole U's hold.
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: tiler_windows::snapkey::ChordAction::Directional,
-        to_vk: VK_H,
-    }]);
-    machine.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    machine.set_bindings(build_bindings(&focus_left_u_settings()));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("U down");
     assert!(down.consumed());
@@ -376,20 +371,7 @@ fn same_physical_rebound_pins_across_shift_flip() {
     // consumed. Per-binding single-polarity holds: shifted U never routes.
     use tiler_windows::snapkey::{SnapEdge, SnapOp};
     let mut machine = SnapClassify::new(takeover());
-    machine.set_remap(vec![ChordRemap {
-        from_vk: VK_U,
-        from_shift: false,
-        from_ctrl: false,
-        from_alt: false,
-        action: tiler_windows::snapkey::ChordAction::Directional,
-        to_vk: VK_H,
-    }]);
-    machine.set_disabled(vec![ChordDisable {
-        vk: VK_H,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }]);
+    machine.set_bindings(build_bindings(&focus_left_u_settings()));
     SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
     let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("U down");
     let Classified::Snap(focus) = down else {
@@ -418,38 +400,57 @@ fn three_colliders_pair_in_any_release_order_across_remap_change() {
     // owner rides its pin).
     const VK_I: u32 = 0x49;
     let tables = || {
-        (
-            vec![
-                ChordRemap {
-                    from_vk: VK_U,
-                    from_shift: false,
-                    from_ctrl: false,
-                    from_alt: false,
-                    action: tiler_windows::snapkey::ChordAction::Directional,
-                    to_vk: VK_H,
+        let mut map = tiler_windows::snapkey::ChordBindings::default();
+        map.insert(
+            (
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: true,
                 },
-                ChordRemap {
-                    from_vk: VK_I,
-                    from_shift: false,
-                    from_ctrl: false,
-                    from_alt: false,
-                    action: tiler_windows::snapkey::ChordAction::Directional,
-                    to_vk: VK_H,
+                VK_H,
+            ),
+            tiler_windows::snapkey::BindingRoute {
+                action: tiler_core::shortcuts::ActionId::MoveLeft,
+                hold_slot: VK_H,
+            },
+        );
+        map.insert(
+            (
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
                 },
-            ],
-            vec![ChordDisable {
-                vk: VK_H,
-                shift: false,
-                ctrl: false,
-                alt: false,
-            }],
-        )
+                VK_U,
+            ),
+            tiler_windows::snapkey::BindingRoute {
+                action: tiler_core::shortcuts::ActionId::FocusLeft,
+                hold_slot: VK_H,
+            },
+        );
+        map.insert(
+            (
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                VK_I,
+            ),
+            tiler_windows::snapkey::BindingRoute {
+                action: tiler_core::shortcuts::ActionId::FocusUp,
+                hold_slot: VK_H,
+            },
+        );
+        map
     };
     for owner_first in [false, true] {
         let mut machine = SnapClassify::new(takeover());
-        let (remap, disabled) = tables();
-        machine.set_remap(remap);
-        machine.set_disabled(disabled);
+        machine.set_bindings(tables());
         SnapClassify::push(&mut machine, VK_LWIN, false, true, false);
         let down = SnapClassify::push(&mut machine, VK_U, false, true, false).expect("U down");
         assert!(down.consumed() && down.announce());
@@ -465,7 +466,7 @@ fn three_colliders_pair_in_any_release_order_across_remap_change() {
         assert!(machine.key_is_down(VK_H));
         assert!(machine.key_is_down(VK_I));
         // Mapping vanishes mid-hold: pairs must still close consumed.
-        machine.set_remap(Vec::new());
+        machine.set_bindings(tiler_windows::snapkey::ChordBindings::default());
         if owner_first {
             let up = SnapClassify::push(&mut machine, VK_U, true, true, false).expect("U up");
             assert!(up.consumed() && !up.announce());

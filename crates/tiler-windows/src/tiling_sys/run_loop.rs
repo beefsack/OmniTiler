@@ -76,14 +76,10 @@ pub(super) fn run_tile_loop(
             }),
         );
     }
-    let last_remap = settings_live
-        .as_ref()
-        .map(|live| crate::settings::build_remap(&live.settings))
-        .unwrap_or_default();
-    let last_disabled = settings_live
-        .as_ref()
-        .map(|live| crate::settings::build_disabled(&live.settings))
-        .unwrap_or_default();
+    let last_bindings = std::sync::Arc::new(settings_live.as_ref().map_or_else(
+        || crate::settings::build_bindings(&crate::settings::Settings::default()),
+        |live| crate::settings::build_bindings(&live.settings),
+    ));
     // Taskbar pager starts from the last-good saved opt-out (default on);
     // live edits hot-apply later through the settings lane.
     let startup_pager = settings_live
@@ -134,8 +130,7 @@ pub(super) fn run_tile_loop(
         outer_gap,
         settings_live,
         settings_dir,
-        last_remap,
-        last_disabled,
+        last_bindings,
         scope_adopted: startup_scope,
         cli_overrides,
         snap_dropped: 0,

@@ -750,12 +750,10 @@ pub(super) fn apply_live_settings(
         takeover: !base.no_keyboard_snap_takeover,
         allow_win_l: base.allow_win_l,
     };
-    let remap = crate::settings::build_remap(&settings);
-    let disabled = crate::settings::build_disabled(&settings);
-    if keyboard != state.keyboard || remap != state.last_remap || disabled != state.last_disabled {
+    let bindings = std::sync::Arc::new(crate::settings::build_bindings(&settings));
+    if keyboard != state.keyboard || bindings != state.last_bindings {
         state.keyboard = keyboard;
-        state.last_remap = remap.clone();
-        state.last_disabled = disabled.clone();
+        state.last_bindings = bindings.clone();
         if state.input_bridge.is_some() {
             // Product path: the policy rides the next versioned snapshot
             // (generations assigned at offer time) and the pump applies it in
@@ -771,14 +769,13 @@ pub(super) fn apply_live_settings(
                     "event": "settings-keyboard",
                     "takeover": keyboard.takeover,
                     "allow_win_l": keyboard.allow_win_l,
-                    "remap": remap.len(),
-                    "disabled": disabled.len(),
+                    "bindings": bindings.len(),
                     "drained": 0,
                     "ack_pending": true,
                 }),
             );
         } else {
-            let drained = crate::snapkey::sys::apply_live_config(keyboard, &remap, &disabled);
+            let drained = crate::snapkey::sys::apply_live_config(keyboard, &bindings);
             lanes.push("keyboard");
             changed = true;
             log_json_at(
@@ -787,8 +784,7 @@ pub(super) fn apply_live_settings(
                     "event": "settings-keyboard",
                     "takeover": keyboard.takeover,
                     "allow_win_l": keyboard.allow_win_l,
-                    "remap": remap.len(),
-                    "disabled": disabled.len(),
+                    "bindings": bindings.len(),
                     "drained": drained,
                 }),
             );

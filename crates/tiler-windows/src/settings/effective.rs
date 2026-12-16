@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+use std::collections::HashMap;
+use tiler_core::shortcuts::ModifierMask;
+
+use crate::snapkey::{BindingRoute, ChordBindings};
+
 /// One effective (validated) binding: the persisted state plus the resolved
 /// live chords and whether the owner can intercept them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,140 +105,97 @@ pub fn effective_bindings(settings: &Settings) -> Vec<EffectiveBinding> {
     out
 }
 
-/// Build the live classifier remap from validated settings: one full-modifier
-/// entry per effective rebind (Shift/Ctrl/Alt matching the binding's native
-/// arm, resize included, float/fullscreen Ctrl alternates included). The rebound chord alone routes; the binding's old
-/// default chords pass through via [`build_disabled`]. A keep-equivalent
-/// rebind (custom chord exactly equal to one of the row's own defaults)
-/// claims nothing new and emits no entry; a same-key modifier-only rebind
-/// (Compatible Win+Ctrl+G over Win+G, Win+Ctrl+F11 over Win+F11) still emits
-/// its full-modifier entry so the new arm routes. Unbound stay rows
-/// route into their canonical slot (shared with the follow arm on the same
-/// key) through the explicit stay action; item 14 migration rows route into
-/// their canonical letter slot through the explicit migrate action; rebound
-/// resize rows route into their letter canonical slot through the
-/// mode-carrying resize action.
+/// Flat effective binding map for the classifier: one
+/// `(ModifierMask, virtual key) -> BindingRoute` entry per effective physical
+/// chord. `ModifierMask.primary` is the mandatory Win modifier every parsed
+/// settings chord carries, so a lookup miss (including no Win held) passes
+/// through untracked. Keep rows contribute every default chord, rebinds
+/// contribute only the custom chord (a keep-equivalent rebind therefore
+/// still suppresses the row's other alias defaults), and disabled rows
+/// contribute nothing; this is exactly the chord set the remap-plus-
+/// suppression pair routed before, with the row's canonical action carried
+/// by the value instead of derived from live modifiers. Hold slots preserve
+/// the old routing identity exactly: default chords (and keep-equivalent
+/// rebinds matching a default) pin the physical key, so alias defaults
+/// such as the resize letter and arrow keep distinct holds; only a true
+/// rebind pins the row's canonical slot, sharing it with kept rows on that
+/// key exactly as the old remapper did. Assumes
+/// `settings` already passed [`validate_settings`], which keeps effective
+/// chords unique; on a duplicate the first catalog row wins defensively.
+///
+/// Unshifted Win+L (the OS lock chord) always carries its focus-right
+/// route here; the classifier's runtime fence (the merged CLI/persisted
+/// `allow_win_l` policy) passes it to the OS unless opted in, so a CLI
+/// opt-in survives reloads independent of the persisted value.
 #[must_use]
-pub fn build_remap(settings: &Settings) -> Vec<ChordRemap> {
-    let mut defs = BTreeMap::new();
+pub fn build_bindings(settings: &Settings) -> ChordBindings {
+    let mut out: ChordBindings = HashMap::new();
     for def in binding_catalog() {
-        defs.insert(def.id, def);
-    }
-    let mut out = Vec::new();
-    for (id, setting) in &settings.bindings {
-        if setting.state != BindingState::Rebind {
-            continue;
-        }
-        let Some(def) = defs.get(id.as_str()) else {
-            continue;
-        };
         if !def.implemented {
             continue;
         }
-        let Some(text) = setting.chord.as_deref() else {
-            continue;
+        let action = binding_action_id(&def);
+        let canonical = binding_canonical_vk(&def);
+        let insert = |out: &mut ChordBindings, parsed: Chord, hold_slot: u32| {
+            out.entry((modifier_mask(&parsed), parsed.vk))
+                .or_insert(BindingRoute { action, hold_slot });
         };
-        let Ok(parsed) = parse_chord(text) else {
-            continue;
-        };
-        if !binding_modifiers_ok(def, parsed.shift, parsed.ctrl, parsed.alt) {
-            continue;
+        match settings.bindings.get(def.id) {
+            None
+            | Some(BindingSetting {
+                state: BindingState::Keep,
+                ..
+            }) => {
+                for default in def.defaults {
+                    if let Ok(parsed) = parse_chord(default) {
+                        insert(&mut out, parsed, parsed.vk);
+                    }
+                }
+            }
+            Some(BindingSetting {
+                state: BindingState::Disabled,
+                ..
+            }) => {}
+            Some(BindingSetting {
+                state: BindingState::Rebind,
+                chord: Some(text),
+            }) => {
+                if let Ok(parsed) = parse_chord(text)
+                    && binding_modifiers_ok(&def, parsed.shift, parsed.ctrl, parsed.alt)
+                {
+                    // Keep-equivalent rebinds (custom chord equals one of the
+                    // row's own defaults) routed natively before, pinning the
+                    // physical key; only true rebinds pin the canonical slot.
+                    let own_default = def
+                        .defaults
+                        .iter()
+                        .any(|default| parse_chord(default).ok() == Some(parsed));
+                    let hold_slot = if own_default {
+                        Some(parsed.vk)
+                    } else {
+                        canonical
+                    };
+                    if let Some(hold_slot) = hold_slot {
+                        insert(&mut out, parsed, hold_slot);
+                    }
+                }
+            }
+            Some(BindingSetting {
+                state: BindingState::Rebind,
+                chord: None,
+            }) => {}
         }
-        let action = binding_action(def);
-        let Some(to_vk) = binding_canonical_vk(def) else {
-            continue;
-        };
-        // Keep-equivalent rebinds (custom chord exactly equals one of the
-        // row's own defaults) route natively with no entry. Same-key
-        // modifier-only rebinds (Compatible Ctrl+G/F11 over Win+G/Win+F11)
-        // still route: only the exact chord match skips.
-        let own_default = def
-            .defaults
-            .iter()
-            .any(|default| parse_chord(default).ok() == Some(parsed));
-        if own_default {
-            continue;
-        }
-        out.push(ChordRemap {
-            from_vk: parsed.vk,
-            from_shift: parsed.shift,
-            from_ctrl: parsed.ctrl,
-            from_alt: parsed.alt,
-            action,
-            to_vk,
-        });
     }
-    out.sort_by_key(|entry| {
-        (
-            entry.from_vk,
-            entry.from_shift,
-            entry.from_ctrl,
-            entry.from_alt,
-        )
-    });
     out
 }
 
-/// Build the live classifier suppression table from validated settings: every
-/// disabled binding's default chord passes through, and every rebind's old
-/// default chord passes through (only the custom chord routes, via
-/// [`build_remap`]). Entries are full-modifier physical chords (resize rows
-/// contribute both their letter and arrow defaults). The rebound table wins
-/// over suppression for fresh downs, so a key claimed by a rebind still
-/// routes even when another row's old default names it.
-#[must_use]
-pub fn build_disabled(settings: &Settings) -> Vec<ChordDisable> {
-    let mut defs = BTreeMap::new();
-    for def in binding_catalog() {
-        defs.insert(def.id, def);
+/// Logical modifier mask for one parsed settings chord: Win is mandatory in
+/// the settings grammar, so `primary` always accompanies the chord.
+fn modifier_mask(chord: &Chord) -> ModifierMask {
+    ModifierMask {
+        primary: true,
+        ctrl: chord.ctrl,
+        alt: chord.alt,
+        shift: chord.shift,
     }
-    let mut out = Vec::new();
-    for (id, setting) in &settings.bindings {
-        let Some(def) = defs.get(id.as_str()) else {
-            continue;
-        };
-        if !def.implemented {
-            continue;
-        }
-        match setting.state {
-            BindingState::Keep => {}
-            BindingState::Disabled => {
-                for default in def.defaults {
-                    if let Ok(parsed) = parse_chord(default) {
-                        out.push(ChordDisable {
-                            vk: parsed.vk,
-                            shift: parsed.shift,
-                            ctrl: parsed.ctrl,
-                            alt: parsed.alt,
-                        });
-                    }
-                }
-            }
-            BindingState::Rebind => {
-                // Keep-equivalent rebind (custom chord equals the row's own
-                // default): the chord still routes natively with no remap
-                // entry, so it must not be suppressed either.
-                let custom = setting
-                    .chord
-                    .as_deref()
-                    .and_then(|text| parse_chord(text).ok());
-                for default in def.defaults {
-                    if let Ok(parsed) = parse_chord(default) {
-                        if custom == Some(parsed) {
-                            continue;
-                        }
-                        out.push(ChordDisable {
-                            vk: parsed.vk,
-                            shift: parsed.shift,
-                            ctrl: parsed.ctrl,
-                            alt: parsed.alt,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by_key(|entry| (entry.vk, entry.shift, entry.ctrl, entry.alt));
-    out.dedup_by_key(|entry| (entry.vk, entry.shift, entry.ctrl, entry.alt));
-    out
 }

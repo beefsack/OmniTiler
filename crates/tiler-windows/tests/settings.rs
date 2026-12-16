@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
 use tiler_windows::settings::{
-    BindingSetting, BindingState, LoadOutcome, PollOutcome, Preset, Settings, build_disabled,
+    BindingSetting, BindingState, LoadOutcome, PollOutcome, Preset, Settings, build_bindings,
     load_from_dir, parse_chord, poll_for_change, save_to_dir,
 };
-use tiler_windows::snapkey::{ChordDisable, ChordRemap, Classified, KeyboardConfig, SnapClassify};
+use tiler_windows::snapkey::{Classified, KeyboardConfig, SnapClassify};
 use tiler_windows::tiling::{
     CliOverrides, TileOptions, apply_cli_overrides, parse_tile_args_from,
     parse_tile_args_from_with_overrides, tile_options_defaults,
@@ -57,7 +57,6 @@ const VK_LWIN: u32 = 91;
 const VK_SHIFT: u32 = 16;
 const VK_H: u32 = 0x48;
 const VK_U: u32 = 0x55;
-const VK_G: u32 = 0x47;
 const VK_Q: u32 = 0x51;
 
 #[path = "settings/catalog_families.rs"]

@@ -15,7 +15,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
-use crate::snapkey::{ChordDisable, ChordRemap, KeyboardConfig, SnapOrigin};
+use crate::snapkey::{ChordBindings, KeyboardConfig, SnapOrigin};
 
 /// Bound for the owner -> input payload FIFO. Full is an explicit fault with
 /// the item returned for retention/retry, never a silent drop.
@@ -114,7 +114,7 @@ pub fn take_delivery_gap_ms() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputSnapshot {
     /// Policy generation: bumped by the owner only when the classifier
-    /// policy (`keyboard`, `remap`, `disabled`, `active`) actually changes.
+    /// policy (`keyboard`, `bindings`, `active`) actually changes.
     /// Map-only republishes keep the generation. The pump tags every drained
     /// batch with the generation it classified under; the owner drops
     /// batches older than the latest published policy as stale (mask events
@@ -122,10 +122,10 @@ pub struct InputSnapshot {
     pub generation: u64,
     /// Keyboard takeover policy.
     pub keyboard: KeyboardConfig,
-    /// Owner-published rebound table.
-    pub remap: Vec<ChordRemap>,
-    /// Owner-published suppression table.
-    pub disabled: Vec<ChordDisable>,
+    /// Owner-published flat bindings, shared immutably behind the snapshot
+    /// `Arc`: the pump applies the whole map on policy change and the
+    /// callback only reads the classifier's installed copy.
+    pub bindings: Arc<ChordBindings>,
     /// Managed chord origins for callback binding.
     pub snap_origins: HashMap<u64, SnapOrigin>,
     /// Shortcut-handling gate (takeover plus pause sources).
@@ -146,23 +146,19 @@ pub type SharedSnapshot = Arc<InputSnapshot>;
 #[must_use]
 pub fn snapshot_content_eq(a: &InputSnapshot, b: &InputSnapshot) -> bool {
     a.keyboard == b.keyboard
-        && a.remap == b.remap
-        && a.disabled == b.disabled
+        && a.bindings == b.bindings
         && a.snap_origins == b.snap_origins
         && a.active == b.active
         && a.trace == b.trace
 }
 
-/// Policy equality: the classifier-behavior subset (`keyboard`, `remap`,
-/// `disabled`, `active`). The pump drains stale queued actions only when this
+/// Policy equality: the classifier-behavior subset (`keyboard`, `bindings`,
+/// `active`). The pump drains stale queued actions only when this
 /// differs; origins/gate republishes with equal policy never flush the queue,
 /// so held pairs and legitimate queued actions survive map updates.
 #[must_use]
 pub fn snapshot_policy_eq(a: &InputSnapshot, b: &InputSnapshot) -> bool {
-    a.keyboard == b.keyboard
-        && a.remap == b.remap
-        && a.disabled == b.disabled
-        && a.active == b.active
+    a.keyboard == b.keyboard && a.bindings == b.bindings && a.active == b.active
 }
 
 /// One generation-tagged input -> owner batch. The tag is the policy
@@ -876,8 +872,9 @@ mod tests {
                 takeover,
                 allow_win_l: false,
             },
-            remap: Vec::new(),
-            disabled: Vec::new(),
+            bindings: std::sync::Arc::new(crate::settings::build_bindings(
+                &crate::settings::Settings::default(),
+            )),
             snap_origins: HashMap::new(),
             active: takeover,
             trace: false,
@@ -886,6 +883,17 @@ mod tests {
             snap.snap_origins.insert(*hwnd, origin_of(*hwnd));
         }
         std::sync::Arc::new(snap)
+    }
+
+    fn bound_machine() -> SnapClassify {
+        let mut machine = SnapClassify::new(KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        });
+        machine.set_bindings(crate::settings::build_bindings(
+            &crate::settings::Settings::default(),
+        ));
+        machine
     }
 
     struct Applied {
@@ -907,10 +915,10 @@ mod tests {
             match item {
                 InboxItem::Snapshot(snap) => {
                     self.machine.set_enabled(snap.keyboard.takeover);
+                    self.machine.allow_win_l = snap.keyboard.allow_win_l;
                     self.machine
                         .set_gate_active(snap.keyboard.takeover && snap.active);
-                    self.machine.set_remap(snap.remap.clone());
-                    self.machine.set_disabled(snap.disabled.clone());
+                    self.machine.set_bindings(snap.bindings.clone());
                     self.snap_origins = snap.snap_origins.clone();
                 }
                 InboxItem::ClearEsc => {}
@@ -1028,10 +1036,7 @@ mod tests {
         // Callbacks always route physical events into the classifier; the
         // applied gate only refuses fresh actions while the press verdict and
         // Win state are retained.
-        let mut machine = SnapClassify::new(KeyboardConfig {
-            takeover: true,
-            allow_win_l: false,
-        });
+        let mut machine = bound_machine();
         machine.set_gate_active(false);
         let mut queue = SnapQueue::new();
         win_down(&mut machine);
@@ -1052,10 +1057,7 @@ mod tests {
 
     #[test]
     fn consumed_hold_survives_gate_close_with_mask() {
-        let mut machine = SnapClassify::new(KeyboardConfig {
-            takeover: true,
-            allow_win_l: false,
-        });
+        let mut machine = bound_machine();
         machine.set_gate_active(true);
         let mut queue = SnapQueue::new();
         win_down(&mut machine);
@@ -1090,10 +1092,7 @@ mod tests {
 
     #[test]
     fn snap_mask_reservation_travels_outbox_end_to_end() {
-        let mut machine = SnapClassify::new(KeyboardConfig {
-            takeover: true,
-            allow_win_l: false,
-        });
+        let mut machine = bound_machine();
         machine.set_gate_active(true);
         let mut queue = SnapQueue::new();
         win_down(&mut machine);
@@ -1245,10 +1244,7 @@ mod tests {
         assert!(!keyboard_fresh_gate(true));
         // A fresh chord under the fence passes through tracked (pass verdict
         // retained, never converted into a swallow).
-        let mut machine = SnapClassify::new(KeyboardConfig {
-            takeover: true,
-            allow_win_l: false,
-        });
+        let mut machine = bound_machine();
         machine.set_gate_active(true);
         let mut queue = SnapQueue::new();
         win_down(&mut machine);
@@ -1259,10 +1255,7 @@ mod tests {
         assert!(machine.key_is_down(VK_H));
         // A consumed hold from before the fence rides its stored verdict
         // through repeats and the paired Up, with the mask obligation.
-        let mut held = SnapClassify::new(KeyboardConfig {
-            takeover: true,
-            allow_win_l: false,
-        });
+        let mut held = bound_machine();
         held.set_gate_active(true);
         let mut held_queue = SnapQueue::new();
         win_down(&mut held);

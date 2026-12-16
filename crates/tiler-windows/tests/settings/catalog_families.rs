@@ -10,11 +10,10 @@ use super::*;
 #[test]
 fn catalog_exposes_resize_rows_with_exact_modifiers() {
     use tiler_windows::settings::{
-        RESIZE_CONFLICT, binding_action, binding_arm_text, binding_canonical_vk, binding_catalog,
-        binding_modifiers_ok, binding_wants_alt, binding_wants_ctrl, binding_wants_shift,
-        chord_conflict, effective_bindings, parse_chord,
+        RESIZE_CONFLICT, binding_action_id, binding_arm_text, binding_canonical_vk,
+        binding_catalog, binding_modifiers_ok, binding_wants_alt, binding_wants_ctrl,
+        binding_wants_shift, chord_conflict, effective_bindings, parse_chord,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     assert_eq!(catalog.len(), 103);
     let resize: Vec<_> = catalog
@@ -71,7 +70,10 @@ fn catalog_exposes_resize_rows_with_exact_modifiers() {
         .expect("row");
     assert_eq!(out.defaults, &["Win+Alt+H", "Win+Alt+Left"]);
     assert!(!binding_wants_shift(out) && !binding_wants_ctrl(out) && binding_wants_alt(out));
-    assert_eq!(binding_action(out), ChordAction::ResizeOut);
+    assert_eq!(
+        binding_action_id(out),
+        tiler_core::shortcuts::ActionId::ResizeGrowLeft
+    );
     assert_eq!(binding_arm_text(out), "Win+Alt");
     let inn = catalog
         .iter()
@@ -79,7 +81,10 @@ fn catalog_exposes_resize_rows_with_exact_modifiers() {
         .expect("row");
     assert_eq!(inn.defaults, &["Win+Alt+Shift+L", "Win+Alt+Shift+Right"]);
     assert!(binding_wants_shift(inn) && binding_wants_alt(inn) && !binding_wants_ctrl(inn));
-    assert_eq!(binding_action(inn), ChordAction::ResizeIn);
+    assert_eq!(
+        binding_action_id(inn),
+        tiler_core::shortcuts::ActionId::ResizeShrinkRight
+    );
     assert_eq!(binding_arm_text(inn), "Win+Shift+Alt");
     // Exact arms: outwards matches Win+Alt only, inwards Win+Shift+Alt only.
     let parsed = parse_chord("Win+Alt+H").expect("parse");
@@ -145,10 +150,9 @@ fn catalog_exposes_resize_rows_with_exact_modifiers() {
 #[test]
 fn resize_keep_disable_rebind_with_duplicates() {
     use tiler_windows::settings::{
-        RESIZE_CONFLICT, Settings, binding_catalog, build_disabled, build_remap,
-        effective_bindings, validate_settings,
+        RESIZE_CONFLICT, Settings, binding_catalog, build_bindings, effective_bindings,
+        validate_settings,
     };
-    use tiler_windows::snapkey::{ChordAction, ChordDisable};
     // Disable suppresses both physical defaults (letter plus arrow).
     let mut settings = Settings::default();
     settings.bindings.insert(
@@ -159,20 +163,15 @@ fn resize_keep_disable_rebind_with_duplicates() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let disabled = build_disabled(&settings);
-    assert!(disabled.contains(&ChordDisable {
-        vk: 0x48,
-        shift: false,
+    let bindings = build_bindings(&settings);
+    let alt = tiler_core::shortcuts::ModifierMask {
+        primary: true,
         ctrl: false,
-        alt: true
-    }));
-    assert!(disabled.contains(&ChordDisable {
-        vk: 37,
+        alt: true,
         shift: false,
-        ctrl: false,
-        alt: true
-    }));
-    assert!(build_remap(&settings).is_empty());
+    };
+    assert!(!bindings.contains_key(&(alt, 0x48)));
+    assert!(!bindings.contains_key(&(alt, 37)));
     let effective = effective_bindings(&settings);
     let row = effective
         .iter()
@@ -192,18 +191,39 @@ fn resize_keep_disable_rebind_with_duplicates() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let remap = build_remap(&settings);
+    let bindings = build_bindings(&settings);
     assert_eq!(
-        remap,
-        vec![ChordRemap {
-            from_vk: VK_U,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: true,
-            action: ChordAction::ResizeOut,
-            to_vk: VK_H,
-        }]
+        bindings
+            .get(&(
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                },
+                VK_U
+            ))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((tiler_core::shortcuts::ActionId::ResizeGrowLeft, VK_H))
     );
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: true,
+            shift: false,
+        },
+        VK_H
+    )));
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: true,
+            shift: false,
+        },
+        37
+    )));
     let effective = effective_bindings(&settings);
     let row = effective
         .iter()
@@ -291,26 +311,25 @@ fn resize_keep_disable_rebind_with_duplicates() {
 #[test]
 fn catalog_exposes_launcher_rows_with_exact_modifiers() {
     use tiler_windows::settings::{
-        BindingSetting, BindingState, Preset, Settings, apply_preset, binding_action,
+        BindingSetting, BindingState, Preset, Settings, apply_preset, binding_action_id,
         binding_canonical_vk, binding_catalog, binding_modifiers_ok, binding_wants_alt,
         binding_wants_ctrl, binding_wants_shift, compatible_disabled_ids, effective_bindings,
         parse_chord, validate_settings,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     for (id, chord, vk, action, owner) in [
         (
             "launch-browser",
             "Win+B",
             0x42,
-            ChordAction::LaunchBrowser,
+            tiler_core::shortcuts::ActionId::LaunchBrowser,
             "notification area focus",
         ),
         (
             "launch-terminal",
             "Win+T",
             0x54,
-            ChordAction::LaunchTerminal,
+            tiler_core::shortcuts::ActionId::LaunchTerminal,
             "taskbar cycle",
         ),
     ] {
@@ -320,7 +339,7 @@ fn catalog_exposes_launcher_rows_with_exact_modifiers() {
         assert!(!binding_wants_shift(def), "{id}");
         assert!(!binding_wants_ctrl(def), "{id}");
         assert!(!binding_wants_alt(def), "{id}");
-        assert_eq!(binding_action(def), action, "{id}");
+        assert_eq!(binding_action_id(def), action, "{id}");
         assert_eq!(binding_canonical_vk(def), Some(vk), "{id}");
         let conflict = def.conflict.expect("OS owner text");
         assert!(
@@ -380,13 +399,16 @@ fn catalog_exposes_launcher_rows_with_exact_modifiers() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let disabled = tiler_windows::settings::build_disabled(&settings);
-    assert!(disabled.contains(&tiler_windows::snapkey::ChordDisable {
-        vk: 0x42,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }));
+    let bindings = tiler_windows::settings::build_bindings(&settings);
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        0x42,
+    )));
     // Rebind routes the unshifted arm into the launch action at the B
     // canonical slot and suppresses the old default.
     let mut settings = Settings::default();
@@ -398,25 +420,30 @@ fn catalog_exposes_launcher_rows_with_exact_modifiers() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let remap = tiler_windows::settings::build_remap(&settings);
+    let bindings = tiler_windows::settings::build_bindings(&settings);
     assert_eq!(
-        remap,
-        vec![tiler_windows::snapkey::ChordRemap {
-            from_vk: 0x55,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: false,
-            action: ChordAction::LaunchBrowser,
-            to_vk: 0x42,
-        }]
+        bindings
+            .get(&(
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                0x55
+            ))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((tiler_core::shortcuts::ActionId::LaunchBrowser, 0x42u32))
     );
-    let disabled = tiler_windows::settings::build_disabled(&settings);
-    assert!(disabled.contains(&tiler_windows::snapkey::ChordDisable {
-        vk: 0x42,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }));
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        0x42,
+    )));
     let effective = effective_bindings(&settings);
     let row = effective
         .iter()
@@ -472,10 +499,10 @@ fn catalog_exposes_launcher_rows_with_exact_modifiers() {
 #[test]
 fn catalog_exposes_workspace_tiling_toggle_with_mixed_reality_conflict() {
     use tiler_windows::settings::{
-        apply_preset, binding_action, binding_canonical_vk, binding_catalog, binding_modifiers_ok,
-        compatible_disabled_ids, effective_bindings, parse_chord, validate_settings,
+        apply_preset, binding_action_id, binding_canonical_vk, binding_catalog,
+        binding_modifiers_ok, compatible_disabled_ids, effective_bindings, parse_chord,
+        validate_settings,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     let def = catalog
         .iter()
@@ -488,7 +515,10 @@ fn catalog_exposes_workspace_tiling_toggle_with_mixed_reality_conflict() {
         conflict.contains("Mixed Reality") && conflict.contains("takeover"),
         "{conflict}"
     );
-    assert_eq!(binding_action(def), ChordAction::WorkspaceTiling);
+    assert_eq!(
+        binding_action_id(def),
+        tiler_core::shortcuts::ActionId::ToggleWorkspaceTiling
+    );
     assert_eq!(binding_canonical_vk(def), Some(0x59));
     // Exact modifiers: only the unshifted Win chord matches the arm.
     let parsed = parse_chord("Win+Y").expect("parse");
@@ -541,13 +571,16 @@ fn catalog_exposes_workspace_tiling_toggle_with_mixed_reality_conflict() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let disabled = tiler_windows::settings::build_disabled(&settings);
-    assert!(disabled.contains(&tiler_windows::snapkey::ChordDisable {
-        vk: 0x59,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }));
+    let bindings = tiler_windows::settings::build_bindings(&settings);
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        0x59,
+    )));
     // Rebind routes the unshifted arm into the workspace-tiling action at the
     // Y canonical slot and suppresses the old default.
     let mut settings = Settings::default();
@@ -559,25 +592,33 @@ fn catalog_exposes_workspace_tiling_toggle_with_mixed_reality_conflict() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let remap = tiler_windows::settings::build_remap(&settings);
+    let bindings = tiler_windows::settings::build_bindings(&settings);
     assert_eq!(
-        remap,
-        vec![tiler_windows::snapkey::ChordRemap {
-            from_vk: 0x55,
-            from_shift: false,
-            from_ctrl: false,
-            from_alt: false,
-            action: ChordAction::WorkspaceTiling,
-            to_vk: 0x59,
-        }]
+        bindings
+            .get(&(
+                tiler_core::shortcuts::ModifierMask {
+                    primary: true,
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                },
+                0x55
+            ))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((
+            tiler_core::shortcuts::ActionId::ToggleWorkspaceTiling,
+            0x59u32
+        ))
     );
-    let disabled = tiler_windows::settings::build_disabled(&settings);
-    assert!(disabled.contains(&tiler_windows::snapkey::ChordDisable {
-        vk: 0x59,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    }));
+    assert!(!bindings.contains_key(&(
+        tiler_core::shortcuts::ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        0x59,
+    )));
     let effective = effective_bindings(&settings);
     let row = effective
         .iter()
@@ -616,11 +657,10 @@ fn catalog_exposes_workspace_tiling_toggle_with_mixed_reality_conflict() {
 #[test]
 fn catalog_exposes_output_send_rows_with_exact_modifiers() {
     use tiler_windows::settings::{
-        OUTPUT_SEND_CONFLICT, binding_action, binding_canonical_vk, binding_catalog,
+        OUTPUT_SEND_CONFLICT, binding_action_id, binding_canonical_vk, binding_catalog,
         binding_modifiers_ok, binding_wants_alt, binding_wants_ctrl, binding_wants_shift,
         chord_conflict,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     assert_eq!(catalog.len(), 103);
     // Follow: eight bound rows on the Win+Ctrl+Alt arm through the follow
@@ -629,42 +669,42 @@ fn catalog_exposes_output_send_rows_with_exact_modifiers() {
         (
             "send-output-left",
             "Win+Ctrl+Alt+H",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputLeft,
         ),
         (
             "send-output-left-arrow",
             "Win+Ctrl+Alt+Left",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputLeft,
         ),
         (
             "send-output-down",
             "Win+Ctrl+Alt+J",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputDown,
         ),
         (
             "send-output-down-arrow",
             "Win+Ctrl+Alt+Down",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputDown,
         ),
         (
             "send-output-up",
             "Win+Ctrl+Alt+K",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputUp,
         ),
         (
             "send-output-up-arrow",
             "Win+Ctrl+Alt+Up",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputUp,
         ),
         (
             "send-output-right",
             "Win+Ctrl+Alt+L",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputRight,
         ),
         (
             "send-output-right-arrow",
             "Win+Ctrl+Alt+Right",
-            ChordAction::WorkspaceOutputFollow,
+            tiler_core::shortcuts::ActionId::SendOutputRight,
         ),
     ] {
         let def = catalog.iter().find(|def| def.id == id).expect("row");
@@ -672,24 +712,40 @@ fn catalog_exposes_output_send_rows_with_exact_modifiers() {
         assert!(def.implemented, "{id}");
         assert!(!binding_wants_shift(def), "{id} rides unshifted");
         assert!(binding_wants_ctrl(def) && binding_wants_alt(def), "{id}");
-        assert_eq!(binding_action(def), action);
+        assert_eq!(binding_action_id(def), action);
         assert_eq!(def.conflict, Some(OUTPUT_SEND_CONFLICT));
         // A shifted rebind of a follow row refuses (stay owns the Shift arm).
         assert!(!binding_modifiers_ok(def, true, true, true), "{id}");
     }
     // Stay: four unbound rows through the stay action, sharing the follow
     // letter slot by row identity.
-    for (id, canon) in [
-        ("send-output-left-stay", 0x48u32),
-        ("send-output-down-stay", 0x4Au32),
-        ("send-output-up-stay", 0x4Bu32),
-        ("send-output-right-stay", 0x4Cu32),
+    for (id, canon, action) in [
+        (
+            "send-output-left-stay",
+            0x48u32,
+            tiler_core::shortcuts::ActionId::SendOutputLeftStay,
+        ),
+        (
+            "send-output-down-stay",
+            0x4Au32,
+            tiler_core::shortcuts::ActionId::SendOutputDownStay,
+        ),
+        (
+            "send-output-up-stay",
+            0x4Bu32,
+            tiler_core::shortcuts::ActionId::SendOutputUpStay,
+        ),
+        (
+            "send-output-right-stay",
+            0x4Cu32,
+            tiler_core::shortcuts::ActionId::SendOutputRightStay,
+        ),
     ] {
         let def = catalog.iter().find(|def| def.id == id).expect("row");
         assert!(def.defaults.is_empty(), "{id} unbound by default");
         assert!(def.implemented, "{id}");
         assert!(def.conflict.is_none(), "{id} unbound carries no conflict");
-        assert_eq!(binding_action(def), ChordAction::WorkspaceOutputStay);
+        assert_eq!(binding_action_id(def), action);
         assert_eq!(
             binding_canonical_vk(def),
             Some(canon),
@@ -771,8 +827,7 @@ fn output_send_presets_keep_both_with_no_new_disables() {
 
 #[test]
 fn output_send_rebind_remap_and_validation() {
-    use tiler_windows::settings::{build_disabled, build_remap, validate_settings};
-    use tiler_windows::snapkey::{ChordAction, ChordDisable, ChordRemap};
+    use tiler_windows::settings::{build_bindings, validate_settings};
     // Follow rebind to an unused validated chord routes with the follow
     // action; the old default passes through.
     let mut settings = Settings::default();
@@ -784,23 +839,20 @@ fn output_send_rebind_remap_and_validation() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    assert_eq!(
-        build_remap(&settings),
-        vec![ChordRemap {
-            from_vk: 0x75,
-            from_shift: false,
-            from_ctrl: true,
-            from_alt: true,
-            action: ChordAction::WorkspaceOutputFollow,
-            to_vk: 0x4C,
-        }]
-    );
-    assert!(build_disabled(&settings).contains(&ChordDisable {
-        vk: 0x4C,
-        shift: false,
+    let bindings = build_bindings(&settings);
+    let ctrl_alt = tiler_core::shortcuts::ModifierMask {
+        primary: true,
         ctrl: true,
         alt: true,
-    }));
+        shift: false,
+    };
+    assert_eq!(
+        bindings
+            .get(&(ctrl_alt, 0x75))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((tiler_core::shortcuts::ActionId::SendOutputRight, 0x4Cu32))
+    );
+    assert!(!bindings.contains_key(&(ctrl_alt, 0x4C)));
     // Stay rebind without Shift (the backlog journey chord) routes stay.
     let mut settings = Settings::default();
     settings.bindings.insert(
@@ -811,16 +863,21 @@ fn output_send_rebind_remap_and_validation() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
+    let bindings = build_bindings(&settings);
+    let ctrl_alt = tiler_core::shortcuts::ModifierMask {
+        primary: true,
+        ctrl: true,
+        alt: true,
+        shift: false,
+    };
     assert_eq!(
-        build_remap(&settings),
-        vec![ChordRemap {
-            from_vk: 0x75,
-            from_shift: false,
-            from_ctrl: true,
-            from_alt: true,
-            action: ChordAction::WorkspaceOutputStay,
-            to_vk: 0x4C,
-        }]
+        bindings
+            .get(&(ctrl_alt, 0x75))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((
+            tiler_core::shortcuts::ActionId::SendOutputRightStay,
+            0x4Cu32
+        ))
     );
     // Stay rebind with Shift routes stay too.
     let mut settings = Settings::default();

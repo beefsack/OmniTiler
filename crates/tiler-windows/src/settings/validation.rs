@@ -7,6 +7,87 @@ pub const fn gap_valid(value: i32) -> bool {
     value >= 0 && value <= MAX_GAP
 }
 
+/// Generic classifier arm of one catalog binding, for the canonical-target
+/// collision key: two rebound rows routing into one (arm, canonical slot)
+/// would share one hold, so validation refuses the second. The grouping is
+/// the former explicit-action grouping (directional rows share one arm
+/// across focus/move; resize splits by mode; digit/select/send/stay,
+/// relative, output, migrate, history, toggles, and launches each keep
+/// theirs), preserved exactly so validation accepts precisely the same
+/// documents as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CanonArm {
+    Directional,
+    ResizeOut,
+    ResizeIn,
+    WorkspaceDigit,
+    WorkspaceStayDigit,
+    WorkspaceSendPrev,
+    WorkspaceSendNext,
+    WorkspaceSendStayPrev,
+    WorkspaceSendStayNext,
+    WorkspaceOutputFollow,
+    WorkspaceOutputStay,
+    WorkspaceMigrate,
+    WorkspacePrevious,
+    WorkspacePrev,
+    WorkspaceNext,
+    Float,
+    Sticky,
+    Maximize,
+    Fullscreen,
+    Orientation,
+    WorkspaceTiling,
+    LaunchBrowser,
+    LaunchTerminal,
+}
+
+fn canon_arm(def: &BindingDef) -> CanonArm {
+    match def.family {
+        BindingFamily::Directional { .. } => CanonArm::Directional,
+        BindingFamily::Resize { mode, .. } => {
+            if mode == "inwards" {
+                CanonArm::ResizeIn
+            } else {
+                CanonArm::ResizeOut
+            }
+        }
+        BindingFamily::Workspace { .. } => CanonArm::WorkspaceDigit,
+        BindingFamily::WorkspaceStay { .. } => CanonArm::WorkspaceStayDigit,
+        BindingFamily::WorkspaceSendRelative { prev, follow } => match (prev, follow) {
+            (true, true) => CanonArm::WorkspaceSendPrev,
+            (false, true) => CanonArm::WorkspaceSendNext,
+            (true, false) => CanonArm::WorkspaceSendStayPrev,
+            (false, false) => CanonArm::WorkspaceSendStayNext,
+        },
+        BindingFamily::WorkspaceOutput { follow, .. } => {
+            if follow {
+                CanonArm::WorkspaceOutputFollow
+            } else {
+                CanonArm::WorkspaceOutputStay
+            }
+        }
+        BindingFamily::WorkspaceMigrate { .. } => CanonArm::WorkspaceMigrate,
+        BindingFamily::WorkspaceHistory { kind } => match kind {
+            WorkspaceHistoryKind::Previous => CanonArm::WorkspacePrevious,
+            WorkspaceHistoryKind::Prev => CanonArm::WorkspacePrev,
+            WorkspaceHistoryKind::Next => CanonArm::WorkspaceNext,
+        },
+        BindingFamily::Toggle { kind } => match kind {
+            ToggleKind::Float => CanonArm::Float,
+            ToggleKind::Sticky => CanonArm::Sticky,
+            ToggleKind::Maximize => CanonArm::Maximize,
+            ToggleKind::Fullscreen => CanonArm::Fullscreen,
+            ToggleKind::Orientation => CanonArm::Orientation,
+            ToggleKind::WorkspaceTiling => CanonArm::WorkspaceTiling,
+        },
+        BindingFamily::Launch { kind } => match kind {
+            LaunchKind::Browser => CanonArm::LaunchBrowser,
+            LaunchKind::Terminal => CanonArm::LaunchTerminal,
+        },
+    }
+}
+
 /// Strict full-document validation. Unknown binding ids, incoherent
 /// state/chord pairs, malformed chords, lock-chord targets, wrong-polarity
 /// (Shift/Ctrl/Alt must match the binding's native arm, resize included),
@@ -150,7 +231,7 @@ fn validate_bindings(settings: &Settings) -> Result<(), SettingsError> {
     // pinned hold (swallowed, pair closes on first up, no OS leak, no stuck
     // slot). Refusing that too would forbid nearly every rebind, since
     // focus/move arms share canonicals by design.
-    let mut canon_targets: std::collections::HashMap<(crate::snapkey::ChordAction, u32), String> =
+    let mut canon_targets: std::collections::HashMap<(CanonArm, u32), String> =
         std::collections::HashMap::new();
     for (id, setting) in &settings.bindings {
         let Some(def) = defs.get(id.as_str()) else {
@@ -179,7 +260,7 @@ fn validate_bindings(settings: &Settings) -> Result<(), SettingsError> {
                         "binding {id} is not intercepted on Windows and cannot rebind"
                     )));
                 }
-                // The rebound chord alone routes (see `build_remap`): its
+                // The rebound chord alone routes (see `build_bindings`): its
                 // Shift/Ctrl/Alt must match one of the binding's native arms
                 // (numbered stay rides Win+Shift plus Win+Ctrl+Shift), or a
                 // focus-only rebind would also arm an unintended arm (and vice
@@ -208,7 +289,7 @@ fn validate_bindings(settings: &Settings) -> Result<(), SettingsError> {
                     .iter()
                     .any(|default| parse_chord(default).ok() == Some(parsed));
                 if !own_default {
-                    let action = binding_action(def);
+                    let action = canon_arm(def);
                     // Unbound stay rows claim their canonical slot by row
                     // identity (shared with the follow arm on the same key):
                     // two rebound rows into one (action, canonical) slot

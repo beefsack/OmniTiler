@@ -51,8 +51,7 @@ fn sender_fault_closes_admission_and_retries_in_order() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -72,8 +71,7 @@ fn sender_fault_closes_admission_and_retries_in_order() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -114,8 +112,7 @@ fn sender_collapses_exact_duplicate_controls() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -146,8 +143,7 @@ fn sender_retains_slotted_esc_clear_under_stall() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -184,8 +180,7 @@ fn snapshot_content_and_policy_compare_without_generation() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -226,8 +221,7 @@ fn sender_snapshot_snapshot_stays_ordered() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -235,8 +229,7 @@ fn sender_snapshot_snapshot_stays_ordered() {
     let second = Arc::new(InputSnapshot {
         generation: 0,
         keyboard: KeyboardConfig::disabled(),
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: false,
         trace: false,
@@ -280,6 +273,9 @@ fn mask_reentry_fires_after_config_change_without_rebind() {
         takeover: true,
         allow_win_l: false,
     });
+    machine.set_bindings(crate::settings::build_bindings(
+        &crate::settings::Settings::default(),
+    ));
     machine.set_gate_active(true);
     let mut queue = SnapQueue::new();
     assert_eq!(
@@ -304,8 +300,7 @@ fn mask_reentry_fires_after_config_change_without_rebind() {
     // Ordered config apply between Down and Win-up (input pump FIFO):
     // stale actions drain, held verdicts survive.
     machine.set_enabled(true);
-    machine.set_remap(Vec::new());
-    machine.set_disabled(Vec::new());
+    machine.set_bindings(crate::snapkey::ChordBindings::default());
     queue.drain_stale();
     assert!(win_up_mask_reserve(
         &mut machine,
@@ -369,6 +364,9 @@ fn snap_saturation_keeps_mask_end_to_end() {
         takeover: true,
         allow_win_l: false,
     });
+    machine.set_bindings(crate::settings::build_bindings(
+        &crate::settings::Settings::default(),
+    ));
     machine.set_gate_active(true);
     let mut queue = SnapQueue::new();
     assert_eq!(
@@ -443,8 +441,7 @@ fn sender_preserves_newest_control_across_queued_snapshot() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,
@@ -480,8 +477,7 @@ fn sender_preserves_slotted_control_across_inbox_snapshot() {
             takeover: true,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(Default::default()),
         snap_origins: HashMap::new(),
         active: true,
         trace: false,

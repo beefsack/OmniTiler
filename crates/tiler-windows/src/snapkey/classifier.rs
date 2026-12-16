@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 use super::chords::{
-    PIN_KEYS, PinnedRoute, Route, collide_refusal, collide_trigger, index_direction,
-    is_modifier_vk, migrate_direction, resize_action_for_mode, resize_mode_for_shift,
+    BindingRoute, PIN_KEYS, PinnedRoute, collide_refusal, collide_trigger, index_direction,
+    is_modifier_vk, migrate_direction,
 };
 use super::*;
+
+use tiler_core::shortcuts::{ActionId, ModifierMask};
 
 impl SnapClassify {
     #[must_use]
@@ -21,7 +23,6 @@ impl SnapClassify {
             digit_origin: [false; 10],
             digit_op: [None; 10],
             digit_follow: [true; 10],
-            digit_ctrl: [false; 10],
             send_down: [false; 8],
             send_origin: [false; 8],
             send_follow: [true; 8],
@@ -29,7 +30,6 @@ impl SnapClassify {
             output_down: [false; 8],
             output_origin: [false; 8],
             output_follow: [true; 8],
-            output_shift: [false; 8],
             migrate_down: [false; 4],
             migrate_origin: [false; 4],
             maximize_down: false,
@@ -54,8 +54,8 @@ impl SnapClassify {
             enabled: config.takeover,
             gate_active: true,
             allow_win_l: config.allow_win_l,
-            vk_remap: Vec::new(),
-            vk_disabled: Vec::new(),
+            bindings: Default::default(),
+            bound_vk: [false; 256],
             phys_pin: [None; 256],
             collide: [None; 256],
             counts: [SnapCounts::default(); 8],
@@ -93,164 +93,66 @@ impl SnapClassify {
         self.gate_active = gate_active;
     }
 
-    /// Publish the owner-side rebound table. Takes effect on the next event;
+    /// Publish the owner-side flat bindings. Takes effect on the next event;
     /// in-flight held keys keep their down-time slots: consumed holds ride
     /// their stored verdict to the paired key-up, and the Start-menu mask
     /// obligation survives, so no orphan key-up reaches the OS and no naked
     /// Win tap opens Start. Down-time physical routing survives a removed
     /// mapping through the paired release; held repeats keep their consumed
-    /// verdict and dispatch only while the pinned route still matches.
-    pub fn set_remap(&mut self, remap: Vec<ChordRemap>) {
-        self.vk_remap = remap;
-    }
-
-    /// Publish the owner-side suppression table (disabled or rebound-away
-    /// physical chords). Same in-flight contract as [`SnapClassify::set_remap`].
-    pub fn set_disabled(&mut self, disabled: Vec<ChordDisable>) {
-        self.vk_disabled = disabled;
-    }
-
-    /// True when the physical chord is suppressed: it passes through untracked
-    /// instead of entering the classifier. Rebound chords never reach here
-    /// (the rebound table wins); paired key-ups never reach here either (they
-    /// ride their stored down verdict).
-    fn is_suppressed(&self, vk: u32, shift: bool, ctrl: bool, alt: bool) -> bool {
-        self.vk_disabled.iter().any(|entry| {
-            entry.vk == vk && entry.shift == shift && entry.ctrl == ctrl && entry.alt == alt
-        })
+    /// verdict and dispatch only while the live chord still resolves to the
+    /// pinned route.
+    pub fn set_bindings(
+        &mut self,
+        bindings: impl Into<std::sync::Arc<super::chords::ChordBindings>>,
+    ) {
+        let bindings = bindings.into();
+        self.bound_vk = [false; PIN_KEYS];
+        for &(_, key) in bindings.keys() {
+            if let Some(bound) = self.bound_vk.get_mut(key as usize) {
+                *bound = true;
+            }
+        }
+        self.bindings = bindings;
     }
 
     /// True for any physical key the classifier owns: catalog chord keys plus
-    /// rebound sources. The callback's preheld-modifier guard and async Shift
-    /// sync must treat rebound sources exactly like catalog keys.
+    /// bound physical keys. The callback's preheld-modifier guard and async
+    /// Shift sync treat bound sources exactly like catalog keys.
     #[must_use]
     pub fn is_owned_physical(&self, vk: u32) -> bool {
-        is_chord_vk(vk) || self.vk_remap.iter().any(|entry| entry.from_vk == vk)
+        is_chord_vk(vk) || (vk as usize) < 256 && self.bound_vk[vk as usize]
     }
 
-    /// Fresh-down routing for one physical chord at its live modifier state:
-    /// rebound wins over suppression; suppression passes through; otherwise
-    /// the physical key classifies as itself.
-    fn fresh_route(&self, physical: u32, shift: bool, ctrl: bool, alt: bool) -> Route {
-        if let Some(entry) = self.vk_remap.iter().find(|entry| {
-            entry.from_vk == physical
-                && entry.from_shift == shift
-                && entry.from_ctrl == ctrl
-                && entry.from_alt == alt
-        }) {
-            return Route::Remap(entry.action, entry.to_vk);
-        }
-        if self.is_suppressed(physical, shift, ctrl, alt) {
-            return Route::Suppressed;
-        }
-        Route::Direct
+    /// Live route for one physical chord at its tracked modifier state: the
+    /// compiled route the flat bindings assign, or `None` when the chord is
+    /// unbound (pass-through). Win is part of the mask, so a chord pressed
+    /// without Win never resolves.
+    fn live_route(
+        &self,
+        physical: u32,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Option<BindingRoute> {
+        let mask = ModifierMask {
+            primary: self.win_l || self.win_r,
+            ctrl,
+            alt,
+            shift,
+        };
+        self.bindings.get(&(mask, physical)).copied()
     }
 
-    /// True when the physical chord still routes to the pinned canonical
-    /// route under the live tables. Pinned-hold repeats dispatch only while
-    /// this holds; otherwise they stay swallowed without dispatching.
+    /// True when the physical chord still resolves to the pinned route under
+    /// the live bindings. Pinned-hold repeats dispatch only while this
+    /// holds; otherwise they stay swallowed without dispatching. A mid-hold
+    /// modifier flip resolves to a different route (or none), so it stops
+    /// dispatch exactly as the former per-arm live checks did.
     fn route_matches(&self, physical: u32, pinned: PinnedRoute) -> bool {
-        match self.fresh_route(physical, self.shift, self.ctrl, self.alt) {
-            Route::Remap(action, target) => action == pinned.action && target == pinned.canon,
-            Route::Direct => {
-                physical == pinned.canon && self.direct_action(physical) == Some(pinned.action)
-            }
-            Route::Suppressed => false,
-        }
-    }
-
-    /// Explicit action for a direct (non-remapped) physical chord at its live
-    /// modifiers: item 2 relative send wins on Win+Ctrl+Shift, history wins on
-    /// Win+Ctrl (no Shift/Alt), resize wins on Win+Alt([+Shift]) with no Ctrl,
-    /// otherwise the existing VK-derived arm. `None` means the chord refuses
-    /// (bare, extra-modified, or arm-refused) and leaves no pin. Fresh Alt is
-    /// accepted only here on catalog keys through the documented resize arms;
-    /// any other Alt chord (unknown key, extra Ctrl) refuses.
-    fn direct_action(&self, physical: u32) -> Option<ChordAction> {
-        let win = self.win_l || self.win_r;
-        if !win {
-            return None;
-        }
-        // Item 2 relative send: Win+Ctrl+Shift with no Alt on a relative key.
-        // Direct chords follow; stay rides only the explicit stay actions
-        // through the rebound table (unbound by default).
-        if self.ctrl
-            && self.shift
-            && !self.alt
-            && let Some(delta) = relative_send_delta(physical)
-        {
-            return Some(if delta < 0 {
-                ChordAction::WorkspaceSendPrev
-            } else {
-                ChordAction::WorkspaceSendNext
-            });
-        }
-        // Item 5 explicit output send: Win+Ctrl+Alt with no Shift on a catalog
-        // key. Direct chords follow; stay rides only the explicit stay action
-        // through the rebound table (unbound by default). A shifted
-        // Win+Ctrl+Alt chord refuses here: only an explicit stay rebind routes
-        // through the rebound table above.
-        if self.ctrl && self.alt && catalog_index(physical).is_some() {
-            if self.shift {
-                return None;
-            }
-            return Some(ChordAction::WorkspaceOutputFollow);
-        }
-        // Item 1 history: Win+Ctrl with no Shift/Alt on a history key.
-        if self.ctrl
-            && !self.shift
-            && !self.alt
-            && let Some(op) = history_op_for_vk(physical)
-        {
-            return Some(match op {
-                WorkspaceHistoryOp::Previous => ChordAction::WorkspacePrevious,
-                WorkspaceHistoryOp::Prev => ChordAction::WorkspacePrev,
-                WorkspaceHistoryOp::Next => ChordAction::WorkspaceNext,
-            });
-        }
-        // Keyboard resize: Win+Alt+key grows outwards, Win+Shift+Alt+key
-        // shrinks inwards, over the directional catalog (letters plus arrow
-        // aliases). The mode rides the explicit bound action, never a move.
-        // Extra Ctrl refuses here; an exact effective rebind still routes
-        // through the rebound table above.
-        if self.alt && !self.ctrl && catalog_index(physical).is_some() {
-            return Some(resize_action_for_mode(resize_mode_for_shift(self.shift)));
-        }
-        if self.ctrl || self.alt {
-            return None;
-        }
-        if catalog_index(physical).is_some() {
-            return Some(ChordAction::Directional);
-        }
-        if is_digit_vk(physical) {
-            return Some(ChordAction::WorkspaceDigit);
-        }
-        if is_maximize_vk(physical) && !self.shift {
-            return Some(ChordAction::Maximize);
-        }
-        if is_fullscreen_vk(physical) && !self.shift {
-            return Some(ChordAction::Fullscreen);
-        }
-        if is_orientation_vk(physical) && !self.shift {
-            return Some(ChordAction::Orientation);
-        }
-        if is_workspace_tiling_vk(physical) && !self.shift {
-            return Some(ChordAction::WorkspaceTiling);
-        }
-        if is_launch_browser_vk(physical) && !self.shift {
-            return Some(ChordAction::LaunchBrowser);
-        }
-        if is_launch_terminal_vk(physical) && !self.shift {
-            return Some(ChordAction::LaunchTerminal);
-        }
-        if is_float_vk(physical) {
-            return Some(if self.shift {
-                ChordAction::Sticky
-            } else {
-                ChordAction::Float
-            });
-        }
-        None
+        self.live_route(physical, self.shift, self.ctrl, self.alt)
+            .is_some_and(|route| {
+                route.action == pinned.action && route.hold_slot == pinned.hold_slot
+            })
     }
 
     fn pin_get(&self, physical: u32) -> Option<PinnedRoute> {
@@ -310,7 +212,7 @@ impl SnapClassify {
             return true;
         }
         match self.pin_get(vk) {
-            Some(pinned) => self.canon_is_down(pinned.action, pinned.canon),
+            Some(pinned) => self.canon_is_down(pinned.action, pinned.hold_slot),
             None => false,
         }
     }
@@ -321,10 +223,12 @@ impl SnapClassify {
     /// later modifier flip cannot rewrite it). `None` when no hold owns it.
     /// History arms own separate slots from directional/digit arms sharing
     /// one VK, so cross-arm holds never collide.
-    fn held_shape(&self, action: ChordAction, canon: u32) -> Option<Classified> {
+    fn held_shape(&self, action: ActionId, hold_slot: u32) -> Option<Classified> {
         match action {
-            ChordAction::Directional => {
-                let idx = catalog_index(canon)?;
+            a if (ActionId::FocusLeft..=ActionId::FocusRight).contains(&a)
+                || (ActionId::MoveLeft..=ActionId::MoveRight).contains(&a) =>
+            {
+                let idx = catalog_index(hold_slot)?;
                 if !self.key_down[idx] {
                     return None;
                 }
@@ -337,8 +241,10 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::ResizeOut | ChordAction::ResizeIn => {
-                let idx = catalog_index(canon)?;
+            a if (ActionId::ResizeGrowLeft..=ActionId::ResizeGrowRight).contains(&a)
+                || (ActionId::ResizeShrinkLeft..=ActionId::ResizeShrinkRight).contains(&a) =>
+            {
+                let idx = catalog_index(hold_slot)?;
                 if !self.resize_down[idx] {
                     return None;
                 }
@@ -351,11 +257,14 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::WorkspaceDigit | ChordAction::WorkspaceStayDigit => {
-                if !is_digit_vk(canon) {
+            a if (ActionId::WorkspaceSelect1..=ActionId::WorkspaceSelectTrailing).contains(&a)
+                || (ActionId::WorkspaceSend1..=ActionId::WorkspaceSendTrailing).contains(&a)
+                || (ActionId::WorkspaceStay1..=ActionId::WorkspaceStayTrailing).contains(&a) =>
+            {
+                if !is_digit_vk(hold_slot) {
                     return None;
                 }
-                let slot = (canon - VK_0) as usize;
+                let slot = (hold_slot - VK_0) as usize;
                 if !self.digit_down[slot] {
                     return None;
                 }
@@ -369,11 +278,11 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::WorkspaceSendPrev
-            | ChordAction::WorkspaceSendNext
-            | ChordAction::WorkspaceSendStayPrev
-            | ChordAction::WorkspaceSendStayNext => {
-                let idx = relative_send_index(canon)?;
+            ActionId::WorkspaceSendPrev
+            | ActionId::WorkspaceSendNext
+            | ActionId::WorkspaceStayPrev
+            | ActionId::WorkspaceStayNext => {
+                let idx = relative_send_index(hold_slot)?;
                 if !self.send_down[idx] {
                     return None;
                 }
@@ -386,8 +295,10 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::WorkspaceOutputFollow | ChordAction::WorkspaceOutputStay => {
-                let idx = catalog_index(canon)?;
+            a if (ActionId::SendOutputLeft..=ActionId::SendOutputRight).contains(&a)
+                || (ActionId::SendOutputLeftStay..=ActionId::SendOutputRightStay).contains(&a) =>
+            {
+                let idx = catalog_index(hold_slot)?;
                 if !self.output_down[idx] {
                     return None;
                 }
@@ -400,8 +311,10 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::WorkspaceMigrate => {
-                let idx = migrate_index(canon)?;
+            a if (ActionId::MigrateWorkspaceLeft..=ActionId::MigrateWorkspaceRight)
+                .contains(&a) =>
+            {
+                let idx = migrate_index(hold_slot)?;
                 if !self.migrate_down[idx] {
                     return None;
                 }
@@ -413,10 +326,10 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::WorkspacePrevious
-            | ChordAction::WorkspacePrev
-            | ChordAction::WorkspaceNext => {
-                let idx = history_index(canon)?;
+            ActionId::WorkspacePrevious
+            | ActionId::WorkspaceSelectPrev
+            | ActionId::WorkspaceSelectNext => {
+                let idx = history_index(hold_slot)?;
                 if !self.hist_down[idx] {
                     return None;
                 }
@@ -428,7 +341,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::Maximize => {
+            ActionId::ToggleMaximize => {
                 if !self.maximize_down {
                     return None;
                 }
@@ -439,7 +352,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::Orientation => {
+            ActionId::ToggleOrientation => {
                 if !self.orientation_down {
                     return None;
                 }
@@ -450,7 +363,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::WorkspaceTiling => {
+            ActionId::ToggleWorkspaceTiling => {
                 if !self.workspace_tiling_down {
                     return None;
                 }
@@ -461,7 +374,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::Fullscreen => {
+            ActionId::ToggleFullscreen => {
                 if !self.fullscreen_down {
                     return None;
                 }
@@ -472,7 +385,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::Float => {
+            ActionId::ToggleFloat => {
                 if !self.float_down {
                     return None;
                 }
@@ -483,7 +396,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::Sticky => {
+            ActionId::ToggleSticky => {
                 if !self.sticky_down {
                     return None;
                 }
@@ -494,7 +407,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::LaunchBrowser => {
+            ActionId::LaunchBrowser => {
                 if !self.launch_browser_down {
                     return None;
                 }
@@ -506,7 +419,7 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
-            ChordAction::LaunchTerminal => {
+            ActionId::LaunchTerminal => {
                 if !self.launch_terminal_down {
                     return None;
                 }
@@ -518,6 +431,9 @@ impl SnapClassify {
                     announce: false,
                 }))
             }
+            // Guard arms above cover every catalog action; this only
+            // satisfies exhaustiveness for the guard patterns.
+            _ => None,
         }
     }
 
@@ -525,40 +441,54 @@ impl SnapClassify {
     /// History arms own separate slots from directional arms sharing one VK;
     /// resize arms share one slot across both modes (one physical key holds
     /// one resize at a time).
-    fn canon_is_down(&self, action: ChordAction, vk: u32) -> bool {
+    fn canon_is_down(&self, action: ActionId, hold_slot: u32) -> bool {
         match action {
-            ChordAction::Directional => catalog_index(vk).is_some_and(|idx| self.key_down[idx]),
-            ChordAction::ResizeOut | ChordAction::ResizeIn => {
-                catalog_index(vk).is_some_and(|idx| self.resize_down[idx])
+            a if (ActionId::FocusLeft..=ActionId::FocusRight).contains(&a)
+                || (ActionId::MoveLeft..=ActionId::MoveRight).contains(&a) =>
+            {
+                catalog_index(hold_slot).is_some_and(|idx| self.key_down[idx])
             }
-            ChordAction::WorkspaceDigit | ChordAction::WorkspaceStayDigit => {
-                is_digit_vk(vk) && self.digit_down[(vk - VK_0) as usize]
+            a if (ActionId::ResizeGrowLeft..=ActionId::ResizeGrowRight).contains(&a)
+                || (ActionId::ResizeShrinkLeft..=ActionId::ResizeShrinkRight).contains(&a) =>
+            {
+                catalog_index(hold_slot).is_some_and(|idx| self.resize_down[idx])
             }
-            ChordAction::WorkspaceSendPrev
-            | ChordAction::WorkspaceSendNext
-            | ChordAction::WorkspaceSendStayPrev
-            | ChordAction::WorkspaceSendStayNext => {
-                relative_send_index(vk).is_some_and(|idx| self.send_down[idx])
+            a if (ActionId::WorkspaceSelect1..=ActionId::WorkspaceSelectTrailing).contains(&a)
+                || (ActionId::WorkspaceSend1..=ActionId::WorkspaceSendTrailing).contains(&a)
+                || (ActionId::WorkspaceStay1..=ActionId::WorkspaceStayTrailing).contains(&a) =>
+            {
+                is_digit_vk(hold_slot) && self.digit_down[(hold_slot - VK_0) as usize]
             }
-            ChordAction::WorkspaceOutputFollow | ChordAction::WorkspaceOutputStay => {
-                catalog_index(vk).is_some_and(|idx| self.output_down[idx])
+            ActionId::WorkspaceSendPrev
+            | ActionId::WorkspaceSendNext
+            | ActionId::WorkspaceStayPrev
+            | ActionId::WorkspaceStayNext => {
+                relative_send_index(hold_slot).is_some_and(|idx| self.send_down[idx])
             }
-            ChordAction::WorkspaceMigrate => {
-                migrate_index(vk).is_some_and(|idx| self.migrate_down[idx])
+            a if (ActionId::SendOutputLeft..=ActionId::SendOutputRight).contains(&a)
+                || (ActionId::SendOutputLeftStay..=ActionId::SendOutputRightStay).contains(&a) =>
+            {
+                catalog_index(hold_slot).is_some_and(|idx| self.output_down[idx])
             }
-            ChordAction::WorkspacePrevious
-            | ChordAction::WorkspacePrev
-            | ChordAction::WorkspaceNext => {
-                history_index(vk).is_some_and(|idx| self.hist_down[idx])
+            a if (ActionId::MigrateWorkspaceLeft..=ActionId::MigrateWorkspaceRight)
+                .contains(&a) =>
+            {
+                migrate_index(hold_slot).is_some_and(|idx| self.migrate_down[idx])
             }
-            ChordAction::Maximize => self.maximize_down,
-            ChordAction::Orientation => self.orientation_down,
-            ChordAction::WorkspaceTiling => self.workspace_tiling_down,
-            ChordAction::Fullscreen => self.fullscreen_down,
-            ChordAction::Float => self.float_down,
-            ChordAction::Sticky => self.sticky_down,
-            ChordAction::LaunchBrowser => self.launch_browser_down,
-            ChordAction::LaunchTerminal => self.launch_terminal_down,
+            ActionId::WorkspacePrevious
+            | ActionId::WorkspaceSelectPrev
+            | ActionId::WorkspaceSelectNext => {
+                history_index(hold_slot).is_some_and(|idx| self.hist_down[idx])
+            }
+            ActionId::ToggleMaximize => self.maximize_down,
+            ActionId::ToggleOrientation => self.orientation_down,
+            ActionId::ToggleWorkspaceTiling => self.workspace_tiling_down,
+            ActionId::ToggleFullscreen => self.fullscreen_down,
+            ActionId::ToggleFloat => self.float_down,
+            ActionId::ToggleSticky => self.sticky_down,
+            ActionId::LaunchBrowser => self.launch_browser_down,
+            ActionId::LaunchTerminal => self.launch_terminal_down,
+            _ => false,
         }
     }
 
@@ -686,62 +616,45 @@ impl SnapClassify {
             // The pin proves this physical opened the hold; the family
             // closes its own paired slot below.
             let pinned = self.pin_take(physical)?;
-            return self.push_owned(
-                physical,
-                pinned.canon,
-                pinned.action,
-                true,
-                foreground,
-                true,
-            );
+            return self.push_owned(pinned.hold_slot, pinned.action, true, foreground, true);
         }
         if let Some(pinned) = self.pin_get(physical) {
             let live = self.route_matches(physical, pinned);
-            return self.push_owned(
-                physical,
-                pinned.canon,
-                pinned.action,
-                false,
-                foreground,
-                live,
-            );
+            return self.push_owned(pinned.hold_slot, pinned.action, false, foreground, live);
         }
         // Fresh down: refuse before pinning, so a refused chord leaves no
         // orphan pin and its paired key-up passes through as well. Win must
-        // be held; modifiers select the arm (Ctrl selects history, existing
-        // arms refuse Ctrl/Alt inside their family guards).
+        // be held and the flat bindings must assign this exact chord a
+        // route; the route carries the action and hold slot, so no arm is
+        // derived from live modifiers here. Unshifted Win+L has no route
+        // unless the explicit opt-in compiled one in.
         if !(self.win_l || self.win_r) {
             return None;
         }
-        let (action, canon, remapped) =
-            match self.fresh_route(physical, self.shift, self.ctrl, self.alt) {
-                Route::Suppressed => return None,
-                Route::Remap(action, target) => (action, target, true),
-                Route::Direct => {
-                    let action = self.direct_action(physical)?;
-                    (action, physical, false)
-                }
-            };
-        // Unshifted physical Win+L is the OS lock chord: without explicit
-        // opt-in it passes through untracked, so its paired key-up also
-        // passes. The fence keys on the physical chord: a safe rebound
-        // into the canonical L slot works without opt-in.
-        if action == ChordAction::Directional
-            && !self.shift
+        let route = self.live_route(physical, self.shift, self.ctrl, self.alt)?;
+        let (action, hold_slot) = (route.action, route.hold_slot);
+        // Unshifted physical Win+L is the OS lock chord: without the
+        // runtime opt-in it passes through untracked, so its paired key-up
+        // also passes. The fence keys on the physical chord: the only route
+        // that can sit there is the focus-right default (validation refuses
+        // rebinds onto Win+L), so a safe rebound into the canonical L slot
+        // on another physical key still works without opt-in.
+        if action == ActionId::FocusRight
+            && hold_slot == VK_L
             && physical == VK_L
+            && !self.shift
             && !self.allow_win_l
-            && catalog_index(canon) == Some(3)
         {
             return None;
         }
-        if self.canon_is_down(action, canon) {
+        if self.canon_is_down(action, hold_slot) {
             // Owned by a different physical: swallow as a safe consumed
             // refusal with its own down-time verdict. Passed while the gate
             // is off never holds: it passes through like a suppression.
             if !(self.enabled && self.gate_active) {
                 return None;
             }
-            let shape = self.held_shape(action, canon)?;
+            let shape = self.held_shape(action, hold_slot)?;
             let down = collide_refusal(shape, SnapEdge::Down, foreground, true);
             if pidx < PIN_KEYS {
                 self.collide[pidx] = Some(down);
@@ -750,9 +663,7 @@ impl SnapClassify {
             self.mask_trigger = collide_trigger(&shape);
             return Some(down);
         }
-        if remapped || is_chord_vk(physical) {
-            self.pin_set(physical, PinnedRoute { canon, action });
-        }
-        self.push_owned(physical, canon, action, false, foreground, true)
+        self.pin_set(physical, PinnedRoute { hold_slot, action });
+        self.push_owned(hold_slot, action, false, foreground, true)
     }
 }

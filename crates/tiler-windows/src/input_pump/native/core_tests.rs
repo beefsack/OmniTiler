@@ -19,8 +19,9 @@ fn snapshot_with(policy_generation: u64, takeover: bool) -> SharedSnapshot {
             takeover,
             allow_win_l: false,
         },
-        remap: Vec::new(),
-        disabled: Vec::new(),
+        bindings: std::sync::Arc::new(crate::settings::build_bindings(
+            &crate::settings::Settings::default(),
+        )),
         snap_origins: HashMap::new(),
         active: takeover,
         trace: false,

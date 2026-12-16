@@ -1293,56 +1293,107 @@ pub const fn binding_wants_alt(def: &BindingDef) -> bool {
     )
 }
 
-/// Explicit classifier action for one catalog binding: VK alone cannot
-/// identify focus vs relative select vs relative follow vs output follow
-/// arms sharing one key, so the action pins the arm. History toggle/prev/
-/// next ride distinct actions; resize outwards/inwards ride distinct resize
-/// actions carrying the mode (never a directional move); existing arms keep
-/// theirs.
+/// Canonical core action of one catalog binding: the flat effective-map
+/// value its chord(s) route to. Direction, digit index, follow/stay, and
+/// resize mode all ride the action itself, so the classifier never derives
+/// an arm from live modifiers. Alias rows (letter plus arrow) share one
+/// action; validation keeps their physical chords distinct.
 #[must_use]
-pub fn binding_action(def: &BindingDef) -> crate::snapkey::ChordAction {
-    use crate::snapkey::ChordAction;
+pub fn binding_action_id(def: &BindingDef) -> tiler_core::shortcuts::ActionId {
+    use tiler_core::shortcuts::ActionId;
     match def.family {
-        BindingFamily::Directional { .. } => ChordAction::Directional,
-        BindingFamily::Resize { mode, .. } => {
-            if mode == "inwards" {
-                ChordAction::ResizeIn
-            } else {
-                ChordAction::ResizeOut
-            }
-        }
-        BindingFamily::Workspace { .. } => ChordAction::WorkspaceDigit,
-        BindingFamily::WorkspaceStay { .. } => ChordAction::WorkspaceStayDigit,
-        BindingFamily::WorkspaceSendRelative { prev, follow } => match (prev, follow) {
-            (true, true) => ChordAction::WorkspaceSendPrev,
-            (false, true) => ChordAction::WorkspaceSendNext,
-            (true, false) => ChordAction::WorkspaceSendStayPrev,
-            (false, false) => ChordAction::WorkspaceSendStayNext,
+        BindingFamily::Directional { direction, op } => match (op, direction) {
+            (SnapFamilyOp::Primary, "left") => ActionId::FocusLeft,
+            (SnapFamilyOp::Primary, "down") => ActionId::FocusDown,
+            (SnapFamilyOp::Primary, "up") => ActionId::FocusUp,
+            (SnapFamilyOp::Primary, _) => ActionId::FocusRight,
+            (SnapFamilyOp::Shifted, "left") => ActionId::MoveLeft,
+            (SnapFamilyOp::Shifted, "down") => ActionId::MoveDown,
+            (SnapFamilyOp::Shifted, "up") => ActionId::MoveUp,
+            (SnapFamilyOp::Shifted, _) => ActionId::MoveRight,
         },
-        BindingFamily::WorkspaceOutput { follow, .. } => {
-            if follow {
-                ChordAction::WorkspaceOutputFollow
-            } else {
-                ChordAction::WorkspaceOutputStay
-            }
-        }
-        BindingFamily::WorkspaceMigrate { .. } => ChordAction::WorkspaceMigrate,
+        BindingFamily::Resize { direction, mode } => match (mode, direction) {
+            ("outwards", "left") => ActionId::ResizeGrowLeft,
+            ("outwards", "down") => ActionId::ResizeGrowDown,
+            ("outwards", "up") => ActionId::ResizeGrowUp,
+            ("outwards", _) => ActionId::ResizeGrowRight,
+            ("inwards", "left") => ActionId::ResizeShrinkLeft,
+            ("inwards", "down") => ActionId::ResizeShrinkDown,
+            ("inwards", "up") => ActionId::ResizeShrinkUp,
+            _ => ActionId::ResizeShrinkRight,
+        },
+        BindingFamily::Workspace { index, op } => match (index, op) {
+            (1, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect1,
+            (2, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect2,
+            (3, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect3,
+            (4, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect4,
+            (5, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect5,
+            (6, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect6,
+            (7, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect7,
+            (8, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect8,
+            (9, SnapFamilyOp::Primary) => ActionId::WorkspaceSelect9,
+            (_, SnapFamilyOp::Primary) => ActionId::WorkspaceSelectTrailing,
+            (1, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend1,
+            (2, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend2,
+            (3, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend3,
+            (4, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend4,
+            (5, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend5,
+            (6, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend6,
+            (7, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend7,
+            (8, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend8,
+            (9, SnapFamilyOp::Shifted) => ActionId::WorkspaceSend9,
+            (_, SnapFamilyOp::Shifted) => ActionId::WorkspaceSendTrailing,
+        },
+        BindingFamily::WorkspaceStay { index } => match index {
+            1 => ActionId::WorkspaceStay1,
+            2 => ActionId::WorkspaceStay2,
+            3 => ActionId::WorkspaceStay3,
+            4 => ActionId::WorkspaceStay4,
+            5 => ActionId::WorkspaceStay5,
+            6 => ActionId::WorkspaceStay6,
+            7 => ActionId::WorkspaceStay7,
+            8 => ActionId::WorkspaceStay8,
+            9 => ActionId::WorkspaceStay9,
+            _ => ActionId::WorkspaceStayTrailing,
+        },
+        BindingFamily::WorkspaceSendRelative { prev, follow } => match (prev, follow) {
+            (true, true) => ActionId::WorkspaceSendPrev,
+            (false, true) => ActionId::WorkspaceSendNext,
+            (true, false) => ActionId::WorkspaceStayPrev,
+            (false, false) => ActionId::WorkspaceStayNext,
+        },
+        BindingFamily::WorkspaceOutput { direction, follow } => match (follow, direction) {
+            (true, "left") => ActionId::SendOutputLeft,
+            (true, "down") => ActionId::SendOutputDown,
+            (true, "up") => ActionId::SendOutputUp,
+            (true, _) => ActionId::SendOutputRight,
+            (false, "left") => ActionId::SendOutputLeftStay,
+            (false, "down") => ActionId::SendOutputDownStay,
+            (false, "up") => ActionId::SendOutputUpStay,
+            (false, _) => ActionId::SendOutputRightStay,
+        },
+        BindingFamily::WorkspaceMigrate { direction } => match direction {
+            "left" => ActionId::MigrateWorkspaceLeft,
+            "down" => ActionId::MigrateWorkspaceDown,
+            "up" => ActionId::MigrateWorkspaceUp,
+            _ => ActionId::MigrateWorkspaceRight,
+        },
         BindingFamily::WorkspaceHistory { kind } => match kind {
-            WorkspaceHistoryKind::Previous => ChordAction::WorkspacePrevious,
-            WorkspaceHistoryKind::Prev => ChordAction::WorkspacePrev,
-            WorkspaceHistoryKind::Next => ChordAction::WorkspaceNext,
+            WorkspaceHistoryKind::Previous => ActionId::WorkspacePrevious,
+            WorkspaceHistoryKind::Prev => ActionId::WorkspaceSelectPrev,
+            WorkspaceHistoryKind::Next => ActionId::WorkspaceSelectNext,
         },
         BindingFamily::Toggle { kind } => match kind {
-            ToggleKind::Float => ChordAction::Float,
-            ToggleKind::Sticky => ChordAction::Sticky,
-            ToggleKind::Maximize => ChordAction::Maximize,
-            ToggleKind::Fullscreen => ChordAction::Fullscreen,
-            ToggleKind::Orientation => ChordAction::Orientation,
-            ToggleKind::WorkspaceTiling => ChordAction::WorkspaceTiling,
+            ToggleKind::Float => ActionId::ToggleFloat,
+            ToggleKind::Sticky => ActionId::ToggleSticky,
+            ToggleKind::Maximize => ActionId::ToggleMaximize,
+            ToggleKind::Fullscreen => ActionId::ToggleFullscreen,
+            ToggleKind::Orientation => ActionId::ToggleOrientation,
+            ToggleKind::WorkspaceTiling => ActionId::ToggleWorkspaceTiling,
         },
         BindingFamily::Launch { kind } => match kind {
-            LaunchKind::Browser => ChordAction::LaunchBrowser,
-            LaunchKind::Terminal => ChordAction::LaunchTerminal,
+            LaunchKind::Browser => ActionId::LaunchBrowser,
+            LaunchKind::Terminal => ActionId::LaunchTerminal,
         },
     }
 }

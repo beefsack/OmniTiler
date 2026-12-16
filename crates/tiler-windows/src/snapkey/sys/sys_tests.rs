@@ -4,10 +4,17 @@ use crate::input_handoff::{global_esc_clock, global_esc_edge};
 use std::sync::atomic::Ordering;
 
 fn fresh_state() {
-    test_ensure_state(KeyboardConfig {
+    let config = KeyboardConfig {
         takeover: true,
         allow_win_l: false,
-    });
+    };
+    test_ensure_state(config);
+    apply_live_config(
+        config,
+        &std::sync::Arc::new(crate::settings::build_bindings(
+            &crate::settings::Settings::default(),
+        )),
+    );
 }
 
 #[test]

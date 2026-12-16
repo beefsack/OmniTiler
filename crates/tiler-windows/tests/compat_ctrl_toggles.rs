@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
+use tiler_core::shortcuts::ModifierMask;
 use tiler_windows::settings::{
-    BindingSetting, BindingState, Preset, Settings, apply_preset, binding_catalog, build_disabled,
-    build_remap, compatible_disabled_ids, effective_bindings, parse_chord, render_chord,
-    validate_settings,
+    BindingSetting, BindingState, Preset, Settings, apply_preset, binding_catalog, build_bindings,
+    compatible_disabled_ids, effective_bindings, parse_chord, render_chord, validate_settings,
 };
-use tiler_windows::snapkey::{ChordAction, Classified, KeyboardConfig, SnapClassify};
+use tiler_windows::snapkey::{Classified, KeyboardConfig, SnapClassify};
 
 const VK_LWIN: u32 = 91;
 const VK_SHIFT: u32 = 16;
@@ -36,8 +36,7 @@ fn compatible_settings() -> Settings {
 }
 
 fn apply_tables(m: &mut SnapClassify, settings: &Settings) {
-    m.set_remap(build_remap(settings));
-    m.set_disabled(build_disabled(settings));
+    m.set_bindings(build_bindings(settings));
 }
 
 #[test]
@@ -83,46 +82,41 @@ fn compatible_rebinds_float_and_fullscreen_to_ctrl() {
         .expect("row");
     assert!(row.active && row.effective);
     assert_eq!(row.chords, vec!["Win+Ctrl+F11".to_owned()]);
-    // Old defaults pass through; the Ctrl chords route via remap.
-    let disabled = build_disabled(&settings);
-    assert!(
-        disabled
-            .iter()
-            .any(|d| d.vk == VK_G && !d.shift && !d.ctrl && !d.alt)
-    );
-    assert!(
-        disabled
-            .iter()
-            .any(|d| d.vk == VK_F11 && !d.shift && !d.ctrl && !d.alt)
-    );
-    let remap = build_remap(&settings);
-    let float_remap = remap
-        .iter()
-        .find(|e| e.action == ChordAction::Float)
-        .expect("float remap");
+    // Old defaults pass through; the Ctrl chords route in the flat map.
+    let bindings = build_bindings(&settings);
+    let ctrl = ModifierMask {
+        primary: true,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    assert!(!bindings.contains_key(&(
+        ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        VK_G
+    )));
+    assert!(!bindings.contains_key(&(
+        ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        VK_F11
+    )));
+    let float_route = *bindings.get(&(ctrl, VK_G)).expect("float route");
     assert_eq!(
-        (
-            float_remap.from_vk,
-            float_remap.from_shift,
-            float_remap.from_ctrl,
-            float_remap.from_alt,
-            float_remap.to_vk
-        ),
-        (VK_G, false, true, false, VK_G)
+        (float_route.action, float_route.hold_slot),
+        (tiler_core::shortcuts::ActionId::ToggleFloat, VK_G)
     );
-    let fs_remap = remap
-        .iter()
-        .find(|e| e.action == ChordAction::Fullscreen)
-        .expect("fs remap");
+    let fs_route = *bindings.get(&(ctrl, VK_F11)).expect("fs route");
     assert_eq!(
-        (
-            fs_remap.from_vk,
-            fs_remap.from_shift,
-            fs_remap.from_ctrl,
-            fs_remap.from_alt,
-            fs_remap.to_vk
-        ),
-        (VK_F11, false, true, false, VK_F11)
+        (fs_route.action, fs_route.hold_slot),
+        (tiler_core::shortcuts::ActionId::ToggleFullscreen, VK_F11)
     );
     // Compatible clears every tray warning (Ctrl chords carry no
     // incomplete-containment note).
@@ -360,30 +354,26 @@ fn fresh_unbound_ctrl_chords_and_old_defaults_stay_unowned() {
     // through (no direct arm), while the authentic chords still consume.
     let authentic = Settings::default();
     let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&authentic));
-    m.set_disabled(build_disabled(&authentic));
+    m.set_bindings(build_bindings(&authentic));
     win_down(&mut m);
     ctrl_down(&mut m);
     assert_eq!(SnapClassify::push(&mut m, VK_G, false, true, false), None);
     assert_eq!(SnapClassify::push(&mut m, VK_G, true, true, false), None);
     let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&authentic));
-    m.set_disabled(build_disabled(&authentic));
+    m.set_bindings(build_bindings(&authentic));
     win_down(&mut m);
     ctrl_down(&mut m);
     assert_eq!(SnapClassify::push(&mut m, VK_F11, false, true, false), None);
     assert_eq!(SnapClassify::push(&mut m, VK_F11, true, true, false), None);
     let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&authentic));
-    m.set_disabled(build_disabled(&authentic));
+    m.set_bindings(build_bindings(&authentic));
     win_down(&mut m);
     match SnapClassify::push(&mut m, VK_G, false, true, false).expect("authentic float") {
         Classified::Float(intent) => assert!(intent.consumed && intent.announce),
         other => panic!("{other:?}"),
     }
     let mut m = SnapClassify::new(takeover());
-    m.set_remap(build_remap(&authentic));
-    m.set_disabled(build_disabled(&authentic));
+    m.set_bindings(build_bindings(&authentic));
     win_down(&mut m);
     match SnapClassify::push(&mut m, VK_F11, false, true, false).expect("authentic fs") {
         Classified::Fullscreen(intent) => assert!(intent.consumed && intent.announce),

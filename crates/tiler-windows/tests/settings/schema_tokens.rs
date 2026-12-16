@@ -288,17 +288,32 @@ fn migration_refill_presets_leave_core_field_unchanged() {
 #[test]
 fn catalog_exposes_migration_rows_unbound_with_exact_modifiers() {
     use tiler_windows::settings::{
-        binding_action, binding_canonical_vk, binding_catalog, binding_wants_alt,
+        binding_action_id, binding_canonical_vk, binding_catalog, binding_wants_alt,
         binding_wants_ctrl, binding_wants_shift,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = binding_catalog();
     assert_eq!(catalog.len(), 103);
-    for (id, canon) in [
-        ("migrate-workspace-left", 0x48u32),
-        ("migrate-workspace-right", 0x4Cu32),
-        ("migrate-workspace-up", 0x4Bu32),
-        ("migrate-workspace-down", 0x4Au32),
+    for (id, canon, action) in [
+        (
+            "migrate-workspace-left",
+            0x48u32,
+            tiler_core::shortcuts::ActionId::MigrateWorkspaceLeft,
+        ),
+        (
+            "migrate-workspace-right",
+            0x4Cu32,
+            tiler_core::shortcuts::ActionId::MigrateWorkspaceRight,
+        ),
+        (
+            "migrate-workspace-up",
+            0x4Bu32,
+            tiler_core::shortcuts::ActionId::MigrateWorkspaceUp,
+        ),
+        (
+            "migrate-workspace-down",
+            0x4Au32,
+            tiler_core::shortcuts::ActionId::MigrateWorkspaceDown,
+        ),
     ] {
         let def = catalog.iter().find(|def| def.id == id).expect("row");
         assert!(def.defaults.is_empty(), "{id} unbound by default");
@@ -307,7 +322,7 @@ fn catalog_exposes_migration_rows_unbound_with_exact_modifiers() {
         assert!(binding_wants_shift(def), "{id}");
         assert!(binding_wants_ctrl(def), "{id}");
         assert!(binding_wants_alt(def), "{id}");
-        assert_eq!(binding_action(def), ChordAction::WorkspaceMigrate);
+        assert_eq!(binding_action_id(def), action);
         assert_eq!(binding_canonical_vk(def), Some(canon), "{id} letter slot");
         assert_eq!(
             tiler_windows::settings::binding_arm_text(def),
@@ -347,10 +362,8 @@ fn migration_rows_stay_unbound_under_both_presets() {
 #[test]
 fn migration_rebind_routes_into_canonical_slot_with_full_modifiers() {
     use tiler_windows::settings::{
-        BindingSetting, BindingState, binding_modifiers_ok, build_disabled, build_remap,
-        validate_settings,
+        BindingSetting, BindingState, binding_modifiers_ok, build_bindings, validate_settings,
     };
-    use tiler_windows::snapkey::ChordAction;
     let catalog = tiler_windows::settings::binding_catalog();
     let def = catalog
         .iter()
@@ -374,13 +387,23 @@ fn migration_rebind_routes_into_canonical_slot_with_full_modifiers() {
         },
     );
     assert!(validate_settings(&settings).is_ok());
-    let remap = build_remap(&settings);
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap[0].from_vk, tiler_windows::snapkey::VK_LEFT);
-    assert!(remap[0].from_shift && remap[0].from_ctrl && remap[0].from_alt);
-    assert_eq!(remap[0].action, ChordAction::WorkspaceMigrate);
-    assert_eq!(remap[0].to_vk, 0x48);
-    assert!(build_disabled(&settings).is_empty());
+    let bindings = build_bindings(&settings);
+    let full = tiler_core::shortcuts::ModifierMask {
+        primary: true,
+        ctrl: true,
+        alt: true,
+        shift: true,
+    };
+    assert_eq!(
+        bindings
+            .get(&(full, tiler_windows::snapkey::VK_LEFT))
+            .map(|r| (r.action, r.hold_slot)),
+        Some((
+            tiler_core::shortcuts::ActionId::MigrateWorkspaceLeft,
+            0x48u32
+        ))
+    );
+    assert!(!bindings.contains_key(&(full, 0x48)));
     // A duplicate physical chord on another row still refuses.
     settings.bindings.insert(
         "migrate-workspace-right".to_owned(),

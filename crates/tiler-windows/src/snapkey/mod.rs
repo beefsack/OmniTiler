@@ -14,7 +14,7 @@
 //! focus, Win+Shift+key is move, over letters H/J/K/L plus arrow aliases;
 //! Win+Alt+key resizes outwards and Win+Shift+Alt+key resizes inwards over
 //! the same catalog (dedicated resize intents, never moves).
-//! Unshifted Win+L additionally requires explicit opt-in (`allow_win_l`);
+//! Unshifted Win+L has no compiled route unless the explicit opt-in is on;
 //! Win+Shift+L stays approved. Any Ctrl, any Alt outside the documented
 //! resize arms, injected input, or unrelated key passes through untracked
 //! and never enters the queue or logs.
@@ -38,14 +38,14 @@ pub mod sys;
 
 pub(crate) use chords::catalog_index;
 pub use chords::{
-    ChordAction, ChordDisable, ChordRemap, INTENT_QUEUE_CAP, KeyboardConfig, MAX_DISPATCH_PER_TICK,
+    BindingRoute, ChordBindings, INTENT_QUEUE_CAP, KeyboardConfig, MAX_DISPATCH_PER_TICK,
     ResizeIntent, ResizeMode, SnapEdge, SnapIntent, SnapOp, VK_0, VK_9, VK_B, VK_CONTROL, VK_DOWN,
     VK_ESCAPE, VK_F11, VK_G, VK_H, VK_J, VK_K, VK_L, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
     VK_LWIN, VK_M, VK_MASK, VK_MENU, VK_O, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_Y, direction_name, history_index, history_op_for_vk,
-    is_chord_vk, is_digit_vk, is_float_vk, is_fullscreen_vk, is_history_vk, is_launch_browser_vk,
-    is_launch_terminal_vk, is_maximize_vk, is_orientation_vk, is_sticky_vk, is_win_vk,
-    is_workspace_tiling_vk, migrate_index, relative_send_delta, relative_send_index,
+    VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_Y, VirtualKey, direction_name, history_index,
+    history_op_for_vk, is_chord_vk, is_digit_vk, is_float_vk, is_fullscreen_vk, is_history_vk,
+    is_launch_browser_vk, is_launch_terminal_vk, is_maximize_vk, is_orientation_vk, is_sticky_vk,
+    is_win_vk, is_workspace_tiling_vk, migrate_index, relative_send_delta, relative_send_index,
 };
 pub use diag::{
     CALLBACK_DIAG_CAP, CALLBACK_DURATION_BAND_EDGES_US, CALLBACK_DURATION_HISTOGRAM_MAX_US,
