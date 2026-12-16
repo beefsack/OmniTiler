@@ -40,10 +40,49 @@
 //! All Win32 lives in [`crate::ffi::tray`]; this module holds only pure
 //! policy (tooltip text, log/persist/spawn helpers) plus the safe owner
 //! wrapper delegating to the opaque native window.
+//!
+//! Session-end / quit / console terminal stops latch in
+//! [`crate::ffi::tray`] (process-wide, tray-window independent) and are
+//! re-exported here for safe owner code: the owner loop polls the latch
+//! at its existing exit/staged boundaries and leaves through the
+//! existing teardown. The guarantee limits (the OS may end the session
+//! once the window procedure returns; unrestored rows stay with the
+//! crash-ledger recovery) are documented in `crate::ffi::tray` and are
+//! not widened here.
 
 pub mod gaming;
 
-pub use crate::ffi::tray::{FIRST_RUN_WINDOW_CLASS, FirstRunOutcome, first_run_dialog};
+pub use crate::ffi::tray::{
+    ConsoleControlGuard, FIRST_RUN_WINDOW_CLASS, FirstRunOutcome, first_run_dialog,
+};
+
+/// Whether a terminal signal (confirmed session end, `WM_QUIT`, or a
+/// console control) has latched the process stop.
+#[must_use]
+pub fn terminal_stop_requested() -> bool {
+    crate::ffi::tray::terminal_stop_requested()
+}
+
+/// Latched terminal-stop initiator, if any.
+#[must_use]
+pub fn terminal_stop_reason() -> Option<crate::tray::TerminalStopReason> {
+    crate::ffi::tray::terminal_stop_reason()
+}
+
+/// Bounded loop-exit cause token for the latch, if any.
+#[must_use]
+pub fn terminal_stop_token() -> Option<&'static str> {
+    crate::ffi::tray::terminal_stop_token()
+}
+
+/// Console wake snapshot for the owner wait extras: the cloned `Arc`
+/// keeps the event valid for the borrower's wait even if the
+/// `run_product`-owned guard drops meanwhile. `None` when no guard is
+/// installed (degraded console handling).
+#[must_use]
+pub fn console_wake_snapshot() -> Option<Arc<std::os::windows::io::OwnedHandle>> {
+    crate::ffi::tray::console_wake_snapshot()
+}
 
 use std::sync::{Arc, Mutex};
 

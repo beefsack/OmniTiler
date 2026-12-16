@@ -414,6 +414,16 @@ pub mod sys {
         let Some(_reservation) = acquire_product_reservation(&me)? else {
             return Ok("{\"status\":\"already-running\"}".to_owned());
         };
+        // Console-control guard for the whole product run: installed
+        // after the reservation (overlapping startups stay idempotent
+        // with no side effect) and held through `run_guarded` — body,
+        // ledger reveal + Snap/durable-preimage restoration, and
+        // watcher handling. Termination-kind handler invocations park
+        // on its completion event and are released by its drop, which
+        // signals completion before unregistering (normal and error
+        // exits alike). Install failure degrades (default handler
+        // stands), never a refused run.
+        let _console_guard = crate::tray_sys::ConsoleControlGuard::install();
         crate::product_hide::sys::reclaim_dead_residue()?;
         match run_guarded(
             &dir,

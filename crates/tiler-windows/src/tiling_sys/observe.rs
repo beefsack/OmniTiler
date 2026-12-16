@@ -831,8 +831,11 @@ impl LoopEventSink {
 /// (delivering owner hook callbacks), then return. Returns true when
 /// anything flowed: the caller treats that as a wake hint, so work
 /// staged on this thread (hook edges, tray picks, overlay clicks)
-/// never strands behind a blocking wait. Location inbox promotion
-/// deliberately does NOT happen here or in any generic pre/post pump:
+/// never strands behind a blocking wait. A queued `WM_QUIT` latches
+/// the terminal stop inside the drain and ends it (see
+/// `crate::ffi::pump`); callers check the latch before any fresh
+/// write. Location inbox promotion deliberately does NOT happen here
+/// or in any generic pre/post pump:
 /// `run_loop` promotes its per-run sink inbox once, immediately
 /// before the consuming drain, so a side-thread edge can never abort
 /// sibling writes mid-batch.
@@ -1091,7 +1094,10 @@ pub(super) fn pump_wait_with_intent(
         failed: false,
     };
     {
-        const MAX_WAIT: usize = 8;
+        // Capacity mirrors `ffi::pump::MAX_WAIT` headroom: input + ack +
+        // seven extras (the owner wait's largest real set) fits with
+        // room to spare; only the bound truncates, never the mapping.
+        const MAX_WAIT: usize = 16;
         let mut raws = [std::ptr::null_mut(); MAX_WAIT];
         let mut count: usize = 0;
         if let Some(handle) = wake {

@@ -263,22 +263,27 @@ pub(super) fn owner_deadline_source(now: Instant, deadlines: &OwnerDeadlines) ->
 }
 
 /// Deterministic clean-loop-exit cause for the single `loop-exit` trace
-/// line: exact-owner stop file first, then the tray Stop pick, then the
-/// bounded-run deadline. Matches the loop-head evaluation order so the
-/// logged cause is exactly the branch the loop would take. Pure
-/// (unit-testable): the loop evaluates the three live predicates and logs
-/// the returned cause before returning. No log content beyond the cause
-/// token (no paths, ids, or window content).
+/// line: exact-owner stop file first, then the tray Stop pick, then a
+/// latched terminal stop (confirmed session end / `WM_QUIT` / console
+/// control, passed as its bounded token), then the bounded-run
+/// deadline. Matches the loop-head evaluation order so the logged cause
+/// is exactly the branch the loop would take. Pure (unit-testable): the
+/// loop evaluates the live predicates and logs the returned cause
+/// before returning. No log content beyond the cause token (no paths,
+/// ids, or window content).
 #[must_use]
 pub(super) fn loop_exit_cause(
     file_stop: bool,
     tray_stop: bool,
+    session_stop: Option<&'static str>,
     expired: bool,
 ) -> Option<&'static str> {
     if file_stop {
         Some("stop-file")
     } else if tray_stop {
         Some("tray-stop")
+    } else if let Some(cause) = session_stop {
+        Some(cause)
     } else if expired {
         Some("deadline")
     } else {
@@ -304,6 +309,13 @@ pub(super) fn tray_staged_pending(
     state: &TileLoop,
     tray: &Option<crate::tray_sys::TrayOwner>,
 ) -> bool {
+    // A latched terminal stop staged during the pre-drain (confirmed
+    // session end / quit dispatched there) must skip the blocking wait
+    // exactly like a staged tray pick: no new wake is owed to a signal
+    // already consumed, and the loop head exits on the next pass.
+    if crate::tray_sys::terminal_stop_requested() {
+        return true;
+    }
     if tray.as_ref().is_some_and(|t| t.stop_requested()) {
         return true;
     }

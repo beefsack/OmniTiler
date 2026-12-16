@@ -21,13 +21,47 @@
 //! procedure runs there. Sinks and the stop predicate run on that thread,
 //! must never call back into tray window functions, and must never hold
 //! owner locks across a pump.
+//!
+//! Session-end lifetime and guarantees (explicit limits): the procedure
+//! answers `WM_QUERYENDSESSION` promptly with a non-destructive TRUE vote
+//! (no cleanup, locking, or native writes; cleanup is deferred until
+//! `WM_ENDSESSION`, per Microsoft's guidance to return immediately). A
+//! confirmed `WM_ENDSESSION` (`wParam` true) only latches the process
+//! terminal stop (atomic store, below) and returns 0; a canceled end
+//! (`wParam` false) latches nothing and the owner stays alive with its
+//! query vote having changed no state. Windows documentation states the
+//! session "can end any time after all applications have returned from
+//! processing" `WM_ENDSESSION`, so this procedure must NOT run owner
+//! teardown inline (reentrant guards, owner locks, and modal stacks are
+//! live here) and no restore is promised if the OS forcibly terminates
+//! the process during or after the return (timeout, critical end, kill).
+//! The latch instead routes the existing owner loop to its existing
+//! clean-exit teardown (unhook, bounded input/render stops, tray/icon
+//! removal, overlay destroy, then the lifecycle restore/watcher path).
+//! Rows that teardown could not restore stay in the crash ledger for the
+//! next startup / independent recovery, which remains the sole restore
+//! authority; this module adds no second recovery path. `WM_QUIT` and
+//! console-control signals latch the same stop and wake the existing
+//! owner wait (no added poll: the console wake rides the wait's extra
+//! handles, and the modal menu/first-run loops observe the latch on
+//! their pre-existing timers). Once latched, owner stages must not send
+//! fresh native writes (see the apply-batch gate in `tiling_sys`).
+//! Console termination kinds (Close/Logoff/Shutdown) differ from the
+//! session messages above: per Microsoft's HandlerRoutine contract the
+//! system terminates the process immediately if a handler returns TRUE
+//! for them, so that handler parks on a cleanup-complete event (signaled
+//! by the guard's drop at the very end of `run_product` restoration)
+//! and returns FALSE only after cleanup — the OS shutdown timeout is
+//! the only deadline. Ctrl+C/Break return TRUE at once. This bounds
+//! nothing about `WM_ENDSESSION`, whose early-return limit stands above.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::windows::io::OwnedHandle;
 use std::rc::Rc;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use windows_sys::Win32::Foundation::HWND;
@@ -278,6 +312,244 @@ fn with_inner_mut<R>(hwnd: HWND, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
     Some(f(&mut guard))
 }
 
+// ---------------------------------------------------------------------------
+// Process terminal stop latch (session end / quit / console control).
+//
+// Pure decoding lives in `crate::tray`; this is the native-adjacent latch
+// only: one atomic reason (first initiator wins, so the loop-exit cause
+// is stable), no locks, no allocation, and no owner callouts on the
+// signaling paths. Setting it never tears anything down: the owner loop
+// observes it at its existing pump/staged boundaries and exits through
+// the existing teardown (see the module session-end note).
+// ---------------------------------------------------------------------------
+
+const TERMINAL_REASON_NONE: u32 = 0;
+const TERMINAL_REASON_SESSION_END: u32 = 1;
+const TERMINAL_REASON_CONSOLE_CONTROL: u32 = 2;
+const TERMINAL_REASON_QUIT: u32 = 3;
+
+static TERMINAL_REASON: AtomicU32 = AtomicU32::new(TERMINAL_REASON_NONE);
+
+fn terminal_reason_code(reason: crate::tray::TerminalStopReason) -> u32 {
+    match reason {
+        crate::tray::TerminalStopReason::SessionEnd => TERMINAL_REASON_SESSION_END,
+        crate::tray::TerminalStopReason::ConsoleControl => TERMINAL_REASON_CONSOLE_CONTROL,
+        crate::tray::TerminalStopReason::Quit => TERMINAL_REASON_QUIT,
+    }
+}
+
+fn terminal_reason_from_code(code: u32) -> Option<crate::tray::TerminalStopReason> {
+    match code {
+        TERMINAL_REASON_SESSION_END => Some(crate::tray::TerminalStopReason::SessionEnd),
+        TERMINAL_REASON_CONSOLE_CONTROL => Some(crate::tray::TerminalStopReason::ConsoleControl),
+        TERMINAL_REASON_QUIT => Some(crate::tray::TerminalStopReason::Quit),
+        _ => None,
+    }
+}
+
+/// Latch a terminal stop, keeping the first initiator. Atomic-only: safe
+/// from the window procedure, the message pump, and the console handler
+/// thread. Never resets in production (the process is ending).
+pub(crate) fn request_terminal_stop(reason: crate::tray::TerminalStopReason) {
+    let _ = TERMINAL_REASON.compare_exchange(
+        TERMINAL_REASON_NONE,
+        terminal_reason_code(reason),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
+
+/// Latched terminal-stop initiator, if any.
+#[must_use]
+pub(crate) fn terminal_stop_reason() -> Option<crate::tray::TerminalStopReason> {
+    terminal_reason_from_code(TERMINAL_REASON.load(Ordering::SeqCst))
+}
+
+/// Whether any terminal signal (session end / quit / console) latched.
+#[must_use]
+pub(crate) fn terminal_stop_requested() -> bool {
+    TERMINAL_REASON.load(Ordering::SeqCst) != TERMINAL_REASON_NONE
+}
+
+/// Bounded loop-exit cause token for the latch, if any.
+#[must_use]
+pub(crate) fn terminal_stop_token() -> Option<&'static str> {
+    terminal_stop_reason().map(crate::tray::TerminalStopReason::token)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_terminal_stop_for_test() {
+    TERMINAL_REASON.store(TERMINAL_REASON_NONE, Ordering::SeqCst);
+}
+
+/// Serializes tests that mutate the process-global latch (cargo runs
+/// tests in parallel threads of one test binary).
+#[cfg(test)]
+pub(crate) static TERMINAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Decode-and-dispatch one terminal message. `Some(reply)` means the
+/// message is handled here (query vote `1`; confirmed/canceled end and
+/// quit `0`); `None` falls through to normal procedure handling. Only a
+/// confirmed end (or quit) latches; a query vote and a canceled end
+/// change no state.
+pub(crate) fn handle_terminal_message(msg: u32, wparam: usize) -> Option<isize> {
+    if crate::tray::message_requests_quit_stop(msg) {
+        request_terminal_stop(crate::tray::TerminalStopReason::Quit);
+        return Some(0);
+    }
+    let action = crate::tray::session_message_action(msg, wparam);
+    if action == crate::tray::SessionMessageAction::ConfirmEnd {
+        request_terminal_stop(crate::tray::TerminalStopReason::SessionEnd);
+    }
+    crate::tray::session_message_reply(action)
+}
+
+// Console-control handler registration. `SetConsoleCtrlHandler` takes a
+// plain function pointer (no context pointer exists), so the handler
+// reaches shared state only through the `static` slots below: brief
+// mutex clones of the wake/completion `Arc`s (locks released before any
+// wait), then `SetEvent` / an indefinite completion wait. No unsafe
+// shared pointers, no logging/native writes beyond signaling, and no
+// owner teardown run on the handler thread (the system creates a fresh
+// thread per signal; the owner thread does all cleanup). Slots hold
+// `Arc`s the guard also owns, so an in-flight handler keeps each event
+// alive across a concurrent guard drop.
+static CONSOLE_WAKE_SLOT: std::sync::LazyLock<Mutex<Option<Arc<OwnedHandle>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+static CONSOLE_DONE_SLOT: std::sync::LazyLock<Mutex<Option<Arc<OwnedHandle>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn console_slot_snapshot(slot: &Mutex<Option<Arc<OwnedHandle>>>) -> Option<Arc<OwnedHandle>> {
+    match slot.lock() {
+        Ok(held) => held.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn clear_console_slot(slot: &Mutex<Option<Arc<OwnedHandle>>>, expected: &Arc<OwnedHandle>) {
+    let mut held = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if held
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, expected))
+    {
+        *held = None;
+    }
+}
+
+/// Owner-wake event snapshot: cloning the `Arc` keeps the event valid
+/// for the borrower's whole wait even if the guard drops meanwhile.
+pub(crate) fn console_wake_snapshot() -> Option<Arc<OwnedHandle>> {
+    console_slot_snapshot(&CONSOLE_WAKE_SLOT)
+}
+
+fn console_done_snapshot() -> Option<Arc<OwnedHandle>> {
+    console_slot_snapshot(&CONSOLE_DONE_SLOT)
+}
+
+/// `PHANDLER_ROUTINE`. Known controls latch the terminal stop and
+/// signal the owner wake (no owner teardown runs here).
+/// Ctrl+C / Ctrl+Break return TRUE at once (handled; the owner exits
+/// through its normal path). The termination kinds
+/// (Close/Logoff/Shutdown) must NOT return TRUE yet: Microsoft's
+/// HandlerRoutine contract states the system terminates the process
+/// immediately when a handler returns TRUE for those, which would kill
+/// the owner mid-cleanup. They instead park on the cleanup-complete
+/// event — snapshot cloned, slot lock released, nothing held while
+/// waiting, and the OS shutdown timeout is the only external deadline
+/// — and return FALSE only after the guard signals completion at the
+/// end of `run_product` restoration, handing termination to the
+/// default handler with cleanup already done. Unknown types return
+/// FALSE so the next handler/default runs unchanged.
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    if !crate::tray::console_control_requests_stop(ctrl_type) {
+        return 0;
+    }
+    request_terminal_stop(crate::tray::TerminalStopReason::ConsoleControl);
+    if let Some(wake) = console_wake_snapshot() {
+        crate::ffi::signal_event(&wake);
+    }
+    if matches!(
+        ctrl_type,
+        crate::tray::CTRL_CLOSE_EVENT_ID
+            | crate::tray::CTRL_LOGOFF_EVENT_ID
+            | crate::tray::CTRL_SHUTDOWN_EVENT_ID
+    ) {
+        if let Some(done) = console_done_snapshot() {
+            crate::ffi::wait_event(&done);
+        }
+        return 0;
+    }
+    1
+}
+
+/// RAII console-control registration: owns the wake event (owner wait
+/// wake) and the completion event (termination-kind handler park),
+/// publishes both to the handler slots, and registers the handler on
+/// install. Owned by `run_product` so it stays alive through the full
+/// guarded cleanup including ledger restoration. Drop — reached on
+/// normal and error exits alike — signals completion FIRST (releasing
+/// a parked termination handler only after restoration is done), then
+/// unregisters the handler, then clears both slots; the field `Arc`s
+/// drop last (an in-flight handler's clones keep handles valid until
+/// its signal/wait completes). `None` when event creation or
+/// registration fails (the run degrades; the default handler stands).
+pub struct ConsoleControlGuard {
+    wake: Arc<OwnedHandle>,
+    done: Arc<OwnedHandle>,
+}
+
+impl ConsoleControlGuard {
+    pub fn install() -> Option<Self> {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        let wake = Arc::new(crate::ffi::create_auto_reset_event()?);
+        // Completion remains signaled for every terminating callback,
+        // including a callback that starts waiting after the guard signals.
+        let done = Arc::new(super::sync::create_manual_reset_event()?);
+        {
+            let mut slot = CONSOLE_WAKE_SLOT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(Arc::clone(&wake));
+        }
+        {
+            let mut slot = CONSOLE_DONE_SLOT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(Arc::clone(&done));
+        }
+        if unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) } == 0 {
+            clear_console_slot(&CONSOLE_WAKE_SLOT, &wake);
+            clear_console_slot(&CONSOLE_DONE_SLOT, &done);
+            return None;
+        }
+        Some(Self { wake, done })
+    }
+
+    /// Owned wake event the owner wait extras carry while installed
+    /// (via the static snapshot; kept here for the guard's tests).
+    #[must_use]
+    pub fn wake_handle(&self) -> &OwnedHandle {
+        &self.wake
+    }
+}
+
+impl Drop for ConsoleControlGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        // Completion first: a termination-kind handler parked on this
+        // event returns FALSE only now that guarded cleanup (the
+        // owner's whole `run_product` restoration) has finished. Then
+        // unregister so no new handler invocation can start, then
+        // clear both slots; the field `Arc`s drop last.
+        crate::ffi::signal_event(&self.done);
+        unsafe {
+            SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+        }
+        clear_console_slot(&CONSOLE_WAKE_SLOT, &self.wake);
+        clear_console_slot(&CONSOLE_DONE_SLOT, &self.done);
+    }
+}
+
 const TRAY_MENU_STOP_TIMER_ID: usize = 0x54524159;
 const TRAY_MENU_STOP_POLL_MS: u32 = 50;
 
@@ -460,9 +732,32 @@ fn show_menu(hwnd: HWND) {
             DestroyMenu(menu);
         }
     });
+    // A `WM_QUIT` preserved across the modal menu loop stays queued
+    // for the owner drain; latch it now (non-removing peek) so the
+    // stop decision below and the loop head both observe it even if
+    // the next drain is not the very next action on this thread.
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MSG, PM_NOREMOVE, PeekMessageW, WM_QUIT,
+        };
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        if unsafe {
+            PeekMessageW(
+                &mut msg,
+                std::ptr::null_mut(),
+                WM_QUIT,
+                WM_QUIT,
+                PM_NOREMOVE,
+            )
+        } != 0
+        {
+            handle_terminal_message(msg.message, msg.wParam);
+        }
+    }
     let stop_during = snap.stop_poll.as_ref().is_some_and(|poll| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| poll())).unwrap_or(false)
-    }) || snap.stop.load(Ordering::SeqCst);
+    }) || snap.stop.load(Ordering::SeqCst)
+        || terminal_stop_requested();
     let toggle_available = snap.workspace_current_raw.is_some() && snap.workspace_scope.is_some();
     let decision = crate::tray::resolve_menu_pick_with_pager(
         picked,
@@ -531,6 +826,13 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
         WM_TIMER,
     };
+    // Terminal session messages first: the latch is atomic-only (no
+    // RefCell borrow, lock, native write, or teardown), so the query
+    // vote stays prompt and a confirmed end is never lost to a live
+    // guard or to unregistered state in a nested modal pump.
+    if let Some(reply) = handle_terminal_message(msg, wparam) {
+        return reply;
+    }
     if msg == WM_CREATE {
         let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
         unsafe {
@@ -564,7 +866,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 let poll_hit = poll.as_ref().is_some_and(|p| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p())).unwrap_or(false)
                 });
-                if crate::tray::menu_cancel_due(stop_flag || poll_hit, tracking) {
+                if crate::tray::menu_cancel_due(
+                    stop_flag || poll_hit || terminal_stop_requested(),
+                    tracking,
+                ) {
                     unsafe {
                         EndMenu();
                     }
@@ -929,6 +1234,11 @@ unsafe extern "system" fn first_run_wnd_proc(
         CREATESTRUCTW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, SetWindowLongPtrW, WM_CLOSE,
         WM_COMMAND, WM_CREATE, WM_DESTROY,
     };
+    // Same atomic-only terminal handling as the tray procedure; the
+    // dialog loop below observes the latch and dismisses promptly.
+    if let Some(reply) = handle_terminal_message(msg, wparam) {
+        return reply;
+    }
     match msg {
         WM_CREATE => {
             let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
@@ -1203,6 +1513,10 @@ pub fn first_run_dialog(stop: impl Fn() -> bool) -> FirstRunOutcome {
         let mut quit = false;
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
             if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                // Record the thread terminal before the cleanup drain
+                // below removes the queued quit(s): the latch is the
+                // durable observation for the owner loop head.
+                request_terminal_stop(crate::tray::TerminalStopReason::Quit);
                 quit = true;
                 break;
             }
@@ -1228,7 +1542,9 @@ pub fn first_run_dialog(stop: impl Fn() -> bool) -> FirstRunOutcome {
         if quit || unsafe { IsWindow(hwnd) } == 0 {
             break;
         }
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&stop)).unwrap_or(false) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&stop)).unwrap_or(false)
+            || terminal_stop_requested()
+        {
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -1269,6 +1585,124 @@ pub fn first_run_dialog(stop: impl Fn() -> bool) -> FirstRunOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_proc_votes_query_and_latches_only_on_confirmed_end() {
+        let _latch_guard = TERMINAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Production procedure seam with a null HWND: terminal messages
+        // are handled before any validated-cell access, so no window,
+        // queue, or desktop message is involved.
+        // Pure ids mirror the Win32 constants exactly (typo guard).
+        assert_eq!(
+            crate::tray::QUERY_END_SESSION_MESSAGE,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_QUERYENDSESSION
+        );
+        assert_eq!(
+            crate::tray::END_SESSION_MESSAGE,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION
+        );
+        assert_eq!(
+            crate::tray::QUIT_MESSAGE,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT
+        );
+        reset_terminal_stop_for_test();
+        let query = unsafe {
+            tray_wnd_proc(
+                std::ptr::null_mut(),
+                crate::tray::QUERY_END_SESSION_MESSAGE,
+                0,
+                0,
+            )
+        };
+        assert_eq!(query, 1, "query must vote TRUE promptly");
+        assert!(!terminal_stop_requested(), "a vote alone stops nothing");
+
+        // Canceled end (wParam FALSE): handled, but the owner stays alive.
+        let canceled =
+            unsafe { tray_wnd_proc(std::ptr::null_mut(), crate::tray::END_SESSION_MESSAGE, 0, 0) };
+        assert_eq!(canceled, 0);
+        assert!(!terminal_stop_requested(), "canceled end must not latch");
+
+        // Confirmed end (wParam TRUE): latch only, reply 0, no teardown.
+        let confirmed =
+            unsafe { tray_wnd_proc(std::ptr::null_mut(), crate::tray::END_SESSION_MESSAGE, 1, 0) };
+        assert_eq!(confirmed, 0);
+        assert_eq!(
+            terminal_stop_reason(),
+            Some(crate::tray::TerminalStopReason::SessionEnd)
+        );
+        assert_eq!(terminal_stop_token(), Some("session-end"));
+
+        // First initiator wins: a later quit does not rewrite the cause.
+        let quit = unsafe { tray_wnd_proc(std::ptr::null_mut(), crate::tray::QUIT_MESSAGE, 0, 0) };
+        assert_eq!(quit, 0);
+        assert_eq!(terminal_stop_token(), Some("session-end"));
+        reset_terminal_stop_for_test();
+    }
+
+    #[test]
+    fn console_handler_latches_and_signals_only_known_controls() {
+        let _latch_guard = TERMINAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Direct production-handler invocation on this test thread: no
+        // GenerateConsoleCtrlEvent and no real console signal, so nothing
+        // can reach a live terminal or a peer process.
+        reset_terminal_stop_for_test();
+        let guard = ConsoleControlGuard::install().expect("console guard installs");
+        assert_eq!(unsafe { console_ctrl_handler(999) }, 0);
+        assert!(!terminal_stop_requested());
+        assert!(!crate::ffi::event_signaled(guard.wake_handle()));
+
+        assert_eq!(
+            unsafe { console_ctrl_handler(crate::tray::CTRL_C_EVENT_ID) },
+            1
+        );
+        assert_eq!(
+            terminal_stop_reason(),
+            Some(crate::tray::TerminalStopReason::ConsoleControl)
+        );
+        assert!(
+            crate::ffi::event_signaled(guard.wake_handle()),
+            "known control must signal the owner wake"
+        );
+        // Ctrl+Break also returns immediately.
+        assert_eq!(
+            unsafe { console_ctrl_handler(crate::tray::CTRL_BREAK_EVENT_ID) },
+            1
+        );
+        assert_eq!(terminal_stop_token(), Some("console-control"));
+
+        // Termination kind (Close): per the HandlerRoutine contract,
+        // returning TRUE would terminate the process immediately, so
+        // the real handler must NOT return until cleanup signals
+        // completion. Invoke it on a private thread (direct call only:
+        // no GenerateConsoleCtrlEvent, no broadcast, no desktop effect)
+        // and prove it stays parked while the guard is alive.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::spawn(move || {
+            let reply = unsafe { console_ctrl_handler(crate::tray::CTRL_CLOSE_EVENT_ID) };
+            let _ = tx.send(reply);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "CTRL_CLOSE handler returned before cleanup completed"
+        );
+        // Guard drop signals completion first, releasing the parked
+        // handler with FALSE (default handler then ends the process,
+        // with cleanup already done).
+        drop(guard);
+        let reply = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("close handler completes after guard drop");
+        assert_eq!(reply, 0);
+        spawned.join().expect("close handler thread");
+        reset_terminal_stop_for_test();
+    }
 
     #[test]
     fn icons_build_headless() {

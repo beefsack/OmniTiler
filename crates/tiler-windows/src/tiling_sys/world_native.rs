@@ -314,9 +314,15 @@ fn real_member_tag(hwnd: u64) -> Option<String> {
 /// boundary promotes them, so the owner's own `SetWindowPos` location
 /// echo can never abort sibling writes mid-batch (the historical
 /// same-thread delivery property). Once promoted, this probe still
-/// only peeks: it consumes nothing.
+/// only peeks: it consumes nothing. A latched terminal stop (session
+/// end / quit / console) blocks identically: staged callbacks known
+/// after the signal must not send fresh native writes, so the batch
+/// defers (and the exiting loop abandons it) instead of writing.
 fn real_hook_pending() -> bool {
-    super::hook_edges_pending()
+    crate::tray::apply_write_blocked(
+        super::hook_edges_pending(),
+        crate::tray_sys::terminal_stop_requested(),
+    )
 }
 
 fn real_read_cursor() -> Option<(i32, i32)> {

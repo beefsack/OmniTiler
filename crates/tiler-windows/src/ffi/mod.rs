@@ -140,7 +140,7 @@ pub use pump::{kill_thread_timer, prime_thread_queue, set_thread_timer, wait_tim
 pub use raw_input::{RawPointerDiag, RawPointerService, pointer_activity};
 pub use settings_dialog::{DiscardEnd, PreviewEnd, ask_discard, ask_preview, show_info};
 pub use shell::open_url;
-pub use sync::{create_auto_reset_event, event_signaled, signal_event};
+pub use sync::{create_auto_reset_event, event_signaled, signal_event, wait_event};
 pub use sysparam::{get_win_arranging, set_win_arranging_session};
 #[cfg(test)]
 pub use test_window::TestWindow;

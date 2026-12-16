@@ -63,13 +63,36 @@ fn healthy_idle_selects_infinite() {
 fn loop_exit_names_its_initiator() {
     // The single `loop-exit` cause matches the loop-head order: an
     // exact-owner stop file wins over a tray Stop pick, which wins over
-    // bounded-run expiry; healthy idle reports no exit.
-    assert_eq!(loop_exit_cause(false, false, false), None);
-    assert_eq!(loop_exit_cause(true, false, false), Some("stop-file"));
-    assert_eq!(loop_exit_cause(false, true, false), Some("tray-stop"));
-    assert_eq!(loop_exit_cause(false, false, true), Some("deadline"));
-    assert_eq!(loop_exit_cause(true, true, true), Some("stop-file"));
-    assert_eq!(loop_exit_cause(false, true, true), Some("tray-stop"));
+    // a latched terminal stop (session end / quit / console), which wins
+    // over bounded-run expiry; healthy idle reports no exit.
+    assert_eq!(loop_exit_cause(false, false, None, false), None);
+    assert_eq!(loop_exit_cause(true, false, None, false), Some("stop-file"));
+    assert_eq!(loop_exit_cause(false, true, None, false), Some("tray-stop"));
+    assert_eq!(loop_exit_cause(false, false, None, true), Some("deadline"));
+    assert_eq!(
+        loop_exit_cause(false, false, Some("session-end"), false),
+        Some("session-end")
+    );
+    assert_eq!(
+        loop_exit_cause(false, false, Some("console-control"), false),
+        Some("console-control")
+    );
+    assert_eq!(
+        loop_exit_cause(false, false, Some("quit"), false),
+        Some("quit")
+    );
+    assert_eq!(
+        loop_exit_cause(true, true, Some("session-end"), true),
+        Some("stop-file")
+    );
+    assert_eq!(
+        loop_exit_cause(false, true, Some("session-end"), true),
+        Some("tray-stop")
+    );
+    assert_eq!(
+        loop_exit_cause(false, false, Some("session-end"), true),
+        Some("session-end")
+    );
 }
 
 #[test]

@@ -85,6 +85,132 @@ pub const DEFAULT_FLOATING_LABEL: &str = "New workspaces: Floating";
 pub const TRAY_ICON_SIZE: usize = 32;
 
 // ---------------------------------------------------------------------------
+// Session-end / quit / console-control decoding (pure, no Win32 here).
+//
+// Message ids mirror the Win32 constants handled in `crate::ffi::tray`
+// (`WM_QUERYENDSESSION`, `WM_ENDSESSION`, `WM_QUIT`); console ids mirror
+// `CTRL_*_EVENT` in `Win32::System::Console`. Decoding lives here so the
+// vote/latch contract is unit-testable without any window, queue, or
+// console signal.
+// ---------------------------------------------------------------------------
+
+/// `WM_QUERYENDSESSION`: logoff/shutdown query; the reply is a vote.
+pub const QUERY_END_SESSION_MESSAGE: u32 = 0x0011;
+/// `WM_ENDSESSION`: session outcome; `wParam` distinguishes end vs cancel.
+pub const END_SESSION_MESSAGE: u32 = 0x0016;
+/// `WM_QUIT`: thread-queue terminal (never dispatched to a window proc).
+pub const QUIT_MESSAGE: u32 = 0x0012;
+
+/// `CTRL_C_EVENT`.
+pub const CTRL_C_EVENT_ID: u32 = 0;
+/// `CTRL_BREAK_EVENT`.
+pub const CTRL_BREAK_EVENT_ID: u32 = 1;
+/// `CTRL_CLOSE_EVENT` (console window closed).
+pub const CTRL_CLOSE_EVENT_ID: u32 = 2;
+/// `CTRL_LOGOFF_EVENT` (services in practice).
+pub const CTRL_LOGOFF_EVENT_ID: u32 = 5;
+/// `CTRL_SHUTDOWN_EVENT` (services in practice).
+pub const CTRL_SHUTDOWN_EVENT_ID: u32 = 6;
+
+/// Decoded session-end message. `wParam == 0` on `WM_ENDSESSION` means the
+/// session is NOT ending (another application voted no, or the logoff was
+/// canceled): the owner must stay alive and do nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMessageAction {
+    /// `WM_QUERYENDSESSION`: vote promptly, destructively do nothing.
+    VoteAllowEnd,
+    /// `WM_ENDSESSION` with `wParam` true: session confirmed ending.
+    ConfirmEnd,
+    /// `WM_ENDSESSION` with `wParam` false: canceled, stay alive.
+    EndCanceled,
+    /// Any other message.
+    Other,
+}
+
+/// Decode a session message id plus its `wParam` into the vote/latch action.
+#[must_use]
+pub const fn session_message_action(msg: u32, wparam: usize) -> SessionMessageAction {
+    match msg {
+        QUERY_END_SESSION_MESSAGE => SessionMessageAction::VoteAllowEnd,
+        END_SESSION_MESSAGE => {
+            if wparam != 0 {
+                SessionMessageAction::ConfirmEnd
+            } else {
+                SessionMessageAction::EndCanceled
+            }
+        }
+        _ => SessionMessageAction::Other,
+    }
+}
+
+/// Window-proc reply for a decoded session action: `TRUE` (1) only for the
+/// query vote, `0` (handled, per the `WM_ENDSESSION` contract) for both
+/// end-session outcomes, `None` for anything else (fall through to the
+/// default procedure).
+#[must_use]
+pub const fn session_message_reply(action: SessionMessageAction) -> Option<isize> {
+    match action {
+        SessionMessageAction::VoteAllowEnd => Some(1),
+        SessionMessageAction::ConfirmEnd | SessionMessageAction::EndCanceled => Some(0),
+        SessionMessageAction::Other => None,
+    }
+}
+
+/// Whether a queued message is the thread terminal `WM_QUIT`.
+#[must_use]
+pub const fn message_requests_quit_stop(msg: u32) -> bool {
+    msg == QUIT_MESSAGE
+}
+
+/// Whether a console control type asks the owner to stop gracefully:
+/// Ctrl+C / Ctrl+Break, console close, and the logoff/shutdown signals
+/// (received by services in practice, handled identically if delivered).
+/// Unknown types do not stop and fall through to the next handler.
+#[must_use]
+pub const fn console_control_requests_stop(ctrl_type: u32) -> bool {
+    matches!(
+        ctrl_type,
+        CTRL_C_EVENT_ID
+            | CTRL_BREAK_EVENT_ID
+            | CTRL_CLOSE_EVENT_ID
+            | CTRL_LOGOFF_EVENT_ID
+            | CTRL_SHUTDOWN_EVENT_ID
+    )
+}
+
+/// First terminal-stop initiator, latched for the process lifetime. The
+/// token names the single clean-loop-exit cause line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalStopReason {
+    /// Confirmed `WM_ENDSESSION` (query voted yes, session ending).
+    SessionEnd,
+    /// Console control handler signal (Ctrl+C/Break/Close/Logoff/Shutdown).
+    ConsoleControl,
+    /// `WM_QUIT` observed in the owner pump.
+    Quit,
+}
+
+impl TerminalStopReason {
+    /// Bounded `loop-exit` cause token (no paths, ids, or content).
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::SessionEnd => "session-end",
+            Self::ConsoleControl => "console-control",
+            Self::Quit => "quit",
+        }
+    }
+}
+
+/// Native-write batch gate: a promoted hook edge pending OR a latched
+/// terminal stop blocks fresh writes. Post-terminal, deferred work is
+/// abandoned by the exiting loop (never claimed applied).
+#[must_use]
+pub const fn apply_write_blocked(hook_pending: bool, terminal_stop: bool) -> bool {
+    hook_pending || terminal_stop
+}
+
+// ---------------------------------------------------------------------------
 // Unresolved conflicts.
 // ---------------------------------------------------------------------------
 
@@ -1044,6 +1170,65 @@ mod tests {
         assert!(!verify_toggle_scope(None, Some(("mon-1", "ws-1"))));
         assert!(!verify_toggle_scope(Some(("mon-1", "ws-1")), None));
         assert!(!verify_toggle_scope(None, None));
+    }
+
+    #[test]
+    fn session_query_votes_allow_and_end_decodes_wparam() {
+        // WM_QUERYENDSESSION is only a vote: TRUE immediately, for any
+        // wParam/lParam, and never a destructive action by itself.
+        for wparam in [0usize, 1, usize::MAX] {
+            let action = session_message_action(QUERY_END_SESSION_MESSAGE, wparam);
+            assert_eq!(action, SessionMessageAction::VoteAllowEnd);
+            assert_eq!(session_message_reply(action), Some(1));
+        }
+        // WM_ENDSESSION: wParam true confirms the end; wParam false is a
+        // canceled session and must NOT be read as a stop (inverting this
+        // kills or strands the owner exactly on the paths that matter).
+        let confirmed = session_message_action(END_SESSION_MESSAGE, 1);
+        assert_eq!(confirmed, SessionMessageAction::ConfirmEnd);
+        assert_eq!(session_message_reply(confirmed), Some(0));
+        let canceled = session_message_action(END_SESSION_MESSAGE, 0);
+        assert_eq!(canceled, SessionMessageAction::EndCanceled);
+        assert_eq!(session_message_reply(canceled), Some(0));
+        // Any other message falls through to the default procedure.
+        let other = session_message_action(0x0002, 1); // WM_DESTROY
+        assert_eq!(other, SessionMessageAction::Other);
+        assert_eq!(session_message_reply(other), None);
+    }
+
+    #[test]
+    fn quit_and_console_decoding_names_only_terminal_signals() {
+        assert!(message_requests_quit_stop(QUIT_MESSAGE));
+        assert!(!message_requests_quit_stop(QUERY_END_SESSION_MESSAGE));
+        assert!(!message_requests_quit_stop(END_SESSION_MESSAGE));
+        assert!(!message_requests_quit_stop(0));
+        for ctrl in [
+            CTRL_C_EVENT_ID,
+            CTRL_BREAK_EVENT_ID,
+            CTRL_CLOSE_EVENT_ID,
+            CTRL_LOGOFF_EVENT_ID,
+            CTRL_SHUTDOWN_EVENT_ID,
+        ] {
+            assert!(console_control_requests_stop(ctrl), "{ctrl}");
+        }
+        // Reserved/unknown control types (3/4, the gaps, huge) never stop.
+        for ctrl in [3u32, 4, 7, u32::MAX] {
+            assert!(!console_control_requests_stop(ctrl), "{ctrl}");
+        }
+        assert_eq!(TerminalStopReason::SessionEnd.token(), "session-end");
+        assert_eq!(
+            TerminalStopReason::ConsoleControl.token(),
+            "console-control"
+        );
+        assert_eq!(TerminalStopReason::Quit.token(), "quit");
+    }
+
+    #[test]
+    fn apply_write_gate_blocks_on_pending_or_terminal() {
+        assert!(!apply_write_blocked(false, false));
+        assert!(apply_write_blocked(true, false));
+        assert!(apply_write_blocked(false, true));
+        assert!(apply_write_blocked(true, true));
     }
 
     #[test]

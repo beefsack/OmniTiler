@@ -13,9 +13,28 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Drain pending loop-thread messages (delivering hook callbacks) without
-/// waiting. Returns true when anything flowed.
+/// waiting. Returns true when anything flowed. A queued `WM_QUIT` is
+/// terminal for the drain: it is consumed (never dispatched, per the
+/// message contract), latched as a quit stop, and draining stops there
+/// so no later message is dispatched after the quit.
 pub fn drain_messages() -> bool {
     drain_messages_inner(None, usize::MAX).0
+}
+
+/// Pure drain classification for one peeked message id: quit stops the
+/// drain (and latches); everything else dispatches normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainAction {
+    Dispatch,
+    QuitStop,
+}
+
+fn classify_drain_message(msg: u32) -> DrainAction {
+    if crate::tray::message_requests_quit_stop(msg) {
+        DrainAction::QuitStop
+    } else {
+        DrainAction::Dispatch
+    }
 }
 
 /// Bounded variant of [`drain_messages`] for a thread that must stay
@@ -24,7 +43,9 @@ pub fn drain_messages() -> bool {
 /// and true is returned as soon as it holds instead of draining the
 /// whole queue first. The predicate is the caller's local stop probe
 /// (e.g. an auto-reset control event); when it reports true the caller
-/// owns acting on that signal directly, not re-waiting on it.
+/// owns acting on that signal directly, not re-waiting on it. A queued
+/// `WM_QUIT` also returns true (and latches the terminal stop): the
+/// thread's loop contract ends at quit regardless of the local probe.
 pub fn drain_messages_bounded(stop: &dyn Fn() -> bool, budget: usize) -> bool {
     drain_messages_inner(Some(stop), budget).1
 }
@@ -48,6 +69,10 @@ fn drain_messages_inner(stop: Option<&dyn Fn() -> bool>, budget: usize) -> (bool
         }
         flowed = true;
         seen += 1;
+        if classify_drain_message(msg.message) == DrainAction::QuitStop {
+            crate::ffi::tray::request_terminal_stop(crate::tray::TerminalStopReason::Quit);
+            return (true, true);
+        }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -67,7 +92,11 @@ pub enum MsgWaitOutcome {
     Failed,
 }
 
-const MAX_WAIT: usize = 8;
+/// Wait-handle capacity across the pump callers: the owner outer wait
+/// carries input + ack + up to seven extras (watches, async wakes, and
+/// the console-control wake), so the cap leaves headroom over the
+/// largest real set while staying far below the OS wait limit.
+const MAX_WAIT: usize = 16;
 
 /// Raw `MsgWaitForMultipleObjectsEx` return code over `handles` plus the
 /// thread message queue (the `WAIT_OBJECT_0 + n` contract: handles first,
@@ -183,5 +212,52 @@ pub fn wait_timer_message() -> TimerMessage {
         if msg.message == WM_TIMER {
             return TimerMessage::Tick;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_classifies_only_quit_as_terminal() {
+        assert_eq!(
+            classify_drain_message(crate::tray::QUIT_MESSAGE),
+            DrainAction::QuitStop
+        );
+        for msg in [
+            crate::tray::QUERY_END_SESSION_MESSAGE,
+            crate::tray::END_SESSION_MESSAGE,
+            WM_TIMER,
+            0,
+        ] {
+            assert_eq!(classify_drain_message(msg), DrainAction::Dispatch, "{msg}");
+        }
+    }
+
+    #[test]
+    fn bounded_drain_reports_stop_at_quit_on_own_thread_queue() {
+        let _latch_guard = crate::ffi::tray::TERMINAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Dedicated thread owns its queue: PostQuitMessage lands only
+        // there (no window, no desktop message, no other thread). The
+        // bounded drain must report stop (old behavior dispatched the
+        // quit silently and reported false) and latch the quit reason.
+        crate::ffi::tray::reset_terminal_stop_for_test();
+        let outcome = std::thread::spawn(|| {
+            prime_thread_queue();
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            }
+            let stopped = drain_messages_bounded(&|| false, 64);
+            let reason = crate::ffi::tray::terminal_stop_reason();
+            (stopped, reason)
+        })
+        .join()
+        .expect("drain probe thread");
+        assert!(outcome.0, "quit must stop the bounded drain");
+        assert_eq!(outcome.1, Some(crate::tray::TerminalStopReason::Quit));
+        crate::ffi::tray::reset_terminal_stop_for_test();
     }
 }

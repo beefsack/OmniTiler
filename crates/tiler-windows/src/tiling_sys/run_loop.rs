@@ -41,6 +41,21 @@ pub(super) fn run_tile_loop(
     let generation =
         GenerationId::parse(&me.process_creation).ok_or_else(|| err("error: bad generation"))?;
     let log_path = crate::lifecycle::sys::log_path_for(dir, &me.process_creation);
+    // Console wake for this run: the `run_product`-owned guard (alive
+    // through restoration after this loop returns) publishes the wake
+    // event; this snapshot's cloned `Arc` keeps it valid for every wait
+    // below. The handler only latches the terminal stop and signals
+    // this wake; teardown stays on the existing loop-head path (and,
+    // for termination kinds, completion is signaled at guard drop after
+    // restoration). A missing snapshot degrades to no console wake,
+    // never a refused run.
+    let console_wake = crate::tray_sys::console_wake_snapshot();
+    if console_wake.is_none() {
+        log_json_at(
+            &log_path,
+            serde_json::json!({"event":"console-guard","outcome":"unavailable"}),
+        );
+    }
     // First-run preset under the owner lease: the lease refusal already
     // stopped a second owner before any UI, and the resolved choice
     // reapplies every explicit CLI lane before effects or hooks.
@@ -62,6 +77,17 @@ pub(super) fn run_tile_loop(
         border = resolved.options.border;
         pager_highlight = resolved.options.pager_highlight;
         underlay = resolved.options.underlay;
+    }
+    // Terminal signal latched during first-run (confirmed session end,
+    // quit, or console control): leave cleanly before recovery reads,
+    // hooks, or any reconcile write of this run. The lifecycle teardown
+    // after this call still owns restore/watcher handling.
+    if let Some(cause) = crate::tray_sys::terminal_stop_token() {
+        log_json_at(
+            &log_path,
+            serde_json::json!({"event":"loop-exit","cause":cause}),
+        );
+        return Ok(());
     }
     // Recover chrome and topmost bands before any observation can classify
     // them as application-owned state or rotate the old membership tags.
@@ -779,6 +805,12 @@ pub(super) fn run_tile_loop(
                 );
             }
         }
+        // Async terminal latch raced in during setup (console handler
+        // thread): skip the initial reconcile writes; the teardown
+        // after the loop closure owns the already-installed guards.
+        if crate::tray_sys::terminal_stop_requested() {
+            return Ok(());
+        }
         if initial_suspend.veto.block {
             state.suspended = true;
             location_sink.set_snapshot_suspended(true);
@@ -825,16 +857,18 @@ pub(super) fn run_tile_loop(
         let mut trace_last_offers: u64 = 0;
         loop {
             // Single clean-exit attribution point: the loop historically
-            // returned identically for all three causes, so a clean
+            // returned identically for all causes, so a clean
             // `run-end stopped` could not name its initiator. Evaluate the
-            // same three predicates in the same order and log the winning
+            // same four predicates in the same order and log the winning
             // cause (`stop-file` exact-owner request, `tray-stop` tray Stop
-            // pick, `deadline` bounded-run expiry) before returning. The
+            // pick, latched terminal session/quit/console token,
+            // `deadline` bounded-run expiry) before returning. The
             // cause token carries no paths, ids, or window content.
             let file_stop = stop_requested(dir, me)?;
             let tray_stop = tray.as_ref().is_some_and(|t| t.stop_requested());
+            let session_stop = crate::tray_sys::terminal_stop_token();
             let expired = deadline.is_some_and(|end| Instant::now() >= end);
-            if let Some(cause) = loop_exit_cause(file_stop, tray_stop, expired) {
+            if let Some(cause) = loop_exit_cause(file_stop, tray_stop, session_stop, expired) {
                 log_json_at(
                     &log_path,
                     serde_json::json!({"event":"loop-exit","cause": cause}),
@@ -857,6 +891,13 @@ pub(super) fn run_tile_loop(
                 );
             }
             let pre_messages = drain_owner_messages();
+            // Terminal observed in the pre-drain (a confirmed session
+            // end or quit dispatched there, or a console latch raced
+            // in): the loop head exits next pass; never wait or tick
+            // past a known terminal signal.
+            if crate::tray_sys::terminal_stop_requested() {
+                continue;
+            }
             let staged = pre_messages
                 || hook_edges_pending()
                 || tray_staged_pending(&state, &tray)
@@ -933,10 +974,11 @@ pub(super) fn run_tile_loop(
                 }
                 sel.requested_ms
             };
-            // Wait capacity: input + ack are the 2 reserved handles in
-            // the 8-handle wait, leaving 6 extras (ledger, settings,
-            // pager icon, gaming, cursor, location).
-            let mut extras = [std::ptr::null_mut(); 6];
+            // Wait capacity: input + ack are the 2 reserved handles;
+            // the extras are ledger, settings, pager icon, gaming,
+            // console wake, cursor, and location (7) — inside the
+            // pump's 16-handle cap with room to spare.
+            let mut extras = [std::ptr::null_mut(); 7];
             let mut extra_count: usize = 0;
             if let Some(watch) = ledger_watch.as_ref() {
                 extras[extra_count] = watch.raw();
@@ -957,6 +999,18 @@ pub(super) fn run_tile_loop(
             if extra_count < extras.len()
                 && let Some(wake) = gaming_wake.as_ref()
             {
+                extras[extra_count] = wake.as_handle().as_raw_handle();
+                extra_count += 1;
+            }
+            // Console-control wake: the handler latches the stop and
+            // signals this event, so a healthy infinite idle wait
+            // returns at once instead of stranding behind the signal.
+            // Appended as an extra, so the signal is a full-turn notify
+            // and the loop head exits on the latched cause.
+            if extra_count < extras.len()
+                && let Some(wake) = console_wake.as_ref()
+            {
+                use std::os::windows::io::AsHandle as _;
                 extras[extra_count] = wake.as_handle().as_raw_handle();
                 extra_count += 1;
             }
@@ -1002,6 +1056,13 @@ pub(super) fn run_tile_loop(
             // Pre-drain traffic counts as a message wake: it was dispatched,
             // so this turn does full owner work like the post-drain below.
             wait.message |= pre_messages;
+            // Terminal known after the wait (its post-drain dispatched
+            // a confirmed end/quit, or the console wake signaled): the
+            // loop head exits next pass; skip rearm, drain, and every
+            // write stage of this turn.
+            if crate::tray_sys::terminal_stop_requested() {
+                continue;
+            }
             let wait_elapsed_ms: u64 = wait_t0
                 .map(|t0| t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
                 .unwrap_or(0);
@@ -1132,6 +1193,12 @@ pub(super) fn run_tile_loop(
             // serviced from the ack state with no blocking wait.
             drain_render_failures(&mut state);
             poll_render_acks(&mut state, Instant::now());
+            // A terminal latch raced in after the post-wait check
+            // (console handler thread) abandons the pending-drop write
+            // stage: no fresh native writes once terminal is known.
+            if crate::tray_sys::terminal_stop_requested() {
+                continue;
+            }
             service_pending_drop(&mut state, me, store, dir, &fulls, &areas);
             // Accent-only wake: a Personalization broadcast reached a
             // renderer or loop-thread window while the owner slept (no
@@ -1187,6 +1254,13 @@ pub(super) fn run_tile_loop(
             // no pager windows alive to receive the broadcast.
             let primary_had = state.pager_primary.is_some();
             let rediscovered = crate::pager_sys::take_rediscover();
+            // Last boundary before intake/tick writes (tray sync,
+            // settings application, actuation): a terminal latched at
+            // any earlier stage of this turn exits at the loop head
+            // instead of sending those fresh writes.
+            if crate::tray_sys::terminal_stop_requested() {
+                continue;
+            }
             let Intake {
                 woke: woke_out,
                 snap: snap_events,
@@ -1248,6 +1322,13 @@ pub(super) fn run_tile_loop(
                 &mut tray,
                 &location_sink,
             )?;
+            // Terminal latched mid-tick (nested drain dispatched a
+            // confirmed end/quit, or the console handler raced in):
+            // skip the taskbar hook reinstall below; the loop head
+            // exits on the next pass.
+            if crate::tray_sys::terminal_stop_requested() {
+                continue;
+            }
             // Taskbar-scope management on the loop thread (normal owner;
             // proof installs no scope), after the tick owns the
             // suspend/resume transition: while suspended the scope drops, so
