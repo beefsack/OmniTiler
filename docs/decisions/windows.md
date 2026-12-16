@@ -80,6 +80,12 @@
 - Status: active, 2026-10-12
 - Evidence: [stage 1](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-input-thread.md), [wake correction](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-input-owner-wake.md), [thread contracts](../research/windows-port/owner-threading.md).
 
+### Windows keyboard hook recovery
+- Decision: `WH_KEYBOARD_LL` recovery is transition-only: rebind on power, session, and input-desktop landmarks; no periodic polling/rebind and no injection.
+- Why: periodic rebind risks dropping held pairs and adds churn; Windows provides no eviction notification on an unchanged desktop.
+- Assumes / revisit if: revisit only if physical dogfooding reproduces silent same-desktop eviction despite passing the G3 callback-latency gate, and only with a passive witness clearing G3/privacy/held-input gates.
+- Status: active, User 2026-12-17.
+
 ### Renderer and completion
 - Decision: dedicated renderer creates/pumps/paints/places/destroys border, underlay and preview carriers; owner retains observation, Engine, actuation, services/recovery; input classifiers stay on input pump. Three bounded latest-wins frame slots carry geometry/lifetime; safety watermarks invalidate old Shows. Renderer rechecks fresh identity/foreground/visibility/band/fullscreen and reports applied pixels/proof or unknown, never desired-as-rendered. Immutable versioned overlay-ID snapshots exclude carriers from observation/WinEvents; tagged identities prove lifetime, untagged targets retain process-fenced unproven race.
 - Why: not recorded.
@@ -103,11 +109,11 @@
 - Evidence: [owner idle](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-owner-event-idle.md), [pager coverage](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-pager-event-coverage.md), [trace volume](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-trace-volume.md).
 
 ### Windows focus-follows-cursor motion source
-- Decision: Use one off-owner Raw Input witness for focus-follows-cursor and cursor-warp. Register only when either is enabled and fullscreen suspension is inactive; advance the witness generation on every re-registration so missed motion fails safe by cancelling stale warps. Treat injected Raw Input as pointer activity; the adapter's own `SetCursorPos` does not produce Raw Input.
+- Decision: Use one off-owner Raw Input witness for focus-follows-cursor and cursor-warp. Register only when either is enabled and fullscreen suspension is inactive; advance the witness generation on every re-registration so missed motion fails safe by cancelling stale warps. Use the same witness for transient drag demand, separate from FFC filtering: arm only on a proved scoped drag `START`; retire on `END`, cancellation, lifetime or scope loss, suspension, or stop. Treat injected Raw Input as pointer activity; the adapter's own `SetCursorPos` does not produce Raw Input.
 - Why: preserve cursor-driven focus without a global low-level mouse hook or per-record owner wakeups. Coalesce native hit tests with leading and trailing samples (~4 ms via wait timeout, no Win32 timer or idle timer). Wake for root crossings or the first movement on an unfocused root after the hovered root or foreground changes; core retains all focus policy. Keep border-jitter wakes uncapped until physical measurement shows jank.
 - Rejected: retaining `WH_MOUSE_LL`, owner-thread Raw Input, speculative border-jitter caps, and changing the shared v4 contract.
 - Assumes / revisit if: native cursor hits and pending motion deliver the expected crossings and same-window recoupling without perceptible border-jitter jank. Verify on a physical desktop.
-- Status: active, User 2026-12-04.
+- Status: active, User 2026-12-04; amended User 2026-12-17 (transient drag demand).
 
 ### Post-0.1 KDE threading exploration
 - Decision: Windows pumps materially improved performance; KDE currently has no significant jank and threading is not priority. Later explore moving dynamic drag resizing and drag/move/resize interaction into multithreaded Rust, C++/TypeScript thin shims; first research KWin effect/script threading constraints.

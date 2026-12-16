@@ -483,11 +483,13 @@ Five independent fail-open release triggers (zero-wedge guarantee):
 | **Windows (`WH_KEYBOARD_LL`)** | Passing `Win+E` or `Win+Left` through to Windows Shell would open File Explorer or Snap the Settings window instead of recording the chord. | While the lease is active **and** `GetForegroundWindow()` belongs to `client_pid` (`omnitiler-settings.exe`), `WH_KEYBOARD_LL` runs in **Recorder-Capture Mode**: consumes any non-OS-locked chord (suppressing Explorer/Snap/Start menu via `vkE8`, never touching unshifted `Win+L` or `Ctrl+Alt+Del`) and relays a [typed key event](../porting/settings-control-plane.md#json-lines), translated via the foreground thread's active HKL (`MapVirtualKeyExW`/`ToUnicodeEx`) off-hook (`S4`). |
 | **macOS (`CGEventTap`)** | Passing `Ctrl+Left` / `Ctrl+1..9` through triggers Mission Control / Space switch instead of recording the chord. | While the lease is active **and** `frontmost_pid == client_pid`, `CGEventTap` runs in **Recorder-Capture Mode**: consumes non-system-abort modifier+key chords (never blocking `Escape` or `Cmd+Q`) and relays a [typed key event](../porting/settings-control-plane.md#json-lines) using the `TIS`/`UCKeyTranslate` table refreshed on `kTISNotifySelectedKeyboardInputSourceChanged` (`S4`). |
 
-**Pending decision (Windows):** The recorder row above conflicts with the
-[absolute D4.1 input boundary](../decisions/gaming.md#anti-cheat-mechanism-limits)
-for an unbound Win chord. Until that conflict is resolved, the existing `vkE8`
-mask applies only to explicitly bound Win chords that were pressed and consumed.
-Unbound or OS-grabbed Win chords stay native; use Manual entry for those chords.
+**Resolved (Windows, User 2026-12-17):** keep the interim D4.1 boundary: the
+existing `vkE8` mask applies only to explicitly bound Win chords already
+consumed by the classifier; unbound or OS-grabbed Win chords stay native with
+Manual entry. If Wave 2A dogfooding shows manual entry for unbound Win chords
+is painful, bring a narrow D4.1 amendment gated to
+`foreground_pid == authenticated_settings_pid && active_lease` plus G1-G4
+re-proof.
 
 **Universal Offline / OS-Grabbed Fallback**: When the daemon is stopped, or when
 a user wants to bind a chord held by the OS shell itself (e.g., GNOME Shell

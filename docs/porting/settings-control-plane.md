@@ -4,7 +4,7 @@ User 2026-12-11, [S1](../decisions/settings.md#unified-settings-app-and-save-mod
 
 ## JSON lines
 
-Windows uses an owner-restricted named pipe (user-SID DACL). macOS uses an owner-only `control.sock` (mode `0600`, same-UID peer credentials). Each frame is one UTF-8 JSON object followed by LF; no BOM. The payload is at most 4 MiB, excluding LF. Request IDs are nonzero unsigned 32-bit integers, unique among outstanding requests on that connection. A reply or error echoes the request ID. An unsolicited recording event has no request ID and is accepted only for the corresponding active lease on that connection. All integer fields are JSON integers decoded exactly, including unsigned 64-bit revisions and lease IDs.
+Windows uses an owner-restricted named pipe (user-SID DACL). The Windows endpoint is per user SID and session: `\\.\pipe\omnitiler-control-<sid>-<session>` (User 2026-12-17). macOS uses an owner-only `control.sock` (mode `0600`, same-UID peer credentials). Each frame is one UTF-8 JSON object followed by LF; no BOM. The payload is at most 4 MiB, excluding LF. Request IDs are nonzero unsigned 32-bit integers, unique among outstanding requests on that connection. A reply or error echoes the request ID. An unsolicited recording event has no request ID and is accepted only for the corresponding active lease on that connection. All integer fields are JSON integers decoded exactly, including unsigned 64-bit revisions and lease IDs.
 
 ```jsonl
 {"version":1,"id":1,"request":"set-log-level","level":"debug"}
