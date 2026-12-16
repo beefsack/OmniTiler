@@ -5003,6 +5003,10 @@ fn first_float_in_place_then_fresh_admission_unfloat() {
     seq_ack(&mut seq, &booted);
     // Centered 60% of the 1920x1040 work area: the stale first-float oracle.
     let centered = rect(384, 208, 1152, 624);
+    assert_ne!(
+        rig.observed[0].visible, centered,
+        "capture is not the fallback"
+    );
 
     // Production rect-less ToggleFloat (dispatch.rs float_toggle_command
     // sends None for a tiled subject): core owns placement.
