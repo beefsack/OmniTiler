@@ -2,6 +2,9 @@
 //!
 //! Enforcement, fail-closed (every failure names the file and the fix):
 //! 1. The workspace root carries `[workspace.lints.rust] unsafe_code = "forbid"`.
+//!    A `[workspace.package]` table is optional and, when present, must
+//!    contain exactly `version = "<non-empty string>"` (single-source
+//!    versioning); it carries no lint posture.
 //! 2. Every workspace member declares an explicit lint posture, so a new crate
 //!    root cannot silently opt out:
 //!    - ordinary crates: exactly `[lints] workspace = true` (inherits forbid);
@@ -31,10 +34,13 @@
 //! Restricted manifest syntax (deliberate, documented): the parser understands
 //! the style used in this repo - `#` comments, `[dotted.sections]`,
 //! `key = true`, `key = "string"` / `key = 'string'`, and flat multiline
-//! `key = [ "a", "b" ]` string arrays. Anything else in a lint-bearing or
-//! workspace section (triple-quoted strings, inline tables, unexpected lint
-//! tables, extra keys) is a hard error naming file and line, so an
-//! unsupported spelling can never read as approval. `[[bin]]`-style headers
+//! `key = [ "a", "b" ]` string arrays. Dotted keys are rejected except
+//! exactly `version.workspace = true` inside a member `[package]` section
+//! (its value is checked semantically in `check_member_manifest`). Anything
+//! else in a lint-bearing or workspace section (triple-quoted strings, inline
+//! tables, unexpected lint tables, extra keys) is a hard error naming file
+//! and line, so an unsupported spelling can never read as approval.
+//! `[[bin]]`-style headers
 //! outside lint/workspace sections are accepted and ignored.
 //!
 //! Source-scanner limits (documented): the tokenizer strips `//` and nested
@@ -700,7 +706,11 @@ fn parse_manifest(text: &str, origin: &str) -> Result<Vec<Section>, String> {
             .split_once('=')
             .ok_or_else(|| format!("{origin}:{lineno}: expected `key = value`"))?;
         let key = raw_key.trim();
-        if !valid_key(key) {
+        // The one tolerated dotted key: `[package] version.workspace`
+        // (its `true` value is checked in `check_member_manifest`).
+        let dotted_version_inheritance =
+            sections[s].name == "package" && key == "version.workspace";
+        if !dotted_version_inheritance && !valid_key(key) {
             return Err(format!("{origin}:{lineno}: unsupported key `{key}`"));
         }
         let value = raw_value.trim().to_string();
@@ -739,6 +749,10 @@ fn is_str_deny(value: &TomlValue) -> bool {
     matches!(value, TomlValue::Str(s) if s == "deny")
 }
 
+fn is_nonempty_str(value: &TomlValue) -> bool {
+    matches!(value, TomlValue::Str(s) if !s.trim().is_empty())
+}
+
 /// Validate the workspace root manifest; returns the member list.
 fn check_root_manifest(
     sections: &[Section],
@@ -748,6 +762,7 @@ fn check_root_manifest(
     let mut members = Vec::new();
     let mut saw_workspace = false;
     let mut saw_workspace_forbid = false;
+    let mut saw_workspace_package = false;
     for section in sections {
         if section.name == "workspace" {
             saw_workspace = true;
@@ -785,6 +800,24 @@ fn check_root_manifest(
                     section.line
                 ));
             }
+        } else if section.name == "workspace.package" {
+            if saw_workspace_package {
+                errors.push(format!(
+                    "{origin}:{}: duplicate `[workspace.package]`; the gate understands at most one, with exactly `version = \"<non-empty string>\"`",
+                    section.line
+                ));
+            } else if section.entries.len() == 1
+                && section.entries[0].key == "version"
+                && is_nonempty_str(&section.entries[0].value)
+            {
+                saw_workspace_package = true;
+            } else {
+                saw_workspace_package = true;
+                errors.push(format!(
+                    "{origin}:{}: `[workspace.package]` must contain exactly `version = \"<non-empty string>\"`",
+                    section.line
+                ));
+            }
         } else if section.name == "workspace.lints" || section.name.starts_with("workspace.lints.")
         {
             errors.push(format!(
@@ -793,7 +826,7 @@ fn check_root_manifest(
             ));
         } else if section.name == "workspace" || section.name.starts_with("workspace.") {
             errors.push(format!(
-                "{origin}:{}: unexpected `[{}]`; the gate only understands `[workspace]` (members) and `[workspace.lints.rust]`",
+                "{origin}:{}: unexpected `[{}]`; the gate only understands `[workspace]` (members), `[workspace.package]` (version only), and `[workspace.lints.rust]`",
                 section.line, section.name
             ));
         } else if section.name == "lints" || section.name.starts_with("lints.") {
@@ -832,6 +865,34 @@ fn check_member_manifest(
     for section in sections {
         if section.name == "package" {
             saw_package = true;
+            let mut saw_version = false;
+            let mut saw_version_workspace = false;
+            for entry in &section.entries {
+                if entry.key == "version" {
+                    saw_version = true;
+                } else if entry.key == "version.workspace" {
+                    if saw_version_workspace {
+                        errors.push(format!(
+                            "{origin}:{}: duplicate `[package] version.workspace`; declare it at most once",
+                            entry.line
+                        ));
+                    }
+                    saw_version_workspace = true;
+                    if !matches!(entry.value, TomlValue::Bool(true)) {
+                        errors.push(format!(
+                            "{origin}:{}: `[package] version.workspace` must be exactly `true` (found {})",
+                            entry.line,
+                            entry.value.describe()
+                        ));
+                    }
+                }
+            }
+            if saw_version && saw_version_workspace {
+                errors.push(format!(
+                    "{origin}:{}: `[package]` declares both `version` and `version.workspace`; pick the literal or the inherited spelling, not both",
+                    section.line
+                ));
+            }
         }
         if section.name == "workspace" || section.name.starts_with("workspace.") {
             errors.push(format!(
@@ -1299,6 +1360,29 @@ mod manifest_tests {
     }
 
     #[test]
+    fn root_workspace_package_ok() {
+        let text = format!("{ROOT_OK}\n[workspace.package]\nversion = \"0.1.0\"\n");
+        let (_, errors) = root_errors(&text);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn root_workspace_package_rejected() {
+        for text in [
+            format!("{ROOT_OK}\n[workspace.package]\nversion = \"\"\n"),
+            format!("{ROOT_OK}\n[workspace.package]\nversion = \"  \"\n"),
+            format!("{ROOT_OK}\n[workspace.package]\nversion = 1\n"),
+            format!("{ROOT_OK}\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            format!(
+                "{ROOT_OK}\n[workspace.package]\nversion = \"0.1.0\"\n\n[workspace.package]\nversion = \"0.2.0\"\n"
+            ),
+        ] {
+            let (_, errors) = root_errors(&text);
+            assert!(!errors.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
     fn root_multiline_members_ok() {
         let text = "[workspace]\nmembers = [\n  \"crates/a\",\n  \"crates/b\", # trailing comma\n]\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n";
         let (members, errors) = root_errors(text);
@@ -1317,6 +1401,44 @@ mod manifest_tests {
     #[test]
     fn inherit_ok() {
         member_ok("tiler-core", MEMBER_OK);
+    }
+
+    #[test]
+    fn member_version_workspace_ok() {
+        member_ok(
+            "tiler-core",
+            "[package]\nname = \"tiler-core\"\nversion.workspace = true\n\n[lints]\nworkspace = true\n",
+        );
+        member_ok(
+            "tiler-windows",
+            "[package]\nname = \"tiler-windows\"\nversion.workspace = true\n\n[lints.rust]\nunsafe_code = \"deny\"\n",
+        );
+    }
+
+    #[test]
+    fn member_version_workspace_rejected() {
+        for text in [
+            "[package]\nname = \"tiler-core\"\nversion.workspace = false\n\n[lints]\nworkspace = true\n",
+            "[package]\nname = \"tiler-core\"\nversion.workspace = \"true\"\n\n[lints]\nworkspace = true\n",
+            "[package]\nname = \"tiler-core\"\nversion = \"0.1.0\"\nversion.workspace = true\n\n[lints]\nworkspace = true\n",
+            "[package]\nname = \"tiler-core\"\nversion.workspace = true\nversion.workspace = true\n\n[lints]\nworkspace = true\n",
+        ] {
+            member_bad("tiler-core", text);
+        }
+    }
+
+    #[test]
+    fn dotted_keys_outside_package_version_workspace_rejected() {
+        for text in [
+            "[package]\nname = \"x\"\nfoo.bar = true\n",
+            "[package]\nname = \"x\"\nedition.workspace = true\n",
+            "[package]\nname = \"x\"\nversion.workspace.extra = true\n",
+            "[lints]\nworkspace = true\nrust.unsafe_code = \"allow\"\n",
+            "[lints.rust]\nunsafe_code = \"deny\"\nfoo.workspace = true\n",
+        ] {
+            let result = parse_manifest(text, "fixture");
+            assert!(result.is_err(), "{text}");
+        }
     }
 
     #[test]
