@@ -12,14 +12,14 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LocalFre
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
+    TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    OpenProcessToken, PROCESS_NAME_WIN32, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetExitCodeProcess, GetProcessTimes,
+    OpenProcess, OpenProcessToken, OpenThreadToken, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Windows, SHGetKnownFolderPath,
@@ -385,6 +385,35 @@ pub fn user_sid_of(handle: &ProcessHandle) -> Result<String, ProcError> {
 pub fn user_sid_current() -> Result<String, ProcError> {
     let token = open_current_process_token().map_err(ProcError::Code)?;
     user_sid_of_token(&token)
+}
+
+/// Open the calling thread's token. After a successful named-pipe client
+/// impersonation this is the client's token; callers must only use it
+/// between impersonation and revert. Token buffers never leave this file.
+fn open_current_thread_token() -> Result<TokenHandle, ProcError> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut token) };
+    if ok == 0 || token.is_null() {
+        return Err(ProcError::Code(last_error()));
+    }
+    Ok(TokenHandle { raw: token })
+}
+
+/// User SID of the calling thread's (possibly impersonated) token.
+pub(super) fn user_sid_of_current_thread() -> Result<String, ProcError> {
+    let token = open_current_thread_token()?;
+    user_sid_of_token(&token)
+}
+
+/// Session id of the calling thread's (possibly impersonated) token.
+pub(super) fn session_of_current_thread() -> Result<u32, ProcError> {
+    let token = open_current_thread_token()?;
+    let buf = token_bytes(&token, TokenSessionId)?;
+    let bytes: [u8; 4] = buf
+        .get(..4)
+        .and_then(|head| head.try_into().ok())
+        .ok_or(ProcError::Code(24))?;
+    Ok(u32::from_ne_bytes(bytes))
 }
 
 pub fn integrity_rid_of(handle: &ProcessHandle) -> Result<u32, ProcError> {

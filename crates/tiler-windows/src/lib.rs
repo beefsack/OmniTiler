@@ -5,6 +5,10 @@ pub mod active_border;
 pub mod active_border_sys;
 pub mod autostart;
 #[cfg(windows)]
+pub mod daemon_control_pipe;
+#[cfg(windows)]
+pub mod diagnostics_cli;
+#[cfg(windows)]
 pub mod ffi;
 pub mod gaming;
 pub mod gaming_settings;

@@ -25,6 +25,46 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn diagnostics_creates_archive_and_refuses_overwrite() {
+    let dir = std::env::temp_dir().join(format!(
+        "omnitiler-diagnostics-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("current time after Unix epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).expect("private export directory");
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(dir);
+    let path = dir.0.join("proof.zip");
+    let args = [
+        "diagnostics",
+        "--out",
+        path.to_str().expect("UTF-8 test path"),
+        "--no-journal",
+        "--redact-apps",
+    ];
+    let first = run(&args);
+    assert!(first.status.success(), "diagnostics failed: {first:?}");
+    assert!(stdout(&first).contains("manifest.json"), "{first:?}");
+    let original = std::fs::read(&path).expect("archive written");
+    assert!(
+        original.starts_with(b"PK\x03\x04"),
+        "expected a zip archive"
+    );
+    let second = run(&args);
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert!(stderr(&second).contains("already exists"), "{second:?}");
+    assert_eq!(std::fs::read(&path).expect("archive preserved"), original);
+}
+
+#[test]
 fn help_exits_zero_and_names_production_launch() {
     let output = run(&["--help"]);
     assert!(output.status.success(), "help must exit 0: {output:?}");
@@ -38,6 +78,10 @@ fn help_exits_zero_and_names_production_launch() {
         "help names bare launch: {text:?}"
     );
     assert!(text.contains("--version"), "help names --version: {text:?}");
+    assert!(
+        text.contains("diagnostics"),
+        "help names diagnostics: {text:?}"
+    );
     assert!(
         text.contains("restore [--all]"),
         "help names restore --all: {text:?}"

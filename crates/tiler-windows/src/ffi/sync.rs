@@ -17,7 +17,14 @@ pub(crate) fn create_manual_reset_event() -> Option<OwnedHandle> {
 }
 
 fn create_event(manual_reset: bool) -> Option<OwnedHandle> {
-    let raw = unsafe { CreateEventW(std::ptr::null(), i32::from(manual_reset), 0, std::ptr::null()) };
+    let raw = unsafe {
+        CreateEventW(
+            std::ptr::null(),
+            i32::from(manual_reset),
+            0,
+            std::ptr::null(),
+        )
+    };
     if raw.is_null() {
         return None;
     }

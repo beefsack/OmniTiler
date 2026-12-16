@@ -99,6 +99,7 @@ const PANIC_ENTRY: &str = "logs/panic.log";
 
 const LEVEL_LABELS: [&str; 4] = ["ERROR", "WARN ", "INFO ", "DEBUG"];
 
+pub mod cli;
 mod journal;
 mod world;
 

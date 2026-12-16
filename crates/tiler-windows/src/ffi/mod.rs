@@ -21,6 +21,8 @@
 //! - [`named_mutex`]: per-user/per-session named-mutex reservation
 //!   (Settings singleton pattern generalized; atomic kernel-namespace
 //!   acquisition, released by the OS on holder death).
+//! - [`pipe`]: daemon-control named pipes: owner-only server instances,
+//!   overlapped stoppable I/O, connected-peer identity.
 //! - [`console`]: parent-console attachment for GUI-subsystem CLI
 //!   invocations (redirected standard handles untouched).
 //! - [`window`]: window predicates, foreground, styles, geometry, props,
@@ -59,6 +61,7 @@
 pub mod accent;
 pub mod autostart;
 pub mod console;
+pub(crate) mod diagnostics;
 pub mod display_identity;
 pub mod dpi;
 pub mod enumeration;
@@ -71,6 +74,7 @@ pub mod llhook;
 pub mod named_mutex;
 pub mod overlay;
 pub mod pager;
+pub mod pipe;
 pub mod process;
 pub mod pump;
 pub mod raw_input;
@@ -127,11 +131,15 @@ pub use pager::{
     register_taskbar_message, take_rediscover as take_pager_rediscover,
     take_stale_hide as take_pager_stale_hide,
 };
+pub use pipe::{
+    PipeConnect, PipeHandle, PipeRead, PipeSecurity, PipeStop, PipeWrite, connect_pipe_client,
+    create_server_instance, wait_for_pipe,
+};
 pub use process::{
     OwnOpenError, OwnProcessHandle, ProcError, ProcessHandle, creation_key_of, current_image_path,
     current_process_id, image_path_of, integrity_rid_current, integrity_rid_of, local_app_data_dir,
-    open_own_lifecycle, open_process_query, process_liveness, session_of_pid, user_sid_of,
-    windows_directory,
+    open_own_lifecycle, open_process_query, process_liveness, session_of_pid, user_sid_current,
+    user_sid_of, windows_directory,
 };
 pub use pump::{
     MsgWaitOutcome, TimerMessage, drain_messages, drain_messages_bounded, msg_wait, msg_wait_raw,

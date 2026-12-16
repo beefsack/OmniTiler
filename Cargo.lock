@@ -2084,6 +2084,8 @@ dependencies = [
  "serde_json",
  "tiler-core",
  "tiler-protocol",
+ "tiler-settings",
+ "time",
  "windows",
  "windows-sys 0.61.2",
 ]

@@ -7,7 +7,9 @@
 //! mutating control methods, and never opens a non-Unix session bus.
 
 use std::env;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::Duration;
@@ -18,6 +20,7 @@ use tiler_broker::host::{Host, HostReason, resolve_auto};
 use tiler_settings::diagnostics::{
     self as export, BuildProfile, ExportMetadata, ExportRequest, JournalRecord, Platform,
     ScrubIdentity,
+    cli::{Options, Report, destination},
 };
 
 /// Planner service identity on the Linux session bus.
@@ -96,49 +99,6 @@ fn detect_desktop() -> DetectedDesktop {
     }
 }
 
-struct Options {
-    out: Option<PathBuf>,
-    redact_apps: bool,
-    no_journal: bool,
-}
-
-impl Options {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        let mut out = None;
-        let mut redact_apps = false;
-        let mut no_journal = false;
-        let mut arguments = args.iter();
-        while let Some(argument) = arguments.next() {
-            match argument.as_str() {
-                "--out" if out.is_none() => {
-                    let Some(value) = arguments.next() else {
-                        return Err("--out requires a path".to_owned());
-                    };
-                    if value.is_empty() {
-                        return Err("--out requires a non-empty path".to_owned());
-                    }
-                    out = Some(PathBuf::from(value));
-                }
-                "--out" => return Err("--out may appear only once".to_owned()),
-                "--redact-apps" if !redact_apps => redact_apps = true,
-                "--redact-apps" => return Err("--redact-apps may appear only once".to_owned()),
-                "--no-journal" if !no_journal => no_journal = true,
-                "--no-journal" => return Err("--no-journal may appear only once".to_owned()),
-                _ => {
-                    return Err(format!(
-                        "diagnostics accepts only --out <path>, --redact-apps, and --no-journal (got {argument})"
-                    ));
-                }
-            }
-        }
-        Ok(Self {
-            out,
-            redact_apps,
-            no_journal,
-        })
-    }
-}
-
 /// Run `omnitiler diagnostics`. Returns an error suitable for the CLI error
 /// prefix and exits through the shared `main` failure path.
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -183,50 +143,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let report =
         export::write_archive(&request, &destination).map_err(|error| error.to_string())?;
-    println!("Saved diagnostics to {}", report.path.display());
-    println!("Archive size: {} bytes", report.bytes);
-    println!("Archive SHA-256: {}", report.sha256);
-    println!("Included files ({}):", report.files.len());
-    for file in &report.files {
-        println!(
-            "  {} ({} bytes, sha256 {})",
-            file.path, file.bytes, file.sha256
-        );
-    }
+    println!("{}", Report(&report));
     Ok(())
-}
-
-fn destination(out: Option<&Path>, archive_name: &str) -> Result<PathBuf, String> {
-    match out {
-        Some(path) => {
-            let is_dir = path.is_dir();
-            if has_trailing_separator(path) && !is_dir {
-                return Err(format!(
-                    "--out path `{}` ends with a directory separator but is not an existing directory",
-                    path.display()
-                ));
-            }
-            if is_dir {
-                Ok(path.join(archive_name))
-            } else {
-                Ok(path.to_path_buf())
-            }
-        }
-        None => {
-            let current = env::current_dir()
-                .map_err(|error| format!("cannot resolve current directory: {error}"))?;
-            Ok(current.join(archive_name))
-        }
-    }
-}
-
-/// Detects an explicit directory separator without lossily decoding the path.
-/// Windows treats both `/` and `\` as separators; Unix treats only `/`.
-fn has_trailing_separator(path: &Path) -> bool {
-    path.as_os_str()
-        .as_encoded_bytes()
-        .last()
-        .is_some_and(|byte| *byte == b'/' || (cfg!(windows) && *byte == b'\\'))
 }
 
 fn platform(kind: DesktopKind) -> Platform {
