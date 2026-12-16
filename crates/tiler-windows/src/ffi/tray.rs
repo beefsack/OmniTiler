@@ -82,9 +82,8 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::core::GUID;
 
 use crate::tray::{
-    FIRST_RUN_TITLE, TASKBAR_CREATED_MESSAGE, TRAY_CALLBACK_MESSAGE, TRAY_ICON_SIZE,
-    TRAY_WINDOW_CLASS, ToggleScope, TrayIconState, WorkspaceMenu, first_run_body,
-    menu_items_with_pager, status_line,
+    FIRST_RUN_TITLE, TASKBAR_CREATED_MESSAGE, TRAY_CALLBACK_MESSAGE, TRAY_WINDOW_CLASS,
+    ToggleScope, TrayIconState, WorkspaceMenu, first_run_body, menu_items_with_pager, status_line,
 };
 use crate::tray_pager::SelectScope;
 
@@ -107,6 +106,13 @@ const TRAY_GUID: GUID = GUID {
     data4: [0x9B, 0x8C, 0x7D, 0x6E, 0x5F, 0x40, 0x91, 0xA2],
 };
 
+/// Latched by the window procedure on `WM_DPICHANGED` /
+/// `WM_DISPLAYCHANGE` (atomic only, like the landmark latch): the next
+/// owner sync re-reads the primary taskbar DPI and switches raster
+/// size if the snapped size changed. Creation and `TaskbarCreated`
+/// recovery are the other size boundaries; ordinary syncs never query.
+static TRAY_ICON_SIZE_DIRTY: AtomicBool = AtomicBool::new(false);
+
 /// Best-effort removal of a crash-ghost icon. Call only with no live owner.
 #[must_use]
 pub fn remove_stale_icon() -> bool {
@@ -122,6 +128,7 @@ struct Inner {
     hwnd: HWND,
     icon_normal: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     icon_warning: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    icon_size: usize,
     state: TrayIconState,
     showing_warning: bool,
     conflict_empty: bool,
@@ -156,6 +163,35 @@ impl Inner {
         }
     }
 
+    /// Transactionally replace both cached icons at `(size, ordinal)`:
+    /// the new pair is fully built before the old handles are
+    /// destroyed, so a build failure keeps the live icons untouched.
+    fn rebuild_icons(&mut self, size: usize, ordinal: Option<u32>) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+        match icon_pair(size, ordinal) {
+            Ok((normal, warning)) => {
+                unsafe {
+                    DestroyIcon(self.icon_normal);
+                    DestroyIcon(self.icon_warning);
+                }
+                self.icon_normal = normal;
+                self.icon_warning = warning;
+                self.icon_size = size;
+                self.ordinal = ordinal;
+                true
+            }
+            Err(_) => {
+                // A failed size switch retries at the next sync or
+                // recovery boundary: this one latch serves both
+                // callers.
+                if size != self.icon_size {
+                    TRAY_ICON_SIZE_DIRTY.store(true, Ordering::SeqCst);
+                }
+                false
+            }
+        }
+    }
+
     fn notify(&mut self, message: u32) -> bool {
         use windows_sys::Win32::UI::Shell::{
             NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -178,6 +214,13 @@ impl Inner {
     }
 
     fn recover_taskbar(&mut self) {
+        // Explorer restart is a size boundary: re-read the taskbar DPI
+        // before revalidating, so a display change across the restart
+        // recovers with the right raster.
+        let desired_size = taskbar_icon_size();
+        if desired_size != self.icon_size {
+            let _ = self.rebuild_icons(desired_size, self.ordinal);
+        }
         use crate::tray::TaskbarRecovery;
         use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE, NIM_MODIFY};
         let modify_ok = self.notify(NIM_MODIFY);
@@ -236,20 +279,139 @@ impl Inner {
     }
 }
 
+/// Raster size for the notification area right now: the primary
+/// taskbar window's DPI (`Shell_TrayWnd` + `GetDpiForWindow`, the same
+/// fresh read the pager host uses per pump), snapped to a generated
+/// size. With no readable taskbar (Explorer down), the system DPI for
+/// new top-level windows stands in. Called only at creation,
+/// `TaskbarCreated` recovery, and latched display-change boundaries.
+fn taskbar_icon_size() -> usize {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let tray = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
+    let dpi = if tray.is_null() {
+        crate::ffi::dpi::system_dpi()
+    } else {
+        let dpi = unsafe { GetDpiForWindow(tray) };
+        if dpi == 0 {
+            crate::ffi::dpi::system_dpi()
+        } else {
+            dpi
+        }
+    };
+    crate::tray::tray_icon_size_for_dpi(dpi)
+}
+
+/// Build the cached (normal, warning) icon pair for one size/ordinal
+/// into a caller-owned stack raster (no heap raster). A warning-build
+/// failure destroys the freshly built normal icon.
+fn icon_pair(
+    size: usize,
+    ordinal: Option<u32>,
+) -> Result<
+    (
+        windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+        windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    ),
+    DynError,
+> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    let len = size * size * 4;
+    let mut pixels = [0u8; crate::tray::TRAY_ICON_MAX_SIZE * crate::tray::TRAY_ICON_MAX_SIZE * 4];
+    if len > pixels.len() {
+        return Err(err("error: tray icon size unsupported"));
+    }
+    if !crate::tray::render_tray_icon(size, false, ordinal, &mut pixels[..len]) {
+        return Err(err("error: tray icon size unsupported"));
+    }
+    let normal = icon_from_bgra(&pixels[..len], size)?;
+    if !crate::tray::render_tray_icon(size, true, ordinal, &mut pixels[..len]) {
+        unsafe {
+            DestroyIcon(normal);
+        }
+        return Err(err("error: tray icon size unsupported"));
+    }
+    let warning = match icon_from_bgra(&pixels[..len], size) {
+        Ok(icon) => icon,
+        Err(error) => {
+            unsafe {
+                DestroyIcon(normal);
+            }
+            return Err(error);
+        }
+    };
+    Ok((normal, warning))
+}
+
+/// Straight-alpha BGRA pixels at `size` to an `HICON`: a top-down
+/// 32bpp DIBSection holding premultiplied pixels (shell/GDI alpha
+/// blending expects premultiplied colour), an all-zero 1bpp mask (the
+/// alpha channel carries transparency), then `CreateIconIndirect`.
 fn icon_from_bgra(
     pixels: &[u8],
+    size: usize,
 ) -> Result<windows_sys::Win32::UI::WindowsAndMessaging::HICON, DynError> {
-    use windows_sys::Win32::Graphics::Gdi::CreateBitmap;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
-    assert_eq!(pixels.len(), TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4);
-    let color = unsafe { CreateBitmap(32, 32, 1, 32, pixels.as_ptr().cast()) };
-    if color.is_null() {
+    assert_eq!(pixels.len(), size * size * 4);
+    let side = size as i32;
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = side;
+    bmi.bmiHeader.biHeight = -side;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    // Null DC: a `DIB_RGB_COLORS` section needs no device context.
+    let color = unsafe {
+        CreateDIBSection(
+            std::ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if color.is_null() || bits.is_null() {
+        if !color.is_null() {
+            unsafe {
+                DeleteObject(color);
+            }
+        }
         return Err(err("error: tray color bitmap failed"));
     }
-    let mask = unsafe { CreateBitmap(32, 32, 1, 1, std::ptr::null()) };
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
+        for (d, s) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pixels.as_chunks::<4>().0)
+        {
+            let alpha = u32::from(s[3]);
+            d[3] = s[3];
+            for c in 0..3 {
+                d[c] = if alpha == 255 {
+                    s[c]
+                } else {
+                    ((u32::from(s[c]) * alpha + 127) / 255) as u8
+                };
+            }
+        }
+    }
+    // CreateBitmap reads word-aligned 1bpp rows. Supply enough zero
+    // bits for the largest raster; a null pointer leaves them undefined.
+    const MAX_SIZE: usize = crate::tray::TRAY_ICON_MAX_SIZE;
+    let mask_bits = [0u8; MAX_SIZE.div_ceil(16) * 2 * MAX_SIZE];
+    let mask = unsafe { CreateBitmap(side, side, 1, 1, mask_bits.as_ptr().cast()) };
     if mask.is_null() {
         unsafe {
-            windows_sys::Win32::Graphics::Gdi::DeleteObject(color);
+            DeleteObject(color);
         }
         return Err(err("error: tray mask bitmap failed"));
     }
@@ -262,8 +424,8 @@ fn icon_from_bgra(
     };
     let icon = unsafe { CreateIconIndirect(&info) };
     unsafe {
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(color);
-        windows_sys::Win32::Graphics::Gdi::DeleteObject(mask);
+        DeleteObject(color);
+        DeleteObject(mask);
     }
     if icon.is_null() {
         return Err(err("error: tray CreateIcon failed"));
@@ -1094,6 +1256,13 @@ unsafe extern "system" fn tray_wnd_proc(
     if msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE || msg == WM_DPICHANGED {
         crate::tiling_sys::mark_monitor_dirty();
     }
+    if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+        // Latch only (atomic): the next owner sync re-reads the
+        // primary taskbar DPI at its boundary. `WM_DPICHANGED` alone
+        // would name this window's monitor, which need not be the
+        // taskbar's, so the sync queries the taskbar itself.
+        TRAY_ICON_SIZE_DIRTY.store(true, Ordering::SeqCst);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -1144,21 +1313,14 @@ impl TrayWindow {
         if taskbar_created == 0 {
             return Err(err("error: tray TaskbarCreated register failed"));
         }
-        let icon_normal = icon_from_bgra(&crate::tray::tray_icon_bgra(false))?;
-        let icon_warning = match icon_from_bgra(&crate::tray::tray_icon_bgra(true)) {
-            Ok(icon) => icon,
-            Err(error) => {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon_normal);
-                }
-                return Err(error);
-            }
-        };
+        let icon_size = taskbar_icon_size();
+        let (icon_normal, icon_warning) = icon_pair(icon_size, None)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut state = Box::new(RefCell::new(Inner {
             hwnd: std::ptr::null_mut(),
             icon_normal,
             icon_warning,
+            icon_size,
             state: TrayIconState::new(),
             showing_warning: !conflict_empty,
             conflict_empty,
@@ -1265,33 +1427,34 @@ impl TrayWindow {
             return;
         };
         let warning = !conflict_empty;
+        // Taskbar DPI is re-read only at boundaries (creation,
+        // TaskbarCreated recovery, latched display-change events),
+        // never on an ordinary pump sync.
+        let size_dirty = TRAY_ICON_SIZE_DIRTY.swap(false, Ordering::SeqCst);
+        let desired_size = if size_dirty {
+            taskbar_icon_size()
+        } else {
+            inner.icon_size
+        };
+        let size_changed = desired_size != inner.icon_size;
+        let status_changed = settings_status != inner.status;
         let presentation_changed = warning != inner.showing_warning
             || ordinal != inner.ordinal
-            || settings_status != inner.status;
+            || status_changed
+            || size_changed;
         inner.conflict_empty = conflict_empty;
-        inner.status = settings_status.to_owned();
-        if warning != inner.showing_warning || ordinal != inner.ordinal {
-            let normal = icon_from_bgra(&crate::tray::tray_icon_bgra_with_number(false, ordinal));
-            let warned = icon_from_bgra(&crate::tray::tray_icon_bgra_with_number(true, ordinal));
-            match (normal, warned) {
-                (Ok(normal), Ok(warned)) => {
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(inner.icon_normal);
-                        windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
-                            inner.icon_warning,
-                        );
-                    }
-                    inner.icon_normal = normal;
-                    inner.icon_warning = warned;
-                    inner.showing_warning = warning;
-                    inner.ordinal = ordinal;
-                }
-                (Ok(icon), Err(_)) | (Err(_), Ok(icon)) => unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
-                },
-                (Err(_), Err(_)) => {}
-            }
+        if status_changed {
+            inner.status.clear();
+            inner.status.push_str(settings_status);
         }
+        if ordinal != inner.ordinal || size_changed {
+            // Warning-only toggles reuse the prebuilt pair: only the
+            // ordinal or the raster size reconstructs icons. A failed
+            // size switch re-latches inside `rebuild_icons`; a failed
+            // ordinal switch retries through the unchanged field.
+            let _ = inner.rebuild_icons(desired_size, ordinal);
+        }
+        inner.showing_warning = warning;
         if inner.state.needs_add() {
             inner.add();
         } else if presentation_changed {
@@ -2137,15 +2300,18 @@ mod tests {
 
     #[test]
     fn icons_build_headless() {
-        for warning in [false, true] {
-            let icon = icon_from_bgra(&crate::tray::tray_icon_bgra(warning))
-                .expect("icon builds headless");
-            assert!(!icon.is_null());
-            unsafe {
-                assert_ne!(
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon),
-                    0
-                );
+        for size in crate::tray::TRAY_ICON_SIZES {
+            for ordinal in [None, Some(1), Some(12)] {
+                let (normal, warning) = icon_pair(size, ordinal).expect("icon pair builds");
+                for icon in [normal, warning] {
+                    assert!(!icon.is_null());
+                    unsafe {
+                        assert_ne!(
+                            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon),
+                            0
+                        );
+                    }
+                }
             }
         }
     }

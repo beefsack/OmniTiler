@@ -3,7 +3,8 @@
 //!
 //! Portable policy only (no Win32 here): unresolved-conflict computation over
 //! validated effective bindings, the menu model, the first-run decision and
-//! disclosure text, the 32x32 BGRA tiling glyph (plus warning overlay), and
+//! disclosure text, the embedded multi-size BGRA tiling logo (plus the
+//! warning/ordinal overlays), and
 //! the icon add/remove gate (duplicate-add refusal plus MODIFY-first
 //! TaskbarCreated recovery).
 //!
@@ -81,8 +82,11 @@ pub const WORKSPACE_TOGGLE_LABEL: &str = "Tiling for current workspace";
 pub const DEFAULT_TILED_LABEL: &str = "New workspaces: Tiled";
 pub const DEFAULT_FLOATING_LABEL: &str = "New workspaces: Floating";
 
-/// Icon pixel dimension (square).
-pub const TRAY_ICON_SIZE: usize = 32;
+/// Generated notification-icon raster sizes (square, px): 16 at 100%
+/// DPI, then the 125%/150%/200% steps. See the tiling-glyph section.
+pub const TRAY_ICON_SIZES: [usize; 4] = [16, 20, 24, 32];
+/// Largest generated raster; bounds caller-owned stack raster buffers.
+pub const TRAY_ICON_MAX_SIZE: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Session-end / quit / console-control decoding (pure, no Win32 here).
@@ -948,71 +952,61 @@ pub const fn first_run_post_decision(
 }
 
 // ---------------------------------------------------------------------------
-// Tiling glyph (32x32 BGRA, native byte order per pixel: B, G, R, A).
+// Tiling glyph: embedded straight-alpha BGRA logo rasters (top-down,
+// B,G,R,A per pixel) at the generated sizes, with tray-only overlays
+// composed into a caller-owned buffer (no heap raster, no text
+// formatting: ordinal digits are extracted arithmetically into a
+// fixed stack array). The canonical cyan pane is light on a light
+// taskbar, so the logo composites over a tight dark backplate with a
+// pale rim (the SVG/ICO assets are unchanged); warning badge and
+// ordinal chip are hard pixel-grid shapes on that plate.
 // ---------------------------------------------------------------------------
 
-const ACCENT: [u8; 4] = [0xD8, 0xB4, 0x7F, 0xFF];
-const PANE_HOT: [u8; 4] = [0x22, 0x7E, 0xE6, 0xFF];
-const PANE_DARK: [u8; 4] = [0x38, 0x2A, 0x1E, 0xFF];
+const BASE_16: &[u8] = include_bytes!("../../../assets/icons/omnitiler-16.bgra");
+const BASE_20: &[u8] = include_bytes!("../../../assets/icons/omnitiler-20.bgra");
+const BASE_24: &[u8] = include_bytes!("../../../assets/icons/omnitiler-24.bgra");
+const BASE_32: &[u8] = include_bytes!("../../../assets/icons/omnitiler-32.bgra");
+
+const _: () = assert!(BASE_16.len() == 16 * 16 * 4);
+const _: () = assert!(BASE_20.len() == 20 * 20 * 4);
+const _: () = assert!(BASE_24.len() == 24 * 24 * 4);
+const _: () = assert!(BASE_32.len() == 32 * 32 * 4);
+
+fn base_bgra(size: usize) -> Option<&'static [u8]> {
+    match size {
+        16 => Some(BASE_16),
+        20 => Some(BASE_20),
+        24 => Some(BASE_24),
+        32 => Some(BASE_32),
+        _ => None,
+    }
+}
+
+/// Generated raster for a taskbar DPI: direct thresholds (ties round
+/// up to the larger raster, which the shell downscales; 0 falls in
+/// the first band).
+#[must_use]
+pub const fn tray_icon_size_for_dpi(dpi: u32) -> usize {
+    if dpi < 108 {
+        16
+    } else if dpi < 132 {
+        20
+    } else if dpi < 168 {
+        24
+    } else {
+        32
+    }
+}
+
+/// Dark-slate backplate fill `#1E293B`, pale rim `#CBD5E1` (BGRA).
+const PLATE_FILL: [u8; 4] = [0x3B, 0x29, 0x1E, 0xFF];
+const PLATE_EDGE: [u8; 4] = [0xE1, 0xD5, 0xCB, 0xFF];
+/// Flat ordinal chip fill `#020617` (BGRA; no rim, so white digit
+/// strokes never touch a pale edge).
+const CHIP_FILL: [u8; 4] = [0x17, 0x06, 0x02, 0xFF];
 const WARN: [u8; 4] = [0x29, 0xB4, 0xF0, 0xFF];
 const WARN_INK: [u8; 4] = [0x1A, 0x1A, 0x1A, 0xFF];
-
-fn put(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
-    let at = (y * TRAY_ICON_SIZE + x) * 4;
-    pixels[at..at + 4].copy_from_slice(&color);
-}
-
-/// Render the tiling-identity glyph: dark panes with an accent frame plus
-/// center dividers (a 2x2 tile grid) and a hot top-left pane. With `warning`,
-/// an amber corner badge with a dark exclamation overlays the bottom-right.
-#[must_use]
-pub fn tray_icon_bgra(warning: bool) -> Vec<u8> {
-    let size = TRAY_ICON_SIZE;
-    let mut pixels = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let frame = x < 2 || y < 2 || x >= size - 2 || y >= size - 2;
-            let divider_v = (x == size / 2 - 1 || x == size / 2) && y >= 2 && y < size - 2;
-            let divider_h = (y == size / 2 - 1 || y == size / 2) && x >= 2 && x < size - 2;
-            let hot = x >= 2 && x < size / 2 - 1 && y >= 2 && y < size / 2 - 1;
-            let color = if frame || divider_v || divider_h {
-                ACCENT
-            } else if hot {
-                PANE_HOT
-            } else {
-                PANE_DARK
-            };
-            put(&mut pixels, x, y, color);
-        }
-    }
-    if warning {
-        // Amber right-triangle badge (legs 13px at the bottom-right corner).
-        for y in 0..size {
-            for x in 0..size {
-                if (size - 1 - x) + (size - 1 - y) <= 12 {
-                    put(&mut pixels, x, y, WARN);
-                }
-            }
-        }
-        // Dark exclamation: bar plus dot, inside the badge.
-        for y in 22..=27 {
-            for x in 27..=28 {
-                put(&mut pixels, x, y, WARN_INK);
-            }
-        }
-        for y in 29..=30 {
-            for x in 27..=28 {
-                put(&mut pixels, x, y, WARN_INK);
-            }
-        }
-    }
-    pixels
-}
-
-/// Digit ink for the tray workspace number (white with a dark shadow), drawn
-/// over the hot top-left pane, clear of the bottom-right warning badge.
 const DIGIT_INK: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
-const DIGIT_SHADOW: [u8; 4] = [0x10, 0x10, 0x10, 0xFF];
 
 /// 3x5 micro font for `0..=9`: each row holds 3 bits (high bit left).
 const DIGIT_FONT: [[u8; 5]; 10] = [
@@ -1027,63 +1021,279 @@ const DIGIT_FONT: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b101, 0b111],
     [0b111, 0b101, 0b111, 0b001, 0b111],
 ];
+const PLUS_FONT: [u8; 5] = [0b010, 0b010, 0b111, 0b010, 0b010];
+const PLUS_CELL: u8 = 10;
 
-fn put_clipped(pixels: &mut [u8], x: i32, y: i32, color: [u8; 4]) {
-    if x < 0 || y < 0 || x >= TRAY_ICON_SIZE as i32 || y >= TRAY_ICON_SIZE as i32 {
-        return;
-    }
-    put(pixels, x as usize, y as usize, color);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    radius: usize,
 }
 
-/// Render the tiling-identity glyph with the focused-output active 1-based
-/// ordinal overlaid (`None` keeps the plain glyph byte-for-byte). The
-/// warning badge is preserved underneath the number either way; app icons
-/// and urgency markers are deferred. Single digits render doubled in the
-/// hot pane; multi-digit ordinals render doubled from the left frame edge
-/// and clip at the icon bounds.
-#[must_use]
-pub fn tray_icon_bgra_with_number(warning: bool, ordinal: Option<u32>) -> Vec<u8> {
-    let mut pixels = tray_icon_bgra(warning);
-    let Some(ordinal) = ordinal else {
-        return pixels;
+fn shrunk(rect: Rect, by: usize) -> Rect {
+    Rect {
+        x: rect.x + by,
+        y: rect.y + by,
+        w: rect.w.saturating_sub(2 * by),
+        h: rect.h.saturating_sub(2 * by),
+        radius: rect.radius.saturating_sub(by),
+    }
+}
+
+fn put_pixel(pixels: &mut [u8], size: usize, x: usize, y: usize, color: [u8; 4]) {
+    if x < size && y < size {
+        let at = (y * size + x) * 4;
+        if at + 4 <= pixels.len() {
+            pixels[at..at + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+/// Hard pixel-grid membership: the pixel centre (doubled integer
+/// coordinates) inside the rounded rect.
+fn in_rounded_rect(x: usize, y: usize, rect: &Rect) -> bool {
+    if rect.w == 0 || rect.h == 0 {
+        return false;
+    }
+    let r = (2 * rect.radius.min(rect.w / 2).min(rect.h / 2)) as i32;
+    let (px, py) = (2 * x as i32 + 1, 2 * y as i32 + 1);
+    let (x0, y0) = (2 * rect.x as i32, 2 * rect.y as i32);
+    let (x1, y1) = (x0 + 2 * rect.w as i32, y0 + 2 * rect.h as i32);
+    if px < x0 || px >= x1 || py < y0 || py >= y1 {
+        return false;
+    }
+    let dx = px - px.clamp(x0 + r, x1 - r);
+    let dy = py - py.clamp(y0 + r, y1 - r);
+    dx * dx + dy * dy <= r * r
+}
+
+fn fill_rounded_rect(pixels: &mut [u8], size: usize, rect: &Rect, color: [u8; 4]) {
+    for y in rect.y..rect.y.saturating_add(rect.h) {
+        for x in rect.x..rect.x.saturating_add(rect.w) {
+            if in_rounded_rect(x, y, rect) {
+                put_pixel(pixels, size, x, y, color);
+            }
+        }
+    }
+}
+
+fn tray_inset(size: usize) -> usize {
+    (size / 16).max(1)
+}
+
+/// Tight dark backplate behind the logo: the asset squircle inset by
+/// the transparent logo padding, expanded by roughly that padding.
+fn plate_rect(size: usize) -> Rect {
+    let inset = tray_inset(size);
+    let w = size.saturating_sub(2 * inset);
+    Rect {
+        x: inset,
+        y: inset,
+        w,
+        h: w,
+        radius: w / 4,
+    }
+}
+
+fn badge_rect(size: usize) -> Rect {
+    let b = (size * 2 / 5).clamp(5, 13);
+    let inset = tray_inset(size) + 1;
+    let at = size.saturating_sub(inset + b);
+    Rect {
+        x: at,
+        y: at,
+        w: b,
+        h: b,
+        radius: b / 4,
+    }
+}
+
+/// Amber rounded badge with a dark exclamation (bar plus dot) over
+/// the bottom-right of the backplate.
+fn draw_warning(pixels: &mut [u8], size: usize) {
+    let rect = badge_rect(size);
+    fill_rounded_rect(pixels, size, &rect, WARN);
+    let bar_w = if rect.w >= 10 { 2 } else { 1 };
+    let bar_x = rect.x + (rect.w - bar_w) / 2;
+    let inner_y = rect.y + 1;
+    let bar_h = rect.h.saturating_sub(2).saturating_sub(bar_w + 1);
+    for y in inner_y..inner_y + bar_h {
+        for x in bar_x..bar_x + bar_w {
+            put_pixel(pixels, size, x, y, WARN_INK);
+        }
+    }
+    let dot_y = inner_y + bar_h + 1;
+    for y in dot_y..dot_y + bar_w {
+        for x in bar_x..bar_x + bar_w {
+            put_pixel(pixels, size, x, y, WARN_INK);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrdinalLayout {
+    rect: Rect,
+    scale: usize,
+    pad: usize,
+    cells: [u8; 10],
+    len: usize,
+}
+
+/// Ordinal chip layout for one raster. Digits are extracted
+/// arithmetically (no formatting allocation). The layout is stable
+/// whether or not the warning badge is showing: the chip always
+/// reserves the badge band at the bottom, so toggling the warning
+/// never rescales the digits. The largest scale (3, then 2, then 1)
+/// whose chip fits wins; an ordinal with more digits than the
+/// scale-1 capacity saturates visibly (leading digits plus a `+`
+/// cell) instead of clipping silently.
+fn ordinal_layout(size: usize, ordinal: u32) -> OrdinalLayout {
+    let mut digits = [0u8; 10];
+    let mut n = 0usize;
+    let mut v = ordinal;
+    loop {
+        digits[n] = (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    digits[..n].reverse();
+    let inset = tray_inset(size);
+    let max_w = size.saturating_sub(2 * inset);
+    let max_h = badge_rect(size).y.saturating_sub(inset);
+    let fits = |cells: usize, scale: usize| {
+        let pad = if scale >= 3 { 2 } else { 1 };
+        scale * (4 * cells - 1) + 2 * pad <= max_w && 5 * scale + 2 * pad <= max_h
     };
-    let text = ordinal.to_string();
-    // Doubled 3x5 cells with a 2px column gap: one cell is 6px wide.
-    let scale = 2;
-    let step = 3 * scale + 2;
-    let origin_x = if text.len() == 1 { 5 } else { 2 };
-    let origin_y = 3;
-    for (slot, byte) in text.bytes().enumerate() {
-        let Some(digit) = byte.checked_sub(b'0').filter(|d| *d < 10) else {
-            continue;
+    let mut scale = 1usize;
+    for cand in [3usize, 2, 1] {
+        if fits(n, cand) {
+            scale = cand;
+            break;
+        }
+    }
+    let mut len = n;
+    let mut overflow = false;
+    if !fits(n, scale) {
+        // Scale 1 with pad 1: 4k - 1 + 2 <= max_w, so k <= (max_w - 1) / 4.
+        let max_cells = ((max_w.saturating_sub(1)) / 4).max(1);
+        if n > max_cells {
+            len = max_cells;
+            overflow = true;
+        }
+    }
+    let pad = if scale >= 3 { 2 } else { 1 };
+    let mut cells = [0u8; 10];
+    if overflow {
+        let shown = len.saturating_sub(1);
+        cells[..shown].copy_from_slice(&digits[..shown]);
+        cells[shown] = PLUS_CELL;
+    } else {
+        cells[..len].copy_from_slice(&digits[..len]);
+    }
+    let w = scale * (4 * len - 1) + 2 * pad;
+    let h = 5 * scale + 2 * pad;
+    OrdinalLayout {
+        rect: Rect {
+            x: inset,
+            y: inset,
+            w,
+            h,
+            radius: (h / 4).max(1),
+        },
+        scale,
+        pad,
+        cells,
+        len,
+    }
+}
+
+/// Flat dark ordinal chip with white digits over the top-left of
+/// the backplate, clear of the warning badge.
+fn draw_ordinal_chip(pixels: &mut [u8], size: usize, layout: &OrdinalLayout) {
+    fill_rounded_rect(pixels, size, &layout.rect, CHIP_FILL);
+    for (slot, &cell) in layout.cells[..layout.len].iter().enumerate() {
+        let glyph = if cell == PLUS_CELL {
+            PLUS_FONT
+        } else {
+            DIGIT_FONT[cell as usize]
         };
-        let glyph = DIGIT_FONT[digit as usize];
-        for (row, bits) in glyph.iter().enumerate() {
+        for (row, &bits) in glyph.iter().enumerate() {
             for col in 0..3 {
                 if bits & (1 << (2 - col)) == 0 {
                     continue;
                 }
-                let base_x = origin_x + slot as i32 * step + col * scale;
-                let base_y = origin_y + row as i32 * scale;
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        put_clipped(
-                            pixels.as_mut(),
-                            base_x + dx + 1,
-                            base_y + dy + 1,
-                            DIGIT_SHADOW,
-                        );
-                    }
-                }
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        put_clipped(pixels.as_mut(), base_x + dx, base_y + dy, DIGIT_INK);
+                let bx = layout.rect.x + layout.pad + slot * 4 * layout.scale + col * layout.scale;
+                let by = layout.rect.y + layout.pad + row * layout.scale;
+                for dy in 0..layout.scale {
+                    for dx in 0..layout.scale {
+                        put_pixel(pixels, size, bx + dx, by + dy, DIGIT_INK);
                     }
                 }
             }
         }
     }
-    pixels
+}
+
+/// Render the tray icon at a generated size from the embedded logo:
+/// backplate plus logo, the amber warning badge when `warning`, and
+/// the focused-output active 1-based ordinal chip when `ordinal` is
+/// `Some`. Writes straight-alpha BGRA (logo pixels composited over
+/// the opaque plate) into the first `size * size * 4` bytes of
+/// `out`; false for unsupported sizes or a short buffer.
+pub fn render_tray_icon(size: usize, warning: bool, ordinal: Option<u32>, out: &mut [u8]) -> bool {
+    let Some(base) = base_bgra(size) else {
+        return false;
+    };
+    let total = size * size * 4;
+    if out.len() < total {
+        return false;
+    }
+    out[..total].fill(0);
+    let plate = plate_rect(size);
+    let plate_inner = shrunk(plate, 1);
+    for y in 0..size {
+        for x in 0..size {
+            let at = (y * size + x) * 4;
+            let px = [base[at], base[at + 1], base[at + 2], base[at + 3]];
+            let plate_color = if in_rounded_rect(x, y, &plate_inner) {
+                Some(PLATE_FILL)
+            } else if in_rounded_rect(x, y, &plate) {
+                Some(PLATE_EDGE)
+            } else {
+                None
+            };
+            let composed = match plate_color {
+                Some(pc) => {
+                    let a = u32::from(px[3]);
+                    let blend = |c: u8, p: u8| {
+                        ((u32::from(c) * a + u32::from(p) * (255 - a) + 127) / 255) as u8
+                    };
+                    [
+                        blend(px[0], pc[0]),
+                        blend(px[1], pc[1]),
+                        blend(px[2], pc[2]),
+                        0xFF,
+                    ]
+                }
+                None => px,
+            };
+            out[at..at + 4].copy_from_slice(&composed);
+        }
+    }
+    if warning {
+        draw_warning(out, size);
+    }
+    if let Some(ordinal) = ordinal {
+        let layout = ordinal_layout(size, ordinal);
+        draw_ordinal_chip(out, size, &layout);
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1873,29 +2083,70 @@ mod tests {
         );
     }
 
-    fn pixel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
-        let at = (y * TRAY_ICON_SIZE + x) * 4;
+    fn pixel(pixels: &[u8], size: usize, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * size + x) * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
     }
 
+    fn count_color(pixels: &[u8], color: [u8; 4]) -> usize {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == color)
+            .count()
+    }
+
+    fn render_sized(size: usize, warning: bool, ordinal: Option<u32>) -> Vec<u8> {
+        let mut out = vec![0u8; size * size * 4];
+        assert!(render_tray_icon(size, warning, ordinal, &mut out));
+        out
+    }
+
     #[test]
-    fn glyph_carries_tiling_identity_and_warning_overlay() {
-        let normal = tray_icon_bgra(false);
-        let warning = tray_icon_bgra(true);
-        assert_eq!(normal.len(), TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4);
-        assert_eq!(warning.len(), normal.len());
-        // Accent frame, hot top-left pane, dark bottom-right pane.
-        assert_eq!(pixel(&normal, 0, 0), ACCENT);
-        assert_eq!(pixel(&normal, 5, 5), PANE_HOT);
-        assert_eq!(pixel(&normal, 24, 24), PANE_DARK);
-        assert_eq!(pixel(&normal, 15, 20), ACCENT);
-        // Warning badge repaints the corner amber with a dark exclamation,
-        // leaving the frame and hot pane untouched.
-        assert_eq!(pixel(&warning, 30, 30), WARN);
-        assert_eq!(pixel(&warning, 27, 25), WARN_INK);
-        assert_eq!(pixel(&warning, 0, 0), ACCENT);
-        assert_eq!(pixel(&warning, 5, 5), PANE_HOT);
-        assert_ne!(pixel(&normal, 30, 30), WARN);
+    fn embedded_rasters_sizes_and_plain_plate() {
+        for (dpi, want) in [
+            (0, 16),
+            (96, 16),
+            (107, 16),
+            (108, 20),
+            (120, 20),
+            (131, 20),
+            (132, 24),
+            (144, 24),
+            (167, 24),
+            (168, 32),
+            (192, 32),
+        ] {
+            assert_eq!(tray_icon_size_for_dpi(dpi), want, "dpi {dpi}");
+        }
+        assert!(!render_tray_icon(18, false, None, &mut [0u8; 64]));
+        for size in TRAY_ICON_SIZES {
+            let base = base_bgra(size).expect("generated size has an embedded base");
+            assert_eq!(base.len(), size * size * 4);
+            for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                assert_eq!(
+                    pixel(base, size, x, y),
+                    [0, 0, 0, 0],
+                    "{size} corner {x},{y}"
+                );
+            }
+            assert!(base.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
+            let plain = render_sized(size, false, None);
+            assert_eq!(pixel(&plain, size, 0, 0), [0, 0, 0, 0], "{size} corner");
+            assert!(count_color(&plain, PLATE_FILL) > 0, "{size} plate fill");
+            assert!(count_color(&plain, PLATE_EDGE) > 0, "{size} plate rim");
+            assert!(
+                count_color(&plain, [0xFF, 0xD2, 0x00, 0xFF]) > 0,
+                "{size} cyan pane"
+            );
+            assert!(
+                count_color(&plain, [0x8B, 0x74, 0x64, 0xFF]) > 0,
+                "{size} slate panes"
+            );
+            assert_eq!(count_color(&plain, WARN), 0, "{size} no badge");
+            assert_eq!(count_color(&plain, DIGIT_INK), 0, "{size} no digits");
+        }
     }
 
     #[test]
@@ -2011,34 +2262,44 @@ mod tests {
     }
 
     #[test]
-    fn numbered_glyph_keeps_identity_and_warning() {
-        // No ordinal keeps the plain glyph byte-for-byte.
-        assert_eq!(
-            tray_icon_bgra_with_number(false, None),
-            tray_icon_bgra(false)
-        );
-        assert_eq!(tray_icon_bgra_with_number(true, None), tray_icon_bgra(true));
-        // Single and multi-digit ordinals paint digit ink and differ.
-        let one = tray_icon_bgra_with_number(false, Some(1));
-        let twelve = tray_icon_bgra_with_number(false, Some(12));
-        assert_ne!(one, tray_icon_bgra(false));
-        assert_ne!(twelve, one);
-        let inked = |pixels: &[u8]| {
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| **px == DIGIT_INK)
-                .count()
-        };
-        assert!(inked(&one) > 0);
-        assert!(inked(&twelve) > inked(&one));
-        // The warning badge survives underneath the number.
-        let warned = tray_icon_bgra_with_number(true, Some(3));
-        assert_eq!(pixel(&warned, 30, 30), WARN);
-        assert_eq!(pixel(&warned, 27, 25), WARN_INK);
-        assert_eq!(pixel(&warned, 0, 0), ACCENT);
-        assert_ne!(pixel(&warned, 30, 30), pixel(&one, 30, 30));
+    fn overlays_visible_stable_and_saturating() {
+        for size in TRAY_ICON_SIZES {
+            let plain = render_sized(size, false, None);
+            let warned = render_sized(size, true, None);
+            assert!(count_color(&warned, WARN) > 0, "{size} badge");
+            assert!(count_color(&warned, WARN_INK) > 0, "{size} exclamation");
+            let one = render_sized(size, false, Some(1));
+            let two = render_sized(size, false, Some(12));
+            assert!(count_color(&one, DIGIT_INK) > 0, "{size} one");
+            assert!(count_color(&two, DIGIT_INK) > 0, "{size} two");
+            assert_ne!(one, plain, "{size}");
+            assert_ne!(two, one, "{size}");
+            let both = render_sized(size, true, Some(12));
+            assert!(count_color(&both, WARN) > 0, "{size} both badge");
+            assert!(count_color(&both, WARN_INK) > 0, "{size} both exclamation");
+            assert!(count_color(&both, DIGIT_INK) > 0, "{size} both digits");
+            assert_ne!(both, warned, "{size}");
+            assert_ne!(both, two, "{size}");
+            // Stable chip: identical chip pixels with and without the
+            // warning badge (toggling never rescales the digits).
+            let layout = ordinal_layout(size, 12);
+            for y in layout.rect.y..layout.rect.y + layout.rect.h {
+                for x in layout.rect.x..layout.rect.x + layout.rect.w {
+                    assert_eq!(
+                        pixel(&two, size, x, y),
+                        pixel(&both, size, x, y),
+                        "{size} chip stable at {x},{y}"
+                    );
+                }
+            }
+        }
+        // Oversized ordinals saturate visibly instead of clipping.
+        let capped = render_sized(16, true, Some(1234));
+        assert!(count_color(&capped, DIGIT_INK) > 0);
+        assert_ne!(capped, render_sized(16, true, Some(123)));
+        assert_ne!(capped, render_sized(16, true, Some(12)));
+        let layout = ordinal_layout(16, 1234);
+        assert_eq!(layout.cells[..layout.len], [1, 2, PLUS_CELL]);
     }
 
     #[test]

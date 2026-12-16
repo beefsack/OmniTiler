@@ -1,0 +1,7 @@
+// Executable icon for the shipping `omnitiler.exe` (resource id 1).
+// Compiled by build.rs with the Windows SDK resource compiler; the
+// multi-size `.ico` becomes the RT_GROUP_ICON entry under this id.
+// Regenerate with `node scripts/generate-icon.mjs --windows-icons`.
+// Backslashes are doubled because rc.exe reads `\a`, `\t`, ... in a
+// quoted string as C-style escapes.
+1 ICON "..\\..\\assets\\icons\\omnitiler.ico"
