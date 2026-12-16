@@ -2,11 +2,14 @@
 #![forbid(unsafe_code)]
 
 #[cfg(windows)]
+use std::io::{self, Write};
+
+#[cfg(windows)]
 fn main() {
     match real_main() {
         Ok(()) => {}
         Err((code, message)) => {
-            eprintln!("{message}");
+            let _ = writeln!(io::stderr(), "{message}");
             std::process::exit(code);
         }
     }
@@ -36,7 +39,8 @@ fn real_main() -> Result<(), (i32, String)> {
             tiler_windows::tiling::CliOverrides::default(),
         )
         .map_err(|e| (1, e.to_string()))?;
-        println!("{output}");
+        // Optional inherited output must not change the daemon's exit status.
+        let _ = writeln!(io::stdout(), "{output}");
         return Ok(());
     };
     let (command, rest) = (first.as_str(), rest);
