@@ -331,8 +331,8 @@ fn workspace_tiling_dispatch_refuses_without_scope() {
         &dir,
         &[],
         &[],
-            tiling_intent(),
-        );
+        tiling_intent(),
+    );
     assert_eq!(state.tick, tick + 1);
     assert!(state.active_output.is_empty());
 }

@@ -1098,7 +1098,11 @@ fn suspended_select_reaches_core_without_native_writes() {
             value["event"] == "world-apply" && value["stats"].is_object()
         })
         .collect();
-    assert_eq!(applies.len(), 1, "exactly one stats-bearing apply pass: {text}");
+    assert_eq!(
+        applies.len(),
+        1,
+        "exactly one stats-bearing apply pass: {text}"
+    );
     let stats = &applies[0]["stats"];
     assert_eq!(
         stats["geometry_writes"],

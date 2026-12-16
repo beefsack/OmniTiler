@@ -122,8 +122,8 @@ use self::pending_seams::{
     INJECTED_ELEV_PROBE, INJECTED_ELEVATED, INJECTED_ELEVATED_SEQ, INJECTED_OBSERVE, INJECTED_STOP,
     INJECTED_SUSPEND, INJECTED_SUSPEND_SEQ, INJECTED_ZORDER, clear_pending_seams,
     inject_pending_elev_probe, inject_pending_elevated, inject_pending_fg_class,
-    inject_pending_foreground, inject_pending_observe, inject_pending_parents,
-    inject_pending_stop, inject_pending_suspend, inject_pending_tag, inject_pending_zorder,
+    inject_pending_foreground, inject_pending_observe, inject_pending_parents, inject_pending_stop,
+    inject_pending_suspend, inject_pending_tag, inject_pending_zorder,
 };
 use self::pending_seams::{
     live_cloaked, live_fg_class, live_foreground_window, live_is_iconic, live_is_visible,

@@ -106,76 +106,22 @@ fn dispatch_blocked_intents(
     tray: &mut Option<crate::tray_sys::TrayOwner>,
 ) {
     if !snap_events.is_empty() {
-        keyboard_tick(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            snap_events,
-            None,
-        );
+        keyboard_tick(state, me, store, dir, fulls, areas, snap_events, None);
     }
     if !workspace_events.is_empty() {
-        workspace_tick(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            workspace_events,
-            None,
-        );
+        workspace_tick(state, me, store, dir, fulls, areas, workspace_events, None);
     }
     if !send_events.is_empty() {
-        workspace_relative_send_tick(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            send_events,
-            None,
-        );
+        workspace_relative_send_tick(state, me, store, dir, fulls, areas, send_events, None);
     }
     if !output_events.is_empty() {
-        workspace_output_send_tick(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            output_events,
-            None,
-        );
+        workspace_output_send_tick(state, me, store, dir, fulls, areas, output_events, None);
     }
     if !migrate_events.is_empty() {
-        workspace_migrate_tick(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            migrate_events,
-            None,
-        );
+        workspace_migrate_tick(state, me, store, dir, fulls, areas, migrate_events, None);
     }
     if !history_events.is_empty() {
-        workspace_history_tick(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            history_events,
-            None,
-        );
+        workspace_history_tick(state, me, store, dir, fulls, areas, history_events, None);
     }
     // Out-of-hook polls consume on this suspended turn exactly as on a
     // live turn: the exact-owner CLI polls and the tray select poll
