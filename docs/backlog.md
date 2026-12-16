@@ -68,8 +68,6 @@ Critical-path unlock: once Wave 1 lands, Wave 2 tracks (2A-2D) and Wave 3
 (GNOME M1-M3) run in parallel. Exit gate: workspace tests, v4 conformance
 fixtures, Callgrind report-cost gate, and `unsafe_guardrail` all green.
 
-- **One Core & v4 contract cleanup**:
-  - `[host: windows]` `C1` remainder: migrate `tiler-windows` off core `BatchSettlement` (its only adapter consumer), then delete `BatchSettlement` and retarget the `tiler-core` tests/examples that still construct it. The rest of `C1` landed (`4db8b768..082e29b8`).
 - **Portable settings, `tiler-core::shortcuts` & shared observability (`D6.3`, `D8.4`, `GN2`, `S1`, `S4`)**:
   - `[host: any]` Define `apps.rules`, `update_check` and platform-section JSON v2 persistence shapes when Wave 2 consumers adopt v2.
 
