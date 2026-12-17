@@ -2654,6 +2654,310 @@ fn q1b_inline_and_queued_commands_report_execution_and_replay_dispositions() {
 }
 
 #[test]
+fn unfloat_then_resize_same_batch_matches_split_geometry() {
+    use crate::directional::{Direction, WindowSubject};
+    use crate::world_report::WindowDesire;
+
+    fn toggle(win: &str) -> WorldCommand {
+        WorldCommand::Operation(CoreCommand::ToggleFloat {
+            window: WindowSubject::Window(WindowId(win.to_owned())),
+            float_rect: None,
+        })
+    }
+    fn resize(win: &str) -> WorldCommand {
+        WorldCommand::Operation(CoreCommand::Resize {
+            window: WindowSubject::Window(WindowId(win.to_owned())),
+            direction: Direction::Left,
+            mode: crate::directional::ResizeSelector::Outwards,
+            press_index: 0,
+        })
+    }
+    fn accepted(
+        engine: &mut WorldEngine,
+        rep: &WorldReportV4,
+        queued: &[(u64, WorldCommand)],
+    ) -> (crate::world_report::WorldReplyV4, Vec<BatchDisposition>) {
+        match engine.handle_report(rep, queued) {
+            (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
+            (other, _) => panic!("expected accepted run, got {other:?}"),
+        }
+    }
+    fn row<'a>(reply: &'a crate::world_report::WorldReplyV4, win: &str) -> &'a WindowDesire {
+        reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == win)
+            .unwrap_or_else(|| panic!("row for {win}: {:?}", reply.windows))
+    }
+    fn float_record() -> Vec<(String, String)> {
+        vec![(
+            "win-a".to_owned(),
+            encode_intent_data(&IntentData::new(Some(true), None)),
+        )]
+    }
+    fn tile_record() -> Vec<(String, String)> {
+        vec![(
+            "win-a".to_owned(),
+            encode_intent_data(&IntentData::new(Some(false), None)),
+        )]
+    }
+    // Production-shaped seed: win-a arrives with fixed-size hints and a
+    // stored opaque float record in the first report. The record is the
+    // first admission, so explicit float precludes the automatic-fixed
+    // marker at birth and staging settle consumes the record into
+    // restored-float provenance; no pending record survives into the
+    // combined batch (admitted lifetimes ignore later records).
+    fn seeded_engine() -> WorldEngine {
+        let mut fixed_a = fact("win-a", "out-a", 0);
+        fixed_a.hints = Some(crate::size_hints::WindowSizeHints {
+            min_w: Some(40),
+            min_h: Some(90),
+            max_w: Some(40),
+            max_h: Some(90),
+        });
+        let mut engine = engine();
+        let bootstrap = report(
+            1,
+            vec![fixed_a, fact("win-b", "out-a", 100)],
+            "win-a",
+            ingress("win-a"),
+            None,
+            None,
+            None,
+            float_record(),
+        );
+        let (reply, _) = accepted(&mut engine, &bootstrap, &[]);
+        assert!(
+            row(&reply, "win-a").floating,
+            "record-first admission floats win-a: {reply:?}"
+        );
+        assert!(
+            !engine
+                .world
+                .layout
+                .is_automatic_fixed_float_any(&WindowId("win-a".to_owned())),
+            "explicit float at birth precludes the automatic-fixed marker"
+        );
+        engine
+    }
+
+    // Combined: [unfloat win-a, resize win-a] in one batch. The report
+    // still carries the stored float record (capture precedes the save
+    // the unfloat reply will publish), as a resent-record host sends.
+    let mut combined_engine = seeded_engine();
+    let combined_rep = report(
+        2,
+        facts_pair(),
+        "win-a",
+        ingress("win-a"),
+        Some(11),
+        Some(toggle("win-a")),
+        None,
+        float_record(),
+    );
+    let (combined_reply, combined_settlements) = accepted(
+        &mut combined_engine,
+        &combined_rep,
+        &[(12, resize("win-a"))],
+    );
+    assert!(
+        matches!(
+            combined_settlements.as_slice(),
+            [
+                BatchDisposition {
+                    seq: 11,
+                    disposition: CommandDisposition::Executed(_)
+                },
+                BatchDisposition {
+                    seq: 12,
+                    disposition: CommandDisposition::Executed(_)
+                }
+            ]
+        ),
+        "unfloat and trailing resize both execute in one batch: {combined_settlements:?}"
+    );
+    assert!(
+        !row(&combined_reply, "win-a").floating,
+        "win-a tiled after unfloat"
+    );
+
+    // Split: unfloat alone, then resize alone on the next report with
+    // the host-stored intent already updated to the tile save.
+    let mut split_engine = seeded_engine();
+    let unfloat_rep = report(
+        2,
+        facts_pair(),
+        "win-a",
+        ingress("win-a"),
+        Some(11),
+        Some(toggle("win-a")),
+        None,
+        float_record(),
+    );
+    let (split_unfloat_reply, _) = accepted(&mut split_engine, &unfloat_rep, &[]);
+    let resize_rep = report(
+        3,
+        facts_pair(),
+        "win-a",
+        ingress("win-a"),
+        Some(12),
+        Some(resize("win-a")),
+        None,
+        tile_record(),
+    );
+    let (split_reply, split_settlements) = accepted(&mut split_engine, &resize_rep, &[]);
+    assert!(
+        matches!(
+            split_settlements.as_slice(),
+            [BatchDisposition {
+                seq: 12,
+                disposition: CommandDisposition::Executed(_)
+            }]
+        ),
+        "split resize executes: {split_settlements:?}"
+    );
+
+    // The trailing resize must actually move the split: combined and
+    // split final allocations agree, and both differ from unfloat-only.
+    for win in ["win-a", "win-b"] {
+        assert_eq!(
+            row(&combined_reply, win).allocation,
+            row(&split_reply, win).allocation,
+            "combined vs split allocation for {win}"
+        );
+        assert_ne!(
+            row(&split_reply, win).allocation,
+            row(&split_unfloat_reply, win).allocation,
+            "resize changed the allocation for {win}"
+        );
+        assert!(
+            row(&split_reply, win).allocation.is_some(),
+            "{win} keeps an allocation: {:?}",
+            row(&split_reply, win)
+        );
+    }
+
+    // Overlay protections: a subject unfloated through the ordinary
+    // command path still refuses keyboard resize while a fullscreen or
+    // maximized fact is present.
+    for (tag, fullscreen, maximized) in [("fullscreen", true, false), ("maximized", false, true)] {
+        let mut overlay_engine = engine();
+        let bootstrap = report(
+            1,
+            facts_pair(),
+            "win-a",
+            ingress("win-a"),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        accepted(&mut overlay_engine, &bootstrap, &[]);
+        let float_rep = report(
+            2,
+            facts_pair(),
+            "win-a",
+            ingress("win-a"),
+            Some(10),
+            Some(toggle("win-a")),
+            None,
+            Vec::new(),
+        );
+        let (reply, _) = accepted(&mut overlay_engine, &float_rep, &[]);
+        assert!(row(&reply, "win-a").floating, "{tag} seed floats win-a");
+        let unfloat_rep = report(
+            3,
+            facts_pair(),
+            "win-a",
+            ingress("win-a"),
+            Some(11),
+            Some(toggle("win-a")),
+            None,
+            Vec::new(),
+        );
+        let (reply, _) = accepted(&mut overlay_engine, &unfloat_rep, &[]);
+        assert!(
+            !row(&reply, "win-a").floating,
+            "{tag} seed unfloated win-a back to tiled"
+        );
+        let mut overlay_fact = fact("win-a", "out-a", 0);
+        overlay_fact.fullscreen = Some(fullscreen);
+        overlay_fact.maximized = Some(maximized);
+        let resize_rep = report(
+            4,
+            vec![overlay_fact, fact("win-b", "out-a", 100)],
+            "win-a",
+            ingress("win-a"),
+            Some(12),
+            Some(resize("win-a")),
+            None,
+            Vec::new(),
+        );
+        let (reply, settlements) = accepted(&mut overlay_engine, &resize_rep, &[]);
+        assert!(
+            matches!(
+                settlements.as_slice(),
+                [BatchDisposition {
+                    seq: 12,
+                    disposition: CommandDisposition::Refused(_)
+                }]
+            ),
+            "{tag} subject refuses resize after unfloat: {settlements:?}"
+        );
+        assert!(
+            !row(&reply, "win-a").floating,
+            "{tag} refusal is the overlay gate, not a floating subject"
+        );
+    }
+
+    // Native non-tileable origin: a transient window that was never
+    // unfloated still refuses keyboard resize.
+    let mut native_engine = engine();
+    let transient_facts = || {
+        vec![
+            float_fact("win-a", "out-a", 0, 0),
+            fact("win-b", "out-a", 100),
+        ]
+    };
+    let bootstrap = report(
+        1,
+        transient_facts(),
+        "win-a",
+        ingress("win-a"),
+        None,
+        None,
+        None,
+        Vec::new(),
+    );
+    let (reply, _) = accepted(&mut native_engine, &bootstrap, &[]);
+    assert!(
+        row(&reply, "win-a").floating,
+        "transient win-a seeds floating: {reply:?}"
+    );
+    let resize_rep = report(
+        2,
+        transient_facts(),
+        "win-a",
+        ingress("win-a"),
+        Some(12),
+        Some(resize("win-a")),
+        None,
+        Vec::new(),
+    );
+    let (_, settlements) = accepted(&mut native_engine, &resize_rep, &[]);
+    assert!(
+        matches!(
+            settlements.as_slice(),
+            [BatchDisposition {
+                seq: 12,
+                disposition: CommandDisposition::Refused(_)
+            }]
+        ),
+        "native transient subject refuses resize: {settlements:?}"
+    );
+}
+
+#[test]
 fn retained_drag_preview_persists_across_skipped_publication_and_commandless_report() {
     let mut engine = engine();
     let bootstrap = report(

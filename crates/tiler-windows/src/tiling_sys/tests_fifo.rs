@@ -571,9 +571,17 @@ fn tokens_with_property(fx: &FifoFixture, property: StateProperty) -> Vec<String
 }
 
 fn resize_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
+    resize_intent_dir(tiler_core::directional::Direction::Right, origin, stamp)
+}
+
+fn resize_intent_dir(
+    direction: tiler_core::directional::Direction,
+    origin: Option<SnapOrigin>,
+    stamp: PressStamp,
+) -> QueuedSnapEvent {
     QueuedSnapEvent::Resize(crate::snapkey::QueuedResizeIntent {
         mode: crate::snapkey::ResizeMode::Outwards,
-        direction: tiler_core::directional::Direction::Right,
+        direction,
         edge: SnapEdge::Down,
         origin,
         consumed: true,
@@ -1625,6 +1633,97 @@ fn fifo_unfloat_then_orientation_same_cut() {
 }
 
 #[test]
+fn fifo_unfloat_then_resize_same_cut() {
+    // B2: [Float (unfloat A), Resize stamped A] in one cut - the
+    // trailing resize must apply to the just-unfloated A (per-seq
+    // resize-applied settle with its repeat cycle at press 0) and
+    // move the split A shares with its neighbour. An unfloat-only
+    // control fixture proves the allocation change is the resize's,
+    // never the unfloat's alone.
+    // A is the rightmost tile after unfloat: resize left to reach a
+    // neighbour. Resizing right refuses on geometry, not float state.
+    let mut control = fifo_seeded("unfloat-resize-control");
+    seed_floating_a(&mut control);
+    fifo_dispatch(
+        &mut control,
+        101,
+        vec![float_intent(Some(origin_a()), stamp(101, 0))],
+    );
+    assert!(
+        !floating_of(&control, "w-a"),
+        "control unfloated A: {:?}",
+        fifo_log_lines(&control)
+    );
+    let control_allocs = allocations_map(&control);
+    fifo_teardown(control);
+
+    let mut fx = fifo_seeded("unfloat-resize");
+    seed_floating_a(&mut fx);
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            float_intent(Some(origin_a()), s),
+            resize_intent_dir(
+                tiler_core::directional::Direction::Left,
+                Some(origin_a()),
+                s,
+            ),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "unfloat and resize both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        !floating_of(&fx, "w-a"),
+        "A unfloated back to tiled: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["outcome"] == "resize-refused-floating"),
+        "no pre-cut floating veto: {lines:?}"
+    );
+    let resize_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("resize"))
+        .expect("resize settle line");
+    assert_eq!(
+        resize_line["outcome"],
+        serde_json::json!("resize-applied"),
+        "trailing resize applies to the just-unfloated A: {lines:?}"
+    );
+    assert_eq!(
+        resize_line["press_index"],
+        serde_json::json!(0),
+        "trailing resize counts from press 0: {lines:?}"
+    );
+    assert!(
+        fx.state.resize_repeat.is_none(),
+        "no stale resize-repeat churn keyed on stamped A"
+    );
+    let after_allocs = allocations_map(&fx);
+    assert!(
+        after_allocs.get("w-a") != control_allocs.get("w-a"),
+        "resize moved A's split: control={control_allocs:?} after={after_allocs:?} lines={lines:?}"
+    );
+    assert!(
+        after_allocs.get("w-b") != control_allocs.get("w-b")
+            || after_allocs.get("w-c") != control_allocs.get("w-c"),
+        "a neighbour allocation moved with A's resize: control={control_allocs:?} after={after_allocs:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
 fn fifo_origin_none_select_then_focus_right() {
     // B2: the cut is stamped on a nonzero unmanaged foreground
     // (origin None). After Select ws2 focuses its remembered window,
@@ -1765,8 +1864,8 @@ fn fifo_select_then_resize_applies_to_settled_ws2_window() {
     // ws2 windows reaches a tiled execution subject in one cut; the
     // trailing resize must actually apply there (allocation changes),
     // with its repeat cycle at press 0 and no stale churn. (The
-    // float-unfloat chain cannot reach this: core's converged resize
-    // context still reads the pre-batch floating row and refuses.)
+    // float-unfloat chain is covered separately by
+    // `fifo_unfloat_then_resize_same_cut`.)
     let mut fx = fifo_seeded("select-resize-settled");
     seed_ws2_window(&mut fx);
     fifo_dispatch(
