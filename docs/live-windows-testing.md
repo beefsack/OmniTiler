@@ -398,8 +398,9 @@ and promotion disabled, the ordinary and outline holds showed about 21 and
 24 rows per second, respectively, including staged and notification activity.
 These are trace rows, not process-wide wake counts. The staged activity and
 missing paint joins are evidence gaps, not proof of failed rendering. Keep
-the gesture deadline until a genuinely pinned caption drag qualifies and the
-timer-free motion and END path is proved for all three cases.
+the gesture deadline and open-gesture wake promotion until user-operated
+physical outline, clamped and ordinary drags prove timer-free preview motion,
+correlated paint and END outcomes, including a genuinely pinned caption drag.
 
 Graceful stop and independent restore left neither owned process running or
 a button held. Settings bytes, Mouse Snap, taskbar state and the native

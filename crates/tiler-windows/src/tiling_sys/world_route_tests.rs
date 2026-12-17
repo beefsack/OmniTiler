@@ -1683,15 +1683,25 @@ fn stage_open_gesture_via_start(
 }
 
 #[test]
-fn drag_wake_reaches_live_gesture_refresh_and_pending_drains() {
-    // Production tick with only a pending drag wake (FFC/warp off): the
-    // turn must reach the paused live-refresh branch, drain the pending
-    // drag bit, and keep drag demand armed for the next motion claim.
+fn drag_pending_drains_and_demand_retained_on_paused_refresh() {
+    // Scoped claim: on this paused turn the pending drag bit drains and
+    // demand stays armed through the live gesture refresh. This does
+    // NOT prove independent drag-wake promotion: the open gesture's
+    // sampling promotion (`gesture_sampling_open`, asserted below)
+    // already wakes the turn before the drag wake branch runs, so a
+    // Paused outcome is exactly what the 100 ms sampling path alone
+    // would produce. Independent promotion is neither claimed nor
+    // needed here; the drag identity fence itself is pinned
+    // pre-refresh in `same_turn_end_start_distinct_identity_fence`.
     let mut state = test_state();
     state.ensure_device("DEV1");
     let (dir, store, areas, fulls) = route_dirs("drag-wake-refresh");
     let me = route_me();
     let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    assert!(
+        super::gesture_sampling_open(&state),
+        "precondition: sampling promotion masks independent drag promotion"
+    );
     state.settings_live = Some(crate::settings::LiveSettings::fresh(
         crate::settings::Settings::default(),
         None,
@@ -1703,12 +1713,63 @@ fn drag_wake_reaches_live_gesture_refresh_and_pending_drains() {
     let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
     assert!(
         matches!(flow, TickFlow::Paused),
-        "drag wake must reach the live gesture refresh branch"
+        "the paused turn must reach the live gesture refresh branch"
     );
     assert!(
         state.cursor_wake.test_claim_drag_notify(),
         "pending drag drained on the turn and demand stayed armed"
     );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drag_demand_retires_on_suspend_entry_same_turn() {
+    // Armed suspension entry through the production tick: the turn
+    // that enters suspension must retire drag demand in that same
+    // entry (armed already 0 when the suspended turn returns, via the
+    // single suspension mode transition) - not on some later suspended
+    // tick. A following quiet suspended turn stays idle with demand
+    // still disarmed.
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    let (dir, store, areas, fulls) = route_dirs("drag-suspend-retire");
+    let me = route_me();
+    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    state.settings_live = Some(crate::settings::LiveSettings::fresh(
+        crate::settings::Settings::default(),
+        None,
+    ));
+    state.cursor_wake = super::cursor_wake::CursorWake::test_armed_with_pending_drag_notify(gid);
+    assert_eq!(state.cursor_wake.armed_drag_gid(), gid);
+    inject_pending_suspend(Some(true));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Suspended),
+        "the turn enters suspension"
+    );
+    assert_eq!(
+        state.cursor_wake.armed_drag_gid(),
+        0,
+        "suspension entry retires armed drag demand on the same turn"
+    );
+    assert!(
+        !state.cursor_wake.test_claim_drag_notify(),
+        "no drag claim survives suspension entry"
+    );
+    // A later quiet turn while still suspended owes no second disarm
+    // wake: nothing is armed, nothing promotes, the turn stays idle.
+    inject_pending_suspend(Some(true));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Idle),
+        "later suspended quiet turn manufactures no wake"
+    );
+    assert_eq!(state.cursor_wake.armed_drag_gid(), 0);
     clear_pending_seams();
     let _ = std::fs::remove_dir_all(&dir);
 }

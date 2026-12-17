@@ -1621,15 +1621,12 @@ fn pd_refresh_drag(fx: &mut Fx) {
     );
 }
 
-#[test]
-fn drag_demand_registers_on_proved_start_and_retires_on_loss() {
-    // Production START drain + refresh: capture proves the fresh key,
-    // binds the scoped member, and the refresh arms demand under the
-    // gesture identity. The cheap candidate alone never arms. Every
-    // later loss leg (token drift, tag drift, scope loss, identity
-    // death, Esc latch, END) retires demand on the same refresh, and
-    // the retired identity never rearms for that gesture even when
-    // the proof is restored (only a fresh START's new identity may).
+/// Fresh armed drag fixture: production START drain + refresh arms
+/// demand under the gesture identity (asserted), with the passive wake
+/// seam. Every loss leg builds its own fixture through here so each
+/// retirement assert runs from a genuinely armed state, never from an
+/// already-retired identity left over by an earlier leg.
+fn pd_armed_drag_fixture() -> (Fx, u64, super::observe::TestObservedProcess) {
     let mut fx = pd_fixture(true);
     let frame = pd_mover_frame(&fx);
     fx.state.stable.insert(MOVER_HWND, frame);
@@ -1649,51 +1646,190 @@ fn drag_demand_registers_on_proved_start_and_retires_on_loss() {
     assert_eq!(super::drag_candidate_gid(&fx.state), gid);
     assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
     pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid);
-    // Token drift under the frozen key fences demand; restoring the
-    // token does not rearm the retired identity for this gesture.
-    let key = mover_key();
-    fx.state
-        .member_tokens
-        .insert(key.clone(), "w-other".to_owned());
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    fx.state.member_tokens.insert(key, MOVER_TOKEN.to_owned());
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    // Member-tag drift likewise: the identity stays retired.
-    fx.state
-        .gesture_start_tag
-        .insert(MOVER_HWND, Some("stale-tag".to_owned()));
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    fx.state.gesture_start_tag.insert(MOVER_HWND, None);
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    // Scope loss retires demand durably for this gesture too.
-    fx.state.managed.remove(&MOVER_HWND);
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    fx.state.managed.insert(MOVER_HWND);
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    // Identity death (recycled process) retires demand same refresh.
-    live.kill();
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    // Esc latch retires demand while the native hold persists.
-    fx.state.esc_latched.insert(MOVER_HWND);
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-    // Production END drain closes the gesture and its demand.
-    pd_drain_drag_event(
-        &mut fx,
-        super::observe::HookEvent::MoveSizeEnd(MOVER_HWND as isize, Some((10, 10)), 7),
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        gid,
+        "proved START arms demand under the gesture identity"
     );
-    assert!(!fx.state.active.contains(&MOVER_HWND));
+    (fx, gid, live)
+}
+
+#[test]
+fn drag_demand_registers_on_proved_start_and_retires_on_loss() {
+    // Production START drain + refresh: capture proves the fresh key,
+    // binds the scoped member, and the refresh arms demand under the
+    // gesture identity. The cheap candidate alone never arms. Each
+    // loss leg below runs from its own freshly armed fixture: token
+    // drift, member-tag drift, scope loss, and identity death each
+    // retire demand on the same refresh, and restoring the lost proof
+    // never rearms the retired identity for that gesture (only a
+    // fresh START's new identity may). Esc retirement from armed and
+    // END-then-fresh-START rearm are pinned in
+    // `drag_demand_retires_on_topology_loss_esc_and_multi_mover`.
+    // Token drift under the frozen key fences demand. A second entry
+    // keeps the mover token present in the member table overall, so
+    // only the frozen-key lookup (`token_ok`) can fence this leg: the
+    // refresh's later any-token scope check passes by construction.
+    {
+        let (mut fx, _gid, _live) = pd_armed_drag_fixture();
+        let key = mover_key();
+        fx.state
+            .member_tokens
+            .insert(key.clone(), "w-other".to_owned());
+        fx.state
+            .member_tokens
+            .insert(occ_key(), MOVER_TOKEN.to_owned());
+        pd_refresh_drag(&mut fx);
+        assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+        fx.state.member_tokens.insert(key, MOVER_TOKEN.to_owned());
+        pd_refresh_drag(&mut fx);
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "retired identity never rearms on restored token"
+        );
+    }
+    // Member-tag drift likewise, from a fresh armed fixture.
+    {
+        let (mut fx, _gid, _live) = pd_armed_drag_fixture();
+        fx.state
+            .gesture_start_tag
+            .insert(MOVER_HWND, Some("stale-tag".to_owned()));
+        pd_refresh_drag(&mut fx);
+        assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+        fx.state
+            .gesture_start_tag
+            .insert(MOVER_HWND, Some(MOVER_TAG.to_owned()));
+        pd_refresh_drag(&mut fx);
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "retired identity never rearms on restored tag"
+        );
+    }
+    // Scope loss retires demand durably, from a fresh armed fixture.
+    {
+        let (mut fx, _gid, _live) = pd_armed_drag_fixture();
+        fx.state.managed.remove(&MOVER_HWND);
+        pd_refresh_drag(&mut fx);
+        assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+        fx.state.managed.insert(MOVER_HWND);
+        pd_refresh_drag(&mut fx);
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "retired identity never rearms on restored scope"
+        );
+    }
+    // Identity death (recycled process), from a fresh armed fixture.
+    {
+        let (mut fx, _gid, live) = pd_armed_drag_fixture();
+        live.kill();
+        pd_refresh_drag(&mut fx);
+        assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    }
+    super::observe::clear_observed_process_cache();
+}
+
+#[test]
+fn drag_demand_retires_on_workspace_mode_cancel_from_armed() {
+    // Armed-state workspace-mode cancellation: cancelling the gesture
+    // effects for the armed window's workspace retires drag demand on
+    // the same call, with no refresh run in between.
+    let (mut fx, gid, _live) = pd_armed_drag_fixture();
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid);
+    let ws_a = fx.ws_a.clone();
+    super::workspace_mode::cancel_workspace_effects(&mut fx.state, DEV_A, &ws_a);
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        0,
+        "workspace-mode cancel retires armed drag demand"
+    );
     assert_eq!(super::drag_candidate_gid(&fx.state), 0);
-    pd_refresh_drag(&mut fx);
-    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    assert!(!fx.state.gesture_before.contains_key(&MOVER_HWND));
+    super::observe::clear_observed_process_cache();
+}
+
+#[test]
+fn same_turn_end_start_distinct_identity_fence() {
+    // Same-turn END + coalesced new START on a DISTINCT HWND (a
+    // repeated START for the same HWND retains its gesture identity
+    // until settle, so it cannot exercise this fence): the old pending
+    // bit, claimed under the ended gesture's identity, must not count
+    // for the new identity, and the pre-refresh tick gate must retire
+    // the old armed identity. Discriminated claim: the production
+    // fence helpers the tick gates consult (`drag_wake_counts`,
+    // `drag_demand_must_retire`), asserted pre-refresh. A tick-level
+    // wake assertion would be masked by the gesture-sampling promotion
+    // on the open new gesture, so no TickFlow claim is made here.
+    let (mut fx, gid_a, _live_a) = pd_armed_drag_fixture();
+    // Stage the sibling as a real distinct START: stable PRE frame,
+    // managed scope, and scripted identity seams so production capture
+    // proves its fresh key and binds it exactly like the mover's.
+    let sib_frame = fx
+        .seed
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == SIB_TOKEN)
+        .and_then(|row| row.effective_frame)
+        .expect("seed frames the sibling");
+    fx.state.stable.insert(SIB_HWND, sib_frame);
+    fx.state.managed.insert(SIB_HWND);
+    super::observe::inject_observed_window_pid(SIB_HWND, SIB_PID);
+    let _live_b =
+        super::observe::inject_observed_process(SIB_PID, sib_identity(&fx.me), true, Ok(0x2000));
+    // One drain batch: END the armed gesture, START the new one.
+    {
+        let queue_arc = super::observe::hook_queue();
+        let mut queue = queue_arc.lock().expect("hook queue");
+        queue.clear();
+        queue.push(super::observe::HookEvent::MoveSizeEnd(
+            MOVER_HWND as isize,
+            Some((10, 10)),
+            7,
+        ));
+        queue.push(super::observe::HookEvent::MoveSizeStart(
+            SIB_HWND as isize,
+            7,
+        ));
+    }
+    let log = crate::owner_log::OwnerLog::disabled();
+    super::run_loop_wait::drain_hook_edges(&mut fx.state, &fx.me, &log);
+    assert!(!fx.state.active.contains(&MOVER_HWND));
+    assert!(fx.state.active.contains(&SIB_HWND));
+    assert!(
+        fx.state.gesture_preview_start.contains_key(&SIB_HWND),
+        "distinct START binds through real staged identity"
+    );
+    let gid_b = *fx
+        .state
+        .gesture_seq
+        .get(&SIB_HWND)
+        .expect("distinct START allocates its own gesture identity");
+    assert_ne!(gid_b, gid_a);
+    assert_eq!(super::drag_candidate_gid(&fx.state), gid_b);
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        gid_a,
+        "the drain alone never disarms; the tick fence is the next step"
+    );
+    // The fence: old pending identity does not count for the new
+    // gesture, the new identity counts for itself, and unarmed never
+    // counts. Retirement: the old armed identity must retire this
+    // turn; the new identity (not yet armed by any refresh) must not
+    // be treated as armed.
+    assert!(
+        !super::run_loop_tick::drag_wake_counts(&fx.state, gid_a),
+        "old pending cannot promote a wake for the distinct identity"
+    );
+    assert!(super::run_loop_tick::drag_wake_counts(&fx.state, gid_b));
+    assert!(!super::run_loop_tick::drag_wake_counts(&fx.state, 0));
+    assert!(super::run_loop_tick::drag_demand_must_retire(
+        &fx.state, gid_a
+    ));
+    assert!(!super::run_loop_tick::drag_demand_must_retire(
+        &fx.state, gid_b
+    ));
     super::observe::clear_observed_process_cache();
 }
 

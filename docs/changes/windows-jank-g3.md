@@ -22,8 +22,11 @@ The existing location pump reaches the production owner wait and refresh path; t
 The transient demand is implemented on the off-owner witness. A scoped START
 must pass the existing preview lifetime and scope proofs before registration
 is requested. The pending drag wake is bound to that gesture, separate from
-FFC; retirement does not change the END cursor proof. Offline regressions
-cover START, wake delivery, retirement and FFC independence.
+FFC; retirement does not change the END cursor proof. If observation fails
+even transiently, Raw Input wakes retire for the rest of that drag so a
+delayed producer cannot publish into a rearmed copy of the same gesture.
+Location notifications and END remain available. Offline regressions cover
+START, pending wake consumption, retirement and FFC independence.
 
 [Native guard-checked drag trials](../live-windows-testing.md#transient-raw-input-drag-demand-2026-12-18)
 observed moving previews and committed END with ordinary and outline drags in

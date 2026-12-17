@@ -224,8 +224,13 @@ impl Shared {
     }
 
     /// Apply one desired mode. Returns whether anything changed. The owner
-    /// writes flags, then the arm, then the epochs, then signals the side
-    /// thread; the side reads the epochs, the flags, and re-checks them.
+    /// writes flags and the packed drag state, clears owed notifications,
+    /// then the arm, then the epochs, then signals the side thread; the
+    /// side reads the epochs, the flags, and re-checks them. Both epochs
+    /// publish after `arm`, main before drag: a snapshot straddling a
+    /// combined transition can classify at worst as main-only (its full
+    /// reset runs, then the drag follow-up syncs), never as drag-only
+    /// preserving with a required FFC reset outstanding.
     /// A drag-only identity change bumps only `drag_epoch` and rewrites the
     /// packed drag state: the FFC pending bit, the main epoch, and (on the
     /// side thread) the FFC filter/coalescer all survive it untouched.
@@ -243,45 +248,48 @@ impl Shared {
             // Arm (`gid << 1`, pending clear), retire (`0`), or supersede
             // (new gid): one store fences every stale producer CAS.
             self.drag_state.store(drag_gid << 1, Ordering::SeqCst);
-            self.drag_epoch.fetch_add(1, Ordering::SeqCst);
         } else if suspended && old_packed & 1 == 1 {
-            self.clear_drag_pending();
+            self.clear_drag_pending_for(old_gid);
         }
         if !main_changed && !drag_changed {
             return false;
         }
         let old_enabled = !old_suspended && (old_ffc || old_warp || old_gid != 0);
         let enabled = !suspended && (ffc || warp || drag_gid != 0);
-        if enabled && !old_enabled {
-            self.arm.fetch_add(1, Ordering::SeqCst);
-        }
         if main_changed {
             // A notification owed for a prior FFC/warp/suspend mode must
             // not wake the new mode. Drag pending follows its own identity
             // rule above and is never cleared by an FFC-only change.
             self.pending.store(false, Ordering::SeqCst);
+        }
+        if enabled && !old_enabled {
+            self.arm.fetch_add(1, Ordering::SeqCst);
+        }
+        if main_changed {
             self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        if drag_changed {
+            self.drag_epoch.fetch_add(1, Ordering::SeqCst);
         }
         true
     }
 
-    /// Clear only the pending bit of the current drag demand, leaving its
-    /// identity intact for a later claim. CAS loop: a concurrent retire or
-    /// rearm simply ends the attempt (the packed value already changed).
-    fn clear_drag_pending(&self) {
-        loop {
-            let cur = self.drag_state.load(Ordering::Acquire);
-            if cur & 1 == 0 {
-                return;
-            }
-            if self
-                .drag_state
-                .compare_exchange_weak(cur, cur & !1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return;
-            }
+    /// Clear the pending bit only while the packed state is still the
+    /// exact `(gid, pending)` snapshot a claim CAS produced, leaving the
+    /// identity intact for a later claim. A concurrent retire or rearm
+    /// has already replaced the packed value, so the attempt ends without
+    /// touching the new demand.
+    fn clear_drag_pending_for(&self, gid: u64) {
+        if gid == 0 {
+            return;
         }
+        let pending = (gid << 1) | 1;
+        let _ = self.drag_state.compare_exchange(
+            pending,
+            gid << 1,
+            Ordering::SeqCst,
+            Ordering::Acquire,
+        );
     }
 
     /// Claim the single pending owner notification. The swap keeps at most
@@ -321,13 +329,26 @@ impl Shared {
                 .compare_exchange_weak(cur, cur | 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                // Revalidate after the CAS: a retire/rearm that landed
-                // after it has already replaced the packed value.
-                return self.drag_gid() == gid
-                    && !self.suspended.load(Ordering::Acquire)
-                    && !self.stop.load(Ordering::Acquire);
+                return self.finish_drag_claim(gid);
             }
         }
+    }
+
+    /// Revalidate a claim whose CAS just set `gid`'s pending bit. A
+    /// retire/rearm that landed after the CAS has already replaced the
+    /// packed value, and a suspension/stop flip that landed after the
+    /// pre-CAS check must not leave a pending bit a later resume can
+    /// resurrect: roll back only this claim's exact packed snapshot,
+    /// since a replaced value belongs to the new demand.
+    fn finish_drag_claim(&self, gid: u64) -> bool {
+        if self.drag_gid() == gid
+            && !self.suspended.load(Ordering::Acquire)
+            && !self.stop.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        self.clear_drag_pending_for(gid);
+        false
     }
 
     /// Take the pending drag notification (called on every owner full
@@ -347,7 +368,7 @@ impl Shared {
             return false;
         }
         if self.suspended.load(Ordering::Acquire) {
-            self.clear_drag_pending();
+            self.clear_drag_pending_for(gid);
             return false;
         }
         if self
@@ -811,6 +832,7 @@ struct SideState {
     applied_epoch: u64,
     applied_drag_epoch: u64,
     ffc: bool,
+    warp: bool,
     drag_gid: u64,
     enabled: bool,
     registered: bool,
@@ -825,6 +847,7 @@ impl SideState {
             applied_epoch: u64::MAX,
             applied_drag_epoch: u64::MAX,
             ffc: false,
+            warp: false,
             drag_gid: 0,
             enabled: false,
             registered: false,
@@ -869,10 +892,38 @@ impl ThreadCtx {
     }
 
     /// Drag channel currency: only the drag epoch gates it (the packed
-    /// identity CAS inside `claim_drag` is the second fence).
+    /// identity CAS inside `claim_drag` is the second fence), plus the
+    /// suspension gate: a suspension write with an unchanged drag
+    /// identity must retire the channel immediately, before the
+    /// follow-up apply removes the registration.
     fn drag_current(&self) -> bool {
+        !self.shared.suspended.load(Ordering::Acquire) && self.drag_epoch_applied()
+    }
+
+    /// Raw applied drag-epoch equality, without the suspension gate.
+    /// Pump currency uses it only in the applied-disabled state, where
+    /// the gated form would stay false for the whole suspension and
+    /// strand queued non-input messages behind a spinning wait.
+    fn drag_epoch_applied(&self) -> bool {
         !self.shared.stop.load(Ordering::Acquire)
             && self.state.applied_drag_epoch == self.shared.drag_epoch.load(Ordering::Acquire)
+    }
+
+    /// Pump currency: consume records only while an applied channel is
+    /// still current, so a mode write racing the batch breaks to the
+    /// imminent apply instead of counting/probing under the old mode.
+    /// Warp counts as a main channel here (witness records are counted
+    /// in the pump) even though it never probes or wakes. In the
+    /// applied-disabled state both raw epochs must be applied; that
+    /// state is fully applied (or stops the batch for the apply that
+    /// syncs it), so queue dispatch cannot spin behind it.
+    fn pump_current(&self) -> bool {
+        if self.state.enabled {
+            ((self.state.ffc || self.state.warp) && self.main_current())
+                || (self.state.drag_gid != 0 && self.drag_current())
+        } else {
+            self.main_current() && self.drag_epoch_applied()
+        }
     }
 
     /// Run one registration transition (shared by full and drag-only
@@ -916,7 +967,17 @@ impl ThreadCtx {
     /// drag-only identity change (or a kick retrying registration) takes
     /// the preserving path: only registration transitions run, while the
     /// FFC pending bit, filter, coalescer, trailing deadline, and queued
-    /// wake effects survive untouched.
+    /// wake effects survive untouched, unless the drag retirement also
+    /// unregisters the source (`!enabled`), which drops the trailing
+    /// deadline so no post-END wake idles up to one coalesce window.
+    ///
+    /// A forced (kick/control) apply can snapshot new flags/arm before
+    /// the owner publishes the epochs that follow them. That pass may
+    /// register or remove early, and a probe may run in that window
+    /// while both epochs still look current. It cannot skip the
+    /// required reset permanently: it records the pre-publication
+    /// epochs as applied, so once publication completes the epochs
+    /// differ and the next pass runs the full drag/main semantics.
     fn apply_mode(&mut self, force: bool) {
         if self.shared.stop.load(Ordering::Acquire) {
             return;
@@ -959,7 +1020,11 @@ impl ThreadCtx {
             self.apply_registration(action, arm, enabled);
             self.state.enabled = enabled;
             self.state.ffc = ffc;
+            self.state.warp = warp;
             self.state.drag_gid = drag_gid;
+            if !enabled {
+                self.state.coalescer.reset();
+            }
             self.state.applied_drag_epoch = drag_epoch;
             return;
         }
@@ -970,6 +1035,7 @@ impl ThreadCtx {
         self.apply_registration(action, arm, enabled);
         self.state.enabled = enabled;
         self.state.ffc = ffc;
+        self.state.warp = warp;
         self.state.drag_gid = drag_gid;
         self.state.filter.reset();
         self.state.coalescer.reset();
@@ -1168,7 +1234,8 @@ fn run_loop(ctx: &mut ThreadCtx) {
 /// Run one coalesced probe for a due trailing deadline when the source
 /// is live, enabled, and registered. Channel currency is checked before
 /// the deadline is consumed: FFC needs only the main epoch current, drag
-/// only the drag epoch, so a drag-only write racing an already-due FFC
+/// only the drag epoch current and not suspended (`drag_current`), so a
+/// drag-only write racing an already-due FFC
 /// trailing sample leaves the deadline pending for the next pass (the
 /// loop-top apply syncs epochs) instead of dropping the wake. A due
 /// deadline with no live channel (disabled/unregistered, warp-only)
@@ -1194,12 +1261,12 @@ fn service_due_probe(ctx: &mut ThreadCtx, now: Instant) {
 fn pump_messages(ctx: &mut ThreadCtx) {
     let mut motion = false;
     for _ in 0..MAX_MESSAGES_PER_WAKE {
-        // Consume while either channel is still applied-current; only a
-        // fully stale mode stops the batch (the imminent apply drains
-        // and counts the rest). A drag-only write therefore never drops
-        // queued FFC motion mid-batch, and vice versa.
-        let current = ctx.main_current() || ctx.drag_current();
-        if !current {
+        // Consume only while an applied active channel is current; a
+        // stale active channel stops the batch so the imminent apply
+        // can unregister/drain instead of counting under the old mode.
+        // A drag-only write therefore never drops queued FFC motion
+        // mid-batch, and vice versa.
+        if !ctx.pump_current() {
             break;
         }
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -1805,6 +1872,242 @@ mod tests {
         assert!(ctx.drag_current());
         assert_eq!(ctx.state.drag_gid, 9);
         assert!(ctx.state.filter.seeded);
+    }
+
+    #[test]
+    fn suspended_drag_channel_is_not_current_and_due_probe_waits() {
+        // Suspension with an unchanged drag identity (the owner now
+        // retires the gid synchronously, but the raw channel must not
+        // stay live on its own): the drag epoch alone stays current,
+        // so only the suspension gate can retire the channel. The due
+        // trailing service must leave the deadline pending for the
+        // apply instead of consuming it on a suppressed probe.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, false, 1, false));
+        let arm = arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.drag_gid = 1;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.registered_arm = arm;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        assert!(ctx.drag_current());
+        let now = Instant::now();
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        assert!(shared.set_mode(false, false, 1, true));
+        assert!(!ctx.drag_current());
+        service_due_probe(&mut ctx, now + ms(4));
+        assert_eq!(ctx.state.coalescer.deadline, Some(now + ms(4)));
+        assert!(!shared.claim_drag(1));
+        // Resume under the same identity resurrects no pending bit.
+        assert!(shared.set_mode(false, false, 1, false));
+        assert!(!shared.take_drag_notify());
+    }
+
+    #[test]
+    fn pump_currency_tracks_only_applied_active_channels() {
+        fn applied_ctx(shared: &Arc<Shared>) -> ThreadCtx {
+            let mut ctx = ThreadCtx::new(
+                Arc::clone(shared),
+                Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+                Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+                std::ptr::null_mut(),
+            );
+            ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+            ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+            ctx
+        }
+
+        // Warp-only: witness records keep pumping (warp is a main
+        // channel for currency), a drag-only write does not stall the
+        // batch, and a stale warp channel breaks to the apply.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, true, 0, false));
+        arm(&shared);
+        let mut ctx = applied_ctx(&shared);
+        ctx.state.warp = true;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        assert!(ctx.pump_current());
+        assert!(shared.set_mode(false, true, 9, false));
+        assert!(ctx.pump_current(), "warp must survive a drag-only write");
+        assert!(shared.set_mode(false, false, 9, false));
+        assert!(!ctx.pump_current(), "stale warp must break to the apply");
+
+        // FFC survives a drag-only write; drag survives a main write.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(true, false, 0, false));
+        arm(&shared);
+        let mut ctx = applied_ctx(&shared);
+        ctx.state.ffc = true;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        assert!(shared.set_mode(true, false, 9, false));
+        assert!(ctx.pump_current(), "FFC must survive a drag-only write");
+
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, false, 1, false));
+        arm(&shared);
+        let mut ctx = applied_ctx(&shared);
+        ctx.state.drag_gid = 1;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        assert!(shared.set_mode(false, true, 1, false));
+        assert!(ctx.pump_current(), "drag must survive a main-only write");
+        // Suspension retires the only active channel.
+        assert!(shared.set_mode(false, true, 1, true));
+        assert!(!ctx.pump_current());
+
+        // Applied-disabled (suspended): both raw epochs applied keeps
+        // pump currency alive so queued messages cannot spin behind
+        // the suspension gate, while a pending transition still
+        // breaks to the apply.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(true, false, 0, true));
+        let ctx = applied_ctx(&shared);
+        assert!(!ctx.drag_current());
+        assert!(ctx.pump_current());
+        assert!(shared.set_mode(true, false, 0, false));
+        assert!(!ctx.pump_current());
+    }
+
+    #[test]
+    fn drag_claim_post_cas_rollback_only_clears_its_own_identity() {
+        // `finish_drag_claim` is the post-CAS revalidation `claim_drag`
+        // runs after its CAS sets the pending bit. Simulate a
+        // suspension flip landing between that CAS and revalidation by
+        // storing `suspended` after a successful claim and re-running
+        // the finish step: the bit rolls back and a later resume
+        // cannot resurrect it. A finish for a superseded identity must
+        // leave the new demand's pending bit intact.
+        let shared = Shared::default();
+        assert!(shared.set_mode(false, false, 1, false));
+        assert!(shared.claim_drag(1));
+        shared.suspended.store(true, Ordering::SeqCst);
+        assert!(!shared.finish_drag_claim(1));
+        shared.suspended.store(false, Ordering::SeqCst);
+        assert!(!shared.take_drag_notify());
+        assert!(shared.claim_drag(1));
+        assert!(shared.take_drag_notify());
+        assert!(shared.claim_drag(1));
+        assert!(shared.set_mode(false, false, 2, false));
+        assert!(shared.claim_drag(2));
+        assert!(!shared.finish_drag_claim(1));
+        assert!(shared.take_drag_notify());
+    }
+
+    #[test]
+    fn drag_retire_resets_coalescer_only_when_it_unregisters() {
+        // Drag-only retirement to a fully disabled mode drops the
+        // trailing deadline on the preserving apply, so the side
+        // thread does not sleep out one last coalesce window.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, false, 1, false));
+        arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.drag_gid = 1;
+        ctx.state.enabled = true;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        let now = Instant::now();
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        assert!(shared.set_mode(false, false, 0, false));
+        ctx.apply_mode(false);
+        assert_eq!(ctx.state.drag_gid, 0);
+        assert!(!ctx.state.enabled);
+        assert_eq!(ctx.state.coalescer.deadline, None);
+        assert_eq!(ctx.state.coalescer.last_probe, None);
+        assert_eq!(ctx.state.coalescer.wait_ms(now), INFINITE);
+
+        // The same retirement with FFC still enabled unregisters
+        // nothing and must leave the FFC trailing deadline (and
+        // filter) untouched.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(true, false, 1, false));
+        let arm = arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.ffc = true;
+        ctx.state.drag_gid = 1;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.registered_arm = arm;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        ctx.state.filter.seed(11, 22, 3);
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        assert!(shared.set_mode(true, false, 0, false));
+        ctx.apply_mode(false);
+        assert_eq!(ctx.state.drag_gid, 0);
+        assert!(ctx.state.enabled);
+        assert_eq!(ctx.state.coalescer.deadline, Some(now + ms(4)));
+        assert!(ctx.state.filter.seeded);
+        assert_eq!(ctx.state.filter.last_root, 11);
+        assert_eq!(ctx.state.filter.last_fg, 22);
+    }
+
+    #[test]
+    fn combined_main_and_drag_apply_resets_ffc_coalescer() {
+        // A combined warp+drag transition applied in one pass takes
+        // the full main path (coalescer/filter reset), never the
+        // drag-only preserving path, and syncs both epochs and the
+        // tracked warp flag.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(true, false, 0, false));
+        let arm = arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.ffc = true;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.registered_arm = arm;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        ctx.state.filter.seed(11, 22, 3);
+        let now = Instant::now();
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        assert!(shared.set_mode(true, true, 9, false));
+        ctx.apply_mode(false);
+        assert!(ctx.state.warp);
+        assert_eq!(ctx.state.drag_gid, 9);
+        assert_eq!(ctx.state.coalescer.deadline, None);
+        assert_eq!(ctx.state.coalescer.last_probe, None);
+        assert!(ctx.main_current() && ctx.drag_current());
     }
 
     #[test]

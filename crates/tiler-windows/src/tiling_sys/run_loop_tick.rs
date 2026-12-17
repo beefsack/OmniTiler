@@ -223,6 +223,30 @@ fn monitor_topology_changed(
     })
 }
 
+/// Whether a consumed drag pending bit may promote this turn to a wake:
+/// only while the armed identity is still the exact cheap candidate. A
+/// bit claimed for a gesture that ENDed this turn (and was superseded by
+/// a coalesced new START under a distinct identity), or lost to
+/// cancellation/scope loss, never counts. Pure table reads via
+/// [`drag_candidate_gid`]; the per-sample native lifetime proof stays in
+/// the refresh. Extracted so the fence is directly testable at the
+/// pre-refresh point, where the gesture-sampling promotion on an open
+/// gesture would otherwise mask the wake outcome.
+#[must_use]
+pub(super) fn drag_wake_counts(state: &TileLoop, armed_gid: u64) -> bool {
+    armed_gid != 0 && armed_gid == drag_candidate_gid(state)
+}
+
+/// Whether tick gates must retire the armed drag identity this turn:
+/// proof paths (no live settings) never keep demand, and any cheap
+/// candidate that is not the armed identity (END drained, cancellation,
+/// scope loss, multi-mover, or a distinct coalesced identity) retires it
+/// on the same turn. Disarm-only: arming stays in the refresh.
+#[must_use]
+pub(super) fn drag_demand_must_retire(state: &TileLoop, armed_gid: u64) -> bool {
+    state.settings_live.is_none() || drag_candidate_gid(state) != armed_gid
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_active_tick(
     state: &mut TileLoop,
@@ -407,10 +431,10 @@ pub(super) fn run_active_tick(
     // candidate compare is pure table reads: the one native lifetime
     // proof per sample stays in the refresh below.
     let armed_gid = state.cursor_wake.armed_drag_gid();
-    if state.cursor_wake.take_drag_notify()
-        && armed_gid != 0
-        && armed_gid == drag_candidate_gid(state)
-    {
+    // The pending bit is taken unconditionally so it can never strand;
+    // only its wake promotion is fenced on identity.
+    let drag_pending = state.cursor_wake.take_drag_notify();
+    if drag_pending && drag_wake_counts(state, armed_gid) {
         woke = true;
     }
     // Drag disarm gate for this turn, disarm-only and purely tabular.
@@ -421,7 +445,7 @@ pub(super) fn run_active_tick(
     // arm point is the refresh, after its exact lifetime/scope/
     // observation proof, so a failed observation can never transiently
     // rearm registration between samples.
-    if state.settings_live.is_none() || drag_candidate_gid(state) != armed_gid {
+    if drag_demand_must_retire(state, armed_gid) {
         state.cursor_wake.set_drag(0, now);
     }
     // Trace-only owner-work gate: quiet event-less iterations drop the
@@ -707,14 +731,16 @@ pub(super) fn run_active_tick(
         state.gesture_start_cursor.remove(&hwnd);
         state.gesture_started_sent.remove(&hwnd);
     }
-    // Table mutations this turn (managed-retention above, Esc latch) may
-    // have ended the candidate after the configure above already ran:
-    // disarm drag on the same turn instead of waiting for the next one.
-    // Cheap compare only; the refresh below re-proves from fresh native
-    // snapshots (a retired identity itself never rearms).
-    if state.settings_live.is_none()
-        || drag_candidate_gid(state) != state.cursor_wake.armed_drag_gid()
-    {
+    // Table mutations this turn (managed-retention above) may have ended
+    // the candidate after the configure above already ran: disarm drag on
+    // the same turn instead of waiting for the next one. An Esc latch
+    // alone does NOT end the candidate (active, managed, PRE capture and
+    // gesture seq all survive it, so the cheap candidate still matches):
+    // Esc retirement is the refresh's esc branch on this same paused
+    // turn, which hides and disarms there before any rearm. Cheap
+    // compare only; the refresh re-proves from fresh native snapshots
+    // (a retired identity itself never rearms).
+    if drag_demand_must_retire(state, state.cursor_wake.armed_drag_gid()) {
         state.cursor_wake.set_drag(0, now);
     }
     let paused = state.active.iter().any(|hwnd| state.managed.contains(hwnd));

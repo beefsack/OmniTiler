@@ -318,6 +318,10 @@ pub(super) fn refresh_drag_preview(
         Ok(window) => window,
         Err(_) => {
             hide_preview(state, "no-target");
+            // This sample armed demand above before the target probe
+            // failed; disarm now so a dead target never keeps waking
+            // the loop until some later tick notices.
+            state.cursor_wake.set_drag(0, std::time::Instant::now());
             return;
         }
     };

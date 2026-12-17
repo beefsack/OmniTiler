@@ -120,8 +120,14 @@ impl CursorWake {
     /// Re-register on resume only after the suspend decision cleared. A
     /// failed release hides the witness and is retried on a later eligible
     /// tick (including a suspended one).
+    ///
+    /// Suspension entry also retires any armed drag identity in this same
+    /// mode transition (`drag_gid = 0` rides the one `set_mode`): demand
+    /// never survives into suspension, and no later suspended tick owes a
+    /// second, separate disarm wake to learn that.
     pub(super) fn set_suspended(&mut self, suspended: bool, now: Instant) {
-        self.apply(self.ffc, self.warp, self.drag_gid, suspended, now, true);
+        let drag_gid = if suspended { 0 } else { self.drag_gid };
+        self.apply(self.ffc, self.warp, drag_gid, suspended, now, true);
     }
 
     /// Currently armed drag-demand identity (`0` = none while off or
@@ -423,5 +429,30 @@ mod tests {
         assert!(!service.test_claim_drag_notify(1));
         assert!(service.test_claim_drag_notify(2));
         assert!(service.take_drag_notify());
+    }
+
+    #[test]
+    fn suspended_entry_retires_armed_drag_atomically() {
+        // Suspension entry retires the armed identity in the same mode
+        // transition: immediately after `set_suspended(true)` the armed
+        // gid is already 0 (no later suspended tick owes a separate
+        // disarm), resume does not resurrect it, and the retired
+        // identity itself never rearms.
+        let mut wake = CursorWake::test_armed_with_pending_drag_notify(7);
+        assert_eq!(wake.armed_drag_gid(), 7);
+        wake.set_suspended(true, Instant::now());
+        assert_eq!(
+            wake.armed_drag_gid(),
+            0,
+            "suspend entry retires drag demand"
+        );
+        let service = wake.service.as_ref().expect("seam service");
+        assert!(!service.test_claim_drag_notify(7));
+        wake.set_suspended(false, Instant::now());
+        assert_eq!(wake.armed_drag_gid(), 0, "resume never resurrects demand");
+        wake.set_drag(7, Instant::now());
+        assert_eq!(wake.armed_drag_gid(), 0, "retired identity never rearms");
+        wake.set_drag(8, Instant::now());
+        assert_eq!(wake.armed_drag_gid(), 8, "a fresh identity may arm");
     }
 }

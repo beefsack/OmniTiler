@@ -32,7 +32,7 @@ pub(super) fn set_topmost_band(hwnd_u64: u64, top: bool) -> bool {
 /// mode toggle: in-flight gesture and preview bindings anchored to its
 /// members can never settle into geometry writes afterwards. Queued
 /// keyboard intents re-resolve the live mode at dispatch and refuse there.
-fn cancel_workspace_effects(state: &mut TileLoop, output: &str, workspace: &str) {
+pub(super) fn cancel_workspace_effects(state: &mut TileLoop, output: &str, workspace: &str) {
     let members = state.workspace_members(output, workspace);
     let hwnds: HashSet<u64> = members.iter().map(|k| k.hwnd).collect();
     let mut cancelled = 0u32;

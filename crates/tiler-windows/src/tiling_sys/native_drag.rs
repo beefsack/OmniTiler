@@ -97,14 +97,16 @@ pub(super) fn capture_gesture_start(
     // drag demand can arm on a stale scoped member.
     if !state.gesture_preview_start.contains_key(&hwnd) {
         let start_binding = state
-            .member_tokens
-            .iter()
-            .find(|(key, _)| key.hwnd == hwnd && state.gesture_start_key.get(&hwnd) == Some(key))
-            .and_then(|(key, token)| {
-                state.member_home(key).map(|loc| PreviewStartBinding {
-                    token: token.clone(),
-                    output: loc.output,
-                    workspace: loc.workspace,
+            .gesture_start_key
+            .get(&hwnd)
+            .filter(|key| key.hwnd == hwnd)
+            .and_then(|key| {
+                state.member_tokens.get(key).and_then(|token| {
+                    state.member_home(key).map(|loc| PreviewStartBinding {
+                        token: token.clone(),
+                        output: loc.output,
+                        workspace: loc.workspace,
+                    })
                 })
             });
         match start_binding {
