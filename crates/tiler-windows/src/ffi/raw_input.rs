@@ -2227,18 +2227,18 @@ mod tests {
         assert!(record_motion(MOUSE_MOVE_ABSOLUTE, 0, 0));
     }
 
-    fn wait_for_active(service: &RawPointerService) -> bool {
+    fn wait_for_registration_diag(service: &RawPointerService, since: u64, op: &str) -> u64 {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
-            if service.active() {
-                return true;
-            }
-            if service.dead() {
-                return false;
+        while !service.dead() && start.elapsed() < Duration::from_secs(3) {
+            if let Some((seq, diag)) = service.take_diag(since)
+                && diag.op == op
+            {
+                assert!(diag.ok, "{op} failed");
+                return seq;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        false
+        panic!("no new {op} outcome (latest: {:?})", service.take_diag(0));
     }
 
     #[test]
@@ -2249,82 +2249,50 @@ mod tests {
         let mut service = RawPointerService::start().expect("raw pointer service start");
         // Warp-only: the witness is published, but publication never wakes.
         service.set_mode(false, true, 0, false);
-        assert!(
-            wait_for_active(&service),
-            "registration did not complete (diag {:?})",
-            service.take_diag(0)
-        );
+        let registered = wait_for_registration_diag(&service, 0, "register");
         let armed = pointer_activity().expect("witness after registration");
         assert!(!service.take_notify());
-        assert_eq!(
-            service.take_diag(0).map(|(_, diag)| diag.op),
-            Some("register")
-        );
-        // Focus-follows-cursor on keeps the same registration and enables
-        // the wake channel without advancing the witness.
+        // Enabling FFC keeps the registration. Desktop motion may advance
+        // the witness and claim FFC notifications once it is enabled.
         service.set_mode(true, true, 0, false);
-        assert_eq!(pointer_activity(), Some(armed));
-        assert!(!service.take_notify());
-        // Suspend removes the registration synchronously (witness hidden
-        // immediately) and reports the release.
+        assert!(service.active());
+        assert!(pointer_activity().is_some_and(|current| current >= armed));
+        // Suspend hides the witness immediately and reports native release.
         service.set_mode(true, false, 0, true);
         assert_eq!(pointer_activity(), None);
-        assert!(!service.dead());
-        let start = Instant::now();
-        let mut released = false;
-        while start.elapsed() < Duration::from_secs(3) {
-            if let Some((_, diag)) = service.take_diag(0)
-                && diag.op == "remove"
-            {
-                assert!(diag.ok, "release failed");
-                released = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(released, "release outcome never reported");
+        let removed = wait_for_registration_diag(&service, registered, "remove");
         assert!(!service.needs_release());
         assert_eq!(pointer_activity(), None);
         // Rearm publishes a strictly newer generation: a baseline captured
         // before the suspension cannot alias it.
         service.set_mode(true, false, 0, false);
-        assert!(wait_for_active(&service), "rearm did not register");
+        let registered = wait_for_registration_diag(&service, removed, "register");
         let rearmed = pointer_activity().expect("witness after rearm");
         assert!(rearmed > armed, "{rearmed} !> {armed}");
         // Disable hides the witness and removes the registration.
         service.set_mode(false, false, 0, false);
         assert_eq!(pointer_activity(), None);
+        let removed = wait_for_registration_diag(&service, registered, "remove");
         // Drag-only demand registers on the real side thread without
         // publishing the witness or arming the FFC pending bit.
         service.set_mode(false, false, 1, false);
-        assert!(
-            wait_for_active(&service),
-            "drag-only registration did not complete"
-        );
+        let registered = wait_for_registration_diag(&service, removed, "register");
+        assert!(service.active());
         assert_eq!(pointer_activity(), None);
-        assert!(service.test_claim_drag_notify(1));
+        // Desktop motion can win either claim. No other consumer can clear
+        // the bit, so the duplicate and owner take prove it was pending.
+        let _ = service.test_claim_drag_notify(1);
         assert!(!service.test_claim_drag_notify(1));
         assert!(service.take_drag_notify());
         assert!(!service.take_notify());
-        assert!(service.test_claim_drag_notify(1));
+        let _ = service.test_claim_drag_notify(1);
+        assert!(!service.test_claim_drag_notify(1));
         // Disarm (END) clears the stale pending bit synchronously and the
         // side thread removes the registration.
         service.set_mode(false, false, 0, false);
         assert!(!service.take_drag_notify());
         assert!(!service.test_claim_drag_notify(1));
-        let start = Instant::now();
-        let mut removed = false;
-        while start.elapsed() < Duration::from_secs(3) {
-            if let Some((_, diag)) = service.take_diag(0)
-                && diag.op == "remove"
-            {
-                assert!(diag.ok, "drag release failed");
-                removed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(removed, "drag release outcome never reported");
+        wait_for_registration_diag(&service, registered, "remove");
         assert_eq!(pointer_activity(), None);
         service.stop();
         assert_eq!(pointer_activity(), None);

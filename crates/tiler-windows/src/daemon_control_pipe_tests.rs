@@ -3,16 +3,10 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 fn test_endpoint(tag: &str) -> String {
-    let unique = format!(
-        "{}-{}-{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos()
-    );
-    format!("\\\\.\\pipe\\omnitiler-control-test-{unique}")
+    static NEXT_ENDPOINT: AtomicUsize = AtomicUsize::new(0);
+    let pid = std::process::id();
+    let id = NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed);
+    format!("\\\\.\\pipe\\omnitiler-control-test-{tag}-{pid}-{id}")
 }
 
 fn nz64(value: u64) -> NonZeroU64 {
