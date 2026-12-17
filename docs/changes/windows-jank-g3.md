@@ -17,7 +17,9 @@ The existing location pump reaches the production owner wait and refresh path; t
 
 - **Location-only:** no new subscription, but loses live preview updates in those cases until another wake or END; do not replace the 100 ms timer with this partial route.
 - **Transient Raw Input drag demand (approved, User 2026-12-17):** reuse the [existing off-owner witness](../decisions/windows.md#windows-focus-follows-cursor-motion-source) and its coalescing, with a separate pending drag wake (separate from FFC filtering) while a scoped managed native gesture is open. Register on proved START, retire demand on END, cancellation, lifetime or scope loss, suspension and stop; no registration for drag at idle or while suspended. Keep the FFC filter unchanged. Registration is asynchronous, so START-to-registration motion is not guaranteed; keep current END cursor proof and verify outline, clamp and ordinary moves on a physical host. Approved as a narrow amendment to the decision's allowed registration and wake conditions, not a new v4 lane.
-- **Force FFC on while dragging:** incurs the same registration-policy change without covering within-root motion; reject. Keep the 100 ms armed-only timer until physical outline, clamp and ordinary drag moves verify coverage; then remove it. Guarded injected-mouse fixture trials on a physical Windows host satisfy this gate (User 2026-12-18) once the staged drag wake feedback is fixed and, without the timer, a genuinely pinned clamp (pointer delta differs from frame delta) and ordinary and outline drags each show correlated multi-zone preview paint and a committed END. User-operated drag feel stays in the physical 0.1 battery.
+- **Force FFC on while dragging:** incurs the same registration-policy change without covering within-root motion; reject.
+
+Keep the 100 ms armed-only timer until physical outline, clamp and ordinary drag moves verify coverage; then remove it. Guarded injected-mouse fixture trials on a physical Windows host satisfy this gate (User 2026-12-18) once the staged drag wake feedback is fixed and, without the timer, a genuinely pinned clamp (pointer delta differs from frame delta) and ordinary and outline drags each show correlated multi-zone preview paint and a committed END. User-operated drag feel stays in the physical 0.1 battery.
 
 The transient demand is implemented on the off-owner witness. A scoped START
 must pass the existing preview lifetime and scope proofs before registration
@@ -32,7 +34,7 @@ START, pending wake consumption, retirement and FFC independence.
 observed moving previews and committed END with ordinary and outline drags in
 both builds. The clamped case did not qualify, and the timer-free trace could
 not join a paint acknowledgement for the second zone in either passing
-native readback. The 100 ms deadline and its open-gesture wake promotion stay.
+native readback. The 100 ms deadline and its expiry-driven sampling stay.
 
 ## D4.2 asynchronous frame settlement — resolved (User 2026-12-17)
 

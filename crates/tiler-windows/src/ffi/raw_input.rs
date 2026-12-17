@@ -2286,6 +2286,10 @@ mod tests {
         assert!(service.take_drag_notify());
         assert!(!service.take_notify());
         let _ = service.test_claim_drag_notify(1);
+        assert_eq!(
+            service.shared.drag_state.load(Ordering::Acquire),
+            (1 << 1) | 1
+        );
         assert!(!service.test_claim_drag_notify(1));
         // Disarm (END) clears the stale pending bit synchronously and the
         // side thread removes the registration.
