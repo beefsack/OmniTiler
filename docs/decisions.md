@@ -109,6 +109,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-17: User decision: amend [Windows focus-follows-cursor motion source](decisions/windows.md#windows-focus-follows-cursor-motion-source) so the shared Raw Input witness also serves transient scoped-drag demand; arm only on a proved drag `START` and retire on `END`, cancellation, lifetime or scope loss, suspension, or stop.
 - 2026-12-17: User decision: [Windows keyboard hook recovery](decisions/windows.md#windows-keyboard-hook-recovery) is transition-only (`WH_KEYBOARD_LL` rebind on power, session, and input-desktop landmarks); no periodic polling/rebind and no injection.
 - 2026-12-17: User decision: amend the [Rust unsafe guardrail](decisions/windows.md#rust-unsafe-guardrail) so the no-`unsafe impl Send`/`Sync` rule applies workspace-wide (every workspace crate, not only Windows FFI), enforced mechanically by `crates/tiler-core/tests/unsafe_guardrail.rs` (`cc78ca6f`).
+- 2026-12-17: User decision: amend [ordered core commands](decisions/commands.md#ordered-core-commands-and-latest-world-application) with snapshot-only `CurrentFocus` cuts, split-cut foreground refusal, isolated un-admitted cut drops and FIFO-position `Launch` boundaries; accept an entirely unseen foreground round-trip as a host limitation.
 
 ## Tentative decisions
 
