@@ -31,27 +31,40 @@ fn subject(merged: bool, token: &str) -> tiler_core::directional::WindowSubject 
 
 /// Prepare one dispatchable entry against the shared observation.
 /// Mirrors each former per-family dispatcher's gates and command
-/// construction exactly; only observation, submission, and finishing
-/// moved (shared / batched / per-entry here).
+/// construction; only observation, submission, and finishing moved
+/// (shared / batched / per-entry here). Trailing merged entries ride
+/// `CurrentFocus`: preceding commands in the cut may already have moved
+/// the execution-time subject, so their pre-cut mutable policy and
+/// missing-origin vetoes are bypassed and core enforces policy on the
+/// window it actually resolves; host proof gates (origin/lifetime/
+/// scope fences for a stamped origin, and the cut-head check in
+/// `run_cut`) stay in force.
 pub(super) fn prepare_entry(
     ctx: &mut CutCtx<'_>,
     event: &QueuedSnapEvent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     match event {
-        QueuedSnapEvent::Intent(intent) => prepare_directional(ctx, intent, obs, merged),
-        QueuedSnapEvent::Maximize(intent) => prepare_maximize(ctx, intent, obs, merged),
-        QueuedSnapEvent::Fullscreen(intent) => prepare_fullscreen(ctx, intent, obs, merged),
-        QueuedSnapEvent::Float(intent) => prepare_float(ctx, intent, obs, merged),
-        QueuedSnapEvent::Orientation(intent) => prepare_orientation(ctx, intent, obs, merged),
-        QueuedSnapEvent::Sticky(intent) => prepare_sticky(ctx, intent, obs, merged),
-        QueuedSnapEvent::Resize(intent) => prepare_resize(ctx, intent, obs, merged),
-        QueuedSnapEvent::Workspace(intent) => prepare_workspace(ctx, intent, obs, merged),
-        QueuedSnapEvent::WorkspaceHistory(intent) => prepare_history(ctx, intent, obs, merged),
-        QueuedSnapEvent::WorkspaceSend(intent) => prepare_send_relative(ctx, intent, obs, merged),
+        QueuedSnapEvent::Intent(intent) => prepare_directional(ctx, intent, obs, merged, trailing),
+        QueuedSnapEvent::Maximize(intent) => prepare_maximize(ctx, intent, obs, merged, trailing),
+        QueuedSnapEvent::Fullscreen(intent) => {
+            prepare_fullscreen(ctx, intent, obs, merged, trailing)
+        }
+        QueuedSnapEvent::Float(intent) => prepare_float(ctx, intent, obs, merged, trailing),
+        QueuedSnapEvent::Orientation(intent) => {
+            prepare_orientation(ctx, intent, obs, merged, trailing)
+        }
+        QueuedSnapEvent::Sticky(intent) => prepare_sticky(ctx, intent, obs, merged, trailing),
+        QueuedSnapEvent::Resize(intent) => prepare_resize(ctx, intent, obs, merged, trailing),
+        QueuedSnapEvent::Workspace(intent) => prepare_workspace(ctx, intent, obs, merged, trailing),
+        QueuedSnapEvent::WorkspaceHistory(intent) => prepare_history(ctx, intent, obs),
+        QueuedSnapEvent::WorkspaceSend(intent) => {
+            prepare_send_relative(ctx, intent, obs, merged, trailing)
+        }
         QueuedSnapEvent::WorkspaceOutput(intent) => {
-            prepare_send_directional(ctx, intent, obs, merged)
+            prepare_send_directional(ctx, intent, obs, merged, trailing)
         }
         QueuedSnapEvent::WorkspaceMigrate(intent) => prepare_migrate(ctx, intent, obs),
         QueuedSnapEvent::Mask(_)
@@ -83,12 +96,45 @@ fn prepare_directional(
     intent: &crate::snapkey::QueuedIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let state = &mut *ctx.state;
     state.tick += 1;
     let tick = state.tick;
     let correlation = state.correlation().as_str().to_owned();
     let Some(origin) = intent.origin.clone() else {
+        // Trailing merged entries need no stamped origin: the cut head
+        // was verified, and core resolves CurrentFocus against the
+        // preceding commands' logical effects.
+        if trailing && obs.is_some() {
+            let command = match intent.op {
+                SnapOp::Focus => WorldCommand::FocusDirectional {
+                    window: tiler_core::world_report::FocusDirectionalSubject::CurrentFocus,
+                    direction: intent.direction,
+                },
+                SnapOp::Move => WorldCommand::MoveDirectional {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                    direction: intent.direction,
+                    same_axis: same_axis_move_for(state.settings_live.as_ref()),
+                },
+            };
+            return Prepared::Command {
+                command,
+                ctx: Box::new(FinishCtx::Directional {
+                    tick,
+                    correlation,
+                    op: intent.op,
+                    direction: intent.direction,
+                    edge: intent.edge,
+                    origin_token: None,
+                    from: None,
+                    continued: false,
+                    member_key: None,
+                    explicit: false,
+                    trailing: true,
+                }),
+            };
+        }
         if matches!(intent.op, SnapOp::Focus) {
             if obs.is_none() {
                 return Prepared::Deferred(snap_settle(
@@ -192,6 +238,8 @@ fn prepare_directional(
             from: Some(from),
             continued,
             member_key: Some(member_key),
+            explicit: !merged,
+            trailing,
         }),
     }
 }
@@ -201,6 +249,7 @@ fn prepare_maximize(
     intent: &crate::snapkey::QueuedMaximizeIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let state = &mut *ctx.state;
     state.tick += 1;
@@ -209,6 +258,21 @@ fn prepare_maximize(
     let settle =
         |outcome: &str| chord_settle("maximize-toggle", tick, &correlation, intent.edge, outcome);
     let Some(origin) = intent.origin.clone() else {
+        if trailing && obs.is_some() {
+            return Prepared::Command {
+                command: WorldCommand::ToggleMaximize {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                },
+                ctx: Box::new(FinishCtx::Maximize {
+                    tick,
+                    correlation,
+                    edge: intent.edge,
+                    origin_token: String::new(),
+                    from: None,
+                    explicit: false,
+                }),
+            };
+        }
         state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -287,7 +351,8 @@ fn prepare_maximize(
             correlation,
             edge: intent.edge,
             origin_token: origin.token.clone(),
-            from,
+            from: Some(from),
+            explicit: !merged,
         }),
     }
 }
@@ -297,6 +362,7 @@ fn prepare_fullscreen(
     intent: &crate::snapkey::QueuedFullscreenIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let state = &mut *ctx.state;
     state.tick += 1;
@@ -312,6 +378,21 @@ fn prepare_fullscreen(
         )
     };
     let Some(origin) = intent.origin.clone() else {
+        if trailing && obs.is_some() {
+            return Prepared::Command {
+                command: WorldCommand::ToggleFullscreen {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                },
+                ctx: Box::new(FinishCtx::Fullscreen {
+                    tick,
+                    correlation,
+                    edge: intent.edge,
+                    origin_token: String::new(),
+                    from: None,
+                    explicit: false,
+                }),
+            };
+        }
         state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -440,7 +521,8 @@ fn prepare_fullscreen(
             correlation,
             edge: intent.edge,
             origin_token: origin.token.clone(),
-            from,
+            from: Some(from),
+            explicit: !merged,
         }),
     }
 }
@@ -490,11 +572,29 @@ fn prepare_float(
     intent: &crate::snapkey::QueuedFloatIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     ctx.state.tick += 1;
     let tick = ctx.state.tick;
     let correlation = ctx.state.correlation().as_str().to_owned();
     let Some(origin) = intent.origin.clone() else {
+        if trailing && obs.is_some() {
+            return Prepared::Command {
+                command: WorldCommand::Operation(CoreCommand::ToggleFloat {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                    float_rect: None,
+                }),
+                ctx: Box::new(FinishCtx::Float {
+                    tick,
+                    correlation,
+                    edge: intent.edge,
+                    origin_token: String::new(),
+                    from: None,
+                    explicit: false,
+                    is_float: None,
+                }),
+            };
+        }
         ctx.state.snap_advance = None;
         return Prepared::Deferred(chord_settle(
             "float-toggle",
@@ -523,7 +623,12 @@ fn prepare_float(
         loc,
     } = target;
     let is_float = engine_is_float(state, &loc.output, &loc.workspace, &from);
-    let float_rect = if is_float {
+    // Merged cuts submit no explicit rect: core resolves the
+    // execution-time subject's own frame, which preceding commands in
+    // the cut may have changed from the stamped window.
+    let float_rect = if merged {
+        None
+    } else if is_float {
         let obs = obs.expect("resolved family implies observation");
         obs.observed
             .iter()
@@ -548,8 +653,9 @@ fn prepare_float(
             correlation,
             edge: intent.edge,
             origin_token: origin.token.clone(),
-            from,
-            is_float,
+            from: Some(from),
+            explicit: !merged,
+            is_float: if trailing { None } else { Some(is_float) },
         }),
     }
 }
@@ -559,6 +665,7 @@ fn prepare_orientation(
     intent: &crate::snapkey::QueuedOrientationIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     ctx.state.tick += 1;
     let tick = ctx.state.tick;
@@ -573,6 +680,21 @@ fn prepare_orientation(
         )
     };
     let Some(origin) = intent.origin.clone() else {
+        if trailing && obs.is_some() {
+            return Prepared::Command {
+                command: WorldCommand::Operation(CoreCommand::ToggleOrientation {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                }),
+                ctx: Box::new(FinishCtx::Orientation {
+                    tick,
+                    correlation,
+                    edge: intent.edge,
+                    origin_token: String::new(),
+                    from: None,
+                    explicit: false,
+                }),
+            };
+        }
         ctx.state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -595,34 +717,42 @@ fn prepare_orientation(
         loc,
     } = target;
     let obs = obs.expect("resolved family implies observation");
-    let refused = |outcome: &'static str| {
-        let mut line = settle(outcome);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        line["window"] = serde_json::Value::from(from.clone());
-        Prepared::Deferred(line)
-    };
-    if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
-        state.snap_advance = None;
-        return refused("workspace-floating");
-    }
-    if state.sticky_of(&member_key) {
-        return refused("orientation-refused-sticky");
-    }
-    if engine_is_float(state, &loc.output, &loc.workspace, &from) {
-        return refused("orientation-refused-floating");
-    }
-    if let Some(refusal) = orientation_overlay_refusal(&obs.observed, &obs.retained, &member_key) {
-        return refused(refusal);
-    }
-    if !state.member_tokens.values().any(|token| token == &from) {
-        let mut line = settle("unmanaged");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        return Prepared::Deferred(line);
-    }
-    if !ctx.areas.iter().any(|a| a.device == loc.output) {
-        let mut line = settle("unknown-output");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        return Prepared::Deferred(line);
+    // Trailing merged entries skip the stamped window's mutable policy
+    // (workspace mode, sticky, floating, overlays): preceding commands
+    // in the cut may have changed exactly that state, and core enforces
+    // the same rules on the execution-time subject.
+    if !trailing {
+        let refused = |outcome: &'static str| {
+            let mut line = settle(outcome);
+            line["origin"] = serde_json::Value::from(origin.token.clone());
+            line["window"] = serde_json::Value::from(from.clone());
+            Prepared::Deferred(line)
+        };
+        if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
+            state.snap_advance = None;
+            return refused("workspace-floating");
+        }
+        if state.sticky_of(&member_key) {
+            return refused("orientation-refused-sticky");
+        }
+        if engine_is_float(state, &loc.output, &loc.workspace, &from) {
+            return refused("orientation-refused-floating");
+        }
+        if let Some(refusal) =
+            orientation_overlay_refusal(&obs.observed, &obs.retained, &member_key)
+        {
+            return refused(refusal);
+        }
+        if !state.member_tokens.values().any(|token| token == &from) {
+            let mut line = settle("unmanaged");
+            line["origin"] = serde_json::Value::from(origin.token.clone());
+            return Prepared::Deferred(line);
+        }
+        if !ctx.areas.iter().any(|a| a.device == loc.output) {
+            let mut line = settle("unknown-output");
+            line["origin"] = serde_json::Value::from(origin.token.clone());
+            return Prepared::Deferred(line);
+        }
     }
     Prepared::Command {
         command: WorldCommand::Operation(CoreCommand::ToggleOrientation {
@@ -633,7 +763,8 @@ fn prepare_orientation(
             correlation,
             edge: intent.edge,
             origin_token: origin.token.clone(),
-            from,
+            from: Some(from),
+            explicit: !merged,
         }),
     }
 }
@@ -643,12 +774,28 @@ fn prepare_sticky(
     intent: &crate::snapkey::QueuedStickyIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let state = &mut *ctx.state;
     state.tick += 1;
     let tick = state.tick;
     let correlation = state.correlation().as_str().to_owned();
     let Some(origin) = intent.origin.clone() else {
+        if trailing && obs.is_some() {
+            return Prepared::Command {
+                command: WorldCommand::ToggleSticky {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                },
+                ctx: Box::new(FinishCtx::Sticky {
+                    tick,
+                    correlation,
+                    edge: intent.edge,
+                    origin_token: String::new(),
+                    from: None,
+                    explicit: false,
+                }),
+            };
+        }
         state.snap_advance = None;
         return Prepared::Deferred(chord_settle(
             "sticky-toggle",
@@ -680,7 +827,8 @@ fn prepare_sticky(
             correlation,
             edge: intent.edge,
             origin_token: origin.token.clone(),
-            from,
+            from: Some(from),
+            explicit: !merged,
         }),
     }
 }
@@ -690,6 +838,7 @@ fn prepare_resize(
     intent: &crate::snapkey::QueuedResizeIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     ctx.state.tick += 1;
     let tick = ctx.state.tick;
@@ -704,7 +853,33 @@ fn prepare_resize(
     if !ctx.state.keyboard.takeover {
         return Prepared::Deferred(settle("resize-refused-disabled"));
     }
+    let resize_mode = match intent.mode {
+        crate::snapkey::ResizeMode::Inwards => tiler_core::directional::ResizeSelector::Inwards,
+        crate::snapkey::ResizeMode::Outwards => tiler_core::directional::ResizeSelector::Outwards,
+    };
     let Some(origin) = intent.origin.clone() else {
+        if trailing && obs.is_some() {
+            ctx.state.resize_repeat = None;
+            return Prepared::Command {
+                command: WorldCommand::Operation(CoreCommand::Resize {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                    direction: intent.direction,
+                    mode: resize_mode,
+                    press_index: 0,
+                }),
+                ctx: Box::new(FinishCtx::Resize {
+                    tick,
+                    correlation,
+                    edge: intent.edge,
+                    direction: intent.direction,
+                    mode: intent.mode,
+                    origin_token: String::new(),
+                    from: None,
+                    explicit: false,
+                    press_index: 0,
+                }),
+            };
+        }
         ctx.state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -720,62 +895,69 @@ fn prepare_resize(
         loc,
     } = target;
     let obs = obs.expect("resolved family implies observation");
-    let refused = |outcome: &'static str| {
-        let mut line = settle(outcome);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        line["window"] = serde_json::Value::from(from.clone());
-        Prepared::Deferred(line)
-    };
-    if state.sticky_of(&member_key) {
-        return refused("resize-refused-sticky");
-    }
-    if engine_is_float(state, &loc.output, &loc.workspace, &from) {
-        return refused("resize-refused-floating");
-    }
-    if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
-        return refused("resize-refused-workspace-floating");
-    }
-    if let Some(row) = obs.retained.iter().find(|r| r.key == member_key)
-        && let Some(cause) = overlay_refusal_for(row)
-    {
-        return refused(if cause == "fullscreen" {
-            "resize-refused-fullscreen"
-        } else {
-            "resize-refused-maximize"
-        });
-    }
-    if !ctx.areas.iter().any(|a| a.device == loc.output) {
-        let mut line = settle("unknown-output");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        return Prepared::Deferred(line);
-    }
-    let busy = state
-        .world
-        .engine()
-        .retained_transfers()
-        .iter()
-        .any(|target| match &target.kind {
-            tiler_core::world_report::TransferKind::Window(window) => window.0 == from,
-            _ => false,
-        });
-    if busy {
-        return refused("resize-refused-busy");
-    }
-    if !state.member_tokens.values().any(|token| token == &from) {
-        let mut line = settle("unmanaged");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        return Prepared::Deferred(line);
-    }
-    let (press_index, repeat) = crate::tiling::resize_repeat_next(
-        state.resize_repeat.clone(),
-        &from,
-        direction_name(intent.direction),
-        intent.mode.as_str(),
-    );
-    state.resize_repeat = Some(repeat);
-    let resize_mode = match intent.mode {
-        crate::snapkey::ResizeMode::Inwards => tiler_core::directional::ResizeSelector::Inwards,
-        crate::snapkey::ResizeMode::Outwards => tiler_core::directional::ResizeSelector::Outwards,
+    // Trailing merged entries skip the stamped window's mutable policy
+    // (sticky/floating/workspace-floating/overlay/busy transfers) and
+    // never advance the resize repeat keyed on that window: preceding
+    // commands may have changed both the subject and its state, and
+    // core enforces the same rules at execution time.
+    let press_index = if trailing {
+        state.resize_repeat = None;
+        0
+    } else {
+        let refused = |outcome: &'static str| {
+            let mut line = settle(outcome);
+            line["origin"] = serde_json::Value::from(origin.token.clone());
+            line["window"] = serde_json::Value::from(from.clone());
+            Prepared::Deferred(line)
+        };
+        if state.sticky_of(&member_key) {
+            return refused("resize-refused-sticky");
+        }
+        if engine_is_float(state, &loc.output, &loc.workspace, &from) {
+            return refused("resize-refused-floating");
+        }
+        if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
+            return refused("resize-refused-workspace-floating");
+        }
+        if let Some(row) = obs.retained.iter().find(|r| r.key == member_key)
+            && let Some(cause) = overlay_refusal_for(row)
+        {
+            return refused(if cause == "fullscreen" {
+                "resize-refused-fullscreen"
+            } else {
+                "resize-refused-maximize"
+            });
+        }
+        if !ctx.areas.iter().any(|a| a.device == loc.output) {
+            let mut line = settle("unknown-output");
+            line["origin"] = serde_json::Value::from(origin.token.clone());
+            return Prepared::Deferred(line);
+        }
+        let busy = state
+            .world
+            .engine()
+            .retained_transfers()
+            .iter()
+            .any(|target| match &target.kind {
+                tiler_core::world_report::TransferKind::Window(window) => window.0 == from,
+                _ => false,
+            });
+        if busy {
+            return refused("resize-refused-busy");
+        }
+        if !state.member_tokens.values().any(|token| token == &from) {
+            let mut line = settle("unmanaged");
+            line["origin"] = serde_json::Value::from(origin.token.clone());
+            return Prepared::Deferred(line);
+        }
+        let (press_index, repeat) = crate::tiling::resize_repeat_next(
+            state.resize_repeat.clone(),
+            &from,
+            direction_name(intent.direction),
+            intent.mode.as_str(),
+        );
+        state.resize_repeat = Some(repeat);
+        press_index
     };
     Prepared::Command {
         command: WorldCommand::Operation(CoreCommand::Resize {
@@ -791,10 +973,49 @@ fn prepare_resize(
             direction: intent.direction,
             mode: intent.mode,
             origin_token: origin.token.clone(),
-            from,
+            from: Some(from),
+            explicit: !merged,
             press_index,
         }),
     }
+}
+
+/// Resolve a send's stamped origin to the exact guard identity an
+/// explicit subject must carry: owned continuation included, with the
+/// member key rechecked against the guard's full lifetime triple.
+/// `Err` settles the family's existing `unmanaged` refusal.
+fn resolve_send_token(
+    ctx: &mut CutCtx<'_>,
+    origin: &SnapOrigin,
+    obs: &CutObs,
+) -> Result<String, ()> {
+    let state = &mut *ctx.state;
+    let guard = match crate::snapkey::resolve_origin(
+        origin,
+        Some(obs.foreground_hwnd),
+        &obs.fresh,
+        state.snap_advance.as_ref(),
+    ) {
+        crate::snapkey::OriginVerdict::Dispatch { guard, .. } => guard,
+        crate::snapkey::OriginVerdict::Reject(_) => {
+            state.snap_advance = None;
+            return Err(());
+        }
+    };
+    let Some(member_key) = state
+        .member_tokens
+        .iter()
+        .find(|(_, token)| token.as_str() == guard.token.as_str())
+        .map(|(key, _)| key.clone())
+    else {
+        state.snap_advance = None;
+        return Err(());
+    };
+    if !crate::native_guards::member_matches(&member_key, guard.hwnd, guard.pid, &guard.creation) {
+        state.snap_advance = None;
+        return Err(());
+    }
+    Ok(guard.token)
 }
 
 fn prepare_workspace(
@@ -802,6 +1023,7 @@ fn prepare_workspace(
     intent: &crate::snapkey::QueuedWorkspaceIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let tick = ctx.state.tick;
     if ctx.areas.is_empty() {
@@ -836,12 +1058,41 @@ fn prepare_workspace(
             }
         }
         WorkspaceOp::Send => {
-            let foreground_hwnd = obs.map(|obs| obs.foreground_hwnd).unwrap_or(0);
-            let origin = intent.origin.clone();
-            match origin.filter(|o| o.hwnd == foreground_hwnd) {
-                Some(o) if !o.token.is_empty() => Prepared::Command {
+            let unmanaged = |state: &super::super::TileLoop| {
+                Prepared::Deferred(workspace_log(
+                    state,
+                    tick,
+                    intent.op.as_str(),
+                    intent.index,
+                    intent.edge.as_str(),
+                    "unmanaged",
+                ))
+            };
+            if trailing {
+                return match obs {
+                    Some(_) => Prepared::Command {
+                        command: WorldCommand::SendNumbered {
+                            window: tiler_core::directional::WindowSubject::CurrentFocus,
+                            source: tiler_core::world_report::SendSource::HomeThenAction,
+                            index: intent.index,
+                            follow: intent.follow,
+                        },
+                        ctx: Box::new(FinishCtx::SendNumbered {
+                            tick,
+                            index: intent.index,
+                            edge: intent.edge,
+                        }),
+                    },
+                    None => unmanaged(ctx.state),
+                };
+            }
+            let (Some(obs), Some(origin)) = (obs, intent.origin.clone()) else {
+                return unmanaged(ctx.state);
+            };
+            match resolve_send_token(ctx, &origin, obs) {
+                Ok(token) => Prepared::Command {
                     command: WorldCommand::SendNumbered {
-                        window: subject(merged, &o.token),
+                        window: subject(merged, &token),
                         source: tiler_core::world_report::SendSource::HomeThenAction,
                         index: intent.index,
                         follow: intent.follow,
@@ -852,14 +1103,7 @@ fn prepare_workspace(
                         edge: intent.edge,
                     }),
                 },
-                _ => Prepared::Deferred(workspace_log(
-                    ctx.state,
-                    tick,
-                    intent.op.as_str(),
-                    intent.index,
-                    intent.edge.as_str(),
-                    "unmanaged",
-                )),
+                Err(()) => unmanaged(ctx.state),
             }
         }
     }
@@ -869,7 +1113,6 @@ fn prepare_history(
     ctx: &mut CutCtx<'_>,
     intent: &crate::snapkey::QueuedWorkspaceHistoryIntent,
     _obs: Option<&CutObs>,
-    _merged: bool,
 ) -> Prepared {
     let tick = ctx.state.tick;
     if ctx.areas.is_empty() {
@@ -908,6 +1151,7 @@ fn prepare_send_relative(
     intent: &crate::snapkey::QueuedWorkspaceSendIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let tick = ctx.state.tick;
     let target = SendTarget::Relative(intent.delta);
@@ -921,12 +1165,41 @@ fn prepare_send_relative(
             "outcome": "unknown-output",
         }));
     }
-    let foreground_hwnd = obs.map(|obs| obs.foreground_hwnd).unwrap_or(0);
-    let origin = intent.origin.clone();
-    match origin.filter(|o| o.hwnd == foreground_hwnd) {
-        Some(o) if !o.token.is_empty() => Prepared::Command {
+    let unmanaged = |state: &super::super::TileLoop| {
+        Prepared::Deferred(workspace_log(
+            state,
+            tick,
+            target.log_op(),
+            target.log_index(),
+            intent.edge.as_str(),
+            "unmanaged",
+        ))
+    };
+    if trailing {
+        return match obs {
+            Some(_) => Prepared::Command {
+                command: WorldCommand::SendRelative {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                    source: tiler_core::world_report::SendSource::HomeThenAction,
+                    delta: intent.delta,
+                    follow: intent.follow,
+                },
+                ctx: Box::new(FinishCtx::SendRelative {
+                    tick,
+                    delta: intent.delta,
+                    edge: intent.edge,
+                }),
+            },
+            None => unmanaged(ctx.state),
+        };
+    }
+    let (Some(obs), Some(origin)) = (obs, intent.origin.clone()) else {
+        return unmanaged(ctx.state);
+    };
+    match resolve_send_token(ctx, &origin, obs) {
+        Ok(token) => Prepared::Command {
             command: WorldCommand::SendRelative {
-                window: subject(merged, &o.token),
+                window: subject(merged, &token),
                 source: tiler_core::world_report::SendSource::HomeThenAction,
                 delta: intent.delta,
                 follow: intent.follow,
@@ -937,14 +1210,7 @@ fn prepare_send_relative(
                 edge: intent.edge,
             }),
         },
-        _ => Prepared::Deferred(workspace_log(
-            ctx.state,
-            tick,
-            target.log_op(),
-            target.log_index(),
-            intent.edge.as_str(),
-            "unmanaged",
-        )),
+        Err(()) => unmanaged(ctx.state),
     }
 }
 
@@ -953,12 +1219,11 @@ fn prepare_send_directional(
     intent: &crate::snapkey::QueuedWorkspaceOutputIntent,
     obs: Option<&CutObs>,
     merged: bool,
+    trailing: bool,
 ) -> Prepared {
     let tick = ctx.state.tick;
-    let foreground_hwnd = obs.map(|obs| obs.foreground_hwnd).unwrap_or(0);
-    let origin = intent.origin.clone();
-    let Some(o) = origin.filter(|o| o.hwnd == foreground_hwnd && !o.token.is_empty()) else {
-        return Prepared::Deferred(serde_json::json!({
+    let unmanaged = || {
+        Prepared::Deferred(serde_json::json!({
             "event": "workspace-output",
             "tick": tick,
             "direction": direction_name(intent.direction),
@@ -966,21 +1231,46 @@ fn prepare_send_directional(
             "edge": intent.edge.as_str(),
             "disposition": "consumed",
             "outcome": "unmanaged",
-        }));
+        }))
     };
-    Prepared::Command {
-        command: WorldCommand::SendDirectional {
-            window: subject(merged, &o.token),
-            direction: intent.direction,
-            follow: intent.follow,
+    if trailing {
+        return match obs {
+            Some(_) => Prepared::Command {
+                command: WorldCommand::SendDirectional {
+                    window: tiler_core::directional::WindowSubject::CurrentFocus,
+                    direction: intent.direction,
+                    follow: intent.follow,
+                },
+                ctx: Box::new(FinishCtx::SendDirectional {
+                    tick,
+                    direction: intent.direction,
+                    edge: intent.edge,
+                    follow: intent.follow,
+                    origin_token: intent.origin.as_ref().map(|o| o.token.clone()),
+                }),
+            },
+            None => unmanaged(),
+        };
+    }
+    let (Some(obs), Some(origin)) = (obs, intent.origin.clone()) else {
+        return unmanaged();
+    };
+    match resolve_send_token(ctx, &origin, obs) {
+        Ok(token) => Prepared::Command {
+            command: WorldCommand::SendDirectional {
+                window: subject(merged, &token),
+                direction: intent.direction,
+                follow: intent.follow,
+            },
+            ctx: Box::new(FinishCtx::SendDirectional {
+                tick,
+                direction: intent.direction,
+                edge: intent.edge,
+                follow: intent.follow,
+                origin_token: Some(origin.token.clone()),
+            }),
         },
-        ctx: Box::new(FinishCtx::SendDirectional {
-            tick,
-            direction: intent.direction,
-            edge: intent.edge,
-            follow: intent.follow,
-            origin_token: o.token.clone(),
-        }),
+        Err(()) => unmanaged(),
     }
 }
 

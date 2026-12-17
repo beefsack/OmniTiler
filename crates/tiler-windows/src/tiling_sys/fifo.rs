@@ -89,6 +89,13 @@ enum FinishCtx {
         from: Option<String>,
         continued: bool,
         member_key: Option<crate::native_guards::WindowKey>,
+        /// Singleton/drained cut: the command named its window explicitly,
+        /// so `from` is the execution-time subject and may settle a move
+        /// when no correlated result names the mover.
+        explicit: bool,
+        /// An earlier command in this cut already prepared: `from` is the
+        /// pre-cut stamped window, not necessarily the execution subject.
+        trailing: bool,
     },
     NoFocus {
         tick: u64,
@@ -101,36 +108,41 @@ enum FinishCtx {
         correlation: String,
         edge: crate::snapkey::SnapEdge,
         origin_token: String,
-        from: String,
+        from: Option<String>,
+        explicit: bool,
     },
     Fullscreen {
         tick: u64,
         correlation: String,
         edge: crate::snapkey::SnapEdge,
         origin_token: String,
-        from: String,
+        from: Option<String>,
+        explicit: bool,
     },
     Float {
         tick: u64,
         correlation: String,
         edge: crate::snapkey::SnapEdge,
         origin_token: String,
-        from: String,
-        is_float: bool,
+        from: Option<String>,
+        explicit: bool,
+        is_float: Option<bool>,
     },
     Orientation {
         tick: u64,
         correlation: String,
         edge: crate::snapkey::SnapEdge,
         origin_token: String,
-        from: String,
+        from: Option<String>,
+        explicit: bool,
     },
     Sticky {
         tick: u64,
         correlation: String,
         edge: crate::snapkey::SnapEdge,
         origin_token: String,
-        from: String,
+        from: Option<String>,
+        explicit: bool,
     },
     Resize {
         tick: u64,
@@ -139,7 +151,8 @@ enum FinishCtx {
         direction: Direction,
         mode: crate::snapkey::ResizeMode,
         origin_token: String,
-        from: String,
+        from: Option<String>,
+        explicit: bool,
         press_index: u32,
     },
     Select {
@@ -164,7 +177,7 @@ enum FinishCtx {
         direction: Direction,
         edge: crate::snapkey::SnapEdge,
         follow: bool,
-        origin_token: String,
+        origin_token: Option<String>,
     },
     History {
         tick: u64,
@@ -747,8 +760,13 @@ fn run_cut(
         fulls,
         areas,
     };
-    // Prepare every entry against the shared observation.
+    // Prepare every entry against the shared observation. `trailing`
+    // marks entries after an earlier prepared command in this cut: their
+    // execution-time subject is whatever the preceding commands leave
+    // focused, so pre-cut mutable policy and a missing stamped origin
+    // must not veto them (the cut head was already verified above).
     let mut items: Vec<Prepared> = Vec::new();
+    let mut seen_command = false;
     for entry in &entries {
         if !dispatchable(entry) {
             match trace_line(ctx.state, entry) {
@@ -757,7 +775,11 @@ fn run_cut(
             }
             continue;
         }
-        items.push(prepare_entry(&mut ctx, entry, obs.as_ref(), merged));
+        let prepared = prepare_entry(&mut ctx, entry, obs.as_ref(), merged, seen_command);
+        if matches!(prepared, Prepared::Command { .. }) {
+            seen_command = true;
+        }
+        items.push(prepared);
     }
     // Indices of command items, for final-entry and later-select logic.
     let command_positions: Vec<usize> = items
@@ -784,6 +806,10 @@ fn run_cut(
         })
         .collect();
     let cursor = super::observation::sample_cursor();
+    // Cut sequences allocate contiguously from the owner's next command
+    // sequence at dispatch (checked up front in the sequencer), so slot
+    // `i` carries sequence `base + i` whenever an outcome exists.
+    let seq_base = ctx.state.world.next_command_seq();
     let outcomes = match obs.as_ref() {
         Some(obs) => super::world_tick::run_world_command_batched(
             ctx.state,
@@ -836,6 +862,7 @@ fn run_cut(
             } => {
                 let slot = outcome_slots.get(command_index);
                 let outcome = slot.as_ref().and_then(|slot| slot.as_ref());
+                let cmd_seq = seq_base + command_index as u64;
                 command_index += 1;
                 let is_final = command_positions.last() == Some(&position);
                 finish_entry(
@@ -843,6 +870,7 @@ fn run_cut(
                     obs.as_ref(),
                     *finish_ctx,
                     outcome,
+                    Some(cmd_seq),
                     is_final,
                     later_select[position],
                     later_history[position],

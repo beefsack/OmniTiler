@@ -1036,12 +1036,11 @@ pub(super) fn run_tile_loop(
                     );
                 }
             }
-            // Any drained foreground edge (including omitted detail)
-            // forces singleton cuts this turn: presses never merge
-            // across a focus change drained in the same turn.
-            let foreground_drained = !drain.foreground.is_empty()
-                || !drain.foreground_detail.is_empty()
-                || drain.foreground_omitted != 0;
+            // Any drained foreground edge (including a null-foreground
+            // transition counted only in `kind_foreground`) forces
+            // singleton cuts this turn: presses never merge across a
+            // focus change drained in the same turn.
+            let foreground_drained = super::run_loop_wait::foreground_drained(&drain);
             state.world.push_foreground_drain(
                 drain.foreground,
                 drain.foreground_detail,

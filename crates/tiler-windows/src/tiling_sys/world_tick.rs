@@ -115,6 +115,85 @@ pub(super) fn total_apply_count() -> u64 {
     command_apply_count() + observation_apply_count()
 }
 
+// Test-only scripted owned-fullscreen metadata by HWND. Synthetic HWNDs
+// cannot carry real Win32 window properties, so offline fixtures inject
+// the exact metadata the production marker read would return for the
+// lifetime; production always reads the live marker.
+#[cfg(test)]
+thread_local! {
+    static INJECTED_FULLSCREEN_META: std::cell::RefCell<
+        std::collections::BTreeMap<u64, FullscreenMeta>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Inject scripted owned-fullscreen metadata for one synthetic HWND
+/// (test-only). Pair with [`clear_injected_fullscreen_meta`].
+#[cfg(test)]
+pub(super) fn inject_fullscreen_meta(hwnd: u64, meta: FullscreenMeta) {
+    INJECTED_FULLSCREEN_META.with(|map| {
+        map.borrow_mut().insert(hwnd, meta);
+    });
+}
+
+/// Drop scripted owned-fullscreen metadata for one HWND (test-only).
+#[cfg(test)]
+pub(super) fn clear_injected_fullscreen_meta(hwnd: u64) {
+    INJECTED_FULLSCREEN_META.with(|map| {
+        map.borrow_mut().remove(&hwnd);
+    });
+}
+
+/// Canonical owned-fullscreen marker read for one tick input. Tests may
+/// inject scripted metadata (synthetic HWNDs cannot carry real Win32
+/// properties); production always reads the live marker.
+pub(super) fn read_tick_fullscreen_meta(hwnd: u64) -> Option<FullscreenMeta> {
+    #[cfg(test)]
+    if let Some(meta) = INJECTED_FULLSCREEN_META.with(|map| map.borrow().get(&hwnd).copied()) {
+        return Some(meta);
+    }
+    super::read_fullscreen_meta(hwnd)
+}
+
+// Test-only copy of the facts and intent records `run_observation_tick`
+// last dispatched to the core. The reply carries desires only, so the
+// request-side lanes (fullscreen ownership, restart intent) are
+// observable offline only here; production never reads it.
+#[cfg(test)]
+thread_local! {
+    static LAST_DISPATCHED_CAPTURE: std::cell::RefCell<
+        Option<(
+            Vec<tiler_core::world_report::WindowFact>,
+            Vec<tiler_core::world_report::IntentRecord>,
+        )>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Stash one dispatched observation's request-side facts (test-only).
+#[cfg(test)]
+fn note_dispatched_capture(report: &tiler_core::world_report::WorldReportV4) {
+    LAST_DISPATCHED_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = Some((report.windows.clone(), report.intent_records.clone()));
+    });
+}
+
+/// Read the last dispatched observation capture (test-only).
+#[cfg(test)]
+#[must_use]
+pub(super) fn last_dispatched_capture() -> Option<(
+    Vec<tiler_core::world_report::WindowFact>,
+    Vec<tiler_core::world_report::IntentRecord>,
+)> {
+    LAST_DISPATCHED_CAPTURE.with(|slot| slot.borrow().clone())
+}
+
+/// Clear the last dispatched observation capture (test-only).
+#[cfg(test)]
+pub(super) fn clear_last_dispatched_capture() {
+    LAST_DISPATCHED_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 impl TileLoop {
     /// Clear the stashed terminal override on genuine incorporation proof:
     /// a freshly accepted reply carrying a gesture terminal whose id
@@ -222,7 +301,7 @@ pub(super) fn run_observation_tick(
     // unknown/app-owned fullscreen, never an inferred desire.
     let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = member_tokens
         .keys()
-        .filter_map(|key| super::read_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta)))
+        .filter_map(|key| read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta)))
         .collect();
     // Invalidate synchronously on every tick input (dirty-until-ack).
     world.invalidate();
@@ -270,7 +349,11 @@ pub(super) fn run_observation_tick(
         foreground_hwnd,
         tick_ms,
     ) {
-        Ok(report) => report,
+        Ok(report) => {
+            #[cfg(test)]
+            note_dispatched_capture(&report);
+            report
+        }
         // The observation never dispatched (busy flight, catch-up owed to
         // a command, or exhausted counters): nothing ran, so no cached
         // reply may stand in as this tick's outcome.

@@ -14,7 +14,7 @@ use super::world_tick::{
 };
 use super::{
     MonitorArea, clear_pending_seams, inject_pending_elevated, inject_pending_foreground,
-    inject_pending_observe, inject_pending_suspend,
+    inject_pending_observe, inject_pending_suspend, inject_pending_tag,
 };
 use crate::snapkey::{
     PressStamp, QueuedSnapEvent, QueuedWorkspaceHistoryIntent, QueuedWorkspaceIntent, SnapEdge,
@@ -157,7 +157,7 @@ fn select(index: u8) -> QueuedWorkspaceIntent {
     }
 }
 
-fn send_unmanaged(index: u8) -> QueuedWorkspaceIntent {
+fn send_no_origin(index: u8) -> QueuedWorkspaceIntent {
     QueuedWorkspaceIntent {
         op: WorkspaceOp::Send,
         index,
@@ -540,10 +540,12 @@ fn repeated_same_view_burst_orders_all_applies_latest_only() {
 }
 
 #[test]
-fn burst_selects_order_and_unmanaged_send_settles_without_dispatch() {
-    // One FIFO cut: both selects order, the (here unmanaged,
-    // undispatched) send settles from its own prepare, and the cut runs
-    // exactly one native apply of its final reply.
+fn burst_selects_order_and_trailing_send_current_focus_refuses() {
+    // One FIFO cut: both selects order, then the trailing origin-None
+    // send dispatches as a CurrentFocus send against the execution
+    // subject (ws2, which has no focused window here) and core
+    // refuses it truthfully; the cut runs exactly one native apply of
+    // its final reply.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("barrier");
@@ -563,6 +565,7 @@ fn burst_selects_order_and_unmanaged_send_settles_without_dispatch() {
         Some((100, 100)),
     );
     assert!(seeded.is_some(), "seed observation must converge");
+    state.log_path = crate::owner_log::OwnerLog::proof_at(&dir.join("owner.log"));
     reset_all_apply_counts();
     let cmd_before = state.world.next_command_seq();
     clean_batch_with(observed.clone());
@@ -573,14 +576,14 @@ fn burst_selects_order_and_unmanaged_send_settles_without_dispatch() {
         &dir,
         &fulls(),
         &areas,
-        vec![select(1), select(2), send_unmanaged(1)],
+        vec![select(1), select(2), send_no_origin(1)],
         None,
     );
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        2,
-        "both selects order; the unmanaged send dispatches nothing"
+        3,
+        "both selects and the trailing CurrentFocus send order in the cut"
     );
     assert_eq!(
         command_apply_count(),
@@ -592,6 +595,53 @@ fn burst_selects_order_and_unmanaged_send_settles_without_dispatch() {
         0,
         "barrier burst must hide no catch-up applies"
     );
+    state.log_path.shutdown();
+    let text = std::fs::read_to_string(dir.join("owner.log")).expect("owner log");
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let send_line = lines
+        .iter()
+        .rev()
+        .find(|value| value["event"] == "workspace" && value["op"] == "send")
+        .expect("trailing send settle line");
+    assert_eq!(
+        send_line["outcome"],
+        serde_json::json!("rejected"),
+        "CurrentFocus send on empty ws2 is core-refused, not applied: {lines:?}"
+    );
+    assert_eq!(
+        send_line["cause"],
+        serde_json::json!("focus-unknown"),
+        "typed refusal cause for the missing CurrentFocus subject: {lines:?}"
+    );
+    let reply = state
+        .world
+        .last_reply()
+        .cloned()
+        .expect("latest reply must be retained");
+    let wire = state.output_token("DEV1");
+    let reply_view = reply
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == wire)
+        .and_then(|row| row.logical_view.clone())
+        .expect("latest reply names the DEV1 view");
+    assert_eq!(
+        reply_view.as_str(),
+        "ws-2",
+        "final logical view is the last select"
+    );
+    for token in ["win-a", "win-b"] {
+        let home = reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == token)
+            .map(|row| row.workspace.as_str())
+            .unwrap_or_else(|| panic!("{token} row retained: {lines:?}"));
+        assert_eq!(home, "ws-1", "refused send moves nothing: {lines:?}");
+    }
 }
 
 #[test]
@@ -713,9 +763,10 @@ fn pending_select_flushes_to_core_when_elevated() {
 fn forced_catchup_cut_drops_once_then_later_cut_applies() {
     // Armed observation-only fence: the whole burst is one FIFO cut, so
     // the fence refuses it at dispatch and the cut drops once - no
-    // sequence allocated, no native apply, no re-preparation. The
-    // refusal path services the owed observation; a later cut then
-    // orders and applies normally.
+    // sequence allocated, no command apply, no re-preparation, and no
+    // replay. The refusal path renders and applies the owed catch-up
+    // observation natively exactly once; a later cut then orders and
+    // applies normally.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("forced-catchup");
@@ -759,6 +810,11 @@ fn forced_catchup_cut_drops_once_then_later_cut_applies() {
         0,
         "dropped cut must not apply natively"
     );
+    assert_eq!(
+        observation_apply_count(),
+        1,
+        "refusal services the owed catch-up observation natively exactly once (the dropped cut itself never applies or replays)"
+    );
     clean_batch_with(observed.clone());
     fifo_workspace_tick(
         &mut state,
@@ -794,6 +850,130 @@ fn forced_catchup_cut_drops_once_then_later_cut_applies() {
         "ws-2",
         "retained reply must be the later cut's select (index 2)"
     );
+}
+
+#[test]
+fn fenced_catchup_first_admission_carries_fullscreen_and_intent() {
+    // First admission through the fenced FIFO cut: a fullscreen member
+    // the core has never seen rides the synchronous observation-only
+    // catch-up dispatched by `run_observation_tick` with canonical
+    // fullscreen ownership and its restart intent record, while the
+    // fenced cut itself drops without allocating a command sequence,
+    // applying natively as a command, or replaying.
+    let mut state = test_state();
+    state.keyboard.takeover = true;
+    let (dir, store) = test_ledger("fenced-catchup-first-admission");
+    let areas = vec![area()];
+    let observed = seed_two_windows(&mut state);
+    clean_batch_with(observed.clone());
+    let seeded = super::world_tick::run_observation_tick(
+        &mut state,
+        &fake_me(),
+        &store,
+        &dir,
+        &observed,
+        &[],
+        &areas,
+        0,
+        &fulls(),
+        Some((100, 100)),
+    );
+    assert!(seeded.is_some(), "seed observation must converge");
+    // The core has never seen win-c: no fact rides the seed capture.
+    let (seed_facts, _) =
+        super::world_tick::last_dispatched_capture().expect("seed capture retained");
+    assert!(
+        seed_facts.iter().all(|fact| fact.window.0 != "win-c"),
+        "win-c must be unadmitted before the fenced cut"
+    );
+    // Bind win-c adapter-side only (synthetic HWND 103): scripted owned
+    // fullscreen metadata and seeded tile intent ride the next capture
+    // exactly as the live marker and packed slot would.
+    seed_member(&mut state, 103, "win-c", 203, "proc-c");
+    // Script win-c's live lifetime tag so the FIFO segment's assignment
+    // preamble keeps the seeded membership (a synthetic HWND cannot
+    // carry the real tag property); cleared with the pending seams.
+    inject_pending_tag(103, Some("tag-win-c".to_owned()));
+    super::world_tick::inject_fullscreen_meta(
+        103,
+        super::FullscreenMeta {
+            changed: 0,
+            was_maximized: false,
+            frame: None,
+        },
+    );
+    let key_c = crate::native_guards::WindowKey {
+        hwnd: 103,
+        pid: 203,
+        creation: "proc-c".to_owned(),
+    };
+    state.intent_snapshot.insert(
+        key_c,
+        crate::tiling_sys::world_diff::IntentStorage {
+            sticky_prior: None,
+            float: Some(false),
+        },
+    );
+    let mut observed_c = observed_window(103, "win-c", 203, "proc-c");
+    observed_c.facts.captionless_fullscreen = true;
+    let observed_with_c = vec![observed[0].clone(), observed[1].clone(), observed_c];
+    reset_all_apply_counts();
+    super::world_tick::clear_last_dispatched_capture();
+    let cmd_before = state.world.next_command_seq();
+    state.world.arm_catchup_for_test();
+    clean_batch_with(observed_with_c);
+    fifo_workspace_tick(
+        &mut state,
+        &fake_me(),
+        &store,
+        &dir,
+        &fulls(),
+        &areas,
+        vec![select(2)],
+        None,
+    );
+    clear_pending_seams();
+    super::world_tick::clear_injected_fullscreen_meta(103);
+    assert_eq!(
+        state.world.next_command_seq() - cmd_before,
+        0,
+        "fenced cut must drop without allocating any command (no replay)"
+    );
+    assert_eq!(
+        command_apply_count(),
+        0,
+        "dropped cut must not apply natively as a command"
+    );
+    assert_eq!(
+        observation_apply_count(),
+        1,
+        "owed catch-up observation applies natively exactly once"
+    );
+    let (facts_rows, intent_records) =
+        super::world_tick::last_dispatched_capture().expect("catch-up capture retained");
+    let fact = facts_rows
+        .iter()
+        .find(|fact| fact.window.0 == "win-c")
+        .expect("first-admission fact rides the catch-up capture");
+    assert_eq!(
+        fact.fullscreen_owner,
+        Some(tiler_core::world_report::FullscreenOwner::Tiler),
+        "owned fullscreen metadata rides the catch-up capture"
+    );
+    assert_eq!(fact.fullscreen_exitable, Some(true));
+    let intent = intent_records
+        .iter()
+        .find(|record| record.win.0 == "win-c")
+        .expect("intent record rides the catch-up capture");
+    let decoded =
+        tiler_core::intent_data::decode_intent_data(&intent.data).expect("intent record decodes");
+    assert_eq!(
+        decoded.float,
+        Some(false),
+        "tile marker becomes the canonical intent record: {}",
+        intent.data
+    );
+    assert_eq!(decoded.sticky_prior, None);
 }
 
 #[test]
@@ -1221,6 +1401,11 @@ fn history_forced_catchup_cut_drops_once_then_later_cut_applies() {
         command_apply_count(),
         0,
         "dropped history cut must not apply natively"
+    );
+    assert_eq!(
+        observation_apply_count(),
+        1,
+        "refusal services the owed catch-up observation natively exactly once (the dropped cut itself never applies or replays)"
     );
     clean_batch_with(observed.clone());
     fifo_history_tick(

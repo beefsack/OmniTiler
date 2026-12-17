@@ -737,6 +737,19 @@ pub(super) fn drain_hook_edges(
     }
 }
 
+/// Whether any drained foreground edge this pass forces singleton cuts:
+/// presses never merge across a focus change drained in the same turn.
+/// The kind count covers a transition to null foreground (HWND 0), which
+/// increments `kind_foreground` but carries no foreground row, detail
+/// row, or omission.
+#[must_use]
+pub(super) fn foreground_drained(drain: &EdgeDrain) -> bool {
+    drain.kind_foreground != 0
+        || !drain.foreground.is_empty()
+        || !drain.foreground_detail.is_empty()
+        || drain.foreground_omitted != 0
+}
+
 /// Whether to omit one trace-only wake-attribution detail row as filtered
 /// empty-message detail: unstaged message-only wait with no retained
 /// effective hook evidence. The raw own-overlay-only batch count is
@@ -942,6 +955,81 @@ mod edge_kind_tests {
         assert_eq!(drain.kind_unknown, 0);
         // Only foreground HWNDs arm the in-flight join.
         assert_eq!(drain.foreground, vec![11u64]);
+    }
+
+    /// Null-foreground transition: a foreground edge naming HWND 0
+    /// increments the kind count but carries no foreground row, detail
+    /// row, or omission, yet still forces singleton cuts so non-null
+    /// raw stamps split instead of merging across the drain.
+    #[test]
+    fn null_foreground_drain_splits_same_stamp_entries() {
+        use super::super::observe::{DeliverySnapshot, HookEvent, WakeEdge, hook_queue};
+        use super::drain_hook_edges;
+        use super::foreground_drained;
+        let mut state = super::super::rmax03_adapter_tests::test_state();
+        state.trace = false;
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.clear();
+        }
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.push(HookEvent::Wake(WakeEdge::test_with_event(
+                0,
+                EVENT_SYSTEM_FOREGROUND,
+                DeliverySnapshot::Unknown,
+            )));
+        }
+        let me = crate::model::ProcessIdentity {
+            pid: 9999,
+            process_creation: "test-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        };
+        let log = state.log_path.clone();
+        let drain = drain_hook_edges(&mut state, &me, &log);
+        assert_eq!(drain.kind_foreground, 1);
+        assert!(drain.foreground.is_empty());
+        assert!(drain.foreground_detail.is_empty());
+        assert_eq!(drain.foreground_omitted, 0);
+        assert!(foreground_drained(&drain));
+        let entry = |index: u8| {
+            crate::snapkey::QueuedSnapEvent::Workspace(crate::snapkey::QueuedWorkspaceIntent {
+                op: crate::snapkey::WorkspaceOp::Select,
+                index,
+                follow: false,
+                edge: crate::snapkey::SnapEdge::Down,
+                origin: None,
+                consumed: true,
+                announce: true,
+                stamp: crate::snapkey::PressStamp {
+                    hwnd: 101,
+                    epoch: 0,
+                },
+                tick: std::time::Instant::now(),
+            })
+        };
+        let cuts = super::super::fifo::split_cuts(
+            vec![entry(1), entry(2)],
+            foreground_drained(&drain),
+            false,
+        );
+        assert_eq!(
+            cuts.len(),
+            2,
+            "null-foreground drain must split same-stamp entries"
+        );
+        assert!(cuts.iter().all(|cut| cut.len() == 1));
+        // Control: an empty drain merges the same entries into one cut.
+        let empty = drain_hook_edges(&mut state, &me, &log);
+        assert_eq!(empty.kind_foreground, 0);
+        assert!(!foreground_drained(&empty));
+        let cuts = super::super::fifo::split_cuts(
+            vec![entry(1), entry(2)],
+            foreground_drained(&empty),
+            false,
+        );
+        assert_eq!(cuts.len(), 1, "same stamps merge without a drained edge");
+        assert_eq!(cuts[0].len(), 2);
     }
 
     /// Cross-thread location promotion: a producer thread (the

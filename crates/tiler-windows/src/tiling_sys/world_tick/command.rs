@@ -124,7 +124,7 @@ pub(super) fn run_world_command_impl(
     let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = member_tokens
         .keys()
         .filter_map(|key| {
-            super::super::read_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta))
+            super::read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta))
         })
         .collect();
     world.invalidate();
@@ -177,8 +177,10 @@ pub(super) fn run_world_command_impl(
             Ok(report) => report,
             // Observation-only catch-up is pending or the owner is busy:
             // the command never dispatched (never queued, never replayed),
-            // so no cached reply may stand in as its outcome. The caller
-            // resubmits after the next observation tick runs the catch-up.
+            // so no cached reply may stand in as its outcome. The cut
+            // drops here: the caller never resubmits it, and the owed
+            // catch-up is serviced synchronously below on this turn's
+            // tick products when the fence is catch-up rather than busy.
             // Unconditional bounded refusal row (trace-independent) so a
             // live leg can tell dispatch fences from core refusals: the
             // existing `world-apply` diag only runs on accepted replies
@@ -598,9 +600,10 @@ pub(super) fn run_world_command_impl(
             Some(cut_outcomes(&reply))
         }
         // Stale command deliveries keep the existing cached-reply contract
-        // (callers resubmit after the next observation tick runs the
-        // owed catch-up); only the observation tick refuses to equate a
-        // cached reply with a fresh run. A fresh run still clears a
+        // for the outcome projection below: the cut settles against the
+        // retained reply and is never re-dispatched or replayed (callers
+        // do not resubmit it); only the observation tick refuses to equate
+        // a cached reply with a fresh run. A fresh run still clears a
         // matching stash even when the ack races stale.
         super::super::world_sequencer::AckOutcome::Stale(_) => {
             if delivery != "duplicate" {
@@ -636,9 +639,10 @@ fn first_outcome(
 /// Route one explicit [`WorldCommand`] through the single owner: dispatch
 /// with the command, deliver, apply, and acknowledge like the observation
 /// path. The command is never queued or replayed: while observation-only
-/// catch-up is pending the dispatch refuses and the caller resubmits after,
-/// and a core rejection drops the command. Either fence services the owed
-/// observation-only catch-up synchronously on this turn's tick products
+/// catch-up is pending the dispatch refuses and the cut drops (the caller
+/// never resubmits it), and a core rejection drops the command likewise.
+/// Either fence services the owed observation-only catch-up
+/// synchronously on this turn's tick products
 /// before returning, so the next command never strands behind an idle wait
 /// for an unrelated wake.
 // Ten inputs are the disjoint production command products; bundling would

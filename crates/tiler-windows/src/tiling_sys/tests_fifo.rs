@@ -495,10 +495,212 @@ fn send_intent(index: u8, origin: SnapOrigin, stamp: PressStamp) -> QueuedSnapEv
     })
 }
 
+fn float_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
+    QueuedSnapEvent::Float(crate::snapkey::QueuedFloatIntent {
+        edge: SnapEdge::Down,
+        origin,
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn orientation_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
+    QueuedSnapEvent::Orientation(crate::snapkey::QueuedOrientationIntent {
+        edge: SnapEdge::Down,
+        origin,
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn resize_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
+    QueuedSnapEvent::Resize(crate::snapkey::QueuedResizeIntent {
+        mode: crate::snapkey::ResizeMode::Outwards,
+        direction: tiler_core::directional::Direction::Right,
+        edge: SnapEdge::Down,
+        origin,
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn send_relative_intent(delta: i32, origin: SnapOrigin, stamp: PressStamp) -> QueuedSnapEvent {
+    QueuedSnapEvent::WorkspaceSend(crate::snapkey::QueuedWorkspaceSendIntent {
+        delta,
+        follow: false,
+        edge: SnapEdge::Down,
+        origin: Some(origin),
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn send_directional_intent(
+    direction: tiler_core::directional::Direction,
+    origin: SnapOrigin,
+    stamp: PressStamp,
+) -> QueuedSnapEvent {
+    QueuedSnapEvent::WorkspaceOutput(crate::snapkey::QueuedWorkspaceOutputIntent {
+        direction,
+        follow: false,
+        edge: SnapEdge::Down,
+        origin: Some(origin),
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn workspace_of(fx: &FifoFixture, token: &str) -> Option<String> {
+    fx.state
+        .world
+        .last_reply()
+        .and_then(|reply| reply.windows.iter().find(|row| row.lifetime.0 == token))
+        .map(|row| row.workspace.clone())
+}
+
+fn effective_of(fx: &FifoFixture, token: &str) -> Option<Rect> {
+    fx.state
+        .world
+        .last_reply()
+        .and_then(|reply| reply.windows.iter().find(|row| row.lifetime.0 == token))
+        .and_then(|row| row.effective_frame.or(row.allocation))
+}
+
+fn floating_of(fx: &FifoFixture, token: &str) -> bool {
+    fx.state.world.last_reply().is_some_and(|reply| {
+        reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime.0 == token && row.floating)
+    })
+}
+
+fn allocations_map(fx: &FifoFixture) -> std::collections::HashMap<String, Rect> {
+    fx.state
+        .world
+        .last_reply()
+        .expect("reply retained")
+        .windows
+        .iter()
+        .filter_map(|row| row.allocation.map(|alloc| (row.lifetime.0.clone(), alloc)))
+        .collect()
+}
+
+/// Float w-a through a production singleton float cut.
+fn seed_floating_a(fx: &mut FifoFixture) {
+    fifo_dispatch(fx, 101, vec![float_intent(Some(origin_a()), stamp(101, 0))]);
+    assert!(
+        floating_of(fx, "w-a"),
+        "seed must float w-a: {:?}",
+        fifo_log_lines(fx)
+    );
+}
+
+/// Float w-b through a production singleton float cut. Float-origin
+/// directional focus only ever targets floating candidates (core
+/// lattice), so B must float for a Focus Right from floating A to
+/// land on B.
+fn seed_floating_b(fx: &mut FifoFixture) {
+    fifo_dispatch(fx, 102, vec![float_intent(Some(origin_b()), stamp(102, 0))]);
+    assert!(
+        floating_of(fx, "w-b"),
+        "seed must float w-b: {:?}",
+        fifo_log_lines(fx)
+    );
+}
+
 /// Move w-b into workspace 2 through the production FIFO (singleton
 /// send), so ws2 has a remembered focused window to act on.
 fn seed_ws2_window(fx: &mut FifoFixture) {
     fifo_dispatch(fx, 102, vec![send_intent(2, origin_b(), stamp(102, 0))]);
+}
+/// Settle w-b's ws2 flight after [`seed_ws2_window`]: record the
+/// accepted arrival attempt through the same `note_member_attempt`
+/// API command apply uses (offline, no new seam), put w-b's observed
+/// rect at its sole-ws2 slot, and tick until raw proof settles it.
+fn seed_settled_ws2_b(fx: &mut FifoFixture) {
+    let retained = fx
+        .state
+        .world
+        .engine()
+        .retained_transfers()
+        .into_iter()
+        .find(|target| {
+            matches!(&target.kind, tiler_core::world_report::TransferKind::Window(w) if w.0 == "w-b")
+        })
+        .expect("seed send retains w-b's window flight");
+    fx.state
+        .world
+        .note_member_attempt(tiler_core::world_report::MemberAttempt {
+            operation_id: retained.operation_id.clone(),
+            window: match &retained.kind {
+                tiler_core::world_report::TransferKind::Window(window) => window.clone(),
+                _ => unreachable!("filtered above"),
+            },
+            target_output: retained.target_output.clone(),
+            target_workspace: retained.target_workspace.clone(),
+            disposition: tiler_core::world_report::MemberDisposition::Called(
+                tiler_core::world_report::FrameSetter::Accepted,
+            ),
+            pre: Some(tiler_core::world_report::WorkspaceRef::Logical {
+                output: retained.target_output.clone(),
+                workspace: tiler_core::directional::WorkspaceId("ws-1".to_owned()),
+            }),
+            post: Some(tiler_core::world_report::WorkspaceRef::Logical {
+                output: retained.target_output.clone(),
+                workspace: tiler_core::directional::WorkspaceId(retained.target_workspace.clone()),
+            }),
+            attempt_ms: 0,
+        });
+    for window in &mut fx.observed {
+        if window.token == "w-b" {
+            window.visible = Rect {
+                x: 8,
+                y: 8,
+                w: 1584,
+                h: 584,
+            };
+            window.outer = window.visible;
+            window.insets = crate::tiling::FrameInsets::measure(window.outer, window.visible);
+        }
+    }
+    for _ in 0..2 {
+        fifo_inject(&fx.observed, 101);
+        let settled = super::world_tick::run_observation_tick(
+            &mut fx.state,
+            &fx.me,
+            &fx.store,
+            &fx.dir,
+            &fx.observed,
+            &[],
+            &fx.areas,
+            0,
+            &fx.fulls,
+            None,
+        )
+        .expect("settle observation");
+        assert!(settled.ready, "settle observation converges");
+    }
+    assert_eq!(
+        workspace_of(fx, "w-b"),
+        Some("ws-2".to_owned()),
+        "B settled homed on ws2: {:?}",
+        fifo_log_lines(fx)
+    );
+    assert!(
+        fx.state.world.engine().retained_transfers().is_empty(),
+        "no retained flight in the settled precondition"
+    );
 }
 
 /// Tokens sorted by allocation x (allocation order left to right).
@@ -742,6 +944,32 @@ fn fifo_origin_repeat_left_left_reaches_b() {
             .any(|line| line["outcome"] == "foreground-changed"),
         "no foreground-changed settle: {lines:?}"
     );
+    // B4: the final move settles against its actual mover B (the
+    // sequence-correlated focus request names B), so the settle row's
+    // `window` is B while `origin` stays the stamped A. Arrival is
+    // honestly unproved offline (real FFI readback unavailable), hence
+    // move-unverified rather than a false move-applied/move-noop.
+    let move_line = lines
+        .iter()
+        .find(|line| {
+            line["event"] == serde_json::json!("snap") && line["op"] == serde_json::json!("move")
+        })
+        .expect("trailing move settle line");
+    assert_eq!(
+        move_line["outcome"],
+        serde_json::json!("move-unverified"),
+        "offline arrival stays unproved: {lines:?}"
+    );
+    assert_eq!(
+        move_line["window"],
+        serde_json::json!("w-b"),
+        "move settle keys on the actual mover B, not stamped A: {lines:?}"
+    );
+    assert_eq!(
+        move_line["origin"],
+        serde_json::json!("w-a"),
+        "origin stays the stamped chord origin A: {lines:?}"
+    );
     fifo_teardown(fx);
 }
 
@@ -909,9 +1137,12 @@ fn fifo_head_refusal_settles_each_family_with_own_tick() {
 fn fifo_select_then_maximize_same_cut_settles_transfer_refusal() {
     // Select ws2 admits first, so the same-stamp Maximize resolves
     // CurrentFocus against ws2's logical focus (w-b) - but the core
-    // refuses a toggle while the select's retained transfer targets
-    // that window (transfer-in-flight), so nothing maximizes yet and
-    // crucially the stamped w-a is not toggled either.
+    // refuses a toggle while w-b's earlier Window transfer (the
+    // unsettled seed send above: this fixture's observed snapshot
+    // still shows w-b at its ws1 frame, so its flight never proves)
+    // is retained, so nothing maximizes yet and crucially the stamped
+    // w-a is not toggled either. Select's own View transfer is not
+    // the refusal cause.
     let mut fx = fifo_seeded("select-maximize");
     seed_ws2_window(&mut fx);
     let before = fx.state.world.next_command_seq();
@@ -1067,5 +1298,747 @@ fn fifo_launch_splits_at_exact_position() {
         snap_positions[0] < launch_position && launch_position < snap_positions[1],
         "launch must settle between the two focus cuts: {lines:?}"
     );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_merged_float_uses_execution_subject_frame() {
+    // B1: floating A (rect R_A) -> Focus Right to B -> Float in one
+    // cut. The merged float must carry no explicit rect (core resolves
+    // the execution subject's own geometry) and finish must cache the
+    // executed window B, not stamped A. (Float-origin focus targets
+    // floating candidates only, so B is seeded floating; unfloating
+    // it at execution is the discriminating toggle.)
+    let mut fx = fifo_seeded("merged-float");
+    seed_floating_a(&mut fx);
+    seed_floating_b(&mut fx);
+    // Foreground back on A, as if focus returned to floating A.
+    fifo_inject(&fx.observed, 101);
+    let a_rect = fx.observed[0].visible;
+    assert_eq!(
+        fx.state.float_rects.get("w-a"),
+        Some(&a_rect),
+        "seed caches A's rect under A"
+    );
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            focus_dir(
+                SnapOp::Focus,
+                tiler_core::directional::Direction::Right,
+                Some(origin_a()),
+                s,
+            ),
+            float_intent(Some(origin_a()), s),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "focus and float allocated in one cut: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(super::world_tick::command_apply_count(), 1, "one apply");
+    assert!(
+        floating_of(&fx, "w-a"),
+        "A stays floating: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        !floating_of(&fx, "w-b"),
+        "execution subject B toggled (unfloated): {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    let float_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("float-toggle"))
+        .expect("float settle line");
+    assert_eq!(
+        float_line["window"],
+        serde_json::json!("w-b"),
+        "float settle keys on executed B, not stamped A: {lines:?}"
+    );
+    let b_frame = effective_of(&fx, "w-b").expect("B row frame after toggle");
+    assert_ne!(
+        b_frame, a_rect,
+        "B's frame is its own post-toggle slot, not R_A"
+    );
+    assert_eq!(
+        fx.state.float_rects.get("w-b"),
+        Some(&b_frame),
+        "finish caches the executed window B under B"
+    );
+    assert_eq!(
+        fx.state.float_rects.get("w-a"),
+        Some(&a_rect),
+        "A's cached rect is not overwritten by B's toggle"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_select_then_float_settled_ws2_uses_b_frame() {
+    // B1 float direction: A is intentionally floating (cached R_A),
+    // B is a settled tiled member of ws2 at its own distinct observed
+    // rect. [Select ws2, Float stamped A] in one cut must float the
+    // executed B at B's geometry, keyed on B. (The unfloat-direction
+    // merged-float test above cannot prove this: unfloating discards
+    // the rect, so a stale R_A payload would pass unnoticed.)
+    let mut fx = fifo_seeded("select-float-settled");
+    seed_ws2_window(&mut fx);
+    seed_settled_ws2_b(&mut fx);
+    seed_floating_a(&mut fx);
+    let a_rect = fx.observed[0].visible;
+    assert_eq!(
+        fx.state.float_rects.get("w-a"),
+        Some(&a_rect),
+        "seed caches A's rect under A"
+    );
+    let b_rect = fx
+        .observed
+        .iter()
+        .find(|window| window.token == "w-b")
+        .expect("w-b observed row")
+        .visible;
+    assert_ne!(
+        b_rect, a_rect,
+        "precondition: B's observed geometry is distinct from R_A"
+    );
+    assert!(floating_of(&fx, "w-a"), "A intentionally floating");
+    assert!(
+        !floating_of(&fx, "w-b"),
+        "B settled tiled precondition: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(workspace_of(&fx, "w-b"), Some("ws-2".to_owned()));
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![select_intent(2, s), float_intent(Some(origin_a()), s)],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and float both allocated in one cut: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(super::world_tick::command_apply_count(), 1, "one apply");
+    assert_eq!(fifo_view(&fx), Some("ws-2".to_owned()));
+    assert!(
+        floating_of(&fx, "w-b"),
+        "executed B floated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        floating_of(&fx, "w-a"),
+        "stamped A not toggled (already floating): {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    let float_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("float-toggle"))
+        .expect("float settle line");
+    assert_eq!(
+        float_line["window"],
+        serde_json::json!("w-b"),
+        "float result keys on executed B, not stamped A: {lines:?}"
+    );
+    assert_eq!(
+        float_line["outcome"],
+        serde_json::json!("float-applied"),
+        "tiled B floated (not an unfloat): {lines:?}"
+    );
+    let b_frame = effective_of(&fx, "w-b").expect("B row frame after float");
+    assert_eq!(
+        b_frame, b_rect,
+        "B floats at its own observed geometry, not R_A: {lines:?}"
+    );
+    assert_ne!(b_frame, a_rect, "B's frame is not R_A: {lines:?}");
+    assert_eq!(
+        fx.state.float_rects.get("w-b"),
+        Some(&b_frame),
+        "finish caches the executed window B under B"
+    );
+    assert_eq!(
+        fx.state.float_rects.get("w-a"),
+        Some(&a_rect),
+        "A's cached rect is not overwritten by B's float"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_unfloat_then_orientation_same_cut() {
+    // B2: [Float (unfloat A), ToggleOrientation] - the trailing
+    // orientation must not veto on A's pre-cut floating state.
+    let mut fx = fifo_seeded("unfloat-orientation");
+    seed_floating_a(&mut fx);
+    let before_allocs = allocations_map(&fx);
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            float_intent(Some(origin_a()), s),
+            orientation_intent(Some(origin_a()), s),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "unfloat and orientation both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        !floating_of(&fx, "w-a"),
+        "A unfloated back to tiled: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["outcome"] == "orientation-refused-floating"),
+        "no pre-cut floating veto: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line["event"] == serde_json::json!("orientation-toggle")
+                && line["outcome"] == serde_json::json!("orientation-applied")
+        }),
+        "orientation applied in the same cut: {lines:?}"
+    );
+    let after_allocs = allocations_map(&fx);
+    assert!(
+        before_allocs != after_allocs,
+        "orientation reflows allocations: {before_allocs:?} -> {after_allocs:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_origin_none_select_then_focus_right() {
+    // B2: the cut is stamped on a nonzero unmanaged foreground
+    // (origin None). After Select ws2 focuses its remembered window,
+    // the trailing origin-None Focus Right rides CurrentFocus instead
+    // of degrading to a NoFocus direction-only command (which never
+    // selects a current-workspace window).
+    let mut fx = fifo_seeded("origin-none-focus");
+    seed_ws2_window(&mut fx);
+    fifo_dispatch(
+        &mut fx,
+        103,
+        vec![send_intent(2, origin_c(), stamp(103, 0))],
+    );
+    assert_eq!(workspace_of(&fx, "w-c"), workspace_of(&fx, "w-b"));
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    let desktop = stamp(999, 0);
+    fifo_dispatch(
+        &mut fx,
+        999,
+        vec![
+            select_intent(2, desktop),
+            focus_dir(
+                SnapOp::Focus,
+                tiler_core::directional::Direction::Right,
+                None,
+                desktop,
+            ),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and focus both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(
+        super::world_tick::command_apply_count(),
+        1,
+        "one cut, one apply"
+    );
+    assert_eq!(fifo_view(&fx).as_deref(), Some("ws-2"));
+    assert_eq!(
+        fx.state
+            .world
+            .last_reply()
+            .expect("reply retained")
+            .focus_request
+            .as_ref()
+            .map(|request| request.target.0.clone()),
+        Some("w-c".to_owned()),
+        "trailing focus moves ws2 focus B->C via CurrentFocus: {:?}",
+        fifo_log_lines(&fx)
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_focus_from_floating_then_resize_refused_honest() {
+    // B2 refusal honesty: [Focus Right (float A -> float B), Resize]
+    // - the trailing resize is submitted (no pre-cut veto on A's
+    // floating state) but core refuses a floating subject, and the
+    // settle must say so from the typed per-entry result instead of
+    // claiming applied on slot presence. (Float-origin focus targets
+    // floating candidates only, so B is seeded floating.)
+    let mut fx = fifo_seeded("focus-floating-resize-refused");
+    seed_floating_a(&mut fx);
+    seed_floating_b(&mut fx);
+    fifo_inject(&fx.observed, 101);
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            focus_dir(
+                SnapOp::Focus,
+                tiler_core::directional::Direction::Right,
+                Some(origin_a()),
+                s,
+            ),
+            resize_intent(Some(origin_a()), s),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "focus and resize both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["outcome"] == "resize-refused-floating"),
+        "no pre-cut floating veto: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| {
+            line["event"] == serde_json::json!("resize")
+                && line["outcome"] == serde_json::json!("resize-applied")
+        }),
+        "a core refusal must not be reported applied: {lines:?}"
+    );
+    let resize_line = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("resize"))
+        .expect("resize settle line");
+    assert_eq!(
+        resize_line["outcome"],
+        serde_json::json!("resize-refused"),
+        "settle consults the typed Rejected result: {lines:?}"
+    );
+    // Core's layout refusal token ("not-tiled") has no typed
+    // CommandRejectKind parse arm, so the sequencer maps it to the
+    // closed fallback; the cause still comes from the typed result.
+    assert_eq!(
+        resize_line["cause"],
+        serde_json::json!("operation-refused"),
+        "narrow cause from the typed result: {lines:?}"
+    );
+    assert_eq!(
+        resize_line["press_index"],
+        serde_json::json!(0),
+        "trailing resize counts from press 0: {lines:?}"
+    );
+    assert!(
+        fx.state.resize_repeat.is_none(),
+        "no stale resize-repeat churn keyed on stamped A"
+    );
+    assert!(floating_of(&fx, "w-b"), "B still floating: core refused");
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_select_then_resize_applies_to_settled_ws2_window() {
+    // B2 success path: [Select ws2, Resize] against settled tiled
+    // ws2 windows reaches a tiled execution subject in one cut; the
+    // trailing resize must actually apply there (allocation changes),
+    // with its repeat cycle at press 0 and no stale churn. (The
+    // float-unfloat chain cannot reach this: core's converged resize
+    // context still reads the pre-batch floating row and refuses.)
+    let mut fx = fifo_seeded("select-resize-settled");
+    seed_ws2_window(&mut fx);
+    fifo_dispatch(
+        &mut fx,
+        103,
+        vec![send_intent(2, origin_c(), stamp(103, 0))],
+    );
+    // Settle both ws2 flights via recorded accepted attempts (same
+    // offline note as the settled-maximize test; no new seam).
+    for retained in fx.state.world.engine().retained_transfers() {
+        let tiler_core::world_report::TransferKind::Window(window) = &retained.kind else {
+            continue;
+        };
+        fx.state
+            .world
+            .note_member_attempt(tiler_core::world_report::MemberAttempt {
+                operation_id: retained.operation_id.clone(),
+                window: window.clone(),
+                target_output: retained.target_output.clone(),
+                target_workspace: retained.target_workspace.clone(),
+                disposition: tiler_core::world_report::MemberDisposition::Called(
+                    tiler_core::world_report::FrameSetter::Accepted,
+                ),
+                pre: Some(tiler_core::world_report::WorkspaceRef::Logical {
+                    output: retained.target_output.clone(),
+                    workspace: tiler_core::directional::WorkspaceId("ws-1".to_owned()),
+                }),
+                post: Some(tiler_core::world_report::WorkspaceRef::Logical {
+                    output: retained.target_output.clone(),
+                    workspace: tiler_core::directional::WorkspaceId(
+                        retained.target_workspace.clone(),
+                    ),
+                }),
+                attempt_ms: 0,
+            });
+    }
+    for window in &mut fx.observed {
+        if window.token == "w-b" {
+            window.visible = Rect {
+                x: 8,
+                y: 8,
+                w: 788,
+                h: 584,
+            };
+            window.outer = window.visible;
+            window.insets = crate::tiling::FrameInsets::measure(window.outer, window.visible);
+        }
+        if window.token == "w-c" {
+            window.visible = Rect {
+                x: 804,
+                y: 8,
+                w: 788,
+                h: 584,
+            };
+            window.outer = window.visible;
+            window.insets = crate::tiling::FrameInsets::measure(window.outer, window.visible);
+        }
+    }
+    for _ in 0..2 {
+        fifo_inject(&fx.observed, 101);
+        let settled = super::world_tick::run_observation_tick(
+            &mut fx.state,
+            &fx.me,
+            &fx.store,
+            &fx.dir,
+            &fx.observed,
+            &[],
+            &fx.areas,
+            0,
+            &fx.fulls,
+            None,
+        )
+        .expect("settle observation");
+        assert!(settled.ready, "settle observation converges");
+    }
+    assert_eq!(workspace_of(&fx, "w-b"), Some("ws-2".to_owned()));
+    assert_eq!(workspace_of(&fx, "w-c"), Some("ws-2".to_owned()));
+    assert!(
+        fx.state.world.engine().retained_transfers().is_empty(),
+        "settled precondition: no retained flights: {:?}",
+        fifo_log_lines(&fx)
+    );
+    // A singleton select names ws2's remembered focus deterministically
+    // for the resize axis choice below.
+    let s = stamp(101, 0);
+    fifo_dispatch(&mut fx, 101, vec![select_intent(2, s)]);
+    let focused_ws2 = fx
+        .state
+        .world
+        .last_reply()
+        .and_then(|reply| reply.focus_request.as_ref())
+        .map(|request| request.target.0.clone())
+        .expect("select names ws2 focus");
+    assert!(
+        focused_ws2 == "w-b" || focused_ws2 == "w-c",
+        "ws2 focus is a settled window: {focused_ws2}"
+    );
+    let before_allocs = allocations_map(&fx);
+    let (direction, mode) = if focused_ws2 == "w-b" {
+        (
+            tiler_core::directional::Direction::Right,
+            crate::snapkey::ResizeMode::Outwards,
+        )
+    } else {
+        (
+            tiler_core::directional::Direction::Left,
+            crate::snapkey::ResizeMode::Inwards,
+        )
+    };
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            select_intent(2, s),
+            QueuedSnapEvent::Resize(crate::snapkey::QueuedResizeIntent {
+                mode,
+                direction,
+                edge: SnapEdge::Down,
+                origin: Some(origin_a()),
+                consumed: true,
+                announce: true,
+                stamp: s,
+                tick: std::time::Instant::now(),
+            }),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and resize both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(super::world_tick::command_apply_count(), 1, "one apply");
+    let lines = fifo_log_lines(&fx);
+    let resize_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("resize"))
+        .expect("resize settle line");
+    assert_eq!(
+        resize_line["outcome"],
+        serde_json::json!("resize-applied"),
+        "per-seq successful resize on the settled tiled subject: {lines:?}"
+    );
+    assert_eq!(
+        resize_line["press_index"],
+        serde_json::json!(0),
+        "trailing resize counts from press 0: {lines:?}"
+    );
+    assert!(
+        fx.state.resize_repeat.is_none(),
+        "no stale resize-repeat churn keyed on stamped A"
+    );
+    let allocs = allocations_map(&fx);
+    assert!(
+        allocs.get("w-b") != before_allocs.get("w-b")
+            || allocs.get("w-c") != before_allocs.get("w-c"),
+        "resize changed the ws2 layout: before={before_allocs:?} now={allocs:?} lines={lines:?}"
+    );
+    assert_eq!(
+        allocs.get("w-a"),
+        before_allocs.get("w-a"),
+        "stamped A untouched by the trailing resize"
+    );
+    fifo_teardown(fx);
+}
+
+/// Turn 1: focus Right A->B, then arm the owned advance the way a
+/// proved production finish would (real FFI foreground verify is
+/// unavailable offline, so the fixture seam sets it directly).
+fn fifo_advance_a_to_b(fx: &mut FifoFixture) {
+    fifo_dispatch(
+        fx,
+        101,
+        vec![focus_dir(
+            SnapOp::Focus,
+            tiler_core::directional::Direction::Right,
+            Some(origin_a()),
+            stamp(101, 0),
+        )],
+    );
+    fx.state.snap_advance = Some(origin_b());
+}
+
+#[test]
+fn fifo_send_numbered_continues_across_turns() {
+    // B3: Turn-2 numbered send still stamped on A, foreground now B.
+    let mut fx = fifo_seeded("send-numbered-continuation");
+    fifo_advance_a_to_b(&mut fx);
+    let a_home = workspace_of(&fx, "w-a");
+    let before = fx.state.world.next_command_seq();
+    fifo_dispatch(
+        &mut fx,
+        102,
+        vec![send_intent(2, origin_a(), stamp(101, 0))],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        1,
+        "continued send allocates: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(
+        workspace_of(&fx, "w-a"),
+        a_home,
+        "stamped A is not the send subject"
+    );
+    assert_eq!(
+        workspace_of(&fx, "w-b"),
+        Some("ws-2".to_owned()),
+        "guard window B was sent to ws2: {:?}",
+        fifo_log_lines(&fx)
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_send_relative_continues_across_turns() {
+    // B3: Turn-2 relative send still stamped on A, foreground now B.
+    let mut fx = fifo_seeded("send-relative-continuation");
+    fifo_advance_a_to_b(&mut fx);
+    let a_home = workspace_of(&fx, "w-a");
+    let before = fx.state.world.next_command_seq();
+    fifo_dispatch(
+        &mut fx,
+        102,
+        vec![send_relative_intent(1, origin_a(), stamp(101, 0))],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        1,
+        "continued relative send allocates: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(workspace_of(&fx, "w-a"), a_home, "stamped A stays home");
+    assert_ne!(
+        workspace_of(&fx, "w-b"),
+        a_home,
+        "guard window B moved workspace: {:?}",
+        fifo_log_lines(&fx)
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_send_directional_continues_across_turns() {
+    // B3: Turn-2 directional send still stamped on A, foreground now
+    // B. Single-output fixture: core may refuse the cross-output send,
+    // but the entry must allocate through the owned guard instead of
+    // settling unmanaged at prepare.
+    let mut fx = fifo_seeded("send-directional-continuation");
+    fifo_advance_a_to_b(&mut fx);
+    let before = fx.state.world.next_command_seq();
+    fifo_dispatch(
+        &mut fx,
+        102,
+        vec![send_directional_intent(
+            tiler_core::directional::Direction::Right,
+            origin_a(),
+            stamp(101, 0),
+        )],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        1,
+        "continued directional send allocates: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        !lines.iter().any(
+            |line| line["event"] == serde_json::json!("workspace-output")
+                && line["outcome"] == "unmanaged"
+        ),
+        "owned continuation must not settle unmanaged: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_select_then_history_supersedes_select() {
+    // N4: an earlier Select superseded by a later History in one cut
+    // settles superseded, not ok.
+    let mut fx = fifo_seeded("select-history-superseded");
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            select_intent(2, s),
+            history_intent(WorkspaceHistoryOp::Next, s),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and history both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        lines.iter().any(|line| {
+            line["event"] == serde_json::json!("workspace")
+                && line["outcome"] == serde_json::json!("superseded")
+        }),
+        "earlier select superseded by later history: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line["event"] == serde_json::json!("workspace-history")
+                && line["outcome"] == serde_json::json!("ok")
+        }),
+        "later history settles ok: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_select_then_maximize_settled_ws2_maximizes_b() {
+    // N5 settled counterpart: once w-b's ws2 flight proves, [Select
+    // ws2, Maximize] in one cut maximizes w-b; stamped w-a is
+    // untouched. Offline, the send's FFI member-attempt readback is
+    // unavailable, so the accepted arrival attempt is recorded
+    // through the same `note_member_attempt` API command apply uses
+    // (no new seam), correlated to the retained transfer itself;
+    // the observation tick then settles the flight on raw proof.
+    let mut fx = fifo_seeded("select-maximize-settled");
+    seed_ws2_window(&mut fx);
+    seed_settled_ws2_b(&mut fx);
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![select_intent(2, s), maximize_intent(Some(origin_a()), s)],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and maximize both allocated in one cut: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(
+        super::world_tick::command_apply_count(),
+        1,
+        "one cut applies once"
+    );
+    assert_eq!(
+        maximized_tokens(&fx),
+        vec!["w-b".to_owned()],
+        "settled ws2 focus w-b maximizes; w-a unaffected: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(fifo_view(&fx), Some("ws-2".to_owned()));
+    let lines = fifo_log_lines(&fx);
+    let refusal = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("maximize-toggle"))
+        .expect("maximize settle line");
+    assert_eq!(
+        refusal["outcome"],
+        serde_json::json!("maximized"),
+        "{lines:?}"
+    );
+    assert_eq!(refusal["window"], serde_json::json!("w-b"), "{lines:?}");
     fifo_teardown(fx);
 }
