@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use tiler_core::directional::Direction;
+use tiler_windows::native_guards::{WindowKey, member_matches, visible_lifetime_ok};
 use tiler_windows::snapkey::{
     Classified, INTENT_QUEUE_CAP, KeyboardConfig, OriginVerdict, QueuedSnapEvent, SnapClassify,
     SnapEdge, SnapIntent, SnapOp, SnapOrigin, SnapQueue, VK_0, VK_CONTROL, VK_DOWN, VK_F11, VK_H,
@@ -32,6 +33,14 @@ fn origin_of(hwnd: u64, token: &str) -> SnapOrigin {
         token: token.to_owned(),
         pid: 1000 + hwnd as u32,
         creation: format!("creation-{hwnd}"),
+    }
+}
+
+fn key_of(origin: &SnapOrigin) -> WindowKey {
+    WindowKey {
+        hwnd: origin.hwnd,
+        pid: origin.pid,
+        creation: origin.creation.clone(),
     }
 }
 
@@ -632,8 +641,8 @@ fn origin_continuation_survives_across_bounded_drains() {
     assert_eq!(
         resolve_origin(&origin_of(11, "w1"), Some(11), &fresh, advance.as_ref()),
         OriginVerdict::Dispatch {
-            token: "w1".to_owned(),
             continued: false,
+            guard: origin_of(11, "w1"),
         }
     );
     advance = Some(origin_of(22, "w2"));
@@ -642,8 +651,8 @@ fn origin_continuation_survives_across_bounded_drains() {
     assert_eq!(
         resolve_origin(&origin_of(11, "w1"), Some(22), &fresh, advance.as_ref()),
         OriginVerdict::Dispatch {
-            token: "w2".to_owned(),
             continued: true,
+            guard: origin_of(22, "w2"),
         }
     );
     // External focus to an unrelated window rejects and clears.
@@ -712,8 +721,8 @@ fn origin_verdict_dispatches_on_stable_foreground() {
     assert_eq!(
         resolve_origin(&origin_of(11, "w1"), Some(11), &fresh, None),
         OriginVerdict::Dispatch {
-            token: "w1".to_owned(),
             continued: false,
+            guard: origin_of(11, "w1"),
         }
     );
 }
@@ -746,8 +755,8 @@ fn origin_verdict_continues_verified_owner_advance() {
             Some(&origin_of(22, "w2")),
         ),
         OriginVerdict::Dispatch {
-            token: "w2".to_owned(),
             continued: true,
+            guard: origin_of(22, "w2"),
         }
     );
     // A stale advance (actuation went to C, foreground is B) never authorizes.
@@ -798,6 +807,108 @@ fn origin_verdict_rejects_recycled_hwnd_identity() {
         ),
         OriginVerdict::Reject("foreground-changed")
     );
+}
+
+// Resolver+guard boundary only: the dispatchers query the Win32 foreground
+// directly with no hermetic seam, so they cannot run here without a live
+// desktop; resolve_origin + member_matches is the exact predicate pair the
+// callers run.
+// Continuation guard: a verified owned advance dispatches from B, so the
+// member recheck must run against the matched fresh B entry carried in
+// `guard`, not the stamped chord origin A (checking B's member key against
+// A rejected every continuation as origin-vanished/foreground-changed).
+#[test]
+fn continuation_guard_passes_for_fresh_b_member() {
+    let a = origin_of(11, "w1");
+    let b = origin_of(22, "w2");
+    let fresh = vec![a.clone(), b.clone()];
+    let verdict = resolve_origin(&a, Some(22), &fresh, Some(&b));
+    assert_eq!(
+        verdict,
+        OriginVerdict::Dispatch {
+            continued: true,
+            guard: b.clone(),
+        }
+    );
+    let OriginVerdict::Dispatch { guard, .. } = verdict else {
+        panic!("expected continuation dispatch");
+    };
+    assert!(
+        member_matches(&key_of(&b), guard.hwnd, guard.pid, &guard.creation),
+        "fresh B member passes against the B guard",
+    );
+    assert!(
+        !member_matches(&key_of(&b), a.hwnd, a.pid, &a.creation),
+        "the stamped A check that rejected continuations stays rejected",
+    );
+}
+
+// A recycled or mismatched B member never passes the continuation guard,
+// and the visible-lifetime layer still fences a same-process HWND reuse.
+#[test]
+fn continuation_guard_rejects_mismatched_and_recycled_b() {
+    let a = origin_of(11, "w1");
+    let b = origin_of(22, "w2");
+    let fresh = vec![a.clone(), b.clone()];
+    let verdict = resolve_origin(&a, Some(22), &fresh, Some(&b));
+    let OriginVerdict::Dispatch { guard, .. } = verdict else {
+        panic!("expected continuation dispatch");
+    };
+    let recycled_b = WindowKey {
+        hwnd: b.hwnd,
+        pid: 9999,
+        creation: "creation-other".to_owned(),
+    };
+    assert!(
+        !member_matches(&recycled_b, guard.hwnd, guard.pid, &guard.creation),
+        "recycled B process identity rejects",
+    );
+    let other_window = WindowKey {
+        hwnd: 33,
+        pid: b.pid,
+        creation: b.creation.clone(),
+    };
+    assert!(
+        !member_matches(&other_window, guard.hwnd, guard.pid, &guard.creation),
+        "a different window's member key rejects",
+    );
+    assert!(
+        !visible_lifetime_ok("tag-b", None),
+        "absent live tag rejects a reused HWND",
+    );
+    assert!(visible_lifetime_ok("tag-b", Some("tag-b")));
+}
+
+// Direct dispatch is unchanged: the guard is exactly the stamped chord
+// origin, so only A's own member key passes.
+#[test]
+fn direct_guard_is_the_stamped_origin() {
+    let a = origin_of(11, "w1");
+    let b = origin_of(22, "w2");
+    let fresh = vec![a.clone(), b.clone()];
+    let verdict = resolve_origin(&a, Some(11), &fresh, None);
+    assert_eq!(
+        verdict,
+        OriginVerdict::Dispatch {
+            continued: false,
+            guard: a.clone(),
+        }
+    );
+    let OriginVerdict::Dispatch { guard, .. } = verdict else {
+        panic!("expected direct dispatch");
+    };
+    assert!(member_matches(
+        &key_of(&a),
+        guard.hwnd,
+        guard.pid,
+        &guard.creation
+    ));
+    assert!(!member_matches(
+        &key_of(&b),
+        guard.hwnd,
+        guard.pid,
+        &guard.creation
+    ));
 }
 
 #[test]

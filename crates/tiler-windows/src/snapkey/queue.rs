@@ -24,15 +24,20 @@ pub struct SnapOrigin {
 }
 
 /// Owner-side verdict for one queued intent against fresh observation.
-/// `Dispatch` carries the verified token to act from; `continued` marks an
-/// explicitly verified owner-caused focus advance (a prior actuation in the
-/// same batch), the only case where the dispatch window may differ from the
-/// chord origin. `Reject` carries the settled outcome: `origin-vanished` when
-/// the origin HWND/identity is gone or recycled, `foreground-changed` when an
+/// `Dispatch` carries the one verified identity to act from. `guard` is
+/// the stamped chord origin on a direct dispatch, or the matched fresh
+/// entry on a continuation: its token is the dispatch token, and its
+/// HWND/PID/creation is the identity the caller must recheck the member
+/// key against, so a verified advance is checked against the fresh window
+/// it actually dispatches from. `continued` marks an explicitly verified
+/// owner-caused focus advance (a prior actuation in the same batch), the
+/// only case where the dispatch window may differ from the chord origin.
+/// `Reject` carries the settled outcome: `origin-vanished` when the origin
+/// HWND/identity is gone or recycled, `foreground-changed` when an
 /// external focus move must never be silently retargeted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginVerdict {
-    Dispatch { token: String, continued: bool },
+    Dispatch { continued: bool, guard: SnapOrigin },
     Reject(&'static str),
 }
 
@@ -57,8 +62,8 @@ pub fn resolve_origin(
     }
     if foreground_hwnd == Some(origin.hwnd) {
         return OriginVerdict::Dispatch {
-            token: origin.token.clone(),
             continued: false,
+            guard: origin.clone(),
         };
     }
     if let Some(advance) = owned_advance
@@ -68,8 +73,8 @@ pub fn resolve_origin(
             .find(|w| triple_matches(w, fg, &advance.token, advance.pid, &advance.creation))
     {
         return OriginVerdict::Dispatch {
-            token: window.token.clone(),
             continued: true,
+            guard: window.clone(),
         };
     }
     OriginVerdict::Reject("foreground-changed")

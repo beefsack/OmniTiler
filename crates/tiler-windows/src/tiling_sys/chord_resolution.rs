@@ -48,8 +48,8 @@ pub(super) fn resolve_chord_target(
     };
     let fresh: Vec<SnapOrigin> = state.snap_origins.values().cloned().collect();
     let foreground_hwnd = Some(crate::ffi::foreground_window());
-    let from = match resolve_origin(origin, foreground_hwnd, &fresh, state.snap_advance.as_ref()) {
-        OriginVerdict::Dispatch { token, .. } => token,
+    let guard = match resolve_origin(origin, foreground_hwnd, &fresh, state.snap_advance.as_ref()) {
+        OriginVerdict::Dispatch { guard, .. } => guard,
         OriginVerdict::Reject(reason) => {
             state.snap_advance = None;
             return Err(reject(reason));
@@ -58,17 +58,17 @@ pub(super) fn resolve_chord_target(
     let Some(member_key) = state
         .member_tokens
         .iter()
-        .find(|(_, token)| token.as_str() == from.as_str())
+        .find(|(_, token)| token.as_str() == guard.token.as_str())
         .map(|(key, _)| key.clone())
     else {
         state.snap_advance = None;
         return Err(reject("unmanaged"));
     };
-    if !crate::native_guards::member_matches(&member_key, origin.hwnd, origin.pid, &origin.creation)
-    {
+    if !crate::native_guards::member_matches(&member_key, guard.hwnd, guard.pid, &guard.creation) {
         state.snap_advance = None;
         return Err(reject("foreground-changed"));
     }
+    let from = guard.token;
     let Some(loc) = state.member_home(&member_key) else {
         state.snap_advance = None;
         return Err(reject("unmanaged"));

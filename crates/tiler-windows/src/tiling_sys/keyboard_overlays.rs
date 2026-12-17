@@ -116,13 +116,13 @@ pub(super) fn dispatch_maximize_intent(
     ensure_workspace_assignments(state, me, &mut observed, &retained, areas);
     let fresh: Vec<SnapOrigin> = state.snap_origins.values().cloned().collect();
     let foreground_hwnd = Some(crate::ffi::foreground_window());
-    let (from, _) = match resolve_origin(
+    let guard = match resolve_origin(
         &origin,
         foreground_hwnd,
         &fresh,
         state.snap_advance.as_ref(),
     ) {
-        OriginVerdict::Dispatch { token, continued } => (token, continued),
+        OriginVerdict::Dispatch { guard, .. } => guard,
         OriginVerdict::Reject(reason) => {
             state.snap_advance = None;
             log_json_at(
@@ -143,7 +143,7 @@ pub(super) fn dispatch_maximize_intent(
     let Some(member_key) = state
         .member_tokens
         .iter()
-        .find(|(_, token)| token.as_str() == from.as_str())
+        .find(|(_, token)| token.as_str() == guard.token.as_str())
         .map(|(key, _)| key.clone())
     else {
         state.snap_advance = None;
@@ -161,8 +161,7 @@ pub(super) fn dispatch_maximize_intent(
         );
         return;
     };
-    if !crate::native_guards::member_matches(&member_key, origin.hwnd, origin.pid, &origin.creation)
-    {
+    if !crate::native_guards::member_matches(&member_key, guard.hwnd, guard.pid, &guard.creation) {
         state.snap_advance = None;
         log_json_at(
             log_path,
@@ -178,6 +177,7 @@ pub(super) fn dispatch_maximize_intent(
         );
         return;
     }
+    let from = guard.token;
     // Visible lifetime gate: the live member tag must equal the
     // stored tag, so a same-process HWND reuse authorizes no
     // native write.
@@ -363,13 +363,13 @@ pub(super) fn dispatch_fullscreen_intent(
     ensure_workspace_assignments(state, me, &mut observed, &retained, areas);
     let fresh: Vec<SnapOrigin> = state.snap_origins.values().cloned().collect();
     let foreground_hwnd = Some(crate::ffi::foreground_window());
-    let (from, _) = match resolve_origin(
+    let guard = match resolve_origin(
         &origin,
         foreground_hwnd,
         &fresh,
         state.snap_advance.as_ref(),
     ) {
-        OriginVerdict::Dispatch { token, continued } => (token, continued),
+        OriginVerdict::Dispatch { guard, .. } => guard,
         OriginVerdict::Reject(reason) => {
             state.snap_advance = None;
             log_json_at(
@@ -390,7 +390,7 @@ pub(super) fn dispatch_fullscreen_intent(
     let Some(member_key) = state
         .member_tokens
         .iter()
-        .find(|(_, token)| token.as_str() == from.as_str())
+        .find(|(_, token)| token.as_str() == guard.token.as_str())
         .map(|(key, _)| key.clone())
     else {
         state.snap_advance = None;
@@ -408,8 +408,7 @@ pub(super) fn dispatch_fullscreen_intent(
         );
         return;
     };
-    if !crate::native_guards::member_matches(&member_key, origin.hwnd, origin.pid, &origin.creation)
-    {
+    if !crate::native_guards::member_matches(&member_key, guard.hwnd, guard.pid, &guard.creation) {
         state.snap_advance = None;
         log_json_at(
             log_path,
@@ -425,6 +424,7 @@ pub(super) fn dispatch_fullscreen_intent(
         );
         return;
     }
+    let from = guard.token;
     // Fresh pre-effect revalidation through the production target
     // gate (focus/overlay classifier, held process
     // integrity/identity, lifetime tag, host-child, proof scope)
