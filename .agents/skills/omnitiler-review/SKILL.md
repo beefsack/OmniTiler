@@ -46,6 +46,7 @@ something looks subtle or surprising.
 - Check for conceptual single-host leakage, not just literal OS strings: flag new core tracking tables, parallel legacy-fallthrough fields, or asymmetric wire arms motivated by one host's actuator fragility (`docs/principles.md#layering`, `#simplicity`).
 - Adapters stay thin: capture input, report host facts truthfully, converge to the latest published world state, and render core-described presentation geometry.
 - Explicit user commands always reach core regardless of window state (fullscreen, game, floating, focus); adapters never drop chords on local policy vetoes.
+- **Execution-time `CurrentFocus` batch parity:** When an adapter batches commands with `CurrentFocus`, verify that neither prepare-time local policy vetoes / sampled payloads (`float_rect`, mutable window/workspace state checks, `origin: None` rejections) nor post-apply finish/continuation checks (`snap_advance`, arrival/frame checks, cached rects, settle labels) key on the pre-cut stamped window instead of the command's actual execution-time subject.
 - Latest-state convergence governs drift correction; superseded publications are dropped rather than replayed.
 
 ### B. Core State-Machine Invariants & Resilience (`docs/principles.md#ordering-and-races`, `#resilience`)
