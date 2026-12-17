@@ -1533,6 +1533,260 @@ fn co_woken_active_turn_consumes_pending_motion_notify() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Drive one production active-tick turn with an explicit wake flag and
+/// return its flow (the command-lane driver above always passes a wake).
+#[allow(clippy::too_many_arguments)]
+fn drive_turn(
+    state: &mut super::TileLoop,
+    me: &crate::model::ProcessIdentity,
+    dir: &std::path::Path,
+    store: &crate::storage::LedgerStore,
+    areas: &[MonitorArea],
+    woke: bool,
+) -> TickFlow {
+    let mut monitor_areas = areas.to_vec();
+    let mut monitor = monitor_areas[0].clone();
+    let mut monitor_count = monitor_areas.len();
+    let log_path = state.log_path.clone();
+    let mut owner_work = OwnerWorkGuard::begin(false, &log_path, 0, state.tick, None);
+    let ow_counts = OwnerWaitCounts::default();
+    let mut snap_primed = false;
+    let location_wake =
+        std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("location wake created"));
+    let location_sink = super::observe::LocationEventSink::new(location_wake, false);
+    run_active_tick(
+        state,
+        me,
+        dir,
+        store,
+        &mut monitor_areas,
+        &mut monitor,
+        &mut monitor_count,
+        std::time::Instant::now(),
+        false,
+        false,
+        woke,
+        false,
+        &log_path,
+        &mut owner_work,
+        &ow_counts,
+        false,
+        &mut snap_primed,
+        0,
+        0,
+        0,
+        0,
+        Vec::new(),
+        false,
+        &mut None,
+        &location_sink,
+    )
+    .expect("active turn completes")
+}
+
+/// Stage a proved open gesture through the production START path: seed
+/// homing with the ordinary observation tick, script the process
+/// identity seams the native identity reads consume, then drain a real
+/// `MoveSizeStart` hook edge so capture freezes the PRE rect, identity
+/// key, member tag, and preview binding exactly as production does.
+/// Returns the gesture identity plus the live-process handle (kept bound
+/// by the caller so cached identity reads stay alive).
+fn stage_open_gesture_via_start(
+    state: &mut super::TileLoop,
+    me: &crate::model::ProcessIdentity,
+    dir: &std::path::Path,
+    store: &crate::storage::LedgerStore,
+    fulls: &[Rect],
+) -> (u64, super::observe::TestObservedProcess) {
+    let key = crate::native_guards::WindowKey {
+        hwnd: 101,
+        pid: 202,
+        creation: "proc-1".to_owned(),
+    };
+    state.member_tokens.insert(key.clone(), "w1".to_owned());
+    state.member_tags.insert(key.clone(), "tag-1".to_owned());
+    state.hint_logged.insert(
+        "w1".to_owned(),
+        tiler_core::size_hints::WindowSizeHints::none(),
+    );
+    state.member_identity.insert(
+        key.clone(),
+        crate::model::ProcessIdentity {
+            pid: 202,
+            process_creation: "proc-1".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        },
+    );
+    let observed = vec![observed_window()];
+    let areas = vec![area()];
+    super::world_tick::run_observation_tick(
+        state,
+        me,
+        store,
+        dir,
+        &observed,
+        &[],
+        &areas,
+        0,
+        fulls,
+        None,
+    )
+    .expect("seed tick converges");
+    super::observe::clear_observed_process_cache();
+    super::observe::inject_observed_window_pid(101, 202);
+    let live = super::observe::inject_observed_process(
+        202,
+        crate::model::ProcessIdentity {
+            pid: 202,
+            process_creation: "proc-1".to_owned(),
+            user_sid: me.user_sid.clone(),
+            session_id: me.session_id,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        },
+        true,
+        Ok(0x2000),
+    );
+    state.stable.insert(
+        101,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 200,
+        },
+    );
+    state.managed.insert(101);
+    {
+        let queue_arc = super::observe::hook_queue();
+        let mut queue = queue_arc.lock().expect("hook queue");
+        queue.clear();
+        queue.push(super::observe::HookEvent::MoveSizeStart(101, 7));
+    }
+    let log = crate::owner_log::OwnerLog::disabled();
+    super::run_loop_wait::drain_hook_edges(state, me, &log);
+    assert!(
+        state.gesture_preview_start.contains_key(&101),
+        "production START capture binds the proved gesture"
+    );
+    let gid = *state
+        .gesture_seq
+        .get(&101)
+        .expect("production START allocates the gesture identity");
+    assert_eq!(
+        super::drag_candidate_gid(state),
+        gid,
+        "proved START is the cheap drag candidate under its gesture identity"
+    );
+    (gid, live)
+}
+
+#[test]
+fn drag_wake_reaches_live_gesture_refresh_and_pending_drains() {
+    // Production tick with only a pending drag wake (FFC/warp off): the
+    // turn must reach the paused live-refresh branch, drain the pending
+    // drag bit, and keep drag demand armed for the next motion claim.
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    let (dir, store, areas, fulls) = route_dirs("drag-wake-refresh");
+    let me = route_me();
+    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    state.settings_live = Some(crate::settings::LiveSettings::fresh(
+        crate::settings::Settings::default(),
+        None,
+    ));
+    state.cursor_wake = super::cursor_wake::CursorWake::test_armed_with_pending_drag_notify(gid);
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Paused),
+        "drag wake must reach the live gesture refresh branch"
+    );
+    assert!(
+        state.cursor_wake.test_claim_drag_notify(),
+        "pending drag drained on the turn and demand stayed armed"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drag_pending_without_open_gesture_stays_idle_and_disarms() {
+    // No proved START: the same pending drag bit is consumed, counts no
+    // wake, and the configure disarms demand so no later claim succeeds.
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    state.settings_live = Some(crate::settings::LiveSettings::fresh(
+        crate::settings::Settings::default(),
+        None,
+    ));
+    state.cursor_wake = super::cursor_wake::CursorWake::test_armed_with_pending_drag_notify(1);
+    let (dir, store, areas, _) = route_dirs("drag-wake-idle");
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Idle),
+        "idle drag pending must not manufacture a turn"
+    );
+    assert!(
+        !state.cursor_wake.test_claim_drag_notify(),
+        "drag demand disarmed with no open gesture"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ended_gesture_configure_disarms_drag_demand() {
+    // Production END drain (gesture tables present, active removed): the
+    // settling turn's configure recomputes demand false and disarms.
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    let (dir, store, areas, fulls) = route_dirs("drag-wake-ended");
+    let me = route_me();
+    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    {
+        let queue_arc = super::observe::hook_queue();
+        let mut queue = queue_arc.lock().expect("hook queue");
+        queue.clear();
+        queue.push(super::observe::HookEvent::MoveSizeEnd(
+            101,
+            Some((10, 10)),
+            7,
+        ));
+    }
+    let log = crate::owner_log::OwnerLog::disabled();
+    super::run_loop_wait::drain_hook_edges(&mut state, &me, &log);
+    assert!(
+        !state.active.contains(&101),
+        "production END drain closes the gesture"
+    );
+    assert_eq!(super::drag_candidate_gid(&state), 0);
+    state.settings_live = Some(crate::settings::LiveSettings::fresh(
+        crate::settings::Settings::default(),
+        None,
+    ));
+    state.cursor_wake = super::cursor_wake::CursorWake::test_armed_with_pending_drag_notify(gid);
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    // `woke = true` models the END drain edge that woke this turn.
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, true);
+    assert!(matches!(flow, TickFlow::Done), "settling turn completes");
+    assert!(
+        !state.cursor_wake.test_claim_drag_notify(),
+        "END disarmed drag demand at configure"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn keyup_only_turn_without_pending_foreground_stays_quiet() {
     // No drained edges, no owed pass: the same settled-only batch must

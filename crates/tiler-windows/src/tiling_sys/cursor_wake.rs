@@ -5,10 +5,11 @@
 //! All native work lives on one dedicated Raw Input side thread
 //! ([`crate::ffi::RawPointerService`]): its own message-only window, its own
 //! `RIDEV_INPUTSINK` registration while `cursorWarp` or
-//! `focusFollowsCursor` is enabled and no fullscreen game holds the session,
-//! and an explicit `RIDEV_REMOVE` on every disable, suspend, and shutdown.
-//! This module only applies the desired mode, coalesces the single pending
-//! motion wake, formats bounded diagnostics, and owns graceful teardown; the
+//! `focusFollowsCursor` is enabled, a scoped managed drag gesture is open,
+//! and no fullscreen game holds the session, and an explicit
+//! `RIDEV_REMOVE` on every disable, suspend, and shutdown. This module
+//! only applies the desired mode, coalesces the single pending motion
+//! wake, formats bounded diagnostics, and owns graceful teardown; the
 //! owner never installs a low-level mouse hook and never pumps `WM_INPUT`.
 //!
 //! Q2: the side thread publishes the pointer-activity generation
@@ -23,6 +24,17 @@
 //! without reusing the input or render-ack wakes. At most one notification
 //! is pending until the owner takes it; every active turn takes it even
 //! when another edge already woke the turn, so later motion can still wake.
+//!
+//! Transient drag: the same side thread and coalescer claim a separate
+//! pending drag wake on coalesced motion while drag demand is applied, and
+//! the same owner event signals it (the owner takes both pending bits on
+//! every active turn, so neither strands). The refresh arms drag demand
+//! once per sample after exact lifetime/scope proof under the gesture
+//! identity; tick gates only disarm. Demand never registers at idle or
+//! while suspended, and a retired identity never rearms (only a fresh
+//! START's new identity may arm after a loss), so ending, cancelling, or
+//! losing the gesture (or suspension, or shutdown) disarms it durably
+//! through the normal mode apply.
 //!
 //! Start and retry: the service starts only when a mode first wants it, at
 //! most once per backoff window after a failed start, and a failed
@@ -48,6 +60,15 @@ pub(super) struct CursorWake {
     service: Option<crate::ffi::RawPointerService>,
     ffc: bool,
     warp: bool,
+    /// Armed drag identity visible to the side thread (`0` = none).
+    drag_gid: u64,
+    /// Last retired gesture identity. A retired identity is never
+    /// presented to the side thread again: re-presenting it would
+    /// recreate the exact `(gid, not-pending)` packed snapshot a
+    /// delayed producer for that gesture is CASing against (ABA), so
+    /// only a fresh START's new identity may arm after a retirement.
+    /// Cleared when a new identity arms.
+    retired_gid: u64,
     suspended: bool,
     next_retry_at: Option<Instant>,
     last_ok: Option<bool>,
@@ -63,6 +84,8 @@ impl CursorWake {
             service: None,
             ffc: false,
             warp: false,
+            drag_gid: 0,
+            retired_gid: 0,
             suspended: true,
             next_retry_at: None,
             last_ok: None,
@@ -74,14 +97,22 @@ impl CursorWake {
     /// Apply the desired mode edge. Starts the side thread on the first
     /// enable (subject to the start backoff) and applies mode/IPC only when
     /// a value changed, so steady ticks never bump the side-thread epoch.
-    pub(super) fn configure(&mut self, ffc: bool, warp: bool, suspended: bool, now: Instant) {
-        self.apply(ffc, warp, suspended, now, true);
+    pub(super) fn configure(
+        &mut self,
+        ffc: bool,
+        warp: bool,
+        drag_gid: u64,
+        suspended: bool,
+        now: Instant,
+    ) {
+        self.apply(ffc, warp, drag_gid, suspended, now, true);
     }
 
-    /// Whether the source should be active (`cursorWarp` or
-    /// `focusFollowsCursor`, and not fullscreen-suspended).
+    /// Whether the source should be active (`cursorWarp`,
+    /// `focusFollowsCursor`, or transient drag demand, and not
+    /// fullscreen-suspended).
     fn wants(&self) -> bool {
-        !self.suspended && (self.ffc || self.warp)
+        !self.suspended && (self.ffc || self.warp || self.drag_gid != 0)
     }
 
     /// Fullscreen-game suspension edge: request removal of the registration
@@ -90,7 +121,21 @@ impl CursorWake {
     /// failed release hides the witness and is retried on a later eligible
     /// tick (including a suspended one).
     pub(super) fn set_suspended(&mut self, suspended: bool, now: Instant) {
-        self.apply(self.ffc, self.warp, suspended, now, true);
+        self.apply(self.ffc, self.warp, self.drag_gid, suspended, now, true);
+    }
+
+    /// Currently armed drag-demand identity (`0` = none while off or
+    /// retired): the identity the last refresh arm (or disarm)
+    /// committed. Tick gates compare the cheap live candidate against
+    /// this value; `configure` never changes it.
+    pub(super) fn armed_drag_gid(&self) -> u64 {
+        self.drag_gid
+    }
+
+    /// Retire with `0`; only a preview refresh with freshly proved scope
+    /// and lifetime may pass a nonzero gesture identity.
+    pub(super) fn set_drag(&mut self, drag_gid: u64, now: Instant) {
+        self.apply(self.ffc, self.warp, drag_gid, self.suspended, now, true);
     }
 
     /// Eligible-tick service: retry a failed start, registration, or release
@@ -131,6 +176,10 @@ impl CursorWake {
     pub(super) fn shutdown(&mut self) {
         self.ffc = false;
         self.warp = false;
+        if self.drag_gid != 0 {
+            self.retired_gid = self.drag_gid;
+        }
+        self.drag_gid = 0;
         self.suspended = true;
         if let Some(mut service) = self.service.take() {
             service.stop();
@@ -145,6 +194,15 @@ impl CursorWake {
         self.service
             .as_ref()
             .is_some_and(|service| service.take_notify())
+    }
+
+    /// Coalesced drag wake: true once per pending drag notification. The
+    /// caller gates it on the live gesture still being open, then runs the
+    /// normal full turn into the live gesture refresh.
+    pub(super) fn take_drag_notify(&mut self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.take_drag_notify())
     }
 
     /// Owner notification event for the outer wait, once the side thread
@@ -171,10 +229,37 @@ impl CursorWake {
         })
     }
 
-    fn apply(&mut self, ffc: bool, warp: bool, suspended: bool, now: Instant, immediate: bool) {
-        let changed = self.ffc != ffc || self.warp != warp || self.suspended != suspended;
+    fn apply(
+        &mut self,
+        ffc: bool,
+        warp: bool,
+        drag_gid: u64,
+        suspended: bool,
+        now: Instant,
+        immediate: bool,
+    ) {
+        // Refuse a retired identity: the side thread only ever sees `0`
+        // for it, so its packed state can never again match a delayed
+        // producer's CAS snapshot for the retired gesture.
+        let drag_gid = if drag_gid != 0 && drag_gid == self.retired_gid {
+            0
+        } else {
+            drag_gid
+        };
+        let changed = self.ffc != ffc
+            || self.warp != warp
+            || self.drag_gid != drag_gid
+            || self.suspended != suspended;
         self.ffc = ffc;
         self.warp = warp;
+        if drag_gid == 0 {
+            if self.drag_gid != 0 {
+                self.retired_gid = self.drag_gid;
+            }
+        } else {
+            self.retired_gid = 0;
+        }
+        self.drag_gid = drag_gid;
         self.suspended = suspended;
         if self.service.is_none() {
             if self.wants() {
@@ -186,7 +271,7 @@ impl CursorWake {
         }
         if changed {
             if let Some(service) = self.service.as_ref() {
-                service.set_mode(self.ffc, self.warp, self.suspended);
+                service.set_mode(self.ffc, self.warp, self.drag_gid, self.suspended);
             }
             self.next_retry_at = None;
         }
@@ -200,7 +285,7 @@ impl CursorWake {
         }
         match crate::ffi::RawPointerService::start() {
             Some(service) => {
-                service.set_mode(self.ffc, self.warp, self.suspended);
+                service.set_mode(self.ffc, self.warp, self.drag_gid, self.suspended);
                 self.service = Some(service);
                 self.next_retry_at = None;
             }
@@ -250,6 +335,8 @@ impl CursorWake {
             service: Some(crate::ffi::RawPointerService::test_armed_with_pending_notify()),
             ffc: true,
             warp: false,
+            drag_gid: 0,
+            retired_gid: 0,
             suspended: false,
             next_retry_at: None,
             last_ok: None,
@@ -263,5 +350,78 @@ impl CursorWake {
         self.service
             .as_ref()
             .is_some_and(|service| service.test_claim_notify())
+    }
+
+    /// Test seam: a drag-demand source with one pending drag notification.
+    pub(super) fn test_armed_with_pending_drag_notify(gid: u64) -> Self {
+        Self {
+            service: Some(crate::ffi::RawPointerService::test_armed_with_pending_drag_notify(gid)),
+            ffc: false,
+            warp: false,
+            drag_gid: gid,
+            retired_gid: 0,
+            suspended: false,
+            next_retry_at: None,
+            last_ok: None,
+            diag_seq: 0,
+            pending: None,
+        }
+    }
+
+    /// Test seam: a passive source (service present, thread absent, all
+    /// modes off): mode applies land on the seam service only, so tests
+    /// that arm drag demand through production entries never spawn the
+    /// real side thread or contend for the process-global service.
+    pub(super) fn test_passive() -> Self {
+        Self {
+            service: Some(crate::ffi::RawPointerService::test_passive()),
+            ffc: false,
+            warp: false,
+            drag_gid: 0,
+            retired_gid: 0,
+            suspended: false,
+            next_retry_at: None,
+            last_ok: None,
+            diag_seq: 0,
+            pending: None,
+        }
+    }
+
+    /// Test seam: claim drag as the side thread would on its next probe.
+    pub(super) fn test_claim_drag_notify(&self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.test_claim_drag_notify(self.drag_gid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_gesture_identity_never_rearms() {
+        // Delayed-producer ABA scenario: after disarm, a refresh rearm
+        // attempt for the same gesture must be refused before it ever
+        // reaches the side thread, so a producer claim that was delayed
+        // across the disarm cannot CAS into a recreated snapshot. Only
+        // a fresh START's new identity arms.
+        let mut wake = CursorWake::test_armed_with_pending_drag_notify(1);
+        assert!(wake.take_drag_notify());
+        wake.set_drag(0, Instant::now());
+        assert_eq!(wake.armed_drag_gid(), 0);
+        wake.set_drag(1, Instant::now());
+        assert_eq!(wake.armed_drag_gid(), 0);
+        {
+            let service = wake.service.as_ref().expect("seam service");
+            assert!(!service.test_claim_drag_notify(1));
+            assert!(!service.take_drag_notify());
+        }
+        wake.set_drag(2, Instant::now());
+        assert_eq!(wake.armed_drag_gid(), 2);
+        let service = wake.service.as_ref().expect("seam service");
+        assert!(!service.test_claim_drag_notify(1));
+        assert!(service.test_claim_drag_notify(2));
+        assert!(service.take_drag_notify());
     }
 }

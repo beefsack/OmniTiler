@@ -381,12 +381,9 @@ pub(super) fn run_active_tick(
             state.restore_wake = None;
         }
     }
-    // An open managed gesture holds the loop for the drop-preview track:
-    // pointer moves coalesce into one Engine preview sample per tick on
-    // the native frame-following producer, driven by the armed
-    // gesture-sampling deadline (pointer motion itself produces no owner
-    // wake). The refresh itself gates resize/unknown/invalid holds; the
-    // wake only needs START capture.
+    // Keep the armed gesture sampling path until live motion coverage proves
+    // the deadline and this promotion can both go. Native location and Raw
+    // Input drag wakes also reach the refresh below.
     if !woke && gesture_sampling_open(state) {
         woke = true;
     }
@@ -399,6 +396,33 @@ pub(super) fn run_active_tick(
     // session before the source can register; an idle cursor never wakes.
     if state.cursor_wake.take_notify() {
         woke = true;
+    }
+    // Transient drag motion wake: consume the separate pending drag bit on
+    // every active turn (even one another edge already woke, so it cannot
+    // strand), but count it only while the pending identity is still the
+    // exact cheap candidate — a bit claimed for a gesture that ENDed (and
+    // was superseded by a coalesced new START) this same turn, or lost to
+    // cancellation/scope loss, must not manufacture a turn. The wake
+    // reaches the same paused branch below as the 100 ms sample's. The
+    // candidate compare is pure table reads: the one native lifetime
+    // proof per sample stays in the refresh below.
+    let armed_gid = state.cursor_wake.armed_drag_gid();
+    if state.cursor_wake.take_drag_notify()
+        && armed_gid != 0
+        && armed_gid == drag_candidate_gid(state)
+    {
+        woke = true;
+    }
+    // Drag disarm gate for this turn, disarm-only and purely tabular.
+    // When the cheap candidate no longer matches the armed identity
+    // (END drained, cancellation, scope loss, multi-mover, or no live
+    // settings), disarm now even if this turn is about to idle-return
+    // before the refresh below. Arming never happens here: the single
+    // arm point is the refresh, after its exact lifetime/scope/
+    // observation proof, so a failed observation can never transiently
+    // rearm registration between samples.
+    if state.settings_live.is_none() || drag_candidate_gid(state) != armed_gid {
+        state.cursor_wake.set_drag(0, now);
     }
     // Trace-only owner-work gate: quiet event-less iterations drop the
     // disabled guard silently above via `continue`. Active wakes arm
@@ -538,9 +562,16 @@ pub(super) fn run_active_tick(
     // it (no live settings).
     {
         let (ffc_on, warp_on) = cursor_modes(state);
+        // Drag demand only rides the currently armed identity here
+        // (proof paths never arm or start the source): refresh owns
+        // every arm/disarm after proof, so configure passes the armed
+        // identity through unchanged and only the FFC/warp/suspend bits
+        // can change the side-thread mode on this call. The suspended
+        // branch above never reaches it.
+        let drag_gid = state.cursor_wake.armed_drag_gid();
         state
             .cursor_wake
-            .configure(ffc_on, warp_on, state.suspended, now);
+            .configure(ffc_on, warp_on, drag_gid, state.suspended, now);
         state.cursor_wake.service(now);
         if let Some(diag) = state.cursor_wake.take_diag() {
             log_json_at(
@@ -675,6 +706,16 @@ pub(super) fn run_active_tick(
         state.gesture_preview_start.remove(&hwnd);
         state.gesture_start_cursor.remove(&hwnd);
         state.gesture_started_sent.remove(&hwnd);
+    }
+    // Table mutations this turn (managed-retention above, Esc latch) may
+    // have ended the candidate after the configure above already ran:
+    // disarm drag on the same turn instead of waiting for the next one.
+    // Cheap compare only; the refresh below re-proves from fresh native
+    // snapshots (a retired identity itself never rearms).
+    if state.settings_live.is_none()
+        || drag_candidate_gid(state) != state.cursor_wake.armed_drag_gid()
+    {
+        state.cursor_wake.set_drag(0, now);
     }
     let paused = state.active.iter().any(|hwnd| state.managed.contains(hwnd));
     if paused {

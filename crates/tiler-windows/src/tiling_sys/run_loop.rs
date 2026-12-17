@@ -668,6 +668,7 @@ pub(super) fn run_tile_loop(
             state.cursor_wake.configure(
                 ffc_on,
                 warp_on,
+                0,
                 initial_suspend.veto.block,
                 Instant::now(),
             );

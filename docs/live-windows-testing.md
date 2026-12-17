@@ -377,5 +377,33 @@ mise exec -- cargo test --locked -p tiler-windows --lib hidden_fixture_window_re
 - Process CPU-time sampling quantizes coarsely (around 7.8 ms/sample); treat
   near-zero idle-cost readings as granularity-limited, not proven zero.
 
+### Transient Raw Input drag demand (2026-12-18)
+
+Native Windows 11 build 26300, fixture-only management on a freshly empty
+workspace, FFC and cursor warp off. Guarded injected mouse input was used,
+not user-operated physical input. Compared trace builds of the same drag
+demand with the 100 ms deadline present and with both the deadline and the
+open-gesture wake promotion disabled locally. Exact build provenance,
+guarded readbacks and traces were retained outside the repository.
+
+| Gesture | Timer present | Timer disabled locally |
+| --- | --- | --- |
+| Ordinary caption move | Native frame moved. Two pre-END preview rectangles, a joined paint acknowledgement, committed END and native tile swap. | Both preview rectangles were independently visible before END; END committed and swapped the tiles. Only the first rectangle had a joined paint acknowledgement. |
+| Clamped caption move | At all sampled guarded points, frame deltas matched pointer deltas. No pinned-frame interval qualified; the gesture was cancelled without changing tile order. | The frame followed the first move. The next guarded point hid the preview as refused, with no further posts before cancellation. No pinned-frame interval qualified. |
+| Outline-only move | Show-contents-off readback and unchanged native frame during the hold; two pre-END preview rectangles and a committed END with a native swap. The shown acknowledgement lacked a correlation. | The frame stayed fixed and both preview rectangles were independently visible before END. END committed and swapped the tiles. Only the first rectangle had a joined paint acknowledgement; a release-adjacent location event prevents attributing the whole hold solely to Raw Input. |
+
+The timer-present holds showed no gesture deadline expiry and about 350-445
+owner wake-attribution rows per second, almost all staged. With the deadline
+and promotion disabled, the ordinary and outline holds showed about 21 and
+24 rows per second, respectively, including staged and notification activity.
+These are trace rows, not process-wide wake counts. The staged activity and
+missing paint joins are evidence gaps, not proof of failed rendering. Keep
+the gesture deadline until a genuinely pinned caption drag qualifies and the
+timer-free motion and END path is proved for all three cases.
+
+Graceful stop and independent restore left neither owned process running or
+a button held. Settings bytes, Mouse Snap, taskbar state and the native
+show-contents setting matched their preimages.
+
 Hook facts: [Microsoft LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc),
 checked 2026-09-30; other setup/API evidence is linked from the runbook.

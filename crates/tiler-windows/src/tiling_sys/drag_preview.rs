@@ -1,6 +1,40 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+/// Prove the preview still names the START lifetime before refreshing it
+/// or arming the drag wake.
+pub(super) fn preview_lifetime_ok(
+    state: &TileLoop,
+    me: &ProcessIdentity,
+    hwnd: u64,
+    start: &PreviewStartBinding,
+) -> bool {
+    let probe = hwnd as isize as HWND;
+    let live = window_identity(probe, hwnd, me);
+    let live_tag = crate::product_hide::sys::read_member_tag(hwnd);
+    let start_key = state.gesture_start_key.get(&hwnd).cloned();
+    let identity_ok = match (&start_key, &live) {
+        (Some(key), Some(identity)) => crate::native_guards::member_matches(
+            key,
+            hwnd,
+            identity.pid,
+            &identity.process_creation,
+        ),
+        _ => false,
+    };
+    let tag_ok = state
+        .gesture_start_tag
+        .get(&hwnd)
+        .is_none_or(|stored| stored == &live_tag);
+    let token_ok = start_key.as_ref().is_some_and(|key| {
+        state
+            .member_tokens
+            .get(key)
+            .is_some_and(|token| token.as_str() == start.token.as_str())
+    });
+    identity_ok && tag_ok && token_ok
+}
+
 /// Exact preview attribution: the reply's bound gesture id must be this
 /// gesture's id and its source must still be the START-frozen source domain.
 /// A stale/replacement id or a drifted source hides exactly like a refused
@@ -102,6 +136,7 @@ pub(super) fn refresh_drag_preview(
     // the second fence).
     if state.suspended || suspend_read(state, me, fulls).veto.block || foreground_elevated(me) {
         hide_preview(state, "suspended");
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
     // Open gestures only: managed, held, with START capture.
@@ -127,6 +162,7 @@ pub(super) fn refresh_drag_preview(
             hide_preview(state, "idle");
         }
         state.preview_bound.clear();
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
     // One gesture at a time by construction; extra entries fail closed
@@ -134,6 +170,7 @@ pub(super) fn refresh_drag_preview(
     if movers.len() > 1 {
         hide_preview(state, "multi-gesture");
         state.preview_bound.clear();
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         for hwnd in movers {
             state.gesture_start_cursor.remove(&hwnd);
             state.gesture_started_sent.remove(&hwnd);
@@ -148,6 +185,7 @@ pub(super) fn refresh_drag_preview(
         state.preview_bound.remove(&hwnd);
         state.gesture_preview_start.remove(&hwnd);
         state.gesture_start_cursor.remove(&hwnd);
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
     // START-frozen source binding (token, output/workspace): bound at
@@ -156,41 +194,20 @@ pub(super) fn refresh_drag_preview(
     // lifetime before spending an observation tick on it.
     let Some(start) = state.gesture_preview_start.get(&hwnd).cloned() else {
         hide_preview(state, "no-start");
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     };
     // Native lifetime fence against the START snapshot: the fresh window
     // must still match the START-time identity snapshot plus the live
     // member lifetime tag and the member token. Anything else hides with
     // no preview and no overlay work; the END path owns the settle.
-    let probe = hwnd as isize as HWND;
-    let live = window_identity(probe, hwnd, me);
-    let live_tag = crate::product_hide::sys::read_member_tag(hwnd);
-    let start_key = state.gesture_start_key.get(&hwnd).cloned();
-    let identity_ok = match (&start_key, &live) {
-        (Some(key), Some(identity)) => crate::native_guards::member_matches(
-            key,
-            hwnd,
-            identity.pid,
-            &identity.process_creation,
-        ),
-        _ => false,
-    };
-    let tag_ok = state
-        .gesture_start_tag
-        .get(&hwnd)
-        .is_none_or(|stored| stored == &live_tag);
-    let token_ok = start_key.as_ref().is_some_and(|key| {
-        state
-            .member_tokens
-            .get(key)
-            .is_some_and(|token| token.as_str() == start.token.as_str())
-    });
-    if !identity_ok || !tag_ok || !token_ok {
+    if !preview_lifetime_ok(state, me, hwnd, &start) {
         if let Some(bound) = state.preview_bound.get_mut(&hwnd) {
             bound.hover_prior = None;
         }
         hide_preview(state, "identity-changed");
         state.preview_bound.remove(&hwnd);
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
     // Fresh observation for the world preview below; enumeration
@@ -199,6 +216,7 @@ pub(super) fn refresh_drag_preview(
     let mut retained: Vec<RetainedRow> = Vec::new();
     let Some(observed) = state.observe(me, fulls, &mut skipped, &mut retained) else {
         hide_preview(state, "observe-failed");
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     };
     let correlation = state.correlation();
@@ -209,6 +227,7 @@ pub(super) fn refresh_drag_preview(
     {
         hide_preview(state, "unmanaged");
         state.preview_bound.remove(&hwnd);
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
     // The 100ms pump already coalesces on the latest pointer; every
@@ -225,12 +244,29 @@ pub(super) fn refresh_drag_preview(
     // below only mirrors the result for change-only rendering.
     let Some(source_wire) = state.wire_of(&start.output) else {
         hide_preview(state, "unknown-output");
+        state.preview_bound.remove(&hwnd);
+        state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     };
     let source_key = tiler_core::session::DomainKey {
         output: tiler_core::directional::OutputId(source_wire),
         workspace: tiler_core::directional::WorkspaceId(start.workspace.clone()),
     };
+    // Single drag-demand arm point: native lifetime, token scope,
+    // enumeration, and output topology have just been proven for this
+    // exact gesture in this sample, so coalesced motion may wake
+    // registration under its identity. Every rejection above disarms
+    // instead, and a failed enumeration therefore never transiently
+    // rearms between samples. Proof paths (no live settings) never
+    // arm, matching the tick's explicit disarm there. Downstream core
+    // refusals (zero/outside geometry, suspended output) hide the
+    // preview only; demand persists for the next sample exactly as
+    // the 100 ms timer does.
+    if state.settings_live.is_some()
+        && let Some(gid) = state.gesture_seq.get(&hwnd).copied()
+    {
+        state.cursor_wake.set_drag(gid, std::time::Instant::now());
+    }
     let foreground = crate::ffi::foreground_window();
     // One normalized sample per capture, never a raw read: out-of-bound
     // values drop to `None` so they can never refuse a report or steer
@@ -277,6 +313,7 @@ pub(super) fn refresh_drag_preview(
     if let Some(bound) = state.preview_bound.get_mut(&hwnd) {
         bound.hover_prior = next_prior;
     }
+    let probe = hwnd as isize as HWND;
     let live_frame = match observe_window(probe, me, fulls, &mut state.tokens) {
         Ok(window) => window,
         Err(_) => {

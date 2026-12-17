@@ -300,6 +300,34 @@ pub(super) fn gesture_sampling_open(state: &TileLoop) -> bool {
         .any(|hwnd| state.managed.contains(hwnd) && state.gesture_before.contains_key(hwnd))
 }
 
+/// Cheap drag candidate identity (`0` = none): the gesture identity of
+/// the refresh's mover set when it holds exactly one member. Movers are
+/// counted exactly as the refresh counts them (active, managed, PRE
+/// capture) *before* any binding or refusal filter, so two managed
+/// candidates - one bound, one not - yield `0`, never the bound one's
+/// identity. Pure table reads only: no native identity, tag, or topology
+/// probe ever runs here. Tick gates use this solely to compare against
+/// the armed identity and disarm on mismatch; arming itself happens
+/// once per refresh after the exact lifetime/scope/observation proof,
+/// so no gesture can demand registration for a member the refresh
+/// would refuse.
+#[must_use]
+pub(super) fn drag_candidate_gid(state: &TileLoop) -> u64 {
+    let mut candidate: Option<u64> = None;
+    for hwnd in &state.active {
+        if !state.managed.contains(hwnd) || !state.gesture_before.contains_key(hwnd) {
+            continue;
+        }
+        if candidate.is_some() {
+            return 0;
+        }
+        candidate = Some(*hwnd);
+    }
+    candidate
+        .and_then(|hwnd| state.gesture_seq.get(&hwnd).copied())
+        .unwrap_or(0)
+}
+
 /// Same-thread staged-work probe for the pre-wait skip: tray stop, toggle,
 /// and select picks plus pager clicks are staged on this thread during
 /// message dispatch, so a peek right after the pre-drain sees everything

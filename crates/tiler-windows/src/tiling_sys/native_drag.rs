@@ -91,12 +91,15 @@ pub(super) fn capture_gesture_start(
     // binding is the native lifetime fence for preview rendering and the
     // END-path identity check. Unmanaged STARTs store nothing and fail
     // closed in the refresh; drift after START fails closed at the latch
-    // sites below.
+    // sites below. Selection additionally requires the member key to be
+    // the fresh START identity proven above: a recycled HWND whose fresh
+    // key differs (or whose proof failed) never binds, so no preview or
+    // drag demand can arm on a stale scoped member.
     if !state.gesture_preview_start.contains_key(&hwnd) {
         let start_binding = state
             .member_tokens
             .iter()
-            .find(|(key, _)| key.hwnd == hwnd)
+            .find(|(key, _)| key.hwnd == hwnd && state.gesture_start_key.get(&hwnd) == Some(key))
             .and_then(|(key, token)| {
                 state.member_home(key).map(|loc| PreviewStartBinding {
                     token: token.clone(),

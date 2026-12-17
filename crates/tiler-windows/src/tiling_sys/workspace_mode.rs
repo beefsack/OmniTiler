@@ -98,6 +98,9 @@ fn cancel_workspace_effects(state: &mut TileLoop, output: &str, workspace: &str)
         state.snap_advance = None;
         cancelled += 1;
     }
+    // The cancelled holds no longer prove a scoped managed START: retire
+    // transient drag demand on this same turn.
+    state.cursor_wake.set_drag(0, Instant::now());
     hide_preview(state, "workspace-mode");
     log_json_at(
         &state.log_path,

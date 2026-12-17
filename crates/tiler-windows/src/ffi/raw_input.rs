@@ -1,14 +1,16 @@
 //! Raw Input pointer source: one dedicated side thread for focus-follows-
-//! cursor wakes and the cursor-warp pointer-activity witness (Q2).
+//! cursor wakes, transient drag wakes, and the cursor-warp
+//! pointer-activity witness (Q2).
 //!
 //! The thread owns one message-only window and one `RegisterRawInputDevices`
 //! registration (usage page `0x01`, usage `0x02`, `RIDEV_INPUTSINK`). It
-//! registers only while `cursorWarp` or `focusFollowsCursor` is enabled and
-//! fullscreen suspension is inactive, and applies `RIDEV_REMOVE` on every
-//! disable, suspend, and shutdown. The owner thread never pumps `WM_INPUT`
-//! and never installs a low-level mouse hook.
+//! registers only while `cursorWarp` or `focusFollowsCursor` is enabled, a
+//! scoped managed drag gesture is open, and fullscreen suspension is
+//! inactive, and applies `RIDEV_REMOVE` on every disable, suspend, and
+//! shutdown. The owner thread never pumps `WM_INPUT` and never installs a
+//! low-level mouse hook.
 //!
-//! Two independent jobs share the delivered records:
+//! Independent jobs share the delivered records:
 //!
 //! - Q2 witness: every accepted mouse record advances one cumulative
 //!   generation, including records that never cause a focus wake (buttons,
@@ -113,10 +115,20 @@ pub struct RawPointerDiag {
 struct Shared {
     ffc: AtomicBool,
     warp: AtomicBool,
+    /// Packed transient drag state: `(gesture_id << 1) | pending_bit`, with
+    /// `0` meaning no drag demand. Identity and pending share one atomic
+    /// so a claim CAS can only succeed from the exact current demand
+    /// snapshot: retiring or rearming writes a new packed value and every
+    /// stale producer CAS fails instead of publishing into the new demand.
+    drag_state: AtomicU64,
     suspended: AtomicBool,
-    /// Advances on every desired-mode change; the side thread applies an
-    /// epoch exactly once.
+    /// Advances only on focus-follows-cursor/warp/suspension changes; the
+    /// side thread applies an epoch exactly once. Drag-only toggles never
+    /// advance it, so they cannot reset FFC filter/coalescer state.
     epoch: AtomicU64,
+    /// Advances on every drag-demand identity change (arm, retire, or
+    /// supersede); applied separately from `epoch`.
+    drag_epoch: AtomicU64,
     /// Advances only on a disabled -> enabled transition ("arm"). A witness
     /// is readable only when the side thread registered for this arm.
     arm: AtomicU64,
@@ -136,8 +148,10 @@ impl Default for Shared {
         Self {
             ffc: AtomicBool::new(false),
             warp: AtomicBool::new(false),
+            drag_state: AtomicU64::new(0),
             suspended: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
+            drag_epoch: AtomicU64::new(0),
             arm: AtomicU64::new(0),
             valid_arm: AtomicU64::new(0),
             generation: AtomicU64::new(0),
@@ -153,9 +167,25 @@ impl Default for Shared {
 }
 
 impl Shared {
-    fn enabled(&self) -> bool {
+    /// Witness publication stays gated on the pre-drag modes: drag demand
+    /// registers the source without publishing a pointer-activity witness.
+    fn witness_enabled(&self) -> bool {
         !self.suspended.load(Ordering::Acquire)
             && (self.ffc.load(Ordering::Acquire) || self.warp.load(Ordering::Acquire))
+    }
+
+    /// Current drag demand identity (`0` = none).
+    fn drag_gid(&self) -> u64 {
+        self.drag_state.load(Ordering::Acquire) >> 1
+    }
+
+    /// Registration demand: focus-follows-cursor, cursor-warp, or transient
+    /// drag, always gated by suspension.
+    fn registration_enabled(&self) -> bool {
+        !self.suspended.load(Ordering::Acquire)
+            && (self.ffc.load(Ordering::Acquire)
+                || self.warp.load(Ordering::Acquire)
+                || self.drag_gid() != 0)
     }
 
     fn ffc_active(&self) -> bool {
@@ -163,13 +193,13 @@ impl Shared {
     }
 
     /// Readable generation, `None` unless the current arm is registered and
-    /// the source is live, enabled, and not stopped. A failed release or a
-    /// dead thread can never leave a stale readable value.
+    /// the source is live, witness-enabled, and not stopped. A failed
+    /// release or a dead thread can never leave a stale readable value.
     fn witness(&self) -> Option<u64> {
         if self.stop.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire) {
             return None;
         }
-        if !self.enabled() {
+        if !self.witness_enabled() {
             return None;
         }
         let arm = self.arm.load(Ordering::Acquire);
@@ -179,25 +209,79 @@ impl Shared {
         Some(self.generation.load(Ordering::Acquire))
     }
 
+    /// Whether the side thread holds a successful registration for the
+    /// current arm (drag-only registration counts even though it never
+    /// publishes the witness).
+    fn registered_for_current_arm(&self) -> bool {
+        if self.stop.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.registration_enabled() {
+            return false;
+        }
+        let arm = self.arm.load(Ordering::Acquire);
+        arm != 0 && self.valid_arm.load(Ordering::Acquire) == arm
+    }
+
     /// Apply one desired mode. Returns whether anything changed. The owner
-    /// writes flags, then the arm, then the epoch, then signals the side
-    /// thread; the side reads the epoch, the flags, and re-checks the epoch.
-    fn set_mode(&self, ffc: bool, warp: bool, suspended: bool) -> bool {
+    /// writes flags, then the arm, then the epochs, then signals the side
+    /// thread; the side reads the epochs, the flags, and re-checks them.
+    /// A drag-only identity change bumps only `drag_epoch` and rewrites the
+    /// packed drag state: the FFC pending bit, the main epoch, and (on the
+    /// side thread) the FFC filter/coalescer all survive it untouched.
+    /// Re-presenting the same drag identity preserves its pending bit even
+    /// across an FFC/warp toggle; suspension clears the pending bit.
+    fn set_mode(&self, ffc: bool, warp: bool, drag_gid: u64, suspended: bool) -> bool {
         let old_ffc = self.ffc.swap(ffc, Ordering::SeqCst);
         let old_warp = self.warp.swap(warp, Ordering::SeqCst);
         let old_suspended = self.suspended.swap(suspended, Ordering::SeqCst);
-        if old_ffc == ffc && old_warp == warp && old_suspended == suspended {
+        let old_packed = self.drag_state.load(Ordering::SeqCst);
+        let old_gid = old_packed >> 1;
+        let main_changed = old_ffc != ffc || old_warp != warp || old_suspended != suspended;
+        let drag_changed = old_gid != drag_gid;
+        if drag_changed {
+            // Arm (`gid << 1`, pending clear), retire (`0`), or supersede
+            // (new gid): one store fences every stale producer CAS.
+            self.drag_state.store(drag_gid << 1, Ordering::SeqCst);
+            self.drag_epoch.fetch_add(1, Ordering::SeqCst);
+        } else if suspended && old_packed & 1 == 1 {
+            self.clear_drag_pending();
+        }
+        if !main_changed && !drag_changed {
             return false;
         }
-        let old_enabled = !old_suspended && (old_ffc || old_warp);
-        let enabled = !suspended && (ffc || warp);
+        let old_enabled = !old_suspended && (old_ffc || old_warp || old_gid != 0);
+        let enabled = !suspended && (ffc || warp || drag_gid != 0);
         if enabled && !old_enabled {
             self.arm.fetch_add(1, Ordering::SeqCst);
         }
-        // A notification owed for a prior mode must not wake the new mode.
-        self.pending.store(false, Ordering::SeqCst);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if main_changed {
+            // A notification owed for a prior FFC/warp/suspend mode must
+            // not wake the new mode. Drag pending follows its own identity
+            // rule above and is never cleared by an FFC-only change.
+            self.pending.store(false, Ordering::SeqCst);
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         true
+    }
+
+    /// Clear only the pending bit of the current drag demand, leaving its
+    /// identity intact for a later claim. CAS loop: a concurrent retire or
+    /// rearm simply ends the attempt (the packed value already changed).
+    fn clear_drag_pending(&self) {
+        loop {
+            let cur = self.drag_state.load(Ordering::Acquire);
+            if cur & 1 == 0 {
+                return;
+            }
+            if self
+                .drag_state
+                .compare_exchange_weak(cur, cur & !1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 
     /// Claim the single pending owner notification. The swap keeps at most
@@ -216,6 +300,66 @@ impl Shared {
     fn take_notify(&self) -> bool {
         let pending = self.pending.swap(false, Ordering::AcqRel);
         pending && self.ffc_active()
+    }
+
+    /// Claim the pending drag notification for the producer's applied
+    /// gesture identity. The CAS only succeeds from the exact packed
+    /// `(gid, not pending)` snapshot, so a producer for a retired gesture
+    /// can never publish into a rearmed demand (identities are never
+    /// reused). Returns true only on the false->true pending edge.
+    fn claim_drag(&self, gid: u64) -> bool {
+        if gid == 0 || self.stop.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
+            return false;
+        }
+        loop {
+            let cur = self.drag_state.load(Ordering::Acquire);
+            if cur >> 1 != gid || cur & 1 == 1 {
+                return false;
+            }
+            if self
+                .drag_state
+                .compare_exchange_weak(cur, cur | 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // Revalidate after the CAS: a retire/rearm that landed
+                // after it has already replaced the packed value.
+                return self.drag_gid() == gid
+                    && !self.suspended.load(Ordering::Acquire)
+                    && !self.stop.load(Ordering::Acquire);
+            }
+        }
+    }
+
+    /// Take the pending drag notification (called on every owner full
+    /// turn alongside the FFC take, so neither bit strands). Only a
+    /// pending bit still bound to the current demand identity counts,
+    /// and only that bit is cleared: a CAS failure (racing retire,
+    /// rearm, or claim) leaves the new state intact for the next take.
+    /// The signaled owner event alone never counts as a drag wake; this
+    /// take is the fence.
+    fn take_drag_notify(&self) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let cur = self.drag_state.load(Ordering::Acquire);
+        let gid = cur >> 1;
+        if gid == 0 || cur & 1 == 0 {
+            return false;
+        }
+        if self.suspended.load(Ordering::Acquire) {
+            self.clear_drag_pending();
+            return false;
+        }
+        if self
+            .drag_state
+            .compare_exchange(cur, gid << 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.drag_gid() == gid
+            && !self.suspended.load(Ordering::Acquire)
+            && !self.stop.load(Ordering::Acquire)
     }
 
     fn note_registered(&self, arm: u64) {
@@ -344,11 +488,11 @@ impl RawPointerService {
         }
     }
 
-    /// Apply the desired mode and wake the side thread. The witness is
-    /// invalidated synchronously on every disable/suspend and by the arm
-    /// gate on every re-enable.
-    pub fn set_mode(&self, ffc: bool, warp: bool, suspended: bool) {
-        if self.shared.set_mode(ffc, warp, suspended) {
+    /// Apply the desired mode and wake the side thread. `drag_gid` is the
+    /// current transient drag gesture identity (`0` = none); drag-only
+    /// changes preserve FFC pending/filter state (see `Shared::set_mode`).
+    pub fn set_mode(&self, ffc: bool, warp: bool, drag_gid: u64, suspended: bool) {
+        if self.shared.set_mode(ffc, warp, drag_gid, suspended) {
             let _ = crate::ffi::signal_event(&self.control);
         }
     }
@@ -358,10 +502,10 @@ impl RawPointerService {
         let _ = crate::ffi::signal_event(&self.control);
     }
 
-    /// Whether the current arm has a successful registration and publishes
-    /// a readable witness.
+    /// Whether the current arm has a successful registration. Drag-only
+    /// registration counts here even though it never publishes the witness.
     pub fn active(&self) -> bool {
-        self.shared.witness().is_some()
+        self.shared.registered_for_current_arm()
     }
 
     /// Whether the side thread failed permanently (window/pump); the caller
@@ -378,6 +522,11 @@ impl RawPointerService {
     /// Take the pending focus-follows-cursor notification, if any.
     pub fn take_notify(&self) -> bool {
         self.shared.take_notify()
+    }
+
+    /// Take the pending drag notification, if any.
+    pub fn take_drag_notify(&self) -> bool {
+        self.shared.take_drag_notify()
     }
 
     /// The owner notification event for the owner wait.
@@ -406,6 +555,7 @@ impl RawPointerService {
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.valid_arm.store(0, Ordering::SeqCst);
+        self.shared.drag_state.store(0, Ordering::SeqCst);
         let _ = crate::ffi::signal_event(&self.control);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -428,11 +578,23 @@ impl Drop for RawPointerService {
 
 #[cfg(test)]
 impl RawPointerService {
+    /// Test seam: a passive service (all modes off, no side thread, never
+    /// registered in the process-global active slot): production mode
+    /// applies land here without spawning anything.
+    pub(crate) fn test_passive() -> Self {
+        Self {
+            shared: Arc::new(Shared::default()),
+            control: Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            owner_wake: Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            thread: None,
+        }
+    }
+
     /// Test seam: an armed focus-follows-cursor service with one pending
     /// owner notification, without a side thread or delivered input.
     pub(crate) fn test_armed_with_pending_notify() -> Self {
         let shared = Arc::new(Shared::default());
-        assert!(shared.set_mode(true, false, false));
+        assert!(shared.set_mode(true, false, 0, false));
         assert!(shared.claim_notify());
         Self {
             shared,
@@ -445,6 +607,25 @@ impl RawPointerService {
     /// Test seam: claim as the side thread would on its next motion probe.
     pub(crate) fn test_claim_notify(&self) -> bool {
         self.shared.claim_notify()
+    }
+
+    /// Test seam: an armed drag-demand service for `gid` with one pending
+    /// drag notification, without a side thread or delivered input.
+    pub(crate) fn test_armed_with_pending_drag_notify(gid: u64) -> Self {
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, false, gid, false));
+        assert!(shared.claim_drag(gid));
+        Self {
+            shared,
+            control: Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            owner_wake: Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            thread: None,
+        }
+    }
+
+    /// Test seam: claim drag as the side thread would on its next probe.
+    pub(crate) fn test_claim_drag_notify(&self, gid: u64) -> bool {
+        self.shared.claim_drag(gid)
     }
 }
 
@@ -513,6 +694,13 @@ impl MotionCoalescer {
             .as_micros()
             .div_ceil(1000)
             .clamp(1, u128::from(u32::MAX)) as u32
+    }
+
+    /// Whether the trailing deadline is due, without consuming it: the
+    /// caller gates on epoch currency first so an epoch mismatch never
+    /// drops the trailing sample it refuses to run yet.
+    fn is_due(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
     }
 
     /// Consume the trailing deadline once the wait reports it due. A wait
@@ -621,7 +809,9 @@ struct SideState {
     filter: FfcWakeFilter,
     coalescer: MotionCoalescer,
     applied_epoch: u64,
+    applied_drag_epoch: u64,
     ffc: bool,
+    drag_gid: u64,
     enabled: bool,
     registered: bool,
     registered_arm: u64,
@@ -633,7 +823,9 @@ impl SideState {
             filter: FfcWakeFilter::default(),
             coalescer: MotionCoalescer::default(),
             applied_epoch: u64::MAX,
+            applied_drag_epoch: u64::MAX,
             ffc: false,
+            drag_gid: 0,
             enabled: false,
             registered: false,
             registered_arm: 0,
@@ -668,47 +860,24 @@ impl ThreadCtx {
         }
     }
 
-    fn mode_current(&self) -> bool {
+    /// FFC/warp channel currency: only the main epoch gates it, so a
+    /// drag-only identity write can never drop an FFC trailing/leading
+    /// sample that is already due.
+    fn main_current(&self) -> bool {
         !self.shared.stop.load(Ordering::Acquire)
             && self.state.applied_epoch == self.shared.epoch.load(Ordering::Acquire)
     }
 
-    /// Apply the desired mode exactly once per epoch, or on a retry kick.
-    fn apply_mode(&mut self, force: bool) {
-        if self.shared.stop.load(Ordering::Acquire) {
-            return;
-        }
-        let epoch = self.shared.epoch.load(Ordering::Acquire);
-        let changed = epoch != self.state.applied_epoch;
-        if !changed && !force {
-            return;
-        }
-        let ffc = self.shared.ffc.load(Ordering::Acquire);
-        let warp = self.shared.warp.load(Ordering::Acquire);
-        let suspended = self.shared.suspended.load(Ordering::Acquire);
-        let arm = self.shared.arm.load(Ordering::Acquire);
-        // A concurrent mode write during the snapshot is applied on the next
-        // pass instead of mixing two epochs.
-        if self.shared.epoch.load(Ordering::Acquire) != epoch {
-            return;
-        }
-        let enabled = !suspended && (ffc || warp);
-        let action = registration_action(
-            self.state.registered,
-            self.state.registered_arm,
-            enabled,
-            arm,
-            self.shared.release_pending.load(Ordering::Acquire),
-        );
-        if !changed && action == RegistrationAction::None {
-            // An unchanged retry found nothing to do: keep the wake latch
-            // and the applied mode untouched.
-            return;
-        }
-        // Records already queued were accepted by the prior mode. Count them
-        // before this mode change discards their wake effect, so Q2 never
-        // loses activity and re-arm aliasing stays impossible.
-        self.drain_queued_records();
+    /// Drag channel currency: only the drag epoch gates it (the packed
+    /// identity CAS inside `claim_drag` is the second fence).
+    fn drag_current(&self) -> bool {
+        !self.shared.stop.load(Ordering::Acquire)
+            && self.state.applied_drag_epoch == self.shared.drag_epoch.load(Ordering::Acquire)
+    }
+
+    /// Run one registration transition (shared by full and drag-only
+    /// applies; record draining stays at the call sites).
+    fn apply_registration(&mut self, action: RegistrationAction, arm: u64, enabled: bool) {
         match action {
             RegistrationAction::Register => {
                 if register_mouse_source(self.hwnd) {
@@ -740,14 +909,75 @@ impl ThreadCtx {
                 }
             }
         }
+    }
+
+    /// Apply the desired mode exactly once per epoch, or on a retry kick.
+    /// Main-epoch changes keep the original reset/reseed semantics. A
+    /// drag-only identity change (or a kick retrying registration) takes
+    /// the preserving path: only registration transitions run, while the
+    /// FFC pending bit, filter, coalescer, trailing deadline, and queued
+    /// wake effects survive untouched.
+    fn apply_mode(&mut self, force: bool) {
+        if self.shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        let drag_epoch = self.shared.drag_epoch.load(Ordering::Acquire);
+        let main_changed = epoch != self.state.applied_epoch;
+        let drag_changed = drag_epoch != self.state.applied_drag_epoch;
+        if !main_changed && !drag_changed && !force {
+            return;
+        }
+        let ffc = self.shared.ffc.load(Ordering::Acquire);
+        let warp = self.shared.warp.load(Ordering::Acquire);
+        let drag_gid = self.shared.drag_gid();
+        let suspended = self.shared.suspended.load(Ordering::Acquire);
+        let arm = self.shared.arm.load(Ordering::Acquire);
+        // A concurrent mode write during the snapshot is applied on the next
+        // pass instead of mixing two epochs.
+        if self.shared.epoch.load(Ordering::Acquire) != epoch
+            || self.shared.drag_epoch.load(Ordering::Acquire) != drag_epoch
+        {
+            return;
+        }
+        let enabled = !suspended && (ffc || warp || drag_gid != 0);
+        let action = registration_action(
+            self.state.registered,
+            self.state.registered_arm,
+            enabled,
+            arm,
+            self.shared.release_pending.load(Ordering::Acquire),
+        );
+        if !main_changed {
+            // Drag-only or retry-kick apply. Registration transitions still
+            // happen (residue removal stays fail-closed: on Remove the
+            // queued records are counted first, exactly as on a full mode
+            // change), but nothing FFC-local is reset or drained.
+            if action == RegistrationAction::Remove {
+                self.drain_queued_records();
+            }
+            self.apply_registration(action, arm, enabled);
+            self.state.enabled = enabled;
+            self.state.ffc = ffc;
+            self.state.drag_gid = drag_gid;
+            self.state.applied_drag_epoch = drag_epoch;
+            return;
+        }
+        // Records already queued were accepted by the prior mode. Count them
+        // before this mode change discards their wake effect, so Q2 never
+        // loses activity and re-arm aliasing stays impossible.
+        self.drain_queued_records();
+        self.apply_registration(action, arm, enabled);
         self.state.enabled = enabled;
         self.state.ffc = ffc;
+        self.state.drag_gid = drag_gid;
         self.state.filter.reset();
         self.state.coalescer.reset();
         if enabled && ffc {
             self.seed();
         }
         self.state.applied_epoch = epoch;
+        self.state.applied_drag_epoch = drag_epoch;
     }
 
     /// Baseline the wake filter from the live cursor without notifying.
@@ -817,19 +1047,36 @@ impl ThreadCtx {
 
     fn probe(&mut self, now: Instant) {
         self.state.coalescer.note_probe(now);
-        let Some((x, y)) = crate::ffi::cursor_pos() else {
-            return;
-        };
-        let hit = crate::ffi::window_at_point(x, y);
-        let root = if hit == 0 {
-            0
-        } else {
-            crate::ffi::root_of(hit)
-        };
-        // Epoch before the native fg read (see `seed`).
-        let fg_seq = FG_SEQ.load(Ordering::Acquire);
-        let fg = crate::ffi::foreground_window();
-        if self.state.filter.on_probe(root, fg, fg_seq) && self.shared.claim_notify() {
+        let mut signal = false;
+        // Focus-follows-cursor keeps its native root/foreground probe and
+        // filter exactly as before; drag demand never seeds or runs it.
+        // Gated on the main epoch only: a drag-only write racing this
+        // probe must not suppress the FFC branch.
+        if self.state.ffc
+            && self.main_current()
+            && let Some((x, y)) = crate::ffi::cursor_pos()
+        {
+            let hit = crate::ffi::window_at_point(x, y);
+            let root = if hit == 0 {
+                0
+            } else {
+                crate::ffi::root_of(hit)
+            };
+            // Epoch before the native fg read (see `seed`).
+            let fg_seq = FG_SEQ.load(Ordering::Acquire);
+            let fg = crate::ffi::foreground_window();
+            if self.state.filter.on_probe(root, fg, fg_seq) && self.shared.claim_notify() {
+                signal = true;
+            }
+        }
+        // Drag wake: the delivered, coalesced motion record is the whole
+        // decision (no root, foreground, or managed identity read here);
+        // the owner gates the wake on its live gesture tables. A failed
+        // cursor read never suppresses it.
+        if self.state.drag_gid != 0 && self.shared.claim_drag(self.state.drag_gid) {
+            signal = true;
+        }
+        if signal {
             let _ = crate::ffi::signal_event(&self.owner_wake);
         }
     }
@@ -918,11 +1165,25 @@ fn run_loop(ctx: &mut ThreadCtx) {
     }
 }
 
-/// Consume a due trailing deadline and run one coalesced probe when the
-/// source is still live, enabled, and registered for this mode.
+/// Run one coalesced probe for a due trailing deadline when the source
+/// is live, enabled, and registered. Channel currency is checked before
+/// the deadline is consumed: FFC needs only the main epoch current, drag
+/// only the drag epoch, so a drag-only write racing an already-due FFC
+/// trailing sample leaves the deadline pending for the next pass (the
+/// loop-top apply syncs epochs) instead of dropping the wake. A due
+/// deadline with no live channel (disabled/unregistered, warp-only)
+/// is consumed and dropped, exactly as before.
 fn service_due_probe(ctx: &mut ThreadCtx, now: Instant) {
-    let due = ctx.state.coalescer.deadline_due(now);
-    if due && ctx.mode_current() && ctx.state.ffc && ctx.state.enabled && ctx.state.registered {
+    if !ctx.state.coalescer.is_due(now) {
+        return;
+    }
+    if !ctx.state.enabled || !ctx.state.registered || (!ctx.state.ffc && ctx.state.drag_gid == 0) {
+        let _ = ctx.state.coalescer.deadline_due(now);
+        return;
+    }
+    let ffc_ready = ctx.state.ffc && ctx.main_current();
+    let drag_ready = ctx.state.drag_gid != 0 && ctx.drag_current();
+    if ffc_ready || drag_ready {
         ctx.probe(now);
     }
 }
@@ -933,8 +1194,11 @@ fn service_due_probe(ctx: &mut ThreadCtx, now: Instant) {
 fn pump_messages(ctx: &mut ThreadCtx) {
     let mut motion = false;
     for _ in 0..MAX_MESSAGES_PER_WAKE {
-        let current = !ctx.shared.stop.load(Ordering::Acquire)
-            && ctx.shared.epoch.load(Ordering::Acquire) == ctx.state.applied_epoch;
+        // Consume while either channel is still applied-current; only a
+        // fully stale mode stops the batch (the imminent apply drains
+        // and counts the rest). A drag-only write therefore never drops
+        // queued FFC motion mid-batch, and vice versa.
+        let current = ctx.main_current() || ctx.drag_current();
         if !current {
             break;
         }
@@ -955,7 +1219,11 @@ fn pump_messages(ctx: &mut ThreadCtx) {
             }
         }
     }
-    if motion && ctx.state.ffc && ctx.state.registered && ctx.mode_current() {
+    if motion
+        && ctx.state.registered
+        && ((ctx.state.ffc && ctx.main_current())
+            || (ctx.state.drag_gid != 0 && ctx.drag_current()))
+    {
         ctx.on_motion(Instant::now());
     }
 }
@@ -1235,7 +1503,7 @@ mod tests {
     #[test]
     fn warp_only_publication_never_wakes_the_owner() {
         let shared = Shared::default();
-        assert!(shared.set_mode(false, true, false));
+        assert!(shared.set_mode(false, true, 0, false));
         arm(&shared);
         assert_eq!(shared.witness(), Some(1));
         assert!(!shared.claim_notify());
@@ -1246,7 +1514,7 @@ mod tests {
         assert!(!shared.take_notify());
         // Turning focus-follows-cursor on keeps the registration and arms
         // the wake channel without bumping the generation.
-        assert!(shared.set_mode(true, true, false));
+        assert!(shared.set_mode(true, true, 0, false));
         assert_eq!(shared.witness(), Some(3));
         assert!(shared.claim_notify());
         assert!(!shared.claim_notify());
@@ -1256,15 +1524,299 @@ mod tests {
     }
 
     #[test]
+    fn drag_only_demand_is_separate_from_ffc_and_witness() {
+        let shared = Shared::default();
+        assert!(shared.set_mode(false, false, 1, false));
+        let arm = arm(&shared);
+        // Drag registration never publishes the pointer-activity witness
+        // (warp/FFC policy unchanged) but counts as registered for retry.
+        assert_eq!(shared.witness(), None);
+        assert!(shared.registered_for_current_arm());
+        assert!(shared.claim_drag(1));
+        assert!(!shared.claim_drag(1));
+        assert!(!shared.claim_notify());
+        assert!(shared.take_drag_notify());
+        assert!(!shared.take_drag_notify());
+        assert!(!shared.take_notify());
+        shared.count_record();
+        assert_eq!(shared.witness(), None);
+        let generation = shared.generation.load(Ordering::SeqCst);
+        // Warp on during drag keeps the same arm/registration and only then
+        // publishes the current generation.
+        assert!(shared.set_mode(false, true, 1, false));
+        assert_eq!(shared.arm.load(Ordering::SeqCst), arm);
+        assert_eq!(shared.witness(), Some(generation));
+        // Drag off keeps the warp witness and stops drag claims.
+        assert!(shared.set_mode(false, true, 0, false));
+        assert!(!shared.claim_drag(1));
+        assert_eq!(shared.witness(), Some(generation));
+    }
+
+    #[test]
+    fn drag_disarm_suspend_and_stop_suppress_stale_wakes() {
+        let shared = Shared::default();
+        assert!(shared.set_mode(false, false, 1, false));
+        arm(&shared);
+        assert!(shared.claim_drag(1));
+        // Disarm clears a claimed-but-untaken drag wake synchronously.
+        assert!(shared.set_mode(false, false, 0, false));
+        assert!(!shared.take_drag_notify());
+        assert!(!shared.claim_drag(1));
+        // Suspension likewise clears and blocks claims.
+        assert!(shared.set_mode(false, false, 1, false));
+        assert!(shared.claim_drag(1));
+        assert!(shared.set_mode(false, false, 1, true));
+        assert!(!shared.take_drag_notify());
+        assert!(!shared.claim_drag(1));
+        assert!(!shared.registered_for_current_arm());
+        // Resume does not resurrect the suspended bit; fresh motion claims.
+        assert!(shared.set_mode(false, false, 1, false));
+        assert!(!shared.take_drag_notify());
+        assert!(shared.claim_drag(1));
+        assert!(shared.take_drag_notify());
+        // Stop blocks any later claim or take.
+        shared.stop.store(true, Ordering::SeqCst);
+        assert!(!shared.claim_drag(1));
+        assert!(!shared.take_drag_notify());
+    }
+
+    #[test]
+    fn drag_only_toggles_preserve_ffc_pending_and_epochs() {
+        // Interleaved FFC/drag mode writes at the shared layer: arming or
+        // retiring drag alone must never clear an owed FFC wake, bump the
+        // FFC arm, or advance the main epoch the side thread resets on.
+        let shared = Shared::default();
+        assert!(shared.set_mode(true, false, 0, false));
+        let arm = arm(&shared);
+        let epoch = shared.epoch.load(Ordering::SeqCst);
+        let drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        assert!(shared.claim_notify());
+        assert!(shared.set_mode(true, false, 7, false));
+        assert_eq!(shared.epoch.load(Ordering::SeqCst), epoch);
+        assert_eq!(shared.drag_epoch.load(Ordering::SeqCst), drag_epoch + 1);
+        assert_eq!(shared.arm.load(Ordering::SeqCst), arm);
+        assert!(shared.take_notify());
+        // Retiring drag preserves the FFC pending bit too, while the drag
+        // pending bound to the retired identity is fenced off.
+        assert!(shared.claim_notify());
+        assert!(shared.claim_drag(7));
+        assert!(shared.set_mode(true, false, 0, false));
+        assert_eq!(shared.epoch.load(Ordering::SeqCst), epoch);
+        assert!(!shared.take_drag_notify());
+        assert!(shared.take_notify());
+        // Re-presenting the same drag identity preserves its pending bit
+        // even across an FFC toggle; a main change still clears only the
+        // FFC pending bit.
+        assert!(shared.set_mode(true, false, 7, false));
+        assert!(shared.claim_drag(7));
+        assert!(shared.set_mode(false, false, 7, false));
+        assert!(shared.take_drag_notify());
+        assert!(shared.set_mode(true, false, 7, false));
+        assert!(shared.claim_notify());
+        assert!(shared.set_mode(false, false, 7, false));
+        assert!(!shared.take_notify());
+    }
+
+    #[test]
+    fn stale_drag_producer_cannot_publish_into_rearmed_demand() {
+        // The packed (identity, pending) CAS fences producers across
+        // retire/rearm/supersede: an old gesture's claim can never land in
+        // a new demand, and the owner take revalidates identity so the
+        // signaled owner event alone cannot bypass the fence.
+        let shared = Shared::default();
+        assert!(shared.set_mode(false, false, 1, false));
+        assert!(!shared.claim_drag(2));
+        assert!(!shared.claim_drag(0));
+        assert!(shared.claim_drag(1));
+        assert!(shared.take_drag_notify());
+        // Pending owed to gesture 1 dies with its retirement.
+        assert!(shared.claim_drag(1));
+        assert!(shared.set_mode(false, false, 0, false));
+        assert!(!shared.take_drag_notify());
+        assert!(!shared.claim_drag(1));
+        // Rearm under a fresh identity: the old producer and its pending
+        // are both fenced; only the new identity can claim and be taken.
+        assert!(shared.set_mode(false, false, 2, false));
+        assert!(!shared.claim_drag(1));
+        assert!(!shared.take_drag_notify());
+        assert!(shared.claim_drag(2));
+        assert!(shared.take_drag_notify());
+        // Supersede in place behaves the same way.
+        assert!(shared.claim_drag(2));
+        assert!(shared.set_mode(false, false, 3, false));
+        assert!(!shared.take_drag_notify());
+        assert!(!shared.claim_drag(2));
+        assert!(shared.claim_drag(3));
+        assert!(shared.take_drag_notify());
+        assert!(!shared.take_drag_notify());
+    }
+
+    #[test]
+    fn drag_only_probe_and_trailing_deadline_claim_without_ffc() {
+        // Production side-thread probe entrypoint, drag-only: the coalesced
+        // motion claims the drag pending bit without ever seeding or
+        // running the FFC filter.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, false, 1, false));
+        arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.drag_gid = 1;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        let now = Instant::now();
+        ctx.probe(now);
+        assert!(shared.take_drag_notify());
+        assert!(!shared.take_notify());
+        assert!(!ctx.state.filter.seeded);
+        // Trailing deadline: sub-window motion arms one deadline, and the
+        // due service claims drag through the same probe.
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        service_due_probe(&mut ctx, now + ms(4));
+        assert!(shared.take_drag_notify());
+        assert!(!shared.take_notify());
+        // With drag demand withdrawn the due service claims nothing.
+        ctx.state.drag_gid = 0;
+        ctx.state.coalescer.on_motion(now + ms(10));
+        ctx.state.coalescer.note_probe(now + ms(10));
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(11)),
+            MotionAction::Arm(ms(3))
+        );
+        service_due_probe(&mut ctx, now + ms(14));
+        assert!(!shared.take_drag_notify());
+    }
+
+    #[test]
+    fn drag_only_apply_preserves_ffc_filter_coalescer_and_trailing() {
+        // Production apply entrypoint, interleaved: with FFC active,
+        // seeded, and a trailing deadline armed, drag arm/disarm applies
+        // take the preserving path (no drain, no filter/coalescer reset,
+        // no reseed), while a real FFC mode change still resets.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(true, false, 0, false));
+        let arm = arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.ffc = true;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.registered_arm = arm;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        ctx.state.filter.seed(11, 22, 3);
+        let now = Instant::now();
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        assert!(shared.claim_notify());
+        // Drag arm: preserving apply.
+        assert!(shared.set_mode(true, false, 9, false));
+        ctx.apply_mode(false);
+        assert_eq!(ctx.state.drag_gid, 9);
+        assert!(ctx.main_current() && ctx.drag_current());
+        assert!(ctx.state.filter.seeded);
+        assert_eq!(ctx.state.filter.last_root, 11);
+        assert_eq!(ctx.state.filter.last_fg, 22);
+        assert_eq!(ctx.state.coalescer.deadline, Some(now + ms(4)));
+        assert!(shared.take_notify());
+        // Interleaved drag claim through the production probe.
+        ctx.probe(now + ms(5));
+        assert!(shared.take_drag_notify());
+        // Drag retire: preserving apply again (re-baseline the filter the
+        // probe's native FFC branch may have updated, and drain any FFC
+        // wake that branch claimed so the retire leg starts clean).
+        let _ = shared.take_notify();
+        ctx.state.filter.seed(11, 22, 3);
+        assert!(shared.claim_notify());
+        assert!(shared.set_mode(true, false, 0, false));
+        ctx.apply_mode(false);
+        assert_eq!(ctx.state.drag_gid, 0);
+        assert!(ctx.state.filter.seeded);
+        assert_eq!(ctx.state.filter.last_root, 11);
+        assert_eq!(ctx.state.filter.last_fg, 22);
+        assert!(shared.take_notify());
+        // A genuine FFC mode change keeps the original reset semantics.
+        assert!(shared.set_mode(false, false, 0, false));
+        ctx.apply_mode(false);
+        assert!(!ctx.state.ffc);
+        assert!(!ctx.state.filter.seeded);
+        assert_eq!(ctx.state.coalescer.deadline, None);
+    }
+
+    #[test]
+    fn drag_only_epoch_mismatch_does_not_drop_due_ffc_trailing() {
+        // Deterministic regression: an FFC trailing deadline is due and a
+        // drag-only owner write lands (drag epoch stale, main epoch
+        // current) before the side thread applies it. The due service
+        // must still run the probe for FFC (main-epoch currency only)
+        // instead of consuming the deadline and dropping the wake; the
+        // drag claim stays fenced until the preserving apply syncs.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(true, false, 0, false));
+        let arm = arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.ffc = true;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.registered_arm = arm;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        ctx.state.filter.seed(11, 22, 3);
+        let now = Instant::now();
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        // Drag-only write, deliberately not applied on the side thread.
+        assert!(shared.set_mode(true, false, 9, false));
+        assert!(ctx.main_current());
+        assert!(!ctx.drag_current());
+        service_due_probe(&mut ctx, now + ms(4));
+        // The probe ran for FFC despite the stale drag epoch: it stamped
+        // the coalescer and consumed the deadline, while no drag wake
+        // was claimed for the unapplied identity.
+        assert_eq!(ctx.state.coalescer.last_probe, Some(now + ms(4)));
+        assert_eq!(ctx.state.coalescer.deadline, None);
+        assert!(!shared.take_drag_notify());
+        // The preserving apply then syncs the drag channel untouched.
+        ctx.apply_mode(false);
+        assert!(ctx.drag_current());
+        assert_eq!(ctx.state.drag_gid, 9);
+        assert!(ctx.state.filter.seeded);
+    }
+
+    #[test]
     fn suspend_disable_and_rearm_never_alias_old_baselines() {
         let shared = Shared::default();
-        assert!(shared.set_mode(true, false, false));
+        assert!(shared.set_mode(true, false, 0, false));
         let first_arm = arm(&shared);
         let baseline = shared.witness().expect("armed witness");
         assert!(shared.claim_notify());
         assert!(shared.take_notify());
         // Suspend: unavailable immediately and on the applied removal.
-        assert!(shared.set_mode(true, false, true));
+        assert!(shared.set_mode(true, false, 0, true));
         assert_eq!(shared.witness(), None);
         assert!(!shared.claim_notify());
         assert_eq!(
@@ -1274,11 +1826,11 @@ mod tests {
         shared.note_removed();
         assert_eq!(shared.witness(), None);
         // Off after suspend stays unavailable.
-        assert!(shared.set_mode(false, false, false));
+        assert!(shared.set_mode(false, false, 0, false));
         assert_eq!(shared.witness(), None);
         // Rearm registers a fresh arm and a strictly newer generation, so
         // the pre-suspend baseline can never compare equal.
-        assert!(shared.set_mode(true, false, false));
+        assert!(shared.set_mode(true, false, 0, false));
         let second_arm = shared.arm.load(Ordering::SeqCst);
         assert_ne!(first_arm, second_arm);
         assert_eq!(
@@ -1300,10 +1852,10 @@ mod tests {
     #[test]
     fn failed_release_hides_the_witness_and_stays_pending() {
         let shared = Shared::default();
-        assert!(shared.set_mode(true, false, false));
+        assert!(shared.set_mode(true, false, 0, false));
         let arm = arm(&shared);
         assert!(shared.witness().is_some());
-        assert!(shared.set_mode(false, false, false));
+        assert!(shared.set_mode(false, false, 0, false));
         assert_eq!(shared.witness(), None);
         assert_eq!(
             registration_action(true, arm, false, arm, false),
@@ -1350,7 +1902,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut service = RawPointerService::start().expect("raw pointer service start");
         // Warp-only: the witness is published, but publication never wakes.
-        service.set_mode(false, true, false);
+        service.set_mode(false, true, 0, false);
         assert!(
             wait_for_active(&service),
             "registration did not complete (diag {:?})",
@@ -1364,12 +1916,12 @@ mod tests {
         );
         // Focus-follows-cursor on keeps the same registration and enables
         // the wake channel without advancing the witness.
-        service.set_mode(true, true, false);
+        service.set_mode(true, true, 0, false);
         assert_eq!(pointer_activity(), Some(armed));
         assert!(!service.take_notify());
         // Suspend removes the registration synchronously (witness hidden
         // immediately) and reports the release.
-        service.set_mode(true, false, true);
+        service.set_mode(true, false, 0, true);
         assert_eq!(pointer_activity(), None);
         assert!(!service.dead());
         let start = Instant::now();
@@ -1389,12 +1941,44 @@ mod tests {
         assert_eq!(pointer_activity(), None);
         // Rearm publishes a strictly newer generation: a baseline captured
         // before the suspension cannot alias it.
-        service.set_mode(true, false, false);
+        service.set_mode(true, false, 0, false);
         assert!(wait_for_active(&service), "rearm did not register");
         let rearmed = pointer_activity().expect("witness after rearm");
         assert!(rearmed > armed, "{rearmed} !> {armed}");
         // Disable hides the witness and removes the registration.
-        service.set_mode(false, false, false);
+        service.set_mode(false, false, 0, false);
+        assert_eq!(pointer_activity(), None);
+        // Drag-only demand registers on the real side thread without
+        // publishing the witness or arming the FFC pending bit.
+        service.set_mode(false, false, 1, false);
+        assert!(
+            wait_for_active(&service),
+            "drag-only registration did not complete"
+        );
+        assert_eq!(pointer_activity(), None);
+        assert!(service.test_claim_drag_notify(1));
+        assert!(!service.test_claim_drag_notify(1));
+        assert!(service.take_drag_notify());
+        assert!(!service.take_notify());
+        assert!(service.test_claim_drag_notify(1));
+        // Disarm (END) clears the stale pending bit synchronously and the
+        // side thread removes the registration.
+        service.set_mode(false, false, 0, false);
+        assert!(!service.take_drag_notify());
+        assert!(!service.test_claim_drag_notify(1));
+        let start = Instant::now();
+        let mut removed = false;
+        while start.elapsed() < Duration::from_secs(3) {
+            if let Some((_, diag)) = service.take_diag(0)
+                && diag.op == "remove"
+            {
+                assert!(diag.ok, "drag release failed");
+                removed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(removed, "drag release outcome never reported");
         assert_eq!(pointer_activity(), None);
         service.stop();
         assert_eq!(pointer_activity(), None);
@@ -1576,7 +2160,7 @@ mod live_probe {
         let mut service = RawPointerService::start().unwrap_or_else(|| {
             panic!("refused: raw pointer service failed to start; no input sent")
         });
-        service.set_mode(false, true, false);
+        service.set_mode(false, true, 0, false);
         let baseline = wait_witness(Duration::from_secs(2)).unwrap_or_else(|| {
             panic!("refused: raw pointer witness did not register; no input sent")
         });

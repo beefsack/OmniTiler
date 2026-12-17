@@ -1564,6 +1564,309 @@ fn pd_stage_open_gesture(fx: &mut Fx, kind: crate::group_underlay::MoveSizeKind)
     frame
 }
 
+/// Script the identity seams `window_identity` consumes for the mover,
+/// so a production START drain can prove its fresh key exactly as a
+/// live member would.
+fn pd_drag_identity_seams(fx: &mut Fx) -> super::observe::TestObservedProcess {
+    // Passive wake: the refresh arm lands on a thread-less seam service,
+    // never the real process-global side thread (its registration proof
+    // stays in the serial lifecycle test).
+    fx.state.cursor_wake = super::cursor_wake::CursorWake::test_passive();
+    super::observe::clear_observed_process_cache();
+    super::observe::inject_observed_window_pid(MOVER_HWND, MOVER_PID);
+    super::observe::inject_observed_process(MOVER_PID, mover_identity(&fx.me), true, Ok(0x2000))
+}
+
+fn pd_drain_drag_event(fx: &mut Fx, event: super::observe::HookEvent) {
+    {
+        let queue_arc = super::observe::hook_queue();
+        let mut queue = queue_arc.lock().expect("hook queue");
+        queue.clear();
+        queue.push(event);
+    }
+    let log = crate::owner_log::OwnerLog::disabled();
+    super::run_loop_wait::drain_hook_edges(&mut fx.state, &fx.me, &log);
+}
+
+fn pd_mover_frame(fx: &Fx) -> Rect {
+    fx.seed
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == MOVER_TOKEN)
+        .and_then(|row| row.effective_frame)
+        .expect("seed frames the mover")
+}
+
+/// Run the production refresh (the single drag arm point) with empty
+/// injected observation and non-suspended seams re-armed per call. Sets
+/// the real live-settings fixture the production arm requires (proof
+/// paths without live settings never arm).
+fn pd_refresh_drag(fx: &mut Fx) {
+    if fx.state.settings_live.is_none() {
+        fx.state.settings_live = Some(crate::settings::LiveSettings::fresh(
+            crate::settings::Settings::default(),
+            None,
+        ));
+    }
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    super::refresh_drag_preview(
+        &mut fx.state,
+        &fx.me,
+        &fx.store,
+        &fx.dir,
+        &fx.fulls,
+        &fx.areas,
+    );
+}
+
+#[test]
+fn drag_demand_registers_on_proved_start_and_retires_on_loss() {
+    // Production START drain + refresh: capture proves the fresh key,
+    // binds the scoped member, and the refresh arms demand under the
+    // gesture identity. The cheap candidate alone never arms. Every
+    // later loss leg (token drift, tag drift, scope loss, identity
+    // death, Esc latch, END) retires demand on the same refresh, and
+    // the retired identity never rearms for that gesture even when
+    // the proof is restored (only a fresh START's new identity may).
+    let mut fx = pd_fixture(true);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    let live = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    assert!(fx.state.active.contains(&MOVER_HWND));
+    assert!(fx.state.gesture_preview_start.contains_key(&MOVER_HWND));
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    assert_eq!(super::drag_candidate_gid(&fx.state), gid);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid);
+    // Token drift under the frozen key fences demand; restoring the
+    // token does not rearm the retired identity for this gesture.
+    let key = mover_key();
+    fx.state
+        .member_tokens
+        .insert(key.clone(), "w-other".to_owned());
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    fx.state.member_tokens.insert(key, MOVER_TOKEN.to_owned());
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Member-tag drift likewise: the identity stays retired.
+    fx.state
+        .gesture_start_tag
+        .insert(MOVER_HWND, Some("stale-tag".to_owned()));
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    fx.state.gesture_start_tag.insert(MOVER_HWND, None);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Scope loss retires demand durably for this gesture too.
+    fx.state.managed.remove(&MOVER_HWND);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    fx.state.managed.insert(MOVER_HWND);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Identity death (recycled process) retires demand same refresh.
+    live.kill();
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Esc latch retires demand while the native hold persists.
+    fx.state.esc_latched.insert(MOVER_HWND);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Production END drain closes the gesture and its demand.
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeEnd(MOVER_HWND as isize, Some((10, 10)), 7),
+    );
+    assert!(!fx.state.active.contains(&MOVER_HWND));
+    assert_eq!(super::drag_candidate_gid(&fx.state), 0);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    super::observe::clear_observed_process_cache();
+}
+
+#[test]
+fn drag_demand_retires_on_topology_loss_esc_and_multi_mover() {
+    // Scope/topology loss: the START output leaves the wire topology,
+    // so the refresh's `wire_of` proof fails and demand retires on the
+    // same refresh instead of waking turns indefinitely.
+    let mut fx = pd_fixture(true);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    let _live = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid);
+    let wire = fx.state.output_tokens.remove(DEV_A).expect("seeded wire");
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Restoring the topology still cannot rearm the retired identity;
+    // only a fresh START (new identity, after END settle) arms again.
+    fx.state.output_tokens.insert(DEV_A.to_owned(), wire);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeEnd(MOVER_HWND as isize, Some((10, 10)), 7),
+    );
+    let _restaged = pd_seed_observed(&mut fx);
+    super::gesture_tick::gesture_tick(
+        &mut fx.state,
+        &fx.me,
+        &fx.store,
+        &fx.dir,
+        &fx.fulls,
+        &fx.areas,
+        &[MOVER_HWND],
+    );
+    assert!(!fx.state.gesture_seq.contains_key(&MOVER_HWND));
+    let _live2 = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    let gid2 = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("fresh START allocates a new gesture identity");
+    assert_ne!(gid2, gid);
+    assert_eq!(super::drag_candidate_gid(&fx.state), gid2);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid2);
+    // Esc latch from the armed state retires demand (fresh fixture:
+    // the Esc refresh consumes the binding permanently).
+    let mut fx = pd_fixture(true);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    let _live = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid);
+    fx.state.esc_latched.insert(MOVER_HWND);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Multi-mover: a second managed candidate (unbound, no fresh key)
+    // joins. The cheap candidate counts movers before any binding
+    // filter, so it yields none, and the refresh refuses both.
+    let mut fx = pd_fixture(true);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    let _live = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), gid);
+    let sib_frame = fx
+        .seed
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == SIB_TOKEN)
+        .and_then(|row| row.effective_frame)
+        .expect("seed frames the sibling");
+    fx.state.stable.insert(SIB_HWND, sib_frame);
+    fx.state.managed.insert(SIB_HWND);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(SIB_HWND as isize, 7),
+    );
+    assert!(fx.state.active.contains(&SIB_HWND));
+    assert!(!fx.state.gesture_preview_start.contains_key(&SIB_HWND));
+    assert_eq!(super::drag_candidate_gid(&fx.state), 0);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    super::observe::clear_observed_process_cache();
+}
+
+#[test]
+fn drag_demand_never_registers_without_fresh_key_proof() {
+    // No identity proof at START: capture stores no key and no binding,
+    // so demand never registers even though the gesture is active and
+    // managed.
+    let mut fx = pd_fixture(true);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    super::observe::clear_observed_process_cache();
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    assert!(fx.state.active.contains(&MOVER_HWND));
+    assert!(!fx.state.gesture_start_key.contains_key(&MOVER_HWND));
+    assert!(!fx.state.gesture_preview_start.contains_key(&MOVER_HWND));
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    // Recycled member: the fresh key proves a different creation than
+    // the scoped member key, so binding selection refuses it and demand
+    // never registers on the stale scoped row.
+    let mut fx = pd_fixture(true);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    super::observe::clear_observed_process_cache();
+    super::observe::inject_observed_window_pid(MOVER_HWND, MOVER_PID);
+    let mut recycled = mover_identity(&fx.me);
+    recycled.process_creation = "creation-recycled".to_owned();
+    let _live = super::observe::inject_observed_process(MOVER_PID, recycled, true, Ok(0x2000));
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    assert!(fx.state.gesture_start_key.contains_key(&MOVER_HWND));
+    assert!(!fx.state.gesture_preview_start.contains_key(&MOVER_HWND));
+    // The cheap candidate names the gesture, but the refresh's
+    // no-start refusal keeps demand disarmed: candidate alone never arms.
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    assert_eq!(super::drag_candidate_gid(&fx.state), gid);
+    pd_refresh_drag(&mut fx);
+    assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
+    super::observe::clear_observed_process_cache();
+}
+
 #[test]
 fn gesture_ingress_maps_single_open_gesture() {
     // Normalized producer mapping: the first tick carrying the open

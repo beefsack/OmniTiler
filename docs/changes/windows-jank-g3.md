@@ -19,6 +19,18 @@ The existing location pump reaches the production owner wait and refresh path; t
 - **Transient Raw Input drag demand (approved, User 2026-12-17):** reuse the [existing off-owner witness](../decisions/windows.md#windows-focus-follows-cursor-motion-source) and its coalescing, with a separate pending drag wake (separate from FFC filtering) while a scoped managed native gesture is open. Register on proved START, retire demand on END, cancellation, lifetime or scope loss, suspension and stop; no registration for drag at idle or while suspended. Keep the FFC filter unchanged. Registration is asynchronous, so START-to-registration motion is not guaranteed; keep current END cursor proof and verify outline, clamp and ordinary moves on a physical host. Approved as a narrow amendment to the decision's allowed registration and wake conditions, not a new v4 lane.
 - **Force FFC on while dragging:** incurs the same registration-policy change without covering within-root motion; reject. Keep the 100 ms armed-only timer until physical outline, clamp and ordinary drag moves verify coverage; then remove it.
 
+The transient demand is implemented on the off-owner witness. A scoped START
+must pass the existing preview lifetime and scope proofs before registration
+is requested. The pending drag wake is bound to that gesture, separate from
+FFC; retirement does not change the END cursor proof. Offline regressions
+cover START, wake delivery, retirement and FFC independence.
+
+[Native guard-checked drag trials](../live-windows-testing.md#transient-raw-input-drag-demand-2026-12-18)
+observed moving previews and committed END with ordinary and outline drags in
+both builds. The clamped case did not qualify, and the timer-free trace could
+not join a paint acknowledgement for the second zone in either passing
+native readback. The 100 ms deadline and its open-gesture wake promotion stay.
+
 ## D4.2 asynchronous frame settlement — resolved (User 2026-12-17)
 
 The [approved async API](../decisions/windows.md#windows-async-window-positioning-swp_asyncwindowpos) posts cross-queue `SetWindowPos`; the return does not establish that the target processed it. [`world_diff.rs`](../../crates/tiler-windows/src/tiling_sys/world_diff.rs) currently reads the frame immediately after dispatch, and [`world_frames.rs`](../../crates/tiler-core/src/world_frames.rs) interprets an accepted corroborated mismatch as a clamp and may learn a minimum. With only the flag changed, old frame F0 can be reported as post-write proof and wrongly pin a clamp or minimum. If newer target B equals F0, the no-op gate skips B before queued A arrives; if B differs, it can dispatch before A settles. A location event identifies the changed HWND, not the request. It cannot distinguish a clamped/no-op post, a DPI rebase, or an external move; a clamped or no-op async `SetWindowPos` may emit no `EVENT_OBJECT_LOCATIONCHANGE` at all, so location events alone cannot distinguish still-queued from clamped/refused. The float and membership lanes also rely on same-pass proof; membership can exhaust its write authority before a cross-DPI arrival can prove itself. The flag-only attempt passed existing native unit tests but was withdrawn for these semantic failures.
