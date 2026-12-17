@@ -266,7 +266,7 @@ window; source evidence, not live frame/render acceptance):
 
 | Minimal action sequence | Tagged reference evidence | Unsupported outcomes |
 | --- | --- | --- |
-| With ordinary floating A focused and an eligible tiling neighbour in the resize direction after retiling, issue `floating toggle; resize grow right` in one command sequence. | i3 4.25.1 reparents A into tiling [before the next command](https://github.com/i3/i3/blob/4.25.1/src/floating.c#L419-L448); [resize selects the tiled split](https://github.com/i3/i3/blob/4.25.1/src/commands.c#L544-L585). sway 1.12 likewise [updates tiling membership](https://github.com/swaywm/sway/blob/1.12/sway/tree/container.c#L941-L1039) before [resize reads it](https://github.com/swaywm/sway/blob/1.12/sway/commands/resize.c#L505-L552). | Other reference WMs and live native geometry/settlement TBD. |
+| With ordinary floating A focused and an eligible tiling neighbour in the resize direction after retiling, issue `floating toggle; resize grow right` in one command sequence. | i3 4.25.1 reparents A into tiling [before the next command](https://github.com/i3/i3/blob/4.25.1/src/floating.c#L419-L448); [resize selects the tiled split](https://github.com/i3/i3/blob/4.25.1/src/commands.c#L544-L585). sway 1.12 likewise [updates tiling membership](https://github.com/swaywm/sway/blob/1.12/sway/tree/container.c#L941-L1016) before [resize reads it](https://github.com/swaywm/sway/blob/1.12/sway/commands/resize.c#L522-L552) (source-only). | Other reference WMs and live native geometry/settlement TBD. |
 
 ### Keyboard resize refusal discriminator
 
