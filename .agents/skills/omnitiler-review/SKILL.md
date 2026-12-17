@@ -87,6 +87,7 @@ something looks subtle or surprising.
 ### E. Test Honesty & Verification (`docs/principles.md#testing`)
 - Fixtures match real producer wire shapes (sentinel values, native types, object disappearance).
 - Regression tests drive production entry points (reports, commands, adapter events) rather than hand-seeding internal state or calling internal helpers directly, except where the real path cannot run in tests with the reason stated in the test (`docs/principles.md#testing`).
+- When an offline regression changes internal state before calling a production dispatcher, check whether an intermediate preamble (such as `ensure_workspace_assignments` or observation sync) repairs the change or re-admits the subject before the code under test runs.
 - For string-parsed log or trace assertions in unit tests, cross-check the test fixture string against the producer's exact `format!`/`Debug` implementation (including newtype `Debug` formatting) so synthetic fixtures cannot mask a real-output mismatch.
 - Whenever a commit modifies existing test assertions, confirm the change reflects intended spec/contract semantics rather than hiding a regression.
 - Verify offline vs live evidence honesty: live-untested items must not be marked fully closed without keeping deferred live verification tracked in `docs/backlog.md` or port notes.

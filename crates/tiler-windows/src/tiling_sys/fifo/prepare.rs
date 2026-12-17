@@ -241,7 +241,7 @@ fn prepare_directional(
             continued,
             member_key: Some(member_key),
             explicit: !merged,
-            trailing,
+            trailing: false,
         }),
     }
 }
@@ -669,7 +669,7 @@ fn prepare_float(
             origin_token: origin.token.clone(),
             from: Some(from),
             explicit: !merged,
-            is_float: if trailing { None } else { Some(is_float) },
+            is_float: Some(is_float),
         }),
     }
 }

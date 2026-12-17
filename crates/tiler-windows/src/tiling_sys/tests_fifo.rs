@@ -2238,10 +2238,20 @@ fn fifo_select_then_maximize_settled_ws2_maximizes_b() {
     fifo_teardown(fx);
 }
 
-/// Sabotage stamped w-a's stored member tag, so any pre-cut
-/// revalidation of A fails identity-changed (the former fullscreen /
-/// chord-target paths then dropped A's member state). Returns A's key.
-fn sabotage_a_member_tag(fx: &mut FifoFixture) -> crate::native_guards::WindowKey {
+/// Arm the stamped-A discriminator for the trailing-bypass tests.
+/// A's stored tag and identity stay intact, so
+/// `ensure_workspace_assignments` neither drops nor heals A (deleting
+/// either is repaired there before prepare runs, which made the old
+/// sabotage vacuous). Instead A becomes listed host `a.exe` with no
+/// live `child.exe`, while B is the non-host `b.exe`: the former
+/// pre-cut revalidation of stamped A fails closed at the hosted
+/// gate (`scope-excluded`; fullscreen via `revalidate_target`
+/// after its live pid check - offline that check fails closed
+/// first on the fake HWND), while the trailing `CurrentFocus`
+/// path never revalidates A and executes on B. Observed rows,
+/// admitted member identities, and the fake process identities all
+/// carry the new exes so every gate reads the same discriminator.
+fn arm_stamped_a_hosted_discriminator(fx: &mut FifoFixture) -> crate::native_guards::WindowKey {
     let a_key = fx
         .state
         .member_tokens
@@ -2249,12 +2259,88 @@ fn sabotage_a_member_tag(fx: &mut FifoFixture) -> crate::native_guards::WindowKe
         .find(|key| key.hwnd == 101)
         .expect("w-a member key")
         .clone();
-    fx.state.member_tags.remove(&a_key);
-    assert!(
-        !fx.state.member_tags.contains_key(&a_key),
-        "precondition: A's stored tag sabotaged"
+    let b_key = fx
+        .state
+        .member_tokens
+        .keys()
+        .find(|key| key.hwnd == 102)
+        .expect("w-b member key")
+        .clone();
+    for (key, exe) in [(&a_key, "a.exe"), (&b_key, "b.exe")] {
+        fx.state
+            .member_identity
+            .get_mut(key)
+            .expect("seeded member identity intact")
+            .exe_path = exe.to_owned();
+        fx.observed
+            .iter_mut()
+            .find(|window| window.hwnd == key.hwnd)
+            .expect("seeded observed row")
+            .identity
+            .exe_path = exe.to_owned();
+        crate::product_hide::sys::fake::with_mut(key.hwnd, |window| {
+            window.process.exe_path = exe.to_owned();
+        })
+        .expect("seeded fake window");
+    }
+    fx.state.scope_hosts = vec![crate::tiling::ScopeHostChild {
+        host: "a.exe".to_owned(),
+        child: "child.exe".to_owned(),
+    }];
+    assert_eq!(
+        fx.state.member_tags.get(&a_key).map(String::as_str),
+        Some("tag-101"),
+        "precondition: A's stored tag intact, so assignment reconciliation does not drop/heal A"
     );
     a_key
+}
+
+/// Exact intact member state for stamped A after a bypassed cut: the
+/// original token, tag, identity (now `a.exe`), and home, not merely
+/// a re-admitted `member_tokens` entry under a fresh token.
+fn assert_stamped_a_intact(fx: &FifoFixture, a_key: &crate::native_guards::WindowKey) {
+    assert_eq!(
+        fx.state.member_tokens.get(a_key).map(String::as_str),
+        Some("w-a"),
+        "A's token exact: {:?}",
+        fifo_log_lines(fx)
+    );
+    assert_eq!(
+        fx.state.member_tags.get(a_key).map(String::as_str),
+        Some("tag-101"),
+        "A's stored tag exact: {:?}",
+        fifo_log_lines(fx)
+    );
+    let identity = fx
+        .state
+        .member_identity
+        .get(a_key)
+        .expect("A's identity intact");
+    assert_eq!(
+        (
+            identity.pid,
+            identity.process_creation.as_str(),
+            identity.exe_path.as_str(),
+            identity.user_sid.as_str(),
+            identity.session_id,
+        ),
+        (
+            9101,
+            "c-101",
+            "a.exe",
+            fx.me.user_sid.as_str(),
+            fx.me.session_id
+        ),
+        "A's identity exact: {:?}",
+        fifo_log_lines(fx)
+    );
+    let home = fx.state.member_home(a_key).expect("A's home intact");
+    assert_eq!(
+        (home.output.as_str(), home.workspace.as_str(), home.hidden),
+        ("DEV1", "ws-1", false),
+        "A's home exact: {:?}",
+        fifo_log_lines(fx)
+    );
 }
 
 #[test]
@@ -2262,12 +2348,13 @@ fn fifo_select_then_fullscreen_bypasses_stamped_a_revalidation() {
     // [Select ws2, Fullscreen(Some(A))] in one cut: the trailing
     // fullscreen goes straight to CurrentFocus after the cut fence, so
     // eligible settled B is toggled even though A would fail pre-cut
-    // revalidation (identity-changed) - and A's member state is NOT
-    // dropped by the bypassed stamped-window check.
+    // revalidation (listed host a.exe, no live child.exe; offline
+    // `revalidate_target` fails closed at its pid check first) - and
+    // A's intact member state is NOT dropped by the bypassed check.
     let mut fx = fifo_seeded("select-fullscreen-bypass");
     seed_ws2_window(&mut fx);
     seed_settled_ws2_b(&mut fx);
-    let a_key = sabotage_a_member_tag(&mut fx);
+    let a_key = arm_stamped_a_hosted_discriminator(&mut fx);
     let before = fx.state.world.next_command_seq();
     super::world_tick::reset_command_apply_count();
     let s = stamp(101, 0);
@@ -2290,10 +2377,7 @@ fn fifo_select_then_fullscreen_bypasses_stamped_a_revalidation() {
         "executed B fullscreened, stamped A untouched: {:?}",
         fifo_log_lines(&fx)
     );
-    assert!(
-        fx.state.member_tokens.contains_key(&a_key),
-        "A's member state not dropped by the bypassed revalidation"
-    );
+    assert_stamped_a_intact(&fx, &a_key);
     let lines = fifo_log_lines(&fx);
     assert!(
         !lines
@@ -2328,25 +2412,14 @@ fn fifo_select_then_fullscreen_bypasses_stamped_a_revalidation() {
 #[test]
 fn fifo_select_then_sticky_bypasses_stamped_a_revalidation() {
     // Same authority shape as fullscreen: [Select ws2, Sticky(Some(A))]
-    // must make B sticky and preserve A's member state. The reply has no
-    // Sticky state target, so the settle does not name a window.
-    // Removing A's stored identity would have made the old chord resolver
-    // settle unmanaged; removing the tag would break snapshot admission.
+    // must make B sticky and preserve A's intact member state. The
+    // reply has no Sticky state target, so the settle does not name a
+    // window. The old chord resolver would fail closed
+    // `scope-excluded` on stamped A (listed host a.exe, no child.exe).
     let mut fx = fifo_seeded("select-sticky-bypass");
     seed_ws2_window(&mut fx);
     seed_settled_ws2_b(&mut fx);
-    let a_key = fx
-        .state
-        .member_tokens
-        .keys()
-        .find(|key| key.hwnd == 101)
-        .expect("w-a member key")
-        .clone();
-    fx.state.member_identity.remove(&a_key);
-    assert!(
-        !fx.state.member_identity.contains_key(&a_key),
-        "precondition: A's stored identity sabotaged"
-    );
+    let a_key = arm_stamped_a_hosted_discriminator(&mut fx);
     let before = fx.state.world.next_command_seq();
     let s = stamp(101, 0);
     fifo_dispatch(
@@ -2374,10 +2447,7 @@ fn fifo_select_then_sticky_bypasses_stamped_a_revalidation() {
         "B converted to the sticky float, A still tiled: {:?}",
         fifo_log_lines(&fx)
     );
-    assert!(
-        fx.state.member_tokens.contains_key(&a_key),
-        "A's member state not dropped by the bypassed chord resolution"
-    );
+    assert_stamped_a_intact(&fx, &a_key);
     let lines = fifo_log_lines(&fx);
     let sticky_line = lines
         .iter()
