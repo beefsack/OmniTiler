@@ -97,8 +97,8 @@
 //! - cross_pending_empty_source_reflow_fail_retains_source_and_engine:
 //!   the first write lands, then invalidation stops the rest and the
 //!   partial outcome is reported truthfully ->
-//!   `world_diff_tests::invalidation_stops_after_first_write`,
-//!   `world_diff_tests::write_plus_hold_reports_partial_truthfully`.
+//!   `world_diff_tests::invalidation_remembered_focus::invalidation_stops_after_first_write`,
+//!   `world_diff_tests::transfers_focus_warp::write_plus_hold_reports_partial_truthfully`.
 //! - cross_pending_empty_arrival_fail_retains_source_and_engine: an
 //!   unproven arrival converges with no receipt ->
 //!   `proven_same_output_dispatches_and_converges_without_receipt`,
