@@ -25,6 +25,7 @@ fn diag(
 ) -> OwnerWaitDiag {
     OwnerWaitDiag {
         staged: source == OwnerWaitSource::Staged,
+        staged_source: None,
         source,
         requested_ms,
         elapsed_ms,
@@ -983,6 +984,7 @@ fn empty_drain() -> EdgeDrain {
         wakes: 0,
         starts: 0,
         ends: 0,
+        filtered_overlay: 0,
         foreground: Vec::new(),
         kind_foreground: 0,
         kind_visibility: 0,

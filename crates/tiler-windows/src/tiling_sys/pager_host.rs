@@ -819,8 +819,7 @@ fn pager_sync_pulses(state: &TileLoop, areas: &[MonitorArea], now: Instant) -> P
         topology_due: areas_fingerprint(areas) != state.pager_areas_fp,
         gate_dirty: state.pager_gate_dirty,
         present_dirty: state.pager_present_dirty,
-        rev_changed: state.world.last_reply().map(|reply| reply.presentation.rev)
-            != state.pager_presented_rev,
+        rev_changed: pager_revision_pending(state),
         click_pending: pager_has_pending(state),
         icons_pending: state
             .pager_icon_service
@@ -836,6 +835,14 @@ fn pager_sync_pulses(state: &TileLoop, areas: &[MonitorArea], now: Instant) -> P
         icon_retry_due: state.pager_icon_service.is_none()
             && state.pager_icon_retry_at.is_some_and(|at| now >= at),
     }
+}
+
+/// Cached-revision leg of the pager-sync pulses: the last applied reply's
+/// presentation revision against the revision the pager last presented.
+/// The one comparison behind the staging predicate, reused by trace
+/// attribution so the recorded leg never drifts from the gate.
+pub(super) fn pager_revision_pending(state: &TileLoop) -> bool {
+    state.world.last_reply().map(|reply| reply.presentation.rev) != state.pager_presented_rev
 }
 
 /// Staged-work predicate for the owner wait: pager work armed by a tick or
@@ -1418,7 +1425,7 @@ fn request_drawable_icons(state: &mut TileLoop, pagers: &[OutputPager], now: Ins
     service.request(requests);
 }
 
-fn areas_fingerprint(areas: &[MonitorArea]) -> u64 {
+pub(super) fn areas_fingerprint(areas: &[MonitorArea]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut mix = |word: u64| {
         hash ^= word;

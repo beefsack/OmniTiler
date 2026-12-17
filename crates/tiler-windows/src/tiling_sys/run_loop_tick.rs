@@ -230,8 +230,8 @@ fn monitor_topology_changed(
 /// cancellation/scope loss, never counts. Pure table reads via
 /// [`drag_candidate_gid`]; the per-sample native lifetime proof stays in
 /// the refresh. Extracted so the fence is directly testable at the
-/// pre-refresh point, where the gesture-sampling promotion on an open
-/// gesture would otherwise mask the wake outcome.
+/// pre-refresh point, where a gesture-deadline expiry on an open gesture
+/// would otherwise mask the wake outcome.
 #[must_use]
 pub(super) fn drag_wake_counts(state: &TileLoop, armed_gid: u64) -> bool {
     armed_gid != 0 && armed_gid == drag_candidate_gid(state)
@@ -261,6 +261,7 @@ pub(super) fn run_active_tick(
     trace_emit: bool,
     mut woke: bool,
     hook_drain_woke: bool,
+    gesture_expired: bool,
     log_path: &crate::owner_log::OwnerLog,
     owner_work: &mut OwnerWorkGuard<'_>,
     ow_counts: &OwnerWaitCounts,
@@ -406,9 +407,12 @@ pub(super) fn run_active_tick(
         }
     }
     // Keep the armed gesture sampling path until live motion coverage proves
-    // the deadline and this promotion can both go. Native location and Raw
-    // Input drag wakes also reach the refresh below.
-    if !woke && gesture_sampling_open(state) {
+    // the deadline and this promotion can both go. Only a genuine expiry of
+    // the selected gesture deadline promotes: a staged collect (pager sync
+    // re-armed by the previous refresh's revision) or any other wake that
+    // carries no edge of its own stays idle. Native location, Raw Input
+    // drag and END wakes reach the refresh or settle below on their own.
+    if !woke && gesture_expired && gesture_sampling_open(state) {
         woke = true;
     }
     // Focus-follows-cursor motion wake (event-driven, no poll): consume the

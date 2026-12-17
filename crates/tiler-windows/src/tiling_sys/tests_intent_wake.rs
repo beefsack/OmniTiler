@@ -151,6 +151,7 @@ fn outer_wait_counts_split_reasons_with_ack_only_subset() {
     let mut counts = OwnerWaitCounts::default();
     let idle_diag = OwnerWaitDiag {
         staged: false,
+        staged_source: None,
         source: OwnerWaitSource::NoneIdle,
         requested_ms: u32::MAX,
         elapsed_ms: 0,
@@ -179,6 +180,7 @@ fn outer_wait_counts_split_reasons_with_ack_only_subset() {
         },
         OwnerWaitDiag {
             staged: false,
+            staged_source: None,
             source: OwnerWaitSource::Pager,
             requested_ms: 2000,
             elapsed_ms: 2000,

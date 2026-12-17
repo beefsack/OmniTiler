@@ -12,6 +12,11 @@ pub(super) struct EdgeDrain {
     pub wakes: u64,
     pub starts: u64,
     pub ends: u64,
+    /// Own-overlay edges filtered out of this pass (trace-counted only):
+    /// the drained remainder of `batch_total` no kind counter sees, so an
+    /// overlay-only batch (`woke` false, every kind zero) stays distinct
+    /// from an empty batch in wake attribution.
+    pub filtered_overlay: u64,
     /// Drained `EVENT_SYSTEM_FOREGROUND` HWNDs in delivery order, after the
     /// own-overlay exclusion below. The world diff resolves each against
     /// full native identity plus lifetime at apply entry; nothing here
@@ -153,6 +158,11 @@ pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OwnerWaitDiag {
     pub staged: bool,
+    /// First staged predicate that forced this wait, in the original
+    /// predicate order (`None` when unstaged): a static token from the
+    /// same short-circuit classification that selected the wait, never
+    /// read by wait selection.
+    pub staged_source: Option<&'static str>,
     pub source: OwnerWaitSource,
     pub requested_ms: u32,
     pub elapsed_ms: u64,
@@ -290,9 +300,24 @@ pub(super) fn loop_exit_cause(
         None
     }
 }
+
+/// Genuine gesture-deadline expiry: the unstaged wait selected the
+/// open-gesture sampling deadline (`selected` is `None` for staged
+/// collects) and the native wait returned `WAIT_TIMEOUT`. Staged
+/// zero-timeout collects also time out, so only this pairing may promote
+/// the open-gesture sample; early wakes, other deadlines and failed waits
+/// never do. Pure: unit-testable without a wait.
+#[must_use]
+pub(super) fn gesture_deadline_expired(
+    selected: Option<OwnerWaitSource>,
+    wait: super::observe::WaitWake,
+) -> bool {
+    selected == Some(OwnerWaitSource::Gesture) && wait.timeout
+}
+
 /// Open-gesture sampling demand: a managed gesture with START capture holds
-/// the loop and needs the periodic preview sample. Mirrors the tick's wake
-/// condition exactly (same sets, same order).
+/// the loop and needs the periodic preview sample. Mirrors the tick's
+/// sampling promotion condition (same sets, same order).
 pub(super) fn gesture_sampling_open(state: &TileLoop) -> bool {
     state
         .active
@@ -333,31 +358,64 @@ pub(super) fn drag_candidate_gid(state: &TileLoop) -> u64 {
 /// message dispatch, so a peek right after the pre-drain sees everything
 /// the wait would otherwise strand. Brief mutex takes, never waits; all
 /// peeks are non-draining (the intake and tick dispatch drain once below).
-pub(super) fn tray_staged_pending(
+/// First staged tray leg as a static token: a terminal stop or tray
+/// pick wins before the pager-click peek, short-circuiting exactly as
+/// the original boolean probe did. `None` when neither leg is staged.
+pub(super) fn tray_staged_source(
     state: &TileLoop,
     tray: &Option<crate::tray_sys::TrayOwner>,
-) -> bool {
+) -> Option<&'static str> {
     // A latched terminal stop staged during the pre-drain (confirmed
     // session end / quit dispatched there) must skip the blocking wait
     // exactly like a staged tray pick: no new wake is owed to a signal
     // already consumed, and the loop head exits on the next pass.
-    if crate::tray_sys::terminal_stop_requested() {
-        return true;
+    if crate::tray_sys::terminal_stop_requested()
+        || tray.as_ref().is_some_and(|t| t.stop_requested())
+        || tray.as_ref().is_some_and(|t| t.has_toggle_request())
+        || tray.as_ref().is_some_and(|t| t.has_select_request())
+    {
+        return Some("tray-pick");
     }
-    if tray.as_ref().is_some_and(|t| t.stop_requested()) {
-        return true;
-    }
-    if tray.as_ref().is_some_and(|t| t.has_toggle_request()) {
-        return true;
-    }
-    if tray.as_ref().is_some_and(|t| t.has_select_request()) {
-        return true;
-    }
-    state
+    if state
         .pager_clicks
         .lock()
         .map(|slot| slot.is_some())
         .unwrap_or(false)
+    {
+        return Some("pager-click");
+    }
+    None
+}
+
+/// Single short-circuit staged classification at wait entry: the first
+/// predicate, in the original wait-predicate order, that forced the
+/// staged zero-timeout collect. Later predicates (and the pager-sync
+/// time read, taken only on its own leg) never run once a leg hits, so
+/// wait selection pays exactly the peeks the boolean predicate paid.
+/// The caller derives `staged` from `is_some()`; the label itself is
+/// trace attribution only.
+pub(super) fn staged_source(
+    state: &TileLoop,
+    tray: &Option<crate::tray_sys::TrayOwner>,
+    pre_messages: bool,
+    areas: &[MonitorArea],
+) -> Option<&'static str> {
+    if pre_messages {
+        return Some("pre-messages");
+    }
+    if crate::tray_sys::landmark_pending() {
+        return Some("landmark");
+    }
+    if super::observe::hook_edges_pending() {
+        return Some("hook-edges");
+    }
+    if let Some(tray_source) = tray_staged_source(state, tray) {
+        return Some(tray_source);
+    }
+    if super::pager_host::pager_sync_pending(state, areas, Instant::now()) {
+        return Some("pager-sync");
+    }
+    None
 }
 
 pub(super) fn drain_hook_edges(
@@ -426,6 +484,7 @@ pub(super) fn drain_hook_edges(
     let mut ow_wakes: u64 = 0;
     let mut ow_starts: u64 = 0;
     let mut ow_ends: u64 = 0;
+    let mut filtered_overlay: u64 = 0;
     let mut foreground: Vec<u64> = Vec::new();
     let mut kind_foreground: u64 = 0;
     let mut kind_visibility: u64 = 0;
@@ -453,6 +512,9 @@ pub(super) fn drain_hook_edges(
                     || owned_overlay_hwnd(state, RenderCarrier::Underlay) == Some(raw as u64)
                     || owned_overlay_hwnd(state, RenderCarrier::Preview) == Some(raw as u64)
                 {
+                    if state.trace {
+                        filtered_overlay = filtered_overlay.saturating_add(1);
+                    }
                     continue;
                 }
                 woke = true;
@@ -544,6 +606,9 @@ pub(super) fn drain_hook_edges(
                     || owned_overlay_hwnd(state, RenderCarrier::Underlay) == Some(raw as u64)
                     || owned_overlay_hwnd(state, RenderCarrier::Preview) == Some(raw as u64)
                 {
+                    if state.trace {
+                        filtered_overlay = filtered_overlay.saturating_add(1);
+                    }
                     continue;
                 }
                 woke = true;
@@ -611,6 +676,9 @@ pub(super) fn drain_hook_edges(
                     || owned_overlay_hwnd(state, RenderCarrier::Underlay) == Some(raw as u64)
                     || owned_overlay_hwnd(state, RenderCarrier::Preview) == Some(raw as u64)
                 {
+                    if state.trace {
+                        filtered_overlay = filtered_overlay.saturating_add(1);
+                    }
                     continue;
                 }
                 woke = true;
@@ -748,6 +816,7 @@ pub(super) fn drain_hook_edges(
         wakes: ow_wakes,
         starts: ow_starts,
         ends: ow_ends,
+        filtered_overlay,
         foreground,
         kind_foreground,
         kind_visibility,
@@ -895,10 +964,19 @@ pub(super) fn log_wake_attribution(
             "event": "wake-attribution",
             "tick": state.tick,
             "staged": diag.staged,
+            "staged_source": diag.staged_source,
+            "pager_revision_pending": (diag.staged_source == Some("pager-sync"))
+                .then(|| super::pager_host::pager_revision_pending(state)),
+            "gesture_open": gesture_sampling_open(state),
+            "genuine_gesture_timeout":
+                gesture_deadline_expired((!diag.staged).then_some(diag.source), wait),
             "wait_source": source,
             "requested_ms": diag.requested_ms,
             "elapsed_ms": diag.elapsed_ms,
             "already_due": diag.already_due,
+            "drain_woke": drain.woke,
+            "batch_total": drain.batch_total,
+            "filtered_overlay": drain.filtered_overlay,
             "woke": {
                 "input": wait.input,
                 "ack": wait.ack,

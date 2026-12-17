@@ -772,15 +772,16 @@ pub(super) fn run_tile_loop(
             if crate::tray_sys::terminal_stop_requested() {
                 continue;
             }
-            let staged = pre_messages
-                || crate::tray_sys::landmark_pending()
-                || hook_edges_pending()
-                || tray_staged_pending(&state, &tray)
-                // Dirty pager work armed by the previous tick (resume,
-                // topology, settings) or by an applied reply revision must
-                // not strand behind an infinite idle wait. The predicate
-                // mirrors the sync gate, so parked/retry states stay idle.
-                || super::pager_host::pager_sync_pending(&state, &areas, Instant::now());
+            // First staged predicate in the original order (dirty pager
+            // work armed by the previous tick or by an applied reply
+            // revision must not strand behind an infinite idle wait; the
+            // predicate mirrors the sync gate, so parked/retry states
+            // stay idle). One short-circuit classification selects the
+            // wait exactly as the boolean predicate did; the token rides
+            // the trace row only.
+            let staged_source =
+                super::run_loop_wait::staged_source(&state, &tray, pre_messages, &areas);
+            let staged = staged_source.is_some();
             // Event-driven wait: infinite at healthy idle; otherwise the
             // minimum over the armed deadlines (retries, restore, gaming,
             // monitor fallback, bounded run, open-gesture sampling,
@@ -795,10 +796,14 @@ pub(super) fn run_tile_loop(
             // construction is trace-gated; non-trace runs pay no selection
             // beyond the wait itself.
             let mut wait_diag: Option<OwnerWaitDiag> = None;
+            // Selected deadline cause (`None` for staged collects), kept
+            // for the open-gesture sampling promotion gate after the wait.
+            let mut selected_source: Option<OwnerWaitSource> = None;
             let timeout = if staged {
                 if state.trace {
                     wait_diag = Some(OwnerWaitDiag {
                         staged: true,
+                        staged_source,
                         source: OwnerWaitSource::Staged,
                         requested_ms: 0,
                         elapsed_ms: 0,
@@ -838,9 +843,11 @@ pub(super) fn run_tile_loop(
                             && settings_watch.is_none()),
                 };
                 let sel = owner_deadline_source(Instant::now(), &deadlines);
+                selected_source = Some(sel.source);
                 if state.trace {
                     wait_diag = Some(OwnerWaitDiag {
                         staged: false,
+                        staged_source,
                         source: sel.source,
                         requested_ms: sel.requested_ms,
                         elapsed_ms: 0,
@@ -942,6 +949,11 @@ pub(super) fn run_tile_loop(
             if crate::tray_sys::terminal_stop_requested() {
                 continue;
             }
+            // Only a genuine expiry of the selected gesture deadline may
+            // promote the open-gesture sample in the tick: staged collects
+            // and other wakes reach the preview through their own edges.
+            let gesture_expired =
+                super::run_loop_wait::gesture_deadline_expired(selected_source, wait);
             let wait_elapsed_ms: u64 = wait_t0
                 .map(|t0| t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
                 .unwrap_or(0);
@@ -1186,6 +1198,7 @@ pub(super) fn run_tile_loop(
                 trace_emit,
                 woke,
                 hook_drain_woke,
+                gesture_expired,
                 &log_path,
                 &mut owner_work,
                 &ow_counts,

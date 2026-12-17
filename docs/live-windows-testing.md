@@ -398,9 +398,18 @@ and promotion disabled, the ordinary and outline holds showed about 21 and
 24 rows per second, respectively, including staged and notification activity.
 These are trace rows, not process-wide wake counts. The staged activity and
 missing paint joins are evidence gaps, not proof of failed rendering. Keep
-the gesture deadline and open-gesture wake promotion until user-operated
-physical outline, clamped and ordinary drags prove timer-free preview motion,
-correlated paint and END outcomes, including a genuinely pinned caption drag.
+the gesture deadline and its expiry-driven sampling until the
+[drag timer removal gate](changes/windows-jank-g3.md#windows-drag-motion--resolved-user-2026-12-17)
+passes. Guarded injected-mouse fixture trials on a physical Windows host
+suffice for that gate; the holds above did not prove a genuinely pinned clamp.
+
+Additional source attribution on one timer-present ordinary hold found 822
+pager-sync-only rows out of 831 in 2.015 s. No gesture deadline expired.
+Intake sync presented the last reply; preview refresh accepted a fresh
+observation before deciding whether to post a rectangle, leaving pager sync
+pending again. This also occurred after a refused preview, with no rectangle
+post. The [matched live recheck](changes/windows-staged-drag-wakes.md) separates
+pager staging from gesture sampling without removing the deadline.
 
 Graceful stop and independent restore left neither owned process running or
 a button held. Settings bytes, Mouse Snap, taskbar state and the native
