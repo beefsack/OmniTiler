@@ -184,7 +184,15 @@ pub(super) fn finish_entry(
                 "orientation-refused"
             } else {
                 match outcome {
-                    Some(reply) => {
+                    // No typed orientation result or state witness
+                    // exists: every slot shares the cut's final reply,
+                    // so an allocation change against the pre-cut
+                    // observation is attributable to orientation only
+                    // for a sole-command (explicit singleton) cut. In a
+                    // merged cut an earlier or later command may own
+                    // the change, so the truthful label is unverified,
+                    // never applied/noop guessed from the shared reply.
+                    Some(reply) if explicit => {
                         let changed = obs.is_some_and(|obs| {
                             reply.reply.windows.iter().any(|row| {
                                 row.allocation.is_some_and(|alloc| {
@@ -201,7 +209,7 @@ pub(super) fn finish_entry(
                             "orientation-noop"
                         }
                     }
-                    None => "orientation-unverified",
+                    _ => "orientation-unverified",
                 }
             };
             let mut line =
@@ -455,6 +463,12 @@ pub(super) fn finish_entry(
             direction,
             edge,
         } => {
+            // The outcome vocabulary stays `migrate-unverified` for a
+            // typed refusal (the CLI route in `migration.rs` settles
+            // the same token, and both routes share one settle
+            // vocabulary); the typed core refusal cause is carried in
+            // `cause` so the refusal is never a bare guess.
+            let rejected = rejected_kind(outcome);
             let outcome_str = if outcome
                 .and_then(|reply| reply.result.as_ref())
                 .is_some_and(|result| matches!(result, CommandResult::Migration { .. }))
@@ -463,17 +477,18 @@ pub(super) fn finish_entry(
             } else {
                 "migrate-unverified"
             };
-            log_json_at(
-                &log_path,
-                serde_json::json!({
+            let mut line = serde_json::json!({
                     "event": "workspace-migrate",
                     "tick": tick,
                     "direction": direction_name(direction),
                     "edge": edge.as_str(),
                     "disposition": "consumed",
                     "outcome": outcome_str,
-                }),
-            );
+            });
+            if let Some(cause) = rejected {
+                line["cause"] = serde_json::Value::from(cause);
+            }
+            log_json_at(&log_path, line);
         }
     }
 }
@@ -844,6 +859,16 @@ fn finish_directional(
                 correlated_focus_target(outcome, cmd_seq)
             };
             let Some(target) = target else {
+                // Non-final admitted focus: every slot shares the
+                // cut's final reply, whose focus request correlates
+                // only to the final entry, so a missing correlated
+                // target is not "unchanged" and must not clear the
+                // advance. Settling focus-ok claims admission only -
+                // the final entry performs native verification.
+                if rejected.is_none() && !is_final && outcome.is_some() {
+                    log_json_at(log_path, line_for("focus-ok", subject_window));
+                    return;
+                }
                 state.snap_advance = None;
                 let mut line = line_for("unchanged", subject_window);
                 if let Some(cause) = rejected {
@@ -1036,6 +1061,14 @@ fn finish_no_focus(
         correlated_focus_target(outcome, cmd_seq)
     };
     let Some(target) = target else {
+        // Non-final admitted focus: see `finish_directional` - the
+        // shared final reply cannot correlate this entry's target, so
+        // settle focus-ok on admission and keep the advance; native
+        // verification belongs to the final entry only.
+        if rejected.is_none() && !is_final && outcome.is_some() {
+            log_json_at(log_path, line_for("focus-ok"));
+            return;
+        }
         state.snap_advance = None;
         let mut line = line_for("unchanged");
         if let Some(cause) = rejected {

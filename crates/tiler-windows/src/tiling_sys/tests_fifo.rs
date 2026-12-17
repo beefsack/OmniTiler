@@ -517,6 +517,59 @@ fn orientation_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSn
     })
 }
 
+fn fullscreen_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
+    QueuedSnapEvent::Fullscreen(crate::snapkey::QueuedFullscreenIntent {
+        edge: SnapEdge::Down,
+        origin,
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn sticky_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
+    QueuedSnapEvent::Sticky(crate::snapkey::QueuedStickyIntent {
+        edge: SnapEdge::Down,
+        origin,
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn migrate_intent(
+    direction: tiler_core::directional::Direction,
+    stamp: PressStamp,
+) -> QueuedSnapEvent {
+    QueuedSnapEvent::WorkspaceMigrate(crate::snapkey::QueuedWorkspaceMigrateIntent {
+        direction,
+        edge: SnapEdge::Down,
+        origin: None,
+        consumed: true,
+        announce: true,
+        stamp,
+        tick: std::time::Instant::now(),
+    })
+}
+
+fn tokens_with_property(fx: &FifoFixture, property: StateProperty) -> Vec<String> {
+    fx.state
+        .world
+        .last_reply()
+        .expect("reply retained")
+        .windows
+        .iter()
+        .filter(|row| {
+            row.state
+                .iter()
+                .any(|target| target.property == property && target.value)
+        })
+        .map(|row| row.lifetime.0.clone())
+        .collect()
+}
+
 fn resize_intent(origin: Option<SnapOrigin>, stamp: PressStamp) -> QueuedSnapEvent {
     QueuedSnapEvent::Resize(crate::snapkey::QueuedResizeIntent {
         mode: crate::snapkey::ResizeMode::Outwards,
@@ -1481,10 +1534,29 @@ fn fifo_select_then_float_settled_ws2_uses_b_frame() {
 #[test]
 fn fifo_unfloat_then_orientation_same_cut() {
     // B2: [Float (unfloat A), ToggleOrientation] - the trailing
-    // orientation must not veto on A's pre-cut floating state.
+    // orientation must not veto on A's pre-cut floating state. The
+    // actual flip is proven against an unfloat-only control fixture
+    // (horizontal row -> vertical stack), never by attributing the
+    // cut's earlier allocation change to orientation: every slot
+    // shares the final reply and no typed orientation witness exists,
+    // so the merged settle is the conservative `orientation-unverified`.
+    let mut control = fifo_seeded("unfloat-orientation-control");
+    seed_floating_a(&mut control);
+    fifo_dispatch(
+        &mut control,
+        101,
+        vec![float_intent(Some(origin_a()), stamp(101, 0))],
+    );
+    assert!(
+        !floating_of(&control, "w-a"),
+        "control unfloated A: {:?}",
+        fifo_log_lines(&control)
+    );
+    let control_allocs = allocations_map(&control);
+    fifo_teardown(control);
+
     let mut fx = fifo_seeded("unfloat-orientation");
     seed_floating_a(&mut fx);
-    let before_allocs = allocations_map(&fx);
     let before = fx.state.world.next_command_seq();
     let s = stamp(101, 0);
     fifo_dispatch(
@@ -1516,14 +1588,38 @@ fn fifo_unfloat_then_orientation_same_cut() {
     assert!(
         lines.iter().any(|line| {
             line["event"] == serde_json::json!("orientation-toggle")
+                && line["outcome"] == serde_json::json!("orientation-unverified")
+        }),
+        "merged orientation settle stays conservative (shared final reply \
+         cannot attribute the allocation change): {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| {
+            line["event"] == serde_json::json!("orientation-toggle")
                 && line["outcome"] == serde_json::json!("orientation-applied")
         }),
-        "orientation applied in the same cut: {lines:?}"
+        "no applied claim from the ambiguous shared reply: {lines:?}"
     );
     let after_allocs = allocations_map(&fx);
+    // The master window (w-b) keeps its slot either way; the flip is in
+    // the w-c/w-a pair: side-by-side in the control row, stacked in the
+    // flipped layout.
+    let (control_a, control_c) = (
+        control_allocs.get("w-a").expect("control A allocation"),
+        control_allocs.get("w-c").expect("control C allocation"),
+    );
     assert!(
-        before_allocs != after_allocs,
-        "orientation reflows allocations: {before_allocs:?} -> {after_allocs:?}"
+        control_a.x != control_c.x && control_a.y == control_c.y,
+        "control (unfloat only) keeps w-c/w-a side by side: {control_allocs:?}"
+    );
+    let (after_a, after_c) = (
+        after_allocs.get("w-a").expect("A allocation"),
+        after_allocs.get("w-c").expect("C allocation"),
+    );
+    assert!(
+        after_a.x == after_c.x && after_a.y != after_c.y && after_a.h < control_a.h,
+        "orientation actually flipped w-c/w-a into a vertical stack: \
+         {control_allocs:?} -> {after_allocs:?}"
     );
     fifo_teardown(fx);
 }
@@ -2040,5 +2136,456 @@ fn fifo_select_then_maximize_settled_ws2_maximizes_b() {
         "{lines:?}"
     );
     assert_eq!(refusal["window"], serde_json::json!("w-b"), "{lines:?}");
+    fifo_teardown(fx);
+}
+
+/// Sabotage stamped w-a's stored member tag, so any pre-cut
+/// revalidation of A fails identity-changed (the former fullscreen /
+/// chord-target paths then dropped A's member state). Returns A's key.
+fn sabotage_a_member_tag(fx: &mut FifoFixture) -> crate::native_guards::WindowKey {
+    let a_key = fx
+        .state
+        .member_tokens
+        .keys()
+        .find(|key| key.hwnd == 101)
+        .expect("w-a member key")
+        .clone();
+    fx.state.member_tags.remove(&a_key);
+    assert!(
+        !fx.state.member_tags.contains_key(&a_key),
+        "precondition: A's stored tag sabotaged"
+    );
+    a_key
+}
+
+#[test]
+fn fifo_select_then_fullscreen_bypasses_stamped_a_revalidation() {
+    // [Select ws2, Fullscreen(Some(A))] in one cut: the trailing
+    // fullscreen goes straight to CurrentFocus after the cut fence, so
+    // eligible settled B is toggled even though A would fail pre-cut
+    // revalidation (identity-changed) - and A's member state is NOT
+    // dropped by the bypassed stamped-window check.
+    let mut fx = fifo_seeded("select-fullscreen-bypass");
+    seed_ws2_window(&mut fx);
+    seed_settled_ws2_b(&mut fx);
+    let a_key = sabotage_a_member_tag(&mut fx);
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![select_intent(2, s), fullscreen_intent(Some(origin_a()), s)],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and fullscreen both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert_eq!(super::world_tick::command_apply_count(), 1, "one apply");
+    assert_eq!(fifo_view(&fx), Some("ws-2".to_owned()));
+    assert_eq!(
+        tokens_with_property(&fx, StateProperty::Fullscreen),
+        vec!["w-b".to_owned()],
+        "executed B fullscreened, stamped A untouched: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        fx.state.member_tokens.contains_key(&a_key),
+        "A's member state not dropped by the bypassed revalidation"
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["outcome"] == "identity-changed"),
+        "no pre-cut A identity veto in this cut: {lines:?}"
+    );
+    let fs_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("fullscreen-toggle"))
+        .expect("fullscreen settle line");
+    assert_eq!(
+        fs_line["outcome"],
+        serde_json::json!("accepted"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        fs_line["target"],
+        serde_json::json!("fullscreen"),
+        "{lines:?}"
+    );
+    assert_eq!(fs_line["window"], serde_json::json!("w-b"), "{lines:?}");
+    assert_eq!(
+        fs_line["origin"],
+        serde_json::json!("w-a"),
+        "stamped origin kept as log provenance: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_select_then_sticky_bypasses_stamped_a_revalidation() {
+    // Same authority shape as fullscreen: [Select ws2, Sticky(Some(A))]
+    // must make B sticky and preserve A's member state. The reply has no
+    // Sticky state target, so the settle does not name a window.
+    // Removing A's stored identity would have made the old chord resolver
+    // settle unmanaged; removing the tag would break snapshot admission.
+    let mut fx = fifo_seeded("select-sticky-bypass");
+    seed_ws2_window(&mut fx);
+    seed_settled_ws2_b(&mut fx);
+    let a_key = fx
+        .state
+        .member_tokens
+        .keys()
+        .find(|key| key.hwnd == 101)
+        .expect("w-a member key")
+        .clone();
+    fx.state.member_identity.remove(&a_key);
+    assert!(
+        !fx.state.member_identity.contains_key(&a_key),
+        "precondition: A's stored identity sabotaged"
+    );
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![select_intent(2, s), sticky_intent(Some(origin_a()), s)],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "select and sticky both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    // Sticky-on converts the tiled B into a floating Above row in this
+    // fixture (no Sticky-property state target is published), so the
+    // reply witness is Above+floating on B, untouched A.
+    assert_eq!(
+        tokens_with_property(&fx, StateProperty::Above),
+        vec!["w-b".to_owned()],
+        "executed B stickied (Above), stamped A untouched: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        floating_of(&fx, "w-b") && !floating_of(&fx, "w-a"),
+        "B converted to the sticky float, A still tiled: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        fx.state.member_tokens.contains_key(&a_key),
+        "A's member state not dropped by the bypassed chord resolution"
+    );
+    let lines = fifo_log_lines(&fx);
+    let sticky_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("sticky-toggle"))
+        .expect("sticky settle line");
+    assert_eq!(
+        sticky_line["outcome"],
+        serde_json::json!("accepted"),
+        "{lines:?}"
+    );
+    // No Sticky state target with this entry's command_seq exists in
+    // the shared reply, so no executed window is claimed and the
+    // target stays the generic toggle label (the Above/floating reply
+    // witness above proves B was the sticky subject).
+    assert_eq!(
+        sticky_line["target"],
+        serde_json::json!("sticky"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        sticky_line["origin"],
+        serde_json::json!("w-a"),
+        "stamped origin kept as log provenance: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_recycled_origin_behind_raw_head_refuses_whole_cut() {
+    // Raw-head fence: the head is origin-None stamped on the live raw
+    // foreground, so raw equality passes - but a later entry's stamped
+    // origin is recycled (fresh triple gone). That later provenance
+    // failure refuses the WHOLE cut foreground-changed, allocates
+    // nothing, and clears any owned advance: a recycled managed stamp
+    // cannot hide behind the raw-matching head. Stamp identity only -
+    // no eligibility check on the stamped window is involved.
+    let mut fx = fifo_seeded("recycled-behind-raw-head");
+    let before = fx.state.world.next_command_seq();
+    super::world_tick::reset_command_apply_count();
+    fx.state.snap_advance = Some(origin_c());
+    let s = stamp(101, 0);
+    let recycled_a = SnapOrigin {
+        hwnd: 101,
+        token: "w-a".to_owned(),
+        pid: 9101,
+        creation: "c-recycled".to_owned(),
+    };
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![select_intent(2, s), fullscreen_intent(Some(recycled_a), s)],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        0,
+        "recycled origin behind a raw head must refuse the whole cut"
+    );
+    assert_eq!(
+        super::world_tick::command_apply_count(),
+        0,
+        "refused cut applies nothing"
+    );
+    assert!(
+        fx.state.snap_advance.is_none(),
+        "whole-cut refusal clears the owned advance"
+    );
+    let lines = fifo_log_lines(&fx);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line["outcome"] == "foreground-changed")
+            .count(),
+        2,
+        "both entries settle foreground-changed: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_fresh_head_trailing_recycled_origin_still_executes() {
+    // With a fresh Some(origin) head there is no per-trailing
+    // provenance re-check: a trailing entry whose stamped origin is
+    // recycled still executes on CurrentFocus (the head fence already
+    // established cut authority; the trailing stamp is provenance only).
+    let mut fx = fifo_seeded("fresh-head-trailing-recycled");
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    let recycled_a = SnapOrigin {
+        hwnd: 101,
+        token: "w-a".to_owned(),
+        pid: 9101,
+        creation: "c-recycled".to_owned(),
+    };
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            focus_origin(SnapOp::Focus, Some(origin_a()), s),
+            focus_dir(
+                SnapOp::Focus,
+                tiler_core::directional::Direction::Right,
+                Some(recycled_a),
+                s,
+            ),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "both focuses allocated despite the trailing recycled stamp: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        !lines.iter().any(|line| {
+            line["event"] == serde_json::json!("snap")
+                && matches!(
+                    line["outcome"].as_str(),
+                    Some("foreground-changed" | "origin-vanished")
+                )
+        }),
+        "no trailing provenance veto behind a fresh head: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_history_then_select_supersedes_history() {
+    // N6: merged [History, Select] - the earlier history settles
+    // superseded by the admitted later select; the select settles ok.
+    let mut fx = fifo_seeded("history-select-superseded");
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            history_intent(WorkspaceHistoryOp::Next, s),
+            select_intent(2, s),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "history and select both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    assert!(
+        lines.iter().any(|line| {
+            line["event"] == serde_json::json!("workspace-history")
+                && line["outcome"] == serde_json::json!("superseded")
+        }),
+        "earlier history superseded by later select: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line["event"] == serde_json::json!("workspace")
+                && line["outcome"] == serde_json::json!("ok")
+        }),
+        "later select settles ok: {lines:?}"
+    );
+    assert_eq!(fifo_view(&fx), Some("ws-2".to_owned()));
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_rejected_later_select_does_not_supersede_earlier() {
+    // N1: [Select ws2, Select ws9] - the later select is typed-Rejected
+    // by core (unknown selection), so it must NOT supersede the earlier
+    // admitted select: the earlier settles ok, the later rejected with
+    // its typed cause.
+    let mut fx = fifo_seeded("rejected-later-select");
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(&mut fx, 101, vec![select_intent(2, s), select_intent(9, s)]);
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "both selects allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    let earlier = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("workspace") && line["index"] == 2)
+        .expect("earlier select line");
+    assert_eq!(
+        earlier["outcome"],
+        serde_json::json!("ok"),
+        "rejected later select cannot supersede the earlier admitted one: {lines:?}"
+    );
+    let later = lines
+        .iter()
+        .find(|line| line["event"] == serde_json::json!("workspace") && line["index"] == 9)
+        .expect("later select line");
+    assert_eq!(later["outcome"], serde_json::json!("rejected"), "{lines:?}");
+    assert_eq!(
+        later["cause"],
+        serde_json::json!("selection-unknown"),
+        "typed core rejection cause by command slot: {lines:?}"
+    );
+    assert_eq!(fifo_view(&fx), Some("ws-2".to_owned()));
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_migrate_refusal_logs_typed_cause() {
+    // N5: a core-refused migrate carries the typed rejection cause on
+    // its settle line (outcome vocabulary stays migrate-unverified,
+    // shared with the CLI route), never a bare unverified guess.
+    let mut fx = fifo_seeded("migrate-refused-cause");
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![migrate_intent(tiler_core::directional::Direction::Right, s)],
+    );
+    let lines = fifo_log_lines(&fx);
+    let migrate_line = lines
+        .iter()
+        .rev()
+        .find(|line| line["event"] == serde_json::json!("workspace-migrate"))
+        .expect("migrate settle line");
+    assert_eq!(
+        migrate_line["outcome"],
+        serde_json::json!("migrate-unverified"),
+        "shared tick/CLI settle vocabulary: {lines:?}"
+    );
+    assert_eq!(
+        migrate_line["cause"],
+        serde_json::json!("migration-refused"),
+        "typed core refusal cause: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_nonfinal_focus_settles_focus_ok_not_unchanged() {
+    // N2: [Focus Left, Focus Left] on stamped A in one cut (layout
+    // order B-C-A, so Left moves A->C->B and both presses admit). The
+    // non-final focus is admitted, but the shared final reply
+    // correlates its focus request only to the final entry, so the
+    // first settle must be focus-ok on admission - never "unchanged"
+    // guessed from the missing correlation (and no native verification
+    // is claimed for it; the final entry's settle owns that).
+    let mut fx = fifo_seeded("nonfinal-focus-ok");
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    let left = tiler_core::directional::Direction::Left;
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![
+            focus_dir(SnapOp::Focus, left, Some(origin_a()), s),
+            focus_dir(SnapOp::Focus, left, Some(origin_a()), s),
+        ],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "both focuses allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    let lines = fifo_log_lines(&fx);
+    let snap_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line["event"] == serde_json::json!("snap"))
+        .collect();
+    assert_eq!(snap_lines.len(), 2, "two focus settles: {lines:?}");
+    assert_eq!(
+        snap_lines[0]["outcome"],
+        serde_json::json!("focus-ok"),
+        "non-final admitted focus: {lines:?}"
+    );
+    assert!(
+        !snap_lines.iter().any(|line| line["outcome"] == "unchanged"),
+        "no unchanged guess from the shared reply: {lines:?}"
+    );
+    fifo_teardown(fx);
+}
+
+#[test]
+fn fifo_final_select_clears_advance() {
+    // N4: [Float A, Select ws2] presets an owned advance; the float
+    // finish never touches it, but the final command (Select) verifies
+    // no directional focus/move target, so no advance survives the cut.
+    let mut fx = fifo_seeded("final-select-clears-advance");
+    fx.state.snap_advance = Some(origin_b());
+    let before = fx.state.world.next_command_seq();
+    let s = stamp(101, 0);
+    fifo_dispatch(
+        &mut fx,
+        101,
+        vec![float_intent(Some(origin_a()), s), select_intent(2, s)],
+    );
+    assert_eq!(
+        fx.state.world.next_command_seq() - before,
+        2,
+        "float and select both allocated: {:?}",
+        fifo_log_lines(&fx)
+    );
+    assert!(
+        fx.state.snap_advance.is_none(),
+        "final non-directional command clears the owned advance"
+    );
+    assert_eq!(fifo_view(&fx), Some("ws-2".to_owned()));
     fifo_teardown(fx);
 }

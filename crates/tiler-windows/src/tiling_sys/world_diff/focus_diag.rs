@@ -60,10 +60,10 @@ pub(in super::super) fn gui_trace_label(state: &GuiFocusState) -> String {
 /// immediately before the call (`None` when trace is off: suppressed, never
 /// `Unknown`-fabricated). The refusal detail below is refusal-only and
 /// trace-armed only: `Some` solely on a traced `Ok(false)` pre-primitive
-/// veto (scope, focus classification, focus-write veto, move/size veto),
-/// `None` on every other outcome including success and off-trace vetos, so
-/// success and off-trace paths probe nothing extra. `refusal_gate` names the
-/// vetoing gate (`scope`, `classify-focus`, `focus-write-veto`,
+/// veto (scope, hosted child, focus classification, focus-write veto, move/size
+/// veto), `None` on every other outcome including success and off-trace vetos,
+/// so success and off-trace paths probe nothing extra. `refusal_gate` names the
+/// vetoing gate (`scope`, `hosted`, `classify-focus`, `focus-write-veto`,
 /// `move-size-veto`); `refusal_reason` carries the focus-classification
 /// reason only (`None` on the other gates). `target_visible`/`target_cloaked`
 /// snapshot the observed target facts at dispatch and `target_hidden` the

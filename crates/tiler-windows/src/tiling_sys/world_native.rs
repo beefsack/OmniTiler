@@ -160,6 +160,9 @@ pub(super) struct NativePrimitives {
     pub dpi: fn(u64) -> Option<u32>,
     pub process_identity: fn(u64) -> Option<ProcessIdentity>,
     pub read_topmost: fn(u64) -> Option<bool>,
+    /// Topmost-band setter for the `above` state lane. True is setter
+    /// acceptance; the lane re-reads before claiming the band.
+    pub set_topmost: fn(u64, bool) -> bool,
     pub admit: fn(
         u64,
         &ProcessIdentity,
@@ -352,6 +355,10 @@ fn real_read_topmost(hwnd: u64) -> Option<bool> {
     super::workspace_mode::read_topmost_now(hwnd)
 }
 
+fn real_set_topmost(hwnd: u64, top: bool) -> bool {
+    super::workspace_mode::set_topmost_band(hwnd, top)
+}
+
 fn real_move_size(hwnd: u64) -> Option<bool> {
     crate::ffi::move_size_active(hwnd)
 }
@@ -470,6 +477,7 @@ impl Default for NativePrimitives {
             dpi: real_dpi,
             process_identity: real_process_identity,
             read_topmost: real_read_topmost,
+            set_topmost: real_set_topmost,
             admit: real_admit,
             hide_claim: real_hide_claim,
             reveal_claim: real_reveal_claim,
@@ -1422,6 +1430,7 @@ impl<'a> LiveNative<'a> {
         nonactivating: bool,
         record: &HiddenRecord,
     ) -> Result<bool, AdmitOutcome> {
+        // Scope/hosted-exempt by design: vetoing a committed-claim reveal could strand a window we hid; identity+claim proof still gates.
         if !self.identity_ok(key, expected) {
             return Err(AdmitOutcome::IdentityChanged);
         }
@@ -1635,7 +1644,8 @@ impl<'a> LiveNative<'a> {
     }
 
     /// Trace-only refusal detail for one `Ok(false)` pre-primitive focus
-    /// veto (scope, focus classification, focus-write veto, move/size veto).
+    /// veto (scope, hosted child, focus classification, focus-write veto,
+    /// move/size veto).
     /// Returns the default (all-`None`) record when trace is off (suppressed:
     /// no diagnostic native read), else the gate plus non-sensitive safe
     /// state: the observed target visibility/cloak at dispatch, the
@@ -1737,7 +1747,7 @@ fn write_above(native: &mut LiveNative<'_>, key: &WindowKey, value: bool) -> Sta
         return StateWrite::NotAttempted;
     };
     if value {
-        let Some(false) = super::workspace_mode::read_topmost_now(key.hwnd) else {
+        let Some(false) = (native.prims.read_topmost)(key.hwnd) else {
             // Unknown or already owned by the application: no durable
             // preimage, ownership claim, or native write.
             return StateWrite::NotAttempted;
@@ -1755,23 +1765,24 @@ fn write_above(native: &mut LiveNative<'_>, key: &WindowKey, value: bool) -> Sta
         if super::above_preimage::persist(native.dir, &row).is_err() {
             return StateWrite::NotAttempted;
         }
-        if !super::workspace_mode::set_topmost_band(key.hwnd, true) {
+        if !(native.prims.set_topmost)(key.hwnd, true) {
             // The durable row stays: a later release still owns the original
             // band.
             return StateWrite::Threw;
         }
         StateWrite::Called(true)
     } else {
+        let prims = native.prims;
         release_above(
             native.dir,
             key,
             &tag,
-            |prior| super::workspace_mode::set_topmost_band(key.hwnd, prior),
+            move |prior| (prims.set_topmost)(key.hwnd, prior),
             || {
-                if crate::ffi::window_pid(key.hwnd) != key.pid || !native.lifetime_ok(key) {
+                if (prims.window_pid)(key.hwnd) != key.pid || !native.lifetime_ok(key) {
                     return None;
                 }
-                super::workspace_mode::read_topmost_now(key.hwnd)
+                (prims.read_topmost)(key.hwnd)
             },
         )
     }
@@ -2444,6 +2455,15 @@ impl NativeOps for LiveNative<'_> {
             let diag = self.focus_refusal_diag("scope", None, &key, &w);
             return (Ok(false), diag);
         }
+        if !super::inspection::hosted_gate_allows(
+            &w.identity.exe_path,
+            key.hwnd,
+            w.identity.pid,
+            self.scope_hosts,
+        ) {
+            let diag = self.focus_refusal_diag("hosted", None, &key, &w);
+            return (Ok(false), diag);
+        }
         if !self.identity_ok(&key, &expected) || !self.lifetime_ok(&key) {
             return vetoed(Err(()));
         }
@@ -2481,8 +2501,8 @@ impl NativeOps for LiveNative<'_> {
                 return (Err(()), diag);
             }
             // Fresh target revalidation against a new observation: HWND
-            // plus PID plus creation, scope, classification, identity, and
-            // lifetime. Any drift fails closed as ambiguous, like entry.
+            // plus PID plus creation, scope, hosted child, classification,
+            // identity, and lifetime. Any drift fails closed, like entry.
             let fresh_target =
                 (self.prims.observe)(key.hwnd, self.me, self.fulls, &mut self.tokens);
             let target_ok = match &fresh_target {
@@ -2491,6 +2511,12 @@ impl NativeOps for LiveNative<'_> {
                         && tw.identity.pid == key.pid
                         && tw.identity.process_creation == key.creation
                         && crate::tiling::scope_allows(self.scope, &tw.identity.exe_path)
+                        && super::inspection::hosted_gate_allows(
+                            &tw.identity.exe_path,
+                            key.hwnd,
+                            tw.identity.pid,
+                            self.scope_hosts,
+                        )
                         && crate::tiling::classify_focus(&tw.facts).is_ok()
                         && self.identity_ok(&key, &expected)
                         && self.lifetime_ok(&key)
@@ -2641,6 +2667,20 @@ impl NativeOps for LiveNative<'_> {
         if !self.identity_ok(&key, &expected) || !self.lifetime_ok(&key) {
             return StateWrite::NotAttempted;
         }
+        // Scope plus hosted-child fences on the live-proven expected
+        // identity, mirroring `admit_gates`: the executed subject B is
+        // gated at contact, before any property write is attempted.
+        if !crate::tiling::scope_allows(self.scope, &expected.exe_path) {
+            return StateWrite::NotAttempted;
+        }
+        if !super::inspection::hosted_gate_allows(
+            &expected.exe_path,
+            key.hwnd,
+            expected.pid,
+            self.scope_hosts,
+        ) {
+            return StateWrite::NotAttempted;
+        }
         match property {
             StateProperty::Maximized => super::probes::toggle_zoom_async(key.hwnd, value),
             StateProperty::Fullscreen => {
@@ -2681,6 +2721,19 @@ impl NativeOps for LiveNative<'_> {
         let key = self.key_of(token).ok_or(())?;
         let expected = self.member_identity.get(&key).cloned().ok_or(())?;
         if !self.identity_ok(&key, &expected) || !self.lifetime_ok(&key) {
+            return Err(());
+        }
+        // The intent slot is a window-property mutation on B, so the
+        // scope/hosted fences gate it exactly like a state write.
+        if !crate::tiling::scope_allows(self.scope, &expected.exe_path) {
+            return Err(());
+        }
+        if !super::inspection::hosted_gate_allows(
+            &expected.exe_path,
+            key.hwnd,
+            expected.pid,
+            self.scope_hosts,
+        ) {
             return Err(());
         }
         let desired = IntentStorage::from_data(data);

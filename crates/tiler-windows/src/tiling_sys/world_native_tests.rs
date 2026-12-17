@@ -12,7 +12,7 @@
 use super::super::rmax03_adapter_tests::test_state;
 use super::super::world_capture::{HiddenClaimRead, capture_world};
 use super::super::world_diff::{
-    FakeNative, FocusCallDiag, FreshHost, HostDiff, NativeOps, apply_world_reply,
+    FakeNative, FocusCallDiag, FreshHost, HostDiff, NativeOps, StateWrite, apply_world_reply,
 };
 use super::super::world_owner::WorldOwner;
 use super::super::world_sequencer::AckOutcome;
@@ -30,7 +30,7 @@ use tiler_core::geometry::Rect;
 use tiler_core::world_engine::WorldOutcome;
 use tiler_core::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, ScopeAuthority as Auth, ScopeStatus,
-    TransferKind, WORLD_CONTRACT_VERSION, WindowDesire, WorldCommand,
+    StateProperty, TransferKind, WORLD_CONTRACT_VERSION, WindowDesire, WorldCommand,
 };
 fn ref_workspace(value: Option<&tiler_core::world_report::WorkspaceRef>) -> Option<&str> {
     match value {
@@ -225,6 +225,9 @@ thread_local! {
     static S_FAIL_WARP: RefCell<bool> = const { RefCell::new(false) };
     /// Accepted focus posts recorded, in order (async model: no FG flip).
     static S_FOCUS_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Every scripted topmost-band setter attempt, in order. The fake
+    /// always refuses so no test lane reaches a real setter.
+    static S_TOPMOST_CALLS: RefCell<Vec<(u64, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn reset_script() {
@@ -263,6 +266,7 @@ fn reset_script() {
     S_WARP_CALLS.with(|m| m.borrow_mut().clear());
     S_FAIL_WARP.with(|m| *m.borrow_mut() = false);
     S_FOCUS_CALLS.with(|m| m.borrow_mut().clear());
+    S_TOPMOST_CALLS.with(|m| m.borrow_mut().clear());
 }
 
 fn script_claim(hwnd: u64, identity: &ProcessIdentity) -> WindowIdentity {
@@ -444,6 +448,10 @@ fn scripted() -> NativePrimitives {
                     .get(&hwnd)
                     .map_or(Some(false), |w| Some(w.facts.topmost))
             })
+        },
+        set_topmost: |hwnd, top| {
+            S_TOPMOST_CALLS.with(|m| m.borrow_mut().push((hwnd, top)));
+            false
         },
         admit: |hwnd, _me, _expected, _tag, _topmost| {
             S_ADMIT_CALLS.with(|m| m.borrow_mut().push(hwnd));
@@ -3265,8 +3273,9 @@ fn hide_identity_drift_refuses_without_seed() {
     assert!(native.take_hidden_seeds().is_empty());
 }
 
-/// Trace-only refusal diagnostics for the four `Ok(false)` pre-primitive
-/// focus branches: scope, `classify_focus`, focus-write veto, move/size veto.
+/// Trace-only refusal diagnostics for pre-primitive `Ok(false)` focus
+/// branches: scope, hosted child, `classify_focus`, focus-write veto,
+/// and move/size veto.
 /// Each names its gate plus non-sensitive safe state (target
 /// visibility/cloak/ledger-hidden at dispatch, foreground identity class);
 /// classify additionally carries its reason. Refusal-only, trace-armed only:
@@ -3298,6 +3307,220 @@ fn focus_refusal_diag_reports_scope_gate() {
     assert_eq!(diag.fg_identity, Some("target"));
     assert_eq!(diag.gui_before, None);
     assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
+}
+
+/// Persist one owned `above` preimage for the release lane so a gated
+/// `write_state` refusal is discriminating: without the fence the release
+/// attempts its restore and reports `Threw` on the non-window fixture.
+fn script_above_release(env: &Env, key: &WindowKey) -> super::super::above_preimage::AbovePreimage {
+    let row = super::super::above_preimage::AbovePreimage::new(
+        key.hwnd,
+        key.pid,
+        &key.creation,
+        "member-tag-1",
+        false,
+        &env.me.process_creation,
+    )
+    .expect("row builds");
+    super::super::above_preimage::persist(&env.dir, &row).expect("preimage persists");
+    row
+}
+
+#[test]
+fn write_state_refuses_out_of_scope_above_release() {
+    let mut env = env_with(110_401);
+    let ws = "ws1".to_owned();
+    let key = win_key(110_401, 2401, "proc-401");
+    admit_member(&mut env, &key, &ws, "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let row = script_above_release(&env, &key);
+    // Nonempty scope naming another basename refuses this member at the
+    // native fence, before any property write is attempted.
+    env.state.scope = vec!["other.exe".to_owned()];
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(
+        native.write_state("w1", StateProperty::Above, false),
+        StateWrite::NotAttempted
+    );
+    assert!(
+        S_TOPMOST_CALLS.with(|m| m.borrow().is_empty()),
+        "gated write never reached the topmost setter"
+    );
+    drop(native);
+    assert_eq!(
+        super::super::above_preimage::load(
+            &env.dir,
+            key.hwnd,
+            key.pid,
+            &key.creation,
+            "member-tag-1"
+        ),
+        Some(row.clone()),
+        "gated release never touched the owned preimage"
+    );
+    // Control: with the scope fence lifted the same setup attempts the
+    // release (setter refuses the non-window fixture), proving the
+    // refusal above came from the scope gate, not the fixture.
+    env.state.scope.clear();
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(
+        native.write_state("w1", StateProperty::Above, false),
+        StateWrite::Threw
+    );
+    assert_eq!(
+        S_TOPMOST_CALLS.with(|m| m.borrow().clone()),
+        vec![(key.hwnd, false)],
+        "control reached the scripted topmost setter exactly once"
+    );
+}
+
+#[test]
+fn write_state_refuses_listed_host_without_hosted_child() {
+    let mut env = env_with(110_411);
+    let ws = "ws1".to_owned();
+    let key = win_key(110_411, 2411, "proc-411");
+    admit_member(&mut env, &key, &ws, "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let row = script_above_release(&env, &key);
+    // The member exe is a listed host; the fixture HWND has no live
+    // hosted child (child enumeration fails closed), so the hosted
+    // fence refuses before any property write is attempted.
+    env.state.scope_hosts = vec![crate::tiling::ScopeHostChild {
+        host: "app.exe".to_owned(),
+        child: "child.exe".to_owned(),
+    }];
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(
+        native.write_state("w1", StateProperty::Above, false),
+        StateWrite::NotAttempted
+    );
+    assert!(
+        S_TOPMOST_CALLS.with(|m| m.borrow().is_empty()),
+        "gated write never reached the topmost setter"
+    );
+    drop(native);
+    assert_eq!(
+        super::super::above_preimage::load(
+            &env.dir,
+            key.hwnd,
+            key.pid,
+            &key.creation,
+            "member-tag-1"
+        ),
+        Some(row.clone()),
+        "gated release never touched the owned preimage"
+    );
+    // Control: with no hosted pair the same setup attempts the release.
+    env.state.scope_hosts.clear();
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(
+        native.write_state("w1", StateProperty::Above, false),
+        StateWrite::Threw
+    );
+    assert_eq!(
+        S_TOPMOST_CALLS.with(|m| m.borrow().clone()),
+        vec![(key.hwnd, false)],
+        "control reached the scripted topmost setter exactly once"
+    );
+}
+
+#[test]
+fn focus_refuses_listed_host_without_hosted_child() {
+    let mut env = env_with(110_421);
+    let ws = "ws1".to_owned();
+    let out = env.state.output_token(DEV1);
+    let key = win_key(110_421, 2421, "proc-421");
+    admit_member(&mut env, &key, &ws, "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    env.state.applied_views.insert(out, ws);
+    // The observed member exe is a listed host with no live hosted
+    // child: the fixture HWND enumerates none, failing the fence
+    // closed before the focus primitive runs.
+    env.state.scope_hosts = vec![crate::tiling::ScopeHostChild {
+        host: "app.exe".to_owned(),
+        child: "child.exe".to_owned(),
+    }];
+    let mut prims = scripted();
+    prims.focus = |hwnd| {
+        S_FOCUS_CALLS.with(|m| m.borrow_mut().push(hwnd));
+        S_FOCUS_OK.with(|m| m.borrow().get(&hwnd).copied().unwrap_or(true))
+    };
+    let mut native = assemble(&mut env, prims);
+    native.set_diagnostics_trace(true);
+    let (outcome, diag) = native.focus_window_traced("w1");
+    assert_eq!(outcome, Ok(false));
+    assert!(!diag.primitive_called);
+    assert_eq!(diag.native_return, None);
+    assert_eq!(diag.refusal_gate, Some("hosted"));
+    assert!(S_FOCUS_CALLS.with(|m| m.borrow().is_empty()));
+    drop(native);
+    // Control: with no hosted pair the same setup reaches the primitive.
+    env.state.scope_hosts.clear();
+    let mut prims = scripted();
+    prims.focus = |hwnd| {
+        S_FOCUS_CALLS.with(|m| m.borrow_mut().push(hwnd));
+        S_FOCUS_OK.with(|m| m.borrow().get(&hwnd).copied().unwrap_or(true))
+    };
+    let mut native = assemble(&mut env, prims);
+    native.set_diagnostics_trace(true);
+    let (outcome, diag) = native.focus_window_traced("w1");
+    assert_eq!(outcome, Ok(true));
+    assert!(diag.primitive_called);
+    assert_eq!(
+        S_FOCUS_CALLS.with(|m| m.borrow().clone()),
+        vec![key.hwnd],
+        "exactly one focus attempt once the hosted fence lifts"
+    );
+}
+
+#[test]
+fn write_intent_storage_refuses_scope_and_hosted_fence_failures() {
+    let mut env = env_with(110_431);
+    let ws = "ws1".to_owned();
+    let key = win_key(110_431, 2431, "proc-431");
+    admit_member(&mut env, &key, &ws, "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let float_on = || Some(tiler_core::intent_data::IntentData::new(Some(true), None));
+    let float_off = || Some(tiler_core::intent_data::IntentData::new(Some(false), None));
+    // Control: unfenced, the slot write lands through the fake lane.
+    let mut native = assemble(&mut env, scripted());
+    native
+        .write_intent_storage("w1", float_on())
+        .expect("store intent");
+    assert_eq!(native.read_intent_storage("w1").unwrap().float, Some(true));
+    drop(native);
+    // Hosted fence: listed host without a live hosted child refuses the
+    // window-property mutation and leaves the stored slot untouched.
+    env.state.scope_hosts = vec![crate::tiling::ScopeHostChild {
+        host: "app.exe".to_owned(),
+        child: "child.exe".to_owned(),
+    }];
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(native.write_intent_storage("w1", float_off()), Err(()));
+    assert_eq!(
+        native.read_intent_storage("w1").unwrap().float,
+        Some(true),
+        "hosted-refused intent write never reached the slot"
+    );
+    drop(native);
+    // Scope fence: same refusal on an out-of-scope member.
+    env.state.scope_hosts.clear();
+    env.state.scope = vec!["other.exe".to_owned()];
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(native.write_intent_storage("w1", float_off()), Err(()));
+    assert_eq!(
+        native.read_intent_storage("w1").unwrap().float,
+        Some(true),
+        "scope-refused intent write never reached the slot"
+    );
+    drop(native);
+    // Control: with both fences lifted the write lands again.
+    env.state.scope.clear();
+    let mut native = assemble(&mut env, scripted());
+    native
+        .write_intent_storage("w1", float_off())
+        .expect("store intent once fences lift");
+    assert_eq!(native.read_intent_storage("w1").unwrap().float, Some(false));
 }
 
 #[test]

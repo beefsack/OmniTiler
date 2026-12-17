@@ -687,3 +687,76 @@ fn cross_dpi_freshly_ineligible_takes_no_correction() {
         assert!(homing.is_empty(), "{name}: no receipt: {homing:?}");
     }
 }
+
+/// Scope drift on the fresh observation across the DPI transition blocks
+/// the corrective second write: the fresh subject executable leaves the
+/// explicit scope mid-call, so the reassertion holds with exactly one
+/// write and no arrival proof. The control restores the observed
+/// executable and the same transfer corrects through a second write.
+#[test]
+fn cross_dpi_scope_drift_blocks_correction() {
+    let mut rig = cross_rig(302_421, rect(100, 100, 800, 600), DPI_120, "o1");
+    rig.env.state.scope = vec!["app.exe".to_owned()];
+    let target = rect(2000, 100, 960, 520);
+    let reply = cross_reply(&rig, target);
+    let mut prims = cross_dpi_prims();
+    prims.set_outer = |hwnd, outer| {
+        let moved = s_set_outer_cross_dpi(hwnd, outer);
+        // The fresh subject leaves scope under the same HWND mid-call:
+        // identity prims still prove the expected exe, so only the
+        // fresh-observation scope fence can refuse the correction.
+        S_OBSERVE.with(|m| {
+            if let Some(w) = m.borrow_mut().get_mut(&hwnd) {
+                w.identity.exe_path = "C:\\Apps\\other.exe".to_owned();
+            }
+        });
+        moved
+    };
+    let (mut native, fresh, mut diff) = cross_native(&mut rig, prims, target);
+    let mut members = Vec::new();
+    let mut views = Vec::new();
+    let stats = apply_world_reply(
+        &mut diff,
+        &reply,
+        &fresh,
+        &mut native,
+        &mut Vec::new(),
+        &mut members,
+        &mut views,
+        0,
+    );
+    assert!(
+        members.iter().any(|a| a.operation_id == "op-x"),
+        "scope-drifted transfer holds: {members:?} {views:?}"
+    );
+    assert!(
+        !applied_of_members(&members, &views, "op-x"),
+        "no fabricated arrival: {members:?} {views:?}"
+    );
+    assert_eq!(set_calls(), 1, "no corrective write into drifted scope");
+    assert!(stats.held > 0, "{stats:?}");
+    let (homing, _) = native.receipt_updates(&reply);
+    assert!(homing.is_empty(), "no receipt from drift: {homing:?}");
+    // Control: restoring the observed executable lets the same transfer
+    // apply through exactly one corrective second write.
+    script_live_dpi(&rig.key, "w1", rect(100, 100, 800, 600), DPI_120);
+    S_SET_CALLS.with(|m| m.borrow_mut().clear());
+    let (mut native, fresh, mut diff) = cross_native(&mut rig, cross_dpi_prims(), target);
+    let mut members = Vec::new();
+    let mut views = Vec::new();
+    let stats = apply_world_reply(
+        &mut diff,
+        &reply,
+        &fresh,
+        &mut native,
+        &mut Vec::new(),
+        &mut members,
+        &mut views,
+        0,
+    );
+    assert!(
+        applied_of_members(&members, &views, "op-x"),
+        "control transfer applies: {members:?} {views:?} {stats:?}"
+    );
+    assert_eq!(set_calls(), 2, "exactly one corrective second write");
+}

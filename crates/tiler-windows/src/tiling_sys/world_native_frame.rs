@@ -115,10 +115,23 @@ impl<'a> LiveNative<'a> {
             return Ok(true);
         };
         // Same gates as the initial write before the correction: racing
-        // input, torn identity/lifetime, or a newly vetoed foreground holds
-        // instead of rewriting.
+        // input, scope/hosted drift on the fresh subject, torn
+        // identity/lifetime, or a newly vetoed foreground holds instead
+        // of rewriting. A fence refusal leaves the first write standing
+        // for the caller's readback, like the eligibility refusal above.
         if (self.prims.hook_pending)() {
             return Err(());
+        }
+        if !crate::tiling::scope_allows(self.scope, &fresh.identity.exe_path) {
+            return Ok(true);
+        }
+        if !super::super::inspection::hosted_gate_allows(
+            &fresh.identity.exe_path,
+            key.hwnd,
+            key.pid,
+            self.scope_hosts,
+        ) {
+            return Ok(true);
         }
         if !self.identity_ok(key, expected) || !self.lifetime_ok(key) {
             return Err(());

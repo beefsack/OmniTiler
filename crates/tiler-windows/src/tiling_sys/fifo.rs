@@ -717,9 +717,15 @@ fn run_cut(
     // against, so origin-None heads can never continue). A stamped
     // `Some(origin)` head is fresh-verified by exact `resolve_origin`
     // even when the raw HWND still matches, so a recycled HWND whose
-    // fresh triple no longer matches cannot carry later cut entries;
-    // origin-`None` heads use only the raw check, and zero-stamp
-    // (CLI/test) heads keep the baseline per-entry guards.
+    // fresh triple no longer matches cannot carry later cut entries.
+    // An origin-`None` head uses the raw check, and then every later
+    // dispatchable `Some(origin)` entry is fresh-verified by
+    // `resolve_origin` as cut-wide press-authority evidence - stamp
+    // identity only, never stamped-window eligibility - so a recycled
+    // managed stamp cannot hide behind the raw-matching head. With a
+    // fresh `Some(origin)` head there is no per-trailing provenance
+    // re-check: trailing entries ride `CurrentFocus` after this fence.
+    // Zero-stamp (CLI/test) heads keep the baseline per-entry guards.
     if let Some(obs) = obs.as_ref()
         && let Some(head) = entries.iter().find(|e| dispatchable(e))
         && let Some(stamp) = stamp_of(head)
@@ -735,7 +741,24 @@ fn run_cut(
                 ),
                 crate::snapkey::OriginVerdict::Dispatch { .. }
             ),
-            None => stamp.hwnd == obs.foreground_hwnd,
+            None => {
+                stamp.hwnd == obs.foreground_hwnd
+                    && entries
+                        .iter()
+                        .filter(|entry| dispatchable(entry))
+                        .all(|entry| match origin_of(entry) {
+                            Some(origin) => matches!(
+                                crate::snapkey::resolve_origin(
+                                    origin,
+                                    Some(obs.foreground_hwnd),
+                                    &obs.fresh,
+                                    state.snap_advance.as_ref(),
+                                ),
+                                crate::snapkey::OriginVerdict::Dispatch { .. }
+                            ),
+                            None => true,
+                        })
+            }
         };
         if !verified {
             state.snap_advance = None;
@@ -763,10 +786,15 @@ fn run_cut(
     // Prepare every entry against the shared observation. `trailing`
     // marks entries after an earlier prepared command in this cut: their
     // execution-time subject is whatever the preceding commands leave
-    // focused, so pre-cut mutable policy and a missing stamped origin
-    // must not veto them (the cut head was already verified above).
+    // focused, so they go straight to `CurrentFocus` after the cut
+    // fence above - no pre-cut stamped-window policy veto (the head was
+    // already verified, with the raw-head provenance fence).
     let mut items: Vec<Prepared> = Vec::new();
     let mut seen_command = false;
+    // Whether the last dispatchable entry prepared as a directional
+    // focus/move command: only that finish may leave a verified owned
+    // advance standing (see the post-finish clear below).
+    let mut final_directional_candidate = false;
     for entry in &entries {
         if !dispatchable(entry) {
             match trace_line(ctx.state, entry) {
@@ -776,6 +804,14 @@ fn run_cut(
             continue;
         }
         let prepared = prepare_entry(&mut ctx, entry, obs.as_ref(), merged, seen_command);
+        final_directional_candidate = matches!(
+            &prepared,
+            Prepared::Command { ctx: finish_ctx, .. }
+                if matches!(
+                    **finish_ctx,
+                    FinishCtx::Directional { .. } | FinishCtx::NoFocus { .. }
+                )
+        );
         if matches!(prepared, Prepared::Command { .. }) {
             seen_command = true;
         }
@@ -796,6 +832,9 @@ fn run_cut(
                 log_json_at(&log_path, line);
             }
         }
+        // Every dispatchable entry was unadmitted at prepare: no final
+        // directional target verified, so no owned advance survives.
+        ctx.state.snap_advance = None;
         return;
     }
     let commands: Vec<WorldCommand> = items
@@ -831,23 +870,29 @@ fn run_cut(
         None => (0..command_positions.len()).map(|_| None).collect(),
     };
     // Later-select / later-history flags per position, for superseded
-    // semantics inside the cut.
+    // semantics inside the cut. A later slot supersedes only when its
+    // own correlated outcome slot was admitted and not typed-Rejected:
+    // a refused later select/history never supersedes its predecessor.
     let mut later_select = vec![false; items.len()];
     let mut later_history = vec![false; items.len()];
-    {
-        let mut seen_select = false;
-        let mut seen_history = false;
-        for index in (0..items.len()).rev() {
-            later_select[index] = seen_select;
-            later_history[index] = seen_history;
-            if let Prepared::Command { ctx, .. } = &items[index] {
-                if ctx.is_select() {
-                    seen_select = true;
-                }
-                if ctx.is_history() {
-                    seen_history = true;
-                }
-            }
+    let mut seen_select = false;
+    let mut seen_history = false;
+    for (cmd_index, &position) in command_positions.iter().enumerate().rev() {
+        later_select[position] = seen_select;
+        later_history[position] = seen_history;
+        if let Prepared::Command { ctx, .. } = &items[position]
+            && outcome_slots
+                .get(cmd_index)
+                .and_then(Option::as_ref)
+                .is_some_and(|outcome| {
+                    !matches!(
+                        outcome.result.as_ref(),
+                        Some(CommandResult::Rejected { .. })
+                    )
+                })
+        {
+            seen_select |= ctx.is_select();
+            seen_history |= ctx.is_history();
         }
     }
     // Finish in entry order: deferred logs emit in place; each command
@@ -877,6 +922,14 @@ fn run_cut(
                 );
             }
         }
+    }
+    // Only a final directional focus/move finish may leave a verified
+    // owned advance standing: any other final family (or an unadmitted
+    // final entry) clears it, so a stale continuation cannot arm the
+    // next turn. A directional final that verified already set the
+    // advance in its finish; one that did not already cleared it.
+    if !final_directional_candidate {
+        ctx.state.snap_advance = None;
     }
 }
 

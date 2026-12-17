@@ -33,12 +33,14 @@ fn subject(merged: bool, token: &str) -> tiler_core::directional::WindowSubject 
 /// Mirrors each former per-family dispatcher's gates and command
 /// construction; only observation, submission, and finishing moved
 /// (shared / batched / per-entry here). Trailing merged entries ride
-/// `CurrentFocus`: preceding commands in the cut may already have moved
-/// the execution-time subject, so their pre-cut mutable policy and
-/// missing-origin vetoes are bypassed and core enforces policy on the
-/// window it actually resolves; host proof gates (origin/lifetime/
-/// scope fences for a stamped origin, and the cut-head check in
-/// `run_cut`) stay in force.
+/// `CurrentFocus` straight after the cut fence in `run_cut` (head
+/// verification, plus the raw-head later-origin provenance fence):
+/// preceding commands in the cut may already have moved the
+/// execution-time subject, so no stamped-window provenance beyond that
+/// fence, member-tag read, lifetime drop, or scope/hosted/home/area
+/// eligibility check may veto them - core enforces policy on the
+/// window it actually resolves. Head (non-trailing) entries keep every
+/// former dispatcher's gates on their stamped window.
 pub(super) fn prepare_entry(
     ctx: &mut CutCtx<'_>,
     event: &QueuedSnapEvent,
@@ -102,39 +104,39 @@ fn prepare_directional(
     state.tick += 1;
     let tick = state.tick;
     let correlation = state.correlation().as_str().to_owned();
+    // Trailing merged entries go straight to CurrentFocus after the cut
+    // fence: the stamped origin (present or not) is log provenance
+    // only, never a pre-cut eligibility veto on the stamped window.
+    if trailing && obs.is_some() {
+        let command = match intent.op {
+            SnapOp::Focus => WorldCommand::FocusDirectional {
+                window: tiler_core::world_report::FocusDirectionalSubject::CurrentFocus,
+                direction: intent.direction,
+            },
+            SnapOp::Move => WorldCommand::MoveDirectional {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+                direction: intent.direction,
+                same_axis: same_axis_move_for(state.settings_live.as_ref()),
+            },
+        };
+        return Prepared::Command {
+            command,
+            ctx: Box::new(FinishCtx::Directional {
+                tick,
+                correlation,
+                op: intent.op,
+                direction: intent.direction,
+                edge: intent.edge,
+                origin_token: intent.origin.as_ref().map(|o| o.token.clone()),
+                from: None,
+                continued: false,
+                member_key: None,
+                explicit: false,
+                trailing: true,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        // Trailing merged entries need no stamped origin: the cut head
-        // was verified, and core resolves CurrentFocus against the
-        // preceding commands' logical effects.
-        if trailing && obs.is_some() {
-            let command = match intent.op {
-                SnapOp::Focus => WorldCommand::FocusDirectional {
-                    window: tiler_core::world_report::FocusDirectionalSubject::CurrentFocus,
-                    direction: intent.direction,
-                },
-                SnapOp::Move => WorldCommand::MoveDirectional {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                    direction: intent.direction,
-                    same_axis: same_axis_move_for(state.settings_live.as_ref()),
-                },
-            };
-            return Prepared::Command {
-                command,
-                ctx: Box::new(FinishCtx::Directional {
-                    tick,
-                    correlation,
-                    op: intent.op,
-                    direction: intent.direction,
-                    edge: intent.edge,
-                    origin_token: None,
-                    from: None,
-                    continued: false,
-                    member_key: None,
-                    explicit: false,
-                    trailing: true,
-                }),
-            };
-        }
         if matches!(intent.op, SnapOp::Focus) {
             if obs.is_none() {
                 return Prepared::Deferred(snap_settle(
@@ -257,22 +259,26 @@ fn prepare_maximize(
     let correlation = state.correlation().as_str().to_owned();
     let settle =
         |outcome: &str| chord_settle("maximize-toggle", tick, &correlation, intent.edge, outcome);
+    if trailing && obs.is_some() {
+        return Prepared::Command {
+            command: WorldCommand::ToggleMaximize {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            },
+            ctx: Box::new(FinishCtx::Maximize {
+                tick,
+                correlation,
+                edge: intent.edge,
+                origin_token: intent
+                    .origin
+                    .as_ref()
+                    .map(|o| o.token.clone())
+                    .unwrap_or_default(),
+                from: None,
+                explicit: false,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        if trailing && obs.is_some() {
-            return Prepared::Command {
-                command: WorldCommand::ToggleMaximize {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                },
-                ctx: Box::new(FinishCtx::Maximize {
-                    tick,
-                    correlation,
-                    edge: intent.edge,
-                    origin_token: String::new(),
-                    from: None,
-                    explicit: false,
-                }),
-            };
-        }
         state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -377,22 +383,26 @@ fn prepare_fullscreen(
             outcome,
         )
     };
+    if trailing && obs.is_some() {
+        return Prepared::Command {
+            command: WorldCommand::ToggleFullscreen {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            },
+            ctx: Box::new(FinishCtx::Fullscreen {
+                tick,
+                correlation,
+                edge: intent.edge,
+                origin_token: intent
+                    .origin
+                    .as_ref()
+                    .map(|o| o.token.clone())
+                    .unwrap_or_default(),
+                from: None,
+                explicit: false,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        if trailing && obs.is_some() {
-            return Prepared::Command {
-                command: WorldCommand::ToggleFullscreen {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                },
-                ctx: Box::new(FinishCtx::Fullscreen {
-                    tick,
-                    correlation,
-                    edge: intent.edge,
-                    origin_token: String::new(),
-                    from: None,
-                    explicit: false,
-                }),
-            };
-        }
         state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -577,24 +587,28 @@ fn prepare_float(
     ctx.state.tick += 1;
     let tick = ctx.state.tick;
     let correlation = ctx.state.correlation().as_str().to_owned();
+    if trailing && obs.is_some() {
+        return Prepared::Command {
+            command: WorldCommand::Operation(CoreCommand::ToggleFloat {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+                float_rect: None,
+            }),
+            ctx: Box::new(FinishCtx::Float {
+                tick,
+                correlation,
+                edge: intent.edge,
+                origin_token: intent
+                    .origin
+                    .as_ref()
+                    .map(|o| o.token.clone())
+                    .unwrap_or_default(),
+                from: None,
+                explicit: false,
+                is_float: None,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        if trailing && obs.is_some() {
-            return Prepared::Command {
-                command: WorldCommand::Operation(CoreCommand::ToggleFloat {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                    float_rect: None,
-                }),
-                ctx: Box::new(FinishCtx::Float {
-                    tick,
-                    correlation,
-                    edge: intent.edge,
-                    origin_token: String::new(),
-                    from: None,
-                    explicit: false,
-                    is_float: None,
-                }),
-            };
-        }
         ctx.state.snap_advance = None;
         return Prepared::Deferred(chord_settle(
             "float-toggle",
@@ -679,22 +693,26 @@ fn prepare_orientation(
             outcome,
         )
     };
+    if trailing && obs.is_some() {
+        return Prepared::Command {
+            command: WorldCommand::Operation(CoreCommand::ToggleOrientation {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            }),
+            ctx: Box::new(FinishCtx::Orientation {
+                tick,
+                correlation,
+                edge: intent.edge,
+                origin_token: intent
+                    .origin
+                    .as_ref()
+                    .map(|o| o.token.clone())
+                    .unwrap_or_default(),
+                from: None,
+                explicit: false,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        if trailing && obs.is_some() {
-            return Prepared::Command {
-                command: WorldCommand::Operation(CoreCommand::ToggleOrientation {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                }),
-                ctx: Box::new(FinishCtx::Orientation {
-                    tick,
-                    correlation,
-                    edge: intent.edge,
-                    origin_token: String::new(),
-                    from: None,
-                    explicit: false,
-                }),
-            };
-        }
         ctx.state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -717,42 +735,38 @@ fn prepare_orientation(
         loc,
     } = target;
     let obs = obs.expect("resolved family implies observation");
-    // Trailing merged entries skip the stamped window's mutable policy
-    // (workspace mode, sticky, floating, overlays): preceding commands
-    // in the cut may have changed exactly that state, and core enforces
-    // the same rules on the execution-time subject.
-    if !trailing {
-        let refused = |outcome: &'static str| {
-            let mut line = settle(outcome);
-            line["origin"] = serde_json::Value::from(origin.token.clone());
-            line["window"] = serde_json::Value::from(from.clone());
-            Prepared::Deferred(line)
-        };
-        if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
-            state.snap_advance = None;
-            return refused("workspace-floating");
-        }
-        if state.sticky_of(&member_key) {
-            return refused("orientation-refused-sticky");
-        }
-        if engine_is_float(state, &loc.output, &loc.workspace, &from) {
-            return refused("orientation-refused-floating");
-        }
-        if let Some(refusal) =
-            orientation_overlay_refusal(&obs.observed, &obs.retained, &member_key)
-        {
-            return refused(refusal);
-        }
-        if !state.member_tokens.values().any(|token| token == &from) {
-            let mut line = settle("unmanaged");
-            line["origin"] = serde_json::Value::from(origin.token.clone());
-            return Prepared::Deferred(line);
-        }
-        if !ctx.areas.iter().any(|a| a.device == loc.output) {
-            let mut line = settle("unknown-output");
-            line["origin"] = serde_json::Value::from(origin.token.clone());
-            return Prepared::Deferred(line);
-        }
+    // Head entries enforce the stamped window's mutable policy
+    // (workspace mode, sticky, floating, overlays) before dispatch, as
+    // the former dispatcher did. Trailing entries never reach here:
+    // they ride CurrentFocus straight after the cut fence above.
+    let refused = |outcome: &'static str| {
+        let mut line = settle(outcome);
+        line["origin"] = serde_json::Value::from(origin.token.clone());
+        line["window"] = serde_json::Value::from(from.clone());
+        Prepared::Deferred(line)
+    };
+    if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
+        state.snap_advance = None;
+        return refused("workspace-floating");
+    }
+    if state.sticky_of(&member_key) {
+        return refused("orientation-refused-sticky");
+    }
+    if engine_is_float(state, &loc.output, &loc.workspace, &from) {
+        return refused("orientation-refused-floating");
+    }
+    if let Some(refusal) = orientation_overlay_refusal(&obs.observed, &obs.retained, &member_key) {
+        return refused(refusal);
+    }
+    if !state.member_tokens.values().any(|token| token == &from) {
+        let mut line = settle("unmanaged");
+        line["origin"] = serde_json::Value::from(origin.token.clone());
+        return Prepared::Deferred(line);
+    }
+    if !ctx.areas.iter().any(|a| a.device == loc.output) {
+        let mut line = settle("unknown-output");
+        line["origin"] = serde_json::Value::from(origin.token.clone());
+        return Prepared::Deferred(line);
     }
     Prepared::Command {
         command: WorldCommand::Operation(CoreCommand::ToggleOrientation {
@@ -780,22 +794,26 @@ fn prepare_sticky(
     state.tick += 1;
     let tick = state.tick;
     let correlation = state.correlation().as_str().to_owned();
+    if trailing && obs.is_some() {
+        return Prepared::Command {
+            command: WorldCommand::ToggleSticky {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            },
+            ctx: Box::new(FinishCtx::Sticky {
+                tick,
+                correlation,
+                edge: intent.edge,
+                origin_token: intent
+                    .origin
+                    .as_ref()
+                    .map(|o| o.token.clone())
+                    .unwrap_or_default(),
+                from: None,
+                explicit: false,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        if trailing && obs.is_some() {
-            return Prepared::Command {
-                command: WorldCommand::ToggleSticky {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                },
-                ctx: Box::new(FinishCtx::Sticky {
-                    tick,
-                    correlation,
-                    edge: intent.edge,
-                    origin_token: String::new(),
-                    from: None,
-                    explicit: false,
-                }),
-            };
-        }
         state.snap_advance = None;
         return Prepared::Deferred(chord_settle(
             "sticky-toggle",
@@ -857,29 +875,37 @@ fn prepare_resize(
         crate::snapkey::ResizeMode::Inwards => tiler_core::directional::ResizeSelector::Inwards,
         crate::snapkey::ResizeMode::Outwards => tiler_core::directional::ResizeSelector::Outwards,
     };
+    // Trailing merged resize counts from press 0 and never advances or
+    // retains the repeat keyed on the stamped window: preceding
+    // commands may have changed both subject and state, and core
+    // enforces the same rules at execution time.
+    if trailing && obs.is_some() {
+        ctx.state.resize_repeat = None;
+        return Prepared::Command {
+            command: WorldCommand::Operation(CoreCommand::Resize {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+                direction: intent.direction,
+                mode: resize_mode,
+                press_index: 0,
+            }),
+            ctx: Box::new(FinishCtx::Resize {
+                tick,
+                correlation,
+                edge: intent.edge,
+                direction: intent.direction,
+                mode: intent.mode,
+                origin_token: intent
+                    .origin
+                    .as_ref()
+                    .map(|o| o.token.clone())
+                    .unwrap_or_default(),
+                from: None,
+                explicit: false,
+                press_index: 0,
+            }),
+        };
+    }
     let Some(origin) = intent.origin.clone() else {
-        if trailing && obs.is_some() {
-            ctx.state.resize_repeat = None;
-            return Prepared::Command {
-                command: WorldCommand::Operation(CoreCommand::Resize {
-                    window: tiler_core::directional::WindowSubject::CurrentFocus,
-                    direction: intent.direction,
-                    mode: resize_mode,
-                    press_index: 0,
-                }),
-                ctx: Box::new(FinishCtx::Resize {
-                    tick,
-                    correlation,
-                    edge: intent.edge,
-                    direction: intent.direction,
-                    mode: intent.mode,
-                    origin_token: String::new(),
-                    from: None,
-                    explicit: false,
-                    press_index: 0,
-                }),
-            };
-        }
         ctx.state.snap_advance = None;
         return Prepared::Deferred(settle("origin-vanished"));
     };
@@ -895,15 +921,7 @@ fn prepare_resize(
         loc,
     } = target;
     let obs = obs.expect("resolved family implies observation");
-    // Trailing merged entries skip the stamped window's mutable policy
-    // (sticky/floating/workspace-floating/overlay/busy transfers) and
-    // never advance the resize repeat keyed on that window: preceding
-    // commands may have changed both the subject and its state, and
-    // core enforces the same rules at execution time.
-    let press_index = if trailing {
-        state.resize_repeat = None;
-        0
-    } else {
+    let press_index = {
         let refused = |outcome: &'static str| {
             let mut line = settle(outcome);
             line["origin"] = serde_json::Value::from(origin.token.clone());

@@ -1925,6 +1925,7 @@ fn cycle_prims() -> NativePrimitives {
         dpi: s_dpi,
         process_identity: fake_backed_identity,
         read_topmost: |_| Some(false),
+        set_topmost: real.set_topmost,
         admit: real.admit,
         hide_claim: real.hide_claim,
         reveal_claim: real.reveal_claim,
