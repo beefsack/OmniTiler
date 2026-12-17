@@ -1045,6 +1045,7 @@ mod tests {
             origin: None,
             consumed: true,
             announce: true,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: Instant::now(),
         })
     }

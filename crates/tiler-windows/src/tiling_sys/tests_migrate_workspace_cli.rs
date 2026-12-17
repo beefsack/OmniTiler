@@ -187,6 +187,7 @@ fn migrate_workspace_cli_intent_routes_through_production_dispatch() {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     };
     let store = crate::storage::LedgerStore::open(&dir.join("ledger")).expect("ledger");
@@ -445,6 +446,7 @@ fn migrate_workspace_applied_path_through_production_route() {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     };
     let outcome = workspace_migrate_one(
@@ -590,6 +592,7 @@ fn migrate_workspace_refusal_logs_bounded_core_reason() {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     };
     let outcome = workspace_migrate_one(
@@ -986,7 +989,7 @@ fn migrate_workspace_tick_and_cli_share_core_resolution() {
     use super::{
         MonitorArea, ObservedTarget, ObservedWindow, clear_pending_seams, inject_pending_elevated,
         inject_pending_foreground, inject_pending_observe, inject_pending_suspend,
-        inject_pending_tag, poll_migrate_workspace_cli_request, workspace_migrate_tick,
+        inject_pending_tag, poll_migrate_workspace_cli_request,
     };
     use tiler_core::geometry::Rect;
     clear_pending_seams();
@@ -1091,22 +1094,27 @@ fn migrate_workspace_tick_and_cli_share_core_resolution() {
     inject_pending_elevated(Some(false));
     inject_pending_foreground(Some(0));
     inject_pending_tag(0x5201, Some("tag-0x5201".to_owned()));
-    workspace_migrate_tick(
+    super::fifo::dispatch_fifo(
         &mut state,
         &me,
         &store,
         &dir,
         &fulls,
         &areas,
-        vec![crate::snapkey::QueuedWorkspaceMigrateIntent {
-            direction: tiler_core::directional::Direction::Right,
-            edge: crate::snapkey::SnapEdge::Down,
-            origin: None,
-            consumed: true,
-            announce: true,
-            tick: std::time::Instant::now(),
-        }],
+        vec![crate::snapkey::QueuedSnapEvent::WorkspaceMigrate(
+            crate::snapkey::QueuedWorkspaceMigrateIntent {
+                direction: tiler_core::directional::Direction::Right,
+                edge: crate::snapkey::SnapEdge::Down,
+                origin: None,
+                consumed: true,
+                announce: true,
+                stamp: crate::snapkey::PressStamp::default(),
+                tick: std::time::Instant::now(),
+            },
+        )],
         None,
+        false,
+        true,
     );
     // Control route: the exact-owner CLI request file.
     inject_pending_observe(observed.clone(), Vec::new(), false);

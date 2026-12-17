@@ -214,7 +214,7 @@ pub(super) fn dispatch_float_intent(
         member_key,
         loc,
         ..
-    } = match resolve_chord_target(state, areas, &origin) {
+    } = match resolve_chord_target(state, areas, &origin, None, None) {
         Ok(target) => target,
         Err(reject) => {
             settle_chord_reject(&log_path, &settle, &origin, &reject);
@@ -296,179 +296,6 @@ pub(super) fn dispatch_float_intent(
     {
         line["cause"] = serde_json::Value::from(kind.as_str());
     }
-    log_json_at(&log_path, line);
-}
-
-/// Win+O orientation toggle (KDE Meta+O parity, item 4 R-LAY-01): fresh
-/// observation, exact origin re-resolution, full gates, one Engine
-/// `ToggleOrientation` on the retained session, then sibling reflow through
-/// the shared write path. No focus or view mutation: focus stays on the same
-/// window and the workspace never switches. Lone root, float/sticky
-/// subjects, missing focus, floating workspaces, and focused maximized
-/// overlays settle with no writes; a focused fullscreen subject flips its
-/// parent while its own row keeps the overlay's no-write fence, and sibling
-/// overlays reproject as reserved slots and skip native writes through the
-/// existing writable fence.
-pub(super) fn dispatch_orientation_intent(
-    state: &mut TileLoop,
-    me: &ProcessIdentity,
-    store: &LedgerStore,
-    dir: &Path,
-    fulls: &[Rect],
-    areas: &[MonitorArea],
-    intent: crate::snapkey::QueuedOrientationIntent,
-) {
-    let log_path = state.log_path.clone();
-    // Key-ups close the pair and passed chords never dispatch: trace-only so
-    // held-key traffic stays out of normal logs.
-    if !intent.consumed || !intent.announce {
-        if state.trace {
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "orientation-toggle",
-                    "tick": state.tick,
-                    "edge": intent.edge.as_str(),
-                    "disposition": if intent.consumed { "consumed" } else { "passed" },
-                    "outcome": if intent.consumed { "key-up" } else { "passed" },
-                }),
-            );
-        }
-        return;
-    }
-    state.tick += 1;
-    let tick = state.tick;
-    let correlation = state.correlation();
-    let settle = |outcome: &'static str| {
-        serde_json::json!({
-            "event": "orientation-toggle",
-            "tick": tick,
-            "correlation": correlation.as_str(),
-            "edge": intent.edge.as_str(),
-            "disposition": "consumed",
-            "outcome": outcome,
-        })
-    };
-    let Some(origin) = intent.origin.clone() else {
-        state.snap_advance = None;
-        let line = settle("origin-vanished");
-        log_json_at(&log_path, line);
-        return;
-    };
-    let Some(chord) = observe_chord_intent(state, me, fulls, areas) else {
-        let mut line = settle("observation-failed");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        log_json_at(&log_path, line);
-        return;
-    };
-    let ChordObserved { observed, retained } = chord;
-    let ChordTarget {
-        from,
-        member_key,
-        loc,
-        ..
-    } = match resolve_chord_target(state, areas, &origin) {
-        Ok(target) => target,
-        Err(reject) => {
-            settle_chord_reject(&log_path, &settle, &origin, &reject);
-            return;
-        }
-    };
-    // Floating workspaces run no tile layout: the toggle settles with no
-    // writes and every frame stays native.
-    if !workspace_mode_tiled(state, &loc.output, &loc.workspace) {
-        state.snap_advance = None;
-        let mut line = settle("workspace-floating");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        line["window"] = serde_json::Value::from(from.clone());
-        log_json_at(&log_path, line);
-        return;
-    }
-    // Float/sticky subjects hold no tile slot: the toggle settles with no
-    // writes, never retiles them.
-    if state.sticky_of(&member_key) {
-        let mut line = settle("orientation-refused-sticky");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        line["window"] = serde_json::Value::from(from.clone());
-        log_json_at(&log_path, line);
-        return;
-    }
-    if engine_is_float(state, &loc.output, &loc.workspace, &from) {
-        let mut line = settle("orientation-refused-floating");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        line["window"] = serde_json::Value::from(from.clone());
-        log_json_at(&log_path, line);
-        return;
-    }
-    // Focused maximized overlays refuse before any Engine mutation: a
-    // maximized non-fullscreen focused window keeps its native state and its
-    // reserved slot. A focused fullscreen member dispatches: the core flips
-    // the reserved parent split while the fullscreen row keeps its no-write
-    // fence.
-    if let Some(refusal) = orientation_overlay_refusal(&observed, &retained, &member_key) {
-        let mut line = settle(refusal);
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        line["window"] = serde_json::Value::from(from.clone());
-        log_json_at(&log_path, line);
-        return;
-    }
-    if !state.member_tokens.values().any(|token| token == &from) {
-        let mut line = settle("unmanaged");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        log_json_at(&log_path, line);
-        return;
-    }
-    let known_output = areas.iter().any(|a| a.device == loc.output);
-    if !known_output {
-        let mut line = settle("unknown-output");
-        line["origin"] = serde_json::Value::from(origin.token.clone());
-        log_json_at(&log_path, line);
-        return;
-    };
-    // World-routed toggle: the core owns orientation planning and the host
-    // diff applies the accepted reply (sibling reflow included) with fresh
-    // proof. No focus or view mutation. The applied reply IS the outcome:
-    // changed allocations report applied, identical ones a no-op, and a
-    // rejected or lost command reports unverified.
-    let foreground = crate::ffi::foreground_window();
-    let reply = super::world_tick::run_world_command(
-        state,
-        me,
-        store,
-        dir,
-        &observed,
-        &retained,
-        areas,
-        foreground,
-        fulls,
-        tiler_core::world_report::WorldCommand::Operation(CoreCommand::ToggleOrientation {
-            window: tiler_core::directional::WindowSubject::Window(
-                tiler_core::directional::WindowId(from.clone()),
-            ),
-        }),
-        super::observation::sample_cursor(),
-    );
-    let outcome = match reply {
-        Some(reply) => {
-            let changed = reply.reply.windows.iter().any(|row| {
-                row.allocation.is_some_and(|alloc| {
-                    observed
-                        .iter()
-                        .find(|w| w.token == row.lifetime.0)
-                        .is_none_or(|w| w.visible != alloc)
-                })
-            });
-            if changed {
-                "orientation-applied"
-            } else {
-                "orientation-noop"
-            }
-        }
-        None => "orientation-unverified",
-    };
-    let mut line = settle(outcome);
-    line["origin"] = serde_json::Value::from(origin.token.clone());
-    line["window"] = serde_json::Value::from(from.clone());
     log_json_at(&log_path, line);
 }
 
@@ -602,7 +429,7 @@ pub(super) fn dispatch_sticky_intent(
     let ChordObserved {
         observed, retained, ..
     } = chord;
-    let ChordTarget { from, .. } = match resolve_chord_target(state, areas, &origin) {
+    let ChordTarget { from, .. } = match resolve_chord_target(state, areas, &origin, None, None) {
         Ok(target) => target,
         Err(reject) => {
             settle_chord_reject(&log_path, &settle, &origin, &reject);

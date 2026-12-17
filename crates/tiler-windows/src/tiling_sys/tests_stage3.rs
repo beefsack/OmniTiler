@@ -170,6 +170,7 @@ fn stage3_long_interleaved_stress() {
             origin: None,
             consumed: true,
             announce: true,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: Instant::now(),
         })
     };

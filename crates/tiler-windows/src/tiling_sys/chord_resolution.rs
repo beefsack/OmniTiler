@@ -41,14 +41,26 @@ pub(super) fn resolve_chord_target(
     state: &mut TileLoop,
     areas: &[MonitorArea],
     origin: &SnapOrigin,
+    captured_foreground: Option<u64>,
+    captured_fresh: Option<&[SnapOrigin]>,
 ) -> std::result::Result<ChordTarget, ChordReject> {
     let reject = |outcome: &'static str| ChordReject {
         outcome,
         window: None,
     };
-    let fresh: Vec<SnapOrigin> = state.snap_origins.values().cloned().collect();
-    let foreground_hwnd = Some(crate::ffi::foreground_window());
-    let guard = match resolve_origin(origin, foreground_hwnd, &fresh, state.snap_advance.as_ref()) {
+    // Callers that already hold one observation (the FIFO cut) pass its
+    // captured foreground/fresh origins so a burst does not re-read the
+    // same live values per entry; live routes pass `None` and read here.
+    let fresh_owned: Vec<SnapOrigin>;
+    let fresh: &[SnapOrigin] = match captured_fresh {
+        Some(fresh) => fresh,
+        None => {
+            fresh_owned = state.snap_origins.values().cloned().collect();
+            &fresh_owned
+        }
+    };
+    let foreground_hwnd = Some(captured_foreground.unwrap_or_else(crate::ffi::foreground_window));
+    let guard = match resolve_origin(origin, foreground_hwnd, fresh, state.snap_advance.as_ref()) {
         OriginVerdict::Dispatch { guard, .. } => guard,
         OriginVerdict::Reject(reason) => {
             state.snap_advance = None;

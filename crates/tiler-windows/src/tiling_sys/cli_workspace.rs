@@ -266,6 +266,7 @@ fn dispatch_float_cli_toggle(
             origin: Some(origin),
             consumed: true,
             announce: true,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: Instant::now(),
         },
     );
@@ -327,6 +328,7 @@ fn dispatch_sticky_cli_toggle(
             origin: Some(origin),
             consumed: true,
             announce: true,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: Instant::now(),
         },
     );

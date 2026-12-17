@@ -66,12 +66,13 @@ pub use intents::{
     WorkspaceOp, WorkspaceOutputIntent, WorkspaceSendIntent, WorkspaceTilingIntent,
 };
 pub use queue::{
-    OriginVerdict, QueuedFloatIntent, QueuedFullscreenIntent, QueuedIntent, QueuedLaunchIntent,
-    QueuedMask, QueuedMaximizeIntent, QueuedOrientationIntent, QueuedResizeIntent, QueuedSnapEvent,
-    QueuedStickyIntent, QueuedWorkspaceHistoryIntent, QueuedWorkspaceIntent,
-    QueuedWorkspaceMigrateIntent, QueuedWorkspaceOutputIntent, QueuedWorkspaceSendIntent,
-    QueuedWorkspaceTilingIntent, SnapOrigin, SnapQueue, classify_and_queue, resolve_origin,
-    stamp_mask_result, win_up_mask_reserve,
+    OriginVerdict, PressStamp, QueuedFloatIntent, QueuedFullscreenIntent, QueuedIntent,
+    QueuedLaunchIntent, QueuedMask, QueuedMaximizeIntent, QueuedOrientationIntent,
+    QueuedResizeIntent, QueuedSnapEvent, QueuedStickyIntent, QueuedWorkspaceHistoryIntent,
+    QueuedWorkspaceIntent, QueuedWorkspaceMigrateIntent, QueuedWorkspaceOutputIntent,
+    QueuedWorkspaceSendIntent, QueuedWorkspaceTilingIntent, SnapOrigin, SnapQueue,
+    classify_and_queue, classify_and_queue_stamped, resolve_origin, stamp_mask_result,
+    win_up_mask_reserve,
 };
 pub use record_lane::{RecordLane, RecordLaneDecision, RecordLaneEvent};
 pub use record_lease::{

@@ -1,6 +1,5 @@
 //! Command routing through the single owner: the shared dispatch
-//! core, full/superseded legs, core-only catch-up, and observe-and-
-//! command entrypoints.
+//! core and observe-and-command entrypoints.
 
 use super::super::FullscreenMeta;
 use super::super::world_capture::capture_world;
@@ -9,6 +8,7 @@ use super::super::world_native::{LiveNative, NativePrimitives};
 use super::super::{MonitorArea, ObservedWindow, RetainedRow, TileLoop, live_foreground_window};
 #[cfg(test)]
 use super::COMMAND_APPLY_COUNT;
+use super::WorldCommandOutcome;
 use super::admission::{admit_observed, admit_retained, refresh_intent_snapshot, snapshot_frames};
 use super::apply_diag::world_command_kind;
 use super::apply_diag::{
@@ -16,176 +16,19 @@ use super::apply_diag::{
 };
 use super::receipts::{ack_close_receipts, merge_applied_transfers};
 use super::run_observation_tick;
-use super::{CommandApplyMode, WorldCommandOutcome, read_tick_fullscreen_meta};
 use std::collections::{BTreeMap, HashMap};
 use tiler_core::world_report::{RendererInput, WorldCommand};
 
-/// Core-only observation catch-up for the superseded command leg: dispatch
-/// one observation, deliver through the staged production path, and
-/// acknowledge the exact carried receipts with no native planning or
-/// application. The diff applied watermark, trace proof, gesture stash,
-/// proven receipt maps, and hidden seeds all stay untouched: those belong to
-/// latest full pass. Neither apply oracle counter moves. Returns the
-/// dispatched report (the caller ignores it); stale/ignored ack outcomes
-/// keep the fence with no loop, no timer, no wait.
-/// The admission preamble is identical to the full-leg dispatch preamble
-/// (mechanical binding only, fail-closed): it may bind newly proven members
-/// exactly as a full-leg tick would, so this leg is native-free only in the
-/// plan/apply sense, never in the admission sense.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_observation_core_only(
-    state: &mut TileLoop,
-    me: &crate::model::ProcessIdentity,
-    observed: &[ObservedWindow],
-    retained: &[RetainedRow],
-    areas: &[MonitorArea],
-    foreground_hwnd: u64,
-    fulls: &[tiler_core::geometry::Rect],
-    cursor: Option<(i32, i32)>,
-) -> Option<tiler_core::world_report::WorldReportV4> {
-    let tick = state.tick;
-    let log_path = state.log_path.clone();
-    admit_observed(state, me, observed);
-    admit_retained(state, me, retained, areas);
-    refresh_intent_snapshot(state);
-    snapshot_frames(state, observed);
-    super::super::rows::refresh_world_hints(state, observed, retained);
-    let presentation_native_order = state.last_native_order.clone();
-    let gesture = state.gesture_ingress(cursor);
-    let hit_hwnd = super::super::observation::cursor_hit_hwnd(cursor);
-    let (presentation_foreground, presentation_chord, presentation_move) =
-        state.presentation_tick_inputs(me, fulls, foreground_hwnd, observed);
-    // Project-suppressed claim rows carry their own lightweight live reads
-    // (T4), exactly like the full observation tick: built before the
-    // disjoint split so capture stays pure over the seam.
-    let hidden_reads =
-        super::super::world_capture::hidden_claim_reads(&state.hidden_claims, Some(observed));
-    let TileLoop {
-        ref mut world,
-        ref member_tokens,
-        ref member_identity,
-        ref member_tags,
-        ref mut member_rects,
-        ref mut float_rects,
-        ref hint_logged,
-        ref intent_snapshot,
-        ref born_fullscreen,
-        ref born_first_exit,
-        ref fixed_auto_seen,
-        ref mut hidden_claims,
-        ref minimized_omitted,
-        ref mut pending_closed,
-        ref scope,
-        ref settings_live,
-        ref output_tokens,
-        ref monitor_identities,
-        ref active_output,
-        ref mut applied_homing,
-        ref mut applied_views,
-        ref active,
-        ..
-    } = *state;
-    // Canonical fullscreen ownership for this tick's bound lifetimes,
-    // exactly like the full observation tick: a window that first admits
-    // during this core-only catch-up carries its owner metadata and intent
-    // record into the report instead of losing restart intent. A failed read
-    // leaves its key absent (unknown, never inferred).
-    let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = member_tokens
-        .keys()
-        .filter_map(|key| read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta)))
-        .collect();
-    world.invalidate();
-    let tick_ms = super::super::trace::log_mono_ms();
-    let mut inputs = TileLoop::owner_inputs(
-        member_tokens,
-        member_identity,
-        member_tags,
-        member_rects,
-        float_rects,
-        hint_logged,
-        born_fullscreen,
-        born_first_exit,
-        fixed_auto_seen,
-        hidden_claims,
-        minimized_omitted,
-        pending_closed,
-        scope,
-        settings_live,
-        output_tokens,
-        monitor_identities,
-        active_output.as_str(),
-        applied_homing,
-        applied_views,
-        active,
-        cursor,
-        hit_hwnd,
-        gesture.clone(),
-        presentation_foreground.clone(),
-        presentation_chord,
-        presentation_move.clone(),
-        presentation_native_order.clone(),
-    );
-    inputs.hidden_reads = Some(&hidden_reads);
-    inputs.fullscreen_meta = Some(&fullscreen_meta);
-    inputs.intent_storage = Some(intent_snapshot);
-    let report = match world.try_dispatch_observation(
-        &inputs,
-        Some(observed),
-        retained,
-        areas,
-        foreground_hwnd,
-        tick_ms,
-    ) {
-        Ok(report) => report,
-        Err(_) => return None,
-    };
-    let outcome = world.deliver_production_traced(&report, &log_path);
-    let (delivery, reply) = match outcome {
-        tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
-        tiler_core::world_engine::WorldOutcome::Duplicate(reply) => ("duplicate", reply),
-        tiler_core::world_engine::WorldOutcome::CommandConsumed(reply) => {
-            ("command-consumed", reply)
-        }
-        tiler_core::world_engine::WorldOutcome::Rejected { .. } => {
-            world.note_rejected_or_lost(&report.request_id);
-            return None;
-        }
-    };
-    // Honest row, never a native outcome: this leg planned/applied nothing.
-    super::super::trace::log_json_at(
-        &log_path,
-        serde_json::json!({
-            "event": "world-apply",
-            "tick": tick,
-            "request": report.request_id.clone(),
-            "delivery": delivery,
-            "command": "observation",
-            "native": "catchup-core-only-skipped",
-        }),
-    );
-    let _ = ack_close_receipts(&mut *world, pending_closed, &reply, applied_homing);
-    // The report is returned for the offline catch-up regression; production
-    // callers ignore it. Ack outcome keeps owning the fence exactly as before.
-    Some(report)
-}
-
-/// Shared command dispatch core: admission preamble, catch-up fence check
-/// (superseded leg only), capture, single dispatch, deliver, then either the
-/// full native plan/apply pass (`Apply`) or the superseded order-only tail
-/// (`Superseded`). The superseded leg inspects the owed observation-only
-/// catch-up before dispatching and services it once through a native-free
-/// core-only observation on this turn's tick products, then dispatches the
-/// command exactly once: no re-dispatch, no replay, no loop, no timer, no
-/// wait. A refused superseded command stays dropped; the next command's own
-/// pre-dispatch inspection services any fence still owed. The full leg keeps
-/// its existing behavior: a refused command stays dropped while owed
-/// catch-up is applied natively through the observation path on this turn's
-/// tick products. Either leg services a core rejection's newly armed fence
-/// synchronously on this turn's tick products (natively on the full leg,
-/// core-only on the superseded leg); the rejected command stays dropped
-/// (never queued, never replayed).
-// Ten inputs are the disjoint production command products plus the leg
-// mode; bundling would hide the borrow split the runtime relies on.
+/// Shared command dispatch core: admission preamble, capture, single
+/// dispatch, deliver, then the full native plan/apply pass. Dispatch
+/// happens exactly once: no re-dispatch, no replay, no loop, no timer, no
+/// wait. A refused command stays dropped while owed catch-up is applied
+/// natively through the observation path on this turn's tick products; a
+/// core rejection's newly armed fence is likewise serviced synchronously
+/// natively on this turn's tick products. The refused/rejected command
+/// stays dropped (never queued, never replayed).
+// Ten inputs are the disjoint production command products; bundling would
+// hide the borrow split the runtime relies on.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_world_command_impl(
     state: &mut TileLoop,
@@ -197,15 +40,18 @@ pub(super) fn run_world_command_impl(
     areas: &[MonitorArea],
     foreground_hwnd: u64,
     fulls: &[tiler_core::geometry::Rect],
-    command: WorldCommand,
+    commands: Vec<WorldCommand>,
     cursor: Option<(i32, i32)>,
-    mode: CommandApplyMode,
     renderer_input: Option<RendererInput>,
-) -> Option<WorldCommandOutcome> {
+) -> Option<Vec<Option<WorldCommandOutcome>>> {
     let trace = state.trace;
     let tick = state.tick;
     let log_path = state.log_path.clone();
-    let command_kind = world_command_kind(&command);
+    if commands.is_empty() {
+        return None;
+    }
+    let command_kinds: Vec<&'static str> = commands.iter().map(world_command_kind).collect();
+    let command_kind = command_kinds[0];
     // Command-receipt clock, sampled at command entry before the admission
     // preamble below (binding/claim caches, catch-up fence service). Every
     // `recv_mono_ms` on this leg uses this stamp, never the post-preamble
@@ -216,23 +62,11 @@ pub(super) fn run_world_command_impl(
     refresh_intent_snapshot(state);
     snapshot_frames(state, observed);
     super::super::rows::refresh_world_hints(state, observed, retained);
-    // Superseded fence first: when observation-only catch-up is owed, service
-    // it once through the native-free core-only observation before the single
-    // command dispatch below, so the dispatch itself never meets a fence this
-    // turn armed. The full leg never runs this: its post-refusal path below
-    // applies owed catch-up natively instead.
-    if mode == CommandApplyMode::Superseded && state.world.catchup_required() {
-        let _ = run_observation_core_only(
-            state,
-            me,
-            observed,
-            retained,
-            areas,
-            foreground_hwnd,
-            fulls,
-            cursor,
-        );
-    }
+    // Catch-up handling does not differ by cut length: an owed fence is
+    // never serviced between preparation and admission. A cut the fence
+    // refuses drops once below (per-entry refusal rows, no
+    // re-preparation, no re-dispatch after the owed observation is
+    // serviced); later cuts stay eligible.
     // The native stacking snapshot stashed by the latest observation;
     // capture maps it to opaque lifetimes for the pager order.
     let presentation_native_order = state.last_native_order.clone();
@@ -330,14 +164,14 @@ pub(super) fn run_world_command_impl(
         inputs.hidden_reads = Some(&hidden_reads);
         inputs.fullscreen_meta = Some(&fullscreen_meta);
         inputs.intent_storage = Some(intent_snapshot);
-        match world.try_dispatch_command(
+        match world.try_dispatch_command_cut(
             &inputs,
             Some(observed),
             retained,
             areas,
             foreground_hwnd,
             tick_ms,
-            command,
+            commands,
             renderer_input,
         ) {
             Ok(report) => report,
@@ -355,33 +189,33 @@ pub(super) fn run_world_command_impl(
                     super::super::world_sequencer::DispatchError::CatchupRequired => {
                         "catchup-required"
                     }
+                    // Oversized cuts never reach here (split caps at 128,
+                    // singletons are one); the sequencer folds its guard
+                    // into this allocation refusal.
                     super::super::world_sequencer::DispatchError::CountersExhausted => {
                         "counters-exhausted"
                     }
                 };
-                super::super::trace::log_json_at(
-                    &log_path,
-                    serde_json::json!({
-                        "event": "world-apply",
-                        "tick": tick,
-                        "recv_mono_ms": recv_mono_ms,
-                        "delivery": "dispatch-refused",
-                        "command": command_kind,
-                        "reason": reason,
-                    }),
-                );
+                // One refusal row per cut entry, in FIFO order, each with
+                // its own command kind: the whole cut drops together and
+                // later cuts continue.
+                for entry_kind in &command_kinds {
+                    super::super::trace::log_json_at(
+                        &log_path,
+                        serde_json::json!({
+                            "event": "world-apply",
+                            "tick": tick,
+                            "recv_mono_ms": recv_mono_ms,
+                            "delivery": "dispatch-refused",
+                            "command": entry_kind,
+                            "reason": reason,
+                        }),
+                    );
+                }
                 let catchup_owed = matches!(
                     dispatch,
                     super::super::world_sequencer::DispatchError::CatchupRequired
                 );
-                // The superseded leg already serviced the fence before its
-                // single dispatch: a refusal here (fence still owed, busy
-                // flight, exhausted counters) drops the command honestly with
-                // no second service and no re-dispatch. The next command's
-                // own pre-dispatch inspection services any fence still owed.
-                if mode == CommandApplyMode::Superseded {
-                    return None;
-                }
                 if catchup_owed {
                     // Owed catch-up serviced synchronously on this turn's
                     // tick products: the fence stays (the refused command
@@ -407,7 +241,33 @@ pub(super) fn run_world_command_impl(
         }
     };
     let outcome = world.deliver_production_traced(&report, &log_path);
-    let result = world.last_command_result();
+    // Per-entry correlated results for the whole cut, aligned with the
+    // dispatched commands by their strictly increasing sequences; the
+    // apply-diagnostic tail below keeps reading the first entry's result
+    // exactly as the single-command leg did.
+    let cut_seqs: Vec<u64> = world.last_command_seqs().to_vec();
+    let cut_results: Vec<Option<tiler_core::world_report::CommandResult>> = cut_seqs
+        .iter()
+        .map(|seq| {
+            if Some(*seq) == report.command_seq {
+                world.last_command_result()
+            } else {
+                world.disposition_result(*seq)
+            }
+        })
+        .collect();
+    let result = cut_results.first().cloned().flatten();
+    let cut_outcomes = |reply: &tiler_core::world_report::WorldReplyV4| {
+        cut_results
+            .iter()
+            .map(|entry| {
+                Some(WorldCommandOutcome {
+                    reply: reply.clone(),
+                    result: entry.clone(),
+                })
+            })
+            .collect::<Vec<Option<WorldCommandOutcome>>>()
+    };
     let (delivery, reply) = match outcome {
         tiler_core::world_engine::WorldOutcome::Accepted(reply) => ("accepted", reply),
         tiler_core::world_engine::WorldOutcome::Duplicate(reply) => ("duplicate", reply),
@@ -419,97 +279,42 @@ pub(super) fn run_world_command_impl(
             // `kind`/`message` are the core fixed refusal vocabulary, never
             // payload bytes. Without this, a refused command (e.g. the live
             // `migrate-unverified` fence) leaves no `world-apply` row at all.
-            super::super::trace::log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "world-apply",
-                    "tick": tick,
-                    "recv_mono_ms": recv_mono_ms,
-                    "request": report.request_id.clone(),
-                    "delivery": "rejected",
-                    "command": command_kind,
-                    "reject_kind": kind,
-                    "reject_message": message,
-                }),
-            );
+            for entry_kind in &command_kinds {
+                super::super::trace::log_json_at(
+                    &log_path,
+                    serde_json::json!({
+                        "event": "world-apply",
+                        "tick": tick,
+                        "recv_mono_ms": recv_mono_ms,
+                        "request": report.request_id.clone(),
+                        "delivery": "rejected",
+                        "command": entry_kind,
+                        "reject_kind": kind,
+                        "reject_message": message,
+                    }),
+                );
+            }
             world.note_rejected_or_lost(&report.request_id);
             // The rejection just armed observation-only catch-up; service
             // it synchronously on this turn's tick products instead of
-            // stranding the next command behind an unrelated wake. The full
-            // leg applies it natively; the superseded leg stays native-free
-            // (core-only). Either way the rejected command stays dropped
-            // (never queued, never replayed).
-            if mode == CommandApplyMode::Superseded {
-                let _ = run_observation_core_only(
-                    state,
-                    me,
-                    observed,
-                    retained,
-                    areas,
-                    foreground_hwnd,
-                    fulls,
-                    cursor,
-                );
-            } else {
-                run_observation_tick(
-                    state,
-                    me,
-                    store,
-                    dir,
-                    observed,
-                    retained,
-                    areas,
-                    foreground_hwnd,
-                    fulls,
-                    cursor,
-                );
-            }
+            // stranding the next command behind an unrelated wake. The
+            // rejected command stays dropped (never queued, never
+            // replayed).
+            run_observation_tick(
+                state,
+                me,
+                store,
+                dir,
+                observed,
+                retained,
+                areas,
+                foreground_hwnd,
+                fulls,
+                cursor,
+            );
             return None;
         }
     };
-    if mode == CommandApplyMode::Superseded {
-        // Order-only tail: the core incorporated this report under
-        // `delivery`, but this leg plans/applies zero native writes itself.
-        // Fence service on this leg is likewise native-free (the pre-dispatch
-        // core-only observation above, or the core-only service on a core
-        // rejection); only the full leg applies catch-up natively. The latest
-        // reply's own `world-apply` row carries the actual native outcome;
-        // this row must never read as one.
-        super::super::trace::log_json_at(
-            &log_path,
-            serde_json::json!({
-                "event": "world-apply",
-                "tick": tick,
-                "recv_mono_ms": recv_mono_ms,
-                "request": report.request_id.clone(),
-                "delivery": delivery,
-                "command": command_kind,
-                "native": "superseded-skipped",
-            }),
-        );
-        let ack_outcome = ack_close_receipts(&mut *world, pending_closed, &reply, applied_homing);
-        match ack_outcome {
-            // Incorporated and current: obligations acked, desired snapshot
-            // advanced core-side, but NO native planning, NO applied
-            // watermark, NO trace proof, NO gesture clearing. The latest
-            // full pass owns all of those.
-            super::super::world_sequencer::AckOutcome::Applied(_) => {
-                return Some(WorldCommandOutcome { reply, result });
-            }
-            // Stale but correlated: incorporation acked where it happened,
-            // catch-up scheduled. Return the cached reply like the full
-            // path so the caller can still count the command as ordered;
-            // the next dispatch services the owed catch-up through the
-            // same fence as today.
-            super::super::world_sequencer::AckOutcome::Stale(_) => {
-                return world
-                    .last_reply()
-                    .cloned()
-                    .map(|reply| WorldCommandOutcome { reply, result });
-            }
-            super::super::world_sequencer::AckOutcome::Ignored { .. } => return None,
-        }
-    }
     let mut inputs = TileLoop::owner_inputs(
         member_tokens,
         member_identity,
@@ -790,7 +595,7 @@ pub(super) fn run_world_command_impl(
                 );
                 world.note_trace_proof(proof_row);
             }
-            Some(WorldCommandOutcome { reply, result })
+            Some(cut_outcomes(&reply))
         }
         // Stale command deliveries keep the existing cached-reply contract
         // (callers resubmit after the next observation tick runs the
@@ -807,10 +612,25 @@ pub(super) fn run_world_command_impl(
             world
                 .last_reply()
                 .cloned()
-                .map(|reply| WorldCommandOutcome { reply, result })
+                .map(|reply| cut_outcomes(&reply))
         }
         super::super::world_sequencer::AckOutcome::Ignored { .. } => None,
     }
+}
+
+/// First-entry projection for the single-command wrappers over the
+/// batched core: a refused or rejected batch stays `None`; an accepted
+/// singleton yields its one outcome.
+fn first_outcome(
+    outcomes: Option<Vec<Option<WorldCommandOutcome>>>,
+) -> Option<WorldCommandOutcome> {
+    outcomes.and_then(|mut entries| {
+        if entries.is_empty() {
+            None
+        } else {
+            entries.remove(0)
+        }
+    })
 }
 
 /// Route one explicit [`WorldCommand`] through the single owner: dispatch
@@ -837,7 +657,7 @@ pub(in super::super) fn run_world_command(
     command: WorldCommand,
     cursor: Option<(i32, i32)>,
 ) -> Option<WorldCommandOutcome> {
-    run_world_command_impl(
+    first_outcome(run_world_command_impl(
         state,
         me,
         store,
@@ -847,11 +667,10 @@ pub(in super::super) fn run_world_command(
         areas,
         foreground_hwnd,
         fulls,
-        command,
+        vec![command],
         cursor,
-        CommandApplyMode::Apply,
         None,
-    )
+    ))
 }
 
 /// Route one explicit [`WorldCommand`] that carries renderer input: the
@@ -875,7 +694,7 @@ pub(in super::super) fn run_world_command_with_renderer(
     cursor: Option<(i32, i32)>,
     renderer_input: Option<RendererInput>,
 ) -> Option<WorldCommandOutcome> {
-    run_world_command_impl(
+    first_outcome(run_world_command_impl(
         state,
         me,
         store,
@@ -885,49 +704,24 @@ pub(in super::super) fn run_world_command_with_renderer(
         areas,
         foreground_hwnd,
         fulls,
-        command,
+        vec![command],
         cursor,
-        CommandApplyMode::Apply,
         renderer_input,
-    )
+    ))
 }
 
-/// Route one explicit [`WorldCommand`] through the single owner WITHOUT
-/// native application by the dispatch itself: dispatch with the command,
-/// deliver, and acknowledge the exact carried receipts, but plan/apply zero
-/// native writes on this leg.
-///
-/// Adapter-only structural latest-only scheduling for superseded pure
-/// workspace selections: every queued command still orders through the core
-/// exactly once (counters, engine adoption, and flight receipts advance per
-/// command), while only the batch's latest reply runs the native planning
-/// pass in [`run_world_command`]. No timers, waits, or staged-arrival
-/// changes: owed observation-only catch-up is inspected before the single
-/// dispatch and serviced once through a native-free core-only observation
-/// (never the applying observation path), then the command dispatches
-/// exactly once. A refused command stays dropped (never queued, never
-/// re-dispatched); a rejected command stays dropped (never queued, never
-/// replayed), with its newly armed fence serviced synchronously through the
-/// same native-free core-only observation.
-///
-/// Never sets the selection-arrival grant (only the latest applied reply may
-/// arm one; grants are never copied between reports), never touches the diff
-/// gate's applied watermark or trace proof, and never clears the stashed
-/// gesture override: those belong to the latest applied incorporation only.
-/// Close receipts still prune on exact equality even with no apply: an
-/// incorporated report acks what it carried, and nothing attempted is
-/// reported as successfully applied (the caller logs `superseded`, never
-/// `ok`). All native hidden-write/effect/exact-desktop/flight gates stay
-/// intact because they run inside the latest reply's own apply pass,
-/// unchanged; a stale latest effect still drops honestly under the existing
-/// rule there.
-///
-/// Scope is pure selection bursts (see `workspace_tick`): barrier commands
-/// always take the full path and flush any pending select first.
+/// Route one FIFO cut of prepared commands through the single owner in
+/// one apply pass: one dispatch carrying strictly increasing sequences,
+/// one delivery, one native plan/apply of the final incorporated reply.
+/// `None` means the whole cut was refused or core-rejected (already
+/// logged per entry by the core leg); `Some` aligns one outcome slot per
+/// dispatched command, each with its own correlated result. The cursor
+/// is the single sample taken for the cut; the foreground is the seam
+/// foreground read at cut preparation.
 // Ten inputs are the disjoint production command products; bundling would
 // hide the borrow split the runtime relies on.
 #[allow(clippy::too_many_arguments)]
-pub(in super::super) fn run_world_command_core_only(
+pub(in super::super) fn run_world_command_batched(
     state: &mut TileLoop,
     me: &crate::model::ProcessIdentity,
     store: &crate::storage::LedgerStore,
@@ -937,9 +731,9 @@ pub(in super::super) fn run_world_command_core_only(
     areas: &[MonitorArea],
     foreground_hwnd: u64,
     fulls: &[tiler_core::geometry::Rect],
-    command: WorldCommand,
+    commands: Vec<WorldCommand>,
     cursor: Option<(i32, i32)>,
-) -> Option<WorldCommandOutcome> {
+) -> Option<Vec<Option<WorldCommandOutcome>>> {
     run_world_command_impl(
         state,
         me,
@@ -950,64 +744,17 @@ pub(in super::super) fn run_world_command_core_only(
         areas,
         foreground_hwnd,
         fulls,
-        command,
+        commands,
         cursor,
-        CommandApplyMode::Superseded,
         None,
     )
 }
 
-/// Observe once through the production observation path and route one
-/// [`WorldCommand`] core-only (no native planning or application on the
-/// command leg). Enumeration failure (`None`) holds with no dispatch.
-/// Returns the incorporated reply when the owner ordered it, so the caller
-/// can count every queued command while no native planning or application
-/// runs until the latest full pass (the shared admission preamble still
-/// binds fail-closed like the full path).
-pub(in super::super) fn observe_and_command_core_only(
-    state: &mut TileLoop,
-    me: &crate::model::ProcessIdentity,
-    store: &crate::storage::LedgerStore,
-    dir: &std::path::Path,
-    fulls: &[tiler_core::geometry::Rect],
-    areas: &[MonitorArea],
-    command: WorldCommand,
-) -> Option<WorldCommandOutcome> {
-    let cursor = super::super::observation::sample_cursor();
-    let mut skipped: Vec<(String, String)> = Vec::new();
-    let mut retained: Vec<RetainedRow> = Vec::new();
-    let foreground = live_foreground_window();
-    let observed = state.observe(me, fulls, &mut skipped, &mut retained)?;
-    run_world_command_core_only(
-        state, me, store, dir, &observed, &retained, areas, foreground, fulls, command, cursor,
-    )
-}
-
-/// Observe once through the production observation path and route one
-/// [`WorldCommand`]. The caller supplies the current tick products;
-/// enumeration failure (`None`) holds with no dispatch. Returns the
-/// applied reply when the owner accepted it, so outcomes reflect the
-/// actual command result instead of a cached reply.
-pub(in super::super) fn observe_and_command(
-    state: &mut TileLoop,
-    me: &crate::model::ProcessIdentity,
-    store: &crate::storage::LedgerStore,
-    dir: &std::path::Path,
-    fulls: &[tiler_core::geometry::Rect],
-    areas: &[MonitorArea],
-    command: WorldCommand,
-) -> Option<WorldCommandOutcome> {
-    // One normalized sample for this command snapshot (existing capture
-    // sampling only; the focused-fullscreen-game lane never reaches here,
-    // so no cursor work runs under it).
-    let cursor = super::super::observation::sample_cursor();
-    observe_and_command_at(state, me, store, dir, fulls, areas, command, cursor)
-}
-
-/// Observe once and route one [`WorldCommand`] with a caller-supplied
-/// cursor sample (one sample per dispatch, matching the retired
-/// per-chord sampling). Used by migration dispatch so tests script the
-/// pointer leg deterministically; all other routes sample internally.
+/// Observe once, then route one explicit [`WorldCommand`] through
+/// [`run_world_command`] on that observation: dispatch, deliver, apply,
+/// and acknowledge. Observation failure routes nothing.
+// Eight inputs are the disjoint production tick products; bundling would
+// hide the borrow split the runtime relies on.
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn observe_and_command_at(
     state: &mut TileLoop,

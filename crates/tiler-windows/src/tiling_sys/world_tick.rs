@@ -29,7 +29,7 @@ pub(super) use self::admission::{refresh_intent_snapshot, snapshot_frames};
 #[cfg(test)]
 pub(super) use self::command::dispatch_test_observation;
 pub(super) use self::command::{
-    observe_and_command, observe_and_command_at, observe_and_command_core_only, run_world_command,
+    observe_and_command_at, run_world_command, run_world_command_batched,
     run_world_command_with_renderer,
 };
 pub(super) use self::receipts::merge_applied_transfers;
@@ -45,17 +45,12 @@ use self::apply_diag::{
     apply_diag_value, attach_warp_witness, fresh_route_value, log_apply_diag, receipt_proof_changed,
 };
 #[cfg(test)]
-use self::command::run_observation_core_only;
-#[cfg(test)]
 use super::world_diff::LogicalViewWrite;
 #[cfg(test)]
 use tiler_core::world_report::{TransferKind, WorldCommand};
 
 #[cfg(test)]
 mod apply_diag_tests;
-
-#[cfg(test)]
-mod core_only_catchup_tests;
 
 /// One ordered world command's outcome: the incorporated v4 reply plus the
 /// correlated command result normalized from its typed disposition
@@ -72,10 +67,8 @@ pub(super) struct WorldCommandOutcome {
 // native-free): counts `apply_accepted` passes. The command counter covers
 // the full command path (`run_world_command`); the observation counter
 // covers `run_observation_tick`, including the synchronous catch-up the
-// command paths service on dispatch refusal/rejection. Core-only superseded
-// dispatches never increment either: they plan/apply zero native writes
-// themselves. Production behavior is unchanged: the counters are never read
-// outside tests.
+// command paths service on dispatch refusal/rejection. Production behavior
+// is unchanged: the counters are never read outside tests.
 #[cfg(test)]
 thread_local! {
     static COMMAND_APPLY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -120,25 +113,6 @@ pub(super) fn reset_all_apply_counts() {
 #[must_use]
 pub(super) fn total_apply_count() -> u64 {
     command_apply_count() + observation_apply_count()
-}
-
-/// Which native-application leg a dispatched command takes. `Apply` runs
-/// the full plan/apply pass; `Superseded` orders through the core exactly
-/// once with no native planning or application on this leg. Owed
-/// observation-only catch-up is fenced identically but serviced
-/// asymmetrically: the full leg applies it natively through the observation
-/// path, while the superseded leg inspects the fence before dispatching,
-/// services it once through a native-free core-only observation (exact
-/// receipts acked, no planning, no applied watermark, no trace proof, no
-/// gesture clearing), then dispatches the command exactly once. A refused or
-/// rejected superseded command stays dropped (never queued, never
-/// re-dispatched): the next command's own pre-dispatch inspection services
-/// any fence still owed. Intermediate states never render but every
-/// dispatched command still orders.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommandApplyMode {
-    Apply,
-    Superseded,
 }
 
 impl TileLoop {
@@ -625,28 +599,4 @@ pub(super) fn run_observation_tick(
         super::world_sequencer::AckOutcome::Stale(_) => None,
         super::world_sequencer::AckOutcome::Ignored { .. } => None,
     }
-}
-
-/// Canonical owned-fullscreen marker read for one tick input. Tests inject
-/// scripted metadata (synthetic HWNDs cannot carry real Win32 properties);
-/// production always reads the live marker.
-fn read_tick_fullscreen_meta(hwnd: u64) -> Option<FullscreenMeta> {
-    #[cfg(test)]
-    if let Some(meta) = INJECTED_FULLSCREEN_META.with(|map| map.borrow().get(&hwnd).copied()) {
-        return Some(meta);
-    }
-    super::read_fullscreen_meta(hwnd)
-}
-
-#[cfg(test)]
-thread_local! {
-    static INJECTED_FULLSCREEN_META: std::cell::RefCell<BTreeMap<u64, FullscreenMeta>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
-
-#[cfg(test)]
-fn inject_fullscreen_meta(hwnd: u64, meta: FullscreenMeta) {
-    INJECTED_FULLSCREEN_META.with(|map| {
-        map.borrow_mut().insert(hwnd, meta);
-    });
 }

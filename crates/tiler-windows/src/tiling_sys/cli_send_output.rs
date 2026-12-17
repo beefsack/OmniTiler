@@ -157,6 +157,7 @@ pub(super) fn poll_send_output_cli_request(
         origin: Some(origin.clone()),
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: Instant::now(),
     };
     workspace_output_send_one(

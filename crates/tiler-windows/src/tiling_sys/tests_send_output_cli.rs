@@ -186,6 +186,7 @@ fn send_output_cli_intent_routes_through_production_dispatch() {
         origin: Some(origin.clone()),
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     };
     let mut observed = Vec::new();

@@ -1435,12 +1435,11 @@ fn drive_command_lane(
         0,
         0,
         0,
-        Vec::new(),
-        batch,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
+        batch
+            .into_iter()
+            .map(crate::snapkey::QueuedSnapEvent::Workspace)
+            .collect::<Vec<_>>(),
+        false,
         &mut None,
         &location_sink,
     )
@@ -1463,6 +1462,7 @@ fn keyup_intent() -> QueuedWorkspaceIntent {
         origin: None,
         consumed: true,
         announce: false,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -1745,6 +1745,7 @@ fn real_command_turn_consumes_pending_without_extra_pass() {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     };
     let delta = drive_command_lane(
@@ -1848,6 +1849,7 @@ fn real_command_with_hook_drain_needs_no_extra_pass() {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     };
     let delta = drive_command_lane(

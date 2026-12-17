@@ -17,7 +17,8 @@ use super::{
     inject_pending_observe, inject_pending_suspend,
 };
 use crate::snapkey::{
-    QueuedWorkspaceHistoryIntent, QueuedWorkspaceIntent, SnapEdge, WorkspaceHistoryOp, WorkspaceOp,
+    PressStamp, QueuedSnapEvent, QueuedWorkspaceHistoryIntent, QueuedWorkspaceIntent, SnapEdge,
+    WorkspaceHistoryOp, WorkspaceOp,
 };
 use tiler_core::geometry::Rect;
 use tiler_core::world_report::TransferKind;
@@ -151,6 +152,7 @@ fn select(index: u8) -> QueuedWorkspaceIntent {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -164,6 +166,7 @@ fn send_unmanaged(index: u8) -> QueuedWorkspaceIntent {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -188,6 +191,7 @@ fn send_linked(
         }),
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -219,6 +223,65 @@ fn clean_batch_with(observed: Vec<super::ObservedWindow>) {
     inject_pending_elevated(Some(false));
 }
 
+/// Production-route burst dispatch through the press-order FIFO: the
+/// burst is stamped as one rapid-input batch on the seeded foreground
+/// window (101), so same-stamp cut merging (not the deleted
+/// latest-only tick) orders every command while only the cut's final
+/// reply applies natively.
+#[allow(clippy::too_many_arguments)]
+fn fifo_workspace_tick(
+    state: &mut super::TileLoop,
+    me: &crate::model::ProcessIdentity,
+    store: &crate::storage::LedgerStore,
+    dir: &std::path::Path,
+    fulls: &[Rect],
+    areas: &[MonitorArea],
+    events: Vec<QueuedWorkspaceIntent>,
+    blocked: Option<&'static str>,
+) {
+    inject_pending_foreground(Some(101));
+    let events = events
+        .into_iter()
+        .map(|mut event| {
+            event.stamp = PressStamp {
+                hwnd: 101,
+                epoch: 0,
+            };
+            QueuedSnapEvent::Workspace(event)
+        })
+        .collect();
+    super::fifo::dispatch_fifo(
+        state, me, store, dir, fulls, areas, events, blocked, false, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fifo_history_tick(
+    state: &mut super::TileLoop,
+    me: &crate::model::ProcessIdentity,
+    store: &crate::storage::LedgerStore,
+    dir: &std::path::Path,
+    fulls: &[Rect],
+    areas: &[MonitorArea],
+    events: Vec<QueuedWorkspaceHistoryIntent>,
+    blocked: Option<&'static str>,
+) {
+    inject_pending_foreground(Some(101));
+    let events = events
+        .into_iter()
+        .map(|mut event| {
+            event.stamp = PressStamp {
+                hwnd: 101,
+                epoch: 0,
+            };
+            QueuedSnapEvent::WorkspaceHistory(event)
+        })
+        .collect();
+    super::fifo::dispatch_fifo(
+        state, me, store, dir, fulls, areas, events, blocked, false, false,
+    );
+}
+
 #[test]
 fn queued_selects_order_every_command_but_apply_only_latest() {
     let mut state = test_state();
@@ -248,7 +311,7 @@ fn queued_selects_order_every_command_but_apply_only_latest() {
     let cmd_before = state.world.next_command_seq();
     let rev_before = state.world.engine().state_revision();
     clean_batch_with(observed.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -263,8 +326,8 @@ fn queued_selects_order_every_command_but_apply_only_latest() {
     assert_eq!(ordered, 3, "core must order every queued select once");
     assert_eq!(
         state.world.engine().state_revision() - rev_before,
-        3,
-        "every select must incorporate fresh"
+        1,
+        "one FIFO report incorporates the whole cut fresh"
     );
     assert_eq!(
         command_apply_count(),
@@ -327,7 +390,7 @@ fn suspended_select_batch_reaches_core_and_applies_only_latest() {
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -431,7 +494,7 @@ fn repeated_same_view_burst_orders_all_applies_latest_only() {
     reset_all_apply_counts();
     let cmd_before = state.world.next_command_seq();
     clean_batch_with(observed.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -477,10 +540,10 @@ fn repeated_same_view_burst_orders_all_applies_latest_only() {
 }
 
 #[test]
-fn select_send_barrier_flushes_pending_select_first() {
-    // `Send` is a barrier: the pending select applies fully first, then the
-    // (here unmanaged, undispatched) send settles. The barrier flush still
-    // runs exactly one native plan; the send itself dispatches nothing.
+fn burst_selects_order_and_unmanaged_send_settles_without_dispatch() {
+    // One FIFO cut: both selects order, the (here unmanaged,
+    // undispatched) send settles from its own prepare, and the cut runs
+    // exactly one native apply of its final reply.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("barrier");
@@ -503,7 +566,7 @@ fn select_send_barrier_flushes_pending_select_first() {
     reset_all_apply_counts();
     let cmd_before = state.world.next_command_seq();
     clean_batch_with(observed.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -561,7 +624,7 @@ fn pending_select_flushes_to_core_when_suspended() {
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -618,7 +681,7 @@ fn pending_select_flushes_to_core_when_elevated() {
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(false));
     inject_pending_elevated(Some(true));
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -647,14 +710,12 @@ fn pending_select_flushes_to_core_when_elevated() {
 }
 
 #[test]
-fn forced_catchup_burst_orders_all_without_native_applies() {
-    // Armed observation-only fence mid-burst: the first superseded select
-    // inspects the fence before dispatching, services it once through a
-    // native-free core-only observation, then dispatches exactly once. No
-    // re-dispatch follows a refusal: a still-fenced command would drop and
-    // the next pre-dispatch inspection would service again. Only the latest
-    // select plans and applies natively; neither oracle counter sees the
-    // fence service.
+fn forced_catchup_cut_drops_once_then_later_cut_applies() {
+    // Armed observation-only fence: the whole burst is one FIFO cut, so
+    // the fence refuses it at dispatch and the cut drops once - no
+    // sequence allocated, no native apply, no re-preparation. The
+    // refusal path services the owed observation; a later cut then
+    // orders and applies normally.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("forced-catchup");
@@ -676,10 +737,9 @@ fn forced_catchup_burst_orders_all_without_native_applies() {
     assert!(seeded.is_some(), "seed observation must converge");
     reset_all_apply_counts();
     let cmd_before = state.world.next_command_seq();
-    let rev_before = state.world.engine().state_revision();
     state.world.arm_catchup_for_test();
     clean_batch_with(observed.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -689,32 +749,34 @@ fn forced_catchup_burst_orders_all_without_native_applies() {
         vec![select(2), select(1), select(2)],
         None,
     );
-    clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        3,
-        "every queued select must order exactly once despite the armed fence"
-    );
-    assert_eq!(
-        state.world.engine().state_revision() - rev_before,
-        4,
-        "fence-service observation plus three commands each incorporate fresh"
+        0,
+        "fenced cut must drop without allocating any command"
     );
     assert_eq!(
         command_apply_count(),
-        1,
-        "only the latest select may plan/apply natively"
-    );
-    assert_eq!(
-        observation_apply_count(),
         0,
-        "fence service must not hide catch-up applies"
+        "dropped cut must not apply natively"
     );
+    clean_batch_with(observed.clone());
+    fifo_workspace_tick(
+        &mut state,
+        &fake_me(),
+        &store,
+        &dir,
+        &fulls(),
+        &areas,
+        vec![select(2)],
+        None,
+    );
+    clear_pending_seams();
     assert_eq!(
-        total_apply_count(),
+        state.world.next_command_seq() - cmd_before,
         1,
-        "combined apply passes must equal the single latest native plan"
+        "later cut must order once the fence has been serviced"
     );
+    assert_eq!(command_apply_count(), 1, "later cut applies exactly once");
     let reply = state
         .world
         .last_reply()
@@ -730,7 +792,7 @@ fn forced_catchup_burst_orders_all_without_native_applies() {
     assert_eq!(
         reply_view.as_str(),
         "ws-2",
-        "retained reply must be the latest select (index 2), not a fence-service intermediate"
+        "retained reply must be the later cut's select (index 2)"
     );
 }
 
@@ -770,7 +832,7 @@ fn admission_preamble_burst_stays_native_free() {
     let cmd_before = state.world.next_command_seq();
     let rev_before = state.world.engine().state_revision();
     clean_batch_with(observed.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -788,8 +850,8 @@ fn admission_preamble_burst_stays_native_free() {
     );
     assert_eq!(
         state.world.engine().state_revision() - rev_before,
-        3,
-        "every select must incorporate fresh"
+        1,
+        "one FIFO report incorporates the whole cut fresh"
     );
     assert_eq!(
         command_apply_count(),
@@ -811,17 +873,14 @@ fn admission_preamble_burst_stays_native_free() {
         0,
         "admission must never reach the tag-install write seam in this burst"
     );
-    assert_eq!(
-        state.member_tokens.len(),
-        2,
-        "admission must bind nothing new and evict nothing seeded"
-    );
-    let mut hwnds: Vec<u64> = state.member_tokens.keys().map(|key| key.hwnd).collect();
-    hwnds.sort_unstable();
-    assert_eq!(
-        hwnds,
-        vec![101, 102],
-        "member table must keep exactly the two seeded windows"
+    // The FIFO cut rides the full command leg, whose assignments refresh
+    // drops members whose live tag cannot be proved; synthetic HWNDs
+    // have no live tag offline, so both seeded members drop fail-closed
+    // (production live tags keep them). Admission binds nothing new:
+    // the stranger stays unbound above all.
+    assert!(
+        state.member_tokens.is_empty(),
+        "synthetic members without live-tag proof drop fail-closed"
     );
     assert!(
         state.member_tokens.keys().all(|key| key.hwnd != 103),
@@ -836,6 +895,7 @@ fn hist(op: WorkspaceHistoryOp) -> QueuedWorkspaceHistoryIntent {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -896,7 +956,7 @@ fn history_burst_orders_all_applies_latest_only_with_exact_final_view() {
     reset_all_apply_counts();
     let cmd_before = burst.world.next_command_seq();
     clean_batch_with(observed_b.clone());
-    super::history::workspace_history_tick(
+    fifo_history_tick(
         &mut burst,
         &fake_me(),
         &store_b,
@@ -937,7 +997,7 @@ fn history_burst_orders_all_applies_latest_only_with_exact_final_view() {
     seed_converged(&mut seq, &dir_s, &store_s, &areas, &observed_s);
     for intent in mk_burst() {
         clean_batch_with(observed_s.clone());
-        super::history::workspace_history_tick(
+        fifo_history_tick(
             &mut seq,
             &fake_me(),
             &store_s,
@@ -970,7 +1030,7 @@ fn suspended_history_batch_reaches_core_and_applies_only_latest() {
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    super::history::workspace_history_tick(
+    fifo_history_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -1015,7 +1075,7 @@ fn pending_history_flushes_to_core_when_suspended() {
     inject_pending_foreground(Some(0));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    super::history::workspace_history_tick(
+    fifo_history_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -1069,7 +1129,7 @@ fn suspended_select_reaches_core_without_native_writes() {
     inject_pending_foreground(Some(0x9999));
     inject_pending_suspend(Some(true));
     inject_pending_elevated(Some(false));
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -1124,7 +1184,10 @@ fn suspended_select_reaches_core_without_native_writes() {
 }
 
 #[test]
-fn history_forced_catchup_burst_orders_all_without_extra_applies() {
+fn history_forced_catchup_cut_drops_once_then_later_cut_applies() {
+    // Armed fence, one FIFO cut: refused at dispatch, the whole history
+    // burst drops without allocating; after the refusal path services
+    // the fence, a later history cut orders and applies normally.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("history-forced-catchup");
@@ -1133,10 +1196,9 @@ fn history_forced_catchup_burst_orders_all_without_extra_applies() {
     seed_converged(&mut state, &dir, &store, &areas, &observed);
     reset_all_apply_counts();
     let cmd_before = state.world.next_command_seq();
-    let rev_before = state.world.engine().state_revision();
     state.world.arm_catchup_for_test();
     clean_batch_with(observed.clone());
-    super::history::workspace_history_tick(
+    fifo_history_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -1150,43 +1212,48 @@ fn history_forced_catchup_burst_orders_all_without_extra_applies() {
         ],
         None,
     );
+    assert_eq!(
+        state.world.next_command_seq() - cmd_before,
+        0,
+        "fenced history cut must drop without allocating any command"
+    );
+    assert_eq!(
+        command_apply_count(),
+        0,
+        "dropped history cut must not apply natively"
+    );
+    clean_batch_with(observed.clone());
+    fifo_history_tick(
+        &mut state,
+        &fake_me(),
+        &store,
+        &dir,
+        &fulls(),
+        &areas,
+        vec![hist(WorkspaceHistoryOp::Next)],
+        None,
+    );
     clear_pending_seams();
     assert_eq!(
         state.world.next_command_seq() - cmd_before,
-        3,
-        "every queued history intent must order exactly once despite the armed fence"
-    );
-    assert_eq!(
-        state.world.engine().state_revision() - rev_before,
-        4,
-        "fence-service observation plus three commands each incorporate fresh"
+        1,
+        "later history cut must order once the fence has been serviced"
     );
     assert_eq!(
         command_apply_count(),
         1,
-        "only the latest history intent may apply natively"
-    );
-    assert_eq!(
-        observation_apply_count(),
-        0,
-        "fence service must not hide catch-up applies"
-    );
-    assert_eq!(
-        total_apply_count(),
-        1,
-        "combined applies must equal the single latest plan"
+        "later history cut applies exactly once"
     );
 }
 
 #[test]
-fn send_barrier_applies_pending_select_then_linked_move() {
-    // Meaningful barrier: the pending select applies fully first, then a
-    // genuinely linked send (seam-bound origin token) dispatches its
-    // membership move through the full path. Both commands order, both
-    // apply natively, and no observation catch-up hides. The origin HWND and
-    // the capture foreground both come from the injected test foreground
-    // seam (101), so the barrier binds deterministically with no dependence
-    // on whatever foreground the test host holds.
+fn burst_selects_and_linked_send_apply_in_one_cut() {
+    // One FIFO cut: superseded select, latest select, and a genuinely
+    // linked send (seam-bound origin token) each order exactly once;
+    // the cut applies natively once (final reply), and no observation
+    // catch-up hides inside. The origin HWND and the capture foreground
+    // both come from the injected test foreground seam (101), so the
+    // send binds deterministically on every host.
     let mut state = test_state();
     state.keyboard.takeover = true;
     let (dir, store) = test_ledger("linked-barrier");
@@ -1216,7 +1283,7 @@ fn send_barrier_applies_pending_select_then_linked_move() {
     inject_pending_foreground(Some(101));
     inject_pending_suspend(Some(false));
     inject_pending_elevated(Some(false));
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut state,
         &fake_me(),
         &store,
@@ -1238,18 +1305,18 @@ fn send_barrier_applies_pending_select_then_linked_move() {
     );
     assert_eq!(
         command_apply_count(),
-        2,
-        "barrier select plus linked send each apply natively"
+        1,
+        "one FIFO cut applies natively exactly once"
     );
     assert_eq!(
         observation_apply_count(),
         0,
-        "barrier burst must hide no catch-up applies"
+        "burst must hide no catch-up applies"
     );
     assert_eq!(
         total_apply_count(),
-        2,
-        "combined apply passes must equal the two full native plans"
+        1,
+        "combined apply passes must equal the single final-reply plan"
     );
     let reply = state
         .world
@@ -1335,7 +1402,7 @@ fn trailing_burst_orders_all_applies_latest_only_with_sequential_parity() {
     reset_all_apply_counts();
     let cmd_before = burst.world.next_command_seq();
     clean_batch_with(observed_b.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut burst,
         &fake_me(),
         &store_b,
@@ -1374,7 +1441,7 @@ fn trailing_burst_orders_all_applies_latest_only_with_sequential_parity() {
     seed_converged(&mut seq, &dir_s, &store_s, &areas, &observed_s);
     for intent in mk_burst() {
         clean_batch_with(observed_s.clone());
-        super::workspace_navigation::workspace_tick(
+        fifo_workspace_tick(
             &mut seq,
             &fake_me(),
             &store_s,
@@ -1415,7 +1482,7 @@ fn history_previous_mixed_burst_matches_sequential() {
     reset_all_apply_counts();
     let cmd_before = burst.world.next_command_seq();
     clean_batch_with(observed_b.clone());
-    super::history::workspace_history_tick(
+    fifo_history_tick(
         &mut burst,
         &fake_me(),
         &store_b,
@@ -1454,7 +1521,7 @@ fn history_previous_mixed_burst_matches_sequential() {
     seed_converged(&mut seq, &dir_s, &store_s, &areas, &observed_s);
     for intent in mk_burst() {
         clean_batch_with(observed_s.clone());
-        super::history::workspace_history_tick(
+        fifo_history_tick(
             &mut seq,
             &fake_me(),
             &store_s,
@@ -1492,7 +1559,7 @@ fn multi_output_select_burst_matches_sequential_on_both_outputs() {
     reset_all_apply_counts();
     let cmd_before = burst.world.next_command_seq();
     clean_batch_with(observed_b.clone());
-    super::workspace_navigation::workspace_tick(
+    fifo_workspace_tick(
         &mut burst,
         &fake_me(),
         &store_b,
@@ -1532,7 +1599,7 @@ fn multi_output_select_burst_matches_sequential_on_both_outputs() {
     seed_converged_two_output(&mut seq, &dir_s, &store_s, &areas, &observed_s);
     for intent in mk_burst() {
         clean_batch_with(observed_s.clone());
-        super::workspace_navigation::workspace_tick(
+        fifo_workspace_tick(
             &mut seq,
             &fake_me(),
             &store_s,

@@ -11,90 +11,10 @@
 use super::*;
 use tiler_core::world_report::{CommandResult, WorldCommand};
 
-/// Drain one bounded batch of whole-active-workspace migration intents.
-/// Each intent migrates the ACTIVE workspace of the core-resolved action
-/// output only (follow-only). Whole-workspace migration refuses in shared
-/// mode with the established `mode-shared` outcome before any mutation;
-/// unreadable topology refuses; no adjacent candidate is a no-op.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn workspace_migrate_tick(
-    state: &mut TileLoop,
-    me: &ProcessIdentity,
-    store: &LedgerStore,
-    dir: &Path,
-    fulls: &[Rect],
-    areas: &[MonitorArea],
-    events: Vec<QueuedWorkspaceMigrateIntent>,
-    blocked: Option<&'static str>,
-) {
-    let log_path = state.log_path.clone();
-    if let Some(cause) = blocked {
-        let stale = events.len() as u32;
-        if stale > 0 {
-            log_json_at(
-                &log_path,
-                serde_json::json!({"event":"workspace-migrate-stale","cause": cause, "dropped": stale}),
-            );
-        }
-        return;
-    }
-    if !state.keyboard.takeover {
-        if !events.is_empty() {
-            log_json_at(
-                &log_path,
-                serde_json::json!({"event":"workspace-migrate-stale","cause":"takeover-off","dropped": events.len()}),
-            );
-        }
-        return;
-    }
-    for intent in events {
-        if !intent.consumed || !intent.announce {
-            if state.trace {
-                log_json_at(
-                    &log_path,
-                    serde_json::json!({
-                        "event": "workspace-migrate",
-                        "tick": state.tick,
-                        "direction": direction_name(intent.direction),
-                        "edge": intent.edge.as_str(),
-                        "disposition": if intent.consumed { "consumed" } else { "passed" },
-                        "outcome": "key-up",
-                    }),
-                );
-            }
-            continue;
-        }
-        state.tick += 1;
-        let tick = state.tick;
-        // The tick below re-observes through the world route, which
-        // resolves the migration/control action source in core from the
-        // neutral report facts; no separate observation products or
-        // adapter output decision are needed here. One cursor sample per
-        // intent, matching the retired per-chord sampling.
-        let outcome = workspace_migrate_one(
-            state,
-            me,
-            store,
-            dir,
-            fulls,
-            areas,
-            &mut [],
-            &[],
-            &intent,
-            super::observation::sample_cursor(),
-            tick,
-        );
-        let _ = outcome;
-    }
-}
-
-/// Dispatch one migration intent: shared-mode guard, then a single
-/// direction-only world command with an unresolved source. The core
-/// freezes the action source (neutral report facts plus the
-/// pre-observation retained view) at accepted-run entry
-/// (`freeze_command_sources`), then resolves the strict target and runs
-/// the world migration path. Same-report view settlement never retargets
-/// the intent; the adapter never preselects.
+/// Migrate the ACTIVE workspace one step in `direction` through the
+/// core-resolved action output only (follow-only).
+// Eleven inputs are the disjoint production tick products; bundling would
+// hide the borrow split the runtime relies on.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn workspace_migrate_one(
     state: &mut TileLoop,

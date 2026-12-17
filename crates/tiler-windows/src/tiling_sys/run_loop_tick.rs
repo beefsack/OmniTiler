@@ -97,32 +97,22 @@ fn dispatch_blocked_intents(
     dir: &Path,
     fulls: &[Rect],
     areas: &[MonitorArea],
-    snap_events: Vec<QueuedSnapEvent>,
-    workspace_events: Vec<crate::snapkey::QueuedWorkspaceIntent>,
-    send_events: Vec<QueuedWorkspaceSendIntent>,
-    output_events: Vec<QueuedWorkspaceOutputIntent>,
-    migrate_events: Vec<QueuedWorkspaceMigrateIntent>,
-    history_events: Vec<QueuedWorkspaceHistoryIntent>,
+    events: Vec<QueuedSnapEvent>,
+    foreground_drained: bool,
     tray: &mut Option<crate::tray_sys::TrayOwner>,
 ) {
-    if !snap_events.is_empty() {
-        keyboard_tick(state, me, store, dir, fulls, areas, snap_events, None);
-    }
-    if !workspace_events.is_empty() {
-        workspace_tick(state, me, store, dir, fulls, areas, workspace_events, None);
-    }
-    if !send_events.is_empty() {
-        workspace_relative_send_tick(state, me, store, dir, fulls, areas, send_events, None);
-    }
-    if !output_events.is_empty() {
-        workspace_output_send_tick(state, me, store, dir, fulls, areas, output_events, None);
-    }
-    if !migrate_events.is_empty() {
-        workspace_migrate_tick(state, me, store, dir, fulls, areas, migrate_events, None);
-    }
-    if !history_events.is_empty() {
-        workspace_history_tick(state, me, store, dir, fulls, areas, history_events, None);
-    }
+    super::fifo::dispatch_fifo(
+        state,
+        me,
+        store,
+        dir,
+        fulls,
+        areas,
+        events,
+        None,
+        foreground_drained,
+        false,
+    );
     // Out-of-hook polls consume on this suspended turn exactly as on a
     // live turn: the exact-owner CLI polls and the tray select poll
     // carry no suspension/elevation fence, so an explicit command
@@ -256,12 +246,8 @@ pub(super) fn run_active_tick(
     ow_wakes: u64,
     ow_starts: u64,
     ow_ends: u64,
-    snap_events: Vec<QueuedSnapEvent>,
-    workspace_events: Vec<crate::snapkey::QueuedWorkspaceIntent>,
-    send_events: Vec<QueuedWorkspaceSendIntent>,
-    output_events: Vec<QueuedWorkspaceOutputIntent>,
-    migrate_events: Vec<QueuedWorkspaceMigrateIntent>,
-    history_events: Vec<QueuedWorkspaceHistoryIntent>,
+    events: Vec<QueuedSnapEvent>,
+    foreground_drained: bool,
     tray: &mut Option<crate::tray_sys::TrayOwner>,
     location_sink: &super::observe::LocationEventSink,
 ) -> Result<TickFlow> {
@@ -476,12 +462,8 @@ pub(super) fn run_active_tick(
             dir,
             &fulls,
             areas,
-            snap_events,
-            workspace_events,
-            send_events,
-            output_events,
-            migrate_events,
-            history_events,
+            events,
+            foreground_drained,
             tray,
         );
         clear_blocked_gesture(state);
@@ -700,78 +682,18 @@ pub(super) fn run_active_tick(
         // own-focus chain; keyboard intents of this batch are stale
         // and drop safely.
         state.snap_advance = None;
-        if !snap_events.is_empty() {
-            keyboard_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                snap_events,
-                Some("gesture"),
-            );
-        }
-        if !workspace_events.is_empty() {
-            workspace_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                workspace_events,
-                Some("gesture"),
-            );
-        }
-        if !send_events.is_empty() {
-            workspace_relative_send_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                send_events,
-                Some("gesture"),
-            );
-        }
-        if !output_events.is_empty() {
-            workspace_output_send_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                output_events,
-                Some("gesture"),
-            );
-        }
-        if !migrate_events.is_empty() {
-            workspace_migrate_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                migrate_events,
-                Some("gesture"),
-            );
-        }
-        if !history_events.is_empty() {
-            workspace_history_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                history_events,
-                Some("gesture"),
-            );
-        }
+        super::fifo::dispatch_fifo(
+            state,
+            me,
+            store,
+            dir,
+            &fulls,
+            areas,
+            events,
+            Some("gesture"),
+            foreground_drained,
+            false,
+        );
         // Drop-preview track on the armed gesture-sampling deadline while
         // held: fresh observation plus the shared Engine resolver per moved
         // pointer. No focus, no geometry writes.
@@ -788,13 +710,7 @@ pub(super) fn run_active_tick(
         return Ok(TickFlow::Paused);
     }
     if ended.is_empty() {
-        if snap_events.is_empty()
-            && workspace_events.is_empty()
-            && send_events.is_empty()
-            && output_events.is_empty()
-            && migrate_events.is_empty()
-            && history_events.is_empty()
-        {
+        if events.is_empty() {
             reconcile_tick(state, me, store, dir, &fulls, areas);
             if state.restore_wake.is_some() {
                 let (expired, lost, done) = restore_wake_probe(
@@ -821,42 +737,18 @@ pub(super) fn run_active_tick(
             poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
         } else {
             let obs_before = state.world.current_obs();
-            if !snap_events.is_empty() {
-                keyboard_tick(state, me, store, dir, &fulls, areas, snap_events, None);
-            }
-            if !workspace_events.is_empty() {
-                workspace_tick(state, me, store, dir, &fulls, areas, workspace_events, None);
-            }
-            if !send_events.is_empty() {
-                workspace_relative_send_tick(
-                    state,
-                    me,
-                    store,
-                    dir,
-                    &fulls,
-                    areas,
-                    send_events,
-                    None,
-                );
-            }
-            if !output_events.is_empty() {
-                workspace_output_send_tick(
-                    state,
-                    me,
-                    store,
-                    dir,
-                    &fulls,
-                    areas,
-                    output_events,
-                    None,
-                );
-            }
-            if !migrate_events.is_empty() {
-                workspace_migrate_tick(state, me, store, dir, &fulls, areas, migrate_events, None);
-            }
-            if !history_events.is_empty() {
-                workspace_history_tick(state, me, store, dir, &fulls, areas, history_events, None);
-            }
+            super::fifo::dispatch_fifo(
+                state,
+                me,
+                store,
+                dir,
+                &fulls,
+                areas,
+                events,
+                None,
+                foreground_drained,
+                false,
+            );
             poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
             tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);
             poll_pager_select(state, me, store, dir, &fulls, areas);
@@ -875,78 +767,18 @@ pub(super) fn run_active_tick(
         // A just-ended managed gesture settles before keyboard
         // continuation resumes.
         state.snap_advance = None;
-        if !snap_events.is_empty() {
-            keyboard_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                snap_events,
-                Some("gesture"),
-            );
-        }
-        if !workspace_events.is_empty() {
-            workspace_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                workspace_events,
-                Some("gesture"),
-            );
-        }
-        if !send_events.is_empty() {
-            workspace_relative_send_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                send_events,
-                Some("gesture"),
-            );
-        }
-        if !output_events.is_empty() {
-            workspace_output_send_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                output_events,
-                Some("gesture"),
-            );
-        }
-        if !migrate_events.is_empty() {
-            workspace_migrate_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                migrate_events,
-                Some("gesture"),
-            );
-        }
-        if !history_events.is_empty() {
-            workspace_history_tick(
-                state,
-                me,
-                store,
-                dir,
-                &fulls,
-                areas,
-                history_events,
-                Some("gesture"),
-            );
-        }
+        super::fifo::dispatch_fifo(
+            state,
+            me,
+            store,
+            dir,
+            &fulls,
+            areas,
+            events,
+            Some("gesture"),
+            foreground_drained,
+            false,
+        );
         gesture_tick(state, me, store, dir, &fulls, areas, &ended);
         poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
         tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);

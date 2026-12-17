@@ -10,12 +10,12 @@ use super::pager_host::sync_taskbar_pager;
 // wake flag; the caller moves them into the active tick.
 pub(super) struct Intake {
     pub woke: bool,
-    pub snap: Vec<QueuedSnapEvent>,
-    pub workspace: Vec<crate::snapkey::QueuedWorkspaceIntent>,
-    pub send: Vec<QueuedWorkspaceSendIntent>,
-    pub output: Vec<QueuedWorkspaceOutputIntent>,
-    pub migrate: Vec<QueuedWorkspaceMigrateIntent>,
-    pub history: Vec<QueuedWorkspaceHistoryIntent>,
+    /// The whole ordered hook batch, unpartitioned: press order across
+    /// every family rides the single FIFO dispatcher.
+    pub events: Vec<QueuedSnapEvent>,
+    /// Whether this turn's foreground drain carried any edge detail
+    /// (including omitted detail): forces singleton cuts.
+    pub foreground_drained: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,6 +37,7 @@ pub(super) fn pump_intake(
     trace_last_offers: &mut u64,
     mut woke: bool,
     rediscovered: bool,
+    foreground_drained: bool,
 ) -> Intake {
     if state.input_bridge.is_some() {
         // Product path: the pump owns install/retry for the keyboard hook.
@@ -102,6 +103,9 @@ pub(super) fn pump_intake(
             } else {
                 offer_input_control(state, InboxItem::DiscardCarried(generation));
             }
+            // Landmark/recovery breaks press-order cuts: presses stamped
+            // before the discontinuity never merge with later ones.
+            crate::snapkey::sys::bump_break_epoch();
             log_json_at(
                 log_path,
                 serde_json::json!({
@@ -398,47 +402,9 @@ pub(super) fn pump_intake(
     } else {
         Vec::new()
     };
-    // Workspace digits, relative sends, explicit output sends and
-    // history ride the same hook/queue/mask authority but dispatch
-    // through the workspace owner, never the directional Engine
-    // route. Partition here so each batch keeps its verdict
-    // vocabulary.
-    let mut workspace_events = Vec::new();
-    let mut send_events = Vec::new();
-    let mut output_events = Vec::new();
-    let mut migrate_events: Vec<QueuedWorkspaceMigrateIntent> = Vec::new();
-    let mut history_events = Vec::new();
-    let mut directional_events = Vec::new();
-    for event in snap_events {
-        match event {
-            QueuedSnapEvent::Workspace(intent) => workspace_events.push(intent),
-            QueuedSnapEvent::WorkspaceSend(intent) => send_events.push(intent),
-            QueuedSnapEvent::WorkspaceOutput(intent) => output_events.push(intent),
-            QueuedSnapEvent::WorkspaceMigrate(intent) => migrate_events.push(intent),
-            QueuedSnapEvent::WorkspaceHistory(intent) => history_events.push(intent),
-            QueuedSnapEvent::Mask(_)
-            | QueuedSnapEvent::Intent(_)
-            | QueuedSnapEvent::Resize(_)
-            | QueuedSnapEvent::Maximize(_)
-            | QueuedSnapEvent::Orientation(_)
-            | QueuedSnapEvent::WorkspaceTiling(_)
-            | QueuedSnapEvent::Fullscreen(_)
-            | QueuedSnapEvent::Float(_)
-            | QueuedSnapEvent::Launch(_)
-            | QueuedSnapEvent::Sticky(_) => {
-                directional_events.push(event);
-            }
-        }
-    }
-    if !workspace_events.is_empty()
-        || !send_events.is_empty()
-        || !output_events.is_empty()
-        || !migrate_events.is_empty()
-        || !history_events.is_empty()
-    {
-        woke = true;
-    }
-    let snap_events = directional_events;
+    // Press order across every family stays unpartitioned here: the
+    // single FIFO dispatcher in the active tick consumes the whole
+    // batch, preserving each family's settle vocabulary per entry.
     // Trace-only callback summary for the product path: closed
     // vocabulary plus verdict/source/state/local-timing only (no
     // HWNDs, PIDs, tokens, titles). One bounded line per tick at
@@ -545,11 +511,7 @@ pub(super) fn pump_intake(
     }
     Intake {
         woke,
-        snap: snap_events,
-        workspace: workspace_events,
-        send: send_events,
-        output: output_events,
-        migrate: migrate_events,
-        history: history_events,
+        events: snap_events,
+        foreground_drained,
     }
 }

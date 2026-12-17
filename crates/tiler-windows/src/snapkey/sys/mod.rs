@@ -48,6 +48,16 @@ struct SnapHookState {
     /// `esc_edge`. Never reset by take/clear so START snapshots stay
     /// ordered across pumps.
     esc_seq: u64,
+    /// Callback-local break epoch for press-order cut stamps: advances
+    /// on focus-switch keys (Alt+Tab, Win+Tab, Alt+Esc) seen by this
+    /// callback and on carried-state discard (landmark/recovery/origin
+    /// reset). The effective stamp epoch adds the process-global bump
+    /// count below, which the owner raises on landmarks from its own
+    /// thread. Within one hook installation both counters only
+    /// increase, so the sum stays monotonic; a reinstall resets this
+    /// callback-local half to zero, so the sum can step backwards
+    /// there (presses then simply fail to merge, never the reverse).
+    break_epoch: u64,
     /// Recorder lane for the fail-open capture-pause lease: pure
     /// hold/decision state for relayed chords. The lease scalars live
     /// in the process-global [`super::recorder_lease`] (atomics, read
@@ -62,6 +72,27 @@ struct SnapHookState {
 
 thread_local! {
     static SNAP: RefCell<Option<SnapHookState>> = const { RefCell::new(None) };
+}
+
+/// Process-global break-epoch bumps raised by the owner thread (host
+/// landmarks, recovery, origin reset) for the callback stamps: the
+/// hook state itself is pump-thread-local, so owner-side advances ride
+/// this atomic and the callback adds it to its local epoch per stamp.
+static BREAK_EPOCH_BUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Raise the break epoch for subsequent press stamps (owner thread).
+/// Snapshot-only cuts never merge presses across an epoch advance.
+pub fn bump_break_epoch() {
+    BREAK_EPOCH_BUMPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Effective break epoch for one stamp: callback-local advances plus
+/// owner-raised global bumps. Monotonic within one hook installation;
+/// a reinstall resets the callback-local half to zero, so the sum can
+/// step backwards there - presses then simply fail to merge (equality
+/// comparison splits), never the reverse.
+fn effective_epoch(local: u64) -> u64 {
+    local.saturating_add(BREAK_EPOCH_BUMPS.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Direct sample of the process-global native Esc clock for WinEvent
@@ -264,17 +295,28 @@ fn capture_applies(lease_snap: &super::CaptureLeaseSnapshot, now_ms: u64) -> boo
         && foreground_pid() == lease_snap.client_pid
 }
 
-/// Bind the chord-time origin: the managed identity under the foreground
-/// window right now, or `None` when inactive or the foreground is not
-/// managed. One `GetForegroundWindow` plus one map lookup; no enumeration,
+/// Bind the chord-time origin and press stamp in one foreground read:
+/// the managed identity under the foreground window right now, or `None`
+/// when inactive or the foreground is not managed, plus the raw
+/// foreground HWND stamp (0 when there is none) under the current break
+/// epoch. One `GetForegroundWindow` plus one map lookup; no enumeration,
 /// no identity probes. The owner rechecks the triple against fresh
-/// observation before anything dispatches.
-fn callback_origin(st: &SnapHookState) -> Option<SnapOrigin> {
-    if !st.active {
-        return None;
-    }
+/// observation before anything dispatches, and merges snapshot-only
+/// cuts only on identical nonzero stamps within one epoch.
+fn callback_stamp(st: &SnapHookState) -> (Option<SnapOrigin>, super::PressStamp) {
     let foreground = crate::ffi::foreground_window();
-    st.origins.get(&foreground).cloned()
+    let origin = if st.active {
+        st.origins.get(&foreground).cloned()
+    } else {
+        None
+    };
+    (
+        origin,
+        super::PressStamp {
+            hwnd: foreground,
+            epoch: effective_epoch(st.break_epoch),
+        },
+    )
 }
 
 /// Elapsed microseconds for one trace-only timing stamp, capped at
@@ -391,6 +433,12 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.esc_edge = true;
                     st.esc_seq = st.esc_seq.wrapping_add(1);
+                    // Alt+Esc is a focus-switch key: break press-order
+                    // cuts so later presses never merge across it.
+                    let (_, alt, _) = st.machine.tracked_modifiers();
+                    if alt {
+                        st.break_epoch = st.break_epoch.wrapping_add(1);
+                    }
                 }
             });
             // Direct atomic publish in the callback (see the injected
@@ -482,6 +530,20 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
         // correctly selects move/sticky/send (fresh downs only; armed
         // holds keep their down-time op via stored origin).
         //
+        // Alt+Tab / Win+Tab are focus-switch keys: advance the break
+        // epoch before any later press stamps, so presses never merge
+        // across the switch. Tab downs only; repeats advancing again
+        // only split further, never merge wrongly.
+        if !is_up && vk == super::VK_TAB {
+            SNAP.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    let (_, alt, _) = st.machine.tracked_modifiers();
+                    if alt || st.machine.win_held() {
+                        st.break_epoch = st.break_epoch.wrapping_add(1);
+                    }
+                }
+            });
+        }
         // The guard and the classification share one borrow.
         // Without a lease the recorder adds just one atomic probe, no
         // clock or foreground lookup. Held pairs still close below.
@@ -630,14 +692,14 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
             // publication only); the owner rechecks those fresh per
             // intent.
             let gate = keyboard_fresh_gate(st.active);
-            let fg = callback_origin(st);
+            let (fg, stamp) = callback_stamp(st);
             let tick = Instant::now();
             // A consumed verdict can leave the queue unchanged (e.g.
             // saturation). The recorder may remove only this event.
             let lane_held_before = st.record_lane.is_held(vk);
             let lane_applies = lane_held_before || capture;
             let queued_before = lane_applies.then(|| st.queue.len());
-            let out = super::classify_and_queue(
+            let out = super::classify_and_queue_stamped(
                 &mut st.machine,
                 &mut st.queue,
                 vk,
@@ -646,6 +708,7 @@ fn handle_key_event(ev: crate::ffi::KeyEvent) -> crate::ffi::HookVerdict {
                 false,
                 tick,
                 gate,
+                stamp,
             );
             // Recorder lane (same borrow, after classification so the
             // classifier's consumed verdict is authoritative, interim
@@ -895,6 +958,7 @@ pub fn install(config: KeyboardConfig) -> std::result::Result<crate::ffi::SnapKe
             mask_send_max_us: 0,
             esc_edge: false,
             esc_seq: 0,
+            break_epoch: 0,
             record_lane: RecordLane::new(),
         });
     });
@@ -1025,6 +1089,9 @@ pub fn discard_carried_state() -> usize {
         };
         st.machine.discard_carried();
         st.record_lane.clear();
+        // Origin reset / landmark recovery: break press-order cuts so
+        // presses stamped before the discard never merge with later ones.
+        st.break_epoch = st.break_epoch.wrapping_add(1);
         st.origins.clear();
         st.active = false;
         st.esc_edge = false;
@@ -1217,6 +1284,7 @@ pub fn test_ensure_state(config: KeyboardConfig) {
             mask_send_max_us: 0,
             esc_edge: false,
             esc_seq: 0,
+            break_epoch: 0,
             record_lane: RecordLane::new(),
         });
     });

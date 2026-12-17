@@ -560,6 +560,7 @@ fn saturated_queue_swallows_and_counts_loss() {
                 origin: None,
                 consumed: true,
                 announce: true,
+                stamp: tiler_windows::snapkey::PressStamp::default(),
                 tick,
             }
         )));
@@ -611,6 +612,7 @@ fn saturated_queue_preserves_earlier_consumed_mask() {
                 origin: None,
                 consumed: true,
                 announce: true,
+                stamp: tiler_windows::snapkey::PressStamp::default(),
                 tick,
             }
         )));
@@ -2463,6 +2465,7 @@ fn authentic_mask_plain_unowned_consumed_and_saturation() {
                 origin: None,
                 consumed: true,
                 announce: true,
+                stamp: tiler_windows::snapkey::PressStamp::default(),
                 tick,
             }
         )));
@@ -3746,6 +3749,7 @@ fn resize_queue_carries_mode_and_masks_with_saturation() {
             origin: None,
             consumed: true,
             announce: true,
+            stamp: tiler_windows::snapkey::PressStamp::default(),
             tick,
         })));
     }
@@ -4242,6 +4246,7 @@ fn output_queue_carries_origin_and_mask_trigger() {
                     origin,
                     consumed: true,
                     announce: true,
+                    stamp: queued.stamp,
                     tick: queued.tick,
                 }
             );
@@ -4479,6 +4484,7 @@ fn migrate_queue_carries_direction_and_mask_trigger() {
                     origin,
                     consumed: true,
                     announce: true,
+                    stamp: queued.stamp,
                     tick: queued.tick,
                 }
             );

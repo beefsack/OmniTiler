@@ -1175,6 +1175,12 @@ pub(super) fn run_tile_loop(
                     );
                 }
             }
+            // Any drained foreground edge (including omitted detail)
+            // forces singleton cuts this turn: presses never merge
+            // across a focus change drained in the same turn.
+            let foreground_drained = !drain.foreground.is_empty()
+                || !drain.foreground_detail.is_empty()
+                || drain.foreground_omitted != 0;
             state.world.push_foreground_drain(
                 drain.foreground,
                 drain.foreground_detail,
@@ -1280,12 +1286,8 @@ pub(super) fn run_tile_loop(
             }
             let Intake {
                 woke: woke_out,
-                snap: snap_events,
-                workspace: workspace_events,
-                send: send_events,
-                output: output_events,
-                migrate: migrate_events,
-                history: history_events,
+                events: snap_events,
+                foreground_drained: intake_foreground_drained,
             } = pump_intake(
                 &mut state,
                 me,
@@ -1304,6 +1306,7 @@ pub(super) fn run_tile_loop(
                 &mut trace_last_offers,
                 woke,
                 rediscovered,
+                foreground_drained,
             );
             woke = woke_out;
             // Pre-tick suspend value: the tick below owns the
@@ -1332,11 +1335,7 @@ pub(super) fn run_tile_loop(
                 ow_starts,
                 ow_ends,
                 snap_events,
-                workspace_events,
-                send_events,
-                output_events,
-                migrate_events,
-                history_events,
+                intake_foreground_drained,
                 &mut tray,
                 &location_sink,
             )?;

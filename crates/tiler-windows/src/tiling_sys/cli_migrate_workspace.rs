@@ -120,6 +120,7 @@ pub(super) fn poll_migrate_workspace_cli_request(
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: Instant::now(),
     };
     workspace_migrate_one(

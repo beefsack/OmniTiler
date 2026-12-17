@@ -350,6 +350,21 @@ impl WorldOwner {
         self.seq.last_command_result()
     }
 
+    /// Sequences allocated for the most recent delivery (inline first):
+    /// one per cut entry for a batched cut, singleton otherwise.
+    pub(super) fn last_command_seqs(&self) -> &[u64] {
+        self.seq.last_command_seqs()
+    }
+
+    /// Correlated result for one delivered cut sequence, normalized
+    /// exactly as [`Self::last_command_result`] for the inline command.
+    pub(super) fn disposition_result(
+        &self,
+        seq: u64,
+    ) -> Option<tiler_core::world_report::CommandResult> {
+        self.seq.disposition_result(seq)
+    }
+
     /// Test-only: the desktop-exception authority the owner derives for one
     /// reply from the sequencer's actual latest accepted command state.
     /// Production arms the diff through the same sequencer call.
@@ -417,6 +432,7 @@ impl WorldOwner {
 
     /// Capture plus one explicit command, refused while busy or during
     /// observation-only catch-up (caller dispatches the catch-up first).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_dispatch_command(
         &mut self,
@@ -438,6 +454,34 @@ impl WorldOwner {
             foreground_hwnd,
             monotonic_ms,
             command,
+            renderer_input,
+        )
+    }
+
+    /// Capture plus one FIFO cut of explicit commands, refused whole
+    /// (busy, owed catch-up, exhausted counters, oversized batch)
+    /// exactly as the single form refuses.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_dispatch_command_cut(
+        &mut self,
+        inputs: &OwnerInputs<'_>,
+        observed: Option<&[ObservedWindow]>,
+        retained: &[RetainedRow],
+        areas: &[MonitorArea],
+        foreground_hwnd: u64,
+        monotonic_ms: u64,
+        commands: Vec<WorldCommand>,
+        renderer_input: Option<RendererInput>,
+    ) -> Result<WorldReportV4, DispatchError> {
+        self.note_report_witness();
+        self.seq.try_dispatch_command_cut(
+            inputs,
+            observed,
+            retained,
+            areas,
+            foreground_hwnd,
+            monotonic_ms,
+            commands,
             renderer_input,
         )
     }
@@ -515,12 +559,6 @@ impl WorldOwner {
     pub(super) fn note_rejected_or_lost(&mut self, request_id: &str) -> bool {
         let generation = self.seq.core_generation().to_owned();
         self.seq.note_rejected_or_lost(&generation, request_id)
-    }
-
-    /// Read-only fence inspection (production): whether observation-only
-    /// catch-up is currently owed. No production mutation.
-    pub(super) fn catchup_required(&self) -> bool {
-        self.seq.catchup_required()
     }
 
     /// Force observation-only catch-up (test-only seam): arms the fence a

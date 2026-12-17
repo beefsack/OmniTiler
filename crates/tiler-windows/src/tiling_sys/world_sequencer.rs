@@ -92,6 +92,14 @@ struct SequencerFlight {
     // already namespaces command consumption per incarnation.
     #[allow(dead_code)]
     command_seq: Option<u64>,
+    /// Every command sequence allocated for this flight, inline first:
+    /// one for a single command, one per cut entry for a batched cut.
+    command_seqs: Vec<u64>,
+    /// Queued cut entries beyond the inline command, exactly as
+    /// dispatched (sequence, command pairs in FIFO order). Delivery
+    /// passes them to the checked prepared ingress; the report itself
+    /// carries only the inline pair under its proof rules.
+    queued_commands: Vec<(u64, WorldCommand)>,
     request_id: String,
     delivered_closed: Vec<(String, PendingClosed)>,
     delivered_frames: Vec<FrameAttempt>,
@@ -146,8 +154,9 @@ pub(super) enum DispatchError {
     /// command. The superseded command is never replayed.
     CatchupRequired,
     /// A request/command counter or the observation watermark reached
-    /// `u64::MAX`: reset the generation (fresh bootstrap namespace), never
-    /// wrap in place.
+    /// `u64::MAX`, or a cut exceeded the 128-command admission cap and
+    /// so cannot be allocated: reset the generation (fresh bootstrap
+    /// namespace), never wrap in place.
     CountersExhausted,
 }
 
@@ -212,6 +221,9 @@ pub(super) struct WorldSequencer {
     /// admission refusal and executed payloads stay distinct here.
     last_dispositions: Vec<BatchDisposition>,
     last_command_seq: Option<u64>,
+    /// All sequences from the most recent delivery (inline first), for
+    /// per-entry cut dispositions; single delivery keeps the singleton.
+    last_command_seqs: Vec<u64>,
     /// The exact command of the latest accepted delivery. Only the five
     /// explicit selection variants may authorize the desktop exception;
     /// cleared on every non-accepted or observation delivery.
@@ -325,6 +337,7 @@ impl WorldSequencer {
             last_desired: None,
             last_dispositions: Vec::new(),
             last_command_seq: None,
+            last_command_seqs: Vec::new(),
             last_command: None,
             retained_selection_authority: None,
             last_accepted_obs: 0,
@@ -699,10 +712,44 @@ impl WorldSequencer {
         command: Option<WorldCommand>,
         renderer_input: Option<RendererInput>,
     ) -> Result<WorldReportV4, DispatchError> {
+        self.try_dispatch_cut(
+            inputs,
+            observed,
+            retained,
+            areas,
+            foreground_hwnd,
+            monotonic_ms,
+            command.into_iter().collect(),
+            renderer_input,
+        )
+    }
+
+    /// Cut form of [`Self::try_dispatch`]: one flight carries the first
+    /// command inline and the rest as queued cut entries allocated
+    /// strictly increasing sequences in the same dispatch, so delivery
+    /// runs the checked prepared ingress for every entry while the
+    /// report itself carries only the inline pair. Refusals consume
+    /// nothing (no counters, no flight, no flags) exactly as the
+    /// single form; a batch over the 128 admission cap is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_dispatch_cut(
+        &mut self,
+        inputs: &OwnerInputs<'_>,
+        observed: Option<&[ObservedWindow]>,
+        retained: &[RetainedRow],
+        areas: &[MonitorArea],
+        foreground_hwnd: u64,
+        monotonic_ms: u64,
+        mut commands: Vec<WorldCommand>,
+        renderer_input: Option<RendererInput>,
+    ) -> Result<WorldReportV4, DispatchError> {
         if self.flight.is_some() {
             return Err(DispatchError::Busy);
         }
-        if self.observation_only_catchup && command.is_some() {
+        if commands.len() > 128 {
+            return Err(DispatchError::CountersExhausted);
+        }
+        if self.observation_only_catchup && !commands.is_empty() {
             return Err(DispatchError::CatchupRequired);
         }
         // An exhausted watermark can never sequence another report: holding
@@ -710,14 +757,25 @@ impl WorldSequencer {
         if self.current_obs == u64::MAX || self.next_request_seq == u64::MAX {
             return Err(DispatchError::CountersExhausted);
         }
-        let command_seq = if command.is_some() {
-            if self.next_command_seq == u64::MAX {
-                return Err(DispatchError::CountersExhausted);
-            }
-            Some(self.next_command_seq)
-        } else {
+        // Allocate the whole cut's sequences up front, checked: the
+        // counter may reach `u64::MAX` itself but never wraps, and a
+        // cut that does not fit refuses whole before consuming anything.
+        let cut_len = commands.len() as u64;
+        if cut_len > 0 && u64::MAX - self.next_command_seq < cut_len {
+            return Err(DispatchError::CountersExhausted);
+        }
+        let mut command_seqs: Vec<u64> = Vec::with_capacity(commands.len());
+        for offset in 0..cut_len {
+            command_seqs.push(self.next_command_seq + offset);
+        }
+        let command_seq = command_seqs.first().copied();
+        let command = if commands.is_empty() {
             None
+        } else {
+            Some(commands.remove(0))
         };
+        let queued_commands: Vec<(u64, WorldCommand)> =
+            command_seqs.iter().skip(1).copied().zip(commands).collect();
         let captured = capture_world(inputs, observed, retained, areas, foreground_hwnd);
         // Attempts for explicitly closed lifetimes never ride: the core
         // prunes them on the close itself.
@@ -749,6 +807,8 @@ impl WorldSequencer {
         self.flight = Some(SequencerFlight {
             observation_seq: self.current_obs,
             command_seq,
+            command_seqs: command_seqs.clone(),
+            queued_commands,
             request_id: report.request_id.clone(),
             delivered_closed,
             delivered_frames: report.frames.clone(),
@@ -758,9 +818,7 @@ impl WorldSequencer {
             delivered_focus: report.focus_feedback.clone(),
         });
         self.next_request_seq += 1;
-        if command_seq.is_some() {
-            self.next_command_seq += 1;
-        }
+        self.next_command_seq += cut_len;
         self.observation_only_catchup = false;
         Ok(report)
     }
@@ -781,24 +839,76 @@ impl WorldSequencer {
         report: &WorldReportV4,
         diagnostics: Option<&mut dyn DiagnosticSink>,
     ) -> WorldOutcome {
+        // A cut flight rides its queued entries beside the inline pair:
+        // delivery runs the checked prepared ingress for every entry in
+        // FIFO order, and each keeps its own typed disposition.
+        let (queued, flight_seqs) = match self.flight.as_ref() {
+            Some(flight) if flight.request_id == report.request_id => {
+                (flight.queued_commands.clone(), flight.command_seqs.clone())
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
         let transition = tiler_protocol::world_admission::handle_report_checked_with_diagnostics(
             &mut self.engine,
             report,
-            &[],
+            &queued,
             diagnostics,
         );
         self.last_command_seq = report.command_seq;
+        self.last_command_seqs = if flight_seqs.is_empty() {
+            report.command_seq.into_iter().collect()
+        } else {
+            flight_seqs
+        };
         self.last_command = match &transition.outcome {
             WorldOutcome::Accepted(_) => report.command.clone(),
             _ => None,
         };
-        self.track_selection_authority(
-            report.command.as_ref(),
-            report.command_seq,
-            &transition.outcome,
-        );
+        // Selection authority binds the exact select that froze the
+        // reply request, inline or queued in a cut.
+        let (track_command, track_seq) = {
+            let bound_seq = match &transition.outcome {
+                WorldOutcome::Accepted(reply)
+                | WorldOutcome::Duplicate(reply)
+                | WorldOutcome::CommandConsumed(reply) => {
+                    reply.focus_request.as_ref().and_then(|r| r.cmd_seq)
+                }
+                WorldOutcome::Rejected { .. } => None,
+            };
+            match bound_seq.and_then(|seq| {
+                queued
+                    .iter()
+                    .find(|(queued_seq, cmd)| *queued_seq == seq && Self::selects_workspace(cmd))
+                    .map(|(queued_seq, cmd)| (Some(cmd), Some(*queued_seq)))
+            }) {
+                Some((cmd, seq)) => (cmd.cloned(), seq),
+                None => (report.command.clone(), report.command_seq),
+            }
+        };
+        self.track_selection_authority(track_command.as_ref(), track_seq, &transition.outcome);
         self.last_dispositions = transition.dispositions;
         transition.outcome
+    }
+
+    /// Sequences allocated for the most recent delivery, inline first:
+    /// one for a single command, one per cut entry for a batched cut.
+    #[must_use]
+    pub(super) fn last_command_seqs(&self) -> &[u64] {
+        &self.last_command_seqs
+    }
+
+    /// Correlated result for one delivered command sequence, normalized
+    /// exactly as [`Self::last_command_result`] for the inline command.
+    #[must_use]
+    pub(super) fn disposition_result(&self, seq: u64) -> Option<CommandResult> {
+        let row = self.last_dispositions.iter().find(|row| row.seq == seq)?;
+        match &row.disposition {
+            CommandDisposition::Executed(result) => result.clone(),
+            CommandDisposition::Refused(kind) => Some(CommandResult::Rejected { kind: *kind }),
+            CommandDisposition::RedundantDetached(_)
+            | CommandDisposition::AlreadyConsumed
+            | CommandDisposition::NotRun => None,
+        }
     }
 
     /// Correlated result for the inline report command, normalized from
@@ -1045,18 +1155,9 @@ impl WorldSequencer {
         true
     }
 
-    /// Read-only fence inspection (production): whether observation-only
-    /// catch-up is currently owed. Lets the superseded command leg service
-    /// the fence before its single dispatch without arming, clearing, or
-    /// consuming anything.
-    #[must_use]
-    pub(super) fn catchup_required(&self) -> bool {
-        self.observation_only_catchup
-    }
-
     /// Force observation-only catch-up (test-only): arms the fence a stale
     /// ack or rejection would set, so latest-only tests can prove a
-    /// superseded burst stays native-free through the fence without
+    /// fenced cut drops without allocating through the fence without
     /// fabricating engine divergence. No production caller.
     #[cfg(test)]
     pub(super) fn arm_catchup_for_test(&mut self) {
@@ -1115,6 +1216,7 @@ impl WorldSequencer {
         self.last_desired = None;
         self.last_dispositions.clear();
         self.last_command_seq = None;
+        self.last_command_seqs.clear();
         self.last_command = None;
         self.retained_selection_authority = None;
         self.has_accepted = false;
@@ -1292,6 +1394,7 @@ impl WorldSequencer {
 
     /// Capture plus one explicit command (single-flight). Thin wrapper over
     /// [`WorldSequencer::try_dispatch`] for the runtime owner call site.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_dispatch_with_command(
         &mut self,
@@ -1312,6 +1415,33 @@ impl WorldSequencer {
             foreground_hwnd,
             monotonic_ms,
             Some(command),
+            renderer_input,
+        )
+    }
+
+    /// Capture plus one cut of explicit commands (single flight, FIFO
+    /// sequences): thin wrapper over [`WorldSequencer::try_dispatch_cut`]
+    /// for the runtime owner call site.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_dispatch_command_cut(
+        &mut self,
+        inputs: &OwnerInputs<'_>,
+        observed: Option<&[ObservedWindow]>,
+        retained: &[RetainedRow],
+        areas: &[MonitorArea],
+        foreground_hwnd: u64,
+        monotonic_ms: u64,
+        commands: Vec<WorldCommand>,
+        renderer_input: Option<RendererInput>,
+    ) -> Result<WorldReportV4, DispatchError> {
+        self.try_dispatch_cut(
+            inputs,
+            observed,
+            retained,
+            areas,
+            foreground_hwnd,
+            monotonic_ms,
+            commands,
             renderer_input,
         )
     }

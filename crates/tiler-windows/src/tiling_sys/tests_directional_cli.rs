@@ -199,6 +199,7 @@ fn directional_cli_intent_routes_through_production_dispatch() {
                 origin: None,
                 consumed: true,
                 announce: true,
+                stamp: crate::snapkey::PressStamp::default(),
                 tick: std::time::Instant::now(),
             },
         )],

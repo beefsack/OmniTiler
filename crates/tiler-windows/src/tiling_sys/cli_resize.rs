@@ -147,6 +147,7 @@ pub(super) fn poll_resize_cli_request(
                 origin: Some(origin),
                 consumed: true,
                 announce: true,
+                stamp: crate::snapkey::PressStamp::default(),
                 tick: Instant::now(),
             },
         )],

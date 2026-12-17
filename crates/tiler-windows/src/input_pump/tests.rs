@@ -438,6 +438,7 @@ fn snap_batch_age_uses_oldest_tick() {
             origin: None,
             consumed: true,
             announce: true,
+            stamp: crate::snapkey::PressStamp::default(),
             tick,
         })
     };
@@ -486,6 +487,7 @@ fn snap_saturation_keeps_mask_end_to_end() {
             origin: None,
             consumed: true,
             announce: true,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: Instant::now(),
         })));
     }

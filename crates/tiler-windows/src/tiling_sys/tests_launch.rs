@@ -58,6 +58,7 @@ fn launch_intent(kind: LaunchKind) -> QueuedLaunchIntent {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -110,6 +111,7 @@ fn launch_dispatch_ignores_ups_repeats_and_passed_chords() {
                 origin: None,
                 consumed: true,
                 announce: false,
+                stamp: crate::snapkey::PressStamp::default(),
                 tick: std::time::Instant::now(),
             },
             &backend,
@@ -124,6 +126,7 @@ fn launch_dispatch_ignores_ups_repeats_and_passed_chords() {
             origin: None,
             consumed: false,
             announce: false,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: std::time::Instant::now(),
         },
         &backend,
@@ -213,6 +216,7 @@ fn keyboard_tick_routes_launch_without_spawning_for_settled_events() {
             origin: None,
             consumed: true,
             announce: false,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: std::time::Instant::now(),
         })],
         None,
@@ -232,6 +236,7 @@ fn tiling_intent() -> QueuedWorkspaceTilingIntent {
         origin: None,
         consumed: true,
         announce: true,
+        stamp: crate::snapkey::PressStamp::default(),
         tick: std::time::Instant::now(),
     }
 }
@@ -272,6 +277,7 @@ fn workspace_tiling_dispatch_ignores_ups_repeats_and_passed_chords() {
                 origin: None,
                 consumed: true,
                 announce: false,
+                stamp: crate::snapkey::PressStamp::default(),
                 tick: std::time::Instant::now(),
             },
         );
@@ -288,6 +294,7 @@ fn workspace_tiling_dispatch_ignores_ups_repeats_and_passed_chords() {
             origin: None,
             consumed: false,
             announce: false,
+            stamp: crate::snapkey::PressStamp::default(),
             tick: std::time::Instant::now(),
         },
     );
@@ -361,6 +368,7 @@ fn keyboard_tick_routes_workspace_tiling_without_toggling_for_settled_events() {
                 origin: None,
                 consumed: true,
                 announce: false,
+                stamp: crate::snapkey::PressStamp::default(),
                 tick: std::time::Instant::now(),
             },
         )],

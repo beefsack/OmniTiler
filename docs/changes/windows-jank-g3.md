@@ -11,24 +11,6 @@ Track 2C removes blocking or periodic work from Windows actuation and input; it 
 
 Timing and chord lookup share input code and land in that order. Drag, visibility, frames and command ingress can be investigated separately; agree on existing report/wake interfaces before they integrate. No new lifecycle tracking, timer, contract or behavior without a settled choice. Protect scoped/fullscreen windows and preserve app-specific failure/recovery behavior on every path.
 
-## Windows press-order FIFO: implementation pending
-
-Implement the [ratified snapshot-only cut rule](../decisions/commands.md#ordered-core-commands-and-latest-world-application) (User 2026-12-17). Replace the six buckets in [`run_loop_intake.rs`](../../crates/tiler-windows/src/tiling_sys/run_loop_intake.rs) and the category-order dispatch in [`run_loop_tick.rs:824-859`](../../crates/tiler-windows/src/tiling_sys/run_loop_tick.rs#L824-L859) with one press-order FIFO. Send cuts through the existing checked [prepared ingress](../../crates/tiler-protocol/src/world_admission.rs) instead of one inline command with an empty queued slice. Do not wait to collect input or require a native apply between commands.
-
-- At callback entry, stamp the raw foreground `HWND` alongside `Option<SnapOrigin>`. Refuse to merge on `0` or mismatch: `None` can stand for different unmanaged or newly created windows.
-- Stamp a break epoch that advances on `Alt+Tab`, `Win+Tab`, `Alt+Esc`, host landmarks, recovery and origin reset.
-- Break a batch on any `EVENT_SYSTEM_FOREGROUND` drained on the current owner turn, not just an epoch difference between presses. `drain_hook_edges` runs before `pump_intake` ([drain](../../crates/tiler-windows/src/tiling_sys/run_loop.rs#L1161-L1182), [intake](../../crates/tiler-windows/src/tiling_sys/run_loop.rs#L1281-L1307)), so it can see a transition not reflected in either press stamp.
-- Verify the segment head's raw `HWND` and origin fresh before prepare. A mismatch on a split cut refuses as `foreground-changed`; preparing explicit `Window(A)` instead would bypass the host's foreground fence. After catch-up, drop an un-admitted cut alone without substituting a newer observation. Split around host-only `Launch` at its FIFO position; this does not order window appearance.
-
-Win32 delivers out-of-context [WinEvents](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook) asynchronously, without a cross-stream guarantee that all earlier transitions arrived before prepare. A complete, unseen `A -> B -> A` (programmatic or a fast click round-trip) therefore remains possible. Reject a `NotifyWinEvent` watermark: it announces real accessibility events, not delivery of earlier input. Reject a `WH_MOUSE_LL` witness under the anti-cheat guardrail. Raw Input is conditional and has no documented order relative to the keyboard hook.
-
-Regression cases for the dispatcher:
-
-- With A, B and C left to right, two Right presses stamped on A within one cut use `CurrentFocus` and reach C without an intermediate native apply; preparing both as explicit A lands on B. Across owner turns, owned `snap_advance` continuation requires a verified native A-to-B advance and checks B's fresh lifetime, not stamped A's. The old post-resolution guard compared B against A and refused every continuation.
-- A Move still stamped on A after an external foreground change to B must refuse rather than move either window. An admitted same-cut logical step from A to B is different: the Move intentionally uses the preceding command's logical focus.
-- Keep `[Select B, ToggleWorkspaceTiling]` split: resolve the explicit `ToggleWorkspaceTiling { output, workspace }` against core's updated `logical_view` after selecting B. No v4 wire change.
-- From workspace 1 with workspaces 1-3 and no shared-roster padding, `Win+Ctrl+J` (Next) then `Win+2` in one hook batch must end on workspace 2, not 3. Verify individual core dispositions separately from latest-world native application.
-
 ## Windows drag motion — resolved (User 2026-12-17)
 
 The existing location pump reaches the production owner wait and refresh path; the offline sink-to-drain check proved that an emitted `EVENT_OBJECT_LOCATIONCHANGE` can wake an open gesture without an armed deadline. This does not prove coverage: [Windows only emits location notifications for geometry changes](https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants). When only a drag outline moves, or the dragged frame is clamped and the pointer still moves, the preview can change without a frame event. Core resolves drop zones within one root, so even an existing FFC root-crossing signal is insufficient. These are source/API findings, not measured physical drag behavior.

@@ -55,8 +55,8 @@ use self::dir_watch::DirWatch;
 use self::directional_resolution::{drop_arrival_verified, output_for_point, output_for_rect};
 pub use self::dispatch::{LaunchBackend, SystemLaunchBackend};
 use self::dispatch::{
-    dispatch_float_intent, dispatch_launch_intent, dispatch_orientation_intent,
-    dispatch_sticky_intent, dispatch_workspace_tiling_intent,
+    dispatch_float_intent, dispatch_launch_intent, dispatch_sticky_intent,
+    dispatch_workspace_tiling_intent,
 };
 use self::drag_preview::refresh_drag_preview;
 use self::first_run::{FirstRunPending, resolve_first_run};
@@ -83,7 +83,7 @@ use self::hints::{
 };
 #[cfg(test)]
 use self::hints::{clear_test_hints, inject_hint_now, inject_test_hints};
-use self::history::{log_workspace_action, workspace_history_tick, workspace_log};
+use self::history::{log_workspace_action, workspace_log};
 use self::input::{
     InputBridge, log_input_faults, offer_input_control, offer_input_snapshot, poll_input_ack,
 };
@@ -91,9 +91,8 @@ pub use self::inspection::{
     cmd_border_inspect, cmd_children, cmd_preview_inspect, cmd_underlay_inspect,
 };
 use self::inspection::{hosted_gate_allows, medium_caller};
-use self::keyboard_resize::dispatch_resize_intent;
 use self::keyboard_tick::keyboard_tick;
-use self::migration::{workspace_migrate_one, workspace_migrate_tick};
+use self::migration::workspace_migrate_one;
 use self::minmax::{FreshHint, fixed_birth_for_slotless, hidden_hint_for, min_hint_for};
 pub(crate) use self::monitors::ensure_pm_v2;
 use self::monitors::{MonitorArea, all_monitors, monitor_fulls};
@@ -176,10 +175,7 @@ use self::visibility_diag::{
 use self::visibility_diag::{note_hide_diag, note_reveal_diag, omission_summary, reveal_log_line};
 use self::workspace_mode::toggle_workspace_tiling;
 use self::workspace_mode::workspace_mode_tiled;
-use self::workspace_navigation::workspace_tick;
-use self::workspace_send_tick::{
-    workspace_output_send_one, workspace_output_send_tick, workspace_relative_send_tick,
-};
+use self::workspace_send_tick::workspace_output_send_one;
 use crate::active_border::{ActiveBorderOptions, scale_style, scale_to_physical};
 use crate::active_border_sys::{
     BorderOverlay, OverlayOutcome, PreviewOverlay, UnderlayOverlay, lowest_in_z,
@@ -211,10 +207,9 @@ use crate::render_pump::{FINISH_WAIT, RENDER_READY_WAIT, RENDER_STOP_WAIT};
 use crate::settings::LiveSettings;
 use crate::snapkey::{
     KeyboardConfig, LaunchKind, OriginVerdict, QueuedFloatIntent, QueuedLaunchIntent,
-    QueuedSnapEvent, QueuedStickyIntent, QueuedWorkspaceHistoryIntent,
-    QueuedWorkspaceMigrateIntent, QueuedWorkspaceOutputIntent, QueuedWorkspaceSendIntent, SnapEdge,
-    SnapOp, SnapOrigin, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, WorkspaceHistoryOp,
-    WorkspaceOp, direction_name, resolve_origin,
+    QueuedSnapEvent, QueuedStickyIntent, QueuedWorkspaceMigrateIntent, QueuedWorkspaceOutputIntent,
+    SnapEdge, SnapOrigin, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, direction_name,
+    resolve_origin,
 };
 use crate::storage::LedgerStore;
 use crate::tiling::{
@@ -978,6 +973,9 @@ mod world_route_tests;
 #[cfg(test)]
 mod tests_directional_world;
 
+#[cfg(test)]
+mod tests_fifo;
+
 // Stage 2c cursor-first boundary: capture/sequencer projection, production
 // selects and sends under cursor/focus disagreement, explicit outputs,
 // and the focused-fullscreen-game cursor guard.
@@ -992,11 +990,11 @@ mod focus_actuation;
 
 mod keyboard_tick;
 
+mod fifo;
+
 mod keyboard_directional;
 
 mod keyboard_overlays;
-
-mod keyboard_resize;
 
 mod chord_resolution;
 
@@ -1041,8 +1039,6 @@ mod cli_migrate_workspace;
 mod cli_send_output;
 
 mod cli_workspace;
-
-mod workspace_navigation;
 
 mod workspace_send_tick;
 

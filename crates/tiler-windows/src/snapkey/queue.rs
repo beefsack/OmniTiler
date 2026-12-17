@@ -1,6 +1,19 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+/// Press-time stamp captured by the callback beside the bound origin: the
+/// raw foreground `HWND` read at callback entry (0 when there was none)
+/// plus the host break epoch (advanced on focus-switch keys, host
+/// landmarks, recovery, and origin reset). Snapshot-only cuts merge
+/// presses only on an identical nonzero HWND stamp within one epoch;
+/// a zero stamp never merges because `None` origins can name different
+/// unmanaged or newly created windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PressStamp {
+    pub hwnd: u64,
+    pub epoch: u64,
+}
+
 /// One Start-menu mask reservation: the arming chord plus the Win-up instant
 /// and the SendInput result stamped after the send, so a short write can never
 /// be logged as success.
@@ -92,6 +105,7 @@ pub struct QueuedIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -109,6 +123,7 @@ pub struct QueuedWorkspaceIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -124,6 +139,7 @@ pub struct QueuedWorkspaceSendIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -139,6 +155,7 @@ pub struct QueuedWorkspaceOutputIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -153,6 +170,7 @@ pub struct QueuedWorkspaceHistoryIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -168,6 +186,7 @@ pub struct QueuedWorkspaceMigrateIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -181,6 +200,7 @@ pub struct QueuedMaximizeIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -194,6 +214,7 @@ pub struct QueuedFullscreenIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -207,6 +228,7 @@ pub struct QueuedFloatIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -218,6 +240,7 @@ pub struct QueuedStickyIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -230,6 +253,7 @@ pub struct QueuedOrientationIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -243,6 +267,7 @@ pub struct QueuedWorkspaceTilingIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -257,6 +282,7 @@ pub struct QueuedLaunchIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -272,6 +298,7 @@ pub struct QueuedResizeIntent {
     pub origin: Option<SnapOrigin>,
     pub consumed: bool,
     pub announce: bool,
+    pub stamp: PressStamp,
     pub tick: std::time::Instant,
 }
 
@@ -412,6 +439,37 @@ pub fn classify_and_queue(
     tick: std::time::Instant,
     gate_active: bool,
 ) -> Option<bool> {
+    classify_and_queue_stamped(
+        machine,
+        queue,
+        vk,
+        is_up,
+        origin,
+        injected,
+        tick,
+        gate_active,
+        PressStamp::default(),
+    )
+}
+
+/// Stamp-carrying form of [`classify_and_queue`]: the production callback
+/// passes the raw foreground HWND and break epoch read at callback entry,
+/// stamped beside the bound origin on every queued intent. The unstamped
+/// wrapper remains for offline callers, whose zero stamps never merge
+/// into cuts.
+/// Returns whether the callback must swallow the key event.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_and_queue_stamped(
+    machine: &mut SnapClassify,
+    queue: &mut SnapQueue,
+    vk: u32,
+    is_up: bool,
+    origin: Option<SnapOrigin>,
+    injected: bool,
+    tick: std::time::Instant,
+    gate_active: bool,
+    stamp: PressStamp,
+) -> Option<bool> {
     // The passed gate joins the machine gate for this event only: either off
     // keeps fresh downs passing, while armed holds keep their down verdict via
     // the stored origin and the field restores afterwards.
@@ -429,6 +487,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::Resize(intent) => QueuedSnapEvent::Resize(QueuedResizeIntent {
@@ -438,6 +497,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::Workspace(intent) => QueuedSnapEvent::Workspace(QueuedWorkspaceIntent {
@@ -448,6 +508,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::WorkspaceSend(intent) => {
@@ -458,6 +519,7 @@ pub fn classify_and_queue(
                 origin,
                 consumed: intent.consumed,
                 announce: intent.announce,
+                stamp,
                 tick,
             })
         }
@@ -469,6 +531,7 @@ pub fn classify_and_queue(
                 origin,
                 consumed: intent.consumed,
                 announce: intent.announce,
+                stamp,
                 tick,
             })
         }
@@ -479,6 +542,7 @@ pub fn classify_and_queue(
                 origin,
                 consumed: intent.consumed,
                 announce: intent.announce,
+                stamp,
                 tick,
             })
         }
@@ -489,6 +553,7 @@ pub fn classify_and_queue(
                 origin,
                 consumed: intent.consumed,
                 announce: intent.announce,
+                stamp,
                 tick,
             })
         }
@@ -497,6 +562,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::Fullscreen(intent) => QueuedSnapEvent::Fullscreen(QueuedFullscreenIntent {
@@ -504,6 +570,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::Float(intent) => QueuedSnapEvent::Float(QueuedFloatIntent {
@@ -511,6 +578,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::Sticky(intent) => QueuedSnapEvent::Sticky(QueuedStickyIntent {
@@ -518,6 +586,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::Orientation(intent) => QueuedSnapEvent::Orientation(QueuedOrientationIntent {
@@ -525,6 +594,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
         Classified::WorkspaceTiling(intent) => {
@@ -533,6 +603,7 @@ pub fn classify_and_queue(
                 origin,
                 consumed: intent.consumed,
                 announce: intent.announce,
+                stamp,
                 tick,
             })
         }
@@ -542,6 +613,7 @@ pub fn classify_and_queue(
             origin,
             consumed: intent.consumed,
             announce: intent.announce,
+            stamp,
             tick,
         }),
     };
