@@ -835,12 +835,16 @@ impl<B: NativeHooks> PumpCore<B> {
             RebindOutcome::Absent => {
                 // Already-absent (evicted) or failed reinstall: the
                 // handle drops here; the fresh install path
-                // (install_due) owns recovery from this point. This
-                // genuine recovery clears the pump-local bar exactly
-                // like Live does — otherwise the deferred-retry gate
-                // would strand the retry it just armed forever. The
+                // (install_due) owns recovery from this point. The
+                // pump-local bar clears exactly like Live/None when
+                // this recovery is still current and unblocked —
+                // otherwise the deferred-retry gate would strand the
+                // retry it just armed forever — but stays set when a
+                // newer landmark superseded this epoch (or the latch
+                // is blocked) during the rebind, so the retry cannot
+                // install until that newer recovery applies. The
                 // backoff below still paces the install.
-                self.landmark_unready = false;
+                self.landmark_unready = superseded();
                 drop(hook);
                 self.keyboard_failures += 1;
                 let backoff = install_backoff_secs(self.keyboard_failures);

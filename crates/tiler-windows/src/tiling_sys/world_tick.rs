@@ -1,4 +1,4 @@
-//! Single active world tick (stage 2b, wired).
+//! Single active world tick.
 //!
 //! The sole production owner path: mechanical admission preamble (native
 //! binding/claim/identity/lifetime caches only, never policy), capture
@@ -193,7 +193,7 @@ pub(super) fn run_observation_tick(
     // The native stacking snapshot stashed by the latest observation;
     // capture maps it to opaque lifetimes for the pager order.
     let presentation_native_order = state.last_native_order.clone();
-    // Normalized presentation ingress rides this tick's capture (stage 4a):
+    // Normalized presentation ingress rides this tick's capture:
     // computed before the disjoint split borrows the loop.
     let gesture = state.gesture_ingress(cursor);
     // Raw cursor-hit HWND for the same tick as the cursor sample: the
@@ -201,7 +201,7 @@ pub(super) fn run_observation_tick(
     // `None` whenever the cursor itself is unsampled (game lane,
     // unreadable), so a hit never travels without its position.
     let hit_hwnd = super::observation::cursor_hit_hwnd(cursor);
-    // Normalized presentation ingress rides this tick's capture (stage 5):
+    // Normalized presentation ingress rides this tick's capture:
     // the foreground observation, chord/move facts, and host-scaled style,
     // computed before the disjoint split borrows the loop. Focused-fullscreen
     // presentation suspension is core-owned from the foreground facts; the
@@ -580,9 +580,8 @@ pub(super) fn run_observation_tick(
             )
         },
     );
-    // Durable marker storage is authoritative over the adapter's former
-    // mechanical mirrors (deleted): the next tick re-reads the canonical
-    // packed slot, so nothing can lead the native truth.
+    // Durable marker storage is authoritative: the next tick re-reads
+    // the canonical packed slot, so nothing can lead the native truth.
     for (token, home) in proven_h {
         applied_homing.insert(token, home);
     }

@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 use super::{
-    Classified, KeyboardConfig, MaskTrigger, SnapClassify, SnapEdge, VK_0, VK_CONTROL, VK_DOWN,
-    VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
-    WorkspaceHistoryOp, WorkspaceOp,
+    BindingRoute, ChordBindings, Classified, KeyboardConfig, MaskTrigger, SnapClassify, SnapEdge,
+    VK_0, VK_CONTROL, VK_DOWN, VK_H, VK_J, VK_K, VK_L, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT,
+    VK_SHIFT, VK_TAB, VK_UP, WorkspaceHistoryOp, WorkspaceOp,
 };
 use tiler_core::directional::Direction;
+use tiler_core::shortcuts::{ActionId, ModifierMask};
 
 fn enabled() -> KeyboardConfig {
     KeyboardConfig {
@@ -457,4 +458,88 @@ fn win_l_runtime_opt_in_survives_rebuilt_bindings() {
         SnapClassify::push(&mut fenced, VK_L, true, true, false),
         None
     );
+}
+
+/// Classifier whose only route sits on physical `VK_L` under `mask` with
+/// the Win+L opt-in off, isolating the runtime fence from the compiled
+/// catalog (which routes modified `L` chords to other arms). The fence
+/// must key on the plain chord alone: no Shift, Ctrl, or Alt held.
+fn win_l_fence_classifier(mask: ModifierMask) -> SnapClassify {
+    let mut bindings = ChordBindings::new();
+    bindings.insert(
+        (mask, VK_L),
+        BindingRoute {
+            action: ActionId::FocusRight,
+            hold_slot: VK_L,
+        },
+    );
+    let mut m = SnapClassify::new(KeyboardConfig {
+        takeover: true,
+        allow_win_l: false,
+    });
+    m.set_bindings(bindings);
+    m
+}
+
+fn assert_win_l_down_dispatches(m: &mut SnapClassify) {
+    match SnapClassify::push(m, VK_L, false, true, false).expect("win l down") {
+        Classified::Snap(intent) => assert!(intent.consumed && intent.announce),
+        other => panic!("expected focus right, got {other:?}"),
+    }
+    match SnapClassify::push(m, VK_L, true, true, false).expect("win l up") {
+        Classified::Snap(intent) => assert!(intent.consumed),
+        other => panic!("expected consumed focus-right up, got {other:?}"),
+    }
+}
+
+#[test]
+fn win_l_plain_chord_still_fenced_without_opt_in() {
+    let mut m = win_l_fence_classifier(ModifierMask {
+        primary: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    });
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    assert_eq!(SnapClassify::push(&mut m, VK_L, false, true, false), None);
+    assert_eq!(SnapClassify::push(&mut m, VK_L, true, true, false), None);
+}
+
+#[test]
+fn win_l_shift_chord_is_not_fenced_without_opt_in() {
+    let mut m = win_l_fence_classifier(ModifierMask {
+        primary: true,
+        ctrl: false,
+        alt: false,
+        shift: true,
+    });
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    SnapClassify::push(&mut m, VK_SHIFT, false, true, false);
+    assert_win_l_down_dispatches(&mut m);
+}
+
+#[test]
+fn win_l_ctrl_chord_is_not_fenced_without_opt_in() {
+    let mut m = win_l_fence_classifier(ModifierMask {
+        primary: true,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    });
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    ctrl_down(&mut m);
+    assert_win_l_down_dispatches(&mut m);
+}
+
+#[test]
+fn win_l_alt_chord_is_not_fenced_without_opt_in() {
+    let mut m = win_l_fence_classifier(ModifierMask {
+        primary: true,
+        ctrl: false,
+        alt: true,
+        shift: false,
+    });
+    SnapClassify::push(&mut m, VK_LWIN, false, true, false);
+    SnapClassify::push(&mut m, VK_MENU, false, true, false);
+    assert_win_l_down_dispatches(&mut m);
 }

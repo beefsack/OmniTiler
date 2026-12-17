@@ -662,8 +662,8 @@ impl SnapClassify {
         // dispatch gated on the chord still routing live, so a mid-hold
         // table change swallows without dispatching instead of leaking. The
         // Win+L fence keys on the physical chord only: a safe rebound into
-        // the canonical L slot works without opt-in, while physical
-        // unshifted Win+L stays gated.
+        // the canonical L slot works without opt-in, while plain physical
+        // Win+L stays gated.
         //
         // Physical identity safety: only a hold the family actually owns
         // pins. Unpinned key-ups always pass untracked (no remap/canonical
@@ -712,23 +712,29 @@ impl SnapClassify {
         // orphan pin and its paired key-up passes through as well. Win must
         // be held and the flat bindings must assign this exact chord a
         // route; the route carries the action and hold slot, so no arm is
-        // derived from live modifiers here. Unshifted Win+L has no route
-        // unless the explicit opt-in compiled one in.
+        // derived from live modifiers here. When kept, a compiled plain
+        // Win+L route is gated by the runtime fence below unless the
+        // explicit opt-in is on; disabled or rebound-away settings
+        // compile no such route.
         if !(self.win_l || self.win_r) {
             return None;
         }
         let route = self.live_route(physical, self.shift, self.ctrl, self.alt)?;
         let (action, hold_slot) = (route.action, route.hold_slot);
-        // Unshifted physical Win+L is the OS lock chord: without the
-        // runtime opt-in it passes through untracked, so its paired key-up
-        // also passes. The fence keys on the physical chord: the only route
-        // that can sit there is the focus-right default (validation refuses
-        // rebinds onto Win+L), so a safe rebound into the canonical L slot
-        // on another physical key still works without opt-in.
+        // Plain physical Win+L (no Shift, Ctrl, or Alt) is the OS lock
+        // chord: without the runtime opt-in it passes through untracked,
+        // so its paired key-up also passes. The fence keys on the physical
+        // chord: the only route that can sit there is the focus-right
+        // default (validation refuses rebinds onto Win+L), so a safe
+        // rebound into the canonical L slot on another physical key still
+        // works without opt-in, and a modified Win+L chord keeps whatever
+        // route the bindings compiled for that exact chord.
         if action == ActionId::FocusRight
             && hold_slot == VK_L
             && physical == VK_L
             && !self.shift
+            && !self.ctrl
+            && !self.alt
             && !self.allow_win_l
         {
             return None;

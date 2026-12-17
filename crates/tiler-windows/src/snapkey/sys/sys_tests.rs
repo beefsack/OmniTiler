@@ -646,7 +646,7 @@ fn recorder_retires_on_release_disconnect_and_capture_pause_end() {
 #[test]
 fn recorder_translation_uses_full_width_captured_scalars() {
     // Off-hook translation receives the captured full-width scan/VK/
-    // extended/layout verbatim (fake at the native edge records its
+    // layout verbatim (fake at the native edge records its
     // args); the dead-key `None` omits `base_char` exactly as before.
     let _guard = crate::input_handoff::fence_test_serial();
     recorder_setup();
@@ -665,35 +665,17 @@ fn recorder_translation_uses_full_width_captured_scalars() {
     assert_eq!(key.layout, 0x0409_0009_0000_1234);
     crate::ffi::test_set_translate(Some('h'));
     let typed = super::super::translate_raw_key(key, |raw| {
-        crate::ffi::translate_key_base_char(
-            raw.vk_code,
-            raw.scan_code,
-            raw.extended,
-            raw.modifiers_super,
-            raw.modifiers_ctrl,
-            raw.modifiers_alt,
-            raw.modifiers_shift,
-            raw.layout,
-        )
+        crate::ffi::translate_key_base_char(raw.vk_code, raw.scan_code, raw.layout)
     });
     assert_eq!(typed.base_char, Some('h'));
     assert_eq!(
         crate::ffi::test_translate_args(),
-        Some((super::super::VK_H, scan, true, 0x0409_0009_0000_1234))
+        Some((super::super::VK_H, scan, 0x0409_0009_0000_1234))
     );
     assert_eq!(typed.scan_code, scan);
     crate::ffi::test_set_translate(None);
     let dead = super::super::translate_raw_key(key, |raw| {
-        crate::ffi::translate_key_base_char(
-            raw.vk_code,
-            raw.scan_code,
-            raw.extended,
-            raw.modifiers_super,
-            raw.modifiers_ctrl,
-            raw.modifiers_alt,
-            raw.modifiers_shift,
-            raw.layout,
-        )
+        crate::ffi::translate_key_base_char(raw.vk_code, raw.scan_code, raw.layout)
     });
     assert_eq!(dead.base_char, None);
     recorder_teardown();

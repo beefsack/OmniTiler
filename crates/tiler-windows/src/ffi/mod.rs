@@ -115,7 +115,7 @@ pub use input::{
 #[cfg(test)]
 pub use input::{
     test_clear_input_fakes, test_set_async_levels, test_set_foreground_layout, test_set_translate,
-    test_translate_args,
+    test_translate_args, test_translate_observed_zero_state,
 };
 #[cfg(test)]
 pub use llhook::drive_snapkey;

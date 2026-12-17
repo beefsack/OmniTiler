@@ -7,7 +7,7 @@
 //! mutating control methods, and never opens a non-Unix session bus.
 
 use std::env;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -542,7 +542,7 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        fn path(&self) -> &PathBuf {
             &self.0
         }
     }

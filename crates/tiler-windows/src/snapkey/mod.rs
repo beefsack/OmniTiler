@@ -14,10 +14,11 @@
 //! focus, Win+Shift+key is move, over letters H/J/K/L plus arrow aliases;
 //! Win+Alt+key resizes outwards and Win+Shift+Alt+key resizes inwards over
 //! the same catalog (dedicated resize intents, never moves).
-//! Unshifted Win+L has no compiled route unless the explicit opt-in is on;
-//! Win+Shift+L stays approved. Any Ctrl, any Alt outside the documented
-//! resize arms, injected input, or unrelated key passes through untracked
-//! and never enters the queue or logs.
+//! When kept, plain Win+L compiles with the bindings and the explicit
+//! opt-in gates it at runtime; disabled or rebound-away settings compile
+//! no such route. Win+Shift+L stays approved. Any Ctrl, any Alt outside
+//! the documented resize arms, injected input, or unrelated key passes
+//! through untracked and never enters the queue or logs.
 //!
 //! The callback never touches the Engine, geometry, or logs: it classifies one
 //! key event, pushes one bounded record, and (Win-up only, with no hook-state

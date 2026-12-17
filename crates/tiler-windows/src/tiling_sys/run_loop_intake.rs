@@ -5,7 +5,7 @@ use super::owner_work::OwnerWorkGuard;
 use super::pager_host::sync_taskbar_pager;
 
 // Per-turn input intake for the tile loop: input-pump maintenance, live
-// settings, tray sync, snap batch takes with partition and settle, plus
+// settings, tray sync, snap batch takes with partition, plus
 // trace summaries. Returns the partitioned batches with the accumulated
 // wake flag; the caller moves them into the active tick.
 pub(super) struct Intake {
@@ -80,9 +80,8 @@ pub(super) fn pump_intake(
     // and a batch classified before the landmark never dispatches.
     // The forced fresh turn below re-observes windows, so origins
     // republish from post-landmark observation only.
-    // Taken on every path (`offer_input_control` discards directly on
-    // the legacy same-thread path); never left latched behind a staged
-    // wait that would spin.
+    // Taken on every path; never left latched behind a staged wait
+    // that would spin.
     let landmark_taken = match crate::tray_sys::take_landmark() {
         Some((generation, kind, effective_recovery)) => {
             woke = true;
@@ -470,9 +469,6 @@ pub(super) fn pump_intake(
     // `cb_timing_bands` publishes the cumulative coarse histogram
     // beside p99/max: one `{le_us, count}` per edge in
     // `CALLBACK_DURATION_BAND_EDGES_US` (includes 50 and 500).
-    // Product and legacy paths both ride the pump bridge here (this
-    // block only runs with one); the same-thread sys drain APIs stay
-    // available for their other callers.
     if state.trace
         && let Some(bridge) = state.input_bridge.as_ref()
     {

@@ -4,8 +4,9 @@
 //! The hook callback captures raw scalars only (see
 //! [`super::RawRecordedKey`]); everything here runs on the owner/IPC
 //! thread after the lease's generation-validated drain: the `base_char`
-//! is derived from the captured scan code / VK / modifiers through the
-//! foreground layout captured at the event, never inside the callback.
+//! is derived from the captured scan code / VK through the foreground
+//! layout captured at the event (unmodified key state, never inside
+//! the callback); modifiers ride along on the typed key only.
 //! This module builds the typed `S1` v1 `RecordedKeyV1` the pipe server
 //! encodes; it performs no I/O and logs nothing (recorded keys are
 //! delivered only to the lease peer and never logged).
@@ -39,8 +40,8 @@ pub struct WindowsRecordedKey {
 /// Translate one drained raw key into its typed wire shape.
 ///
 /// `base_char` comes from `translate` (the caller's layout lookup over
-/// the captured scan code, VK, modifier level, and layout handle);
-/// `None` (dead/absent key) omits the field, exactly as the wire
+/// the captured scan code, VK, and layout handle); `None`
+/// (dead/absent key) omits the field, exactly as the wire
 /// contract requires. The closure runs off-hook on the owner thread;
 /// the glue maps the result onto the `S1` v1 event and validates the
 /// lease correlation before sending.

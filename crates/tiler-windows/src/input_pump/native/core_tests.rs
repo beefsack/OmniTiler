@@ -605,6 +605,112 @@ fn absent_rebind_after_discard_recovers_via_retry() {
 }
 
 #[test]
+fn absent_rebind_superseded_during_rebind_keeps_install_barred_until_next_recovery() {
+    // Absent must respect the same post-rebind supersession claim as
+    // Live and the no-handle path (`latest > epoch || blocked()`):
+    // a suspend noted DURING the native rebind supersedes this
+    // recovery epoch, so the Absent arm drops the handle and arms
+    // the install retry but leaves the pump-local bar set. The
+    // distinguisher is lifecycle ordering, not the latch alone:
+    // once that suspend is resumed in the latch (interactive again,
+    // generation past the epoch) but BEFORE the newer recovery
+    // reaches this inbox, a due retry still must not install — only
+    // applying that newer `RecoverHook` clears the bar. (The
+    // current-unblocked Absent control is
+    // `absent_rebind_after_discard_recovers_via_retry` above.)
+    use crate::tray::LandmarkKind as K;
+    let _guard = crate::input_handoff::fence_test_serial();
+    crate::snapkey::sys::test_clear_state();
+    let (_latch_guard, channels, signals) = test_channels();
+    let mut backend = super::super::FakeBackend::new(vec![true, true], true);
+    backend.during_rebind = Some(|| crate::tray_sys::note_landmark(K::PowerSuspend));
+    let mut core = PumpCore::new(
+        backend,
+        Arc::clone(&channels),
+        Arc::clone(&signals),
+        KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    assert!(!core.step());
+    assert!(core.keyboard_hook.is_some());
+    assert!(signals.hook_ready());
+    // Real discard -> real resume; the rebind reads Absent and a
+    // suspend lands during the native rebind.
+    crate::tray_sys::note_landmark(K::PowerSuspend);
+    let (plain_epoch, _, _) = crate::tray_sys::take_landmark().expect("suspend latched");
+    channels
+        .inbox
+        .push(InboxItem::DiscardCarried(plain_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert!(!signals.hook_ready());
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (epoch, _, effective) = crate::tray_sys::take_landmark().expect("resume latched");
+    assert!(effective);
+    core.backend.rebind_script.push_back(false);
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(core.backend.rebind_attempts, 1);
+    assert!(
+        core.keyboard_hook.is_none(),
+        "absent rebind drops the handle"
+    );
+    assert!(core.keyboard_retry_at.is_some(), "absent rebind arms retry");
+    assert!(
+        core.landmark_unready,
+        "suspend during the Absent rebind supersedes it: the bar stays set"
+    );
+    assert!(
+        crate::tray_sys::landmark_snapshot()
+            .is_some_and(|(latest, _, _, state)| latest > epoch && state.blocked()),
+        "the during-rebind suspend is latched blocked past the epoch"
+    );
+    assert!(!signals.hook_ready());
+    // Resume noted in the latch but its RecoverHook not yet applied
+    // here: the latch is interactive again, so only the pump-local
+    // bar can bar the due retry. It must bar it.
+    crate::tray_sys::note_landmark(K::PowerResume);
+    let (resume_epoch, _, effective) =
+        crate::tray_sys::take_landmark().expect("later resume latched");
+    assert!(effective);
+    assert!(resume_epoch > epoch);
+    assert!(
+        crate::tray_sys::landmark_snapshot()
+            .is_some_and(|(latest, _, _, state)| latest == resume_epoch && !state.blocked()),
+        "latch is interactive again; generation still supersedes the epoch"
+    );
+    core.keyboard_retry_at = Some(Instant::now());
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 1,
+        "superseded Absent retry must not install before the newer recovery applies"
+    );
+    assert!(core.keyboard_hook.is_none());
+    assert!(core.landmark_unready);
+    assert!(!signals.hook_ready());
+    // Applying the newer recovery clears the bar (no-handle path)
+    // and the preserved due retry installs on the same turn.
+    channels
+        .inbox
+        .push(InboxItem::RecoverHook(resume_epoch))
+        .expect("fits");
+    assert!(!core.step());
+    assert_eq!(
+        core.backend.keyboard_attempts, 2,
+        "retry installs once the genuine recovery applies"
+    );
+    assert!(core.keyboard_hook.is_some());
+    assert!(signals.hook_ready());
+    crate::ffi::tray::reset_landmark_for_test();
+    crate::snapkey::sys::test_clear_state();
+}
+
+#[test]
 fn recovery_without_hook_preserves_install_backoff() {
     // Recovery with no handle to rebind clears the bar but preserves
     // the EXISTING install backoff untouched: no early install, no

@@ -186,7 +186,7 @@ interface TerminalSettlement {
     cmdSeq: string;
     result: unknown;
     failedKind: string | null;
-    /** False until the draining capture's issuing BatchSettlement binds. */
+    /** False until the draining capture's issuing settlement binds. */
     settled: boolean;
     /** True once a take collected this settlement (never re-served twice). */
     collected: boolean;

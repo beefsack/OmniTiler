@@ -225,11 +225,7 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
             if ledger.mouse_snap.is_some() {
                 return Err(LedgerError::UnsupportedVersion);
             }
-            if ledger
-                .windows
-                .iter()
-                .any(|w| w.kind == WindowClaimKind::Product)
-            {
+            if !ledger.windows.is_empty() {
                 return Err(LedgerError::UnsupportedVersion);
             }
             if ledger
@@ -243,11 +239,7 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
         // v2 helper-only writes. A v2 tag carrying a product claim is version
         // confusion and must not parse as helper evidence.
         2 => {
-            if ledger
-                .windows
-                .iter()
-                .any(|w| w.kind == WindowClaimKind::Product)
-            {
+            if !ledger.windows.is_empty() {
                 return Err(LedgerError::UnsupportedVersion);
             }
             if ledger

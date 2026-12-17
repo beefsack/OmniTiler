@@ -27,7 +27,7 @@ pub fn set_cursor_pos(x: i32, y: i32) -> bool {
 }
 
 #[cfg(test)]
-type TranslationFixture = ((u32, u32, bool, u64), Option<char>);
+type TranslationFixture = ((u32, u32, u64), Option<char>);
 
 // Test-only async-state fake at this native edge: `(ctrl, alt, shift)`
 // physical levels the callback guard reads, so trampoline tests never
@@ -40,6 +40,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_TRANSLATE: std::cell::RefCell<Option<TranslationFixture>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether the key-state slice forwarded to the test seam was
+    /// all-zero at its last call (`None` until a fake call happens).
+    static TEST_TRANSLATE_ZERO_STATE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -54,14 +58,22 @@ pub fn test_set_foreground_layout(layout: u64) {
 
 #[cfg(test)]
 pub fn test_set_translate(result: Option<char>) {
-    TEST_TRANSLATE.with(|f| *f.borrow_mut() = Some(((0, 0, false, 0), result)));
+    TEST_TRANSLATE.with(|f| *f.borrow_mut() = Some(((0, 0, 0), result)));
 }
 
-/// Last fake-translation call args `(vk, scan, extended, layout)`, so
-/// tests can prove the captured full-width scalars reached translation.
+/// Last fake-translation call args `(vk, scan, layout)`, so tests can
+/// prove the captured full-width scalars reached translation.
 #[cfg(test)]
-pub fn test_translate_args() -> Option<(u32, u32, bool, u64)> {
+pub fn test_translate_args() -> Option<(u32, u32, u64)> {
     TEST_TRANSLATE.with(|f| f.borrow().as_ref().map(|(args, _)| *args))
+}
+
+/// Whether the key-state slice forwarded to the fake at the
+/// `ToUnicodeEx` boundary was unmodified (all-zero) at its last call,
+/// so tests can prove production forwards no modifier bits.
+#[cfg(test)]
+pub fn test_translate_observed_zero_state() -> Option<bool> {
+    TEST_TRANSLATE_ZERO_STATE.with(|f| f.get())
 }
 
 #[cfg(test)]
@@ -69,6 +81,7 @@ pub fn test_clear_input_fakes() {
     TEST_ASYNC_LEVELS.with(|f| f.set(None));
     TEST_FOREGROUND_LAYOUT.with(|f| f.set(None));
     TEST_TRANSLATE.with(|f| *f.borrow_mut() = None);
+    TEST_TRANSLATE_ZERO_STATE.with(|f| f.set(None));
 }
 
 pub fn async_key_down(vk: u32) -> bool {
@@ -126,76 +139,91 @@ pub fn foreground_layout() -> u64 {
 }
 
 /// Off-hook layout translation of one captured key: `ToUnicodeEx` over
-/// the captured scan code / VK / modifier level and layout handle.
-/// Returns the single base character, or `None` for dead/absent keys.
-/// Runs on the owner/IPC thread only (never the callback); the key
-/// state buffer is synthesized from the captured modifier level, which
-/// is exact for the chord's own modifiers in the common case.
-#[allow(clippy::too_many_arguments)]
-pub fn translate_key_base_char(
-    vk: u32,
-    scan: u32,
-    extended: bool,
-    super_held: bool,
-    ctrl_held: bool,
-    alt_held: bool,
-    shift_held: bool,
-    layout: u64,
-) -> Option<char> {
-    #[cfg(test)]
-    if let Some((_, result)) = TEST_TRANSLATE.with(|f| *f.borrow()) {
-        TEST_TRANSLATE.with(|f| {
-            *f.borrow_mut() = Some(((vk, scan, extended, layout), result));
-        });
-        return result;
-    }
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ToUnicodeEx;
+/// the captured VK / scan code and layout handle, with an unmodified
+/// (all-zero) key-state buffer. Returns the single base character, or
+/// `None` for dead/absent keys and for control scalars. Runs on the
+/// owner/IPC thread only (never the callback). Translation takes no
+/// modifier level: shift must not uppercase the base char and
+/// ctrl/alt must not turn it into a control code (Wave 2A consumes
+/// `base_char` as the unmodified key). Modifiers and the extended flag
+/// stay on the raw key for the typed event, never in this lookup.
+pub fn translate_key_base_char(vk: u32, scan: u32, layout: u64) -> Option<char> {
     if layout == 0 {
         return None;
     }
-    // Synthesize the 256-byte key state from the captured level. The
-    // one-element scan-code high bit marks extended keys for
-    // ToUnicodeEx's scan-code parameter (bit 8 in the low word is the
-    // extended flag on some layouts; the VK is authoritative here).
-    let mut state = [0u8; 256];
-    let mut mark = |vk_code: u32, held: bool| {
-        if held && (vk_code as usize) < 256 {
-            state[vk_code as usize] = 0x80;
-        }
-    };
-    mark(0x5B, super_held); // VK_LWIN
-    mark(0x5C, super_held); // VK_RWIN
-    mark(17, ctrl_held); // VK_CONTROL
-    mark(18, alt_held); // VK_MENU
-    mark(16, shift_held); // VK_SHIFT
-    let _ = extended;
-    // ToUnicodeEx reads the caller's thread dead-key state; the
-    // synthesized buffer above carries the captured level. The result
-    // length is at most 2 for one press (dead key + char); a negative
-    // return means dead/absent, zero means no translation.
+    // Unmodified state: no modifier (or Caps Lock) bits set, so the
+    // layout yields the key's base character for every chord.
+    let state = [0u8; 256];
     let mut buffer = [0u16; 4];
-    let length = unsafe {
+    let length = call_to_unicode_ex(vk, scan, &state, &mut buffer, layout);
+    if length < 1 {
+        return None;
+    }
+    let units = &buffer[..length.min(4) as usize];
+    // Control scalars (ctrl chords on some layouts, Tab/Enter/Esc
+    // transducing to `\t`/`\r`/`\x1b`, DEL/NEL) never surface as a
+    // base char.
+    char::decode_utf16(units.iter().copied())
+        .last()
+        .and_then(Result::ok)
+        .filter(|c| !c.is_control())
+}
+
+/// The `ToUnicodeEx` boundary. Production calls the API; under
+/// `cfg(test)` a preset fixture seams here instead (see
+/// `test_set_translate`), so translation regressions stay offline
+/// while the forwarded args/state remain observable and the returned
+/// units still flow through production decoding/filtering in
+/// `translate_key_base_char`. The length is at most 2 for one press
+/// (dead key + char); negative means dead/absent, zero no translation.
+fn call_to_unicode_ex(
+    vk: u32,
+    scan: u32,
+    state: &[u8; 256],
+    buffer: &mut [u16; 4],
+    layout: u64,
+) -> i32 {
+    #[cfg(test)]
+    if let Some((_, result)) = TEST_TRANSLATE.with(|f| *f.borrow()) {
+        TEST_TRANSLATE.with(|f| {
+            *f.borrow_mut() = Some(((vk, scan, layout), result));
+        });
+        TEST_TRANSLATE_ZERO_STATE.with(|f| f.set(Some(state.iter().all(|&byte| byte == 0))));
+        return match result {
+            // Fake dead key, mirroring the API's negative return.
+            None => -1,
+            Some(c) => {
+                let scalar = c as u32;
+                if scalar < 0x10000 {
+                    buffer[0] = scalar as u16;
+                    1
+                } else {
+                    let pair = scalar - 0x10000;
+                    buffer[0] = 0xD800 + (pair >> 10) as u16;
+                    buffer[1] = 0xDC00 + (pair & 0x3FF) as u16;
+                    2
+                }
+            }
+        };
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::ToUnicodeEx;
+    // SAFETY: `state` is the 256-byte key-state array the API reads
+    // for the call and lives until it returns; `buffer` is writable
+    // for the `buffer.len()` units reported; `layout` is a captured
+    // HKL scalar (zero rejected by the caller) the API only reads.
+    // Flag bit 2 (Windows 10 1607+) leaves keyboard state unchanged.
+    unsafe {
         ToUnicodeEx(
             vk,
             scan,
             state.as_ptr(),
             buffer.as_mut_ptr(),
             buffer.len() as i32,
-            // Bit 2 (Windows 10 1607+): do not change keyboard state,
-            // so the caller's (or any thread's) pending dead-key state
-            // is never mutated by this off-hook translation.
             1 << 2,
             (layout as usize as *mut std::ffi::c_void)
                 as windows_sys::Win32::UI::Input::KeyboardAndMouse::HKL,
         )
-    };
-    if length < 1 {
-        return None;
     }
-    let units = &buffer[..length.min(4) as usize];
-    char::decode_utf16(units.iter().copied())
-        .last()
-        .and_then(Result::ok)
 }
 
 /// Process-global recorder delivery wake: an auto-reset event the hook
@@ -327,4 +355,56 @@ pub fn send_mouse_move_relative(dx: i32, dy: i32) -> u32 {
         },
     };
     unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        test_clear_input_fakes, test_set_translate, test_translate_args,
+        test_translate_observed_zero_state, translate_key_base_char,
+    };
+
+    /// Opaque nonzero layout scalar: the seam never dereferences it,
+    /// and no real layout is loaded (fully offline, deterministic).
+    const LAYOUT: u64 = 0x0409_0009_0000_1234;
+
+    #[test]
+    fn translate_base_char_forwards_unmodified_state() {
+        test_clear_input_fakes();
+        test_set_translate(Some('a'));
+        // VK_A, scan 0x1E. The seam observes exactly what production
+        // forwards to `ToUnicodeEx`: the full-width scalars verbatim
+        // and an all-zero key-state (no modifier bits can leak, so no
+        // shift-uppercasing or ctrl/alt control codes). The fake's
+        // returned units still decode through the production path.
+        assert_eq!(translate_key_base_char(0x41, 0x1E, LAYOUT), Some('a'));
+        assert_eq!(test_translate_args(), Some((0x41, 0x1E, LAYOUT)));
+        assert_eq!(test_translate_observed_zero_state(), Some(true));
+        test_clear_input_fakes();
+    }
+
+    #[test]
+    fn translate_base_char_rejects_control_scalars() {
+        test_clear_input_fakes();
+        for control in [
+            '\0', '\x01', '\x08', '\t', '\n', '\r', '\x1b', '\x7f', '\u{85}',
+        ] {
+            test_set_translate(Some(control));
+            assert_eq!(
+                translate_key_base_char(0x41, 0x1E, LAYOUT),
+                None,
+                "control scalar {control:?} must be rejected"
+            );
+        }
+        // Non-control scalars survive production decoding/filtering,
+        // including a two-unit (surrogate pair) scalar.
+        for expected in ['a', ' ', '\u{1f600}'] {
+            test_set_translate(Some(expected));
+            assert_eq!(translate_key_base_char(0x41, 0x1E, LAYOUT), Some(expected));
+        }
+        // Fake dead key (negative seam length) omits the base char.
+        test_set_translate(None);
+        assert_eq!(translate_key_base_char(0x41, 0x1E, LAYOUT), None);
+        test_clear_input_fakes();
+    }
 }

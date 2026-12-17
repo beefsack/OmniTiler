@@ -208,16 +208,7 @@ impl ControlCaptureHandler {
         Self::build(
             Arc::new(sys::delivery_still_valid),
             Arc::new(|raw: &RawRecordedKey| {
-                crate::ffi::translate_key_base_char(
-                    raw.vk_code,
-                    raw.scan_code,
-                    raw.extended,
-                    raw.modifiers_super,
-                    raw.modifiers_ctrl,
-                    raw.modifiers_alt,
-                    raw.modifiers_shift,
-                    raw.layout,
-                )
+                crate::ffi::translate_key_base_char(raw.vk_code, raw.scan_code, raw.layout)
             }),
         )
     }
