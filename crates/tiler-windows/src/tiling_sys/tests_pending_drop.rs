@@ -1621,6 +1621,29 @@ fn pd_refresh_drag(fx: &mut Fx) {
     );
 }
 
+/// Production refresh with a scripted cursor sample and the caller's
+/// staged observation left intact (the no-target regression drives
+/// the core bind/update sequence deterministically offline).
+fn pd_refresh_drag_at(fx: &mut Fx, cursor: Option<(i32, i32)>) {
+    if fx.state.settings_live.is_none() {
+        fx.state.settings_live = Some(crate::settings::LiveSettings::fresh(
+            crate::settings::Settings::default(),
+            None,
+        ));
+    }
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    super::drag_preview::refresh_drag_preview_with_cursor(
+        &mut fx.state,
+        &fx.me,
+        &fx.store,
+        &fx.dir,
+        &fx.fulls,
+        &fx.areas,
+        || cursor,
+    );
+}
+
 /// Fresh armed drag fixture: production START drain + refresh arms
 /// demand under the gesture identity (asserted), with the passive wake
 /// seam. Every loss leg builds its own fixture through here so each
@@ -1689,17 +1712,35 @@ fn drag_demand_registers_on_proved_start_and_retires_on_loss() {
             "retired identity never rearms on restored token"
         );
     }
-    // Member-tag drift likewise, from a fresh armed fixture.
+    // Member-tag drift likewise, from a fresh armed fixture. The
+    // restore uses the tag START actually captured (the native read
+    // on the synthetic HWND), never a scripted member tag the live
+    // read cannot reproduce: restoring a non-captured value would
+    // keep failing `tag_ok` and mask a missing retirement fence.
     {
         let (mut fx, _gid, _live) = pd_armed_drag_fixture();
+        let captured_tag = fx
+            .state
+            .gesture_start_tag
+            .get(&MOVER_HWND)
+            .cloned()
+            .expect("START captures the member tag");
         fx.state
             .gesture_start_tag
             .insert(MOVER_HWND, Some("stale-tag".to_owned()));
         pd_refresh_drag(&mut fx);
         assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
-        fx.state
-            .gesture_start_tag
-            .insert(MOVER_HWND, Some(MOVER_TAG.to_owned()));
+        fx.state.gesture_start_tag.insert(MOVER_HWND, captured_tag);
+        let start = fx
+            .state
+            .gesture_preview_start
+            .get(&MOVER_HWND)
+            .cloned()
+            .expect("START binds the preview source");
+        assert!(
+            super::drag_preview::preview_lifetime_ok(&fx.state, &fx.me, MOVER_HWND, &start),
+            "restored tag proves the START lifetime again"
+        );
         pd_refresh_drag(&mut fx);
         assert_eq!(
             fx.state.cursor_wake.armed_drag_gid(),
@@ -1728,6 +1769,70 @@ fn drag_demand_registers_on_proved_start_and_retires_on_loss() {
         pd_refresh_drag(&mut fx);
         assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0);
     }
+    super::observe::clear_observed_process_cache();
+}
+
+#[test]
+fn drag_demand_disarms_on_post_arm_no_target() {
+    // Post-arm no-target disarm: the bind sample arms demand with no
+    // overlay yet, the update sample publishes a bound preview, and
+    // the single-window probe then fails on the synthetic HWND, so
+    // the same refresh hides as `no-target` and retires demand
+    // instead of waking a dead target until a later tick. The
+    // refused bind half proves the update leg took the intended
+    // post-arm probe path, not another refusal.
+    let mut fx = pd_fixture(true);
+    pd_restage_seed_frames(&mut fx);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    let _live = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    assert!(fx.state.active.contains(&MOVER_HWND));
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        0,
+        "the cheap candidate alone never arms"
+    );
+    // Script the probe outcomes the production drain sampled from the
+    // real cursor/window (title-bar Move kind, grab point away from
+    // the drop): offline determinism cannot use either native read.
+    fx.state
+        .move_kind
+        .insert(MOVER_HWND, crate::group_underlay::MoveSizeKind::Move);
+    fx.state.gesture_start_cursor.insert(MOVER_HWND, (10, 10));
+    let drop = pd_sib_edge_drop(&fx);
+    let preview = RenderCarrier::Preview.index();
+    pd_refresh_drag_at(&mut fx, Some(drop));
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        gid,
+        "bind sample arms demand under the gesture identity"
+    );
+    assert_eq!(
+        fx.state.render_bridge.as_ref().expect("bridge").hide_reason[preview].as_deref(),
+        Some("refused"),
+        "bind sample refuses without an overlay (no probe reached)"
+    );
+    pd_refresh_drag_at(&mut fx, Some(drop));
+    assert_eq!(
+        fx.state.render_bridge.as_ref().expect("bridge").hide_reason[preview].as_deref(),
+        Some("no-target"),
+        "published preview reaches the failed target probe"
+    );
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        0,
+        "failed target probe disarms post-arm demand in the same sample"
+    );
     super::observe::clear_observed_process_cache();
 }
 

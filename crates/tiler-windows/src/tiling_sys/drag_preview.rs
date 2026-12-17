@@ -129,6 +129,26 @@ pub(super) fn refresh_drag_preview(
     fulls: &[Rect],
     areas: &[MonitorArea],
 ) {
+    refresh_drag_preview_with_cursor(
+        state,
+        me,
+        store,
+        dir,
+        fulls,
+        areas,
+        super::observation::sample_cursor,
+    );
+}
+
+pub(super) fn refresh_drag_preview_with_cursor(
+    state: &mut TileLoop,
+    me: &ProcessIdentity,
+    store: &LedgerStore,
+    dir: &Path,
+    fulls: &[Rect],
+    areas: &[MonitorArea],
+    sample_cursor: impl FnOnce() -> Option<(i32, i32)>,
+) {
     use crate::active_border_sys::PREVIEW_DEFAULT_ARGB;
     // Suspended (or foreign-elevated) turns never preview: no overlay work
     // runs under a foreign focused game or elevated foreground, and the
@@ -269,9 +289,8 @@ pub(super) fn refresh_drag_preview(
     }
     let foreground = crate::ffi::foreground_window();
     // One normalized sample per capture, never a raw read: out-of-bound
-    // values drop to `None` so they can never refuse a report or steer
-    // the core target.
-    let cursor = super::observation::sample_cursor();
+    // values drop to `None` so they cannot refuse a report or steer the target.
+    let cursor = sample_cursor();
     let reply = super::world_tick::run_observation_tick(
         state, me, store, dir, &observed, &retained, areas, foreground, fulls, cursor,
     );

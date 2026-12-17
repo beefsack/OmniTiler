@@ -326,7 +326,7 @@ impl Shared {
             }
             if self
                 .drag_state
-                .compare_exchange_weak(cur, cur | 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(cur, cur | 1, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
                 return self.finish_drag_claim(gid);
@@ -339,11 +339,13 @@ impl Shared {
     /// packed value, and a suspension/stop flip that landed after the
     /// pre-CAS check must not leave a pending bit a later resume can
     /// resurrect: roll back only this claim's exact packed snapshot,
-    /// since a replaced value belongs to the new demand.
+    /// since a replaced value belongs to the new demand. The `SeqCst`
+    /// CAS and suspension load pair with the owner's `SeqCst` suspension
+    /// swap and drag-state load so one side must see the other's write.
     fn finish_drag_claim(&self, gid: u64) -> bool {
         if self.drag_gid() == gid
-            && !self.suspended.load(Ordering::Acquire)
-            && !self.stop.load(Ordering::Acquire)
+            && !self.suspended.load(Ordering::SeqCst)
+            && !self.stop.load(Ordering::SeqCst)
         {
             return true;
         }
@@ -967,9 +969,8 @@ impl ThreadCtx {
     /// drag-only identity change (or a kick retrying registration) takes
     /// the preserving path: only registration transitions run, while the
     /// FFC pending bit, filter, coalescer, trailing deadline, and queued
-    /// wake effects survive untouched, unless the drag retirement also
-    /// unregisters the source (`!enabled`), which drops the trailing
-    /// deadline so no post-END wake idles up to one coalesce window.
+    /// wake effects survive while a motion channel (FFC or drag) remains.
+    /// Warp alone needs no trailing motion probe.
     ///
     /// A forced (kick/control) apply can snapshot new flags/arm before
     /// the owner publishes the epochs that follow them. That pass may
@@ -1022,7 +1023,7 @@ impl ThreadCtx {
             self.state.ffc = ffc;
             self.state.warp = warp;
             self.state.drag_gid = drag_gid;
-            if !enabled {
+            if !enabled || (!ffc && drag_gid == 0) {
                 self.state.coalescer.reset();
             }
             self.state.applied_drag_epoch = drag_epoch;
@@ -2007,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_retire_resets_coalescer_only_when_it_unregisters() {
+    fn drag_retire_resets_coalescer_without_remaining_motion_demand() {
         // Drag-only retirement to a fully disabled mode drops the
         // trailing deadline on the preserving apply, so the side
         // thread does not sleep out one last coalesce window.
@@ -2038,9 +2039,51 @@ mod tests {
         assert_eq!(ctx.state.coalescer.last_probe, None);
         assert_eq!(ctx.state.coalescer.wait_ms(now), INFINITE);
 
-        // The same retirement with FFC still enabled unregisters
-        // nothing and must leave the FFC trailing deadline (and
-        // filter) untouched.
+        // The same retirement under warp-only (`ffc = false,
+        // warp = true`) keeps the source registered, so `!enabled`
+        // alone would leave the drag trailing deadline armed. The
+        // preserving apply must still drop it once no drag remains;
+        // the seeded filter surviving proves this took the preserving
+        // path, not the full main reset.
+        let shared = Arc::new(Shared::default());
+        assert!(shared.set_mode(false, true, 1, false));
+        let warp_arm = arm(&shared);
+        let mut ctx = ThreadCtx::new(
+            Arc::clone(&shared),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("control event")),
+            Arc::new(crate::ffi::create_auto_reset_event().expect("owner event")),
+            std::ptr::null_mut(),
+        );
+        ctx.state.warp = true;
+        ctx.state.drag_gid = 1;
+        ctx.state.enabled = true;
+        ctx.state.registered = true;
+        ctx.state.registered_arm = warp_arm;
+        ctx.state.applied_epoch = shared.epoch.load(Ordering::SeqCst);
+        ctx.state.applied_drag_epoch = shared.drag_epoch.load(Ordering::SeqCst);
+        ctx.state.filter.seed(11, 22, 3);
+        ctx.state.coalescer.note_probe(now);
+        assert_eq!(
+            ctx.state.coalescer.on_motion(now + ms(1)),
+            MotionAction::Arm(ms(3))
+        );
+        assert!(shared.set_mode(false, true, 0, false));
+        ctx.apply_mode(false);
+        assert_eq!(ctx.state.drag_gid, 0);
+        assert!(ctx.state.enabled);
+        assert!(ctx.state.registered);
+        assert!(ctx.state.warp);
+        assert!(!ctx.state.ffc);
+        assert_eq!(ctx.state.coalescer.deadline, None);
+        assert_eq!(ctx.state.coalescer.last_probe, None);
+        assert_eq!(ctx.state.coalescer.wait_ms(now), INFINITE);
+        assert!(ctx.state.filter.seeded);
+        assert_eq!(ctx.state.filter.last_root, 11);
+        assert_eq!(ctx.state.filter.last_fg, 22);
+
+        // Negative control: the same retirement with FFC still enabled
+        // unregisters nothing and must leave the FFC trailing deadline
+        // (and filter) untouched.
         let shared = Arc::new(Shared::default());
         assert!(shared.set_mode(true, false, 1, false));
         let arm = arm(&shared);
