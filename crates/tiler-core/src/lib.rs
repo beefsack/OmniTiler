@@ -241,6 +241,8 @@ mod world_toggle_tests;
 #[cfg(test)]
 mod world_trailing_marker_tests;
 #[cfg(test)]
+mod world_unfloat_move_parity_tests;
+#[cfg(test)]
 mod world_unhomed_fullscreen_tests;
 #[cfg(test)]
 mod world_v4_support_tests;
