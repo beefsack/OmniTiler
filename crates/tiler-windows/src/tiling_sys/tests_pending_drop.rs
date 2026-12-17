@@ -80,20 +80,20 @@
 //! each effect stays proven by the named retained case):
 //! - cross_pending_native_moved_frame_commits_with_bounded_source_row:
 //!   the native frame write lands exactly and the receipt merges ->
-//!   `world_native::world_native_tests::composition::tiled_cross_output_send_writes_target_frame_both_ways`,
-//!   `world_native::world_native_tests::receipt_updates_store_only_visibility_proven_arrival`.
+//!   `world_native::world_native_tests::composition::transfer_cases::tiled_cross_output_send_writes_target_frame_both_ways`,
+//!   `world_native::world_native_tests::seam_cases::receipt_updates_store_only_visibility_proven_arrival`.
 //! - cross_pending_occupied_failed_readback_retains_source_and_engine and
 //!   cross_pending_empty_dest_readback_retains_source_and_engine: an
 //!   accepted setter with an unmoved frame reports `PossiblyExecuted`,
 //!   never `Applied`, keeps the prior receipt, and the flight stays
 //!   pending ->
-//!   `world_native::world_native_tests::production_setter_lie_never_reports_applied`,
-//!   `world_native::world_native_tests::composition::lying_setter_keeps_no_receipt_and_flight_pending`.
+//!   `world_native::world_native_tests::seam_cases::production_setter_lie_reports_raw_attempt_without_verdict`,
+//!   `world_native::world_native_tests::composition::transfer_cases::lying_setter_keeps_no_receipt_and_flight_pending`.
 //! - cross_pending_occupied_mismatch_retains_source_and_engine: drifted
 //!   identity/creation withholds the frame and the receipt ->
-//!   `world_native::world_native_tests::production_identity_drift_holds_without_receipt`,
-//!   `world_native::world_native_tests::same_pid_creation_drift_withholds_frame_and_foreground`,
-//!   `world_native::world_native_tests::receipt_updates_never_echo_unproven_desire`.
+//!   `world_native::world_native_tests::seam_cases::production_identity_drift_holds_without_receipt`,
+//!   `world_native::world_native_tests::seam_cases::same_pid_creation_drift_withholds_frame_and_foreground`,
+//!   `world_native::world_native_tests::seam_cases::receipt_updates_never_echo_unproven_desire`.
 //! - cross_pending_empty_source_reflow_fail_retains_source_and_engine:
 //!   the first write lands, then invalidation stops the rest and the
 //!   partial outcome is reported truthfully ->
@@ -102,7 +102,7 @@
 //! - cross_pending_empty_arrival_fail_retains_source_and_engine: an
 //!   unproven arrival converges with no receipt ->
 //!   `proven_same_output_dispatches_and_converges_without_receipt`,
-//!   `world_native::world_native_tests::receipt_updates_never_echo_unproven_desire`.
+//!   `world_native::world_native_tests::seam_cases::receipt_updates_never_echo_unproven_desire`.
 //!
 //! True live gaps (no offline equivalent; every offline leg fails closed):
 //! - a real setter moving a real frame to the target with a matching

@@ -60,7 +60,7 @@ reference only.
   re-target to v4 raw facts. Drop projected negatives
   (elevated-filter `elevated:false`, unchecked style reads,
   `HWND_BOTTOM`-as-below, `GetParent`-as-parent).
-- `tiling_sys/world_native.rs`, `tiling_sys/world_native_frame.rs`: apply
+- `tiling_sys/world_native_ops.rs`, `tiling_sys/world_native_frame.rs`: apply
   core-decided booleans with raw immediate pre/post; delete
   toggle/continuation verdicts and local logical-view membership
   (replaced by visibility authority).
@@ -141,7 +141,7 @@ reference only.
   - `world_reads.rs:218` float-token classification and `admission.rs:35` D2
     ordinary/tiled pin: scope classification must not become retained explicit
     float intent or reclassify retained admission on retile.
-  - `world_native.rs:2535` arrival proof and
+  - `world_native_ops.rs` (`migration_arrival_proven`) arrival proof and
     `directional_resolution.rs:85,101`: the float branch skips tiled frame
     checks; preserve output/home evidence and use v4 arrival brackets, never
     treat the bit or untouched authority as proof or frame-write permission.
