@@ -149,9 +149,9 @@ use self::run_loop::run_tile_loop;
 use self::run_loop_intake::{Intake, pump_intake};
 use self::run_loop_tick::{TickFlow, run_active_tick};
 use self::run_loop_wait::{
-    DEGRADED_POLL_MS, MONITOR_FALLBACK_SECS, OWNER_WAIT_SOURCE_ORDER, OwnerDeadlines,
-    OwnerWaitDiag, OwnerWaitSource, TRACE_REPORT_SECS, drag_candidate_gid, drain_hook_edges,
-    gesture_sampling_open, loop_exit_cause, owner_deadline_source, pump_waits_snapshots,
+    DEGRADED_POLL_MS, MONITOR_FALLBACK_SECS, OWNER_WAIT_SOURCE_ORDER, OwnerWaitDiag,
+    OwnerWaitSource, TRACE_REPORT_SECS, drag_candidate_gid, drain_hook_edges, loop_exit_cause,
+    owner_deadline_source, owner_deadlines, pump_waits_snapshots,
 };
 use self::selection::workspace_do_select;
 use self::send_preflight::SendTarget;

@@ -42,7 +42,14 @@ are unchanged.
 observed moving previews and committed END with ordinary and outline drags in
 both builds. The clamped case did not qualify, and the timer-free trace could
 not join a paint acknowledgement for the second zone in either passing
-native readback. The 100 ms deadline and its expiry-driven sampling stay.
+native readback. The deadline stayed enabled after those trials.
+
+**Timer removal (2026-12-19):** The
+[timer-free removal gate](../live-windows-testing.md#timer-free-drag-removal-gate-2026-12-19)
+passed for ordinary, outline-only and pinned clamp drags. The owner no
+longer arms the 100 ms gesture deadline or samples on its expiry. Preview
+sampling still follows Raw Input drag demand and native location
+events; native END still settles the gesture.
 
 ## Windows geometry and visibility settlement (User 2026-12-18, option 1)
 

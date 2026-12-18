@@ -58,12 +58,6 @@ pub(super) struct EdgeDrain {
     pub foreground_omitted: usize,
 }
 
-/// Gesture-open pointer-sampling cadence: while a managed gesture holds the
-/// loop, pointer motion changes the drop preview without moving any target
-/// window, and pointer motion produces no WinEvent, message, or input-pump
-/// batch for the owner. This armed-only deadline keeps the existing ~100ms
-/// preview sampling while held only; healthy idle carries no timer for it.
-pub(super) const GESTURE_SAMPLE_MS: u64 = 100;
 /// Trace-only pump-waits reporting throttle in seconds. This is never an
 /// armed wait deadline: healthy trace idle still blocks infinitely, and a
 /// due throttle only emits on a naturally occurring owner turn (never a
@@ -88,10 +82,10 @@ pub(super) const DEGRADED_POLL_MS: u64 = 100;
 pub(super) const HINT_OBSERVE_BACKOFF_MS: u64 = 50;
 
 /// Armed deadlines for one owner wait. Every field is `None`/false at
-/// healthy idle (no retries, no restore, unbounded run, no gesture), which
-/// selects an infinite wait. Each armed entry carries its own specific
-/// reason; there is no unconditional poll. Trace reporting is deliberately
-/// not a member: diagnostics must never wake or reconcile the owner.
+/// healthy idle (no retries, no restore, unbounded run), which selects an
+/// infinite wait. Each armed entry carries its own specific reason; there
+/// is no unconditional poll. Trace reporting is deliberately not a
+/// member: diagnostics must never wake or reconcile the owner.
 pub(super) struct OwnerDeadlines {
     pub restore_until: Option<Instant>,
     /// Bridged gesture-finish hide-ack bound (`FINISH_WAIT` past END):
@@ -121,7 +115,6 @@ pub(super) struct OwnerDeadlines {
     pub gaming_due_at: Option<Instant>,
     pub monitor_due_at: Option<Instant>,
     pub run_end: Option<Instant>,
-    pub gesture_open: bool,
     pub degraded_poll: bool,
 }
 
@@ -142,15 +135,14 @@ pub(super) enum OwnerWaitSource {
     Gaming = 6,
     Monitor = 7,
     RunEnd = 8,
-    Gesture = 9,
-    DegradedPoll = 10,
-    NoneIdle = 11,
-    HintRetry = 12,
+    DegradedPoll = 9,
+    NoneIdle = 10,
+    HintRetry = 11,
 }
 
 /// JSON column order for the `owner_src_timeouts` array in `pump-waits`
 /// lines, parallel to [`OwnerWaitSource`] discriminants.
-pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 13] = [
+pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
     "staged",
     "restore",
     "pending",
@@ -160,7 +152,6 @@ pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 13] = [
     "gaming",
     "monitor",
     "run-end",
-    "gesture",
     "degraded-poll",
     "none",
     "hint-retry",
@@ -230,6 +221,56 @@ pub(super) fn pump_waits_snapshots(state: &TileLoop) -> (InputWaitSplit, RenderW
     (input, render)
 }
 
+/// Armed-deadline mapping for one owner wait: the live-state fields of
+/// [`OwnerDeadlines`] from `state` plus the caller-owned instants and
+/// degraded-poll flag passed in. Branch laziness matches the former
+/// inline mapping at the wait site: pager maintenance is read only while
+/// the pager is not suppressed, and each hint leg is read only when hint
+/// collection is not blocked (suspended or mid-gesture), with the retry
+/// and backoff instants kept only while still future at `now`.
+pub(super) fn owner_deadlines(
+    state: &TileLoop,
+    now: Instant,
+    hint_observe_backoff_until: Option<Instant>,
+    gaming_due_at: Option<Instant>,
+    monitor_due_at: Option<Instant>,
+    run_end: Option<Instant>,
+    degraded_poll: bool,
+) -> OwnerDeadlines {
+    OwnerDeadlines {
+        restore_until: state.restore_wake.as_ref().map(|wake| wake.until),
+        pending_until: state
+            .render_bridge
+            .as_ref()
+            .and_then(|bridge| bridge.pending.as_ref())
+            .map(|pending| pending.deadline),
+        pager_maintenance_at: if state.pager_suppress_last.is_none() {
+            state
+                .pager_overlays
+                .as_ref()
+                .and_then(|overlays| overlays.maintenance_due_at())
+        } else {
+            None
+        },
+        pager_retry_at: state.pager_retry_at,
+        pager_icon_retry_at: state.pager_icon_retry_at,
+        hint_retry_at: if hint_collection_blocked(state) {
+            None
+        } else {
+            super::rows::hint_retry_at(state).filter(|at| *at > now)
+        },
+        hint_observe_backoff_until: if hint_collection_blocked(state) {
+            None
+        } else {
+            hint_observe_backoff_until.filter(|until| *until > now)
+        },
+        gaming_due_at,
+        monitor_due_at,
+        run_end,
+        degraded_poll,
+    }
+}
+
 /// Selected owner wait timeout plus its deterministic cause: the minimum
 /// over the armed deadlines (ties resolve to the earliest-listed deadline,
 /// matching the previous `min` fold), or infinite at healthy idle with
@@ -269,12 +310,6 @@ pub(super) fn owner_deadline_source(now: Instant, deadlines: &OwnerDeadlines) ->
     push(deadlines.gaming_due_at, OwnerWaitSource::Gaming);
     push(deadlines.monitor_due_at, OwnerWaitSource::Monitor);
     push(deadlines.run_end, OwnerWaitSource::RunEnd);
-    if deadlines.gesture_open {
-        push(
-            now.checked_add(Duration::from_millis(GESTURE_SAMPLE_MS)),
-            OwnerWaitSource::Gesture,
-        );
-    }
     let already_due = earliest.is_some_and(|at| at <= now);
     let mut timeout = match earliest {
         None => u32::MAX,
@@ -324,23 +359,10 @@ pub(super) fn loop_exit_cause(
     }
 }
 
-/// Genuine gesture-deadline expiry: the unstaged wait selected the
-/// open-gesture sampling deadline (`selected` is `None` for staged
-/// collects) and the native wait returned `WAIT_TIMEOUT`. Staged
-/// zero-timeout collects also time out, so only this pairing may promote
-/// the open-gesture sample; early wakes, other deadlines and failed waits
-/// never do. Pure: unit-testable without a wait.
-#[must_use]
-pub(super) fn gesture_deadline_expired(
-    selected: Option<OwnerWaitSource>,
-    wait: super::observe::WaitWake,
-) -> bool {
-    selected == Some(OwnerWaitSource::Gesture) && wait.timeout
-}
-
-/// Open-gesture sampling demand: a managed gesture with START capture holds
-/// the loop and needs the periodic preview sample. Mirrors the tick's
-/// sampling promotion condition (same sets, same order).
+/// Whether a managed gesture with START capture currently holds the
+/// loop. Retained for the wake-attribution trace (`gesture_open`) and
+/// route precondition assertions; it no longer arms a periodic sampling
+/// deadline - Raw Input, location and END wakes drive preview sampling.
 pub(super) fn gesture_sampling_open(state: &TileLoop) -> bool {
     state
         .active
@@ -1056,8 +1078,6 @@ pub(super) fn log_wake_attribution(
             "pager_revision_pending": (diag.staged_source == Some("pager-sync"))
                 .then(|| super::pager_host::pager_revision_pending(state)),
             "gesture_open": gesture_sampling_open(state),
-            "genuine_gesture_timeout":
-                gesture_deadline_expired((!diag.staged).then_some(diag.source), wait),
             "wait_source": source,
             "requested_ms": diag.requested_ms,
             "elapsed_ms": diag.elapsed_ms,

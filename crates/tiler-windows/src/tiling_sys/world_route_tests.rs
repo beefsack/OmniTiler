@@ -1426,7 +1426,6 @@ fn drive_command_lane(
         false,
         true,
         hook_drain_woke,
-        false,
         &log_path,
         &mut owner_work,
         &ow_counts,
@@ -1930,7 +1929,6 @@ fn due_retry_behind_enum_failure_parks_until_observation_recovers() {
 
 /// Drive one production active-tick turn with an explicit wake flag and
 /// return its flow (the command-lane driver above always passes a wake).
-/// No gesture deadline expired on this turn.
 fn drive_turn(
     state: &mut super::TileLoop,
     me: &crate::model::ProcessIdentity,
@@ -1938,21 +1936,6 @@ fn drive_turn(
     store: &crate::storage::LedgerStore,
     areas: &[MonitorArea],
     woke: bool,
-) -> TickFlow {
-    drive_turn_after_wait(state, me, dir, store, areas, woke, false)
-}
-
-/// [`drive_turn`] with the post-wait gesture-deadline verdict the run
-/// loop derives via `gesture_deadline_expired`.
-#[allow(clippy::too_many_arguments)]
-fn drive_turn_after_wait(
-    state: &mut super::TileLoop,
-    me: &crate::model::ProcessIdentity,
-    dir: &std::path::Path,
-    store: &crate::storage::LedgerStore,
-    areas: &[MonitorArea],
-    woke: bool,
-    gesture_expired: bool,
 ) -> TickFlow {
     let mut monitor_areas = areas.to_vec();
     let mut monitor = monitor_areas[0].clone();
@@ -1977,7 +1960,6 @@ fn drive_turn_after_wait(
         false,
         woke,
         false,
-        gesture_expired,
         &log_path,
         &mut owner_work,
         &ow_counts,
@@ -2107,7 +2089,7 @@ fn drag_pending_drains_and_demand_retained_on_paused_refresh() {
     let me = route_me();
     let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
     assert!(
-        super::gesture_sampling_open(&state),
+        super::run_loop_wait::gesture_sampling_open(&state),
         "precondition: the gesture is open"
     );
     state.settings_live = Some(crate::settings::LiveSettings::fresh(
@@ -2306,95 +2288,52 @@ fn assert_preview_refreshed(state: &super::TileLoop, flow: TickFlow, route: &str
     );
 }
 
-fn wait_wake_timeout() -> super::observe::WaitWake {
-    super::observe::WaitWake {
-        input: false,
-        ack: false,
-        message: false,
-        notify: false,
-        timeout: true,
-        failed: false,
-    }
-}
-
 #[test]
-fn gesture_deadline_expiry_requires_selected_gesture_timeout() {
-    use super::run_loop_wait::{OwnerWaitSource, gesture_deadline_expired};
-    let timeout = wait_wake_timeout();
-    assert!(gesture_deadline_expired(
-        Some(OwnerWaitSource::Gesture),
-        timeout
-    ));
-    // A staged zero-timeout collect also returns WAIT_TIMEOUT.
-    assert!(!gesture_deadline_expired(None, timeout));
-    assert!(!gesture_deadline_expired(
-        Some(OwnerWaitSource::Pager),
-        timeout
-    ));
-    for early in [
-        super::observe::WaitWake {
-            timeout: false,
-            input: true,
-            ..timeout
-        },
-        super::observe::WaitWake {
-            timeout: false,
-            notify: true,
-            ..timeout
-        },
-        super::observe::WaitWake {
-            timeout: false,
-            failed: true,
-            ..timeout
-        },
-    ] {
-        assert!(!gesture_deadline_expired(
-            Some(OwnerWaitSource::Gesture),
-            early
-        ));
-    }
-}
-
-#[test]
-fn gesture_deadline_expiry_alone_reaches_preview_refresh() {
-    // Quiet hold: no edge, no drag claim. The armed gesture deadline is
-    // the selected wait cause and expires, so the sample promotes.
-    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-deadline");
-    let sel = super::run_loop_wait::owner_deadline_source(
-        std::time::Instant::now(),
-        &super::run_loop_wait::OwnerDeadlines {
-            restore_until: None,
-            pending_until: None,
-            pager_maintenance_at: None,
-            pager_retry_at: None,
-            pager_icon_retry_at: None,
-            hint_retry_at: None,
-            hint_observe_backoff_until: None,
-            gaming_due_at: None,
-            monitor_due_at: None,
-            run_end: None,
-            gesture_open: super::gesture_sampling_open(&state),
-            degraded_poll: false,
-        },
+fn armed_open_gesture_arms_no_wait_deadline() {
+    // Quiet hold: a production-START proved open gesture arms no
+    // sampling deadline in the shared production mapping, so the wait
+    // selects infinite (`NoneIdle`) and a no-event turn stays idle
+    // with no preview refresh. Motion reaches the refresh through the
+    // location, Raw Input and END edges pinned below instead. An
+    // ordinary run-end deadline still forwards through the same
+    // mapping and bounds the wait.
+    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("no-gesture-deadline");
+    assert!(
+        super::run_loop_wait::gesture_sampling_open(&state),
+        "precondition: the proved START gesture is open"
     );
+    let now = std::time::Instant::now();
+    let deadlines =
+        super::run_loop_wait::owner_deadlines(&state, now, None, None, None, None, false);
+    let sel = super::run_loop_wait::owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, super::run_loop_wait::OwnerWaitSource::NoneIdle);
     assert_eq!(
-        (sel.source, u64::from(sel.requested_ms)),
-        (
-            super::run_loop_wait::OwnerWaitSource::Gesture,
-            super::run_loop_wait::GESTURE_SAMPLE_MS
-        ),
-        "the open gesture selects the sampling deadline"
+        sel.requested_ms,
+        u32::MAX,
+        "an open gesture alone arms no bounded wait"
     );
-    let drain = super::run_loop_wait::drain_hook_edges(
-        &mut state,
-        &me,
-        &crate::owner_log::OwnerLog::disabled(),
+    assert!(!sel.already_due);
+    // The shared mapping still forwards an ordinary bounded run.
+    let run_end = now + std::time::Duration::from_secs(7);
+    let deadlines =
+        super::run_loop_wait::owner_deadlines(&state, now, None, None, None, Some(run_end), false);
+    let sel = super::run_loop_wait::owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, super::run_loop_wait::OwnerWaitSource::RunEnd);
+    assert!(
+        (6900..=7000).contains(&sel.requested_ms),
+        "{}",
+        sel.requested_ms
     );
-    assert!(!drain.woke, "no edge rides the expired wait");
-    let expired =
-        super::run_loop_wait::gesture_deadline_expired(Some(sel.source), wait_wake_timeout());
-    let flow = drive_turn_after_wait(&mut state, &me, &dir, &store, &areas, drain.woke, expired);
-    assert_preview_refreshed(&state, flow, "gesture deadline");
+    // No edge on the turn: idle, and no preview refresh runs.
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Idle),
+        "a no-event hold turn stays idle"
+    );
+    assert!(
+        state.preview_bound.is_empty(),
+        "no preview refresh without an edge"
+    );
     clear_pending_seams();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2405,7 +2344,7 @@ fn location_edge_alone_reaches_preview_refresh() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW};
     // Ordinary drag: the mover's own location edge enters through the
     // dedicated location sink, promotes at the drain boundary, and wakes
-    // the turn with no deadline expiry.
+    // the turn.
     let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-location");
     let wake =
         std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("location wake created"));
@@ -2436,7 +2375,7 @@ fn location_edge_alone_reaches_preview_refresh() {
 
 #[test]
 fn raw_input_drag_wake_alone_reaches_preview_refresh() {
-    // Outline drag: no location edge and no deadline expiry. Demand is
+    // Outline drag: no location edge. Demand is
     // armed through the refresh's own setter for the proved identity;
     // the side thread then claims on motion, and only that claim wakes.
     let (mut state, me, dir, store, areas, gid, _live) = armed_open_gesture("promo-raw-input");
@@ -2463,8 +2402,8 @@ fn raw_input_drag_wake_alone_reaches_preview_refresh() {
 
 #[test]
 fn end_edge_alone_reaches_gesture_finish() {
-    // Release: the drained END wakes the settle with no deadline expiry
-    // (the closed gesture no longer holds sampling open either).
+    // Release: the drained END wakes the settle (the closed gesture no
+    // longer holds sampling open either).
     let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-end");
     {
         let queue_arc = super::observe::hook_queue();
@@ -2482,7 +2421,7 @@ fn end_edge_alone_reaches_gesture_finish() {
         &crate::owner_log::OwnerLog::disabled(),
     );
     assert!(drain.woke, "the END edge wakes the drain");
-    assert!(!super::gesture_sampling_open(&state));
+    assert!(!super::run_loop_wait::gesture_sampling_open(&state));
     let flow = drive_turn(&mut state, &me, &dir, &store, &areas, drain.woke);
     assert!(matches!(flow, TickFlow::Done), "END turn runs the settle");
     assert!(
@@ -2530,9 +2469,7 @@ fn pager_sync_only_staged_turn_does_not_promote_sampling() {
         &crate::owner_log::OwnerLog::disabled(),
     );
     assert!(!drain.woke);
-    // Staged collects select no deadline.
-    let expired = super::run_loop_wait::gesture_deadline_expired(None, wait_wake_timeout());
-    let flow = drive_turn_after_wait(&mut state, &me, &dir, &store, &areas, drain.woke, expired);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, drain.woke);
     assert!(
         matches!(flow, TickFlow::Idle),
         "a pager-sync-only staged turn stays idle"

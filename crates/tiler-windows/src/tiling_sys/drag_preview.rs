@@ -265,7 +265,7 @@ pub(super) fn refresh_drag_preview_with_cursor(
         state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
-    // The 100ms pump already coalesces on the latest pointer; every
+    // Raw Input already coalesces on the latest pointer; every
     // reaching sample re-resolves so fresh size-hint changes update the
     // preview even while the pointer is static.
     state
@@ -297,8 +297,7 @@ pub(super) fn refresh_drag_preview_with_cursor(
     // re-prove and present. Proof paths (no live settings) never
     // arm, matching the tick's explicit disarm there. Downstream core
     // refusals (zero/outside geometry, suspended output) hide the
-    // preview only; demand persists for the next sample exactly as
-    // the 100 ms timer does.
+    // preview only; demand persists for the next sample.
     if state.settings_live.is_some()
         && let Some(gid) = state.gesture_seq.get(&hwnd).copied()
     {

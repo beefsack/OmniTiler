@@ -871,8 +871,8 @@ pub(super) fn run_tile_loop(
                 || visibility_sink.has_pending_edges();
             // Event-driven wait: infinite at healthy idle; otherwise the
             // minimum over the armed deadlines (retries, restore, gaming,
-            // monitor fallback, bounded run, open-gesture sampling,
-            // degraded watch poll). Staged same-thread work skips deadline
+            // monitor fallback, bounded run, degraded watch poll). Staged
+            // same-thread work skips deadline
             // selection entirely with a zero request, as before. Trace
             // reporting never arms the wait: its throttle rides naturally
             // occurring turns only. Extra handles carry the directory
@@ -883,9 +883,6 @@ pub(super) fn run_tile_loop(
             // construction is trace-gated; non-trace runs pay no selection
             // beyond the wait itself.
             let mut wait_diag: Option<OwnerWaitDiag> = None;
-            // Selected deadline cause (`None` for staged collects), kept
-            // for the open-gesture sampling promotion gate after the wait.
-            let mut selected_source: Option<OwnerWaitSource> = None;
             let timeout = if staged {
                 if state.trace {
                     wait_diag = Some(OwnerWaitDiag {
@@ -899,50 +896,23 @@ pub(super) fn run_tile_loop(
                 }
                 0
             } else {
-                let deadlines = OwnerDeadlines {
-                    restore_until: state.restore_wake.as_ref().map(|wake| wake.until),
-                    pending_until: state
-                        .render_bridge
-                        .as_ref()
-                        .and_then(|bridge| bridge.pending.as_ref())
-                        .map(|pending| pending.deadline),
-                    pager_maintenance_at: if state.pager_suppress_last.is_none() {
-                        state
-                            .pager_overlays
-                            .as_ref()
-                            .and_then(|overlays| overlays.maintenance_due_at())
-                    } else {
-                        None
-                    },
-                    pager_retry_at: state.pager_retry_at,
-                    pager_icon_retry_at: state.pager_icon_retry_at,
-                    hint_retry_at: if super::run_loop_wait::hint_collection_blocked(&state) {
-                        None
-                    } else {
-                        super::rows::hint_retry_at(&state).filter(|at| *at > wait_now)
-                    },
-                    hint_observe_backoff_until: if super::run_loop_wait::hint_collection_blocked(
-                        &state,
-                    ) {
-                        None
-                    } else {
-                        hint_observe_backoff_until.filter(|until| *until > wait_now)
-                    },
-                    gaming_due_at: gaming.as_ref().and_then(|m| m.interval_due_at()),
-                    monitor_due_at: if tray.is_none() {
+                let deadlines = owner_deadlines(
+                    &state,
+                    wait_now,
+                    hint_observe_backoff_until,
+                    gaming.as_ref().and_then(|m| m.interval_due_at()),
+                    if tray.is_none() {
                         monitor_last.checked_add(Duration::from_secs(MONITOR_FALLBACK_SECS))
                     } else {
                         None
                     },
-                    run_end: deadline,
-                    gesture_open: gesture_sampling_open(&state),
-                    degraded_poll: ledger_watch.is_none()
+                    deadline,
+                    ledger_watch.is_none()
                         || (state.settings_dir.is_some()
                             && !settings_same_dir
                             && settings_watch.is_none()),
-                };
+                );
                 let sel = owner_deadline_source(wait_now, &deadlines);
-                selected_source = Some(sel.source);
                 if state.trace {
                     wait_diag = Some(OwnerWaitDiag {
                         staged: false,
@@ -1074,11 +1044,6 @@ pub(super) fn run_tile_loop(
             if crate::tray_sys::terminal_stop_requested() {
                 continue;
             }
-            // Only a genuine expiry of the selected gesture deadline may
-            // promote the open-gesture sample in the tick: staged collects
-            // and other wakes reach the preview through their own edges.
-            let gesture_expired =
-                super::run_loop_wait::gesture_deadline_expired(selected_source, wait);
             let wait_elapsed_ms: u64 = wait_t0
                 .map(|t0| t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
                 .unwrap_or(0);
@@ -1326,7 +1291,6 @@ pub(super) fn run_tile_loop(
                 trace_emit,
                 woke,
                 hook_drain_woke,
-                gesture_expired,
                 &log_path,
                 &mut owner_work,
                 &ow_counts,

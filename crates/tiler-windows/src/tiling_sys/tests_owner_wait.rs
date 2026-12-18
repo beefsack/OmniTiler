@@ -46,14 +46,13 @@ fn idle_deadlines() -> OwnerDeadlines {
         gaming_due_at: None,
         monitor_due_at: None,
         run_end: None,
-        gesture_open: false,
         degraded_poll: false,
     }
 }
 
 #[test]
 fn healthy_idle_selects_infinite() {
-    // No armed retry, no restore, unbounded run, no gesture:
+    // No armed retry, no restore, unbounded run:
     // the wait blocks (Win32 INFINITE), replacing the old 100ms poll.
     let now = Instant::now();
     assert_eq!(
@@ -146,9 +145,8 @@ fn deadline_selects_the_minimum_and_caps_degraded_poll() {
     let mut deadlines = idle_deadlines();
     deadlines.restore_until = Some(now + Duration::from_millis(2000));
     deadlines.run_end = Some(now + Duration::from_millis(500));
-    deadlines.gesture_open = true;
     let timeout = owner_deadline_source(now, &deadlines).requested_ms;
-    assert!((90..=100).contains(&timeout), "{timeout}");
+    assert!((400..=500).contains(&timeout), "{timeout}");
     // The pending-finish bound wins over later armed inputs.
     let mut deadlines = idle_deadlines();
     deadlines.pending_until = Some(now + Duration::from_millis(250));
@@ -965,10 +963,10 @@ fn deadline_selection_is_deterministic_across_armed_sets() {
     // Equal instants: `pager_retry` precedes `icon_retry` in order.
     assert_eq!(sel.source, OwnerWaitSource::PagerRetry);
     let sel = mixed(&|d| {
-        d.gesture_open = true;
         d.monitor_due_at = Some(now + Duration::from_secs(2));
     });
-    assert_eq!(sel.source, OwnerWaitSource::Gesture);
+    assert_eq!(sel.source, OwnerWaitSource::Monitor);
+    assert!((1900..=2000).contains(&sel.requested_ms));
     let sel = mixed(&|d| {
         d.monitor_due_at = Some(now + Duration::from_secs(2));
         d.degraded_poll = true;
