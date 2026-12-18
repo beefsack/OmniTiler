@@ -164,6 +164,48 @@ fn owner_dpi_for(areas: &[MonitorArea], frame: &Rect) -> u32 {
         .unwrap_or(0)
 }
 
+fn window_dpi(hwnd: u64) -> u32 {
+    #[cfg(test)]
+    if let Some(scripted) = super::pending_seams::window_dpi_scripted(hwnd) {
+        return scripted;
+    }
+    #[cfg(test)]
+    if !crate::ffi::is_window(hwnd) {
+        return 0;
+    }
+    crate::ffi::dpi_for_window(hwnd)
+}
+
+fn monitor_full(hwnd: u64) -> Option<Rect> {
+    #[cfg(test)]
+    if let Some(scripted) = super::pending_seams::monitor_full_scripted(hwnd) {
+        return scripted;
+    }
+    #[cfg(test)]
+    if !crate::ffi::is_window(hwnd) {
+        return None;
+    }
+    crate::ffi::monitor_full_for_window(hwnd).and_then(rect_from_win)
+}
+
+/// Live-monitor owner DPI for a frameless retained row: nearest-monitor
+/// bounds exact-match a current area. Unproven = `0` (fence fails closed).
+fn live_monitor_owner_dpi(areas: &[MonitorArea], hwnd: u64) -> u32 {
+    let Some(full) = monitor_full(hwnd) else {
+        return 0;
+    };
+    areas
+        .iter()
+        .find(|area| area.full == full)
+        .map(|area| area.dpi)
+        .unwrap_or(0)
+}
+
+fn admitted_tag<'a>(state: &'a TileLoop, key: &crate::native_guards::WindowKey) -> Option<&'a str> {
+    let tag = state.member_tags.get(key)?;
+    (!tag.is_empty()).then_some(tag.as_str())
+}
+
 fn base_sample(
     state: &TileLoop,
     key: &crate::native_guards::WindowKey,
@@ -171,16 +213,22 @@ fn base_sample(
     areas: &[MonitorArea],
     frame: &Rect,
 ) -> Option<HintSample> {
+    base_sample_with_tag(admitted_tag(state, key)?, key, token, areas, frame)
+}
+
+fn base_sample_with_tag(
+    tag: &str,
+    key: &crate::native_guards::WindowKey,
+    token: &str,
+    areas: &[MonitorArea],
+    frame: &Rect,
+) -> Option<HintSample> {
     let _cost_span = super::trace::cost_span(super::trace::CostBucket::LaneBase);
-    let tag = state.member_tags.get(key)?;
-    if tag.is_empty() {
-        return None;
-    }
     Some(HintSample {
         key: key.clone(),
         token: token.to_owned(),
-        tag: tag.clone(),
-        dpi_target: crate::ffi::dpi_for_window(key.hwnd),
+        tag: tag.to_owned(),
+        dpi_target: window_dpi(key.hwnd),
         dpi_owner: owner_dpi_for(areas, frame),
         // WS_VISIBLE masked out of the fingerprint: pure hide/show
         // flips never advance the generation or re-query; the shown
@@ -197,15 +245,10 @@ fn base_sample(
     })
 }
 
-/// Measured frame sample for one hint lane: outer size, visible size,
-/// and frame insets.
-type LaneFrameSample = ((i32, i32), (i32, i32), FrameInsets);
+/// (visible rect, outer size, frame insets); visible size re-derives
+/// from the rect so position and extents never diverge.
+type LaneFrameSample = (Rect, (i32, i32), FrameInsets);
 
-/// Fresh frame sizes plus measured insets for one hidden/retained member
-/// without showing or moving it. Production refuses the sample when the
-/// frame pair is unreadable (never a stale cached inset); offline fake
-/// HWNDs fall back to the stored snapshot extents with zero insets so the
-/// seam lanes stay deterministic.
 fn lane_frame(
     _state: &TileLoop,
     key: &crate::native_guards::WindowKey,
@@ -213,25 +256,44 @@ fn lane_frame(
     _fallback: Option<Rect>,
 ) -> Option<LaneFrameSample> {
     let _cost_span = super::trace::cost_span(super::trace::CostBucket::LaneFrame);
-    if let (Some(outer_raw), Some(visible_raw)) = (
+    #[cfg(test)]
+    let pair = match super::pending_seams::lane_frame_scripted(key.hwnd) {
+        Some(Some(pair)) => Some(pair),
+        Some(None) => None,
+        None => match (
+            crate::ffi::window_rect(key.hwnd),
+            crate::ffi::extended_frame_bounds(key.hwnd),
+        ) {
+            (Some(outer), Some(visible)) => Some((outer, visible)),
+            _ => None,
+        },
+    };
+    #[cfg(not(test))]
+    let pair = match (
         crate::ffi::window_rect(key.hwnd),
         crate::ffi::extended_frame_bounds(key.hwnd),
-    ) && let (Some(outer), Some(visible)) =
-        (rect_from_win(outer_raw), rect_from_win(visible_raw))
+    ) {
+        (Some(outer), Some(visible)) => Some((outer, visible)),
+        _ => None,
+    };
+    if let Some((outer_raw, visible_raw)) = pair
+        && let (Some(outer), Some(visible)) = (rect_from_win(outer_raw), rect_from_win(visible_raw))
         && tiler_core::bounds::valid_carried_rect(visible.x, visible.y, visible.w, visible.h)
     {
         return Some((
+            visible,
             (outer.w, outer.h),
-            (visible.w, visible.h),
             FrameInsets::measure(outer, visible),
         ));
     }
     #[cfg(test)]
-    if !crate::ffi::is_window(key.hwnd) {
+    if super::pending_seams::lane_frame_scripted(key.hwnd).is_none()
+        && !crate::ffi::is_window(key.hwnd)
+    {
         let rect = _fallback
             .or_else(|| _state.member_rects.get(_token).copied())
             .or_else(|| _state.float_rects.get(_token).copied())?;
-        return Some(((rect.w, rect.h), (rect.w, rect.h), FrameInsets::default()));
+        return Some((rect, (rect.w, rect.h), FrameInsets::default()));
     }
     None
 }
@@ -291,25 +353,17 @@ pub(super) fn current_lane_samples(
             .iter()
             .any(|row| row.key == *key && row.token == *bound && row.fullscreen);
         let born = state.born_fullscreen.contains(key);
-        let frame_rect = state
-            .member_rects
-            .get(bound)
-            .copied()
-            .or_else(|| state.float_rects.get(bound).copied())
-            .unwrap_or(Rect {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-            });
-        let Some(mut sample) = base_sample(state, key, bound, areas, &frame_rect) else {
+        let Some(tag) = admitted_tag(state, key) else {
             continue;
         };
-        let Some((outer_size, visible_size, insets)) = lane_frame(state, key, bound, None) else {
+        let Some((visible_rect, outer_size, insets)) = lane_frame(state, key, bound, None) else {
+            continue;
+        };
+        let Some(mut sample) = base_sample_with_tag(tag, key, bound, areas, &visible_rect) else {
             continue;
         };
         sample.outer_size = outer_size;
-        sample.visible_size = visible_size;
+        sample.visible_size = (visible_rect.w, visible_rect.h);
         sample.insets = insets;
         sample.maximized = crate::ffi::is_zoomed(key.hwnd);
         sample.fullscreen = born || retained_fullscreen;
@@ -348,22 +402,19 @@ pub(super) fn current_lane_samples(
         if owned {
             continue;
         }
-        let frame_rect = row.rect.unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
-        });
-        let Some(mut sample) = base_sample(state, key, bound, areas, &frame_rect) else {
+        let Some(tag) = admitted_tag(state, key) else {
             continue;
         };
-        let Some((outer_size, visible_size, insets)) = lane_frame(state, key, bound, row.rect)
+        let Some((visible_rect, outer_size, insets)) = lane_frame(state, key, bound, row.rect)
         else {
+            continue;
+        };
+        let Some(mut sample) = base_sample_with_tag(tag, key, bound, areas, &visible_rect) else {
             continue;
         };
         let first_exit = state.born_first_exit.contains(key);
         sample.outer_size = outer_size;
-        sample.visible_size = visible_size;
+        sample.visible_size = (visible_rect.w, visible_rect.h);
         sample.insets = insets;
         sample.maximized = row.maximized;
         sample.fullscreen = row.fullscreen;
@@ -757,38 +808,29 @@ pub(super) fn refresh_world_hints(
             }
             entry.retry_at = None;
             entry.retry_attempts = 0;
-            // Strict DPI fence on the keep path too (no lane sample
-            // built, so the lane-level fence never runs): a present
-            // retained frame keeps its existing rule (unknown owner
-            // keeps). A missing retained frame falls back to the
-            // stored member, then float, frame, then the window DPI;
-            // no DPI at all from those fails closed (drops the keep).
-            // Never an origin-zero rect: it affines to the origin
-            // output and can keep stale hints across a mixed-DPI move.
+            // Strict fence on the keep path: target (live, target
+            // only) first, then owner via row frame, else live-monitor
+            // exact-match (unknown fails closed). No matching row
+            // reads neither.
             let row_dpi_stale = entry.proven.as_ref().is_some_and(|proven| {
-                let row = retained
+                let Some(row) = retained
                     .iter()
-                    .find(|row| row.key == key && row.token == entry.token);
-                match row {
-                    Some(row) => match row.rect {
-                        Some(frame) => {
-                            let owner_now = owner_dpi_for(areas, &frame);
-                            owner_now != 0 && proven.dpi_owner != owner_now
-                        }
-                        None => match state
-                            .member_rects
-                            .get(&entry.token)
-                            .copied()
-                            .or_else(|| state.float_rects.get(&entry.token).copied())
-                            .map(|frame| owner_dpi_for(areas, &frame))
-                            .filter(|dpi| *dpi != 0)
-                            .unwrap_or_else(|| crate::ffi::dpi_for_window(key.hwnd))
-                        {
-                            0 => true,
-                            dpi => proven.dpi_owner != dpi,
-                        },
+                    .find(|row| row.key == key && row.token == entry.token)
+                else {
+                    return false;
+                };
+                if proven.dpi_target != window_dpi(key.hwnd) {
+                    return true;
+                }
+                match row.rect {
+                    Some(frame) => {
+                        let owner_now = owner_dpi_for(areas, &frame);
+                        owner_now != 0 && proven.dpi_owner != owner_now
+                    }
+                    None => match live_monitor_owner_dpi(areas, key.hwnd) {
+                        0 => true,
+                        dpi => proven.dpi_owner != dpi,
                     },
-                    None => false,
                 }
             });
             if row_dpi_stale {

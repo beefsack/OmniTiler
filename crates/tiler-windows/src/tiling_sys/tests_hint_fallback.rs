@@ -1050,6 +1050,123 @@ fn proven_same_dpi_timeout_never_arms_retry() {
 }
 
 #[test]
+fn hidden_lane_owner_dpi_uses_measured_visible_position() {
+    // Owner DPI comes from the scripted measured pair running the
+    // production `lane_frame` conversion, with the member/float cache
+    // absent (and then stale on DEV1): pre-fix the hidden lane built
+    // its sample from the cache/origin rect (owner 96), so the pair on
+    // DEV2 must now report owner 144 while the target holds 96.
+    clear_pending_seams();
+    super::hints::clear_test_hints();
+    let mut areas = vec![hb_area(96)];
+    areas.push(MonitorArea {
+        device: "DEV2".to_owned(),
+        work: Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        },
+        full: Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        dpi: 144,
+    });
+    let mut state = test_state();
+    let key = hb_key(501_340);
+    hb_bind(&mut state, &key, "w-hid", "tag-hid");
+    let claim = crate::model::WindowIdentity {
+        hwnd: key.hwnd,
+        process: hb_identity(&key),
+        tag: "claim-tag".to_owned(),
+        kind: crate::model::WindowClaimKind::Product,
+        show: crate::model::WindowShowState {
+            minimized: false,
+            maximized: false,
+        },
+        hide_uncertain: false,
+    };
+    state.hidden_claims.insert(
+        key.clone(),
+        HiddenRecord {
+            claim,
+            iconic: false,
+        },
+    );
+    super::pending_seams::inject_window_dpi(key.hwnd, 96);
+    super::pending_seams::inject_live_fullscreen(key.hwnd, Some(false));
+    let win = |r: Rect| windows_sys::Win32::Foundation::RECT {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.w,
+        bottom: r.y + r.h,
+    };
+    let on_dev2 = Rect {
+        x: 2000,
+        y: 100,
+        w: 800,
+        h: 600,
+    };
+    // Cache absent: only the measured pair can place the window.
+    state.member_rects.remove("w-hid");
+    super::pending_seams::inject_lane_frame(key.hwnd, Some((win(on_dev2), win(on_dev2))));
+    let sample = hb_sample(&state, &[], &[], &areas, &key);
+    assert_eq!(
+        (sample.dpi_target, sample.dpi_owner),
+        (96, 144),
+        "DPI-unaware target holds 96 while measured owner moves 96 -> 144"
+    );
+    assert_eq!(sample.visible_size, (800, 600));
+    // Stale DEV1 cache must not override the measured DEV2 position.
+    state
+        .member_rects
+        .insert("w-hid".to_owned(), hb_rect(800, 600));
+    let sample = hb_sample(&state, &[], &[], &areas, &key);
+    assert_eq!(
+        (sample.dpi_target, sample.dpi_owner),
+        (96, 144),
+        "stale origin cache never supplies owner DPI"
+    );
+    // Retained lane, same path: row.rect None + cache absent.
+    let retained_key = hb_key(501_341);
+    hb_bind(&mut state, &retained_key, "w-ret", "tag-ret");
+    state.member_rects.remove("w-ret");
+    super::pending_seams::inject_window_dpi(retained_key.hwnd, 96);
+    let on_dev1 = Rect {
+        x: 100,
+        y: 100,
+        w: 800,
+        h: 600,
+    };
+    super::pending_seams::inject_lane_frame(retained_key.hwnd, Some((win(on_dev1), win(on_dev1))));
+    let retained = vec![RetainedRow {
+        key: retained_key.clone(),
+        token: "w-ret".to_owned(),
+        rect: None,
+        maximized: true,
+        fullscreen: false,
+        facts: None,
+    }];
+    let sample = hb_sample(&state, &[], &retained, &areas, &retained_key);
+    assert_eq!(
+        (sample.dpi_target, sample.dpi_owner),
+        (96, 96),
+        "retained lane owner follows the measured pair (DEV1)"
+    );
+    super::pending_seams::inject_lane_frame(retained_key.hwnd, Some((win(on_dev2), win(on_dev2))));
+    let sample = hb_sample(&state, &[], &retained, &areas, &retained_key);
+    assert_eq!(
+        (sample.dpi_target, sample.dpi_owner),
+        (96, 144),
+        "retained lane owner follows the measured pair (DEV2)"
+    );
+    clear_pending_seams();
+}
+
+#[test]
 fn dpi_invalidation_arms_retry_then_recovers() {
     clear_pending_seams();
     super::hints::clear_test_hints();
@@ -1076,11 +1193,7 @@ fn dpi_invalidation_arms_retry_then_recovers() {
     let t0 = std::time::Instant::now();
     super::hints::inject_hint_now(Some(t0));
     settle_until(&mut state, &observed, &[], &areas120, |state| {
-        calls(501_270) >= 2
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        calls(501_270) >= 2 && hint_retry_at(state).is_some()
     });
     assert!(
         !state.hint_logged.contains_key("w20"),
@@ -1576,9 +1689,11 @@ fn hb_dispatch_toggle_fullscreen(
 #[test]
 fn missing_retained_frame_fallback_fences_mixed_dpi() {
     // Mixed DPI (DEV1 96, DEV2 144 at x>=1920). An emptied tag makes
-    // `base_sample` refuse the retained lane (test-only `lane_frame`
-    // would otherwise supply cache frames and build a lane), so the
-    // tick takes the missing-lane path the fence guards.
+    // `base_sample` refuse the retained lane (cheap admission first,
+    // then `lane_frame`), so the tick takes the missing-lane path the
+    // fence guards. With `row.rect` None the fence owner is only the
+    // live monitor exact-match: stale member/float cache never proves
+    // owner, and window (target) DPI never substitutes for owner.
     clear_pending_seams();
     super::hints::clear_test_hints();
     let mut areas = vec![hb_area(96)];
@@ -1598,18 +1713,33 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
         },
         dpi: 144,
     });
-    // (frame source, proven owner DPI, frame still published?)
+    let dev1_full = areas[0].full;
+    let dev2_full = areas[1].full;
     let on_dev2 = Rect {
         x: 2000,
         y: 100,
         w: 800,
         h: 600,
     };
-    for (i, (use_member, use_float, proven_dpi, kept)) in [
-        (true, false, 96, false),  // member frame on 144: stale
-        (true, false, 144, true),  // member frame on 144: same-DPI keep
-        (false, true, 96, false),  // float frame on 144: stale
-        (false, false, 96, false), // no frame, synthetic window DPI 0: fail closed
+    // (proven owner, proven target, live monitor full, target now, kept?)
+    for (i, (proven_owner, proven_target, live_full, target_now, kept)) in [
+        (96, 96, Some(dev2_full), 96, false), // live owner 144 vs proven 96: stale
+        (144, 96, Some(dev2_full), 96, true), // live owner 144 == proven, target held: keep
+        (96, 96, Some(dev1_full), 96, true),  // live owner 96 == proven: keep
+        (96, 96, Some(dev1_full), 144, false), // target 96->144: stale (target only)
+        (96, 96, None, 96, false),            // unknown live owner: fail closed
+        (
+            96,
+            96,
+            Some(Rect {
+                x: 5000,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            }),
+            96,
+            false,
+        ), // no exact area: fail closed
     ]
     .into_iter()
     .enumerate()
@@ -1618,14 +1748,8 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
         let key = hb_key(501_330 + i as u64);
         let token = format!("w{i}");
         hb_bind(&mut state, &key, &token, &format!("tag-{i}"));
-        if use_member {
-            state.member_rects.insert(token.clone(), on_dev2);
-        } else {
-            state.member_rects.remove(&token);
-        }
-        if use_float {
-            state.float_rects.insert(token.clone(), on_dev2);
-        }
+        // Stale cache on DEV2 in every case: must never prove owner.
+        state.member_rects.insert(token.clone(), on_dev2);
         let mut sample = hb_sample(
             &state,
             &[hb_observed(&key, &token, 800, 600)],
@@ -1633,12 +1757,15 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
             &[],
             &key,
         );
-        sample.dpi_owner = proven_dpi;
+        sample.dpi_owner = proven_owner;
+        sample.dpi_target = proven_target;
         let entry = ensure_hint_entry(&mut state, &sample);
         entry.proven = Some(sample);
         entry.proven_hints = Some(hb_hints());
         state.hint_logged.insert(token.clone(), hb_hints());
         state.member_tags.insert(key.clone(), String::new());
+        super::pending_seams::inject_window_dpi(key.hwnd, target_now);
+        super::pending_seams::inject_monitor_full(key.hwnd, live_full);
         refresh_world_hints(
             &mut state,
             &[],
@@ -1655,7 +1782,7 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
         assert_eq!(
             state.hint_logged.contains_key(&token),
             kept,
-            "case {i} (member={use_member}, float={use_float}, proven={proven_dpi})"
+            "case {i} (proven_owner={proven_owner}, proven_target={proven_target}, target_now={target_now})"
         );
         assert_eq!(
             state
@@ -1665,6 +1792,7 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
             !kept,
             "proven cleared iff not kept (case {i})"
         );
+        clear_pending_seams();
     }
     clear_pending_seams();
 }

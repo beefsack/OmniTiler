@@ -84,6 +84,34 @@ thread_local! {
     static INJECTED_FULLSCREEN: std::cell::RefCell<std::collections::HashMap<u64, Option<bool>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static INJECTED_FULLSCREEN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Scripted target-DPI reads by HWND (test-only, offline): stands in
+    /// for `GetDpiForWindow`. Once active, unscripted HWNDs read `0`
+    /// (native-free unknown) instead of falling through to native. Cleared
+    /// by [`clear_pending_seams`].
+    #[allow(clippy::missing_const_for_thread_local)]
+    static INJECTED_DPI: std::cell::RefCell<std::collections::HashMap<u64, u32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static INJECTED_DPI_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Scripted nearest-monitor full bounds by HWND (test-only, offline):
+    /// stands in for `monitor_full_for_window`. Once active, unscripted
+    /// HWNDs read `None` (native-free unknown) instead of falling through
+    /// to native. Cleared by [`clear_pending_seams`].
+    #[allow(clippy::missing_const_for_thread_local)]
+    static INJECTED_MONITOR_FULL: std::cell::RefCell<std::collections::HashMap<u64, Option<Rect>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static INJECTED_MONITOR_FULL_ACTIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Scripted `lane_frame` outer/visible pair reads by HWND (test-only,
+    /// offline): stands in for `window_rect` + `extended_frame_bounds`.
+    /// Once active, unscripted HWNDs read `None` (native-free refuse) so
+    /// fixtures never fall through to the stored-rect fallback. Cleared
+    /// by [`clear_pending_seams`].
+    #[allow(clippy::missing_const_for_thread_local)]
+    static INJECTED_LANE_FRAME: std::cell::RefCell<
+        std::collections::HashMap<u64, Option<(RECT, RECT)>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static INJECTED_LANE_FRAME_ACTIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Script one live-fullscreen verdict for the hint gate (test-only).
@@ -106,6 +134,74 @@ pub(super) fn live_fullscreen_scripted(hwnd: u64) -> Option<Option<bool>> {
     if INJECTED_FULLSCREEN_ACTIVE.with(|active| active.get()) {
         return Some(
             INJECTED_FULLSCREEN.with(|map| map.borrow().get(&hwnd).copied().unwrap_or(None)),
+        );
+    }
+    None
+}
+
+/// Script one target-DPI read for the hint fences (test-only). Activates
+/// the seam: unscripted HWNDs then read `0` without a native call.
+#[cfg(test)]
+pub(super) fn inject_window_dpi(hwnd: u64, dpi: u32) {
+    INJECTED_DPI.with(|map| {
+        map.borrow_mut().insert(hwnd, dpi);
+    });
+    INJECTED_DPI_ACTIVE.with(|active| active.set(true));
+}
+
+/// Scripted target DPI for `hwnd` when the seam is active (test-only):
+/// outer `None` means no script stands in; unscripted reads `0` without
+/// a native call so fixtures stay native-free.
+#[cfg(test)]
+pub(super) fn window_dpi_scripted(hwnd: u64) -> Option<u32> {
+    if INJECTED_DPI_ACTIVE.with(|active| active.get()) {
+        return Some(INJECTED_DPI.with(|map| map.borrow().get(&hwnd).copied().unwrap_or(0)));
+    }
+    None
+}
+
+/// Script one nearest-monitor full-bounds read (test-only). Activates the
+/// seam: unscripted HWNDs then read `None` without a native call.
+#[cfg(test)]
+pub(super) fn inject_monitor_full(hwnd: u64, full: Option<Rect>) {
+    INJECTED_MONITOR_FULL.with(|map| {
+        map.borrow_mut().insert(hwnd, full);
+    });
+    INJECTED_MONITOR_FULL_ACTIVE.with(|active| active.set(true));
+}
+
+/// Scripted monitor-full bounds when the seam is active (test-only):
+/// outer `None` means no script stands in; unscripted reads `None`
+/// without a native call so fixtures stay native-free.
+#[cfg(test)]
+pub(super) fn monitor_full_scripted(hwnd: u64) -> Option<Option<Rect>> {
+    if INJECTED_MONITOR_FULL_ACTIVE.with(|active| active.get()) {
+        return Some(
+            INJECTED_MONITOR_FULL.with(|map| map.borrow().get(&hwnd).copied().unwrap_or(None)),
+        );
+    }
+    None
+}
+
+/// Script one measured frame pair for `lane_frame` (test-only). The pair
+/// is the raw `(outer, visible)` RECTs, so the production conversion
+/// path runs. Activates the seam: unscripted HWNDs then refuse.
+#[cfg(test)]
+pub(super) fn inject_lane_frame(hwnd: u64, pair: Option<(RECT, RECT)>) {
+    INJECTED_LANE_FRAME.with(|map| {
+        map.borrow_mut().insert(hwnd, pair);
+    });
+    INJECTED_LANE_FRAME_ACTIVE.with(|active| active.set(true));
+}
+
+/// Scripted frame pair when the seam is active (test-only): outer `None`
+/// means no script stands in; unscripted reads `None` without a native
+/// call so fixtures stay native-free and skip the stored-rect fallback.
+#[cfg(test)]
+pub(super) fn lane_frame_scripted(hwnd: u64) -> Option<Option<(RECT, RECT)>> {
+    if INJECTED_LANE_FRAME_ACTIVE.with(|active| active.get()) {
+        return Some(
+            INJECTED_LANE_FRAME.with(|map| map.borrow().get(&hwnd).copied().unwrap_or(None)),
         );
     }
     None
@@ -252,6 +348,18 @@ pub(super) fn clear_pending_seams() {
         map.borrow_mut().clear();
     });
     INJECTED_FULLSCREEN_ACTIVE.with(|active| active.set(false));
+    INJECTED_DPI.with(|map| {
+        map.borrow_mut().clear();
+    });
+    INJECTED_DPI_ACTIVE.with(|active| active.set(false));
+    INJECTED_MONITOR_FULL.with(|map| {
+        map.borrow_mut().clear();
+    });
+    INJECTED_MONITOR_FULL_ACTIVE.with(|active| active.set(false));
+    INJECTED_LANE_FRAME.with(|map| {
+        map.borrow_mut().clear();
+    });
+    INJECTED_LANE_FRAME_ACTIVE.with(|active| active.set(false));
     clear_test_hints();
 }
 
