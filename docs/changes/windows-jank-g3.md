@@ -88,9 +88,8 @@ the physical 0.1 battery.
 
 ### Live leg: measure switch and reflow owner stalls
 
-Allow about 25 minutes including preflight and cleanup. This can share the
-[matched drag recheck](windows-staged-drag-wakes.md) session but is an
-independent leg. Follow the [fixture-first Windows procedure](../live-windows-testing.md#fixture-first-live-tests),
+Allow about 25 minutes including preflight and cleanup. Follow the
+[fixture-first Windows procedure](../live-windows-testing.md#fixture-first-live-tests),
 including the restore preflight, fresh workspace occupancy and exact PID/HWND
 joins. Use one output, FFC and pointer warp off, and only windowed tiles.
 Start the fixture as in the [PowerShell example](../../crates/tiler-live-fixture/README.md#windows-powershell-start)

@@ -409,8 +409,8 @@ pager-sync-only rows out of 831 in 2.015 s. No gesture deadline expired.
 Intake sync presented the last reply; preview refresh accepted a fresh
 observation before deciding whether to post a rectangle, leaving pager sync
 pending again. This also occurred after a refused preview, with no rectangle
-post. The [matched live recheck](changes/windows-staged-drag-wakes.md) separates
-pager staging from gesture sampling without removing the deadline.
+post. The [matched recheck](#matched-staged-drag-wake-recheck-2026-12-19)
+isolates the sampling gate without removing the deadline.
 
 Graceful stop and independent restore left neither owned process running or
 a button held. Settings bytes, Mouse Snap, taskbar state and the native
@@ -447,12 +447,44 @@ old promotion. No location or input-wait rows occurred in these windows.
 
 This shows that the fix removed the sustained pager-sync feedback after a
 refusal; timer-driven sampling and associated pager sync remained. These
-are not process-wide wake counts. The [matched recheck plan](changes/windows-staged-drag-wakes.md)
-remains open for two independently visible targets and a committed drop.
+are not process-wide wake counts. No two-target hold or committed drop
+qualified; see the [follow-up](#matched-staged-drag-wake-recheck-2026-12-19).
 Independent restoration and hook-release checks passed. Final readbacks
 showed matching settings bytes, Mouse Snap, taskbar state and native
 show-contents setting, no held mouse button, no owned process and no ledger
 or pending control request.
+
+### Matched staged drag wake recheck (2026-12-19)
+
+Inconclusive. Two release trace builds from `e977acef` used the same fixture
+and attribution code and retained the armed 100 ms deadline. Only the old
+build restored open-gesture promotion. The fixture-only preflight staged
+FFC and cursor warp off. Neither attempt reached caption input.
+
+The harness first read the trace's `{x,y,w,h}` frame object as a positional
+array. The retry fixed that decoder and added a native occupancy check
+because the scoped trace excludes pre-existing non-fixture windows. That
+check stopped at a mismatched Win32 rectangle type name, before fixture
+placement. The corrected type binding passed an offline check; the live
+occupancy sweep was not rerun. There were no matched holds, preview
+visibility or paint data, outline frame readbacks, or committed swaps.
+These are harness failures, not evidence of a rejected product drop.
+
+The exact cursor point from the earlier refused runs is unverified. The
+local resolver rejects the sibling's centre as an unsupported stack drop.
+The prepared route uses an orthogonal edge inside the sibling for the
+first preview and the sibling's far edge along the existing split for the
+second preview and swap. Prove the live occupancy and fixture placement
+first, then verify the guarded edge targets and centre refusal control.
+Complete all four legs of the [matched procedure](https://github.com/beefsack/OmniTiler/blob/e977acef0dafd503291b62170bebefffc22e987d/docs/changes/windows-staged-drag-wakes.md).
+Compare equal two-second pre-END holds; record native visibility separately
+from paint joins and shared notify wake rows separately from Raw Input
+claims, which the per-wake trace does not identify.
+
+Both preflights stopped and restored cleanly. Final readbacks found no owner,
+fixture windows, held button, ledger or pending control request; settings
+bytes, Mouse Snap, show-contents and taskbar settings matched their preimages.
+This recheck does not qualify timer removal or physical clamp coverage.
 
 ### Fixture settlement stalls (2026-12-18)
 
