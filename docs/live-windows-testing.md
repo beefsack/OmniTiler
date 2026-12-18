@@ -456,35 +456,53 @@ or pending control request.
 
 ### Matched staged drag wake recheck (2026-12-19)
 
-Inconclusive. Two release trace builds from `e977acef` used the same fixture
-and attribution code and retained the armed 100 ms deadline. Only the old
-build restored open-gesture promotion. The fixture-only preflight staged
-FFC and cursor warp off. Neither attempt reached caption input.
+Inconclusive as a matched comparison. Two release trace builds from `e977acef`
+used the same fixture and attribution code and retained the armed 100 ms
+deadline. Only the old build restored open-gesture promotion. The scoped
+owner managed only fixtures, with FFC and cursor warp off.
 
-The harness first read the trace's `{x,y,w,h}` frame object as a positional
-array. The retry fixed that decoder and added a native occupancy check
-because the scoped trace excludes pre-existing non-fixture windows. That
-check stopped at a mismatched Win32 rectangle type name, before fixture
-placement. The corrected type binding passed an offline check; the live
-occupancy sweep was not rerun. There were no matched holds, preview
-visibility or paint data, outline frame readbacks, or committed swaps.
-These are harness failures, not evidence of a rejected product drop.
+Initial preflights stopped before input on trace rectangle decoding and a
+Win32 rectangle type binding. A follow-up moved the pair to the empty
+workspace, but pruning the vacated source renumbered the destination below
+the harness's ordinal guard. A fixture sentinel kept the occupied source
+in the ring, and native occupancy and pair placement then passed. The
+pointer-only proof first parked on a one-pixel absolute-move mismatch.
+With PMv2 coordinates and an interior-bin absolute mapping, the reviewed
+driver proved exact cursor, owned foreground and caption hit over two
+seconds on mixed-scale outputs, without a button or keyboard event.
 
-The exact cursor point from the earlier refused runs is unverified. The
-local resolver rejects the sibling's centre as an unsupported stack drop.
-The prepared route uses an orthogonal edge inside the sibling for the
-first preview and the sibling's far edge along the existing split for the
-second preview and swap. Prove the live occupancy and fixture placement
-first, then verify the guarded edge targets and centre refusal control.
-Complete all four legs of the [matched procedure](https://github.com/beefsack/OmniTiler/blob/e977acef0dafd503291b62170bebefffc22e987d/docs/changes/windows-staged-drag-wakes.md).
-Compare equal two-second pre-END holds; record native visibility separately
-from paint joins and shared notify wake rows separately from Raw Input
-claims, which the per-wake trace does not identify.
+In the fixed-build ordinary diagnosis, an orthogonal edge inside the
+sibling and its far edge along the existing split each produced a distinct,
+independently visible pre-END preview. The sibling centre had no visible
+preview. END committed and independent native frame readbacks proved the
+tile swap. The exact cursor point in the earlier refused runs remains
+unverified; the centre result establishes a refusal mechanism, not the
+historical aim point.
 
-Both preflights stopped and restored cleanly. Final readbacks found no owner,
-fixture windows, held button, ledger or pending control request; settings
-bytes, Mouse Snap, show-contents and taskbar settings matched their preimages.
-This recheck does not qualify timer removal or physical clamp coverage.
+The two-second second-target hold yielded 76 owner wake-attribution rows
+(38/s), including 37 pager-sync rows (19 ACK, 18 timeout), 18 genuine
+gesture timeouts and one pager timeout. It had no effective location
+rows and three shared notify returns, which do not identify Raw Input
+claims. The trace recorded preview posts and paint acknowledgements;
+the native visibility check did not depend on them. This is one ordinary
+diagnosis, not a matched rate comparison.
+
+The trace reported a proved hide at finish. The independent post-END
+clear check returned unknown (`visible=-1`), not a visible carrier count,
+so the gate stopped before the first matched leg. Offline, a valid hidden
+or empty inspection response reproduced the count failure: the harness
+enumerated an empty result and then read `.Count` from no object. The
+live exception was discarded, so it cannot be confirmed from the trace.
+Before repeating, count empty results as zero, preserve inspection errors,
+and require a successful post-END native zero-visibility readback. Then
+run the four legs of the [matched procedure](https://github.com/beefsack/OmniTiler/blob/e977acef0dafd503291b62170bebefffc22e987d/docs/changes/windows-staged-drag-wakes.md),
+using equal two-second pre-END holds and reporting paint joins separately
+from native visibility.
+
+Cleanup verified no owner, fixture windows, held button, ledger or pending
+control request; settings bytes, Mouse Snap, show-contents and taskbar state
+matched their preimages. Neither outline mode nor the old build was run in
+the comparison. Timer removal and physical clamp coverage remain unqualified.
 
 ### Fixture settlement stalls (2026-12-18)
 
