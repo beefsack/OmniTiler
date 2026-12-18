@@ -25,21 +25,6 @@ function Mock-Throws([string]$Name, [scriptblock]$Sb, [string]$Want) {
 }
 
 # ---- live-API shadows (no user32, no processes, no external tools) ----
-# Fake clock: Start-Sleep advances MockNow, so polling-loop deadlines are
-# deterministic and the batched wait can prove it opened one shared 5s
-# window instead of one window per PID.
-$script:MockNow = (Get-Date)
-$script:MockSleepCalls = 0
-function Get-Date {
-  param([string]$Format)
-  if ($Format) { return $script:MockNow.ToString($Format) }
-  return $script:MockNow
-}
-function Start-Sleep {
-  param([int]$Seconds = 0, [int]$Milliseconds = 0)
-  $script:MockSleepCalls++
-  $script:MockNow = $script:MockNow.AddSeconds($Seconds).AddMilliseconds($Milliseconds)
-}
 $script:MockProcs = @{}
 $script:MockGoneIds = @()
 $script:MockProcObjs = @{}
@@ -448,10 +433,10 @@ $liveBack = Get-LiveBytesSha ([IO.File]::ReadAllBytes($liveSettings))
 if ($liveBack -eq $g.sha) { Mock-Ok "leg-restores-settings-bytes" }
 else { Mock-Bad "leg-restores-settings-bytes" "live differs from orig" }
 
-# Real caller: batched-close per-helper anomalies reach the leg park.
-# Helpers: 111 exits, 4245 absent at OS lookup, 4243 foreign (refusal).
-# The leg must park with ALL THREE helper-close phases, and the absent and
-# foreign helpers must never consume a close or a wait slot.
+# Real caller: only the absent (4245) and foreign (4243) helpers are
+# anomalies; 111/4242 exits normally. The leg must park on those two
+# anomalies, and neither may consume a close or a wait slot: exactly one
+# close is issued and the one batched wait sees only the exited helper.
 $script:MockNative["close:111"] = @{ Out = '{"closed": true}';
   Then = { $script:MockGoneIds += @(4242) } }
 $script:MockNative["stop"] = @{ Out = '{"owner_exited": true}' }
@@ -463,6 +448,9 @@ $mixedHelpers = @(
   @{ index = 2; hwnd = [uint64]333; pid = 4245; creation = $MockCreation; tag = "tagC" }
   @{ index = 3; hwnd = [uint64]111; pid = 4243; creation = $MockCreation; tag = "tagA" }
 )
+$closeBeforeMixed = $script:MockCloseCalls
+$script:MockWaitCalls = 0
+$script:MockWaitSeen = @()
 try {
   Restore-LiveLegSafety $legStepsM $mixedHelpers $MockExe $liveSettings $g $true "owner.exe" $fakeRoot
   Mock-Bad "leg-batched-helper-anomalies-park" "expected park throw"
@@ -472,6 +460,13 @@ try {
     Mock-Ok "leg-batched-helper-anomalies-park"
   } else { Mock-Bad "leg-batched-helper-anomalies-park" "$msg" }
 }
+$mixedCloses = $script:MockCloseCalls - $closeBeforeMixed
+if ($mixedCloses -eq 1) { Mock-Ok "legmixed-one-close-only-exited-helper" }
+else { Mock-Bad "legmixed-one-close-only-exited-helper" "close delta=$mixedCloses" }
+$mixedSeen = @($script:MockWaitSeen | ForEach-Object { $_.MockPid })
+if ($script:MockWaitCalls -eq 1 -and $mixedSeen.Count -eq 1 -and $mixedSeen[0] -eq 4242) {
+  Mock-Ok "legmixed-one-wait-only-exited-helper"
+} else { Mock-Bad "legmixed-one-wait-only-exited-helper" "wait calls=$($script:MockWaitCalls) seen=$($mixedSeen -join ',')" }
 $legTextM = Get-Content -LiteralPath $legStepsM -Raw
 $closeAnom = ([regex]::Matches($legTextM, "helper-close-anomaly")).Count
 $hasAbsent = ($legTextM -match "absent-unexpected")
