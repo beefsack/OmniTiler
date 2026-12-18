@@ -236,6 +236,7 @@ do not broaden cleanup or repeatedly restart the experiment.
   owner ticks; an idle queued request is not proof of dispatch. Do not use a
   post-migration numbered select as a supposedly harmless wake: indices refer
   to the changed ring and can switch views.
+- For timing measurements, use the optimised payload via `mise exec -- pwsh -NoProfile -File scripts/windows-dev.ps1 -Action dev -Mode trace -Release -TileArgs '--scope-exe tiler-live-fixture.exe'` (omit `-Mode trace` for trace-off measurements); the default build remains debug.
 - Trace runs write run logs and provenance sidecars to
   `%LOCALAPPDATA%\omnitiler\session-1\`. Input queue age, owner work and
   render/drag-preview activity are summarized at most once per second, with

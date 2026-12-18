@@ -2,7 +2,8 @@ param(
   [ValidateSet("lifecycle-smoke", "dev", "stop", "tile", "settings")]
   [string]$Action = "dev",
   [string]$Mode = "",
-  [string]$TileArgs = ""
+  [string]$TileArgs = "",
+  [switch]$Release
 )
 $ErrorActionPreference = "Stop"
 $Repo = Split-Path -Parent $PSScriptRoot
@@ -276,6 +277,9 @@ function Stream-OwnerLog([string]$LogPath, [int]$OwnerPid, [string]$OwnerCreatio
 # Dot-source guard: reusable helpers above stay available when sourced;
 # direct -File execution continues to the action blocks below.
 if ("$($MyInvocation.InvocationName)" -eq ".") { return }
+if ($Release -and $Action -notin @("dev", "tile", "lifecycle-smoke")) {
+  Fail "refuse: -Release selects the staged build for dev, tile or lifecycle-smoke"
+}
 if ($Action -eq "settings") {
   if (-not (Test-Path $Target)) { Fail "missing target/ parent" }
   if (-not (Test-Path $Scripts)) { Fail "missing scripts/ parent" }
@@ -297,17 +301,20 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
   if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "tile") {
     if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev") { Assert-DevMode $Mode }
     $trace = ($Mode -eq "trace")
-    & cargo build --locked -p tiler-windows --features windows-product
+    $buildProfile = if ($Release) { "release" } else { "debug" }
+    $cargoArgs = @("build", "--locked", "-p", "tiler-windows", "--features", "windows-product")
+    if ($Release) { $cargoArgs += "--release" }
+    & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
-    $debugExe = Join-Path $Target "debug\$OwnerName"
-    if (-not (Test-Path -LiteralPath $debugExe -PathType Leaf)) { Fail "refuse: missing exe: $debugExe" }
+    $buildExe = Join-Path $Target "$buildProfile\$OwnerName"
+    if (-not (Test-Path -LiteralPath $buildExe -PathType Leaf)) { Fail "refuse: missing exe: $buildExe" }
     $DevSessionDir = ""
     if ($Action -eq "dev") {
       # Foreground dev runs from a fresh GUID child dir: the unique exe path
       # attributes the launch via the existing caller_owns exe equality.
       # Refuse any existing owner (fail-closed); only dev has these refusal
       # semantics, tile/lifecycle-smoke keep the fixed-payload auto-stop below.
-      $null = Assert-NoExistingOwner $debugExe $Action
+      $null = Assert-NoExistingOwner $buildExe $Action
       $DevSessionDir = Join-Path $DevDir ([guid]::NewGuid().ToString("N"))
       New-Item -ItemType Directory -Force -Path $DevSessionDir | Out-Null
       $payload = Join-Path $DevSessionDir $OwnerName
@@ -318,7 +325,7 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
       if (Test-Path $payload) { $null = Stop-PayloadOwner $payload }
       New-Item -ItemType Directory -Force -Path $DevDir | Out-Null
     }
-    Copy-Item (Join-Path $Target "debug\$OwnerName") $payload -Force
+    Copy-Item -LiteralPath $buildExe $payload -Force
     # Launch provenance: source + artifact identity bound immediately after
     # build, before the owner starts. The launch commit is the build source,
     # never a claim about an embedded binary identity.
@@ -381,6 +388,7 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
           commit        = $provCommit
           dirty         = $provDirty
           dirty_detail  = $provDirtyRaw
+          build_profile = $buildProfile
           owner_sha256  = $provOwnerHash
           argv          = $runArgs
           payload_path  = $payload
@@ -424,6 +432,7 @@ if ($Action -eq "lifecycle-smoke" -or $Action -eq "dev" -or $Action -eq "stop" -
       commit        = $provCommit
       dirty         = $provDirty
       dirty_detail  = $provDirtyRaw
+      build_profile = $buildProfile
       owner_sha256  = $provOwnerHash
       argv          = $runArgs
       payload_path  = $payload
