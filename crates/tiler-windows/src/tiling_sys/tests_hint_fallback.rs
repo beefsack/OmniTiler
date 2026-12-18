@@ -1721,16 +1721,18 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
         w: 800,
         h: 600,
     };
-    // (proven owner, proven target, live monitor full, target now, kept?)
-    for (i, (proven_owner, proven_target, live_full, target_now, kept)) in [
-        (96, 96, Some(dev2_full), 96, false), // live owner 144 vs proven 96: stale
-        (144, 96, Some(dev2_full), 96, true), // live owner 144 == proven, target held: keep
-        (96, 96, Some(dev1_full), 96, true),  // live owner 96 == proven: keep
-        (96, 96, Some(dev1_full), 144, false), // target 96->144: stale (target only)
-        (96, 96, None, 96, false),            // unknown live owner: fail closed
+    // (proven owner, proven target, row frame, live monitor full, target now, kept?)
+    for (i, (proven_owner, proven_target, frame, live_full, target_now, kept)) in [
+        (96, 96, None, Some(dev2_full), 96, false), // live owner 144 vs proven 96: stale
+        (144, 96, None, Some(dev2_full), 96, true), // live owner 144 == proven, target held: keep
+        (96, 96, None, Some(dev1_full), 96, true),  // live owner 96 == proven: keep
+        (96, 96, None, Some(dev1_full), 144, false), // target 96->144: stale (target only)
+        (144, 96, Some(on_dev2), None, 144, false), // present frame proves owner, target changed
+        (96, 96, None, None, 96, false),            // unknown live owner: fail closed
         (
             96,
             96,
+            None,
             Some(Rect {
                 x: 5000,
                 y: 0,
@@ -1772,7 +1774,7 @@ fn missing_retained_frame_fallback_fences_mixed_dpi() {
             &[RetainedRow {
                 key: key.clone(),
                 token: token.clone(),
-                rect: None,
+                rect: frame,
                 maximized: false,
                 fullscreen: true,
                 facts: None,

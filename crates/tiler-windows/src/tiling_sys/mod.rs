@@ -1170,6 +1170,13 @@ mod limited_fullscreen_tests;
 #[path = "tests_pending_drop.rs"]
 mod pending_drop_tests;
 
+/// Drag-demand regressions (offline, native-free): production START
+/// drain plus refresh arming and retirement of drag demand, over the
+/// pending-drop fixture. See the module doc.
+#[cfg(test)]
+#[path = "tests_drag_demand.rs"]
+mod drag_demand_tests;
+
 /// Windows latest-only workspace-selection scheduling (offline, native-free):
 /// pure select bursts order every command through the core once while only
 /// the latest reply plans/applies natively. See the module doc for the
