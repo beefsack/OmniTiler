@@ -1572,3 +1572,99 @@ fn hb_dispatch_toggle_fullscreen(
         other => panic!("toggle delivery failed: {other:?}"),
     }
 }
+
+#[test]
+fn missing_retained_frame_fallback_fences_mixed_dpi() {
+    // Mixed DPI (DEV1 96, DEV2 144 at x>=1920). An emptied tag makes
+    // `base_sample` refuse the retained lane (test-only `lane_frame`
+    // would otherwise supply cache frames and build a lane), so the
+    // tick takes the missing-lane path the fence guards.
+    clear_pending_seams();
+    super::hints::clear_test_hints();
+    let mut areas = vec![hb_area(96)];
+    areas.push(MonitorArea {
+        device: "DEV2".to_owned(),
+        work: Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        },
+        full: Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        dpi: 144,
+    });
+    // (frame source, proven owner DPI, frame still published?)
+    let on_dev2 = Rect {
+        x: 2000,
+        y: 100,
+        w: 800,
+        h: 600,
+    };
+    for (i, (use_member, use_float, proven_dpi, kept)) in [
+        (true, false, 96, false),  // member frame on 144: stale
+        (true, false, 144, true),  // member frame on 144: same-DPI keep
+        (false, true, 96, false),  // float frame on 144: stale
+        (false, false, 96, false), // no frame, synthetic window DPI 0: fail closed
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut state = test_state();
+        let key = hb_key(501_330 + i as u64);
+        let token = format!("w{i}");
+        hb_bind(&mut state, &key, &token, &format!("tag-{i}"));
+        if use_member {
+            state.member_rects.insert(token.clone(), on_dev2);
+        } else {
+            state.member_rects.remove(&token);
+        }
+        if use_float {
+            state.float_rects.insert(token.clone(), on_dev2);
+        }
+        let mut sample = hb_sample(
+            &state,
+            &[hb_observed(&key, &token, 800, 600)],
+            &[],
+            &[],
+            &key,
+        );
+        sample.dpi_owner = proven_dpi;
+        let entry = ensure_hint_entry(&mut state, &sample);
+        entry.proven = Some(sample);
+        entry.proven_hints = Some(hb_hints());
+        state.hint_logged.insert(token.clone(), hb_hints());
+        state.member_tags.insert(key.clone(), String::new());
+        refresh_world_hints(
+            &mut state,
+            &[],
+            &[RetainedRow {
+                key: key.clone(),
+                token: token.clone(),
+                rect: None,
+                maximized: false,
+                fullscreen: true,
+                facts: None,
+            }],
+            &areas,
+        );
+        assert_eq!(
+            state.hint_logged.contains_key(&token),
+            kept,
+            "case {i} (member={use_member}, float={use_float}, proven={proven_dpi})"
+        );
+        assert_eq!(
+            state
+                .hint_entries
+                .get(&key)
+                .is_none_or(|entry| entry.proven.is_none()),
+            !kept,
+            "proven cleared iff not kept (case {i})"
+        );
+    }
+    clear_pending_seams();
+}

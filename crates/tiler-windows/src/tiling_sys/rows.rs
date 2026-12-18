@@ -757,25 +757,37 @@ pub(super) fn refresh_world_hints(
             }
             entry.retry_at = None;
             entry.retry_attempts = 0;
-            // Strict DPI fence on the keep path too: a retained row
-            // whose frame now affines to a different owner DPI than the
-            // proven sample drops the keep (no sample built, so the
-            // lane-level fence below never runs for this entry).
+            // Strict DPI fence on the keep path too (no lane sample
+            // built, so the lane-level fence never runs): a present
+            // retained frame keeps its existing rule (unknown owner
+            // keeps). A missing retained frame falls back to the
+            // stored member, then float, frame, then the window DPI;
+            // no DPI at all from those fails closed (drops the keep).
+            // Never an origin-zero rect: it affines to the origin
+            // output and can keep stale hints across a mixed-DPI move.
             let row_dpi_stale = entry.proven.as_ref().is_some_and(|proven| {
                 let row = retained
                     .iter()
                     .find(|row| row.key == key && row.token == entry.token);
                 match row {
-                    Some(row) => {
-                        let frame = row.rect.unwrap_or(Rect {
-                            x: 0,
-                            y: 0,
-                            w: 0,
-                            h: 0,
-                        });
-                        let owner_now = owner_dpi_for(areas, &frame);
-                        owner_now != 0 && proven.dpi_owner != owner_now
-                    }
+                    Some(row) => match row.rect {
+                        Some(frame) => {
+                            let owner_now = owner_dpi_for(areas, &frame);
+                            owner_now != 0 && proven.dpi_owner != owner_now
+                        }
+                        None => match state
+                            .member_rects
+                            .get(&entry.token)
+                            .copied()
+                            .or_else(|| state.float_rects.get(&entry.token).copied())
+                            .map(|frame| owner_dpi_for(areas, &frame))
+                            .filter(|dpi| *dpi != 0)
+                            .unwrap_or_else(|| crate::ffi::dpi_for_window(key.hwnd))
+                        {
+                            0 => true,
+                            dpi => proven.dpi_owner != dpi,
+                        },
+                    },
                     None => false,
                 }
             });
