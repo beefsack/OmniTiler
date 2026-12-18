@@ -232,6 +232,13 @@ pub(crate) fn post_modes() -> Vec<(u64, bool, bool)> {
     POST_MODE_LOG.with(|log| log.borrow().clone())
 }
 
+/// Combined post/snapshot order (`'p'` posts, `'s'` visibility
+/// snapshots): batch tests assert every post precedes the first
+/// settlement snapshot.
+pub(crate) fn op_log() -> Vec<(char, u64)> {
+    OP_LOG.with(|log| log.borrow().clone())
+}
+
 /// Record a successful post on a `defer` window as the queued
 /// operation still to land; a refused or instant post queues nothing.
 pub(crate) fn queue_deferred_post(hwnd: u64, hide: bool) {

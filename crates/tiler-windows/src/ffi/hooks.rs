@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LOCATIONCHANGE;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+};
 
 /// One delivered WinEvent, plain values only.
 #[derive(Debug, Clone, Copy)]
@@ -372,6 +374,294 @@ impl LocationPump {
 impl Drop for LocationPump {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Bounded installation-ready handshake for the dedicated visibility
+/// pump, waited on internally by [`VisibilityPump::start`] only. The
+/// owner refuses the run on failure before its first read/dispatch, so
+/// no visibility change can be missed between owner startup reads and
+/// hook installation.
+const VISIBILITY_READY_WAIT: Duration = Duration::from_secs(2);
+
+/// Pure native shape rule for the visibility trampoline: only a real
+/// `EVENT_OBJECT_SHOW`/`EVENT_OBJECT_HIDE` with a non-null HWND and a
+/// window object id is a visibility edge. Checked on plain callback
+/// values *before* any shared lock, snapshot read, generation bump, or
+/// owner signal, so menu/scrollbar/client noise and null-HWND
+/// deliveries never reach the sink at all.
+pub(crate) fn visibility_shape_accepted(event: u32, hwnd: u64, id_object: i32) -> bool {
+    matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
+        && hwnd != 0
+        && id_object == LOCATION_OBJID_WINDOW
+}
+
+thread_local! {
+    /// Visibility sink for trampoline deliveries on this thread. Only
+    /// the dedicated pump thread installs the visibility hook, and
+    /// [`VisibilityPump::start`] initializes this slot from its sink
+    /// argument on that thread; the slot is cleared before the thread
+    /// exits, so no process-global retains the sink (and its
+    /// owner-wake event `Arc`) after stop or a startup failure.
+    static VISIBILITY_SINK: std::cell::RefCell<Option<Arc<dyn WinEventSink>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn set_visibility_sink_on_current_thread(sink: Option<Arc<dyn WinEventSink>>) {
+    VISIBILITY_SINK.with(|slot| *slot.borrow_mut() = sink);
+}
+
+#[cfg(test)]
+pub(crate) fn set_visibility_sink_on_current_thread_for_test(sink: Option<Arc<dyn WinEventSink>>) {
+    set_visibility_sink_on_current_thread(sink);
+}
+
+/// Visibility-only trampoline. The shape check runs first on plain
+/// values; rejected deliveries touch no sink slot and signal nothing.
+/// Accepted edges forward to this thread's visibility sink under the
+/// same panic containment as the main trampoline.
+unsafe extern "system" fn visibility_trampoline(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    thread: u32,
+    time: u32,
+) {
+    let hwnd_u64 = hwnd as usize as u64;
+    if !visibility_shape_accepted(event, hwnd_u64, id_object) {
+        return;
+    }
+    let sink = VISIBILITY_SINK
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(sink) = sink {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sink.on_win_event(WinEvent {
+                event,
+                hwnd: hwnd_u64,
+                id_object,
+                thread,
+                time,
+            });
+        }));
+    }
+}
+
+/// Install the single out-of-context visibility-only hook (all
+/// processes, all threads) on the calling pump thread; `None` when
+/// refused. The returned handle must be dropped (unhooked) on that
+/// same thread.
+fn install_visibility_hook() -> Option<WinEventHook> {
+    let raw = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW.min(EVENT_OBJECT_HIDE),
+            EVENT_OBJECT_SHOW.max(EVENT_OBJECT_HIDE),
+            std::ptr::null_mut(),
+            Some(visibility_trampoline),
+            0,
+            0,
+            windows_sys::Win32::UI::WindowsAndMessaging::WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    Some(WinEventHook { raw })
+}
+
+/// Max messages the visibility pump dispatches in one
+/// `drain_messages_bounded` pass before rechecking control at the
+/// wait: a message flood cannot starve shutdown behind an unbounded
+/// drain, and the bounded drain also rechecks the stop flag between
+/// messages. Pairing note: `PeekMessageW` clears new-input bits
+/// even for messages it does not remove, so stopping at this budget
+/// can leave queued messages a plain flags-`0` wait would not
+/// report; the visibility wait therefore uses `MWMO_INPUTAVAILABLE`
+/// (see `pump::msg_wait_input_available`) instead.
+const VISIBILITY_DRAIN_BUDGET: usize = LOCATION_DRAIN_BUDGET;
+
+struct VisibilityControl {
+    event: OwnedHandle,
+    stopping: AtomicBool,
+}
+
+impl VisibilityControl {
+    fn new() -> Option<Self> {
+        Some(Self {
+            event: crate::ffi::create_auto_reset_event()?,
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    fn request_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _ = crate::ffi::signal_event(&self.event);
+    }
+}
+
+/// Outcome of one visibility-pump wait+drain step (see
+/// [`visibility_wait_and_drain_bounded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisibilityPumpStep {
+    /// Stop requested: the flag was already set before the wait, the
+    /// control handle signaled, or the flag was observed during the
+    /// drain. The caller breaks without re-waiting.
+    Stop,
+    /// The queue was ready and a bounded drain ran. A sent/system
+    /// wake may leave no removable posted message for it to find.
+    Message,
+    Timeout,
+    Failed,
+}
+
+/// One shared visibility-pump step: check the stop flag, wait on the
+/// control event plus this thread's message queue with the dedicated
+/// `MWMO_INPUTAVAILABLE` wait, then bounded-drain with the stop flag
+/// as the (non-consuming) drain predicate. Production passes
+/// `u32::MAX`; the regression test passes `0` to prove a backlog
+/// left by a budget-exhausted drain is immediately ready again.
+fn visibility_wait_and_drain_bounded(
+    control: &VisibilityControl,
+    timeout_ms: u32,
+) -> VisibilityPumpStep {
+    let stopping = || control.stopping.load(Ordering::SeqCst);
+    if stopping() {
+        return VisibilityPumpStep::Stop;
+    }
+    match crate::ffi::pump::msg_wait_input_available(&[control.event.as_raw_handle()], timeout_ms) {
+        crate::ffi::MsgWaitOutcome::Signaled(_) => VisibilityPumpStep::Stop,
+        crate::ffi::MsgWaitOutcome::Message => {
+            if crate::ffi::drain_messages_bounded(&stopping, VISIBILITY_DRAIN_BUDGET) {
+                VisibilityPumpStep::Stop
+            } else {
+                VisibilityPumpStep::Message
+            }
+        }
+        crate::ffi::MsgWaitOutcome::Timeout => VisibilityPumpStep::Timeout,
+        crate::ffi::MsgWaitOutcome::Failed => VisibilityPumpStep::Failed,
+    }
+}
+
+/// Dedicated visibility pump thread: takes ownership of the
+/// visibility sink (thread-local on this thread, cleared when it
+/// exits), primes its message queue, installs the visibility-only
+/// hook, reports readiness, then blocks in an infinite dedicated
+/// `MsgWaitForMultipleObjectsEx` (`MWMO_INPUTAVAILABLE`) over the
+/// control event plus its message queue (no timer, no poll). The
+/// stop flag is checked before each wait and between dispatched
+/// messages. A stop request sets the flag first, then signals the
+/// event to wake the pump if it is blocked. The hook unhooks on
+/// this thread before exit.
+fn visibility_pump_main(
+    control: Arc<VisibilityControl>,
+    sink: Arc<dyn WinEventSink>,
+    ready: std::sync::mpsc::Sender<bool>,
+) {
+    set_visibility_sink_on_current_thread(Some(sink));
+    crate::ffi::prime_thread_queue();
+    let hook = install_visibility_hook();
+    let _ = ready.send(hook.is_some());
+    let Some(hook) = hook else {
+        set_visibility_sink_on_current_thread(None);
+        return;
+    };
+    loop {
+        match visibility_wait_and_drain_bounded(&control, u32::MAX) {
+            VisibilityPumpStep::Stop | VisibilityPumpStep::Failed => break,
+            VisibilityPumpStep::Message | VisibilityPumpStep::Timeout => {}
+        }
+    }
+    drop(hook);
+    set_visibility_sink_on_current_thread(None);
+}
+
+/// Owner handle for exactly one dedicated visibility pump thread.
+/// [`start`](Self::start) waits internally for installation readiness;
+/// [`stop`](Self::stop) (and `Drop`) set the atomic stop flag, signal
+/// the control event, and join, so the pump unhooks on its own thread
+/// and never outlives the owner run.
+pub struct VisibilityPump {
+    control: Arc<VisibilityControl>,
+    owner_wake: Arc<OwnedHandle>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VisibilityPump {
+    /// Spawn the pump thread around the caller-owned owner wake event
+    /// (the same auto-reset handle the visibility sink signals) and wait
+    /// inside this call for its installation-ready report: `Some` only
+    /// when the visibility hook installed on the pump thread. On spawn,
+    /// install, or ready-timeout failure the thread is signaled and
+    /// joined here — failure cleanup on the pump thread, which owns
+    /// the sink thread-locally — before returning `None`; the caller
+    /// decides whether that refuses the run.
+    pub fn start(sink: Arc<dyn WinEventSink>, owner_wake: Arc<OwnedHandle>) -> Option<Self> {
+        let control = Arc::new(VisibilityControl::new()?);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread_control = Arc::clone(&control);
+        let thread = std::thread::Builder::new()
+            .name("omnitiler-visibility".to_owned())
+            .spawn(move || visibility_pump_main(thread_control, sink, ready_tx))
+            .ok()?;
+        if !matches!(ready_rx.recv_timeout(VISIBILITY_READY_WAIT), Ok(true)) {
+            control.request_stop();
+            let _ = thread.join();
+            return None;
+        }
+        Some(Self {
+            control,
+            owner_wake,
+            thread: Some(thread),
+        })
+    }
+
+    /// Owner notification event for the outer wait: signaled (coalesced
+    /// by the auto-reset event) by the visibility sink after each valid
+    /// visibility edge is stashed.
+    pub fn owner_raw(&self) -> RawHandle {
+        self.owner_wake.as_raw_handle()
+    }
+
+    /// Stop the pump: set the atomic stop flag, signal the control
+    /// event (waking the blocked wait), and join (the hook unhooks
+    /// on the pump thread before it exits). Idempotent.
+    pub fn stop(&mut self) {
+        self.control.request_stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for VisibilityPump {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn drive_visibility_event(
+    event: u32,
+    hwnd: u64,
+    id_object: i32,
+    thread: u32,
+    time: u32,
+) {
+    // Offline drive through the visibility trampoline: no hook is
+    // installed, the fabricated handle is only converted to an id.
+    unsafe {
+        visibility_trampoline(
+            std::ptr::null_mut(),
+            event,
+            hwnd as usize as HWND,
+            id_object,
+            0,
+            thread,
+            time,
+        );
     }
 }
 
@@ -791,6 +1081,84 @@ mod tests {
             assert_eq!(
                 location_wait_and_drain_bounded(&control, 0),
                 LocationPumpStep::Timeout
+            );
+        });
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn visibility_trampoline_drops_bad_shape_before_sink() {
+        // Native shape routing (mirrors location): null HWND,
+        // non-window object ids, and non-visibility events are dropped
+        // by the pure shape rule before any sink access, so the
+        // recording sink stays empty. Valid window-scoped SHOW and
+        // HIDE edges forward every field unchanged, in delivery order.
+        let record = Arc::new(Record {
+            events: Mutex::new(Vec::new()),
+        });
+        set_visibility_sink_on_current_thread(Some(record.clone()));
+        super::drive_visibility_event(EVENT_OBJECT_SHOW, 0, 0, 42, 7);
+        super::drive_visibility_event(EVENT_OBJECT_HIDE, 0, 0, 42, 7);
+        super::drive_visibility_event(EVENT_OBJECT_SHOW, 0x1234, 1, 42, 7);
+        super::drive_visibility_event(EVENT_OBJECT_HIDE, 0x1234, -3, 42, 7);
+        super::drive_visibility_event(0x8005, 0x1234, 0, 42, 7);
+        super::drive_visibility_event(EVENT_OBJECT_LOCATIONCHANGE, 0x1234, 0, 42, 7);
+        assert!(
+            record.events.lock().expect("record lock").is_empty(),
+            "bad shape must never reach the sink"
+        );
+        super::drive_visibility_event(EVENT_OBJECT_SHOW, 0x1234, 0, 42, 7);
+        super::drive_visibility_event(EVENT_OBJECT_HIDE, 0x1234, 0, 43, 8);
+        let events = record.events.lock().expect("record lock");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, EVENT_OBJECT_SHOW);
+        assert_eq!(events[1].event, EVENT_OBJECT_HIDE);
+        for event in events.iter() {
+            assert_eq!(event.hwnd, 0x1234);
+            assert_eq!(event.id_object, 0);
+        }
+        assert_eq!((events[0].thread, events[0].time), (42, 7));
+        assert_eq!((events[1].thread, events[1].time), (43, 8));
+        // The owner trampoline route stays separate: driving the main
+        // trampoline must not reach this thread's visibility sink.
+        drop(events);
+        super::drive_win_event(EVENT_OBJECT_SHOW, 0x1234, 0, 42, 7);
+        assert_eq!(
+            record.events.lock().expect("record lock").len(),
+            2,
+            "owner trampoline must not feed the visibility sink slot"
+        );
+        set_visibility_sink_on_current_thread(None);
+    }
+
+    #[test]
+    fn visibility_input_available_wait_drains_aged_backlog() {
+        // Same bounded-drain pairing as location: stage one more post
+        // than the first pass can drain; the MWMO_INPUTAVAILABLE wait
+        // reports the aged backlog on step 2 despite PeekMessageW
+        // clearing new-input bits, and step 3 confirms the queue is
+        // empty. No post or signal occurs between steps.
+        let worker = std::thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_USER};
+
+            crate::ffi::prime_thread_queue();
+            let control = VisibilityControl::new().expect("control event");
+            let thread_id = unsafe { GetCurrentThreadId() };
+            for _ in 0..=VISIBILITY_DRAIN_BUDGET {
+                assert_ne!(unsafe { PostThreadMessageW(thread_id, WM_USER, 0, 0) }, 0);
+            }
+            assert_eq!(
+                visibility_wait_and_drain_bounded(&control, 0),
+                VisibilityPumpStep::Message
+            );
+            assert_eq!(
+                visibility_wait_and_drain_bounded(&control, 0),
+                VisibilityPumpStep::Message
+            );
+            assert_eq!(
+                visibility_wait_and_drain_bounded(&control, 0),
+                VisibilityPumpStep::Timeout
             );
         });
         worker.join().unwrap();

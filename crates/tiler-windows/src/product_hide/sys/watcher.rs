@@ -1,6 +1,28 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+// Test-only count of `verify_watcher_ready` calls that took the
+// offline fake branch, so batch tests can prove the watcher is
+// checked once per phase rather than once per window. Production
+// never reads this.
+#[cfg(test)]
+thread_local! {
+    static VERIFY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the test-only watcher-verify call counter.
+#[cfg(test)]
+pub(crate) fn reset_verify_calls() {
+    VERIFY_CALLS.with(|calls| calls.set(0));
+}
+
+/// Read the test-only watcher-verify call counter.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn verify_calls() -> u64 {
+    VERIFY_CALLS.with(|calls| calls.get())
+}
+
 pub fn watcher_ready_path(dir: &Path, owner_creation: &str) -> PathBuf {
     dir.join(watcher_ready_filename(owner_creation))
 }
@@ -56,6 +78,7 @@ pub fn verify_watcher_ready(dir: &Path, owner: &ProcessIdentity) -> Result<()> {
     // (and every existing test, which never activates the fake) is unchanged.
     #[cfg(test)]
     if super::fake::any_registered() {
+        VERIFY_CALLS.with(|calls| calls.set(calls.get() + 1));
         return Ok(());
     }
     let not_ready = || err("refuse: recovery watcher not ready");

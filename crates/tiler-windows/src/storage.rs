@@ -363,6 +363,41 @@ impl LedgerStore {
         self.publish_committed(ledger)
     }
 
+    /// Lease-scoped once-read edit/publish: reads and parses the
+    /// committed record exactly once (with the staged-clear overlay
+    /// `committed()` applies), refuses with [`StorageError::DifferentOwner`]
+    /// when the committed owner is not `expected_owner` (nothing is
+    /// written), and publishes the closure's record through the same
+    /// validated synced publish as `commit`. `Ok(None)` means no ledger
+    /// exists or the closure declined (`None`): nothing is written and
+    /// no staged clear is consumed. `Ok(Some(record))` is the record
+    /// just published. A closure record naming a different owner
+    /// refuses as `DifferentOwner` before any write, so an edit can
+    /// never transfer ownership; adoption stays on
+    /// [`Self::adopt_dead_owner`]. Parse failures propagate as
+    /// `Err(Ledger)` with nothing written, exactly like `committed()`.
+    pub fn edit_committed(
+        &self,
+        expected_owner: &ProcessIdentity,
+        edit: impl FnOnce(&RecoveryLedger) -> Option<RecoveryLedger>,
+    ) -> Result<Option<RecoveryLedger>, StorageError> {
+        let Some(existing) = self.committed()? else {
+            return Ok(None);
+        };
+        if existing.owner != *expected_owner {
+            return Err(StorageError::DifferentOwner);
+        }
+        let Some(updated) = edit(&existing) else {
+            return Ok(None);
+        };
+        if updated.owner != *expected_owner {
+            return Err(StorageError::DifferentOwner);
+        }
+        validate_ledger(&updated).map_err(StorageError::Ledger)?;
+        self.publish_committed(&updated)?;
+        Ok(Some(updated))
+    }
+
     /// Synced atomic publish of an already-validated ledger (the exact
     /// owner gate belongs to the caller: `commit`'s different-owner
     /// check, adoption's exact-current-owner check). A successful
@@ -622,5 +657,153 @@ mod hide_uncertain_tests {
         assert!(disk_hide_uncertain(&dir, 7104));
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn raw_ledger_bytes(dir: &Path) -> Vec<u8> {
+        std::fs::read(dir.join(LEDGER_FILE_NAME)).expect("ledger file")
+    }
+
+    /// Once-read edit publishes the closure record preserving unrelated
+    /// rows and the Snap preimage, and flushes a staged clear on an
+    /// untouched row exactly like a natural `commit` sourcing
+    /// `committed()` (the publish consumes staging).
+    #[test]
+    fn edit_committed_publishes_preserving_unrelated_rows_snap_and_staged_flush() {
+        let keep = marked_claim(7111, "abcdef0123456789");
+        let mut flip = marked_claim(7112, "0123456789abcdef");
+        flip.hide_uncertain = false;
+        let dir =
+            std::env::temp_dir().join(format!("omnitiler-storage-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LedgerStore::open(&dir).expect("store open");
+        let snap = MouseSnapPreimage {
+            original: true,
+            owned: true,
+        };
+        store
+            .commit(&RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: owner(),
+                windows: vec![keep.clone(), flip.clone()],
+                mouse_snap: Some(snap),
+            })
+            .expect("seed commit");
+        store.stage_hide_cleared(&keep);
+        let published = store
+            .edit_committed(&owner(), |existing| {
+                let windows = existing
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        if w.hwnd == 7112 {
+                            let mut updated = w.clone();
+                            updated.hide_uncertain = true;
+                            updated
+                        } else {
+                            w.clone()
+                        }
+                    })
+                    .collect();
+                Some(RecoveryLedger {
+                    v: crate::model::LEDGER_SCHEMA_VERSION,
+                    owner: existing.owner.clone(),
+                    windows,
+                    mouse_snap: existing.mouse_snap,
+                })
+            })
+            .expect("edit publishes")
+            .expect("edit applied");
+        assert_eq!(published.mouse_snap, Some(snap), "Snap preserved");
+        assert_eq!(published.windows.len(), 2, "unrelated row preserved");
+        assert!(
+            committed_mark(&store, 7112),
+            "edited row reads marked after publish"
+        );
+        assert!(
+            !disk_hide_uncertain(&dir, 7111),
+            "staged clear on the untouched row flushed by the publish"
+        );
+        assert!(
+            disk_hide_uncertain(&dir, 7112),
+            "edited mark durable on disk"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Owner mismatch and parse failure refuse with nothing written:
+    /// the durable bytes stay exactly as seeded/garbled.
+    #[test]
+    fn edit_committed_refuses_owner_mismatch_and_corrupt_without_write() {
+        let claim = marked_claim(7113, "abcdef0123456789");
+        let (dir, store) = seed("edit-refuse", claim);
+        let before = raw_ledger_bytes(&dir);
+        let mut wrong = owner();
+        wrong.process_creation = "someone-else".to_owned();
+        let refused = store.edit_committed(&wrong, |existing| Some(existing.clone()));
+        assert!(
+            matches!(refused, Err(StorageError::DifferentOwner)),
+            "non-exact expected owner refuses: {refused:?}"
+        );
+        assert_eq!(raw_ledger_bytes(&dir), before, "nothing written on refusal");
+        drop(store);
+        std::fs::write(dir.join(LEDGER_FILE_NAME), b"not json").expect("corrupt seed");
+        let store = LedgerStore::open(&dir).expect("reopen over corrupt file");
+        let corrupt = store.edit_committed(&owner(), |existing| Some(existing.clone()));
+        assert!(
+            matches!(corrupt, Err(StorageError::Ledger(_))),
+            "parse failure surfaces as corrupt ledger: {corrupt:?}"
+        );
+        assert_eq!(
+            raw_ledger_bytes(&dir),
+            b"not json",
+            "corrupt file untouched by the refused edit"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closure decline (`None`) and a missing ledger both write
+    /// nothing and report `Ok(None)`: staged clears survive a decline
+    /// unconsumed, and a missing ledger stays missing.
+    #[test]
+    fn edit_committed_decline_and_missing_write_nothing() {
+        let claim = marked_claim(7114, "abcdef0123456789");
+        let (dir, store) = seed("edit-decline", claim.clone());
+        let before = raw_ledger_bytes(&dir);
+        store.stage_hide_cleared(&claim);
+        assert!(
+            store
+                .edit_committed(&owner(), |_| None)
+                .expect("declined edit")
+                .is_none(),
+            "declined edit reports no publish"
+        );
+        assert_eq!(raw_ledger_bytes(&dir), before, "decline writes nothing");
+        assert!(
+            !committed_mark(&store, 7114),
+            "staged clear unconsumed by a declined edit"
+        );
+        drop(store);
+        let empty_dir = std::env::temp_dir().join(format!(
+            "omnitiler-storage-edit-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        let empty = LedgerStore::open(&empty_dir).expect("empty store open");
+        assert!(
+            empty
+                .edit_committed(&owner(), |existing| Some(existing.clone()))
+                .expect("missing-ledger edit")
+                .is_none(),
+            "missing ledger reports no publish"
+        );
+        assert!(
+            !empty_dir.join(LEDGER_FILE_NAME).exists(),
+            "missing ledger stays missing"
+        );
+        drop(empty);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 }

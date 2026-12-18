@@ -502,29 +502,33 @@ pub mod sys {
         owner: &crate::model::ProcessIdentity,
         preimage: Option<MouseSnapPreimage>,
     ) -> Result<()> {
-        let committed = committed_or_none(store)?;
-        let Some(existing) = committed else {
+        // Once-read edit: one parse inside `edit_committed` replaces
+        // the former read-here plus re-read inside `commit`; the
+        // missing-ledger refusal, owner gate, and committed windows
+        // preservation are unchanged.
+        let applied = store
+            .edit_committed(owner, |existing| {
+                Some(RecoveryLedger {
+                    v: LEDGER_SCHEMA_VERSION,
+                    owner: existing.owner.clone(),
+                    windows: existing.windows.clone(),
+                    mouse_snap: preimage,
+                })
+            })
+            .map_err(|e| match e {
+                crate::storage::StorageError::DifferentOwner => {
+                    err("refuse: ledger owner changed under lease")
+                }
+                crate::storage::StorageError::Ledger(_) => err("refuse: corrupt ledger"),
+                crate::storage::StorageError::LockContended => {
+                    err("refuse: another owner holds the store")
+                }
+                crate::storage::StorageError::Io(io) => err(format!("error: ledger commit: {io}")),
+            })?;
+        if applied.is_none() {
             return Err(err("refuse: ledger missing under owner lease"));
-        };
-        if existing.owner != *owner {
-            return Err(err("refuse: ledger owner changed under lease"));
         }
-        let updated = RecoveryLedger {
-            v: LEDGER_SCHEMA_VERSION,
-            owner: owner.clone(),
-            windows: existing.windows,
-            mouse_snap: preimage,
-        };
-        store.commit(&updated).map_err(|e| match e {
-            crate::storage::StorageError::DifferentOwner => {
-                err("refuse: ledger owner changed under lease")
-            }
-            crate::storage::StorageError::Ledger(_) => err("refuse: corrupt ledger"),
-            crate::storage::StorageError::LockContended => {
-                err("refuse: another owner holds the store")
-            }
-            crate::storage::StorageError::Io(io) => err(format!("error: ledger commit: {io}")),
-        })
+        Ok(())
     }
 
     /// Drive toward the `FALSE` effect: exact preimage capture, durable
@@ -1279,16 +1283,34 @@ pub mod sys {
             windows: record.windows.len(),
             ..LeaseRestoreOutcome::default()
         };
-        for w in &record.windows {
-            match crate::product_hide::sys::reveal_product_claim(store, &record.owner, w) {
+        // Hookless batch reveal (no waiter, no gate, no owner pump):
+        // every row is prepared fresh and posted before settlement
+        // under one shared deadline, and proved rows retire in one
+        // ledger commit - the same per-row classification the former
+        // per-window loop derived from `Ok(Uncertain)` holds versus
+        // `Err` genuine rows, now typed on the outcome itself.
+        let requests: Vec<crate::product_hide::sys::BatchRevealRequest> = record
+            .windows
+            .iter()
+            .map(|w| crate::product_hide::sys::BatchRevealRequest {
+                claim: w.clone(),
+                minimized: w.show.minimized,
+            })
+            .collect();
+        let outcomes = crate::product_hide::sys::reveal_claims_batch(
+            store,
+            &record.owner,
+            &requests,
+            crate::product_hide::sys::BatchRevealContext::default(),
+        );
+        for (w, batch_outcome) in record.windows.iter().zip(outcomes) {
+            if batch_outcome.is_pending_hold() {
                 // Verified-visible pending hold: the reveal kept the
-                // nonce and the ledger note; record the exact claim and
-                // move on without any live-window wait.
-                Ok(crate::product_hide::ProductTeardown::Uncertain) => {
-                    outcome.verified_visible_holds.push(w.clone());
-                }
-                Ok(_) => {}
-                Err(_) => outcome.unresolved_windows.push(w.clone()),
+                // nonce and the ledger note; record the exact claim
+                // and move on without any live-window wait.
+                outcome.verified_visible_holds.push(w.clone());
+            } else if batch_outcome.is_genuine_unresolved() {
+                outcome.unresolved_windows.push(w.clone());
             }
         }
         if mouse_snap_owned(record.mouse_snap) {
@@ -1705,6 +1727,60 @@ pub mod sys {
                 "resolved ledger removed"
             );
             assert!(!dir.join(STOP_REQUEST_FILE).exists());
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Hookless delayed readback: the sweep's batch reveal posts
+        /// without any waiter or owner pump and still observes a
+        /// deferred landing through its bounded recheck fallback,
+        /// resolving cleanly instead of stranding the row genuine.
+        #[test]
+        fn restore_sweep_hookless_delayed_readback_reveals() {
+            let dead = owner();
+            let revealable = claim(9650, 5250, "0000000000009650", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead,
+                windows: vec![revealable.clone()],
+                mouse_snap: None,
+            };
+            let dir = seed("hookless-delayed", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register(
+                9650,
+                FakeWindow {
+                    pid: 5250,
+                    process: target(5250),
+                    nonce: Some(revealable.tag.clone()),
+                    member_tag: Some("member-tag-1".to_owned()),
+                    visible: false,
+                    iconic: false,
+                    maximized: false,
+                    alive: true,
+                    post_ok: true,
+                    defer: true,
+                },
+            );
+            crate::product_hide::sys::fake::schedule_queued_land_after_visibility_reads(9650, 3);
+            let outcome = restore_sweep_under_lease(&dir, &store, &record, || None, || Ok(true))
+                .expect("delayed sweep");
+            assert!(outcome.verified_visible_holds.is_empty());
+            assert!(
+                !outcome.has_genuine_unresolved(),
+                "delayed landing resolves, never genuine"
+            );
+            assert!(!outcome.keeps_ledger());
+            assert_eq!(with(9650, |w| w.visible), Some(true));
+            assert_eq!(
+                with(9650, |w| w.nonce.clone()),
+                Some(None),
+                "nonce removed before the retirement commit"
+            );
+            assert!(
+                !dir.join(LEDGER_FILE_NAME).exists(),
+                "ledger removed once resolved"
+            );
             unregister_all();
             let _ = std::fs::remove_dir_all(&dir);
         }

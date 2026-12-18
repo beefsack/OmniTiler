@@ -758,3 +758,38 @@ fn sticky_focus_return_holds_when_target_dead() {
     assert_eq!(row.hold, Some("pre-setter-hold"));
     assert!(diff.effects.mark_focus_spent("fx-9"), "stays unspent");
 }
+
+/// Fake batch ordering mirrors production: bystanders post first and
+/// the entry-foreground release last, with results indexed to input
+/// order even when the foreground item is first.
+#[test]
+fn fake_hide_batch_posts_bystanders_before_entry_foreground() {
+    let mut native = FakeNative {
+        foreground: Some("w1".to_owned()),
+        ..Default::default()
+    };
+    let items = vec![
+        HideBatchItem {
+            token: "w1".to_owned(),
+            release_foreground: true,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w2".to_owned(),
+            release_foreground: true,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w3".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+    ];
+    let results = native.hide_windows_batch(&items);
+    assert_eq!(results, vec![Ok(true), Ok(true), Ok(true)]);
+    assert_eq!(
+        native.hide_calls,
+        vec!["w2".to_owned(), "w3".to_owned(), "w1".to_owned()],
+        "entry foreground posts last inside the one phase"
+    );
+}

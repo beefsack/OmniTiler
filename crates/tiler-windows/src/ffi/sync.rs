@@ -56,7 +56,7 @@ pub fn event_signaled(handle: &OwnedHandle) -> bool {
 }
 
 /// Wait for one event up to the given interval (auto-reset: observing consumes it).
-pub(super) fn wait_event_timeout(handle: &OwnedHandle, timeout_ms: u32) -> bool {
+pub fn wait_event_timeout(handle: &OwnedHandle, timeout_ms: u32) -> bool {
     unsafe {
         WaitForSingleObject(handle.as_handle().as_raw_handle(), timeout_ms)
             == windows_sys::Win32::Foundation::WAIT_OBJECT_0

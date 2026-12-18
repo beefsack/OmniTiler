@@ -24,6 +24,20 @@ pub(crate) struct IntentStorage {
     pub(crate) float: Option<bool>,
 }
 
+/// One hide-phase item: the window token plus whether this departure
+/// was authorized to relinquish its own live foreground
+/// (`ReleaseForeground`) and whether it rides fallback authority
+/// (no proven foreground owns the hide). The implementor samples the
+/// entry foreground once for ordering, posts release items that
+/// still own it last, and rechecks the fullscreen-foreground veto
+/// for fallback items immediately before the actual post; results
+/// are indexed to the input order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) struct HideBatchItem {
+    pub token: String,
+    pub release_foreground: bool,
+    pub fallback: bool,
+}
 impl IntentStorage {
     pub(in super::super) fn from_data(data: Option<IntentData>) -> Self {
         data.map_or_else(Self::default, |data| Self {
@@ -151,21 +165,26 @@ pub(in super::super) trait NativeOps {
     fn switch_view_nonactivating(&mut self, output: &str, logical: &str) -> Result<bool, ()> {
         self.switch_view(output, logical)
     }
-    /// One nonactivating native reveal for one window lifetime through the
-    /// committed hide-claim path. `Ok(true)` means the claim operation
-    /// committed (the caller re-reads visibility; setter success never
-    /// proves), `Ok(false)` an explicit refusal/absent origin, and `Err(())`
-    /// a throwing/ambiguous call. Fail-closed default: seams that cannot
-    /// reveal must hold instead of inventing evidence.
-    fn reveal_window(&mut self, _token: &str) -> Result<bool, ()> {
-        Err(())
-    }
-    /// Hide one exact lifetime through the committed hide-claim path.
-    /// Preserve foreground unless an ungated departure may relinquish its
-    /// own live foreground. Same disposition shape as [`Self::reveal_window`].
-    fn hide_window(&mut self, _token: &str, _release_foreground: bool) -> Result<bool, ()> {
-        Err(())
-    }
+    /// Reveal a whole show phase through the committed hide-claim path
+    /// in ONE phase call (the production wiring is the durable product
+    /// batch; the item order is the agreed phase order). Results are
+    /// indexed to the input tokens. `Ok(true)` means the claim
+    /// operation committed (the caller re-reads visibility; setter
+    /// success never proves), `Ok(false)` an explicit refusal/absent
+    /// origin, and `Err(())` a throwing/ambiguous call. Required, not
+    /// defaulted: seams that cannot reveal must return per-item `Err`
+    /// so the phase holds instead of inventing evidence.
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>>;
+    /// Hide a whole depart phase through the committed hide-claim path
+    /// in ONE phase call (the production wiring is the durable product
+    /// batch with a per-item mode). Results are indexed to the input
+    /// items. Preserve foreground unless an ungated departure may
+    /// relinquish its own live foreground: the implementor resolves
+    /// `release_foreground` against the foreground sampled once at
+    /// phase entry and posts bystanders before that window inside the
+    /// same phase. Same disposition shape as
+    /// [`Self::reveal_windows_batch`].
+    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>>;
     /// Whether the window's committed hide claim is still unconfirmed: the
     /// async hide post is outstanding and the window may yet read visible.
     /// The show lane holds its target while this is true and the window
@@ -254,6 +273,16 @@ pub(in super::super) trait NativeOps {
     fn take_visibility_posts(
         &mut self,
     ) -> (Vec<crate::product_hide::sys::VisibilityPostDiag>, usize) {
+        (Vec::new(), 0)
+    }
+    /// Trace-only shared batch attribution collected this pass: one
+    /// poll note per batch phase (in batch order) plus the summed
+    /// bulk ledger time, drained alongside
+    /// [`Self::take_visibility_posts`] so the shared wait and ledger
+    /// cost reach the log exactly once instead of being dropped or
+    /// fabricated per row. The default reports none; the production
+    /// seam drains its armed accumulator. Never a policy input.
+    fn take_visibility_batch(&mut self) -> (Vec<crate::product_hide::sys::BatchPollNote>, u64) {
         (Vec::new(), 0)
     }
     /// Trace-only executed geometry settler calls collected this pass
@@ -457,6 +486,55 @@ impl FakeNative {
 
     fn note_write(&mut self) {}
 
+    fn reveal_one(&mut self, token: &str) -> Result<bool, ()> {
+        // Every setter attempt records, including refusals and throws: the
+        // attempt (not this count) is the at-most-once proof the core
+        // reconciles.
+        self.reveal_calls.push(token.to_owned());
+        if self.throw_reveal.contains(token) {
+            return Err(());
+        }
+        if self.fail_reveal.contains(token) {
+            self.note_write();
+            return Ok(false);
+        }
+        if let Some(window) = self.windows.get_mut(token)
+            && !self.skip_reveal.contains(token)
+        {
+            window.hidden = false;
+            if let Some(facts) = window.facts.as_mut() {
+                facts.visible = true;
+            }
+        }
+        self.note_write();
+        Ok(true)
+    }
+
+    fn hide_one(&mut self, token: &str, release_foreground: bool) -> Result<bool, ()> {
+        self.hide_calls.push(token.to_owned());
+        if release_foreground {
+            self.hide_release_foreground.push(token.to_owned());
+        }
+        if self.throw_hide.contains(token) {
+            return Err(());
+        }
+        if self.fail_hide.contains(token) {
+            self.note_write();
+            return Ok(false);
+        }
+        if let Some(window) = self.windows.get_mut(token) {
+            window.hidden = true;
+            if !self.pending_hide.contains(token)
+                && !self.uncertain_hide.contains(token)
+                && let Some(facts) = window.facts.as_mut()
+            {
+                facts.visible = false;
+            }
+        }
+        self.note_write();
+        Ok(true)
+    }
+
     /// Land a deferred hide explicitly: the outstanding async post takes
     /// effect (`facts.visible = false`) and the unconfirmed mark clears.
     /// The committed claim (`hidden = true`) stays, exactly like a
@@ -607,52 +685,29 @@ impl NativeOps for FakeNative {
     fn switch_view_nonactivating(&mut self, output: &str, logical: &str) -> Result<bool, ()> {
         self.switch_view(output, logical)
     }
-    fn reveal_window(&mut self, token: &str) -> Result<bool, ()> {
-        // Every setter attempt records, including refusals and throws: the
-        // attempt (not this count) is the at-most-once proof the core
-        // reconciles.
-        self.reveal_calls.push(token.to_owned());
-        if self.throw_reveal.contains(token) {
-            return Err(());
-        }
-        if self.fail_reveal.contains(token) {
-            self.note_write();
-            return Ok(false);
-        }
-        if let Some(window) = self.windows.get_mut(token)
-            && !self.skip_reveal.contains(token)
-        {
-            window.hidden = false;
-            if let Some(facts) = window.facts.as_mut() {
-                facts.visible = true;
-            }
-        }
-        self.note_write();
-        Ok(true)
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
+        tokens.iter().map(|token| self.reveal_one(token)).collect()
     }
-    fn hide_window(&mut self, token: &str, release_foreground: bool) -> Result<bool, ()> {
-        self.hide_calls.push(token.to_owned());
-        if release_foreground {
-            self.hide_release_foreground.push(token.to_owned());
-        }
-        if self.throw_hide.contains(token) {
-            return Err(());
-        }
-        if self.fail_hide.contains(token) {
-            self.note_write();
-            return Ok(false);
-        }
-        if let Some(window) = self.windows.get_mut(token) {
-            window.hidden = true;
-            if !self.pending_hide.contains(token)
-                && !self.uncertain_hide.contains(token)
-                && let Some(facts) = window.facts.as_mut()
-            {
-                facts.visible = false;
+    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
+        // Bystanders first, the entry-foreground release last, mirroring
+        // the production single-phase ordering; results map back to
+        // input order.
+        let entry_fg = self.foreground.clone();
+        let is_last = |item: &HideBatchItem| {
+            item.release_foreground && entry_fg.as_deref() == Some(item.token.as_str())
+        };
+        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; items.len()];
+        for pass_last in [false, true] {
+            for (index, item) in items.iter().enumerate() {
+                if is_last(item) == pass_last {
+                    results[index] = Some(self.hide_one(&item.token, item.release_foreground));
+                }
             }
         }
-        self.note_write();
-        Ok(true)
+        results
+            .into_iter()
+            .map(|r| r.expect("every hide item settled"))
+            .collect()
     }
     fn hide_uncertain(&mut self, token: &str) -> bool {
         self.uncertain_hide.contains(token)

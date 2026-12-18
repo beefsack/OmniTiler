@@ -519,8 +519,19 @@ fn switch_view_nonactivating_uses_na_claim_lanes() {
     S_VISIBLE.with(|m| m.borrow_mut().insert(leaving.hwnd));
     env.state.applied_views.insert(out.clone(), ws1.clone());
     let mut prims = scripted();
-    prims.hide_claim = |_, _, _, _, _| Err("refused: pumped".to_owned());
-    prims.hide_claim_na = s_hide_conceal;
+    prims.batch_hide_claims = |_, _, requests, _ctx| {
+        requests
+            .iter()
+            .map(|req| {
+                if req.mode == VisibilityMode::PumpedShowAsync {
+                    BatchHideOutcome::PostFailed
+                } else {
+                    S_VISIBLE.with(|m| m.borrow_mut().remove(&req.claim.hwnd));
+                    BatchHideOutcome::Confirmed(req.claim.clone())
+                }
+            })
+            .collect()
+    };
     let mut native = assemble_with_views(&mut env, prims, Some((out.clone(), ws2.clone())));
     assert_eq!(native.switch_view(&out, &ws2), Ok(false));
     assert!(!native.hidden_claims.contains_key(&leaving));
@@ -1120,18 +1131,319 @@ fn staged_hide_releases_only_the_authorized_live_foreground() {
             );
         });
         let mut prims = scripted();
-        prims.hide_claim = |_, _, claim, _, _| {
-            S_FG.with(|m| *m.borrow_mut() = 0);
-            Ok(claim.clone())
+        prims.batch_hide_claims = |_, _, requests, _ctx| {
+            requests
+                .iter()
+                .map(|req| {
+                    if req.mode == VisibilityMode::PumpedShowAsync {
+                        S_FG.with(|m| *m.borrow_mut() = 0);
+                    }
+                    BatchHideOutcome::Confirmed(req.claim.clone())
+                })
+                .collect()
         };
-        prims.hide_claim_na = |_, _, claim, _, _| Ok(claim.clone());
         let mut native = assemble(&mut env, prims);
-        assert_eq!(native.hide_window("w1", may_release), Ok(true));
+        assert_eq!(
+            native.hide_windows_batch(&[HideBatchItem {
+                token: "w1".to_owned(),
+                release_foreground: may_release,
+                fallback: false,
+            }])[0],
+            Ok(true)
+        );
         assert_eq!(
             (native.prims.foreground)(),
             if releases { 0 } else { foreground }
         );
     }
+}
+
+/// Batch hide phase order: bystanders post nonactivating first and
+/// the entry-foreground release posts pumped last, inside ONE phase,
+/// even when the foreground item is first in input order. Results map
+/// back to input order.
+#[test]
+fn batch_hide_posts_bystanders_before_entry_foreground() {
+    let mut env = env_with(110_051);
+    let fg_key = win_key(110_051, 2151, "proc-71");
+    let bystander = win_key(110_052, 2152, "proc-72");
+    let plain = win_key(110_053, 2153, "proc-73");
+    for (key, token) in [(&fg_key, "w1"), (&bystander, "w2"), (&plain, "w3")] {
+        admit_member(&mut env, key, "ws1", token, false);
+        script_live(key, token, rect(0, 0, 800, 600), plain_facts());
+        let claim = script_claim(key.hwnd, &identity_of(key));
+        S_ADMIT.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+        S_HIDE.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim)));
+    }
+    S_FG.with(|m| *m.borrow_mut() = fg_key.hwnd);
+    let mut native = assemble(&mut env, scripted());
+    let results = native.hide_windows_batch(&[
+        HideBatchItem {
+            token: "w1".to_owned(),
+            release_foreground: true,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w2".to_owned(),
+            release_foreground: true,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w3".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+    ]);
+    assert_eq!(results, vec![Ok(true), Ok(true), Ok(true)]);
+    assert_eq!(
+        S_BATCH_POSTS.with(|m| m.borrow().clone()),
+        vec![
+            (bystander.hwnd, VisibilityMode::NonactivatingPos),
+            (plain.hwnd, VisibilityMode::NonactivatingPos),
+            (fg_key.hwnd, VisibilityMode::PumpedShowAsync),
+        ],
+        "bystanders first (input order), entry foreground pumped last"
+    );
+    assert!(native.hidden_claims.contains_key(&fg_key));
+    assert!(native.hidden_claims.contains_key(&bystander));
+    assert!(native.hidden_claims.contains_key(&plain));
+}
+
+/// Fresh hook gate: hook edges pending at the second post settle that
+/// item ambiguous without posting it, while the first item (gated
+/// clean) already committed in the same phase.
+#[test]
+fn batch_hide_hook_pending_at_second_post_settles_uncertain() {
+    let mut env = env_with(110_061);
+    let first = win_key(110_061, 2161, "proc-81");
+    let second = win_key(110_062, 2162, "proc-82");
+    for (key, token) in [(&first, "w1"), (&second, "w2")] {
+        admit_member(&mut env, key, "ws1", token, false);
+        script_live(key, token, rect(0, 0, 800, 600), plain_facts());
+        let claim = script_claim(key.hwnd, &identity_of(key));
+        S_ADMIT.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+        S_HIDE.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+        // The gate's product classify runs against the fake registry
+        // in tests: both windows read admitted under their exact claim.
+        crate::product_hide::sys::fake::register(
+            key.hwnd,
+            crate::product_hide::sys::fake::FakeWindow {
+                pid: key.pid,
+                process: identity_of(key),
+                nonce: Some(claim.tag),
+                member_tag: None,
+                visible: true,
+                iconic: false,
+                maximized: false,
+                alive: true,
+                post_ok: true,
+                defer: false,
+            },
+        );
+    }
+    // Trait entry check passes, gate for post 1 passes, gate for
+    // post 2 sees pending hook edges.
+    S_HOOK_SEQ.with(|m| *m.borrow_mut() = vec![false, false, true]);
+    let mut prims = scripted();
+    prims.batch_hide_claims = s_batch_hide_gated_moving;
+    let mut native = assemble(&mut env, prims);
+    let results = native.hide_windows_batch(&[
+        HideBatchItem {
+            token: "w1".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w2".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+    ]);
+    crate::product_hide::sys::fake::unregister_all();
+    assert_eq!(results, vec![Ok(true), Err(())]);
+    assert_eq!(
+        S_BATCH_POSTS.with(|m| m.borrow().clone()),
+        vec![(first.hwnd, VisibilityMode::NonactivatingPos)],
+        "only the cleanly gated post ran"
+    );
+    assert!(native.hidden_claims.contains_key(&first));
+    assert!(
+        !native.hidden_claims.contains_key(&second),
+        "the hook-blocked item never posted or cached"
+    );
+}
+
+/// Batch `Absent` (proven lifetime end; the durable row was retired
+/// by the batch) retires the pre-existing in-session hidden claim
+/// for the dead window instead of leaving it cached.
+#[test]
+fn batch_hide_absent_retires_existing_hidden_claim() {
+    let mut env = env_with(110_091);
+    let key = win_key(110_091, 2191, "proc-111");
+    admit_member(&mut env, &key, "ws1", "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let mut prims = scripted();
+    prims.batch_hide_claims = |_, _, requests, _ctx| vec![BatchHideOutcome::Absent; requests.len()];
+    let mut native = assemble(&mut env, prims);
+    native.hidden_claims.insert(
+        key.clone(),
+        crate::tiling_sys::HiddenRecord {
+            claim: script_claim(key.hwnd, &identity_of(&key)),
+            iconic: false,
+        },
+    );
+    let results = native.hide_windows_batch(&[HideBatchItem {
+        token: "w1".to_owned(),
+        release_foreground: false,
+        fallback: false,
+    }]);
+    assert_eq!(results, vec![Ok(false)], "absent is a definite refusal");
+    assert!(
+        !native.hidden_claims.contains_key(&key),
+        "dead window's in-session claim retired"
+    );
+}
+
+/// Fallback veto timing: a fallback hide whose decision-time
+/// fullscreen check passed still refuses at the live post gate when
+/// a fullscreen foreground arrives before the post (after the bulk
+/// ledger commit), while a non-fallback peer posts normally.
+#[test]
+fn batch_hide_fallback_veto_rechecked_at_post_gate() {
+    let mut env = env_with(110_071);
+    let first = win_key(110_071, 2171, "proc-91");
+    let second = win_key(110_072, 2172, "proc-92");
+    let ordinary = win_key(110_073, 2173, "proc-93");
+    let game = win_key(110_074, 2174, "proc-94");
+    for (key, token) in [(&first, "w1"), (&second, "w2")] {
+        admit_member(&mut env, key, "ws1", token, false);
+        script_live(key, token, rect(0, 0, 800, 600), plain_facts());
+        let claim = script_claim(key.hwnd, &identity_of(key));
+        S_ADMIT.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+        S_HIDE.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+        crate::product_hide::sys::fake::register(
+            key.hwnd,
+            crate::product_hide::sys::fake::FakeWindow {
+                pid: key.pid,
+                process: identity_of(key),
+                nonce: Some(claim.tag),
+                member_tag: None,
+                visible: true,
+                iconic: false,
+                maximized: false,
+                alive: true,
+                post_ok: true,
+                defer: false,
+            },
+        );
+    }
+    script_live(&ordinary, "ordinary", rect(0, 0, 800, 600), plain_facts());
+    let mut game_facts = plain_facts();
+    game_facts.captionless_fullscreen = true;
+    script_live(&game, "game", rect(0, 0, 1920, 1080), game_facts);
+    // Decision-time sample sees the ordinary foreground (allowed);
+    // every later sample sees the fullscreen game.
+    S_FG_SEQ.with(|seq| *seq.borrow_mut() = vec![ordinary.hwnd, game.hwnd, game.hwnd, game.hwnd]);
+    let mut prims = scripted();
+    prims.batch_hide_claims = s_batch_hide_gated_moving;
+    let mut native = assemble(&mut env, prims);
+    assert!(
+        native.fallback_hide_allowed("w2"),
+        "the decision-time veto sample passes"
+    );
+    let results = native.hide_windows_batch(&[
+        HideBatchItem {
+            token: "w1".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w2".to_owned(),
+            release_foreground: false,
+            fallback: true,
+        },
+    ]);
+    crate::product_hide::sys::fake::unregister_all();
+    assert_eq!(
+        results,
+        vec![Ok(true), Ok(false)],
+        "the late fullscreen foreground refuses the fallback post"
+    );
+    assert_eq!(
+        S_BATCH_POSTS.with(|m| m.borrow().clone()),
+        vec![(first.hwnd, VisibilityMode::NonactivatingPos)],
+        "only the non-fallback peer posted"
+    );
+    assert!(native.hidden_claims.contains_key(&first));
+    assert!(
+        !native.hidden_claims.contains_key(&second),
+        "the vetoed fallback item never posted or cached"
+    );
+}
+
+/// Fresh hook gate on the reveal lane: hook edges pending at the
+/// second post settle that item ambiguous/uncertain without posting
+/// it, while the first item revealed in the same phase.
+#[test]
+fn batch_reveal_hook_pending_at_second_post_settles_uncertain() {
+    let mut env = env_with(110_081);
+    let first = win_key(110_081, 2181, "proc-101");
+    let second = win_key(110_082, 2182, "proc-102");
+    for (key, token) in [(&first, "w1"), (&second, "w2")] {
+        admit_member(&mut env, key, "ws1", token, false);
+        script_live(key, token, rect(0, 0, 800, 600), plain_facts());
+        let claim = script_claim(key.hwnd, &identity_of(key));
+        S_ADMIT.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+        S_HIDE.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim)));
+        S_REVEAL.with(|m| m.borrow_mut().insert(key.hwnd, Ok(Revealed::Shown)));
+    }
+    let mut prims = scripted();
+    prims.batch_reveal_claims = s_batch_reveal_gated_moving;
+    let mut native = assemble(&mut env, prims);
+    let hides = native.hide_windows_batch(&[
+        HideBatchItem {
+            token: "w1".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+        HideBatchItem {
+            token: "w2".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
+    ]);
+    assert_eq!(hides, vec![Ok(true), Ok(true)]);
+    assert!(native.hidden_claims.contains_key(&first));
+    assert!(native.hidden_claims.contains_key(&second));
+    // The default hide sim does not flip visibility: model the landed
+    // hides explicitly so only the gated reveal can flip a window back.
+    S_VISIBLE.with(|m| {
+        m.borrow_mut().remove(&first.hwnd);
+        m.borrow_mut().remove(&second.hwnd);
+    });
+    // Armed only now so the hide phase cannot consume the sequence:
+    // trait entry passes, gate for post 1 passes, gate for post 2
+    // sees pending hook edges.
+    S_HOOK_SEQ.with(|m| *m.borrow_mut() = vec![false, false, true]);
+    let results = native.reveal_windows_batch(&["w1", "w2"]);
+    assert_eq!(results, vec![Ok(true), Err(())]);
+    let records = native.take_reveals();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].token.as_deref(), Some("w1"));
+    assert_eq!(records[0].outcome, "revealed");
+    assert_eq!(records[1].token.as_deref(), Some("w2"));
+    assert_eq!(records[1].outcome, "uncertain");
+    assert_eq!(records[1].detail, Some("reveal-uncertain"));
+    assert!(
+        !native.hidden_claims.contains_key(&first),
+        "the cleanly gated reveal retired its claim"
+    );
+    assert!(
+        native.hidden_claims.contains_key(&second),
+        "the hook-blocked reveal keeps its claim"
+    );
+    assert!(S_VISIBLE.with(|m| m.borrow().contains(&first.hwnd)));
+    assert!(!S_VISIBLE.with(|m| m.borrow().contains(&second.hwnd)));
 }
 
 /// Same-pass departure with fullscreen hidden facts still vetoes.

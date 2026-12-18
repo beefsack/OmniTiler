@@ -827,63 +827,6 @@ fn exception_labels_net_change_honestly() {
 }
 
 #[test]
-fn rehide_err_outcome_maps_rehide_vocabulary() {
-    // Every string below mirrors the production `rehide_known_claim` /
-    // `post_visibility` / `query_recovery` vocabulary, including raw
-    // `query_recovery` passthrough errors that must collapse to categories.
-    assert_eq!(
-        rehide_err_outcome("uncertain: rehide pre-read uncertain: target access-denied pid 1234"),
-        ("uncertain", "rehide-pre-read")
-    );
-    assert_eq!(
-        rehide_err_outcome("uncertain: rehide held error: target held e"),
-        ("uncertain", "rehide-held")
-    );
-    assert_eq!(
-        rehide_err_outcome("uncertain: rehide post-pid changed"),
-        ("uncertain", "rehide-post-pid")
-    );
-    assert_eq!(
-        rehide_err_outcome("uncertain: rehide readback mismatch (kept ledger)"),
-        ("uncertain", "rehide-readback-mismatch")
-    );
-    assert_eq!(
-        rehide_err_outcome("uncertain: visibility not observed"),
-        ("uncertain", "rehide-post-unobserved")
-    );
-    assert_eq!(
-        rehide_err_outcome("uncertain: reveal readback error: target identity e"),
-        ("uncertain", "rehide-uncertain")
-    );
-    assert_eq!(
-        rehide_err_outcome("refuse: not a product claim"),
-        ("refused", "rehide-refused")
-    );
-    assert_eq!(
-        rehide_err_outcome("absent: hwnd destroyed"),
-        ("failed", "rehide-absent")
-    );
-    assert_eq!(
-        rehide_err_outcome("error: visibility post failed"),
-        ("failed", "rehide-post-failed")
-    );
-    assert_eq!(
-        rehide_err_outcome("error: target held e"),
-        ("failed", "rehide-error")
-    );
-    assert_eq!(
-        rehide_err_outcome("brand new failure shape"),
-        ("failed", "rehide-unknown")
-    );
-    // No raw error text survives: identities and numbers never reach the log.
-    let (_, detail) =
-        rehide_err_outcome("uncertain: rehide pre-read uncertain: target access-denied pid 1234");
-    assert_eq!(detail, "rehide-pre-read");
-    assert!(!detail.contains("1234"), "raw identity never leaks");
-    vd_teardown();
-}
-
-#[test]
 fn rehide_sweep_counts_honestly_with_capped_samples() {
     let mut f = vd_setup();
     f.state.tick = 91;
@@ -1086,6 +1029,214 @@ fn rehide_trace_pending_caps_at_max_entries_while_total_counts_every_row() {
     assert_eq!(entries[0]["hwnd"], 5000);
     assert_eq!(entries[REHIDE_DIAG_MAX_ENTRIES - 1]["hwnd"], 5015);
     assert_eq!(traced["omitted"], 25 - REHIDE_DIAG_MAX_ENTRIES);
+    vd_teardown();
+}
+
+#[test]
+fn rehide_err_outcome_maps_rehide_vocabulary() {
+    // Every string below mirrors the production rehide vocabulary,
+    // including raw passthrough errors that must collapse to
+    // categories. The batch lane routes its typed outcomes through
+    // synthetic legacy messages, so this mapping stays single-sourced.
+    assert_eq!(
+        rehide_err_outcome("uncertain: rehide pre-read uncertain: target access-denied pid 1234"),
+        ("uncertain", "rehide-pre-read")
+    );
+    assert_eq!(
+        rehide_err_outcome("uncertain: rehide held error: target held e"),
+        ("uncertain", "rehide-held")
+    );
+    assert_eq!(
+        rehide_err_outcome("uncertain: rehide post-pid changed"),
+        ("uncertain", "rehide-post-pid")
+    );
+    assert_eq!(
+        rehide_err_outcome("uncertain: rehide readback mismatch (kept ledger)"),
+        ("uncertain", "rehide-readback-mismatch")
+    );
+    assert_eq!(
+        rehide_err_outcome("uncertain: visibility not observed"),
+        ("uncertain", "rehide-post-unobserved")
+    );
+    assert_eq!(
+        rehide_err_outcome("uncertain: reveal readback error: target identity e"),
+        ("uncertain", "rehide-uncertain")
+    );
+    assert_eq!(
+        rehide_err_outcome("refuse: not a product claim"),
+        ("refused", "rehide-refused")
+    );
+    assert_eq!(
+        rehide_err_outcome("absent: hwnd destroyed"),
+        ("failed", "rehide-absent")
+    );
+    assert_eq!(
+        rehide_err_outcome("error: visibility post failed"),
+        ("failed", "rehide-post-failed")
+    );
+    assert_eq!(
+        rehide_err_outcome("error: target held e"),
+        ("failed", "rehide-error")
+    );
+    assert_eq!(
+        rehide_err_outcome("brand new failure shape"),
+        ("failed", "rehide-unknown")
+    );
+    // No raw error text survives: identities and numbers never reach the log.
+    let (_, detail) =
+        rehide_err_outcome("uncertain: rehide pre-read uncertain: target access-denied pid 1234");
+    assert_eq!(detail, "rehide-pre-read");
+    assert!(!detail.contains("1234"), "raw identity never leaks");
+    vd_teardown();
+}
+
+#[test]
+fn rehide_drain_emits_shared_batch_attribution_once() {
+    // The shared batch poll note and bulk ledger total drained from
+    // the accumulator emit co-resident with their phase's preserved
+    // rows, counted once at batch level: per-row poll fields stay
+    // zero, and an earlier refused row for the same HWND is never
+    // relabelled batch-settled.
+    use crate::product_hide::sys::{PollNote, VIEW_POST_API_SHOW, VisibilityPostDiag};
+    let row = |hwnd: u64, posted: bool| VisibilityPostDiag {
+        hwnd,
+        hide: true,
+        api: VIEW_POST_API_SHOW,
+        flags: None,
+        cmd: Some(0),
+        posted,
+        call_mono_ms: 30,
+        ret_mono_ms: 31,
+        poll_wait_ms: 0,
+        poll_sleeps: 0,
+        poll_outcome: "not-run",
+        ledger_ms: 0,
+    };
+    let mut f = vd_setup();
+    f.state.tick = 95;
+    f.state.trace = true;
+    f.state.vis_diag.rehide_posts.push(row(6001, false));
+    f.state.vis_diag.rehide_posts.begin_batch(true);
+    f.state.vis_diag.rehide_posts.push(row(6001, true));
+    f.state.vis_diag.rehide_posts.push(row(6002, true));
+    f.state.vis_diag.rehide_posts.note_batch_poll(&PollNote {
+        wait_ms: 42,
+        sleeps: 3,
+        outcome: "batch-observed",
+    });
+    f.state.vis_diag.rehide_posts.note_batch_ledger(9);
+    // A second same-direction batch in the same drain, reusing HWND
+    // 6001: its poll must join only its own row, never the first
+    // batch's rows or the refused precursor.
+    f.state.vis_diag.rehide_posts.begin_batch(true);
+    f.state.vis_diag.rehide_posts.push(row(6001, true));
+    f.state.vis_diag.rehide_posts.note_batch_poll(&PollNote {
+        wait_ms: 7,
+        sleeps: 1,
+        outcome: "batch-observed",
+    });
+    f.state.vis_diag.rehide_posts.note_batch_ledger(3);
+    drain_rehide_posts(&mut f.state);
+    let traced = flush_rehide_trace(&mut f.state).expect("armed flush emits");
+    let entries = traced["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0]["posted"], serde_json::json!(false));
+    assert_eq!(
+        entries[0]["poll_outcome"], "not-run",
+        "stale refused row keeps its own verdict"
+    );
+    for entry in &entries[1..] {
+        assert_eq!(entry["poll_outcome"], "batch");
+        assert_eq!(
+            entry["poll_wait_ms"], 0,
+            "the shared wait never stamps per-row fields"
+        );
+    }
+    let polls = traced["batch_polls"].as_array().expect("batch poll notes");
+    assert_eq!(polls.len(), 2);
+    assert_eq!(polls[0]["wait_ms"], 42);
+    assert_eq!(polls[0]["sleeps"], 3);
+    assert_eq!(polls[0]["outcome"], "batch-observed");
+    assert_eq!(polls[1]["wait_ms"], 7);
+    let details = traced["batch_details"].as_array().expect("batch details");
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0]["first_ordinal"], 1);
+    assert_eq!(details[0]["count"], 2);
+    assert_eq!(details[0]["hide"], true);
+    assert_eq!(details[0]["ledger_ms"], 9);
+    assert_eq!(
+        details[1]["first_ordinal"], 3,
+        "second batch joins only its own ordinal range"
+    );
+    assert_eq!(details[1]["count"], 1);
+    assert_eq!(details[1]["hide"], true);
+    assert_eq!(details[1]["ledger_ms"], 3);
+    assert_eq!(traced["batch_ledger_ms"], 12);
+    vd_advance(&mut f, 1100);
+    assert!(
+        flush_rehide_trace(&mut f.state).is_none(),
+        "shared cost drains exactly once"
+    );
+    vd_teardown();
+}
+
+/// A batch phase whose posts all land past the retained-row cap:
+/// no row is relabelled (nothing retained), the omitted count stays
+/// honest, and the join note still records the exact range, count,
+/// direction, and ledger total for the unretained posts.
+#[test]
+fn rehide_batch_trace_past_cap_keeps_range() {
+    use crate::product_hide::sys::{
+        MAX_VISIBILITY_POSTS, PollNote, VIEW_POST_API_SHOW, VisibilityPostDiag,
+    };
+    let row = |hwnd: u64| VisibilityPostDiag {
+        hwnd,
+        hide: true,
+        api: VIEW_POST_API_SHOW,
+        flags: None,
+        cmd: Some(0),
+        posted: true,
+        call_mono_ms: 30,
+        ret_mono_ms: 31,
+        poll_wait_ms: 0,
+        poll_sleeps: 0,
+        poll_outcome: "not-run",
+        ledger_ms: 0,
+    };
+    let mut f = vd_setup();
+    f.state.tick = 96;
+    f.state.trace = true;
+    for n in 0..MAX_VISIBILITY_POSTS {
+        f.state.vis_diag.rehide_posts.push(row(8000 + n as u64));
+    }
+    f.state.vis_diag.rehide_posts.begin_batch(true);
+    f.state.vis_diag.rehide_posts.push(row(6001));
+    f.state.vis_diag.rehide_posts.push(row(6002));
+    f.state.vis_diag.rehide_posts.note_batch_poll(&PollNote {
+        wait_ms: 5,
+        sleeps: 1,
+        outcome: "batch-observed",
+    });
+    f.state.vis_diag.rehide_posts.note_batch_ledger(4);
+    drain_rehide_posts(&mut f.state);
+    let traced = flush_rehide_trace(&mut f.state).expect("armed flush emits");
+    let entries = traced["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), MAX_VISIBILITY_POSTS);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["poll_outcome"] == "not-run"),
+        "no retained row is relabelled by the past-cap batch"
+    );
+    assert_eq!(traced["omitted"], 2);
+    let details = traced["batch_details"].as_array().expect("batch details");
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["first_ordinal"], MAX_VISIBILITY_POSTS);
+    assert_eq!(details[0]["count"], 2);
+    assert_eq!(details[0]["hide"], true);
+    assert_eq!(details[0]["wait_ms"], 5);
+    assert_eq!(details[0]["ledger_ms"], 4);
+    assert_eq!(traced["batch_ledger_ms"], 4);
     vd_teardown();
 }
 

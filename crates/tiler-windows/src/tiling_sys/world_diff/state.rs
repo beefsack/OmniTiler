@@ -624,6 +624,16 @@ pub(in super::super) struct ApplyStats {
     /// Trace-only count of every executed visibility post this pass,
     /// including rows past the [`MAX_VISIBILITY_DIAG`] storage cap.
     pub(in super::super) visibility_total: usize,
+    /// Trace-only shared batch attribution this pass: one join note
+    /// per batch phase (in batch order) for the posts whose rows
+    /// carry `poll_outcome: "batch"`. The shared wait is counted
+    /// here once, never stamped onto per-row poll fields. Ranges
+    /// are offset to pass-stream ordinals at drain time.
+    pub(in super::super) visibility_batch_polls: Vec<crate::product_hide::sys::BatchPollNote>,
+    /// Trace-only summed bulk ledger time of this pass's batch
+    /// phases, counted once at batch level (per-row `ledger_ms`
+    /// stays zero for batch posts).
+    pub(in super::super) visibility_batch_ledger_ms: u64,
     /// Trace-only all-show post boundary: the latest accepted show
     /// `ret_mono_ms` across the drained post rows (`hide == false` with a
     /// posted verdict) this pass. `None` when no show posted (empty arrival,

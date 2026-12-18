@@ -215,6 +215,62 @@ pub fn wait_timer_message() -> TimerMessage {
     }
 }
 
+/// Test-only harness around the native thread queue: post one
+/// harmless marked thread message to the calling thread. The
+/// marker is an ordinary user message with distinct payloads, so a
+/// test can prove the exact message still queued after a wait that
+/// must not pump owner messages. Returns false when the queue
+/// refused the post.
+#[cfg(test)]
+pub(crate) fn post_test_thread_marker(message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+    let thread_id = unsafe { GetCurrentThreadId() };
+    unsafe { PostThreadMessageW(thread_id, message, wparam, lparam) != 0 }
+}
+
+/// Test-only harness around the native thread queue: remove and
+/// return the oldest queued thread message matching all three
+/// marker fields. Non-matching messages are removed and discarded
+/// first (tests isolate one thread queue and post only the marker),
+/// and `None` means the queue held no such message. Removal starts
+/// only after a non-removing peek has seen the first matching
+/// message; a match that is no longer present reports `None`.
+#[cfg(test)]
+pub(crate) fn take_test_thread_marker(
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<(u32, usize, isize)> {
+    let matches =
+        |msg: &MSG| msg.message == message && msg.wParam == wparam && msg.lParam == lparam;
+    let mut seen_peek = false;
+    let mut peeked: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { PeekMessageW(&mut peeked, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) } != 0 {
+        if matches(&peeked) {
+            seen_peek = true;
+            break;
+        }
+        let mut discarded: MSG = unsafe { std::mem::zeroed() };
+        if unsafe { PeekMessageW(&mut discarded, std::ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+            break;
+        }
+    }
+    if !seen_peek {
+        return None;
+    }
+    let mut removed: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        if unsafe { PeekMessageW(&mut removed, std::ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+            return None;
+        }
+        if matches(&removed) {
+            return Some((removed.message, removed.wParam, removed.lParam));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

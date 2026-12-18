@@ -71,6 +71,11 @@ pub(super) struct VisibilityDiagnostics {
     /// correction never strands behind the sweep summary throttle.
     pub(super) rehide_trace_pending: Vec<crate::product_hide::sys::VisibilityPostDiag>,
     pub(super) rehide_trace_total: usize,
+    /// Shared batch join notes retained with the pending rehide rows
+    /// so a throttled emission carries the same phase association.
+    /// Ranges are offset to pending-stream ordinals at drain time.
+    pub(super) rehide_trace_batch_pending: Vec<crate::product_hide::sys::BatchPollNote>,
+    pub(super) rehide_trace_batch_ledger_ms: u64,
     pub(super) rehide_trace_last_emit: Option<Instant>,
     /// Last domain-deferral reason per `(output, workspace)` for
     /// transition-only `reconcile-deferred` logging: the first deferral,
@@ -170,37 +175,6 @@ pub(super) fn reveal_outcome(outcome: &ProductTeardown) -> &'static str {
     }
 }
 
-/// Categorical (outcome, detail) for one failed `rehide_known_claim` `Err`,
-/// drawn from the rehide contract vocabulary only. `rehide-*` details name
-/// the failing leg; raw `query_recovery` passthrough errors collapse to the
-/// contract category without raw text. Never raw error text.
-pub(super) fn rehide_err_outcome(message: &str) -> (&'static str, &'static str) {
-    if let Some(rest) = message.strip_prefix("uncertain: rehide pre-read ") {
-        let _ = rest;
-        ("uncertain", "rehide-pre-read")
-    } else if message.starts_with("uncertain: rehide held ") {
-        ("uncertain", "rehide-held")
-    } else if message.starts_with("uncertain: rehide post-pid") {
-        ("uncertain", "rehide-post-pid")
-    } else if message.starts_with("uncertain: rehide readback mismatch") {
-        ("uncertain", "rehide-readback-mismatch")
-    } else if message.starts_with("uncertain: visibility not observed") {
-        ("uncertain", "rehide-post-unobserved")
-    } else if message.starts_with("uncertain:") {
-        ("uncertain", "rehide-uncertain")
-    } else if message.starts_with("refuse:") {
-        ("refused", "rehide-refused")
-    } else if message.starts_with("absent:") {
-        ("failed", "rehide-absent")
-    } else if message.starts_with("error: visibility post failed") {
-        ("failed", "rehide-post-failed")
-    } else if message.starts_with("error:") {
-        ("failed", "rehide-error")
-    } else {
-        ("failed", "rehide-unknown")
-    }
-}
-
 /// Accumulate one rehide-sweep outcome into the per-second buckets: honest
 /// instance counts always, opaque sample windows up to the per-bucket cap
 /// (same window lists once per bucket). Emits nothing; [`flush_rehide_diag`]
@@ -277,12 +251,61 @@ pub(super) fn flush_rehide_diag(state: &mut TileLoop) -> Option<serde_json::Valu
     }))
 }
 
+/// Legacy rehide error vocabulary: map one product rehide failure
+/// message onto its categorical `(outcome, detail)` trace pair. Raw
+/// error text (identities, numbers) never survives into the log. The
+/// batch lane routes its typed outcomes through synthetic legacy
+/// messages so this mapping stays the single vocabulary source.
+pub(super) fn rehide_err_outcome(message: &str) -> (&'static str, &'static str) {
+    if let Some(rest) = message.strip_prefix("uncertain: rehide pre-read ") {
+        let _ = rest;
+        ("uncertain", "rehide-pre-read")
+    } else if message.starts_with("uncertain: rehide held ") {
+        ("uncertain", "rehide-held")
+    } else if message.starts_with("uncertain: rehide post-pid") {
+        ("uncertain", "rehide-post-pid")
+    } else if message.starts_with("uncertain: rehide readback mismatch") {
+        ("uncertain", "rehide-readback-mismatch")
+    } else if message.starts_with("uncertain: visibility not observed") {
+        ("uncertain", "rehide-post-unobserved")
+    } else if message.starts_with("uncertain:") {
+        ("uncertain", "rehide-uncertain")
+    } else if message.starts_with("refuse:") {
+        ("refused", "rehide-refused")
+    } else if message.starts_with("absent:") {
+        ("failed", "rehide-absent")
+    } else if message.starts_with("error: visibility post failed") {
+        ("failed", "rehide-post-failed")
+    } else if message.starts_with("error:") {
+        ("failed", "rehide-error")
+    } else {
+        ("failed", "rehide-unknown")
+    }
+}
+
 /// Drain one sweep's executed rehide posts into the pending trace rows.
 /// Rows past the pending cap fold into the honest total; the retained
 /// rows keep execution order. Emits nothing.
 pub(super) fn drain_rehide_posts(state: &mut TileLoop) {
     let (rows, total) = state.vis_diag.rehide_posts.take();
+    // Ranges are accumulator-local at the source; offset them to
+    // pending-stream ordinals before this sweep extends the total
+    // (retained pending rows are a strict prefix since the last
+    // flush, so ordinal == pending index).
+    let stream_base = state.vis_diag.rehide_trace_total as u64;
     state.vis_diag.rehide_trace_total = state.vis_diag.rehide_trace_total.saturating_add(total);
+    let (batch_polls, batch_ledger_ms) = state.vis_diag.rehide_posts.take_batch();
+    state
+        .vis_diag
+        .rehide_trace_batch_pending
+        .extend(batch_polls.into_iter().map(|mut note| {
+            note.first_ordinal = note.first_ordinal.saturating_add(stream_base);
+            note
+        }));
+    state.vis_diag.rehide_trace_batch_ledger_ms = state
+        .vis_diag
+        .rehide_trace_batch_ledger_ms
+        .saturating_add(batch_ledger_ms);
     let room = REHIDE_DIAG_MAX_ENTRIES.saturating_sub(state.vis_diag.rehide_trace_pending.len());
     state
         .vis_diag
@@ -303,7 +326,11 @@ pub(super) fn flush_rehide_trace(state: &mut TileLoop) -> Option<serde_json::Val
     }
     let tick = state.tick;
     let diag = &mut state.vis_diag;
-    if diag.rehide_trace_total == 0 && diag.rehide_trace_pending.is_empty() {
+    if diag.rehide_trace_total == 0
+        && diag.rehide_trace_pending.is_empty()
+        && diag.rehide_trace_batch_pending.is_empty()
+        && diag.rehide_trace_batch_ledger_ms == 0
+    {
         return None;
     }
     let now = hint_now();
@@ -315,6 +342,8 @@ pub(super) fn flush_rehide_trace(state: &mut TileLoop) -> Option<serde_json::Val
     }
     let pending = std::mem::take(&mut diag.rehide_trace_pending);
     let total = std::mem::take(&mut diag.rehide_trace_total);
+    let batch_pending = std::mem::take(&mut diag.rehide_trace_batch_pending);
+    let batch_ledger_ms = std::mem::take(&mut diag.rehide_trace_batch_ledger_ms);
     diag.rehide_trace_last_emit = Some(now);
     let shown = pending.len().min(REHIDE_DIAG_MAX_ENTRIES);
     let entries: Vec<serde_json::Value> = pending
@@ -338,10 +367,42 @@ pub(super) fn flush_rehide_trace(state: &mut TileLoop) -> Option<serde_json::Val
         })
         .collect();
     let omitted = total.saturating_sub(shown);
+    // Shared batch attribution co-emitted with its phase's rows: one
+    // poll note per batch plus the summed bulk ledger time, counted
+    // once here (per-row poll wait and ledger stay zero on batch rows).
+    let batch_polls: Vec<serde_json::Value> = batch_pending
+        .iter()
+        .map(|note| {
+            serde_json::json!({
+                "wait_ms": note.poll.wait_ms,
+                "sleeps": note.poll.sleeps,
+                "outcome": note.poll.outcome,
+            })
+        })
+        .collect();
+    // Join details: the range/count/direction/ledger association
+    // between those poll notes and the emitted entries.
+    let batch_details: Vec<serde_json::Value> = batch_pending
+        .iter()
+        .map(|note| {
+            serde_json::json!({
+                "first_ordinal": note.first_ordinal,
+                "count": note.count,
+                "hide": note.hide,
+                "wait_ms": note.poll.wait_ms,
+                "sleeps": note.poll.sleeps,
+                "outcome": note.poll.outcome,
+                "ledger_ms": note.ledger_ms,
+            })
+        })
+        .collect();
     Some(serde_json::json!({
         "event": "rehide-trace",
         "tick": tick,
         "entries": entries,
+        "batch_polls": batch_polls,
+        "batch_details": batch_details,
+        "batch_ledger_ms": batch_ledger_ms,
         "omitted": omitted,
     }))
 }

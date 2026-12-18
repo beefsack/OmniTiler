@@ -128,14 +128,17 @@ fn genuine_reveal_records_one_production_row_and_noop_records_none() {
         native.take_reveals().is_empty(),
         "a hide is never a reveal row"
     );
-    // Refused reveal: the claim stays and the attempt is recorded.
+    // Definite reveal refusal: the product post rejected, so the
+    // switch settles not-arrived (never ambiguous) and the attempt
+    // records refused - the serial vocabulary restored.
     S_REVEAL.with(|m| {
         m.borrow_mut()
             .insert(rig.leaving.hwnd, Err("refused: scripted".to_owned()))
     });
-    assert!(
-        !native.switch_view(&rig.out, &ws1).expect("refusal settles"),
-        "refused reveal reports no arrival"
+    assert_eq!(
+        native.switch_view(&rig.out, &ws1),
+        Ok(false),
+        "refused reveal reports no arrival without ambiguity"
     );
     assert!(native.hidden_claims.contains_key(&rig.leaving));
     let refused = native.take_reveals();
@@ -172,7 +175,7 @@ fn absent_reveal_is_recorded_as_retired() {
             .insert(rig.leaving.hwnd, Ok(Revealed::Retired))
     });
 
-    assert!(!native.reveal_window("w1").expect("retire absent member"));
+    assert!(!native.reveal_windows_batch(&["w1"])[0].expect("retire absent member"));
     assert!(!native.hidden_claims.contains_key(&rig.leaving));
     let rows = native.take_reveals();
     assert_eq!(rows.len(), 1);

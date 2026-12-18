@@ -164,6 +164,8 @@ fn stats_shell() -> super::super::world_diff::ApplyStats {
         foreground_meta_omitted: 0,
         visibility_posts: Vec::new(),
         visibility_total: 0,
+        visibility_batch_polls: Vec::new(),
+        visibility_batch_ledger_ms: 0,
         show_posts_done_mono_ms: None,
         arrivals_visible_mono_ms: None,
         departures_hidden_mono_ms: None,
@@ -1318,6 +1320,91 @@ fn visibility_posts_log_quiet_observation() {
         capped_value["visibility_posts_omitted"],
         serde_json::json!(3)
     );
+}
+
+/// Shared batch attribution serializes alongside the preserved post
+/// rows at world-apply: one poll note per batch phase plus the summed
+/// bulk ledger time, counted once at batch level while the batch rows
+/// themselves keep zero per-row poll/ledger fields.
+#[test]
+fn visibility_batch_attribution_serializes_with_posts() {
+    use crate::product_hide::sys::{PollNote, VIEW_POST_API_POS, VisibilityPostDiag};
+    let empty_members: Vec<tiler_core::world_report::MemberAttempt> = Vec::new();
+    let empty_views = Vec::new();
+    let empty_frames: Vec<tiler_core::world_report::FrameAttempt> = Vec::new();
+    let idle_reply = reply_shell();
+    let mut stats = super::super::world_diff::ApplyStats::default();
+    stats.note_visibility_post(VisibilityPostDiag {
+        hwnd: 7001,
+        hide: true,
+        api: VIEW_POST_API_POS,
+        flags: None,
+        cmd: None,
+        posted: true,
+        call_mono_ms: 11,
+        ret_mono_ms: 13,
+        poll_wait_ms: 0,
+        poll_sleeps: 0,
+        poll_outcome: "batch",
+        ledger_ms: 0,
+    });
+    stats
+        .visibility_batch_polls
+        .push(crate::product_hide::sys::BatchPollNote {
+            first_ordinal: 0,
+            count: 1,
+            hide: true,
+            poll: PollNote {
+                wait_ms: 37,
+                sleeps: 2,
+                outcome: "batch-observed",
+            },
+            ledger_ms: 11,
+        });
+    stats.visibility_batch_ledger_ms = 11;
+    let value = apply_diag_value(
+        11,
+        &idle_reply,
+        "accepted",
+        "observation",
+        &stats,
+        &empty_members,
+        &empty_views,
+        None,
+        &empty_frames,
+        &[],
+        serde_json::json!({}),
+        None,
+        false,
+        &report_shell(vec![]),
+        &[],
+        None,
+    );
+    let rows = value["visibility_posts"]
+        .as_array()
+        .expect("visibility rows");
+    assert_eq!(rows.len(), 1, "original post rows are preserved");
+    assert_eq!(rows[0]["poll_outcome"], "batch");
+    assert_eq!(rows[0]["poll_wait_ms"], 0);
+    assert_eq!(rows[0]["ledger_ms"], 0);
+    let polls = value["visibility_batch_polls"]
+        .as_array()
+        .expect("batch poll notes");
+    assert_eq!(polls.len(), 1);
+    assert_eq!(polls[0]["wait_ms"], 37);
+    assert_eq!(polls[0]["sleeps"], 2);
+    assert_eq!(polls[0]["outcome"], "batch-observed");
+    let batches = value["visibility_batches"]
+        .as_array()
+        .expect("batch join details");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0]["first_ordinal"], 0);
+    assert_eq!(batches[0]["count"], 1);
+    assert_eq!(batches[0]["hide"], true);
+    assert_eq!(batches[0]["wait_ms"], 37);
+    assert_eq!(batches[0]["outcome"], "batch-observed");
+    assert_eq!(batches[0]["ledger_ms"], 11);
+    assert_eq!(value["visibility_batch_ledger_ms"], 11);
 }
 
 /// Executed geometry setters serialize honestly: frame rows render

@@ -34,8 +34,21 @@ pub(crate) fn pre_hide_checks(
     claim: &WindowIdentity,
     dir: &Path,
 ) -> Result<(ProductSnapshot, HeldProcess)> {
-    check_claim_shape(claim)?;
     verify_watcher_ready(dir, owner)?;
+    prepare_hide(owner, claim)
+}
+
+/// Watcher-free hide preparation: shape, identity-only pre-read, and
+/// target hold, with no ledger or visibility effect. The batch path
+/// verifies the watcher once for the whole phase and then prepares
+/// each window through here; the single path keeps its per-window
+/// watcher check in [`pre_hide_checks`]. The caller commits
+/// ([`commit_hide_claim`] or the batch bulk commit) before posting.
+pub(crate) fn prepare_hide(
+    owner: &ProcessIdentity,
+    claim: &WindowIdentity,
+) -> Result<(ProductSnapshot, HeldProcess)> {
+    check_claim_shape(claim)?;
     let pre = query_recovery(claim.hwnd, owner)?;
     if pre.pid != claim.process.pid
         || pre.process != claim.process
@@ -101,51 +114,69 @@ pub(crate) fn commit_hide_claim(
     durable: &WindowIdentity,
     ledger_ms: &mut u64,
 ) -> Result<HideCommit> {
-    let committed = store.committed().map_err(store_err)?;
-    let Some(existing) = committed else {
-        return Err(err("refuse: ledger missing under owner lease"));
-    };
-    if existing.owner != *owner {
-        return Err(err("refuse: ledger owner changed under lease"));
-    }
-    if let Some(row) = existing.windows.iter().find(|w| w.hwnd == durable.hwnd) {
-        let exact = row.kind == WindowClaimKind::Product
-            && row.process == durable.process
-            && row.tag == durable.tag;
-        if !exact {
-            return Err(err("refuse: hide claim collides with existing ledger row"));
-        }
-        if row.hide_uncertain {
-            return Ok(HideCommit::Pending(row.clone()));
-        }
-        let mut rearmed = row.clone();
-        rearmed.hide_uncertain = true;
-        let windows: Vec<WindowIdentity> = existing
-            .windows
-            .iter()
-            .map(|w| {
-                if w.hwnd == durable.hwnd {
-                    rearmed.clone()
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        let t0 = std::time::Instant::now();
-        let result = commit_windows(store, owner, windows);
-        *ledger_ms =
-            ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-        result?;
-        return Ok(HideCommit::Committed(rearmed));
-    }
-    let mut windows = existing.windows;
-    windows.push(durable.clone());
+    // Once-read edit: the decision and the publish share the single
+    // parse inside `edit_committed` (owner gate and staged-clear
+    // overlay identical to the former read-then-commit sequence,
+    // which re-parsed on every nested commit).
+    let mut decision: Option<std::result::Result<HideCommit, &'static str>> = None;
     let t0 = std::time::Instant::now();
-    let result = commit_windows(store, owner, windows);
-    *ledger_ms =
-        ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-    result?;
-    Ok(HideCommit::Committed(durable.clone()))
+    let applied = store
+        .edit_committed(owner, |existing| {
+            if let Some(row) = existing.windows.iter().find(|w| w.hwnd == durable.hwnd) {
+                let exact = row.kind == WindowClaimKind::Product
+                    && row.process == durable.process
+                    && row.tag == durable.tag;
+                if !exact {
+                    decision = Some(Err("refuse: hide claim collides with existing ledger row"));
+                    return None;
+                }
+                if row.hide_uncertain {
+                    decision = Some(Ok(HideCommit::Pending(row.clone())));
+                    return None;
+                }
+                let mut rearmed = row.clone();
+                rearmed.hide_uncertain = true;
+                decision = Some(Ok(HideCommit::Committed(rearmed.clone())));
+                return Some(crate::model::RecoveryLedger {
+                    v: crate::model::LEDGER_SCHEMA_VERSION,
+                    owner: existing.owner.clone(),
+                    windows: existing
+                        .windows
+                        .iter()
+                        .map(|w| {
+                            if w.hwnd == durable.hwnd {
+                                rearmed.clone()
+                            } else {
+                                w.clone()
+                            }
+                        })
+                        .collect(),
+                    mouse_snap: existing.mouse_snap,
+                });
+            }
+            decision = Some(Ok(HideCommit::Committed(durable.clone())));
+            let mut windows = existing.windows.clone();
+            windows.push(durable.clone());
+            Some(crate::model::RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: existing.owner.clone(),
+                windows,
+                mouse_snap: existing.mouse_snap,
+            })
+        })
+        .map_err(store_err)?;
+    let _ = applied;
+    match decision {
+        Some(Ok(HideCommit::Committed(marked))) => {
+            *ledger_ms =
+                ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+            Ok(HideCommit::Committed(marked))
+        }
+        Some(Ok(HideCommit::Pending(row))) => Ok(HideCommit::Pending(row)),
+        Some(Err(msg)) => Err(err(msg)),
+        // The closure never ran: the ledger is missing under the lease.
+        None => Err(err("refuse: ledger missing under owner lease")),
+    }
 }
 
 /// Nonactivating show command for one reveal, from the durable ledger

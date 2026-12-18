@@ -103,7 +103,7 @@ pub use fs::{
     watch_raw_handle, watch_signaled,
 };
 pub use hooks::{
-    LocationPump, WinEvent, WinEventHook, WinEventSink, install_taskbar_hook,
+    LocationPump, VisibilityPump, WinEvent, WinEventHook, WinEventSink, install_taskbar_hook,
     install_win_event_hook, install_win_event_hook_for_pid, set_win_event_sink,
     take_taskbar_events,
 };
@@ -152,10 +152,14 @@ pub use pump::{
     MsgWaitOutcome, TimerMessage, drain_messages, drain_messages_bounded, msg_wait, msg_wait_raw,
 };
 pub use pump::{kill_thread_timer, prime_thread_queue, set_thread_timer, wait_timer_message};
+#[cfg(test)]
+pub(crate) use pump::{post_test_thread_marker, take_test_thread_marker};
 pub use raw_input::{RawPointerDiag, RawPointerService, pointer_activity};
 pub use settings_dialog::{DiscardEnd, PreviewEnd, ask_discard, ask_preview, show_info};
 pub use shell::open_url;
-pub use sync::{create_auto_reset_event, event_signaled, signal_event, wait_event};
+pub use sync::{
+    create_auto_reset_event, event_signaled, signal_event, wait_event, wait_event_timeout,
+};
 pub use sysparam::{get_win_arranging, set_win_arranging_session};
 #[cfg(test)]
 pub use test_window::TestWindow;

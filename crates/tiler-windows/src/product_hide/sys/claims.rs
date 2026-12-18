@@ -185,7 +185,11 @@ pub(crate) fn rehide_known_claim_traced(
 /// carries the full expected process plus the exact nonce. Any ledger
 /// with a same-HWND claim, any unreadable ledger, or any process/nonce
 /// mismatch retains the residue. Never fails: the caller's error stands.
-fn maybe_cleanup_orphan(store: &LedgerStore, owner: &ProcessIdentity, claim: &WindowIdentity) {
+pub(crate) fn maybe_cleanup_orphan(
+    store: &LedgerStore,
+    owner: &ProcessIdentity,
+    claim: &WindowIdentity,
+) {
     let committed = match store.committed() {
         Ok(Some(record)) => record,
         // Unreadable or absent ledger: retain, never touch the window.
@@ -396,47 +400,6 @@ pub fn hide_managed_claim_nonactivating(
     hide_managed_claim_with_mode(store, owner, claim, dir, VisibilityMode::NonactivatingPos)
 }
 
-/// Traced nonactivating hide for the world route (see
-/// [`hide_managed_claim_with_mode_traced`]).
-pub(crate) fn hide_managed_claim_nonactivating_traced(
-    store: &LedgerStore,
-    owner: &ProcessIdentity,
-    claim: &WindowIdentity,
-    dir: &Path,
-    sink: Option<&mut VisibilityPostTrace>,
-) -> Result<WindowIdentity> {
-    hide_managed_claim_with_mode_traced(
-        store,
-        owner,
-        claim,
-        dir,
-        VisibilityMode::NonactivatingPos,
-        sink,
-    )
-}
-
-pub(super) fn commit_windows(
-    store: &LedgerStore,
-    owner: &ProcessIdentity,
-    windows: Vec<WindowIdentity>,
-) -> Result<()> {
-    let committed = store.committed().map_err(store_err)?;
-    let Some(existing) = committed else {
-        return Err(err("refuse: ledger missing under owner lease"));
-    };
-    if existing.owner != *owner {
-        return Err(err("refuse: ledger owner changed under lease"));
-    }
-    store
-        .commit(&crate::model::RecoveryLedger {
-            v: crate::model::LEDGER_SCHEMA_VERSION,
-            owner: owner.clone(),
-            windows,
-            mouse_snap: existing.mouse_snap,
-        })
-        .map_err(store_err)
-}
-
 pub fn reveal_product_claim(
     store: &LedgerStore,
     owner: &ProcessIdentity,
@@ -607,26 +570,31 @@ pub(crate) fn remove_product_note(
     hwnd: u64,
     ledger_ms: &mut u64,
 ) -> Result<()> {
-    let committed = store.committed().map_err(store_err)?;
-    let Some(existing) = committed else {
-        return Ok(());
-    };
-    if existing.owner != *owner {
-        return Err(err("refuse: ledger owner changed under lease"));
-    }
+    // Once-read edit. A missing ledger or an
+    // absent row declines the edit: no publish runs, where the former
+    // sequence committed the unchanged windows vector anyway.
     let t0 = std::time::Instant::now();
-    let result = commit_windows(
-        store,
-        owner,
-        existing
-            .windows
-            .into_iter()
-            .filter(|w| w.hwnd != hwnd)
-            .collect(),
-    );
+    let result = store
+        .edit_committed(owner, |existing| {
+            if !existing.windows.iter().any(|w| w.hwnd == hwnd) {
+                return None;
+            }
+            Some(crate::model::RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: existing.owner.clone(),
+                windows: existing
+                    .windows
+                    .iter()
+                    .filter(|w| w.hwnd != hwnd)
+                    .cloned()
+                    .collect(),
+                mouse_snap: existing.mouse_snap,
+            })
+        })
+        .map_err(store_err);
     *ledger_ms =
         ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-    result
+    result.map(|_| ())
 }
 
 /// Rewrite one ledger row's uncertain-hide mark under the owner lease:
@@ -645,39 +613,46 @@ fn update_hide_uncertain_note(
     value: bool,
     ledger_ms: &mut u64,
 ) -> Result<Option<(WindowIdentity, bool)>> {
-    let committed = store.committed().map_err(store_err)?;
-    let Some(existing) = committed else {
-        return Ok(None);
-    };
-    if existing.owner != *owner {
-        return Err(err("refuse: ledger owner changed under lease"));
-    }
-    let Some(row) = existing.windows.iter().find(|w| w.hwnd == hwnd) else {
-        return Ok(None);
-    };
-    let already = row.hide_uncertain == value;
-    let mut updated = row.clone();
-    updated.hide_uncertain = value;
-    if already {
-        return Ok(Some((updated, true)));
-    }
-    let windows: Vec<WindowIdentity> = existing
-        .windows
-        .iter()
-        .map(|w| {
-            if w.hwnd == hwnd {
-                updated.clone()
-            } else {
-                w.clone()
-            }
-        })
-        .collect();
+    // Once-read edit: decision and publish share
+    // the single parse; an already-carried value declines the edit and
+    // reports `already == true` with no commit, as before.
+    let mut outcome: Option<(WindowIdentity, bool)> = None;
+    let mut published = false;
     let t0 = std::time::Instant::now();
-    let result = commit_windows(store, owner, windows);
-    *ledger_ms =
-        ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-    result?;
-    Ok(Some((updated, false)))
+    let applied = store
+        .edit_committed(owner, |existing| {
+            let row = existing.windows.iter().find(|w| w.hwnd == hwnd)?;
+            let mut updated = row.clone();
+            updated.hide_uncertain = value;
+            if row.hide_uncertain == value {
+                outcome = Some((updated, true));
+                return None;
+            }
+            outcome = Some((updated.clone(), false));
+            published = true;
+            Some(crate::model::RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: existing.owner.clone(),
+                windows: existing
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        if w.hwnd == hwnd {
+                            updated.clone()
+                        } else {
+                            w.clone()
+                        }
+                    })
+                    .collect(),
+                mouse_snap: existing.mouse_snap,
+            })
+        })
+        .map_err(store_err)?;
+    if published && applied.is_some() {
+        *ledger_ms =
+            ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+    }
+    Ok(outcome)
 }
 
 /// Observation of one claimed uncertain hide against fresh live state:
@@ -785,6 +760,15 @@ pub fn observe_uncertain_hide(
     Ok(UncertainHideObservation::Confirmed(confirmed))
 }
 
+/// Hookless batch reveal of every committed product claim, in ledger
+/// order. This is the teardown/restore entry: it posts
+/// `ShowWindowAsync` without pumping owner messages and settles all
+/// windows under one shared deadline (see the batch module), retiring
+/// proved rows in one ledger commit. The returned genuine list holds
+/// only genuine unresolved claims (reveal errors); a verified-visible
+/// pending hold reports typed `ProductTeardown::Uncertain` with no
+/// genuine entry, exactly as the former per-window loop classified
+/// `Ok(Uncertain)` versus `Err`.
 pub fn reveal_all_product(
     store: &LedgerStore,
     owner: &ProcessIdentity,
@@ -800,16 +784,29 @@ pub fn reveal_all_product(
                 .collect()
         })
         .unwrap_or_default();
-    let mut outcomes = Vec::new();
-    let mut uncertain = Vec::new();
-    for claim in &claims {
-        match reveal_product_claim(store, owner, claim) {
-            Ok(o) => outcomes.push(o),
-            Err(_) => {
-                outcomes.push(super::ProductTeardown::Uncertain);
-                uncertain.push(claim.clone());
-            }
-        }
+    if claims.is_empty() {
+        return (Vec::new(), Vec::new());
     }
-    (outcomes, uncertain)
+    let requests: Vec<super::BatchRevealRequest> = claims
+        .iter()
+        .map(|claim| super::BatchRevealRequest {
+            claim: claim.clone(),
+            minimized: claim.show.minimized,
+        })
+        .collect();
+    let outcomes = super::reveal_claims_batch(
+        store,
+        owner,
+        &requests,
+        super::BatchRevealContext::default(),
+    );
+    let mut teardowns = Vec::with_capacity(outcomes.len());
+    let mut genuine = Vec::new();
+    for outcome in outcomes {
+        if outcome.is_genuine_unresolved() {
+            genuine.push(outcome.claim().clone());
+        }
+        teardowns.push(outcome.into_teardown());
+    }
+    (teardowns, genuine)
 }

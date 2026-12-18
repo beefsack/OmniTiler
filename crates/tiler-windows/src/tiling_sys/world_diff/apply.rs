@@ -75,6 +75,25 @@ pub(super) fn drain_frame_posts(stats: &mut ApplyStats, ops: &mut dyn NativeOps)
 /// racing-invalidation exits never lose an executed post.
 pub(super) fn drain_visibility_posts(stats: &mut ApplyStats, ops: &mut dyn NativeOps) {
     let (rows, total) = ops.take_visibility_posts();
+    // Shared batch attribution rides the same drain: poll notes keep
+    // batch order and the bulk ledger total counts once per batch,
+    // emitted alongside the preserved per-post rows. Ranges are
+    // accumulator-local at the source; offset them to pass-stream
+    // ordinals (retained rows are a strict prefix, so ordinal ==
+    // retained index) before this drain extends the totals.
+    let stream_base = stats.visibility_total as u64;
+    let (batch_polls, batch_ledger_ms) = ops.take_visibility_batch();
+    let batch_polls = batch_polls
+        .into_iter()
+        .map(|mut note| {
+            note.first_ordinal = note.first_ordinal.saturating_add(stream_base);
+            note
+        })
+        .collect::<Vec<_>>();
+    stats.visibility_batch_polls.extend(batch_polls);
+    stats.visibility_batch_ledger_ms = stats
+        .visibility_batch_ledger_ms
+        .saturating_add(batch_ledger_ms);
     let returned = rows.len();
     // All-show post boundary: the latest accepted show return stamp in
     // this drain. Monotonic max across drains, so the value is the

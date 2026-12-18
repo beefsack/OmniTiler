@@ -390,14 +390,15 @@ pub(super) fn run_tile_loop(
     }
     log_json_at(&log_path, tile_start);
     // Hooks on this thread; this thread pumps messages, so foreground,
-    // move/size, create/destroy/show/hide (and trace-only switch)
+    // move/size, create/destroy (and trace-only switch)
     // callbacks run here with unchanged ordering and epoch semantics.
-    // Locationchange is deliberately NOT an owner-global range here: a
-    // single location-only hook runs on a cheap dedicated pump thread
-    // (below), stashing edges privately for promotion at owner
-    // pump/drain boundaries only. The `extern` trampolines live in
-    // `crate::ffi`; the safe sinks carry the unchanged queue policy.
-    // Guards unhook on drop, so a failed install cleans up by returning.
+    // Locationchange and window-scoped SHOW/HIDE are deliberately NOT
+    // owner-global ranges here: single-purpose hooks run on cheap
+    // dedicated pump threads (below), stashing edges privately for
+    // promotion at owner pump/drain boundaries only. The `extern`
+    // trampolines live in `crate::ffi`; the safe sinks carry the
+    // unchanged queue policy. Guards unhook on drop, so a failed
+    // install cleans up by returning.
     crate::ffi::set_win_event_sink(if trace {
         std::sync::Arc::new(super::observe::JourneyEventSink)
     } else {
@@ -423,6 +424,38 @@ pub(super) fn run_tile_loop(
     ));
     let mut location_pump = crate::ffi::LocationPump::start(location_sink.clone(), location_wake)
         .ok_or_else(|| err("error: location pump start failed"))?;
+    // Dedicated visibility pump, installed and handshake-confirmed
+    // inside `VisibilityPump::start` before any owner hook, read, or
+    // dispatch below (same position as the location pump): the pump
+    // thread installs the single visibility-only hook and `start`
+    // returns `None` (after failure cleanup on that thread) on spawn
+    // or install failure, and the owner refuses the run exactly like
+    // a failed hook (a pure external show/hide may have no other
+    // wake). The sink is owned by the pump thread (thread-local
+    // there, dropped with it) and signals the coalesced auto-reset
+    // wake after each inboxed edge; `run_loop` promotes this run's
+    // inbox once per turn, immediately before the consuming drain.
+    // Neither the wait nor this promotion ever pumps owner messages:
+    // a side-thread visibility edge can never abort sibling writes
+    // mid-batch through the hook-pending guard.
+    let visibility_wake = crate::ffi::create_auto_reset_event()
+        .map(Arc::new)
+        .ok_or_else(|| err("error: visibility wake creation failed"))?;
+    let visibility_sink = Arc::new(super::observe::VisibilityEventSink::new(
+        visibility_wake.clone(),
+        trace,
+    ));
+    let mut visibility_pump =
+        crate::ffi::VisibilityPump::start(visibility_sink.clone(), visibility_wake)
+            .ok_or_else(|| err("error: visibility pump start failed"))?;
+    // Install the real sink as the durable batch waiter seam: batch
+    // settlements read its generation and wait on its wake without
+    // ever pumping owner messages or promoting the inbox mid-apply.
+    {
+        let waiter: std::sync::Arc<dyn crate::product_hide::sys::BatchVisibilityWaiter> =
+            visibility_sink.clone();
+        state.world.set_vis_waiter(Some(waiter));
+    }
     // Trace-only Alt-Tab journey capture: SWITCHSTART/SWITCHEND ride the
     // same out-of-context pumped feed (no new input path, no timers or
     // retries); recording only, never core/focus/memory/attribution. The
@@ -435,18 +468,14 @@ pub(super) fn run_tile_loop(
         // latches recovery on the owner thread, consumed next turn.
         (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
         (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
-        (
-            EVENT_OBJECT_CREATE,
-            EVENT_OBJECT_SHOW
-                .max(EVENT_OBJECT_DESTROY)
-                .max(EVENT_OBJECT_HIDE),
-        ),
+        (EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY),
     ]
     .into_iter()
     .chain(super::observe::switch_hook_range(trace))
     .map(|(min, max)| crate::ffi::install_win_event_hook(min, max))
     .collect::<Option<Vec<_>>>();
     let Some(hooks) = hooks else {
+        state.world.set_vis_waiter(None);
         return Err(err("error: SetWinEventHook failed"));
     };
     // Pid-scoped taskbar hooks: the OS
@@ -827,7 +856,19 @@ pub(super) fn run_tile_loop(
                 hint_observe_backoff_until,
                 wait_now,
             );
-            let staged = staged_source.is_some();
+            let staged = staged_source.is_some()
+                // Race-safe visibility pending check: the shared
+                // auto-reset wake may already have been consumed by
+                // this turn's settlement after promotion, leaving
+                // private edges stranded behind an infinite outer
+                // wait. A pending-but-unpromoted inbox (or a
+                // generation past the promoted marker) forces an
+                // immediate zero-timeout collect; a producer
+                // dispatching after this check signals the wake,
+                // which the selected wait then observes at once.
+                // Never promotes here: promotion stays at the outer
+                // drain boundary below.
+                || visibility_sink.has_pending_edges();
             // Event-driven wait: infinite at healthy idle; otherwise the
             // minimum over the armed deadlines (retries, restore, gaming,
             // monitor fallback, bounded run, open-gesture sampling,
@@ -916,10 +957,11 @@ pub(super) fn run_tile_loop(
             };
             // Wait capacity: input + ack are the 2 reserved handles;
             // the extras are ledger, settings, pager icon, gaming,
-            // console wake, cursor, location, control, and hint
-            // completion (9), with one spare slot — inside the pump's
-            // 16-handle cap with room to spare. Every append is
-            // bounds-guarded so a full house can never write past.
+            // console wake, cursor, location, visibility, control, and
+            // hint completion (10), exactly filling the set — inside
+            // the pump's 16-handle cap with room to spare. Every
+            // append is bounds-guarded so a full house can never
+            // write past.
             let mut extras = [std::ptr::null_mut(); 10];
             let mut extra_count: usize = 0;
             if let Some(watch) = ledger_watch.as_ref() {
@@ -972,6 +1014,16 @@ pub(super) fn run_tile_loop(
             // pump/drain boundaries around this wait.
             if extra_count < extras.len() {
                 extras[extra_count] = location_pump.owner_raw();
+                extra_count += 1;
+            }
+            // Dedicated visibility-pump wake: one coalesced pending
+            // wake at a time, appended as an extra so a signaled
+            // handle is a full-turn `notify` and never replaces
+            // input/render wakes. The stashed edges themselves
+            // promote only at the outer pump/drain boundaries around
+            // this wait.
+            if extra_count < extras.len() {
+                extras[extra_count] = visibility_pump.owner_raw();
                 extra_count += 1;
             }
             if extra_count < extras.len()
@@ -1098,14 +1150,16 @@ pub(super) fn run_tile_loop(
                     ow_counts.note_wait(wait, *diag);
                 }
             }
-            // Sole location promotion point: this run's sink inbox
-            // promotes into the owner queue once, immediately before
-            // the consuming drain (never in generic pre/post pumps or
-            // the hook-pending guard), so a side-thread edge cannot
-            // abort sibling writes mid-batch. Ordering is per-batch:
-            // the promoted batch appends behind already-queued owner
-            // edges, preserving order within each side.
+            // Sole location and visibility promotion point: this
+            // run's sink inboxes promote into the owner queue once,
+            // immediately before the consuming drain (never in
+            // generic pre/post pumps or the hook-pending guard), so a
+            // side-thread edge cannot abort sibling writes mid-batch.
+            // Ordering is per-batch: the promoted batches append
+            // behind already-queued owner edges, preserving order
+            // within each side.
             location_sink.promote_inbox();
+            visibility_sink.promote_inbox();
             let drain = drain_hook_edges(&mut state, me, &log_path);
             // The drain strictly precedes observation and apply with no
             // message pump between, so every preserved foreground edge
@@ -1441,9 +1495,19 @@ pub(super) fn run_tile_loop(
     // thread, so no side-thread edge can stash after this point. The
     // private stash then dies with the run (no promotion in teardown).
     location_pump.stop();
+    // Visibility pump stops beside it: signal + join unhooks on the
+    // pump thread, so no side-thread visibility edge can stash or bump
+    // after this point. The private inbox then dies with the run (no
+    // promotion in teardown). Clean teardown never pumps owner
+    // messages to flush it.
+    visibility_pump.stop();
     drop(hooks);
+    // Detach the batch waiter seam right after the hooks drop: no
+    // batch settlement may wait on this run's sink past teardown.
+    state.world.set_vis_waiter(None);
     // Stop after unhook.
     drop(foreground_guard);
+    drop(visibility_sink);
     drop(location_sink);
     // Render admission closes first: invalidate every carrier epoch (a hide
     // on each carrier bumps the shared safety epoch and drops queued Shows)

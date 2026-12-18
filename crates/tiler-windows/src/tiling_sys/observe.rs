@@ -5,23 +5,26 @@ use super::*;
 const OBJID_WINDOW: i32 = 0;
 
 // Hook delivery: owner-thread out-of-context callbacks (foreground,
-// movesize, create/destroy/show/hide) run on the installing (loop)
+// movesize, create/destroy) run on the installing (loop)
 // thread while it pumps messages, sharing one queue lock under a
 // strict invariant - the loop never holds it across a message pump -
 // and taking it blocking (never try_lock-and-drop, lossless).
-// Locationchange is the sole exception: it runs on a dedicated pump
-// thread into that sink's per-run private inbox, promoted into this
-// same queue only in `run_loop` immediately before the consuming
-// drain (see `promote_location_inbox`), so a side-thread edge can
-// never abort an in-flight apply batch through the hook-pending guard.
+// Locationchange and window-scoped SHOW/HIDE are the exceptions: they
+// run on dedicated pump threads into per-run private inboxes
+// (see `promote_location_inbox` / `promote_visibility_stash`), promoted
+// into this same queue only in `run_loop` immediately before the
+// consuming drain, so a side-thread edge can never abort an in-flight
+// apply batch through the hook-pending guard.
 //
-// Visibility generation: every window-scoped SHOW/HIDE notification bumps a
-// bounded process-global counter alongside the unchanged `Wake` queue push
-// below (no extra queue, no payload). The joint visibility batch compares
-// this counter across its owner wait to decide `Notified` (re-snapshot)
-// versus `Unrelated` (wait again on the same fixed deadline): state alone
-// confirms, never the event. Unrelated hook edges never bump it, so they can
-// neither confirm nor reset the deadline nor spin the wait.
+// Visibility generation: every window-scoped SHOW/HIDE notification
+// bumps a bounded process-global counter at sink dispatch on the
+// visibility pump thread, alongside stashing the `Wake` edge in the
+// private inbox (never the owner hook queue). The joint visibility
+// batch compares this counter across its wait to decide `Notified`
+// (re-snapshot) versus `Unrelated` (wait again on the same fixed
+// deadline): state alone confirms, never the event. Unrelated hook
+// edges never bump it, so they can neither confirm nor reset the
+// deadline nor spin the wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HookCause {
     Foreground,
@@ -175,15 +178,26 @@ pub(super) fn hook_queue() -> std::sync::Arc<Mutex<Vec<HookEvent>>> {
 }
 
 /// Bounded window-visibility generation bumped once per window-scoped
-/// SHOW/HIDE callback. The counter wraps silently on overflow: only
-/// inequality across one owner wait is ever read, never an absolute value. The `Wake`
-/// queue push below is unchanged: this carries no payload and is never
-/// drained, so unrelated edges stay queued for the outer loop and intake /
+/// SHOW/HIDE dispatch on the dedicated visibility pump thread. The
+/// counter lives on the per-run [`VisibilityEventSink`] (shared
+/// `Arc<AtomicU64>`), so producer and waiter always read one counter
+/// without a process global; it wraps silently on overflow: only
+/// inequality across one wait is ever read, never an absolute value.
+/// `VisibilityEventSink::promoted_generation` records the generation
+/// value drained at the last promotion, and the difference decides
+/// whether visibility edges sit unpromoted in the private inbox - the
+/// race-safe outer pending check (`VisibilityEventSink::has_pending_edges`).
+/// The generation itself is never drained and carries no payload, so
+/// unrelated edges stay queued for the outer loop and intake /
 /// reconcile never run reentrantly inside a batch wait.
-static VISIBILITY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn bump_visibility_generation() {
-    VISIBILITY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+#[cfg(test)]
+/// Test seam: install `sink` on this thread for the visibility
+/// trampoline drive helper (production install is via
+/// `VisibilityPump::start` on the pump thread).
+pub(super) fn set_visibility_sink_for_test(
+    sink: Option<std::sync::Arc<dyn crate::ffi::WinEventSink>>,
+) {
+    crate::ffi::hooks::set_visibility_sink_on_current_thread_for_test(sink);
 }
 
 fn push_hook(event: HookEvent) {
@@ -728,6 +742,269 @@ impl crate::ffi::WinEventSink for LocationEventSink {
     }
 }
 
+/// Max visibility edges retained in the private per-run visibility
+/// inbox between promotions. One entry per (HWND, event) at most
+/// (repeat shows/hides of the same window and direction coalesce
+/// in place; a show followed by a hide keeps both, latest last), so
+/// the bound is distinct window-directions during one promotion
+/// interval, never a repeat flood. Beyond the cap a new entry is
+/// dropped at stash time, but the generation still bumps and the
+/// owner wake still signals, and the owner turn re-enumerates every
+/// window's visibility fresh, so no final visibility is lost:
+/// intermediate edges are notifications, never state.
+pub(super) const MAX_STASHED_VISIBILITY_EDGES: usize = 128;
+
+/// Private per-run visibility inbox content: SHOW/HIDE edges
+/// delivered on the dedicated visibility pump thread wait here,
+/// invisible to the owner hook queue, until `run_loop` promotes
+/// them immediately before its consuming drain (see
+/// [`promote_visibility_stash`]). This ordering is load-bearing:
+/// the world apply path checks the non-consuming hook-pending
+/// guard before each independent write, and a visibility edge
+/// appended asynchronously mid-batch (the owner's own hide echo)
+/// would abort every sibling write. Inboxed edges never trip that
+/// guard; promoted edges are drained at the same boundary that
+/// promotes them, before the next apply batch starts. Ordering is
+/// per-batch: a promoted batch appends behind owner edges already
+/// queued, preserving order within each side; a delivery arriving
+/// after promotion belongs to the next batch.
+#[derive(Default)]
+pub(super) struct VisibilityStash {
+    edges: Vec<WakeEdge>,
+}
+
+impl VisibilityStash {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bounded per-(HWND, event) coalescing push: a repeat of the
+    /// same direction for an already stashed HWND replaces that
+    /// entry in place (latest delivery facts, original queue
+    /// position); the opposite direction is a distinct entry. A new
+    /// entry beyond the cap is dropped (the generation bump and
+    /// wake still happen; see the cap note above).
+    pub(super) fn push(&mut self, edge: WakeEdge) {
+        if let Some(existing) = self
+            .edges
+            .iter_mut()
+            .find(|e| e.hwnd == edge.hwnd && e.event == edge.event)
+        {
+            *existing = edge;
+            return;
+        }
+        if self.edges.len() < MAX_STASHED_VISIBILITY_EDGES {
+            self.edges.push(edge);
+        }
+    }
+
+    fn take(&mut self) -> Vec<WakeEdge> {
+        std::mem::take(&mut self.edges)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+}
+
+/// Promote and drain one visibility inbox into the existing owner
+/// hook queue, in inbox order. Called ONLY in `run_loop`
+/// immediately before the consuming drain — never from the generic
+/// pre/post message pumps, the hook-pending guard,
+/// `VisibilityEventSink::wait_for_generation`, or between independent
+/// writes — so a side-thread visibility edge can never abort an
+/// in-flight apply batch. Ordering is per-batch: the promoted batch
+/// appends behind owner edges already queued at promotion time,
+/// preserving relative order among promoted edges and among those
+/// owner edges; other hook ordering is unchanged. Returns how many
+/// edges were promoted. The inbox lock is released before the queue
+/// lock is taken (the sink only ever locks its inbox), so no lock
+/// ordering exists. The generation snapshot is taken under the inbox
+/// lock (see `promote_inbox`) so the promoted marker covers exactly
+/// the deliveries whose edges were taken here.
+fn promote_visibility_stash(edges: Vec<WakeEdge>) -> usize {
+    let count = edges.len();
+    if count == 0 {
+        return 0;
+    }
+    let queue_owner = hook_queue();
+    let mut queue = match queue_owner.lock() {
+        Ok(queue) => queue,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    queue.extend(edges.into_iter().map(HookEvent::Wake));
+    count
+}
+
+/// Dedicated-pump visibility sink: stashes each valid SHOW/HIDE
+/// edge into its own per-run inbox, bumps the visibility
+/// generation, then signals the coalesced auto-reset owner wake.
+/// Bump-then-stash-then-signal: the generation moves before the
+/// wake so a waiter woken by the signal can always observe the new
+/// generation (and a waiter that only compares generations never
+/// needs the signal at all). The inbox lives and dies with this
+/// sink instance: no process-global stash survives a run.
+pub(super) struct VisibilityEventSink {
+    wake: Arc<OwnedHandle>,
+    trace: bool,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    inbox: Mutex<VisibilityStash>,
+    /// Generation value drained at the last promotion. Interior
+    /// mutable because the sink is pump-thread owned while promotion
+    /// runs on the owner thread (the pump referenced through the
+    /// shared `Arc`): guarded by the inbox lock - set under the same
+    /// lock that takes the edges, from the generation snapshot read
+    /// under that lock, so it covers exactly the deliveries whose
+    /// edges were taken. A producer bumping after the snapshot
+    /// leaves `generation != promoted`, keeping `has_pending_edges`
+    /// true until the next promotion.
+    promoted_generation: std::sync::atomic::AtomicU64,
+}
+
+/// Batch waiter seam for the durable product batches: generation
+/// reads and bounded waits delegate to the sink's own primitives.
+/// Waiting never pumps owner messages and never promotes the inbox;
+/// promotion stays at the sole outer drain boundary in `run_loop`.
+impl crate::product_hide::sys::BatchVisibilityWaiter for VisibilityEventSink {
+    fn generation(&self) -> u64 {
+        self.generation()
+    }
+    fn wait_for_generation(&self, from_generation: u64, timeout_ms: u32) -> bool {
+        self.wait_for_generation(from_generation, timeout_ms)
+    }
+}
+impl VisibilityEventSink {
+    pub(super) fn new(wake: Arc<OwnedHandle>, trace: bool) -> Self {
+        Self {
+            wake,
+            trace,
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            inbox: Mutex::new(VisibilityStash::new()),
+            promoted_generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Current visibility generation: snapshot before a wait and
+    /// compare after. Wraps silently; read only for inequality.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait that returns promptly once the generation moves past
+    /// `from_generation`, or when this sink's wake event signals, or
+    /// on real timeout. A wait handle (not a message pump) is the only
+    /// thing waited on, so this never dispatches owner-thread
+    /// messages and never promotes inboxed edges. Non-blocking fast
+    /// path first: an already-moved generation returns without
+    /// waiting and without consuming the wake. Otherwise one
+    /// [`wait_event_timeout`] waits up to the deadline; the wake
+    /// alone never confirms - callers re-read [`generation`](Self::generation)
+    /// themselves (the sink bumps before it signals, but a wake from
+    /// another producer carrying no bump must not confirm).
+    /// `u32::MAX` means wait indefinitely for the wake.
+    pub(super) fn wait_for_generation(&self, from_generation: u64, timeout_ms: u32) -> bool {
+        if self.generation() != from_generation {
+            return true;
+        }
+        crate::ffi::wait_event_timeout(&self.wake, timeout_ms)
+    }
+
+    /// Race-safe outer pending check: true when visibility edges sit
+    /// unpromoted in this sink's private inbox. Reads the inbox
+    /// (non-empty) OR the generation against the promoted marker;
+    /// the generation arm covers deliveries whose edges were
+    /// capacity-dropped at stash time and deliveries arriving after
+    /// the last promotion. The shared auto-reset wake alone is NOT
+    /// sufficient evidence: another consumer may have consumed the
+    /// signalled wake after this turn's promotion, leaving edges
+    /// stranded behind an infinite outer wait. `run_loop` consults
+    /// this before selecting the wait timeout, so a pending inbox
+    /// forces an immediate (zero-timeout) collect; a producer
+    /// dispatching after the check signals the wake, which the
+    /// selected wait then observes at once. Never promotes: promotion
+    /// stays at the outer drain boundary only.
+    pub(super) fn has_pending_edges(&self) -> bool {
+        let inbox_nonempty = self
+            .inbox
+            .lock()
+            .map(|stash| !stash.is_empty())
+            .unwrap_or(false);
+        inbox_nonempty
+            || self.generation()
+                != self
+                    .promoted_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Visibility-sink dispatch on the dedicated pump thread:
+    /// shape-valid edges (re-checked with the trampoline's pure
+    /// rule, before any lock, snapshot, or generation bump) bump
+    /// the generation and stash privately into this sink's inbox;
+    /// shape-invalid edges return false with no bump, no snapshot,
+    /// no lock, and no owner signal. Returns true for stashed (or
+    /// capacity-dropped) edges. Trace snapshots keep the historical
+    /// gating: captured only when this sink traces (there is no
+    /// suspension here).
+    fn dispatch_visibility(
+        &self,
+        ev: crate::ffi::WinEvent,
+        snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
+    ) -> bool {
+        if !crate::ffi::hooks::visibility_shape_accepted(ev.event, ev.hwnd, ev.id_object) {
+            return false;
+        }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let delivery = if self.trace {
+            snapshot(ev.event, ev.hwnd)
+        } else {
+            DeliverySnapshot::Unknown
+        };
+        if let Ok(mut stash) = self.inbox.lock() {
+            stash.push(WakeEdge {
+                hwnd: ev.hwnd as isize,
+                cause: wake_cause(ev.event),
+                event: ev.event,
+                id_object: ev.id_object,
+                thread: ev.thread,
+                time: ev.time,
+                queued_mono_ms: super::trace::log_mono_ms(),
+                delivery,
+            });
+        }
+        true
+    }
+
+    /// Promote this run's inbox into the owner hook queue. The sole
+    /// call site is `run_loop`, immediately before its consuming
+    /// drain; see [`promote_visibility_stash`] for the
+    /// batch-ordering rule. The promoted marker is set from the
+    /// generation snapshot read under the inbox lock, so a delivery
+    /// racing this promotion stays pending for the next boundary.
+    pub(super) fn promote_inbox(&self) -> usize {
+        let edges = {
+            let mut inbox = match self.inbox.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let snapshot = self.generation();
+            let edges = inbox.take();
+            self.promoted_generation
+                .store(snapshot, std::sync::atomic::Ordering::SeqCst);
+            edges
+        };
+        promote_visibility_stash(edges)
+    }
+}
+
+impl crate::ffi::WinEventSink for VisibilityEventSink {
+    fn on_win_event(&self, ev: crate::ffi::WinEvent) {
+        if self.dispatch_visibility(ev, snapshot_delivery) {
+            let _ = crate::ffi::signal_event(&self.wake);
+        }
+    }
+}
+
 /// Owner-loop hook-event sink: the `extern` trampoline lives in
 /// `crate::ffi` and forwards here; this filtering (which edges become
 /// wakes, event-time cursor/sequence capture) is unchanged policy.
@@ -761,13 +1038,17 @@ impl LoopEventSink {
         trace: bool,
         snapshot: impl FnOnce(u32, u64) -> DeliverySnapshot,
     ) {
-        // Locationchange never arrives here in production: the owner
-        // global range is gone and the dedicated location pump owns it
-        // (private stash, promoted at owner boundaries). Dropping it
-        // here keeps the owner callback free of location snapshots and
-        // preserves foreground/movesize ordering plus the raw-input
-        // foreground epoch exactly as before.
-        if ev.event == EVENT_OBJECT_LOCATIONCHANGE {
+        // Locationchange and SHOW/HIDE never arrive here in production:
+        // the owner global ranges are gone and the dedicated
+        // location/visibility pumps own them (private stash, promoted
+        // at owner boundaries). Dropping them here keeps the owner
+        // callback free of location/visibility snapshots and is the
+        // separation the visibility regression proves: an owner-feed
+        // SHOW/HIDE enqueues nothing and bumps no generation.
+        if matches!(
+            ev.event,
+            EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE
+        ) {
             return;
         }
         // Desktop switch (secure desktop, UAC, lock, virtual-desktop
@@ -816,16 +1097,7 @@ impl LoopEventSink {
                 crate::snapkey::sys::shared_esc_seq(),
             ));
         } else if window_edge_wakes(ev.event, ev.id_object) {
-            // Window-scoped SHOW/HIDE additionally bumps the bounded visibility
-            // generation (the `Wake` push below is unchanged). All other edges -
-            // including foreground/create/destroy - leave it alone, so
-            // only genuine visibility notifications can wake a joint batch wait.
-            // The cause rides along for trace-only diagnostics; drain and gate
-            // semantics treat every wake identically.
             let cause = wake_cause(ev.event);
-            if matches!(cause, HookCause::Visibility) {
-                bump_visibility_generation();
-            }
             let delivery = if trace {
                 snapshot(ev.event, ev.hwnd)
             } else {
@@ -854,22 +1126,23 @@ impl LoopEventSink {
 /// never strands behind a blocking wait. A queued `WM_QUIT` latches
 /// the terminal stop inside the drain and ends it (see
 /// `crate::ffi::pump`); callers check the latch before any fresh
-/// write. Location inbox promotion deliberately does NOT happen here
-/// or in any generic pre/post pump:
-/// `run_loop` promotes its per-run sink inbox once, immediately
-/// before the consuming drain, so a side-thread edge can never abort
-/// sibling writes mid-batch.
+/// write. Location and visibility inbox promotion deliberately does
+/// NOT happen here or in any generic pre/post pump: `run_loop`
+/// promotes its per-run sink inboxes once, immediately before the
+/// consuming drain, so a side-thread edge can never abort sibling
+/// writes mid-batch.
 pub(super) fn drain_owner_messages() -> bool {
     crate::ffi::drain_messages()
 }
 
 /// Non-destructive hook-queue probe over *promoted* edges only: true
-/// when drained edges already wait. The private location stash is
-/// deliberately invisible here — this probe is the apply-batch guard
-/// (`real_hook_pending`), and an unpromoted side-thread location edge
-/// (including the owner's own write echo) must never abort sibling
-/// writes. Once promoted, the guard reads them non-consumingly until
-/// the consuming drain takes the queue at its boundary.
+/// when drained edges already wait. The private location and
+/// visibility stashes are deliberately invisible here — this probe is
+/// the apply-batch guard (`real_hook_pending`), and an unpromoted
+/// side-thread edge (including the owner's own write echo) must never
+/// abort sibling writes. Once promoted, the guard reads them
+/// non-consumingly until the consuming drain takes the queue at its
+/// boundary.
 pub(super) fn hook_edges_pending() -> bool {
     hook_queue()
         .lock()
@@ -2680,5 +2953,360 @@ mod observed_process_tests {
         let after = identity(0x30).expect("reopened after sweep");
         assert_eq!(after.process_creation, "new");
         clear_observed_process_cache();
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+
+    fn clear_all() {
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.clear();
+        }
+    }
+
+    fn vis_event(event: u32, hwnd: u64) -> crate::ffi::WinEvent {
+        crate::ffi::WinEvent {
+            event,
+            hwnd,
+            id_object: OBJID_WINDOW,
+            thread: 11,
+            time: 12,
+        }
+    }
+
+    #[test]
+    fn owner_sink_drops_show_hide_without_queue_or_generation() {
+        // Separation proof, owner side: the owner feed must never
+        // dispatch SHOW/HIDE. Snapshot closure untouched, nothing
+        // queued, generation unmoved, for both directions and for
+        // the trace feed too.
+        clear_all();
+        let mut calls = 0;
+        for ev in [
+            vis_event(EVENT_OBJECT_SHOW, 88),
+            vis_event(EVENT_OBJECT_HIDE, 88),
+        ] {
+            LoopEventSink::dispatch(ev, true, |_, _| {
+                calls += 1;
+                DeliverySnapshot::Unknown
+            });
+            LoopEventSink::dispatch(ev, false, |_, _| {
+                calls += 1;
+                DeliverySnapshot::Unknown
+            });
+        }
+        assert_eq!(calls, 0, "owner sink must not snapshot visibility");
+        assert!(!hook_edges_pending(), "owner feed enqueues no visibility");
+        // No sink was dispatched to here: no sink generation moved.
+        // (The per-sink generation assertions live in
+        // `visibility_dispatch_stashes_bumps_and_signals_by_direction`.)
+        // Foreground still flows through the owner feed (control):
+        // queued, counted.
+        LoopEventSink::dispatch(vis_event(EVENT_SYSTEM_FOREGROUND, 88), false, |_, _| {
+            DeliverySnapshot::Unknown
+        });
+        assert!(hook_edges_pending(), "foreground still wakes on owner");
+        assert_eq!(hook_cause_summary(), vec![("foreground", 1)]);
+        clear_all();
+    }
+
+    #[test]
+    fn visibility_dispatch_stashes_bumps_and_signals_by_direction() {
+        // Sink dispatch: valid edges bump once per delivery (repeat
+        // same-direction deliveries included), stash privately
+        // (invisible to the queue guard), and signal the coalesced
+        // wake. Snapshot gating mirrors location: trace captures,
+        // non-trace stays Unknown. Bad shape bumps nothing, captures
+        // nothing, signals nothing.
+        use crate::ffi::WinEventSink as _;
+        clear_all();
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let sink = VisibilityEventSink::new(std::sync::Arc::clone(&wake), true);
+        let captured = DeliverySnapshot::DeliveryRead {
+            pid: Some(400),
+            tag: Some("tag-v".to_string()),
+        };
+        let mut calls = 0;
+        for event in [EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE] {
+            assert!(
+                sink.dispatch_visibility(vis_event(event, 42), |kind, hwnd| {
+                    assert_eq!(hwnd, 42);
+                    assert!(kind == EVENT_OBJECT_SHOW || kind == EVENT_OBJECT_HIDE);
+                    calls += 1;
+                    captured.clone()
+                })
+            );
+        }
+        assert_eq!(calls, 2);
+        assert_eq!(sink.generation(), 2, "one bump per valid delivery");
+        assert!(!hook_edges_pending(), "stash stays invisible pre-promotion");
+        // The pure dispatch seam itself never signals (mirrors the
+        // location seam): signalling lives in `on_win_event`, one
+        // coalesced pending wake per burst.
+        assert!(
+            !crate::ffi::event_signaled(&wake),
+            "dispatch seam must not signal; on_win_event owns it"
+        );
+        sink.on_win_event(vis_event(EVENT_OBJECT_SHOW, 43));
+        assert!(
+            crate::ffi::event_signaled(&wake),
+            "valid edge signals wake via on_win_event"
+        );
+        assert!(!crate::ffi::event_signaled(&wake));
+        assert_eq!(sink.generation(), 3, "on_win_event delivery bumps too");
+        assert_eq!(
+            sink.promote_inbox(),
+            3,
+            "show+hide+signal-probe show retained"
+        );
+        assert!(hook_edges_pending(), "promoted edges now pending");
+        let edges: Vec<WakeEdge> = hook_queue()
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|event| match event {
+                HookEvent::Wake(edge) => Some(edge),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges.len(), 3);
+        assert_eq!(edges[0].event, EVENT_OBJECT_SHOW);
+        assert_eq!(edges[1].event, EVENT_OBJECT_HIDE);
+        assert_eq!(edges[2].event, EVENT_OBJECT_SHOW);
+        assert_eq!(edges[2].hwnd, 43);
+        for edge in &edges[..2] {
+            assert_eq!(edge.cause, HookCause::Visibility);
+            assert_eq!(
+                edge.kind_str(),
+                if edge.event == EVENT_OBJECT_SHOW {
+                    "show"
+                } else {
+                    "hide"
+                }
+            );
+            assert_eq!(edge.delivery, captured);
+        }
+        // The signal-probe edge rode the production callback: the
+        // snapshot read ran for real (fabricated HWND 43 reads
+        // unknown), never the scripted capture.
+        assert_eq!(edges[2].cause, HookCause::Visibility);
+        assert_eq!(edges[2].delivery, DeliverySnapshot::Unknown);
+        // Repeat same-direction delivery: bumps again (generation
+        // counts deliveries, stash coalesces per direction).
+        clear_all();
+        let base = sink.generation();
+        sink.on_win_event(vis_event(EVENT_OBJECT_SHOW, 42));
+        sink.on_win_event(vis_event(EVENT_OBJECT_SHOW, 42));
+        assert_eq!(sink.generation(), base + 2);
+        assert_eq!(sink.promote_inbox(), 1, "repeat show coalesces in place");
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.clear();
+        }
+        // Bad shape: no bump, no stash, no signal, no snapshot.
+        clear_all();
+        let quiet_wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let quiet = VisibilityEventSink::new(std::sync::Arc::clone(&quiet_wake), true);
+        let mut bad_calls = 0;
+        for (event, hwnd, id_object) in [
+            (EVENT_OBJECT_SHOW, 0, OBJID_WINDOW),
+            (EVENT_OBJECT_HIDE, 42, OBJID_WINDOW + 1),
+            (EVENT_OBJECT_SHOW, 42, -3),
+            (EVENT_OBJECT_CREATE, 42, OBJID_WINDOW),
+            (EVENT_OBJECT_LOCATIONCHANGE, 42, OBJID_WINDOW),
+        ] {
+            assert!(!quiet.dispatch_visibility(
+                crate::ffi::WinEvent {
+                    event,
+                    hwnd,
+                    id_object,
+                    thread: 11,
+                    time: 12,
+                },
+                |_, _| {
+                    bad_calls += 1;
+                    DeliverySnapshot::Unknown
+                },
+            ));
+        }
+        assert_eq!(bad_calls, 0);
+        assert_eq!(quiet.generation(), 0);
+        assert!(!crate::ffi::event_signaled(&quiet_wake));
+        assert_eq!(quiet.promote_inbox(), 0);
+        assert!(!hook_edges_pending());
+        clear_all();
+    }
+
+    #[test]
+    fn visibility_stash_coalesces_per_direction_and_caps() {
+        fn edge(hwnd: isize, event: u32, queued: u64) -> WakeEdge {
+            let mut edge = WakeEdge::test_with_event(hwnd, event, DeliverySnapshot::Unknown);
+            edge.queued_mono_ms = queued;
+            edge
+        }
+        let mut stash = VisibilityStash::new();
+        stash.push(edge(42, EVENT_OBJECT_SHOW, 1));
+        stash.push(edge(42, EVENT_OBJECT_SHOW, 2));
+        stash.push(edge(42, EVENT_OBJECT_HIDE, 3));
+        stash.push(edge(43, EVENT_OBJECT_SHOW, 4));
+        let taken = stash.take();
+        assert_eq!(taken.len(), 3, "show, hide, other-hwnd show");
+        assert_eq!(taken[0].event, EVENT_OBJECT_SHOW);
+        assert_eq!(
+            taken[0].queued_mono_ms, 2,
+            "latest delivery facts win in place"
+        );
+        assert_eq!(taken[1].event, EVENT_OBJECT_HIDE);
+        assert_eq!(taken[2].hwnd, 43);
+        assert!(stash.is_empty());
+        // Cap: distinct entries beyond the bound drop, but a repeat
+        // of an already-stashed (HWND, direction) still coalesces.
+        let mut full = VisibilityStash::new();
+        for i in 0..MAX_STASHED_VISIBILITY_EDGES {
+            full.push(edge(1000 + i as isize, EVENT_OBJECT_SHOW, i as u64));
+        }
+        full.push(edge(999_999, EVENT_OBJECT_SHOW, 1));
+        full.push(edge(1000, EVENT_OBJECT_SHOW, 77));
+        let taken_full = full.take();
+        assert_eq!(taken_full.len(), MAX_STASHED_VISIBILITY_EDGES);
+        assert_eq!(taken_full[0].queued_mono_ms, 77);
+    }
+
+    #[test]
+    fn visibility_generation_and_wait_seams() {
+        // Generation seams: snapshot, moved fast path (no wake
+        // consumed), wake signal return, real timeout, and the
+        // pending-edge check. Waits never pump or promote.
+        use crate::ffi::WinEventSink as _;
+        clear_all();
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let sink = VisibilityEventSink::new(std::sync::Arc::clone(&wake), false);
+        let from = sink.generation();
+        assert_eq!(from, 0);
+        assert!(!sink.wait_for_generation(from, 5));
+        assert_eq!(sink.generation(), from);
+        assert!(!hook_edges_pending());
+        assert!(!sink.has_pending_edges(), "nothing stashed yet");
+        sink.on_win_event(vis_event(EVENT_OBJECT_HIDE, 55));
+        assert!(sink.wait_for_generation(from, 5_000));
+        assert_eq!(sink.generation(), from + 1);
+        assert!(sink.has_pending_edges(), "stashed hide waits for promotion");
+        // Consumed-wake race: another consumer consumed the shared
+        // auto-reset wake after this turn's (empty) promotion; the
+        // private inbox still holds the edge, so the pending check -
+        // not the wake - must force the immediate collect.
+        assert!(
+            crate::ffi::event_signaled(&wake),
+            "wait consumed the signalled wake once"
+        );
+        assert!(
+            !crate::ffi::event_signaled(&wake),
+            "second probe: the wake is already consumed"
+        );
+        assert!(
+            sink.has_pending_edges(),
+            "pending inbox survives a consumed wake"
+        );
+        assert!(
+            !hook_edges_pending(),
+            "pending check never promotes; promotion stays at the drain boundary"
+        );
+        // Already-moved fast path consumes no wake: signal again,
+        // then a stale-from wait returns true without touching the
+        // pending signal, which the probe below still observes.
+        sink.on_win_event(vis_event(EVENT_OBJECT_SHOW, 55));
+        let moved = sink.generation();
+        assert!(sink.wait_for_generation(moved - 1, 0));
+        assert!(
+            crate::ffi::event_signaled(&wake),
+            "fast path must not consume the pending wake"
+        );
+        assert!(!sink.wait_for_generation(moved, 5));
+        // Wait never promotes: the stashed edges stay invisible
+        // until the explicit boundary.
+        assert!(!hook_edges_pending());
+        assert_eq!(sink.promote_inbox(), 2);
+        assert!(hook_edges_pending());
+        assert!(
+            !sink.has_pending_edges(),
+            "promotion cleared the pending marker"
+        );
+        clear_all();
+    }
+
+    #[test]
+    fn visibility_trampoline_route_reaches_sink() {
+        // Real applicable seam: the production trampoline through
+        // the thread-local sink slot (installed by the test seam,
+        // cleared after). Valid SHOW/HIDE forward in order; bad
+        // shape never reaches the sink. No hook, no foreign window.
+        clear_all();
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let sink = std::sync::Arc::new(VisibilityEventSink::new(
+            std::sync::Arc::clone(&wake),
+            false,
+        ));
+        set_visibility_sink_for_test(Some(sink.clone()));
+        crate::ffi::hooks::drive_visibility_event(EVENT_OBJECT_SHOW, 66, 0, 11, 21);
+        crate::ffi::hooks::drive_visibility_event(EVENT_OBJECT_SHOW, 0, 0, 11, 21);
+        crate::ffi::hooks::drive_visibility_event(EVENT_OBJECT_HIDE, 66, 0, 11, 22);
+        crate::ffi::hooks::drive_visibility_event(EVENT_OBJECT_HIDE, 66, -4, 11, 22);
+        set_visibility_sink_for_test(None);
+        assert_eq!(sink.generation(), 2);
+        assert!(!hook_edges_pending());
+        assert_eq!(sink.promote_inbox(), 2);
+        clear_all();
+    }
+
+    #[test]
+    fn visibility_wait_for_generation_never_pumps_owner_messages() {
+        // No-owner-pump regression: an unrelated harmless thread
+        // message is queued on an isolated worker first, then the
+        // production generation wait runs a real timed wait on the
+        // queue (no generation fast path). If the wait ever pumped
+        // or dispatched owner messages, the marker would be gone;
+        // it must still be queued exactly afterward. The worker
+        // removes and discards it (PM_REMOVE only, never dispatched),
+        // so no window or hook effect can result.
+        const MARKER_MESSAGE: u32 = 0x0401; // WM_USER + 1
+        const MARKER_WPARAM: usize = 0x5eed_1701;
+        const MARKER_LPARAM: isize = -0x5eed_1701;
+        const WAIT_TIMEOUT_MS: u32 = 250;
+        let worker = std::thread::spawn(move || {
+            let wake = std::sync::Arc::new(
+                crate::ffi::create_auto_reset_event().expect("wake event created"),
+            );
+            let sink = VisibilityEventSink::new(wake, false);
+            crate::ffi::prime_thread_queue();
+            assert!(
+                crate::ffi::post_test_thread_marker(MARKER_MESSAGE, MARKER_WPARAM, MARKER_LPARAM),
+                "marker message posted"
+            );
+            let from = sink.generation();
+            let signaled = sink.wait_for_generation(from, WAIT_TIMEOUT_MS);
+            assert!(!signaled, "no visibility signal during the timed wait");
+            assert_eq!(sink.generation(), from, "timed wait bumps nothing");
+            let taken =
+                crate::ffi::take_test_thread_marker(MARKER_MESSAGE, MARKER_WPARAM, MARKER_LPARAM);
+            let queue_empty =
+                crate::ffi::take_test_thread_marker(MARKER_MESSAGE, MARKER_WPARAM, MARKER_LPARAM)
+                    .is_none();
+            (taken, queue_empty)
+        });
+        let (taken, queue_empty) = worker.join().expect("wait worker");
+        assert_eq!(
+            taken,
+            Some((MARKER_MESSAGE, MARKER_WPARAM, MARKER_LPARAM)),
+            "exact unrelated message survived the production wait"
+        );
+        assert!(
+            queue_empty,
+            "the single marker was the whole queued message"
+        );
     }
 }

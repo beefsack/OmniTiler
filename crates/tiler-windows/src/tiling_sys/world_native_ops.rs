@@ -4,10 +4,12 @@
 //! the `above`-preimage and fullscreen helpers those lanes call.
 
 use super::super::MonitorArea;
-use super::super::world_diff::{FreshWindow, IntentStorage, NativeOps, StateWrite};
-use super::{AdmitOutcome, HidePost, LiveNative, settle_commit};
+use super::super::world_diff::{FreshWindow, HideBatchItem, IntentStorage, NativeOps, StateWrite};
+use super::actuator::{BatchHideInput, BatchRevealInput, BatchRevealSettle};
+use super::{LiveNative, settle_commit};
+use crate::model::ProcessIdentity;
 use crate::native_guards::WindowKey;
-use crate::product_hide::sys::VisibilityPostDiag;
+use crate::product_hide::sys::{VisibilityMode, VisibilityPostDiag};
 use std::path::Path;
 use tiler_core::geometry::Rect;
 use tiler_core::intent_data::IntentData;
@@ -578,43 +580,117 @@ impl NativeOps for LiveNative<'_> {
         self.switch_view_inner(output, logical, true)
     }
 
-    fn reveal_window(&mut self, token: &str) -> Result<bool, ()> {
-        // Same fail-closed pre-gates as the legacy combined switch: racing
-        // input refuses, unknown/identity-stale targets refuse without a
-        // post. Arrival proof stays with the caller's fresh re-reads.
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
+        // Same fail-closed pre-gate as the legacy combined switch: racing
+        // input refuses the whole phase without a post. Unknown or
+        // no-claim targets settle per item (Err / Ok(false) no-record)
+        // exactly like the serial lane; arrival proof stays with the
+        // caller's fresh re-reads.
         if (self.prims.hook_pending)() {
-            return Err(());
+            return vec![Err(()); tokens.len()];
         }
-        let key = self.key_of(token).ok_or(())?;
-        let expected = self.member_identity.get(&key).cloned().ok_or(())?;
-        // No committed claim means there is no native reveal to post; the
-        // caller's fresh read decides the row.
-        if !self.hidden_claims.contains_key(&key) {
-            return Ok(false);
+        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; tokens.len()];
+        let mut inputs: Vec<BatchRevealInput> = Vec::new();
+        let mut input_indices: Vec<usize> = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            let Some(key) = self.key_of(token) else {
+                results[index] = Some(Err(()));
+                continue;
+            };
+            let Some(expected) = self.member_identity.get(&key).cloned() else {
+                results[index] = Some(Err(()));
+                continue;
+            };
+            // No committed claim means there is no native reveal to post;
+            // the caller's fresh read decides the row.
+            let Some(record) = self.hidden_claims.get(&key).cloned() else {
+                results[index] = Some(Ok(false));
+                continue;
+            };
+            inputs.push(BatchRevealInput {
+                key,
+                expected,
+                record,
+            });
+            input_indices.push(index);
         }
-        match self.commit_reveal_with(&key, &expected, true) {
-            Ok(shown) => Ok(shown),
-            Err(AdmitOutcome::Refused | AdmitOutcome::OriginVanished) => Ok(false),
-            Err(_) => Err(()),
+        let settles = self.batch_reveal_settle(inputs, true);
+        for (index, settle) in input_indices.into_iter().zip(settles) {
+            results[index] = Some(match settle {
+                BatchRevealSettle::Shown => Ok(true),
+                BatchRevealSettle::Retired | BatchRevealSettle::Refused => Ok(false),
+                BatchRevealSettle::IdentityStale | BatchRevealSettle::Uncertain => Err(()),
+            });
         }
+        results
+            .into_iter()
+            .map(|result| result.unwrap_or(Err(())))
+            .collect()
     }
 
-    fn hide_window(&mut self, token: &str, release_foreground: bool) -> Result<bool, ()> {
+    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
         if (self.prims.hook_pending)() {
-            return Err(());
+            return vec![Err(()); items.len()];
         }
-        let key = self.key_of(token).ok_or(())?;
-        let expected = self.member_identity.get(&key).cloned().ok_or(())?;
-        let post = if release_foreground {
-            HidePost::ReleaseForeground
-        } else {
-            HidePost::Nonactivating
+        // Entry foreground sampled exactly once, only when a release
+        // item exists. Bystanders post first (input order); the
+        // release item that still owns the entry foreground posts last
+        // through the pumped transition, inside the same phase.
+        let entry_fg = items
+            .iter()
+            .any(|item| item.release_foreground)
+            .then(|| (self.prims.foreground)());
+        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; items.len()];
+        let resolved: Vec<Option<(WindowKey, ProcessIdentity)>> = items
+            .iter()
+            .map(|item| {
+                self.key_of(&item.token).and_then(|key| {
+                    self.member_identity
+                        .get(&key)
+                        .cloned()
+                        .map(|expected| (key, expected))
+                })
+            })
+            .collect();
+        let is_last = |index: usize| -> bool {
+            items[index].release_foreground
+                && resolved[index]
+                    .as_ref()
+                    .is_some_and(|(key, _)| Some(key.hwnd) == entry_fg)
         };
-        match self.commit_hide_with(&key, &expected, false, post) {
-            Ok(()) => Ok(true),
-            Err(AdmitOutcome::Refused | AdmitOutcome::OriginVanished) => Ok(false),
-            Err(_) => Err(()),
+        let mut inputs: Vec<BatchHideInput> = Vec::new();
+        let mut input_indices: Vec<usize> = Vec::new();
+        for pass_last in [false, true] {
+            for index in 0..items.len() {
+                if is_last(index) != pass_last {
+                    continue;
+                }
+                let Some((key, expected)) = &resolved[index] else {
+                    results[index] = Some(Err(()));
+                    continue;
+                };
+                inputs.push(BatchHideInput {
+                    key: key.clone(),
+                    expected: expected.clone(),
+                    iconic: false,
+                    fallback: items[index].fallback,
+                    mode: if pass_last {
+                        VisibilityMode::PumpedShowAsync
+                    } else {
+                        VisibilityMode::NonactivatingPos
+                    },
+                });
+                input_indices.push(index);
+            }
         }
+        let settled = self.batch_hide_settle(inputs);
+        for (index, result) in input_indices.into_iter().zip(settled) {
+            results[index] = Some(result);
+        }
+        results
+            .into_iter()
+            .map(|result| result.unwrap_or(Err(())))
+            .collect()
     }
 
     fn hide_uncertain(&mut self, token: &str) -> bool {
@@ -668,6 +744,10 @@ impl NativeOps for LiveNative<'_> {
 
     fn take_visibility_posts(&mut self) -> (Vec<VisibilityPostDiag>, usize) {
         self.vis_posts.take()
+    }
+
+    fn take_visibility_batch(&mut self) -> (Vec<crate::product_hide::sys::BatchPollNote>, u64) {
+        self.vis_posts.take_batch()
     }
 
     fn take_frame_posts(&mut self) -> (Vec<super::super::world_diff::FramePostDiag>, usize) {

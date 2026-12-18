@@ -211,19 +211,22 @@ fn real_reveal_claim(
     )
 }
 
-fn real_hide_claim_nonactivating(
+fn real_batch_hide_claims(
     store: &LedgerStore,
     owner: &ProcessIdentity,
-    claim: &WindowIdentity,
-    dir: &Path,
-    sink: Option<&mut crate::product_hide::sys::VisibilityPostTrace>,
-) -> Result<WindowIdentity, String> {
-    crate::product_hide::sys::hide_managed_claim_nonactivating_traced(
-        store, owner, claim, dir, sink,
-    )
-    .map_err(|e| e.to_string())
+    requests: &[crate::product_hide::sys::BatchHideRequest],
+    ctx: crate::product_hide::sys::BatchHideContext<'_>,
+) -> Vec<crate::product_hide::sys::BatchHideOutcome> {
+    crate::product_hide::sys::hide_claims_batch(store, owner, requests, ctx)
 }
-
+fn real_batch_reveal_claims(
+    store: &LedgerStore,
+    owner: &ProcessIdentity,
+    requests: &[crate::product_hide::sys::BatchRevealRequest],
+    ctx: crate::product_hide::sys::BatchRevealContext<'_>,
+) -> Vec<crate::product_hide::sys::BatchRevealOutcome> {
+    crate::product_hide::sys::reveal_claims_batch(store, owner, requests, ctx)
+}
 fn real_reveal_claim_nonactivating(
     store: &LedgerStore,
     owner: &ProcessIdentity,
@@ -262,8 +265,9 @@ impl Default for NativePrimitives {
             admit: real_admit,
             hide_claim: real_hide_claim,
             reveal_claim: real_reveal_claim,
-            hide_claim_na: real_hide_claim_nonactivating,
             reveal_claim_na: real_reveal_claim_nonactivating,
+            batch_hide_claims: real_batch_hide_claims,
+            batch_reveal_claims: real_batch_reveal_claims,
             move_size: real_move_size,
             observe_hidden: real_observe_hidden,
         }

@@ -59,7 +59,10 @@
 #[cfg(test)]
 use super::world_diff::StateWrite;
 use super::world_diff::{IntentStorage, NativeOps};
-use crate::product_hide::sys::VisibilityPostTrace;
+use crate::product_hide::sys::{
+    BatchHideContext, BatchHideOutcome, BatchHideRequest, BatchRevealContext, BatchRevealOutcome,
+    BatchRevealRequest, VisibilityPostTrace,
+};
 
 /// Trace-only native hide-claim lane: the world actuator's post sink arms
 /// the executed-post record; `None` runs the identical native effect
@@ -79,6 +82,23 @@ pub(super) type RevealClaimFn = fn(
     bool,
     Option<&mut VisibilityPostTrace>,
 ) -> Result<Revealed, String>;
+/// Durable batch hide lane: one phase call over per-item-mode requests
+/// (see [`BatchHideRequest`]); the context carries the shared gate,
+/// waiter, and trace sink. Results are indexed to the requests.
+pub(super) type BatchHideClaimsFn = fn(
+    &LedgerStore,
+    &ProcessIdentity,
+    &[BatchHideRequest],
+    BatchHideContext<'_>,
+) -> Vec<BatchHideOutcome>;
+/// Durable batch reveal lane: one phase call over per-claim requests;
+/// the context carries the shared mode, gate, waiter, and trace sink.
+pub(super) type BatchRevealClaimsFn = fn(
+    &LedgerStore,
+    &ProcessIdentity,
+    &[BatchRevealRequest],
+    BatchRevealContext<'_>,
+) -> Vec<BatchRevealOutcome>;
 use super::visibility_diag::RevealRecord;
 use super::{HiddenRecord, MonitorArea, ObservedWindow, ScopeHostChild, TokenMap};
 use crate::model::{ProcessIdentity, WindowIdentity};
@@ -179,12 +199,16 @@ pub(super) struct NativePrimitives {
     ) -> Result<WindowIdentity, AdmitOutcome>,
     pub hide_claim: HideClaimFn,
     pub reveal_claim: RevealClaimFn,
-    /// Pump-free nonactivating hide/reveal for remembered-focus pure views.
-    /// No-effect and no-memory switches never take these lanes. The sink
+    /// Pump-free nonactivating reveal for remembered-focus pure views.
+    /// No-effect and no-memory switches never take this lane. The sink
     /// carries the actual executed post record when the caller arms trace;
     /// `None` keeps the untraced behavior exactly.
-    pub hide_claim_na: HideClaimFn,
     pub reveal_claim_na: RevealClaimFn,
+    /// Durable phase-batch lanes (single ledger phase per call). The
+    /// combined and staged visibility paths drive these; the serial
+    /// lanes above remain for the independent membership lane.
+    pub batch_hide_claims: BatchHideClaimsFn,
+    pub batch_reveal_claims: BatchRevealClaimsFn,
     /// Live move/size modal-loop probe for one HWND's thread.
     /// `None` when unreadable (fail closed).
     pub move_size: fn(u64) -> Option<bool>,
@@ -251,12 +275,6 @@ struct DesktopProof {
     fg: u64,
     pid: u32,
     creation: String,
-}
-
-enum HidePost {
-    Pumped,
-    Nonactivating,
-    ReleaseForeground,
 }
 
 /// Production native actuator over the world-route diff.
@@ -364,6 +382,12 @@ pub(super) struct LiveNative<'a> {
     /// [`NativeOps::take_visibility_posts`] into the pass stats with an
     /// honest omitted count. Empty unless trace is armed.
     vis_posts: VisibilityPostTrace,
+    /// Side-pump waiter seam for the durable batch lanes: the real
+    /// per-run visibility sink, installed by the production tick sites
+    /// after assembly and detached at teardown. `None` runs the batch
+    /// hookless (prompt snapshot loop only). Never pumps or promotes
+    /// anything itself; the batch only reads its generation and waits.
+    pub vis_waiter: Option<std::sync::Arc<dyn crate::product_hide::sys::BatchVisibilityWaiter>>,
     /// Trace-only executed geometry setter calls this pass (actual
     /// `set_outer` at the frame-write site). Drained by
     /// [`NativeOps::take_frame_posts`] into the pass stats with an honest
@@ -436,6 +460,7 @@ impl<'a> LiveNative<'a> {
             prims,
             trace: false,
             vis_posts: VisibilityPostTrace::default(),
+            vis_waiter: None,
             frame_posts: Vec::new(),
             frame_post_total: 0,
             desired_frames,

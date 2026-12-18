@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod admission;
+mod batch;
 mod claims;
 mod intent_slot;
 mod joint;
@@ -24,6 +25,7 @@ mod nonce;
 mod visibility;
 mod watcher;
 
+pub(crate) use admission::classify_claimed_for_hide;
 pub use admission::{
     CandidateStatus, ManagedAdmitError, admit_managed_claim, admit_managed_claim_for_hide,
     classify_candidate, classify_candidate_for_hide,
@@ -44,16 +46,24 @@ pub use nonce::{install_tag_attempts, reset_install_tag_attempts};
 pub use watcher::{
     cmd_watch_owner, spawn_watcher, stop_watcher, verify_watcher_ready, watcher_ready_path,
 };
+#[cfg(test)]
+pub(crate) use watcher::{reset_verify_calls, verify_calls};
 
 // `pub(crate)` facade re-exports preserve the original `sys::*` paths for
 // consumers in other build configurations (tests, the later batch owner);
 // some are unused in the production lib build.
 #[allow(unused_imports)]
+pub(crate) use batch::{
+    BATCH_PHASE_DEADLINE_MS, BatchGateCheck, BatchGateVerdict, BatchHideContext, BatchHideOutcome,
+    BatchHideRequest, BatchRehideContext, BatchRehideOutcome, BatchRevealContext,
+    BatchRevealOutcome, BatchRevealRequest, BatchVisibilityWaiter, hide_claims_batch,
+    rehide_claims_batch, reveal_claims_batch,
+};
+#[allow(unused_imports)]
 pub(crate) use claims::{
-    hide_managed_claim_nonactivating_traced, hide_managed_claim_with_mode,
-    hide_managed_claim_with_mode_traced, rehide_known_claim_traced, remove_product_note,
-    reveal_product_claim_to_nonactivating_traced, reveal_product_claim_to_with_mode,
-    reveal_product_claim_to_with_mode_traced,
+    hide_managed_claim_with_mode, hide_managed_claim_with_mode_traced, maybe_cleanup_orphan,
+    rehide_known_claim_traced, remove_product_note, reveal_product_claim_to_nonactivating_traced,
+    reveal_product_claim_to_with_mode, reveal_product_claim_to_with_mode_traced,
 };
 #[allow(unused_imports)]
 pub(crate) use intent_slot::{
@@ -64,21 +74,23 @@ pub(crate) use intent_slot::{
 pub(crate) use joint::{
     HideCommit, HideFinish, PreparedReveal, RevealReady, batch_is_visible, check_claim_shape,
     classify_hide_finish, commit_hide_claim, durable_hide_claim, finish_reveal_guarded,
-    pre_hide_checks, prepare_reveal, reveal_show_cmd,
+    pre_hide_checks, prepare_hide, prepare_reveal, reveal_show_cmd,
 };
 #[allow(unused_imports)]
 pub(crate) use visibility::{
-    MAX_VISIBILITY_POSTS, NA_POS_HIDE_FLAGS, NA_POS_SHOW_FLAGS, PollNote, VIEW_POST_API_POS,
-    VIEW_POST_API_SHOW, VisibilityMode, VisibilityPostDiag, VisibilityPostTrace,
+    BatchPollNote, MAX_VISIBILITY_POSTS, NA_POS_HIDE_FLAGS, NA_POS_SHOW_FLAGS, PollNote,
+    VIEW_POST_API_POS, VIEW_POST_API_SHOW, VisibilityMode, VisibilityPostDiag, VisibilityPostTrace,
 };
 
 // Private cross-module helpers, re-exported at this level only so sibling
 // modules (and the in-module tests below) keep their original `sys::*`
 // access without widening any item past `sys`.
-use claims::commit_windows;
 use joint::pid_current;
 use nonce::get_nonce;
-use visibility::{live_hwnd, post_visibility_pos_traced, post_visibility_traced};
+use visibility::{
+    live_hwnd, post_async_pos_traced, post_async_traced, post_visibility_pos_traced,
+    post_visibility_traced,
+};
 
 #[cfg(test)]
 use intent_slot::{
@@ -86,7 +98,7 @@ use intent_slot::{
     INTENT_RESERVED_MASK, INTENT_STICKY_MASK, commit_intent_slot, intent_slot_hash,
 };
 #[cfg(test)]
-use visibility::{poll_visibility_traced, post_async_pos_traced, post_async_traced};
+use visibility::poll_visibility_traced;
 
 type DynError = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, DynError>;

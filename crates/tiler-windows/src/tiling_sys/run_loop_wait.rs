@@ -1310,6 +1310,129 @@ mod edge_kind_tests {
         assert!(!drain.pager_edge);
     }
 
+    /// Cross-thread visibility promotion (mirrors location): a
+    /// producer thread (the dedicated-pump role) dispatches SHOW/HIDE
+    /// into the per-run sink inbox and hands off over a channel while
+    /// still alive; the owner thread then promotes and drains through
+    /// the existing queue seam. The inboxed edges stay invisible to
+    /// the non-consuming pending guard until promotion, so a
+    /// side-thread visibility edge (including the owner's own hide
+    /// echo) can never abort sibling writes mid-batch. The owner feed
+    /// meanwhile drops SHOW/HIDE without queueing (owner-sink test in
+    /// `observe`), so no owner dispatch ever sees them mid-apply.
+    #[test]
+    fn stashed_visibility_promotes_only_at_drain() {
+        use super::super::observe::{VisibilityEventSink, hook_edges_pending, hook_queue};
+        use super::drain_hook_edges;
+        use crate::ffi::WinEventSink as _;
+        let mut state = super::super::rmax03_adapter_tests::test_state();
+        state.trace = false;
+        state.last_foreground = 77;
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.clear();
+        }
+        let wake =
+            std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("wake event created"));
+        let sink = std::sync::Arc::new(VisibilityEventSink::new(
+            std::sync::Arc::clone(&wake),
+            false,
+        ));
+        let me = crate::model::ProcessIdentity {
+            pid: 9999,
+            process_creation: "test-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        };
+        let log = state.log_path.clone();
+        // Synchronized cross-thread handoff: the producer dispatches
+        // on its own thread, reports over the channel, then stays
+        // parked alive until the owner releases it after the drain.
+        // (Generation is sink-owned in production and here: the
+        // cross-thread bumps land on the shared sink counter.)
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let producer_sink: std::sync::Arc<dyn crate::ffi::WinEventSink> = sink.clone();
+        let producer = std::thread::spawn(move || {
+            producer_sink.on_win_event(crate::ffi::WinEvent {
+                event: EVENT_OBJECT_HIDE,
+                hwnd: 77,
+                id_object: 0,
+                thread: 11,
+                time: 12,
+            });
+            producer_sink.on_win_event(crate::ffi::WinEvent {
+                event: EVENT_OBJECT_SHOW,
+                hwnd: 77,
+                id_object: 0,
+                thread: 11,
+                time: 13,
+            });
+            done_tx.send(()).expect("producer handoff");
+            release_rx.recv().expect("owner release");
+        });
+        done_rx.recv().expect("producer inboxed its edges");
+        assert!(
+            crate::ffi::event_signaled(&wake),
+            "visibility wake is signaled at inbox time"
+        );
+        // The pending check survives the consumed wake: the outer
+        // loop tests `has_pending_edges` (not the shared wake) before
+        // selecting an infinite wait, so a wake already consumed by
+        // this turn's settlement cannot strand the private inbox.
+        assert!(
+            sink.has_pending_edges(),
+            "pending inbox after producer dispatch"
+        );
+        assert!(
+            !hook_edges_pending(),
+            "inboxed visibility must not trip the mid-batch pending guard"
+        );
+        assert_eq!(
+            sink.generation(),
+            2,
+            "sink generation is shared across the producer/owner threads"
+        );
+        // Owner promotion point (run_loop promotes here, right before
+        // the consuming drain), then the real drain counts both edges
+        // distinctly and dirties the pager gate (foreground cover).
+        assert_eq!(sink.promote_inbox(), 2);
+        let drain = drain_hook_edges(&mut state, &me, &log);
+        assert!(drain.woke);
+        assert_eq!(drain.kind_visibility, 2);
+        assert_eq!(drain.kind_show, 1);
+        assert_eq!(drain.kind_hide, 1);
+        assert_eq!(
+            drain.kind_foreground, 0,
+            "visibility never arms foreground join"
+        );
+        assert!(
+            drain.pager_edge,
+            "foreground-cover visibility dirties pager"
+        );
+        assert!(!hook_edges_pending(), "drain consumed the promoted edges");
+        release_tx.send(()).expect("release producer");
+        producer.join().expect("producer thread");
+        // Unmanaged/non-foreground visibility: same wake+drain, no pager.
+        sink.on_win_event(crate::ffi::WinEvent {
+            event: EVENT_OBJECT_SHOW,
+            hwnd: 78,
+            id_object: 0,
+            thread: 11,
+            time: 14,
+        });
+        assert!(!hook_edges_pending());
+        assert_eq!(sink.promote_inbox(), 1);
+        let drain = drain_hook_edges(&mut state, &me, &log);
+        assert!(drain.woke);
+        assert_eq!(drain.kind_visibility, 1);
+        assert_eq!(drain.kind_show, 1);
+        assert!(!drain.pager_edge);
+        if let Ok(mut queue) = hook_queue().lock() {
+            queue.clear();
+        }
+    }
+
     /// Trace-only journey capture is recording-only: the drain logs one
     /// `switch-journey` row per edge in callback order without waking,
     /// gating, or touching foreground/core state. Delivery rows carry the

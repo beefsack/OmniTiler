@@ -102,8 +102,9 @@ pub(super) fn post_visibility_pos_traced(
 
 /// Visibility actuation mode: pumped `ShowWindowAsync` versus
 /// nonactivating `SetWindowPos` for remembered-focus pure views.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum VisibilityMode {
+    #[default]
     PumpedShowAsync,
     NonactivatingPos,
 }
@@ -172,6 +173,36 @@ pub(crate) struct VisibilityPostDiag {
 /// count toward that boundary stamp instead of truncating it.
 pub(crate) const MAX_VISIBILITY_POSTS: usize = 16;
 
+/// Trace-only join record for one batch phase's shared settlement:
+/// the contiguous post-ordinal range the phase pushed (snapshot at
+/// phase begin; retained rows are a strict prefix of pushes, so a
+/// retained row's index is its ordinal), the phase direction, the
+/// shared poll wait, and the phase's bulk ledger total. This is the
+/// association key between the preserved per-post rows and the
+/// shared costs when several same-direction batches share one
+/// drained accumulator - the anonymous `"batch"` row marker alone
+/// cannot say which poll settled which posts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatchPollNote {
+    pub(crate) first_ordinal: u64,
+    pub(crate) count: u64,
+    pub(crate) hide: bool,
+    pub(crate) poll: PollNote,
+    pub(crate) ledger_ms: u64,
+}
+
+/// Phase-local batch accumulator opened by
+/// [`VisibilityPostTrace::begin_batch`]: the ordinal snapshot plus
+/// pre-poll bulk ledger time (the bulk commit precedes the posts);
+/// settlement ledger time after the poll note lands on the note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenBatch {
+    pub(crate) first_ordinal: u64,
+    pub(crate) hide: bool,
+    pub(crate) ledger_ms: u64,
+    pub(crate) noted: bool,
+}
+
 /// Bounded trace accumulator for executed visibility posts: the actual
 /// host API records from the post sites, in execution order. `total`
 /// counts every executed post including rows past the storage cap, so
@@ -182,6 +213,22 @@ pub(crate) const MAX_VISIBILITY_POSTS: usize = 16;
 pub(crate) struct VisibilityPostTrace {
     pub(crate) rows: Vec<VisibilityPostDiag>,
     pub(crate) total: usize,
+    /// Shared confirmation waits for batch posts (see
+    /// [`VisibilityPostTrace::note_batch_poll`]): one join note per
+    /// batch, in batch order, when several batches share this
+    /// accumulator inside one drained pass, never fabricated onto
+    /// the per-row poll fields. Empty until a batch phase ran on
+    /// this accumulator.
+    pub(crate) batch_polls: Vec<BatchPollNote>,
+    /// Sum of the batch's bulk ledger commit times (pre-post commit
+    /// plus settlement cleanup/retirement commits), recorded once per
+    /// batch. Per-row `ledger_ms` stays `0` for batch posts: the bulk
+    /// writes are shared costs, attributable at this batch level only.
+    pub(crate) batch_ledger_ms: u64,
+    /// Currently open batch phase, if any (see
+    /// [`VisibilityPostTrace::begin_batch`]). Trace-only; never a
+    /// settlement input.
+    pub(crate) open_batch: Option<OpenBatch>,
 }
 
 impl VisibilityPostTrace {
@@ -229,10 +276,127 @@ impl VisibilityPostTrace {
         }
     }
 
+    /// Open one batch phase on this accumulator: snapshot the next
+    /// post ordinal (`total`) as the phase's join-key range start
+    /// and reset its ledger accumulator. Called by the product
+    /// batch phases before their first ledger note or post, only
+    /// when the sink is armed - unarmed phases pay no clock and no
+    /// allocation. A still-open previous phase (never poll-noted,
+    /// e.g. every post refused before settlement) finalizes first
+    /// as a `not-run` note so its range and ledger stay associated.
+    pub(crate) fn begin_batch(&mut self, hide: bool) {
+        self.finalize_open_batch();
+        self.open_batch = Some(OpenBatch {
+            first_ordinal: self.total as u64,
+            hide,
+            ledger_ms: 0,
+            noted: false,
+        });
+    }
+
+    /// Finalize a still-open phase that never reached its shared
+    /// poll note: record it with a zero `not-run` poll when it
+    /// pushed any post or accumulated any ledger time.
+    fn finalize_open_batch(&mut self) {
+        if let Some(open) = self.open_batch.take()
+            && !open.noted
+        {
+            let count = (self.total as u64).saturating_sub(open.first_ordinal);
+            if open.ledger_ms > 0 || count > 0 {
+                self.batch_polls.push(BatchPollNote {
+                    first_ordinal: open.first_ordinal,
+                    count,
+                    hide: open.hide,
+                    poll: PollNote {
+                        wait_ms: 0,
+                        sleeps: 0,
+                        outcome: "not-run",
+                    },
+                    ledger_ms: open.ledger_ms,
+                });
+            }
+        }
+    }
+
+    /// Join one shared batch confirmation wait onto this accumulator:
+    /// the join note is stored once at batch level, and only the
+    /// retained rows inside the phase's contiguous ordinal range
+    /// (index == push ordinal under strict-prefix retention) are
+    /// relabelled `poll_outcome: "batch"` with per-row poll fields
+    /// left at zero - prior same-HWND rows (including refusals) and
+    /// later batches stay untouched, and rows past the retention
+    /// cap keep no row at all while the note still records the
+    /// range, count, direction, wait, and phase ledger total.
+    pub(crate) fn note_batch_poll(&mut self, poll: &PollNote) {
+        let (first_ordinal, hide, ledger_ms) = match self.open_batch.as_mut() {
+            Some(open) => {
+                open.noted = true;
+                (open.first_ordinal, open.hide, open.ledger_ms)
+            }
+            None => (self.total as u64, false, 0),
+        };
+        let count = (self.total as u64).saturating_sub(first_ordinal);
+        let end = first_ordinal.saturating_add(count);
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            let ordinal = index as u64;
+            if ordinal >= first_ordinal
+                && ordinal < end
+                && row.posted
+                && row.poll_outcome == "not-run"
+            {
+                row.poll_outcome = "batch";
+            }
+        }
+        self.batch_polls.push(BatchPollNote {
+            first_ordinal,
+            count,
+            hide,
+            poll: *poll,
+            ledger_ms,
+        });
+    }
+
+    /// Add one bulk ledger commit time to the batch-attributable
+    /// total (see [`VisibilityPostTrace::batch_ledger_ms`]) and to
+    /// the open phase: pre-poll commits accumulate on the open
+    /// phase and ride its join note; settlement commits after the
+    /// poll note land on that note directly.
+    pub(crate) fn note_batch_ledger(&mut self, ledger_ms: u64) {
+        self.batch_ledger_ms = self.batch_ledger_ms.saturating_add(ledger_ms);
+        match self.open_batch.as_mut() {
+            Some(open) if !open.noted => {
+                open.ledger_ms = open.ledger_ms.saturating_add(ledger_ms);
+            }
+            _ => {
+                if let Some(note) = self.batch_polls.last_mut() {
+                    note.ledger_ms = note.ledger_ms.saturating_add(ledger_ms);
+                }
+            }
+        }
+    }
+
     pub(crate) fn take(&mut self) -> (Vec<VisibilityPostDiag>, usize) {
+        // Finalize before zeroing `total`: production drains call
+        // `take()` before `take_batch()`, and an unnoted open phase
+        // (every post rejected, so no shared poll ran) derives its
+        // not-run range from `total`.
+        self.finalize_open_batch();
         (
             std::mem::take(&mut self.rows),
             std::mem::take(&mut self.total),
+        )
+    }
+
+    /// Drain the shared batch attribution (one poll note per batch in
+    /// batch order plus the summed bulk ledger time). Drained
+    /// alongside [`Self::take`] by the production drains so the shared
+    /// wait and ledger cost reach the log exactly once; never stamped
+    /// onto per-row fields.
+    pub(crate) fn take_batch(&mut self) -> (Vec<BatchPollNote>, u64) {
+        self.finalize_open_batch();
+        (
+            std::mem::take(&mut self.batch_polls),
+            std::mem::take(&mut self.batch_ledger_ms),
         )
     }
 }

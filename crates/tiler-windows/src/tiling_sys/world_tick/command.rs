@@ -389,6 +389,7 @@ pub(super) fn run_world_command_impl(
         NativePrimitives::default(),
     );
     native.set_diagnostics_trace(trace);
+    native.vis_waiter = world.vis_waiter();
     world.sync_diff_gate();
     let mut frame_attempts = Vec::new();
     let mut member_attempts = Vec::new();

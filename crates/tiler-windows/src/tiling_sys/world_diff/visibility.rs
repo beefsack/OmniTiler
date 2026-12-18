@@ -3,7 +3,7 @@
 
 use super::fresh::DiffGate;
 use super::fresh::{FreshHost, lifetime_ok};
-use super::native_ops::NativeOps;
+use super::native_ops::{HideBatchItem, NativeOps};
 use super::proof::{ensure_fresh, view_transfer_yields_to_per_window_lane};
 use super::state::ApplyStats;
 use std::collections::{BTreeMap, HashSet};
@@ -357,6 +357,17 @@ pub(super) fn stage_visibility_shows(
     stats: &mut ApplyStats,
 ) {
     let obs = gate.current_obs;
+    // Decision pass first: every row decides exactly as the serial lane
+    // did, but actual reveals collect here and run as ONE phase batch
+    // after the loop (one freshness fence for the whole phase instead
+    // of one per window). Non-candidate rows emit inline, in order.
+    struct ShowCandidate {
+        token: String,
+        window: tiler_core::directional::WindowId,
+        revision: u64,
+        read: VisibilityRead,
+    }
+    let mut candidates: Vec<ShowCandidate> = Vec::new();
     for row in &reply.windows {
         let Some(target) = row.visibility else {
             continue;
@@ -459,21 +470,13 @@ pub(super) fn stage_visibility_shows(
                     stats.held += 1;
                     continue;
                 }
-                if !ensure_fresh(reply, gate, entry_obs, ops) {
-                    stats.stopped_mid_apply = true;
-                    break;
-                }
-                let outcome = ops.reveal_window(token);
-                if outcome == Ok(true) {
-                    stats.staged_reveals += 1;
-                }
-                (
-                    VisibilityDisposition::Called {
-                        setter: frame_setter_for(outcome),
-                        reason: VisibilityReason::Empty,
-                    },
-                    true,
-                )
+                candidates.push(ShowCandidate {
+                    token: token.to_owned(),
+                    window: row.lifetime.clone(),
+                    revision: target.revision,
+                    read,
+                });
+                continue;
             }
         } else {
             (
@@ -539,6 +542,73 @@ pub(super) fn stage_visibility_shows(
             break;
         }
     }
+    // One freshness fence, then ONE reveal phase call for every
+    // candidate in decision order; per-candidate post-reads and
+    // records settle exactly like the serial tail above.
+    if !candidates.is_empty() && !stats.stopped_mid_apply {
+        if ensure_fresh(reply, gate, entry_obs, ops) {
+            let tokens: Vec<&str> = candidates.iter().map(|c| c.token.as_str()).collect();
+            let outcomes = ops.reveal_windows_batch(&tokens);
+            for (candidate, outcome) in candidates.into_iter().zip(outcomes) {
+                if gate.current_obs != entry_obs {
+                    stats.stopped_mid_apply = true;
+                    break;
+                }
+                if outcome == Ok(true) {
+                    stats.staged_reveals += 1;
+                }
+                let disposition = VisibilityDisposition::Called {
+                    setter: frame_setter_for(outcome),
+                    reason: VisibilityReason::Empty,
+                };
+                let accepted = matches!(
+                    disposition,
+                    VisibilityDisposition::Called {
+                        setter: FrameSetter::Accepted,
+                        ..
+                    }
+                );
+                let post = read_visibility(ops, fresh, &candidate.token, gate.current_obs);
+                if accepted
+                    && post
+                        .as_ref()
+                        .is_none_or(|read| !show_sample_proven(&read.sample))
+                {
+                    let attempt = VisibilityAttempt {
+                        window: candidate.window,
+                        target: true,
+                        revision: candidate.revision,
+                        path: LastWritePath::Staged,
+                        disposition,
+                        pre: Some(candidate.read.sample),
+                        post: None,
+                    };
+                    records.insert(candidate.token.clone(), attempt);
+                    stats.held += 1;
+                    continue;
+                }
+                if accepted {
+                    revealed.insert(candidate.token.clone());
+                }
+                let attempt = VisibilityAttempt {
+                    window: candidate.window,
+                    target: true,
+                    revision: candidate.revision,
+                    path: LastWritePath::Staged,
+                    disposition,
+                    pre: Some(candidate.read.sample),
+                    post: post.map(|read| read.sample),
+                };
+                if matches!(attempt.disposition, VisibilityDisposition::Called { .. }) {
+                    stats.held += usize::from(attempt.post.is_none());
+                }
+                records.insert(candidate.token.clone(), attempt.clone());
+                attempts.insert(candidate.token, attempt);
+            }
+        } else {
+            stats.stopped_mid_apply = true;
+        }
+    }
 }
 
 /// Truthful hide half of the visibility lane, run after the focus lane.
@@ -562,6 +632,20 @@ pub(super) fn stage_visibility_hides(
     stats: &mut ApplyStats,
 ) {
     let obs = gate.current_obs;
+    // Decision pass first (focus/fallback gates included, exactly as
+    // the serial lane decided them); actual hides collect here and run
+    // as ONE phase batch after the loop under one freshness fence.
+    // Non-candidate rows emit inline, in order.
+    struct HideCandidate {
+        token: String,
+        window: tiler_core::directional::WindowId,
+        revision: u64,
+        read: VisibilityRead,
+        path: LastWritePath,
+        release_foreground: bool,
+        fallback: bool,
+    }
+    let mut candidates: Vec<HideCandidate> = Vec::new();
     for row in &reply.windows {
         let Some(target) = row.visibility else {
             continue;
@@ -733,42 +817,26 @@ pub(super) fn stage_visibility_hides(
             stats.held += 1;
             continue;
         }
-        let disposition = if called {
-            if !ensure_fresh(reply, gate, entry_obs, ops) {
-                stats.stopped_mid_apply = true;
-                break;
-            }
+        if called {
+            // Fallback authority re-proved here, in the decision pass:
+            // a vetoed fallback holds with no row, tuple unspent.
             if path == LastWritePath::Fallback && !ops.fallback_hide_allowed(token) {
                 stats.held += 1;
                 continue;
             }
-            let outcome = ops.hide_window(token, release_foreground);
-            if outcome == Ok(true) {
-                stats.staged_hides += 1;
-            }
-            VisibilityDisposition::Called {
-                setter: frame_setter_for(outcome),
-                reason: VisibilityReason::Empty,
-            }
-        } else {
-            disposition
-        };
-        let post = if called {
-            read_visibility(ops, fresh, token, gate.current_obs)
-        } else {
-            Some(read)
-        };
-        let accepted = matches!(
-            disposition,
-            VisibilityDisposition::Called {
-                setter: FrameSetter::Accepted,
-                ..
-            }
-        );
-        let pending = accepted
-            && post
-                .as_ref()
-                .is_none_or(|read| !hide_sample_proven(&read.sample));
+            candidates.push(HideCandidate {
+                token: token.to_owned(),
+                window: row.lifetime.clone(),
+                revision: target.revision,
+                read,
+                path,
+                release_foreground,
+                fallback: path == LastWritePath::Fallback,
+            });
+            continue;
+        }
+        // Only the not-called case reaches here: every called case
+        // continued into the batch candidates above.
         let attempt = VisibilityAttempt {
             window: row.lifetime.clone(),
             target: false,
@@ -776,21 +844,77 @@ pub(super) fn stage_visibility_hides(
             path,
             disposition,
             pre: Some(read.sample),
-            post: post.filter(|_| !pending).map(|read| read.sample),
+            post: Some(read.sample),
         };
-        if pending {
-            records.insert(token.to_owned(), attempt);
-            stats.held += 1;
-            continue;
-        }
-        if accepted {
-            stats.departures_hidden_mono_ms = Some(super::super::trace::log_mono_ms());
-        }
         records.insert(token.to_owned(), attempt.clone());
         attempts.insert(token.to_owned(), attempt);
         if gate.current_obs != entry_obs {
             stats.stopped_mid_apply = true;
             break;
+        }
+    }
+    // One freshness fence, then ONE hide phase call for every
+    // candidate in decision order (the implementor samples the entry
+    // foreground once and posts the release item last inside the
+    // same phase); per-candidate post-reads and records settle exactly
+    // like the serial tail above.
+    if !candidates.is_empty() && !stats.stopped_mid_apply {
+        if ensure_fresh(reply, gate, entry_obs, ops) {
+            let items: Vec<HideBatchItem> = candidates
+                .iter()
+                .map(|c| HideBatchItem {
+                    token: c.token.clone(),
+                    release_foreground: c.release_foreground,
+                    fallback: c.fallback,
+                })
+                .collect();
+            let outcomes = ops.hide_windows_batch(&items);
+            for (candidate, outcome) in candidates.into_iter().zip(outcomes) {
+                if gate.current_obs != entry_obs {
+                    stats.stopped_mid_apply = true;
+                    break;
+                }
+                if outcome == Ok(true) {
+                    stats.staged_hides += 1;
+                }
+                let disposition = VisibilityDisposition::Called {
+                    setter: frame_setter_for(outcome),
+                    reason: VisibilityReason::Empty,
+                };
+                let post = read_visibility(ops, fresh, &candidate.token, gate.current_obs);
+                let accepted = matches!(
+                    disposition,
+                    VisibilityDisposition::Called {
+                        setter: FrameSetter::Accepted,
+                        ..
+                    }
+                );
+                let pending = accepted
+                    && post
+                        .as_ref()
+                        .is_none_or(|read| !hide_sample_proven(&read.sample));
+                let attempt = VisibilityAttempt {
+                    window: candidate.window,
+                    target: false,
+                    revision: candidate.revision,
+                    path: candidate.path,
+                    disposition,
+                    pre: Some(candidate.read.sample),
+                    post: post.filter(|_| !pending).map(|read| read.sample),
+                };
+                if pending {
+                    records.insert(candidate.token.clone(), attempt);
+                    stats.held += 1;
+                    continue;
+                }
+                if accepted {
+                    stats.departures_hidden_mono_ms = Some(super::super::trace::log_mono_ms());
+                }
+                records.insert(candidate.token.clone(), attempt.clone());
+                attempts.insert(candidate.token, attempt);
+            }
+        } else {
+            stats.stopped_mid_apply = true;
         }
     }
 }

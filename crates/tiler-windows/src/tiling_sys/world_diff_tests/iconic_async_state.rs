@@ -957,11 +957,11 @@ impl NativeOps for AsyncFocus {
     fn switch_view_nonactivating(&mut self, output: &str, logical: &str) -> Result<bool, ()> {
         self.inner.switch_view_nonactivating(output, logical)
     }
-    fn reveal_window(&mut self, token: &str) -> Result<bool, ()> {
-        self.inner.reveal_window(token)
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
+        self.inner.reveal_windows_batch(tokens)
     }
-    fn hide_window(&mut self, token: &str, release_foreground: bool) -> Result<bool, ()> {
-        self.inner.hide_window(token, release_foreground)
+    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
+        self.inner.hide_windows_batch(items)
     }
     fn foreground_managed(&mut self) -> Option<String> {
         self.inner.foreground_managed()

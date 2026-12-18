@@ -1002,6 +1002,42 @@ pub(super) fn apply_diag_value(
                 .min(super::super::world_diff::MAX_FRAME_POST_DIAG)
         )
     );
+    // Shared batch attribution for this pass's batch posts: one poll
+    // note per batch phase plus the summed bulk ledger time, counted
+    // once at batch level alongside the preserved post rows above.
+    out["visibility_batch_polls"] = serde_json::Value::Array(
+        stats
+            .visibility_batch_polls
+            .iter()
+            .map(|note| {
+                serde_json::json!({
+                    "wait_ms": note.poll.wait_ms,
+                    "sleeps": note.poll.sleeps,
+                    "outcome": note.poll.outcome,
+                })
+            })
+            .collect(),
+    );
+    // Join details: the range/count/direction/ledger association
+    // between those poll notes and the preserved post rows.
+    out["visibility_batches"] = serde_json::Value::Array(
+        stats
+            .visibility_batch_polls
+            .iter()
+            .map(|note| {
+                serde_json::json!({
+                    "first_ordinal": note.first_ordinal,
+                    "count": note.count,
+                    "hide": note.hide,
+                    "wait_ms": note.poll.wait_ms,
+                    "sleeps": note.poll.sleeps,
+                    "outcome": note.poll.outcome,
+                    "ledger_ms": note.ledger_ms,
+                })
+            })
+            .collect(),
+    );
+    out["visibility_batch_ledger_ms"] = serde_json::json!(stats.visibility_batch_ledger_ms);
     out["arrival_brackets"] = serde_json::Value::Array(arrival_brackets);
     out["arrival_brackets_omitted"] = serde_json::json!(arrival_brackets_omitted);
     out["states"] = serde_json::Value::Array(state_rows);

@@ -528,6 +528,11 @@ pub(super) fn poll_foreground_workspace(
 fn rehide_pass(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) {
     let foreground = crate::ffi::foreground_window();
     let keys: Vec<crate::native_guards::WindowKey> = state.hidden_claims.keys().cloned().collect();
+    let mut candidates: Vec<(
+        crate::native_guards::WindowKey,
+        crate::model::WindowIdentity,
+        String,
+    )> = Vec::new();
     for key in keys {
         if key.hwnd == foreground {
             continue;
@@ -562,53 +567,116 @@ fn rehide_pass(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) 
         }
         // Opaque sample window for the sweep below (null when unknown).
         let token = state.member_tokens.get(&key).cloned().unwrap_or_default();
-        let sample = if token.is_empty() {
-            None
-        } else {
-            Some(token.as_str())
+        candidates.push((key, record.claim, token));
+    }
+    // ONE durable rehide phase for every surviving candidate: the
+    // prefilters above (foreground, marked, unbound, exact recovery
+    // snapshot) are the admission; the batch re-verifies each exact
+    // claim at its post, and the fresh gate below rechecks the live
+    // facts the sweep-start prefilters sampled once: pending hook
+    // edges stay uncertain (never post into racing input), a window
+    // that became the live foreground refuses, and only the exact
+    // currently bound member lifetime may post. Trace-armed sink
+    // only, waiter from the installed per-run sink when present.
+    if !candidates.is_empty() {
+        let claims: Vec<crate::model::WindowIdentity> = candidates
+            .iter()
+            .map(|(_, claim, _)| claim.clone())
+            .collect();
+        let waiter = state.world.vis_waiter();
+        let bound_members = &state.member_tokens;
+        let gate = |check: &crate::product_hide::sys::BatchGateCheck| {
+            use crate::product_hide::sys::BatchGateVerdict;
+            if crate::tray::apply_write_blocked(
+                super::hook_edges_pending(),
+                crate::tray_sys::terminal_stop_requested(),
+            ) {
+                return BatchGateVerdict::Uncertain;
+            }
+            if crate::ffi::foreground_window() == check.hwnd {
+                return BatchGateVerdict::Refuse;
+            }
+            // Bound key from the fresh snapshot: `recheck_exact`
+            // proved its process identical to the claim's, so this
+            // is the claim lifetime re-read at the post.
+            let bound = crate::native_guards::WindowKey {
+                hwnd: check.hwnd,
+                pid: check.snapshot.process.pid,
+                creation: check.snapshot.process.process_creation.clone(),
+            };
+            if bound_members.contains_key(&bound) {
+                BatchGateVerdict::Allow
+            } else {
+                BatchGateVerdict::Refuse
+            }
         };
-        // Trace-armed sink only: unarmed passes `None` so the rehide post
-        // records nothing and the poll skips its counter.
-        let rehide_result = if state.trace {
-            crate::product_hide::sys::rehide_known_claim_traced(
-                store,
-                me,
-                &record.claim,
-                Some(&mut state.vis_diag.rehide_posts),
-            )
-        } else {
-            crate::product_hide::sys::rehide_known_claim(store, me, &record.claim)
+        let ctx = crate::product_hide::sys::BatchRehideContext {
+            gate: Some(&gate),
+            waiter: waiter.as_deref(),
+            sink: if state.trace {
+                Some(&mut state.vis_diag.rehide_posts)
+            } else {
+                None
+            },
         };
-        match rehide_result {
-            Ok(crate::product_hide::sys::RehideOutcome::Confirmed(claim)) => {
-                if let Some(current) = state.hidden_claims.get_mut(&key) {
-                    current.claim = claim;
+        let outcomes = crate::product_hide::sys::rehide_claims_batch(store, me, &claims, ctx);
+        for ((key, _claim, token), outcome) in candidates.into_iter().zip(outcomes) {
+            let sample = (!token.is_empty()).then_some(token.as_str());
+            use crate::product_hide::sys::BatchRehideOutcome;
+            match outcome {
+                BatchRehideOutcome::Confirmed(claim) => {
+                    if let Some(current) = state.hidden_claims.get_mut(&key) {
+                        current.claim = claim;
+                    }
+                    note_rehide_diag(state, sample, "corrected", "rehidden");
                 }
-                note_rehide_diag(state, sample, "corrected", "rehidden");
-            }
-            Ok(crate::product_hide::sys::RehideOutcome::Pending(claim)) => {
-                // Accepted post lacking proof: persist the returned
-                // marked claim and report uncertain, never corrected.
-                if let Some(current) = state.hidden_claims.get_mut(&key) {
-                    current.claim = claim;
+                BatchRehideOutcome::Pending(claim) => {
+                    // Accepted post lacking proof: persist the returned
+                    // marked claim and report uncertain, never corrected.
+                    if let Some(current) = state.hidden_claims.get_mut(&key) {
+                        current.claim = claim;
+                    }
+                    let (outcome, detail) =
+                        rehide_err_outcome("uncertain: visibility not observed");
+                    note_rehide_diag(state, sample, outcome, detail);
                 }
-                note_rehide_diag(state, sample, "uncertain", "rehide-post-unobserved");
-            }
-            Ok(crate::product_hide::sys::RehideOutcome::Retired) => {
-                // The product layer already removed the ledger note on
-                // definite lifetime end; never repeat that removal (or a
-                // reveal post) here. Forget only the session record.
-                note_rehide_diag(
-                    state,
-                    sample,
-                    "retired",
-                    reveal_outcome(&crate::product_hide::ProductTeardown::Retired),
-                );
-                state.hidden_claims.remove(&key);
-            }
-            Err(e) => {
-                let (outcome, detail) = rehide_err_outcome(&e.to_string());
-                note_rehide_diag(state, sample, outcome, detail);
+                BatchRehideOutcome::Retired => {
+                    // The product layer already removed the ledger note on
+                    // definite lifetime end; never repeat that removal (or
+                    // a reveal post) here. Forget only the session record.
+                    note_rehide_diag(
+                        state,
+                        sample,
+                        "retired",
+                        reveal_outcome(&crate::product_hide::ProductTeardown::Retired),
+                    );
+                    state.hidden_claims.remove(&key);
+                }
+                BatchRehideOutcome::Rejected(claim) => {
+                    // Post definitely rejected, preparatory mark unwound:
+                    // keep the exact stored row (now unmarked).
+                    if let Some(current) = state.hidden_claims.get_mut(&key) {
+                        current.claim = claim;
+                    }
+                    let (outcome, detail) = rehide_err_outcome("error: visibility post failed");
+                    note_rehide_diag(state, sample, outcome, detail);
+                }
+                BatchRehideOutcome::Uncertain(claim) => {
+                    // Retain the returned claim; persist it only when it
+                    // carries the durable uncertain mark (a failed
+                    // settlement commit leaves that row standing).
+                    if claim.hide_uncertain
+                        && let Some(current) = state.hidden_claims.get_mut(&key)
+                    {
+                        current.claim = claim;
+                    }
+                    let (outcome, detail) = rehide_err_outcome("uncertain: rehide unresolved");
+                    note_rehide_diag(state, sample, outcome, detail);
+                }
+                BatchRehideOutcome::Refused(_reason) => {
+                    let (outcome, detail) = rehide_err_outcome("refuse: rehide refused");
+                    note_rehide_diag(state, sample, outcome, detail);
+                }
             }
         }
     }

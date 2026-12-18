@@ -12,7 +12,8 @@
 use super::super::rmax03_adapter_tests::test_state;
 use super::super::world_capture::{HiddenClaimRead, capture_world};
 use super::super::world_diff::{
-    FakeNative, FocusCallDiag, FreshHost, HostDiff, NativeOps, StateWrite, apply_world_reply,
+    FakeNative, FocusCallDiag, FreshHost, HideBatchItem, HostDiff, NativeOps, StateWrite,
+    apply_world_reply,
 };
 use super::super::world_owner::WorldOwner;
 use super::super::world_sequencer::AckOutcome;
@@ -23,6 +24,10 @@ use crate::model::{
     WindowShowState,
 };
 use crate::native_guards::WindowKey;
+use crate::product_hide::sys::{
+    BatchGateCheck, BatchGateVerdict, BatchHideContext, BatchHideOutcome, BatchHideRequest,
+    BatchRevealContext, BatchRevealOutcome, BatchRevealRequest, ProductSnapshot, VisibilityMode,
+};
 use crate::storage::LedgerStore;
 use crate::tiling::{FrameInsets, ObservedTarget, WindowFacts};
 use std::cell::RefCell;
@@ -221,6 +226,9 @@ thread_local! {
     static S_ADMIT_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// Every scripted durable-uncertain hide post, in order. Reset per test.
     static S_DURABLE_HIDE_POSTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Every scripted batch hide post `(hwnd, mode)`, in post order.
+    /// Reset per test.
+    static S_BATCH_POSTS: RefCell<Vec<(u64, VisibilityMode)>> = const { RefCell::new(Vec::new()) };
     /// Scripted live cursor position (`None` = unreadable). Warp writes
     /// update it so re-reads observe the move, like the real position.
     static S_CURSOR: RefCell<Option<(i32, i32)>> = const { RefCell::new(None) };
@@ -265,6 +273,7 @@ fn reset_script() {
     S_MOVE_SIZE.with(|m| m.borrow_mut().clear());
     S_ADMIT_CALLS.with(|m| m.borrow_mut().clear());
     S_DURABLE_HIDE_POSTS.with(|m| m.borrow_mut().clear());
+    S_BATCH_POSTS.with(|m| m.borrow_mut().clear());
     S_DPI.with(|m| m.borrow_mut().clear());
     S_MONITORS.with(|m| m.borrow_mut().clear());
     S_GAME_FG.with(|m| *m.borrow_mut() = None);
@@ -347,6 +356,182 @@ fn s_observe_hidden(
 
 fn s_dpi(hwnd: u64) -> Option<u32> {
     S_DPI.with(|m| m.borrow().get(&hwnd).copied())
+}
+
+fn script_snapshot(claim: &WindowIdentity) -> ProductSnapshot {
+    ProductSnapshot {
+        hwnd: claim.hwnd,
+        pid: claim.process.pid,
+        process: claim.process.clone(),
+        nonce: Some(claim.tag.clone()),
+        visible: S_VISIBLE.with(|m| m.borrow().contains(&claim.hwnd)),
+        iconic: S_ICONIC.with(|m| m.borrow().contains(&claim.hwnd)),
+        maximized: false,
+        class: String::new(),
+    }
+}
+
+/// Scripted durable batch hide: invokes the phase gate per request
+/// (when armed), records the post, then maps the `S_HIDE` table onto
+/// batch outcomes with the serial error-prefix vocabulary. `flip`
+/// models the landing post for the moving-desktop variant.
+fn batch_hide_sim(
+    requests: &[BatchHideRequest],
+    gate: Option<&(dyn Fn(&BatchGateCheck) -> BatchGateVerdict + '_)>,
+    flip: bool,
+) -> Vec<BatchHideOutcome> {
+    let mut out = Vec::with_capacity(requests.len());
+    for request in requests {
+        let claim = &request.claim;
+        if let Some(gate) = gate {
+            let snapshot = script_snapshot(claim);
+            let check = BatchGateCheck {
+                hwnd: claim.hwnd,
+                claim,
+                snapshot: &snapshot,
+                hide: true,
+            };
+            match gate(&check) {
+                BatchGateVerdict::Allow => {}
+                BatchGateVerdict::Refuse => {
+                    out.push(BatchHideOutcome::Refused("gate-refused"));
+                    continue;
+                }
+                BatchGateVerdict::Uncertain => {
+                    out.push(BatchHideOutcome::Uncertain(claim.clone()));
+                    continue;
+                }
+            }
+        }
+        S_BATCH_POSTS.with(|m| m.borrow_mut().push((claim.hwnd, request.mode)));
+        let outcome = match S_HIDE.with(|m| m.borrow().get(&claim.hwnd).cloned()) {
+            Some(Ok(returned)) => {
+                if flip {
+                    S_VISIBLE.with(|m| m.borrow_mut().remove(&claim.hwnd));
+                }
+                if claim.hide_uncertain {
+                    BatchHideOutcome::Pending(returned)
+                } else {
+                    BatchHideOutcome::Confirmed(returned)
+                }
+            }
+            Some(Err(message)) if message.starts_with("absent:") => BatchHideOutcome::Absent,
+            Some(Err(message)) if message.starts_with("uncertain:") => {
+                BatchHideOutcome::Uncertain(claim.clone())
+            }
+            Some(Err(_message)) => BatchHideOutcome::PostFailed,
+            None => BatchHideOutcome::PostFailed,
+        };
+        out.push(outcome);
+    }
+    out
+}
+
+fn s_batch_hide(
+    _store: &LedgerStore,
+    _me: &ProcessIdentity,
+    requests: &[BatchHideRequest],
+    _ctx: BatchHideContext<'_>,
+) -> Vec<BatchHideOutcome> {
+    // Default scripted lane: the adapter per-post gate is not invoked
+    // (its product classify cannot run against scripted HWNDs); the
+    // prepare-phase fences still run in the actuator. Gate behavior
+    // itself is proven by the gate-honoring variant below and the
+    // product batch gate tests.
+    batch_hide_sim(requests, None, false)
+}
+
+fn s_batch_hide_moving(
+    _store: &LedgerStore,
+    _me: &ProcessIdentity,
+    requests: &[BatchHideRequest],
+    _ctx: BatchHideContext<'_>,
+) -> Vec<BatchHideOutcome> {
+    batch_hide_sim(requests, None, true)
+}
+
+fn s_batch_hide_gated_moving(
+    _store: &LedgerStore,
+    _me: &ProcessIdentity,
+    requests: &[BatchHideRequest],
+    ctx: BatchHideContext<'_>,
+) -> Vec<BatchHideOutcome> {
+    batch_hide_sim(requests, ctx.gate, true)
+}
+
+/// Scripted durable batch reveal over the `S_REVEAL` table; the phase
+/// gate (when armed) gates every post, non-Allow settling Uncertain
+/// exactly like the product batch.
+fn batch_reveal_sim(
+    requests: &[BatchRevealRequest],
+    gate: Option<&(dyn Fn(&BatchGateCheck) -> BatchGateVerdict + '_)>,
+    flip: bool,
+) -> Vec<BatchRevealOutcome> {
+    let mut out = Vec::with_capacity(requests.len());
+    for request in requests {
+        let claim = &request.claim;
+        if let Some(gate) = gate {
+            let snapshot = script_snapshot(claim);
+            let check = BatchGateCheck {
+                hwnd: claim.hwnd,
+                claim,
+                snapshot: &snapshot,
+                hide: false,
+            };
+            if gate(&check) != BatchGateVerdict::Allow {
+                out.push(BatchRevealOutcome::Uncertain(claim.clone()));
+                continue;
+            }
+        }
+        let outcome = match S_REVEAL.with(|m| m.borrow().get(&claim.hwnd).cloned()) {
+            Some(Ok(Revealed::Shown)) => {
+                if flip {
+                    S_VISIBLE.with(|m| m.borrow_mut().insert(claim.hwnd));
+                }
+                BatchRevealOutcome::Revealed(claim.clone())
+            }
+            Some(Ok(Revealed::Retired)) => BatchRevealOutcome::Retired(claim.clone()),
+            Some(Err(message)) if message.starts_with("absent:") => {
+                BatchRevealOutcome::Retired(claim.clone())
+            }
+            Some(Err(message)) if message.starts_with("uncertain:") => {
+                BatchRevealOutcome::Uncertain(claim.clone())
+            }
+            // A definite post refusal (the serial lane's generic
+            // error class): distinct from Uncertain, row kept.
+            Some(Err(_message)) => BatchRevealOutcome::PostFailed(claim.clone()),
+            None => BatchRevealOutcome::Uncertain(claim.clone()),
+        };
+        out.push(outcome);
+    }
+    out
+}
+
+fn s_batch_reveal(
+    _store: &LedgerStore,
+    _me: &ProcessIdentity,
+    requests: &[BatchRevealRequest],
+    _ctx: BatchRevealContext<'_>,
+) -> Vec<BatchRevealOutcome> {
+    batch_reveal_sim(requests, None, false)
+}
+
+fn s_batch_reveal_moving(
+    _store: &LedgerStore,
+    _me: &ProcessIdentity,
+    requests: &[BatchRevealRequest],
+    _ctx: BatchRevealContext<'_>,
+) -> Vec<BatchRevealOutcome> {
+    batch_reveal_sim(requests, None, true)
+}
+
+fn s_batch_reveal_gated_moving(
+    _store: &LedgerStore,
+    _me: &ProcessIdentity,
+    requests: &[BatchRevealRequest],
+    ctx: BatchRevealContext<'_>,
+) -> Vec<BatchRevealOutcome> {
+    batch_reveal_sim(requests, ctx.gate, true)
 }
 
 fn scripted() -> NativePrimitives {
@@ -486,14 +671,6 @@ fn scripted() -> NativePrimitives {
                     .unwrap_or(Err("refused: scripted".to_owned()))
             })
         },
-        hide_claim_na: |_store, _me, claim, _dir, _sink| {
-            S_HIDE.with(|m| {
-                m.borrow()
-                    .get(&claim.hwnd)
-                    .cloned()
-                    .unwrap_or(Err("refused: scripted".to_owned()))
-            })
-        },
         reveal_claim_na: |_store, _me, claim, _min, _sink| {
             S_REVEAL.with(|m| {
                 m.borrow()
@@ -502,6 +679,8 @@ fn scripted() -> NativePrimitives {
                     .unwrap_or(Err("refused: scripted".to_owned()))
             })
         },
+        batch_hide_claims: s_batch_hide,
+        batch_reveal_claims: s_batch_reveal,
         move_size: |hwnd| {
             // Scripted sequence: a test can start a modal loop on the
             // recheck read after the gate's own probe passed.
@@ -857,8 +1036,9 @@ fn moving_prims() -> NativePrimitives {
     prims.set_outer = s_set_outer_moving;
     prims.hide_claim = s_hide_conceal;
     prims.reveal_claim = s_reveal_show;
-    prims.hide_claim_na = s_hide_conceal;
     prims.reveal_claim_na = s_reveal_show;
+    prims.batch_hide_claims = s_batch_hide_moving;
+    prims.batch_reveal_claims = s_batch_reveal_moving;
     prims
 }
 
@@ -1500,10 +1680,46 @@ fn uncertain_hide_rig(base_hwnd: u64) -> (Env, WindowKey) {
     (env, key)
 }
 
+/// Batch mirror of [`s_hide_durable_uncertain`]: one durable marked
+/// ledger commit and one recorded post per item, `Pending` while the
+/// window still reads visible, `Confirmed` once the late post landed.
+fn s_batch_hide_durable_uncertain(
+    store: &LedgerStore,
+    me: &ProcessIdentity,
+    requests: &[BatchHideRequest],
+    _ctx: BatchHideContext<'_>,
+) -> Vec<BatchHideOutcome> {
+    let mut out = Vec::with_capacity(requests.len());
+    for request in requests {
+        let claim = &request.claim;
+        let mut marked = claim.clone();
+        marked.hide_uncertain = true;
+        let ledger = RecoveryLedger {
+            v: LEDGER_SCHEMA_VERSION,
+            owner: me.clone(),
+            windows: vec![marked.clone()],
+            mouse_snap: None,
+        };
+        store
+            .commit(&ledger)
+            .expect("scripted durable claim persists before the post");
+        S_DURABLE_HIDE_POSTS.with(|posts| posts.borrow_mut().push(claim.hwnd));
+        S_BATCH_POSTS.with(|m| m.borrow_mut().push((claim.hwnd, request.mode)));
+        if S_VISIBLE.with(|m| m.borrow().contains(&claim.hwnd)) {
+            out.push(BatchHideOutcome::Pending(marked));
+        } else {
+            let mut confirmed = claim.clone();
+            confirmed.hide_uncertain = false;
+            out.push(BatchHideOutcome::Confirmed(confirmed));
+        }
+    }
+    out
+}
+
 fn uncertain_hide_prims() -> NativePrimitives {
     let mut prims = moving_prims();
     prims.hide_claim = s_hide_durable_uncertain;
-    prims.hide_claim_na = s_hide_durable_uncertain;
+    prims.batch_hide_claims = s_batch_hide_durable_uncertain;
     prims
 }
 
@@ -1544,7 +1760,11 @@ fn timed_out_hide_retains_claim_until_late_landing_then_reveals() {
     );
     let mut native = assemble(&mut env, uncertain_hide_prims());
     assert_eq!(
-        native.hide_window("w1", false),
+        native.hide_windows_batch(&[HideBatchItem {
+            token: "w1".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        }])[0],
         Ok(true),
         "a timed-out hide retains its claim in-session instead of throwing"
     );
@@ -1615,7 +1835,7 @@ fn timed_out_hide_retains_claim_until_late_landing_then_reveals() {
 
     // The retained record still reveals normally.
     let mut native = assemble(&mut env, uncertain_hide_prims());
-    assert_eq!(native.reveal_window("w1"), Ok(true));
+    assert_eq!(native.reveal_windows_batch(&["w1"])[0], Ok(true));
     assert!(!native.hidden_claims.contains_key(&key));
     assert!(S_VISIBLE.with(|m| m.borrow().contains(&key.hwnd)));
     drop(native);
@@ -1638,13 +1858,21 @@ fn timed_out_hide_retains_claim_until_late_landing_then_reveals() {
 fn later_hide_reuses_retained_claim_without_readmitting() {
     let (mut env, key) = uncertain_hide_rig(110_602);
     let mut native = assemble(&mut env, uncertain_hide_prims());
-    assert_eq!(native.hide_window("w1", false), Ok(true));
+    let hide_w1 = HideBatchItem {
+        token: "w1".to_owned(),
+        release_foreground: false,
+        fallback: false,
+    };
+    assert_eq!(
+        native.hide_windows_batch(std::slice::from_ref(&hide_w1))[0],
+        Ok(true)
+    );
     assert!(
         native.hidden_claims[&key].claim.hide_uncertain,
         "the original post is still outstanding (window still visible)"
     );
     assert_eq!(
-        native.hide_window("w1", false),
+        native.hide_windows_batch(&[hide_w1])[0],
         Ok(true),
         "the later hide reuses the retained claim"
     );

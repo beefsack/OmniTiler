@@ -50,6 +50,34 @@ pub fn classify_candidate_for_hide(
     owner: &ProcessIdentity,
     allow_project_topmost: bool,
 ) -> CandidateStatus {
+    classify_candidate_inner(hwnd_u64, owner, allow_project_topmost, None)
+}
+
+/// Non-mutating nonce-aware classification for an already-claimed
+/// window: the identical live style/identity gates as
+/// [`classify_candidate_for_hide`], except the project nonce must
+/// already be installed and equal the exact claim's tag (and the live
+/// process must equal the claim's process) instead of being absent.
+/// Installs and removes nothing, so the world adapter gate can
+/// re-verify fresh admission immediately before a batch post whose
+/// claim legitimately owns the nonce. A readable mismatch is a
+/// definite `Refused("claim-mismatch")`; unreadable facts stay
+/// `Uncertain`.
+pub(crate) fn classify_claimed_for_hide(
+    hwnd_u64: u64,
+    owner: &ProcessIdentity,
+    claim: &WindowIdentity,
+    allow_project_topmost: bool,
+) -> CandidateStatus {
+    classify_candidate_inner(hwnd_u64, owner, allow_project_topmost, Some(claim))
+}
+
+fn classify_candidate_inner(
+    hwnd_u64: u64,
+    owner: &ProcessIdentity,
+    allow_project_topmost: bool,
+    claimed: Option<&WindowIdentity>,
+) -> CandidateStatus {
     #[cfg(test)]
     {
         let _ = allow_project_topmost;
@@ -65,8 +93,16 @@ pub fn classify_candidate_for_hide(
                 if w.pid == owner.pid {
                     return CandidateStatus::Refused("self-owned");
                 }
-                if w.nonce.is_some() {
-                    return CandidateStatus::Refused("already-claimed");
+                match (&w.nonce, claimed) {
+                    (None, None) => {}
+                    (Some(nonce), Some(claim))
+                        if nonce == &claim.tag && w.process == claim.process => {}
+                    (Some(_), Some(_)) | (None, Some(_)) => {
+                        return CandidateStatus::Refused("claim-mismatch");
+                    }
+                    (Some(_), None) => {
+                        return CandidateStatus::Refused("already-claimed");
+                    }
                 }
                 if !w.visible {
                     return CandidateStatus::Refused("not-visible");
@@ -161,8 +197,17 @@ pub fn classify_candidate_for_hide(
     let Ok(nonce) = get_nonce(hwnd_u64) else {
         return CandidateStatus::Uncertain;
     };
-    if nonce.is_some() {
-        return CandidateStatus::Refused("already-claimed");
+    match claimed {
+        None => {
+            if nonce.is_some() {
+                return CandidateStatus::Refused("already-claimed");
+            }
+        }
+        Some(claim) => {
+            if ident != claim.process || nonce.as_deref() != Some(claim.tag.as_str()) {
+                return CandidateStatus::Refused("claim-mismatch");
+            }
+        }
     }
     let visible = crate::ffi::is_visible(hwnd_u64);
     if !visible {

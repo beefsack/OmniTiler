@@ -92,7 +92,9 @@ pub(super) use self::fresh::{FreshHost, FreshWindow};
 #[cfg(test)]
 pub(super) use self::native_ops::FakeNative;
 pub(crate) use self::native_ops::IntentStorage;
-pub(super) use self::native_ops::{ForegroundIdentity, ForegroundState, NativeOps, StateWrite};
+pub(super) use self::native_ops::{
+    ForegroundIdentity, ForegroundState, HideBatchItem, NativeOps, StateWrite,
+};
 pub(super) use self::state::{ApplyStats, FramePostDiag, HostDiff, MAX_FRAME_POST_DIAG};
 #[cfg(test)]
 pub(super) use self::state::{DispatchFences, InFlightFocus};

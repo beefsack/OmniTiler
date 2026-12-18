@@ -5,7 +5,9 @@
 //! enumeration per tick, the retained core world engine as layout authority,
 //! `SetWindowPos` actuation with independent readback, and out-of-context
 //! `SetWinEventHook` callbacks delivered on the loop thread itself (the loop
-//! pumps messages; no hook thread, no join). Stop leaves all geometry
+//! pumps messages), except location-change and window-scoped show/hide,
+//! which run on dedicated pump threads into private per-run inboxes
+//! promoted only at outer drain boundaries. Stop leaves all geometry
 //! untouched; there is no per-window geometry ledger and nothing is ever
 //! hidden.
 //!

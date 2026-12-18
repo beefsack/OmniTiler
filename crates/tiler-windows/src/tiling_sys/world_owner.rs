@@ -65,6 +65,10 @@ pub(super) struct WorldOwner {
     /// unit tests must never read or advance real raw-input state.
     #[cfg(test)]
     witness_override: Option<(Option<u64>, Option<String>)>,
+    /// Per-run visibility sink installed as the durable batch waiter
+    /// seam at pump start and detached at teardown. `None` before the
+    /// pump starts, after detach, and in every offline test.
+    vis_waiter: Option<std::sync::Arc<dyn crate::product_hide::sys::BatchVisibilityWaiter>>,
 }
 
 /// Owned core projections for one diff pass (homing, rings, views).
@@ -125,7 +129,25 @@ impl WorldOwner {
             has_accepted: false,
             #[cfg(test)]
             witness_override: None,
+            vis_waiter: None,
         }
+    }
+    /// The installed batch waiter (the real per-run visibility sink),
+    /// cloned for one actuator assembly. Never pumps or promotes.
+    pub(super) fn vis_waiter(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::product_hide::sys::BatchVisibilityWaiter>> {
+        self.vis_waiter.clone()
+    }
+    /// Install or detach the batch waiter seam. Set once at pump start;
+    /// detached right after the owner hooks drop in teardown (and on
+    /// the hooks-failure early return), so no batch can wait on a sink
+    /// whose pump is gone.
+    pub(super) fn set_vis_waiter(
+        &mut self,
+        waiter: Option<std::sync::Arc<dyn crate::product_hide::sys::BatchVisibilityWaiter>>,
+    ) {
+        self.vis_waiter = waiter;
     }
 
     #[cfg(test)]
