@@ -520,8 +520,58 @@ retirement, not HWND recycling.
 Cleanup verified no owner, fixture windows, held button, ledger or pending
 control request; settings bytes, Mouse Snap, show-contents and taskbar state
 matched their preimages. Both builds included `ba742b57`, but no enumeration
-failure occurred during these legs. The timer stayed enabled: timer-free
-gesture qualification and physical clamp coverage remain open.
+failure occurred during these legs. The timer stayed enabled for this
+comparison.
+
+### Timer-free drag removal gate (2026-12-19)
+
+The [drag removal gate](changes/windows-jank-g3.md#windows-drag-motion--resolved-user-2026-12-17)
+passed on a physical Windows host with guarded injected mouse input,
+fixture-only management, FFC and cursor warp off. The release trace owner
+was built from `b8cd4fe3` (SHA-256 prefix `aa418b040ac2e3d0`), with only the
+armed gesture deadline omitted locally. Raw Input demand and the
+expiry-driven sampling predicate were unchanged. The product timer is
+still in place.
+
+| Drag | Distinct native previews / joined paint ACKs before release | Pointer / native frame displacement between held aims, px | Committed END / native swap / preview clear | Owner wake rows/s, first / second hold |
+| --- | --- | --- | --- | ---: |
+| Ordinary | 2 / 2 | (+426, +460) / (+426, +460) | Yes / yes / yes | 0.5 / 2 |
+| Outline-only | 2 / 2 | (+426, +460) / (0, 0) | Yes / yes / yes | 0.5 / 2 |
+| Fully pinned clamp | 2 / 2 | (+426, +460) / (0, 0) | No / no / yes | 0.5 / 1.5 |
+| Bounded clamp | 2 / 2 | (+426, +460) / (0, 0) | Yes / yes / yes | 0.5 / 2 |
+
+Show-contents read back off before and after release in the outline leg
+and on in both clamp legs. In the fully pinned fixture the native frame
+never left its START rectangle. The native END logged `gesture-no-change`,
+matching the [exact START-frame equality check](../crates/tiler-windows/src/tiling_sys/gesture_tick.rs#L374),
+despite both preview ACKs. The bounded fixture constrained native
+`WM_MOVING` translation to 32 px per axis from START on the mover alone.
+It moved (+32, +32) px from START, then held the same native outer and
+visible rectangles across both aims while the independently read cursor
+moved (+426, +460) px. This qualifies as a pinned hold and allowed END
+to commit. Preview clearance was independently read as zero visible
+after the finish hide. Wake rates are attribution rows from equal
+two-second interior windows, not process-wide wake counts. No gesture
+deadline expiry or effective location row occurred in those windows;
+shared notify returns do not count as exact Raw Input claims.
+
+The second-zone ACK gap reproduced in the earlier timer-present traces
+as a logging and join gap: geometry-only changes retain the renderer
+transition key, so the later zone's ACK is sampled in a
+`render-frame-summary` rather than logged as a separate `drag-preview`
+transition. A tick correlation can be shared by both zones and does
+not distinguish them. The exact December 18 timer-free rows were not
+available for replay. In these trials each second zone was proved by a
+pre-release summary sample tagged `source: ack`; each first zone had a
+transition ACK. The join used the mover token and applied rectangle,
+an earlier post with an unambiguous gesture and preview ID for that
+rectangle, and independent visibility of the owner preview during the
+corresponding hold. This joins ACKs at zone level, not individual
+posts to renderer generations.
+
+All trials stopped cleanly and restored the captured settings, Mouse
+Snap, show-contents and taskbar state. User-operated drag feel remains
+part of the separate physical 0.1 battery.
 
 ### Fixture settlement stalls (2026-12-18)
 
