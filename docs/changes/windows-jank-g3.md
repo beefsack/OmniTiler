@@ -334,6 +334,19 @@ alone does not identify which native lane owns reveal.
    posts or a stranded hidden subject fails. No confirmed pause/dispatch
    overlap or insufficient trace attribution is inconclusive.
 
+For the combined leg, first qualify the route unpaused. It must retain a
+non-yielding standalone View and leave the marked Untouched member's reveal
+to the combined switch. Window float changes member authority, not workspace
+tiling mode. CLI, shortcut and pager selections freeze explicit-command
+focus and yield to staging even with a responsive tiled companion. Window
+send-follow and migration also do not grant this View ownership. The
+[visibility ownership gate](../../crates/tiler-windows/src/tiling_sys/world_diff/visibility.rs#L221)
+and [yield predicate](../../crates/tiler-windows/src/tiling_sys/world_diff/proof.rs#L56)
+distinguish these routes. The
+[topology-displacement policy](../../crates/tiler-core/src/world_model.rs#L1343)
+can retain a focusless View, but was not exercised and is not a switch-back
+procedure for this leg.
+
 #### Timed-out hide: graceful stop and forced owner loss
 
 Run each branch from a fresh scoped owner and clean fixture state. Use the
@@ -410,8 +423,11 @@ failed positive control invalidates zero-count claims.
    candidates in the transition, or one received only after the first
    native windowed proof, outside the 75 ms query budget and clock
    granularity. That is consistent with a permitted windowed refresh,
-   not a sender-side timestamp. If several exit-bracket candidates
-   appear, the last receipt tick cannot order the earlier ones. A
+   not a sender-side timestamp. If precisely one candidate shares the
+   windowed-proof tick, a caption-bearing fixture `last_external_style`
+   also proves that delivery landed outside borderless fullscreen.
+   If several exit-bracket candidates appear, the last receipt cannot
+   order the earlier ones. A
    confirmed tiler send while fullscreen fails; a candidate without
    reliable source or boundary timing is inconclusive. Internal/system
    messages are not themselves tiler probes. An unscoped cover that
@@ -469,6 +485,72 @@ and session readbacks match the preimages. Remove only exact owned
 artefacts. If restoration or ownership proof fails, follow the
 [recovery ladder](../live-windows-testing.md#recovery-ladder) and preserve
 the residue; do not close the fixtures to hide a failed restoration.
+
+#### Timed-out hide live results (2026-12-19)
+
+Fixture-only scope, FFC and cursor warp off, with the paused subject and
+responsive windows in separate fixture processes. Fixture reads bracketed
+each 10 s pause. The owner's `tile-start.clock_calibration` joined the
+native hide and reveal stamps to the fixture pause; repeated trace rows
+were counted once per native call. No measured subject visibility-post
+rows were omitted.
+
+| Case | Hide poll, ms | Inclusive owner turn, us | Outcome |
+| --- | ---: | ---: | --- |
+| Tiled switch-back | 2014 | 2060980 | Pass, per-window lane. Native hidden trace 76 ms after resume; one observed show 2 ms later. |
+| Floating switch-back | 2018 | 2066779 | Inconclusive for the combined lane. Native hidden trace 64 ms after resume; one observed staged show 5 ms later. |
+| Graceful stop | 2014 | 2061862 | Pass. Replacement recovered the sole seed 120 ms after resume. |
+| Forced owner loss | 2016 | 2064567 | Pass. Exact-owner emergency stop and watcher sweep; replacement recovered the sole seed 96 ms after resume. |
+| Standalone restore | 2018 | 2062333 | Pass. Restore refused while visibly marked; the native hide was sampled 215 ms after resume and a second restore revealed one window and cleaned the ledger. |
+
+The timed-out hides used `SetWindowPos`, 80 poll sleeps and 3 ms of
+ledger commits each. Both switch-backs retained the original lifetime
+and View with no early subject show, focus dispatch or shown receipt.
+After resume, the same View gained homing and view receipts and retired
+in a fresh accepted reply; native visibility and foreground settled.
+Both reveals had `staged_reveals:1`, `views:[]` and no relevant
+omissions. Neither exercises combined View ownership.
+
+Both owner exits left the responsive companion visible and one marked v5
+window row under the old identity. Each same-path replacement adopted
+that mark, held the still-visible subject out of admission, then reported
+one recovery and admitted the subject after resume. Forced loss waited
+for the old watcher to finish before judging the residue. Standalone
+restore returned exit 1 with `verified_visible_holds=1` and preserved the
+row before resume; the second call returned `windows:1` and
+`ledger_cleaned:true`. Settings bytes and session readbacks matched
+their preimages; cleanup left no owner, hidden fixture or recovery ledger.
+
+#### Size-hint live results (2026-12-19)
+
+Fixture-only trace runs with a floated subject and an independent responsive
+comparison window. The owner-off controls showed no candidate growth during
+quiet, fullscreen transitions, companion changes, a mixed-DPI move or the
+responsive and paused resize stimuli. A real owner-on windowed resize
+increased the candidate count by one.
+
+| Case | Candidate delta | Observed outcome |
+| --- | --- | --- |
+| Fullscreen entry and dwell | 0 | Captionless native monitor coverage and fresh owner observations, without a hold. |
+| App-owned fullscreen exit | +1 | First run inconclusive by receipt tick alone. The repeat on the other-scale output tied the sole exit candidate to a caption-bearing native style at receipt, despite sharing the first windowed proof's tick. |
+| Tiler-owned fullscreen toggle | 0 entry and dwell; +1 exit | Exact-owner `--fullscreen` entered and exited cleanly. The workspace stayed tiled without a held scope; the exit candidate arrived captioned. Owner turns were 27482 us on entry and 35739 us on exit. |
+| Unchanged sample | 0 | Five fresh applies driven by companion changes, with no change to the subject's sample. |
+| Mixed DPI | +1 moved; 0 stable | Same floating lifetime moved from 120 to 96 DPI. Native PMv2 frames and the new DPI were observed; the owner-off move had no deliveries on either window. |
+| Matched responsive and paused resize | +1 responsive; 0 after resume | Fresh observations of the new size, no subject frame or visibility posts in either sample, and independent fixture progress before the 5000 ms pause ended. |
+
+The exact-owner toggle correctly refused to exit the app-owned fullscreen
+window; fixture control returned it to windowed. The separate tiler-owned
+round trip exercised both successful CLI transitions. The exit repeat's
+receipt style establishes state at delivery, not when a sender began work
+or which process sent the message.
+
+The first accepted changed-size observations joined to owner turns of
+18159 us responsive and 14479 us paused by tick and trace order. The
+independent fixture admission completed in a following 18097 us turn
+inside the same pause. These are owner work times, not a measured hint
+timeout or evidence of a send that never reached the receiver. Settings
+bytes and session readbacks matched their preimages, and no owner, watcher,
+fixture, recovery ledger or control request remained.
 
 ## Verification
 
