@@ -427,7 +427,8 @@ pub mod ffi_ext {
 /// a foreign query (for example the daemon's bounded
 /// `SendMessageTimeoutW` hint query) can take - so it bumps
 /// `external_send` and stamps `last_external_send_mono_ms`
-/// (`GetTickCount64` at receive, before chaining). The witness never
+/// (`GetTickCount64` at receive, before chaining) and the live
+/// `GWL_STYLE` of that delivery, before chaining. The witness never
 /// reclassifies deliveries beyond that bit: possible false positives
 /// are left to the README's positive/quiet controls, where ambiguity
 /// rejects the claim instead of the witness guessing, and a missed
@@ -449,7 +450,7 @@ pub mod minmax_witness {
         DefSubclassProc, RemoveWindowSubclass, SUBCLASSPROC, SetWindowSubclass,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ISMEX_SEND, InSendMessageEx, WM_GETMINMAXINFO, WM_NCDESTROY,
+        GWL_STYLE, GetWindowLongW, ISMEX_SEND, InSendMessageEx, WM_GETMINMAXINFO, WM_NCDESTROY,
     };
 
     /// Delivery counters for one HWND. A `Some` value is itself the
@@ -463,6 +464,11 @@ pub mod minmax_witness {
         pub total: u64,
         pub external_send: u64,
         pub last_external_send_mono_ms: u64,
+        /// Actual `GWL_STYLE` of the most recent candidate delivery,
+        /// read at receipt before chaining. Meaningful only when
+        /// `external_send > 0`; overwrites with each candidate, like
+        /// the tick above.
+        pub last_external_style: i32,
     }
 
     thread_local! {
@@ -513,10 +519,12 @@ pub mod minmax_witness {
 
     /// One delivery: total always; candidate on any `ISMEX_SEND` bit
     /// (mixed flags included, per the conservative-candidate rule).
-    /// `mono_ms` is the receive tick, supplied by the live proc/tests.
+    /// `mono_ms` is the receive tick and `style` the live `GWL_STYLE`
+    /// at receipt, both supplied by the live proc/tests. The style
+    /// stamp overwrites only on a candidate, with the tick.
     /// `get_mut`, never `or_default`: an absent entry (never installed
     /// or already destroyed) stays absent instead of resurrecting.
-    fn record(raw_hwnd: isize, ismex_flags: u32, mono_ms: u64) {
+    fn record(raw_hwnd: isize, ismex_flags: u32, mono_ms: u64, style: i32) {
         REGISTRY.with(|r| {
             let mut guard = r.borrow_mut();
             let Some(entry) = guard.get_mut(&raw_hwnd) else {
@@ -526,6 +534,7 @@ pub mod minmax_witness {
             if ismex_flags & ISMEX_SEND != 0 {
                 entry.external_send = entry.external_send.saturating_add(1);
                 entry.last_external_send_mono_ms = mono_ms;
+                entry.last_external_style = style;
             }
         });
     }
@@ -548,7 +557,14 @@ pub mod minmax_witness {
             // SAFETY: null is the documented read of this thread's
             // current-message state; no pointers dereferenced.
             let flags = unsafe { InSendMessageEx(std::ptr::null()) };
-            record(raw, flags, tick_ms());
+            let (mono_ms, style) = if flags & ISMEX_SEND != 0 {
+                // SAFETY: `hwnd` is the live message target and
+                // `GWL_STYLE` reads its current style before chaining.
+                (tick_ms(), unsafe { GetWindowLongW(hwnd, GWL_STYLE) })
+            } else {
+                (0, 0)
+            };
+            record(raw, flags, mono_ms, style);
         } else if msg == WM_NCDESTROY {
             // SAFETY: pairs with this proc's own install on this HWND;
             // runs before chaining so no later delivery can record
@@ -581,19 +597,23 @@ pub mod minmax_witness {
             REGISTRY.with(|r| {
                 r.borrow_mut().insert(raw(1), Counts::default());
             });
-            record(raw(9), ISMEX_SEND, 999);
+            const BORDERLESS_STYLE: i32 = 0x0008_0000;
+            const CAPTIONED_STYLE: i32 = 0x00C0_0000;
+            record(raw(9), ISMEX_SEND, 999, BORDERLESS_STYLE);
             assert_eq!(REGISTRY.with(|r| r.borrow().get(&raw(9)).copied()), None);
             // Any ISMEX_SEND bit counts as a candidate, mixed flags
-            // included; callback-only and no-send count in total only.
-            record(raw(1), ISMEX_SEND, 111);
-            record(raw(1), ISMEX_SEND, 222);
-            record(raw(1), ISMEX_CALLBACK, 333);
-            record(raw(1), ISMEX_SEND | ISMEX_CALLBACK, 444);
-            record(raw(1), 0, 555);
+            // included; callback-only and no-send count in total only
+            // and never overwrite the candidate's style stamp.
+            record(raw(1), ISMEX_SEND, 111, BORDERLESS_STYLE);
+            record(raw(1), ISMEX_SEND, 222, BORDERLESS_STYLE);
+            record(raw(1), ISMEX_CALLBACK, 333, CAPTIONED_STYLE);
+            record(raw(1), ISMEX_SEND | ISMEX_CALLBACK, 444, CAPTIONED_STYLE);
+            record(raw(1), 0, 555, BORDERLESS_STYLE);
             let got = REGISTRY.with(|r| r.borrow().get(&raw(1)).copied().unwrap());
             assert_eq!(got.total, 5);
             assert_eq!(got.external_send, 3);
             assert_eq!(got.last_external_send_mono_ms, 444);
+            assert_eq!(got.last_external_style, CAPTIONED_STYLE);
             // Per-HWND isolation: an untouched handle stays absent.
             assert_eq!(REGISTRY.with(|r| r.borrow().get(&raw(2)).copied()), None);
         }

@@ -1336,6 +1336,7 @@ fn read_observed(window: &Window, backend: &str) -> Observed {
             total: c.total,
             external_send: c.external_send,
             last_external_send_mono_ms: c.last_external_send_mono_ms,
+            last_external_style: c.last_external_style,
         });
     #[cfg(not(windows))]
     let getminmaxinfo = None;

@@ -673,6 +673,7 @@ flag):
 | `total` | Every delivery to this HWND since install. |
 | `external_send` | Cross-thread candidates: deliveries whose report carries the `ISMEX_SEND` bit (mixed/nested flags included) - the only shape a foreign query such as the daemon's bounded `SendMessageTimeoutW` hint query can take. The witness never reclassifies beyond that bit; false positives are resolved by the controls below. |
 | `last_external_send_mono_ms` | `GetTickCount64` receipt tick (ms since boot) of the most recent candidate, stamped at outer receive before chaining; `0` = none yet. One value, no ring. Compare only against other `GetTickCount64` evidence on the same boot (for example the daemon's own tick-stamped exit bracket); wall-clock fields from other clocks do not bracket it. |
+| `last_external_style` | Live `GWL_STYLE` of that same candidate, read before chaining. Meaningful only when `external_send` is nonzero. A caption-bearing style rules out borderless fullscreen at receipt; it does not date the send. |
 
 Scope: deliveries to this fixture's own HWNDs only. The witness never
 claims a sender thread or process id - `InSendMessageEx` exposes no such
@@ -705,8 +706,10 @@ already a supported spawn/set mode):
    quiet baseline is ambiguous - investigate (other-thread senders
    exist) rather than attributing it to the daemon. `total` may still
    grow from system plumbing; that alone refutes nothing. When exactly
-   one new candidate appears, `last_external_send_mono_ms` decides
-   whether it landed before or after the independently bracketed exit.
+   one new candidate appears, compare `last_external_send_mono_ms`
+   against the independently bracketed exit. If both share a clock
+   tick, a caption-bearing `last_external_style` proves the delivery
+   itself landed outside borderless fullscreen.
 4. Paused-hint leg: a hint query attempted during `pause_ui` cannot be
    counted (see above); `pause_ui` evidence is the only progress API
    for the paused interval - use its `[started_unix_ms, ended_unix_ms]`

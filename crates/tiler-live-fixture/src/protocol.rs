@@ -605,15 +605,20 @@ pub struct Observed {
 /// `GetTickCount64` receipt tick of the most recent candidate (0 = none
 /// yet): one value, no ring, so a single delivery can be bracketed
 /// against independent evidence (for example a PMv2 exit) while a
-/// sequence of them stays inconclusive. Totals are cumulative from
-/// window creation; compare snapshots around an experiment. Scope:
-/// deliveries to this fixture's own HWNDs only. A `Some` value is itself
-/// the install witness - there is no separate installed flag.
+/// sequence of them stays inconclusive. `last_external_style` is the
+/// actual `GWL_STYLE` read at that most recent candidate's receipt
+/// (before chaining), not a requested setter state. It is meaningful
+/// only when `external_send > 0` and attributes no sender.
+/// Totals are cumulative from window creation; compare snapshots
+/// around an experiment. Scope: deliveries to this fixture's own
+/// HWNDs only. A `Some` value is itself the install witness - there
+/// is no separate installed flag.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct GetMinmaxInfoCounts {
     pub total: u64,
     pub external_send: u64,
     pub last_external_send_mono_ms: u64,
+    pub last_external_style: i32,
 }
 
 /// Full per-window snapshot: requested values beside currently observed ones.
@@ -827,11 +832,13 @@ mod tests {
             total: 4,
             external_send: 1,
             last_external_send_mono_ms: 987_654,
+            last_external_style: 0x00C0_0000,
         };
         let value = serde_json::to_value(counts).unwrap();
         assert_eq!(value["total"], 4);
         assert_eq!(value["external_send"], 1);
         assert_eq!(value["last_external_send_mono_ms"], 987_654);
+        assert_eq!(value["last_external_style"], 0x00C0_0000);
         // No separate installed flag: `Some` is the install witness.
         assert!(value.get("installed").is_none(), "{value}");
         assert!(value.get("same_thread").is_none(), "{value}");
