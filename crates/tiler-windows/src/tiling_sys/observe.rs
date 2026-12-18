@@ -1912,6 +1912,45 @@ pub(super) fn inject_observed_window_pid(hwnd: u64, pid: u32) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Scripted drag-preview probe outcomes by HWND (test-only, offline):
+    /// stands in for the single-window `observe_window` probe the refresh
+    /// runs after a bound preview. A scripted `Some` is returned exactly;
+    /// unscripted HWNDs fall through to the production read, so fixtures
+    /// stay native-free without a native call. Cleared with
+    /// [`clear_observed_process_cache`].
+    static TEST_DRAG_PREVIEW_PROBES: std::cell::RefCell<
+        std::collections::HashMap<u64, std::result::Result<ObservedWindow, ObserveFailure>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Script one drag-preview probe outcome for `hwnd` (test-only, offline).
+/// `Ok` stands in for a successful single-window probe; `Err` for a
+/// failed one (the production `no-target` shape stays the caller's).
+#[cfg(test)]
+pub(super) fn inject_drag_preview_probe(
+    hwnd: u64,
+    outcome: std::result::Result<ObservedWindow, ObserveFailure>,
+) {
+    TEST_DRAG_PREVIEW_PROBES.with(|probes| {
+        probes.borrow_mut().insert(hwnd, outcome);
+    });
+}
+
+/// Scripted drag-preview probe for `hwnd` when one stands scripted:
+/// outer `None` means no script stands in (fall through to the production
+/// read); inner `Some`/`None` select success/failure exactly.
+#[cfg(test)]
+pub(super) fn drag_preview_probe_scripted(hwnd: u64) -> Option<Option<ObservedWindow>> {
+    TEST_DRAG_PREVIEW_PROBES.with(|probes| {
+        probes
+            .borrow()
+            .get(&hwnd)
+            .map(|outcome| outcome.as_ref().ok().cloned())
+    })
+}
+
 /// Number of observed-process open attempts in this test thread.
 #[cfg(test)]
 pub(super) fn observed_process_open_count() -> u32 {
@@ -1925,6 +1964,7 @@ pub(super) fn clear_observed_process_cache() {
     TEST_WINDOW_PIDS.with(|pids| pids.borrow_mut().clear());
     TEST_PROCESS_SCRIPTS.with(|scripts| scripts.borrow_mut().clear());
     TEST_PROCESS_OPENS.with(|count| count.set(0));
+    TEST_DRAG_PREVIEW_PROBES.with(|probes| probes.borrow_mut().clear());
 }
 
 /// Cached PIDs in this test thread, for sweep assertions.

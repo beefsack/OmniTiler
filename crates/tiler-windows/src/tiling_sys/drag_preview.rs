@@ -232,11 +232,26 @@ pub(super) fn refresh_drag_preview_with_cursor(
     }
     // Fresh observation for the world preview below; enumeration
     // failure hides (never a lingering rectangle on incomplete input).
+    // Demand is retained across a failed enumeration only while live
+    // settings hold and the armed identity is still this exact open
+    // gesture: a transient failure keeps Raw Input wakes coming so
+    // the next good sample can present, without retiring the
+    // identity (a retired identity can never rearm for this gesture).
+    // Every other shape at this edge (never armed, proof path, or a
+    // superseded identity) disarms as before.
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut retained: Vec<RetainedRow> = Vec::new();
     let Some(observed) = state.observe(me, fulls, &mut skipped, &mut retained) else {
         hide_preview(state, "observe-failed");
-        state.cursor_wake.set_drag(0, std::time::Instant::now());
+        let keep_demand = state.settings_live.is_some()
+            && state
+                .gesture_seq
+                .get(&hwnd)
+                .copied()
+                .is_some_and(|gid| state.cursor_wake.armed_drag_gid() == gid);
+        if !keep_demand {
+            state.cursor_wake.set_drag(0, std::time::Instant::now());
+        }
         return;
     };
     let correlation = state.correlation();
@@ -276,8 +291,10 @@ pub(super) fn refresh_drag_preview_with_cursor(
     // enumeration, and output topology have just been proven for this
     // exact gesture in this sample, so coalesced motion may wake
     // registration under its identity. Every rejection above disarms
-    // instead, and a failed enumeration therefore never transiently
-    // rearms between samples. Proof paths (no live settings) never
+    // instead; a failed enumeration never arms here, though it
+    // retains an already-armed identity for this exact gesture (see
+    // the observe-failed edge above) so the next good sample may
+    // re-prove and present. Proof paths (no live settings) never
     // arm, matching the tick's explicit disarm there. Downstream core
     // refusals (zero/outside geometry, suspended output) hide the
     // preview only; demand persists for the next sample exactly as
@@ -333,6 +350,21 @@ pub(super) fn refresh_drag_preview_with_cursor(
         bound.hover_prior = next_prior;
     }
     let probe = hwnd as isize as HWND;
+    #[cfg(test)]
+    let scripted_probe = super::observe::drag_preview_probe_scripted(hwnd);
+    #[cfg(test)]
+    let observed = match scripted_probe {
+        Some(Some(window)) => Ok(window),
+        Some(None) => Err(super::observe::ObserveFailure::Unknown),
+        None => observe_window(
+            probe,
+            me,
+            fulls,
+            &mut state.tokens,
+            super::trace::ObserveSite::DragPreview,
+        ),
+    };
+    #[cfg(not(test))]
     let observed = observe_window(
         probe,
         me,

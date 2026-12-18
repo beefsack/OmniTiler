@@ -29,6 +29,15 @@ delayed producer cannot publish into a rearmed copy of the same gesture.
 Location notifications and END remain available. Offline regressions cover
 START, pending wake consumption, retirement and FFC independence.
 
+**Amendment (User 2026-12-19):** A whole-window enumeration failure hides
+the preview but keeps Raw Input demand only when live settings are available
+and the currently armed identity matches the gesture. It never arms or
+rearms demand on failure; preserving the packed word avoids reusing a retired
+identity. The roughly 4 ms motion coalescer and the single pending drag bit
+bound outage wakes; the owner identity check is not a rate limiter. Other
+retirement paths and the matched recheck and timer-removal evidence gates
+are unchanged.
+
 [Native guard-checked drag trials](../live-windows-testing.md#transient-raw-input-drag-demand-2026-12-18)
 observed moving previews and committed END with ordinary and outline drags in
 both builds. The clamped case did not qualify, and the timer-free trace could

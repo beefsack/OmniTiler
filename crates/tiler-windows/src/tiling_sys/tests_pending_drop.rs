@@ -1837,6 +1837,224 @@ fn drag_demand_disarms_on_post_arm_no_target() {
 }
 
 #[test]
+fn drag_demand_retained_across_observe_failure_then_presents() {
+    // Option 2 at the observe-failed edge: a post-arm enumeration
+    // failure hides the preview but retains the same armed identity
+    // while live settings hold and the open gesture is still the
+    // armed one, so the next good sample re-proves and presents
+    // instead of losing Raw Input wakes for the rest of the drag
+    // (a retired identity could never rearm for this gesture).
+    // Pre-arm, wrong-gid, and no-live-settings failures still clear.
+    // Every leg drives the production refresh seam with the staged
+    // observation; the single-window probe is scripted because the
+    // native read cannot succeed on the synthetic HWND.
+    use crate::render_handoff::{DesiredFrame, RenderCarrier as HandoffCarrier};
+    let mut fx = pd_fixture(true);
+    pd_restage_seed_frames(&mut fx);
+    let frame = pd_mover_frame(&fx);
+    fx.state.stable.insert(MOVER_HWND, frame);
+    fx.state.managed.insert(MOVER_HWND);
+    let _live = pd_drag_identity_seams(&mut fx);
+    pd_drain_drag_event(
+        &mut fx,
+        super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+    );
+    assert!(fx.state.active.contains(&MOVER_HWND));
+    let gid = *fx
+        .state
+        .gesture_seq
+        .get(&MOVER_HWND)
+        .expect("START allocates the gesture identity");
+    fx.state
+        .move_kind
+        .insert(MOVER_HWND, crate::group_underlay::MoveSizeKind::Move);
+    fx.state.gesture_start_cursor.insert(MOVER_HWND, (10, 10));
+    let drop = pd_sib_edge_drop(&fx);
+    let preview = RenderCarrier::Preview.index();
+    // Bind sample arms demand under the gesture identity.
+    pd_refresh_drag_at(&mut fx, Some(drop));
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        gid,
+        "bind sample arms demand under the gesture identity"
+    );
+    assert_eq!(
+        fx.state.render_bridge.as_ref().expect("bridge").hide_reason[preview].as_deref(),
+        Some("refused"),
+        "bind sample refuses without an overlay (no probe reached)"
+    );
+    // Script a successful probe so the next good sample can present
+    // through the production post path.
+    let probe = pd_observed(
+        MOVER_HWND,
+        MOVER_TOKEN,
+        MOVER_PID,
+        MOVER_CREATION,
+        &fx.me,
+        frame,
+    );
+    super::observe::inject_drag_preview_probe(MOVER_HWND, Ok(probe));
+    // Post-arm enumeration failure: preview hides, demand retains
+    // the same armed identity (not retired, not rearmed).
+    inject_pending_observe(Vec::new(), Vec::new(), true);
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    super::drag_preview::refresh_drag_preview_with_cursor(
+        &mut fx.state,
+        &fx.me,
+        &fx.store,
+        &fx.dir,
+        &fx.fulls,
+        &fx.areas,
+        || Some(drop),
+    );
+    assert_eq!(
+        fx.state.render_bridge.as_ref().expect("bridge").hide_reason[preview].as_deref(),
+        Some("observe-failed"),
+        "failed enumeration hides the preview as today"
+    );
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        gid,
+        "post-arm failure retains the same armed gesture identity"
+    );
+    // Next good sample: same identity, preview presents through the
+    // bridged post (desired frame queued, no hide posted).
+    pd_restage_seed_frames(&mut fx);
+    let gens_before = fx.state.render_bridge.as_ref().expect("bridge").gens[preview];
+    pd_refresh_drag_at(&mut fx, Some(drop));
+    assert_eq!(
+        fx.state.cursor_wake.armed_drag_gid(),
+        gid,
+        "good sample keeps the same armed identity"
+    );
+    let bridge = fx.state.render_bridge.as_ref().expect("bridge");
+    assert!(
+        bridge.gens[preview] > gens_before,
+        "good sample posts a new preview generation"
+    );
+    assert!(
+        !bridge.hide_posted[preview],
+        "presented sample posts no hide"
+    );
+    let channels = bridge.channels.clone();
+    match channels.take_desired(HandoffCarrier::Preview) {
+        Some(DesiredFrame::Preview(frame)) => {
+            assert_eq!(frame.anchor_token, MOVER_TOKEN, "preview names the mover");
+            assert_eq!(frame.anchor_hwnd, MOVER_HWND, "preview anchors the mover");
+            assert!(frame.outer.w > 0 && frame.outer.h > 0, "core-derived rect");
+            assert_eq!(frame.lifetime.pid, MOVER_PID);
+            assert_eq!(frame.lifetime.creation, MOVER_CREATION);
+        }
+        other => panic!("expected a posted preview desired frame, got {other:?}"),
+    }
+    // Pre-arm failure: never armed, so the failed enumeration clears
+    // (stays 0) and does not poison the identity; the next good
+    // sample still arms the same gesture.
+    {
+        let mut fx = pd_fixture(true);
+        pd_restage_seed_frames(&mut fx);
+        let frame = pd_mover_frame(&fx);
+        fx.state.stable.insert(MOVER_HWND, frame);
+        fx.state.managed.insert(MOVER_HWND);
+        let _live = pd_drag_identity_seams(&mut fx);
+        pd_drain_drag_event(
+            &mut fx,
+            super::observe::HookEvent::MoveSizeStart(MOVER_HWND as isize, 7),
+        );
+        let gid = *fx
+            .state
+            .gesture_seq
+            .get(&MOVER_HWND)
+            .expect("START allocates the gesture identity");
+        assert_eq!(fx.state.cursor_wake.armed_drag_gid(), 0, "never armed");
+        fx.state
+            .move_kind
+            .insert(MOVER_HWND, crate::group_underlay::MoveSizeKind::Move);
+        fx.state.gesture_start_cursor.insert(MOVER_HWND, (10, 10));
+        let drop = pd_sib_edge_drop(&fx);
+        inject_pending_observe(Vec::new(), Vec::new(), true);
+        inject_pending_suspend(Some(false));
+        inject_pending_elevated(Some(false));
+        super::drag_preview::refresh_drag_preview_with_cursor(
+            &mut fx.state,
+            &fx.me,
+            &fx.store,
+            &fx.dir,
+            &fx.fulls,
+            &fx.areas,
+            || Some(drop),
+        );
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "pre-arm failure clears (stays unarmed)"
+        );
+        pd_restage_seed_frames(&mut fx);
+        pd_refresh_drag_at(&mut fx, Some(drop));
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            gid,
+            "good sample still arms the same gesture after a pre-arm failure"
+        );
+    }
+    // Wrong-gid failure: the armed identity no longer names the open
+    // gesture (superseded in the table), so the failure clears and
+    // retires it; the next good sample cannot rearm the retired gid.
+    {
+        let (mut fx, gid, _live) = pd_armed_drag_fixture();
+        fx.state.gesture_seq.insert(MOVER_HWND, gid + 1);
+        inject_pending_observe(Vec::new(), Vec::new(), true);
+        inject_pending_suspend(Some(false));
+        inject_pending_elevated(Some(false));
+        super::drag_preview::refresh_drag_preview_with_cursor(
+            &mut fx.state,
+            &fx.me,
+            &fx.store,
+            &fx.dir,
+            &fx.fulls,
+            &fx.areas,
+            || Some((10, 10)),
+        );
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "wrong-gid failure clears armed demand"
+        );
+        fx.state.gesture_seq.insert(MOVER_HWND, gid);
+        pd_refresh_drag(&mut fx);
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "retired identity never rearms on the next good sample"
+        );
+    }
+    // Unset-settings failure: proof paths never retain demand.
+    {
+        let (mut fx, _gid, _live) = pd_armed_drag_fixture();
+        fx.state.settings_live = None;
+        inject_pending_observe(Vec::new(), Vec::new(), true);
+        inject_pending_suspend(Some(false));
+        inject_pending_elevated(Some(false));
+        super::drag_preview::refresh_drag_preview_with_cursor(
+            &mut fx.state,
+            &fx.me,
+            &fx.store,
+            &fx.dir,
+            &fx.fulls,
+            &fx.areas,
+            || Some((10, 10)),
+        );
+        assert_eq!(
+            fx.state.cursor_wake.armed_drag_gid(),
+            0,
+            "unset-settings failure clears armed demand"
+        );
+    }
+    super::observe::clear_observed_process_cache();
+}
+
+#[test]
 fn drag_demand_retires_on_workspace_mode_cancel_from_armed() {
     // Armed-state workspace-mode cancellation: cancelling the gesture
     // effects for the armed window's workspace retires drag demand on
