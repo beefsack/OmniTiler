@@ -567,7 +567,153 @@ and `wait:failed` both exit nonzero), `0` when the completion rule is met.
 | `batch` | `items`: nonempty list | Ordered, non-atomic. Items accept only `spawn`/`set`/`get`/`close`/`list` with the same per-item required fields; `subscribe`/`unsubscribe`/`shutdown`/nested `batch` are rejected per item. |
 | `subscribe` | `events`: optional filter list | See filter names above. |
 | `unsubscribe` | - | Removes this connection's subscription. |
+| `pause_ui` | `duration_ms`: integer in the short band 200..=500 or the long band 3000..=10000 | Windows only. Queues the ack to its IO thread, then the UI thread blocks; fixture-side start/end evidence is stamped around the sleep. Rejected inside `batch`. See below. |
 | `shutdown` | - | Closes windows, removes the owned socket, exits 0. |
+
+### Pausing the Windows UI thread (`pause_ui`)
+
+Windows only, for timing daemon control against a known unresponsive
+window. Build ahead and drive the pause from the resolved prebuilt
+binary, never `cargo run`, so no build happens inside the timed window:
+
+```powershell
+# Before starting the server (repo root):
+mise exec -- cargo build --locked -p tiler-live-fixture
+$meta = mise exec -- cargo metadata --offline --format-version 1 | ConvertFrom-Json
+$fixtureExe = Join-Path $meta.target_directory 'debug\tiler-live-fixture.exe'
+# Terminal 1, from the same prebuilt binary:
+& $fixtureExe serve
+```
+
+The single UI (main) thread that owns every window in the fixture
+process queues the acknowledgement to its IO thread, then blocks for
+`duration_ms`: window messages go unpumped while the transport threads
+stay alive, keep accepting requests and queue them for the resumed UI
+thread, which answers them in order. No window is created, destroyed or
+moved, and fixture replies before and after the pause are unaffected. A
+missing or out-of-range `duration_ms` is rejected without pausing, and
+non-Windows backends reply `ok:false` without pausing.
+
+Two duration bands are accepted. The short band `200..=500` ms is the
+original overlap probe and is unchanged. The long band `3000..=10000` ms
+is hard-capped at 10000 ms: it forces a 2 s hide timeout with margin for
+both a graceful stop and a hard-kill adoption inside the same pause.
+Durations in the gap (`501..=2999`, `10001+`) are rejected without
+pausing, so no unplanned middle duration can land.
+
+#### Actual start/end evidence (never the ack)
+
+Queueing the acknowledgement is not client receipt: the IO thread writes
+it afterwards, possibly after the sleep has already started, so ack
+receipt is never treated as the pause start. The fixture stamps the
+actual sleep itself and emits exactly one structured stderr row per
+accepted pause - there is no pause subscription event:
+
+`tiler-live-fixture: pause_ui {"requested_ms":N,"started_unix_ms":N|null,"ended_unix_ms":N|null,"slept_ms":N}`
+
+`started_unix_ms` is taken just before the sleep and `ended_unix_ms`
+just after waking, as integer Unix epoch milliseconds when the system
+clock is readable (`null` when it is not - unknown UTC never looks like
+a fabricated zero). `slept_ms` is the monotonic (`Instant`) elapsed
+span, valid even when UTC is unknown. Stdout stays announcement-only
+for scripts that parse the startup announcement line; evidence never
+goes there.
+
+The provable unpumped interval is `[started_unix_ms, ended_unix_ms]` from
+the stderr row when both are non-null (fall back to `slept_ms` plus
+the client-side interval below when UTC is unknown) - that, not any
+client-side `tAck` arithmetic alone, is what a timed leg claims. For
+scripts that cannot read stderr, the conservative client-side interval
+still works as before:
+record `t0` immediately before sending the pause request and `tAck` when
+the acknowledgement is received; the sleep starts after queueing, at or
+after `t0`, so the interval `[tAck, t0 + duration_ms]` is provable when
+nonempty. Prefer the evidence record whenever it is available:
+
+```powershell
+# Terminal 2, announcement pasted as in the smoke section:
+$prior = $env:TILER_LIVE_FIXTURE_NONCE
+$env:TILER_LIVE_FIXTURE_NONCE = $ann.nonce
+try {
+    & $fixtureExe send --socket $ann.socket '{"v":1,"request_id":"alive-before","op":"get","ids":["a"]}'
+    $t0 = [DateTimeOffset]::UtcNow
+    & $fixtureExe send --socket $ann.socket '{"v":1,"request_id":"pause1","op":"pause_ui","duration_ms":300}'
+    $tAck = [DateTimeOffset]::UtcNow
+    # Fallback provable interval: [$tAck, $t0.AddMilliseconds(300)], if nonempty.
+    # Preferred: the [started_unix_ms, ended_unix_ms] evidence on stderr.
+    <daemon control command>
+    & $fixtureExe send --socket $ann.socket '{"v":1,"request_id":"alive-after","op":"get","ids":["a"]}'
+} finally { $env:TILER_LIVE_FIXTURE_NONCE = $prior }
+```
+
+For a 2 s hide-timeout leg use the long band, e.g. `"duration_ms":10000`:
+the unpumped interval then covers the timeout plus a graceful-stop and
+hard-kill adoption attempt. A query attempted *during* the pause still
+cannot be witnessed by the counters below (the UI thread is asleep and
+the subclass proc cannot run; a timed-out cross-thread send is withdrawn
+before dispatch): only the evidence interval proves that overlap. Any
+post-resume adoption retry does dispatch and is counted normally.
+
+#### `WM_GETMINMAXINFO` receipt witness (Windows)
+
+Each fixture window is subclassed just after creation with a per-HWND
+witness that counts every `WM_GETMINMAXINFO` delivery to that exact
+HWND from install onward (creation plumbing before install is not
+counted). Windows itself sends this message to a window for its own
+resize/maximize handling, so `total` alone proves nothing about who
+asked. The delivery arrives through a subclass proc that reads
+`InSendMessageEx` before chaining, and counters are exposed in
+snapshots as `observed.getminmaxinfo` (`null` off-Windows or when
+installation failed or the witness was lost - never faked zeroes; a
+non-null value is itself the install witness, there is no separate
+flag):
+
+| Field | Meaning |
+| --- | --- |
+| `total` | Every delivery to this HWND since install. |
+| `external_send` | Cross-thread candidates: deliveries whose report carries the `ISMEX_SEND` bit (mixed/nested flags included) - the only shape a foreign query such as the daemon's bounded `SendMessageTimeoutW` hint query can take. The witness never reclassifies beyond that bit; false positives are resolved by the controls below. |
+| `last_external_send_mono_ms` | `GetTickCount64` receipt tick (ms since boot) of the most recent candidate, stamped at outer receive before chaining; `0` = none yet. One value, no ring. Compare only against other `GetTickCount64` evidence on the same boot (for example the daemon's own tick-stamped exit bracket); wall-clock fields from other clocks do not bracket it. |
+
+Scope: deliveries to this fixture's own HWNDs only. The witness never
+claims a sender thread or process id - `InSendMessageEx` exposes no such
+identity - so attributing a count to OmniTiler requires controls, never
+the counter alone. The criterion for the fullscreen/hints leg is "no
+OmniTiler query while fullscreen", not "Windows never uses this
+message": system self-deliveries keep counting in `total` even in
+fullscreen, and that is expected. A single `last_external_send_mono_ms`
+brackets one candidate against independent monotonic evidence (for
+example an exit that must precede it); multiple candidates in the exit
+bracket overwrite the tick and stay inconclusive - do not widen the
+fixture API to resolve them.
+
+Readout protocol for a fullscreen/hints leg (borderless fullscreen is
+already a supported spawn/set mode):
+
+1. Quiet owner-off control: with the daemon stopped, spawn the window
+   (windowed, then borderless fullscreen), settle, and snapshot
+   `getminmaxinfo` twice around a quiet interval. Record the baseline
+   `total` growth from system/winit plumbing alone. Any `external_send`
+   growth here means the candidate bucket has false positives on this
+   setup: the leg's threshold is that baseline, never zero by assumption.
+2. Positive control: with the daemon running against the windowed
+   fixture, trigger its hint query path and confirm `external_send`
+   increments from the baseline snapshot. If it does not, the leg is
+   inconclusive - do not claim either direction from this witness.
+3. Fullscreen leg: enter borderless fullscreen, snapshot, exercise the
+   daemon, snapshot again. Claim "no query while fullscreen" only when
+   `external_send` is unchanged across the leg; any delta beyond the
+   quiet baseline is ambiguous - investigate (other-thread senders
+   exist) rather than attributing it to the daemon. `total` may still
+   grow from system plumbing; that alone refutes nothing. When exactly
+   one new candidate appears, `last_external_send_mono_ms` decides
+   whether it landed before or after the independently bracketed exit.
+4. Paused-hint leg: a hint query attempted during `pause_ui` cannot be
+   counted (see above); `pause_ui` evidence is the only progress API
+   for the paused interval - use its `[started_unix_ms, ended_unix_ms]`
+   for the overlap claim, and expect any post-resume adoption retry to
+   increment `external_send` normally. There is no supportable "query
+   received while paused" witness without a bigger fixture API than
+   read-only receive diagnostics; do not widen one for this leg.
 
 ## Settable fields, types, defaults and backend limits
 

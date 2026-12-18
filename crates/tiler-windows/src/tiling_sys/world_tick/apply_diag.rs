@@ -198,6 +198,12 @@ pub(super) fn should_log_apply(
     if !stats.visibility_posts.is_empty() || stats.visibility_total > 0 {
         return true;
     }
+    // Executed geometry setters are first-class evidence too: a pass
+    // whose only trace is a synchronous frame write (or its omission
+    // past the row cap) must emit its rows, not stay quiet.
+    if !stats.frame_posts.is_empty() || stats.frame_post_total > 0 {
+        return true;
+    }
     if stats.stopped_mid_apply || stats.partial {
         return true;
     }
@@ -819,7 +825,7 @@ pub(super) fn apply_diag_value(
     let visibility_rows: Vec<serde_json::Value> = stats
         .visibility_posts
         .iter()
-        .take(MAX_APPLY_DIAG_FOCUS)
+        .take(crate::product_hide::sys::MAX_VISIBILITY_POSTS)
         .map(|row| {
             serde_json::json!({
                 "hwnd": row.hwnd,
@@ -830,6 +836,29 @@ pub(super) fn apply_diag_value(
                 "posted": row.posted,
                 "call_mono_ms": row.call_mono_ms,
                 "ret_mono_ms": row.ret_mono_ms,
+                "poll_wait_ms": row.poll_wait_ms,
+                "poll_sleeps": row.poll_sleeps,
+                "poll_outcome": row.poll_outcome,
+                "ledger_ms": row.ledger_ms,
+            })
+        })
+        .collect();
+    // Trace-only executed geometry setters for this pass: the actual
+    // synchronous `SetWindowPos` per frame write, with stamps strictly
+    // around the call and its microsecond duration. Call-to-return alone
+    // never proves arrival; the immediate readback rides `frames`.
+    // Bounded with an honest omitted count derived from the unbounded
+    // `frame_post_total`, never the truncated stored rows.
+    let frame_post_rows: Vec<serde_json::Value> = stats
+        .frame_posts
+        .iter()
+        .take(super::super::world_diff::MAX_FRAME_POST_DIAG)
+        .map(|row| {
+            serde_json::json!({
+                "hwnd": row.hwnd,
+                "call_mono_ms": row.call_mono_ms,
+                "ret_mono_ms": row.ret_mono_ms,
+                "duration_us": row.duration_us,
             })
         })
         .collect();
@@ -953,9 +982,26 @@ pub(super) fn apply_diag_value(
         "visibility_posts": visibility_rows,
         "visibility_posts_omitted": stats
             .visibility_total
-            .saturating_sub(stats.visibility_posts.len().min(MAX_APPLY_DIAG_FOCUS)),
+            .saturating_sub(
+                stats
+                    .visibility_posts
+                    .len()
+                    .min(crate::product_hide::sys::MAX_VISIBILITY_POSTS),
+            ),
         "fresh_route": fresh_route,
     });
+    // Inserted after construction (the literal above is at the macro
+    // recursion limit): executed geometry setters plus their honest
+    // omitted count.
+    out["frame_posts"] = serde_json::Value::Array(frame_post_rows);
+    out["frame_posts_omitted"] = serde_json::json!(
+        stats.frame_post_total.saturating_sub(
+            stats
+                .frame_posts
+                .len()
+                .min(super::super::world_diff::MAX_FRAME_POST_DIAG)
+        )
+    );
     out["arrival_brackets"] = serde_json::Value::Array(arrival_brackets);
     out["arrival_brackets_omitted"] = serde_json::json!(arrival_brackets_omitted);
     out["states"] = serde_json::Value::Array(state_rows);

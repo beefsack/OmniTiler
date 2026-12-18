@@ -7,9 +7,10 @@ use super::native_ops::NativeOps;
 use super::proof::ensure_fresh;
 use super::state::{ApplyStats, DispatchFences};
 use super::state_targets::frame_setter;
+use super::visibility::token_uncertain_hide_unproven_hidden;
 use std::collections::HashMap;
 use tiler_core::directional::OutputId;
-use tiler_core::world_report::{FrameSetter, TransferTargetV4, WorldReplyV4};
+use tiler_core::world_report::{FrameSetter, TransferKind, TransferTargetV4, WorldReplyV4};
 
 /// Adapter-local proof and trace for a logical view transition. Windows
 /// has no host-owned workspace domain; this never goes on the v4 wire.
@@ -59,6 +60,44 @@ pub(super) fn actuate_follow_view(
     // exact target proof above reports nothing, otherwise an attempted
     // phase holds silently without another switch.
     if effects.is_view_spent(&parent) {
+        stats.held += 1;
+        return FollowOutcome::Held;
+    }
+    // Same hung-hide guard as the combined view passes, over every
+    // window this follow switch would reveal: the transferred window
+    // itself (its reply row may still stage it under its old home, so
+    // the transfer id is the exact probe) plus any other desired shown
+    // row entering this same target scope - the native switch reveals
+    // all of them, not only the transferred id. Hold unspent while any
+    // carries an unconfirmed committed hide not proven hidden by an
+    // exact fresh read, so a late landing hide cannot strand it under
+    // the switched view; the transferred token is never probed twice.
+    // A non-window transfer names no entering window and keeps the
+    // existing path.
+    let entered_unproven = match &transfer.kind {
+        TransferKind::Window(id) => {
+            token_uncertain_hide_unproven_hidden(ops, fresh, &id.0, gate.current_obs)
+                || reply
+                    .windows
+                    .iter()
+                    .filter(|row| {
+                        row.output == transfer.target_output
+                            && row.workspace == ws
+                            && row.lifetime.0 != id.0
+                            && row.visibility.is_none_or(|visibility| visibility.shown)
+                    })
+                    .any(|row| {
+                        token_uncertain_hide_unproven_hidden(
+                            ops,
+                            fresh,
+                            &row.lifetime.0,
+                            gate.current_obs,
+                        )
+                    })
+        }
+        _ => false,
+    };
+    if entered_unproven {
         stats.held += 1;
         return FollowOutcome::Held;
     }

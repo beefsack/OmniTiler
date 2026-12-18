@@ -32,6 +32,10 @@ pub(super) struct VisibilityRead {
     /// lets the show lane act on a window we already suppressed when those
     /// facts are unreadable.
     hidden_claim: bool,
+    /// The committed hide claim is still unconfirmed: the async hide post
+    /// is outstanding and may yet land over a window that already reads
+    /// visible. Only an exact read proving the window hidden lifts this.
+    hide_uncertain: bool,
 }
 
 pub(super) fn read_visibility(
@@ -73,6 +77,7 @@ pub(super) fn read_visibility(
         fullscreen: facts.is_some_and(|facts| facts.captionless_fullscreen),
         sticky: live.sticky,
         hidden_claim: live.hidden,
+        hide_uncertain: ops.hide_uncertain(token),
     })
 }
 
@@ -133,6 +138,35 @@ pub(super) fn hide_sample_proven(sample: &VisibilitySample) -> bool {
         && sample.visibility.suppression_owned == Some(true)
         && sample.minimized == Some(false)
         && sample.host_hidden == Some(false)
+}
+
+/// True when the read carries an unconfirmed committed hide that has not
+/// yet been proven hidden by this exact read (`visible == Some(false)`
+/// under an exact lifetime match). A late landing post could still hide a
+/// window that reads visible now, so no arrival may settle, reveal, or
+/// switch over it while this holds. Unmarked reads are never affected.
+pub(super) fn uncertain_hide_unproven_hidden(read: &VisibilityRead) -> bool {
+    read.hide_uncertain
+        && !(read.sample.visibility.visible == Some(false)
+            && read.sample.lifetime_matched == Some(true))
+}
+
+/// Exact-fresh-read form of [`uncertain_hide_unproven_hidden`] for one
+/// entering token: the shared hung-hide guard every combined view spend
+/// (standalone, migration target/refill, follow) checks before arming.
+/// The cheap durable mark decides first, so an unmarked token never pays
+/// for a fresh read; a marked token holds unless an exact read proves it
+/// hidden, and an unreadable window proves nothing, so the hold stands.
+pub(super) fn token_uncertain_hide_unproven_hidden(
+    ops: &mut dyn NativeOps,
+    fresh: &FreshHost,
+    token: &str,
+    obs: u64,
+) -> bool {
+    if !ops.hide_uncertain(token) {
+        return false;
+    }
+    read_visibility(ops, fresh, token, obs).is_none_or(|read| uncertain_hide_unproven_hidden(&read))
 }
 
 pub(super) fn visibility_call_pending(attempt: &VisibilityAttempt) -> bool {
@@ -231,11 +265,13 @@ pub(super) fn scan_arrival(
                 && read.sample.visibility.visible == Some(true)
                 && read.sample.minimized == Some(false)
                 && read.sample.host_hidden == Some(false)
+                && !uncertain_hide_unproven_hidden(&read)
         }) && after.is_some_and(|read| {
             read.sample.lifetime_matched == Some(true)
                 && read.sample.visibility.visible == Some(true)
                 && read.sample.minimized == Some(false)
                 && read.sample.host_hidden == Some(false)
+                && !uncertain_hide_unproven_hidden(&read)
         }) && homing
             .as_ref()
             .is_some_and(|(out, ws)| out == &member.out.0 && ws == &member.ws)
@@ -305,7 +341,9 @@ pub(super) fn scan_arrival(
 /// identity-clean target reaches one nonactivating reveal. An accepted reveal
 /// whose readback does not prove stays pending and emits no row until a later
 /// proving read. Setter booleans never prove: the post re-read is the row's
-/// fact.
+/// fact. A target whose committed hide is still unconfirmed likewise holds
+/// with no row (tuple unspent) until an exact read proves it hidden, so a
+/// late landing hide cannot strand a satisfied-looking show.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_visibility_shows(
     reply: &WorldReplyV4,
@@ -370,6 +408,14 @@ pub(super) fn stage_visibility_shows(
             stats.held += 1;
             continue;
         };
+        if uncertain_hide_unproven_hidden(&read) {
+            // The committed hide may still land over this apparently shown
+            // window. Hold with no row and the tuple unspent (never a
+            // satisfied receipt, never a reveal) until an exact read proves
+            // the window hidden; unmarked targets are unaffected.
+            stats.held += 1;
+            continue;
+        }
         let satisfied = show_sample_proven(&read.sample);
         // Unreadable host facts hold, except under the project's own hide
         // claim: that claim names the window as one we suppressed, which is

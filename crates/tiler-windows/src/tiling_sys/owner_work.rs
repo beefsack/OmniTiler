@@ -11,7 +11,12 @@ use super::trace::log_json_at;
 /// [`OwnerWorkGuard::commit_owner`] in `Drop`. `Drop` emits at most one
 /// throttled outlier line via the existing infallible `log_json_at` and
 /// never logs from a callback; periodic summaries flush on existing owner
-/// turns through [`OwnerWorkGuard::finish_turn`]. Fields are closed
+/// turns through [`OwnerWorkGuard::finish_turn`]. Turns the caller marks
+/// with [`OwnerWorkGuard::note_evidence`] (world-apply or rehide evidence
+/// landed this turn) additionally emit one full `owner-work-turn` sample
+/// per turn regardless of the outlier threshold or its throttle, so an
+/// ordinary switch/reflow stall is measurable below 50 ms; quiet turns
+/// never mark evidence and stay silent. Fields are closed
 /// aggregates only (sequence, tick, microsecond offsets, batch counts,
 /// held flag): no HWNDs, PIDs, input content, or absolute clocks. Quiet
 /// short-poll iterations stay disabled and drop silently; the caller arms
@@ -33,6 +38,7 @@ pub(super) struct OwnerWorkGuard<'h> {
     starts: u64,
     ends: u64,
     gesture_held: bool,
+    evidence: bool,
     health: Option<&'h mut Health>,
 }
 
@@ -63,6 +69,7 @@ impl<'h> OwnerWorkGuard<'h> {
                 starts: 0,
                 ends: 0,
                 gesture_held: false,
+                evidence: false,
                 health: None,
             };
         }
@@ -78,6 +85,7 @@ impl<'h> OwnerWorkGuard<'h> {
             starts: 0,
             ends: 0,
             gesture_held: false,
+            evidence: false,
             health,
         }
     }
@@ -100,7 +108,26 @@ impl<'h> OwnerWorkGuard<'h> {
         self.starts = starts;
         self.ends = ends;
         self.gesture_held = gesture_held;
+        self.evidence = false;
         self.enabled = true;
+    }
+
+    /// Marks this armed turn as carrying world-apply or rehide evidence,
+    /// so its commit emits the full per-turn `busy_us` sample even below
+    /// the outlier threshold (and after the outlier throttle). The
+    /// caller computes relevance from existing turn state (tick advance,
+    /// pending rehide evidence); quiet/un-armed turns never mark, so
+    /// they emit nothing. No-op unless armed.
+    pub(super) fn note_evidence(&mut self) {
+        if self.enabled {
+            self.evidence = true;
+        }
+    }
+
+    /// Tick captured when this iteration's guard began (the join anchor
+    /// for the per-turn sample against this turn's diag rows).
+    pub(super) fn tick_at_start(&self) -> u64 {
+        self.tick_at_start
     }
 
     /// Whether border-refresh timing should run (trace plus armed). Callers
@@ -186,7 +213,33 @@ impl<'h> OwnerWorkGuard<'h> {
             seq: self.seq,
             tick_at_start: self.tick_at_start,
         };
-        if let Some(line) = health.observe_owner(now, sample) {
+        // Window aggregation and outlier counting always run first. An
+        // evidence turn then emits its full per-turn sample regardless of
+        // threshold or throttle (superseding the immediate outlier line,
+        // whose `busy_us` the turn row already carries once); plain armed
+        // turns keep the throttled outlier-only behavior.
+        let outlier_line = health.observe_owner(now, sample);
+        if self.evidence {
+            log_json_at(
+                log_path,
+                serde_json::json!({
+                    "event": "owner-work-turn",
+                    "seq": sample.seq,
+                    "tick_at_start": sample.tick_at_start,
+                    "busy_us": sample.busy_us,
+                    "threshold_us": crate::input_health::OWNER_BUSY_OUTLIER_US,
+                    "outlier": sample.busy_us > crate::input_health::OWNER_BUSY_OUTLIER_US,
+                    "border_refresh_us": sample.border_refresh_us,
+                    "batch_events": sample.batch_events,
+                    "wakes": sample.wakes,
+                    "starts": sample.starts,
+                    "ends": sample.ends,
+                    "gesture_held": sample.gesture_held,
+                    "scope": crate::input_health::OWNER_SCOPE,
+                    "excludes": crate::input_health::OWNER_EXCLUDES,
+                }),
+            );
+        } else if let Some(line) = outlier_line {
             log_json_at(log_path, line);
         }
     }

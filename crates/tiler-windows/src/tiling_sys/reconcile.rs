@@ -109,6 +109,12 @@ pub(super) fn reconcile_tick(
         );
         return;
     };
+    // Sample marked hidden claims through the exact product observation
+    // before the admission preamble and capture below: pending holds,
+    // a landed (confirmed) bound claim only clears its mark so the core
+    // show acts once later, and a landed unbound seeded claim recovers
+    // once here because no core tuple can ever name it.
+    sample_marked_hidden_claims(state, me, store);
     // Retire owned fullscreen markers whose chrome the application already
     // restored before this tick's capture reads ownership metadata: metadata
     // only, exact-lifetime fenced, and never a geometry or style write.
@@ -178,6 +184,101 @@ pub(super) fn reconcile_tick(
     }
 }
 
+/// Sample hidden claims through the exact product observation, in place
+/// via `retain`. Marked claims: pending (exact identity still visible)
+/// keeps the mark untouched; an ambiguous read error also holds with the
+/// mark retained for the next tick and never posts. Exact
+/// destroyed/recycled retires the record here with no native writes, and
+/// the existing workspace cleanup later this tick owns any membership
+/// drop. A landed (confirmed) claim clears in memory - the product
+/// observation already staged the ledger overlay clear - and then: a
+/// bound claim (`member_tokens` holds the key) stays recovery-free so
+/// the core show acts once; an unbound seeded claim has no token and can
+/// never wait for a core tuple, so it recovers once through the ordinary
+/// identity-safe product reveal. Clearing the in-memory mark before that
+/// reveal is what makes it once-only: a failed reveal is never reposted
+/// on a later tick. The unmarked failed-recovery residue that stays
+/// behind is then polled only for exact lifetime-end retirement (the
+/// product observation classifies a live unmarked claim unchanged and
+/// never re-reveals it), so a destroyed/recycled HWND cannot stall
+/// admission forever; ordinary bound unmarked records are skipped
+/// entirely. Anything retained keeps its durable residue for
+/// stop/restore.
+fn sample_marked_hidden_claims(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) {
+    use crate::product_hide::sys::observe_uncertain_hide;
+    let mut observe = |claim: &crate::model::WindowIdentity| {
+        observe_uncertain_hide(store, me, claim).map_err(|e| e.to_string())
+    };
+    let mut reveal = |claim: &crate::model::WindowIdentity, minimized: bool| {
+        crate::product_hide::sys::reveal_product_claim_to(store, me, claim, minimized)
+            .map_err(|e| e.to_string())
+    };
+    sample_marked_hidden_claims_with(state, &mut observe, &mut reveal);
+}
+
+fn sample_marked_hidden_claims_with<O, R>(state: &mut TileLoop, observe: &mut O, reveal: &mut R)
+where
+    O: FnMut(
+        &crate::model::WindowIdentity,
+    )
+        -> std::result::Result<crate::product_hide::sys::UncertainHideObservation, String>,
+    R: FnMut(
+        &crate::model::WindowIdentity,
+        bool,
+    ) -> std::result::Result<crate::product_hide::ProductTeardown, String>,
+{
+    use crate::product_hide::ProductTeardown;
+    use crate::product_hide::sys::UncertainHideObservation;
+    let member_tokens = &state.member_tokens;
+    let log_path = state.log_path.clone();
+    state.hidden_claims.retain(|key, record| {
+        if !record.claim.hide_uncertain {
+            if member_tokens.contains_key(key) {
+                return true;
+            }
+            // Unbound unmarked residue (a failed one-shot recovery kept
+            // cleared): exact lifetime-end retirement only. The product
+            // observation returns live unmarked claims unchanged, so
+            // this never re-cancels, re-stages, or re-reveals.
+            return !matches!(
+                observe(&record.claim),
+                Ok(UncertainHideObservation::Retired)
+            );
+        }
+        match observe(&record.claim) {
+            Err(_) | Ok(UncertainHideObservation::Pending) => true,
+            Ok(UncertainHideObservation::Retired) => false,
+            Ok(UncertainHideObservation::Confirmed(confirmed)) => {
+                let bound = member_tokens.contains_key(key);
+                let iconic = record.iconic;
+                record.claim = confirmed.clone();
+                if bound {
+                    return true;
+                }
+                let outcome = match reveal(&confirmed, iconic || confirmed.show.minimized) {
+                    Ok(ProductTeardown::Revealed) => "revealed",
+                    Ok(ProductTeardown::AlreadyVisible) => "already-visible",
+                    Ok(ProductTeardown::Retired) => "retired",
+                    Ok(ProductTeardown::Uncertain) => "uncertain",
+                    Err(message) if message.starts_with("absent:") => "retired",
+                    Err(message) if message.starts_with("uncertain:") => "uncertain",
+                    Err(_) => "refused",
+                };
+                log_json_at(
+                    &log_path,
+                    serde_json::json!({
+                        "event": "startup-claim-recovery",
+                        "outcome": outcome,
+                    }),
+                );
+                // Retain only a failed recovery (uncertain/refused):
+                // every settled teardown drops the record.
+                outcome == "uncertain" || outcome == "refused"
+            }
+        }
+    });
+}
+
 /// Narrow observation lane for an unmanageable fullscreen foreground: one
 /// observation through the same world owner, with no other effects.
 ///
@@ -225,4 +326,262 @@ pub(super) fn reconcile_limited_tick(
         // no longer blanks presentation.
         None,
     );
+}
+
+#[cfg(test)]
+mod marked_sampling_tests {
+    use super::*;
+    use crate::product_hide::ProductTeardown;
+    use crate::product_hide::sys::UncertainHideObservation;
+    use std::cell::RefCell;
+
+    fn test_state() -> TileLoop {
+        super::super::rmax03_adapter_tests::test_state()
+    }
+
+    fn key(hwnd: u64) -> crate::native_guards::WindowKey {
+        crate::native_guards::WindowKey {
+            hwnd,
+            pid: 4242,
+            creation: "proc-creation".to_owned(),
+        }
+    }
+
+    fn marked(hwnd: u64, minimized: bool, iconic: bool) -> HiddenRecord {
+        HiddenRecord {
+            claim: crate::model::WindowIdentity {
+                hwnd,
+                process: crate::model::ProcessIdentity {
+                    pid: 4242,
+                    process_creation: "proc-creation".to_owned(),
+                    user_sid: "S-1-5-21-1000".to_owned(),
+                    session_id: 1,
+                    exe_path: "C:\\Apps\\app.exe".to_owned(),
+                },
+                tag: "abcdef0123456789".to_owned(),
+                kind: crate::model::WindowClaimKind::Product,
+                show: crate::model::WindowShowState {
+                    minimized,
+                    maximized: false,
+                },
+                hide_uncertain: true,
+            },
+            iconic,
+        }
+    }
+
+    fn confirmed_claim(claim: &crate::model::WindowIdentity) -> crate::model::WindowIdentity {
+        let mut cleared = claim.clone();
+        cleared.hide_uncertain = false;
+        cleared
+    }
+
+    #[test]
+    fn pending_holds_the_mark_and_never_reveals() {
+        let mut state = test_state();
+        state
+            .hidden_claims
+            .insert(key(8001), marked(8001, false, false));
+        let mut unmarked = marked(8002, false, false);
+        unmarked.claim.hide_uncertain = false;
+        state.hidden_claims.insert(key(8002), unmarked);
+        state
+            .member_tokens
+            .insert(key(8002), "w-bound-unmarked".to_owned());
+        let observed: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let mut observe = |claim: &crate::model::WindowIdentity| {
+            observed.borrow_mut().push(claim.hwnd);
+            Ok(UncertainHideObservation::Pending)
+        };
+        let mut reveal = |claim: &crate::model::WindowIdentity, _minimized: bool| {
+            reveals.borrow_mut().push(claim.hwnd);
+            Ok(ProductTeardown::Revealed)
+        };
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert_eq!(
+            *observed.borrow(),
+            vec![8001],
+            "ordinary bound unmarked records are skipped entirely"
+        );
+        assert!(reveals.borrow().is_empty(), "pending never posts a reveal");
+        assert!(
+            state.hidden_claims[&key(8001)].claim.hide_uncertain,
+            "pending keeps the durable mark in memory"
+        );
+    }
+
+    #[test]
+    fn bound_confirmed_clears_without_recovery() {
+        let mut state = test_state();
+        let bound = key(8003);
+        state
+            .member_tokens
+            .insert(bound.clone(), "w-bound".to_owned());
+        state
+            .hidden_claims
+            .insert(bound.clone(), marked(8003, false, false));
+        let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let mut observe = |claim: &crate::model::WindowIdentity| {
+            Ok(UncertainHideObservation::Confirmed(confirmed_claim(claim)))
+        };
+        let mut reveal = |claim: &crate::model::WindowIdentity, _minimized: bool| {
+            reveals.borrow_mut().push(claim.hwnd);
+            Ok(ProductTeardown::Revealed)
+        };
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert!(
+            reveals.borrow().is_empty(),
+            "a bound claim waits for the core show, which acts once"
+        );
+        assert!(
+            !state.hidden_claims[&bound].claim.hide_uncertain,
+            "confirmed clears the in-memory mark"
+        );
+        assert!(
+            state.member_tokens.contains_key(&bound),
+            "membership is untouched by sampling"
+        );
+    }
+
+    #[test]
+    fn unbound_confirmed_recovers_once_and_failure_never_reposts() {
+        let mut state = test_state();
+        // 8004 fails its one reveal; 8005 succeeds. Neither is bound.
+        state
+            .hidden_claims
+            .insert(key(8004), marked(8004, false, false));
+        state
+            .hidden_claims
+            .insert(key(8005), marked(8005, false, true));
+        let calls: RefCell<Vec<(u64, bool)>> = RefCell::new(Vec::new());
+        let mut observe = |claim: &crate::model::WindowIdentity| {
+            if claim.hide_uncertain {
+                Ok(UncertainHideObservation::Confirmed(confirmed_claim(claim)))
+            } else {
+                Ok(UncertainHideObservation::Pending)
+            }
+        };
+        let mut reveal = |claim: &crate::model::WindowIdentity, minimized: bool| {
+            calls.borrow_mut().push((claim.hwnd, minimized));
+            if claim.hwnd == 8004 {
+                Err("uncertain: reveal readback".to_owned())
+            } else {
+                Ok(ProductTeardown::Revealed)
+            }
+        };
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert_eq!(
+            *calls.borrow(),
+            vec![(8004, false), (8005, true)],
+            "each unbound claim posts once, iconic riding the minimized preimage"
+        );
+        assert!(
+            !state.hidden_claims.contains_key(&key(8005)),
+            "a revealed seeded claim leaves the table"
+        );
+        let retained = state
+            .hidden_claims
+            .get(&key(8004))
+            .expect("a failed recovery retains the claim for stop/restore");
+        assert!(
+            !retained.claim.hide_uncertain,
+            "the cleared mark is what prevents any later repost"
+        );
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert_eq!(
+            calls.borrow().len(),
+            2,
+            "a later tick never reposts the failed recovery"
+        );
+    }
+
+    #[test]
+    fn failed_once_residue_retires_when_the_lifetime_ends() {
+        let mut state = test_state();
+        state
+            .hidden_claims
+            .insert(key(8007), marked(8007, false, false));
+        let mut bound_unmarked = marked(8009, false, false);
+        bound_unmarked.claim.hide_uncertain = false;
+        state.hidden_claims.insert(key(8009), bound_unmarked);
+        state
+            .member_tokens
+            .insert(key(8009), "w-bound-unmarked".to_owned());
+        let ended: RefCell<bool> = RefCell::new(false);
+        let observed: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let mut observe = |claim: &crate::model::WindowIdentity| {
+            observed.borrow_mut().push(claim.hwnd);
+            if *ended.borrow() {
+                Ok(UncertainHideObservation::Retired)
+            } else if claim.hide_uncertain {
+                Ok(UncertainHideObservation::Confirmed(confirmed_claim(claim)))
+            } else {
+                Ok(UncertainHideObservation::Pending)
+            }
+        };
+        let mut reveal = |claim: &crate::model::WindowIdentity, _minimized: bool| {
+            reveals.borrow_mut().push(claim.hwnd);
+            Err("uncertain: reveal readback".to_owned())
+        };
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert_eq!(
+            *reveals.borrow(),
+            vec![8007],
+            "the one recovery attempt posts"
+        );
+        assert!(
+            state.hidden_claims.contains_key(&key(8007)),
+            "a failed recovery retains the unmarked residue"
+        );
+        *ended.borrow_mut() = true;
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert_eq!(
+            *reveals.borrow(),
+            vec![8007],
+            "lifetime-end retirement never reposts the reveal"
+        );
+        assert!(
+            !state.hidden_claims.contains_key(&key(8007)),
+            "destroyed/recycled residue drops so the HWND cannot stall"
+        );
+        assert!(
+            !observed.borrow().contains(&8009),
+            "bound unmarked records are never sampled"
+        );
+        assert!(
+            state.hidden_claims.contains_key(&key(8009)),
+            "bound unmarked records are untouched"
+        );
+    }
+
+    #[test]
+    fn retired_drops_the_record_without_a_reveal() {
+        let mut state = test_state();
+        let bound = key(8006);
+        state
+            .member_tokens
+            .insert(bound.clone(), "w-retired".to_owned());
+        state
+            .hidden_claims
+            .insert(bound.clone(), marked(8006, false, false));
+        let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let mut observe =
+            |_claim: &crate::model::WindowIdentity| Ok(UncertainHideObservation::Retired);
+        let mut reveal = |claim: &crate::model::WindowIdentity, _minimized: bool| {
+            reveals.borrow_mut().push(claim.hwnd);
+            Ok(ProductTeardown::Revealed)
+        };
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        assert!(reveals.borrow().is_empty(), "retirement writes nothing");
+        assert!(
+            !state.hidden_claims.contains_key(&bound),
+            "destroyed/recycled drops the record"
+        );
+        assert!(
+            state.member_tokens.contains_key(&bound),
+            "membership drops through the existing workspace cleanup lane"
+        );
+    }
 }

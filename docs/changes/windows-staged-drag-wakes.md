@@ -24,3 +24,9 @@ native visibility; trace rows are not process-wide wake counts. Restore the
 owned resources and settings and record the matched evidence in the live guide,
 then delete this note. This comparison does not test timer removal or establish
 physical clamp coverage.
+
+The [timer-present recheck attempts](../live-windows-testing.md#timer-present-drag-wake-recheck-2026-12-18)
+isolated the old pager-sync feedback after a refused preview. All four
+attempts stopped at the first target, with no visible preview or committed
+swap. Keep this plan open: first establish a guarded target that the native
+gesture resolves to the sibling, then repeat the two-target comparison.

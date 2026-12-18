@@ -94,6 +94,50 @@ pub fn verify_watcher_ready(dir: &Path, owner: &ProcessIdentity) -> Result<()> {
     }
 }
 
+/// Remove the ready marker only while its exact branded contents are
+/// still the expected ones (owner creation, watcher pid, watcher
+/// creation). A successor watcher's marker under the same file name
+/// never matches and is left untouched; a missing marker is fine.
+fn remove_exact_watcher_ready(dir: &Path, owner_creation: &str, expected_contents: &str) {
+    let path = watcher_ready_path(dir, owner_creation);
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text == expected_contents => {
+            let _ = std::fs::remove_file(&path);
+        }
+        _ => {}
+    }
+}
+
+/// Owner-side ready-marker removal: the marker goes only while it still
+/// parses to this exact owner creation and the stopped child's pid, so
+/// a successor watcher's marker is never removed by the old owner.
+fn remove_watcher_ready_for_pid(dir: &Path, owner_creation: &str, watcher_pid: u32) {
+    let path = watcher_ready_path(dir, owner_creation);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if let Some((creation, pid, _)) = parse_watcher_ready(&text)
+        && creation == owner_creation
+        && pid == watcher_pid
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Run one watcher body, then always remove this watcher's exact ready
+/// marker (success, refusal, and error alike) without touching a
+/// successor marker that replaced the file meanwhile.
+fn with_watcher_ready_cleanup<T>(
+    dir: &Path,
+    owner_creation: &str,
+    expected_contents: &str,
+    body: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = body();
+    remove_exact_watcher_ready(dir, owner_creation, expected_contents);
+    result
+}
+
 pub fn stop_watcher(child: &mut std::process::Child, dir: &Path, owner_creation: &str) {
     let _ = child.kill();
     let start = Instant::now();
@@ -104,7 +148,7 @@ pub fn stop_watcher(child: &mut std::process::Child, dir: &Path, owner_creation:
             Err(_) => break,
         }
     }
-    let _ = std::fs::remove_file(watcher_ready_path(dir, owner_creation));
+    remove_watcher_ready_for_pid(dir, owner_creation, child.id());
 }
 
 fn peek_ledger(dir: &Path) -> Result<Option<crate::model::RecoveryLedger>> {
@@ -123,6 +167,12 @@ fn peek_ledger(dir: &Path) -> Result<Option<crate::model::RecoveryLedger>> {
 /// Retry the lease until obtained or the ledger is verifiably gone or
 /// replaced, then restore under that same lease. Contention never reports
 /// handled success: exhaustion preserves the failure for the next reclaim.
+/// One full restore pass is the whole job: a typed outcome holding only
+/// verified-visible pending claims is a clean exit (the slim ledger stays
+/// for a later restore or adoption; the watcher never waits on a live
+/// window), while genuine unresolved rows or Snap surface as `Err`. The
+/// exact ready-marker removal lives in the caller, so it runs on every
+/// exit from here, errors included.
 fn watcher_restore(expected: &ProcessIdentity) -> Result<String> {
     let dir =
         crate::native::ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
@@ -130,13 +180,28 @@ fn watcher_restore(expected: &ProcessIdentity) -> Result<String> {
     loop {
         match LedgerStore::open(&dir) {
             Ok(store) => match crate::lifecycle::sys::restore_under_lease(&store, Some(expected)) {
-                Ok((windows, _)) => {
-                    let _ =
-                        std::fs::remove_file(watcher_ready_path(&dir, &expected.process_creation));
+                Ok(outcome) if !outcome.has_genuine_unresolved() => {
+                    if outcome.keeps_ledger() {
+                        // Holds-only residue is a clean watcher exit, but the
+                        // slim ledger stays: report the retained pending
+                        // claims truthfully, not a completed restore.
+                        return Ok(serde_json::json!({
+                            "watched": true, "outcome": "retained", "windows": outcome.windows,
+                            "pending": outcome.verified_visible_holds.len(),
+                        })
+                        .to_string());
+                    }
                     return Ok(serde_json::json!({
-                        "watched": true, "outcome": "restored", "windows": windows,
+                        "watched": true, "outcome": "restored", "windows": outcome.windows,
                     })
                     .to_string());
+                }
+                Ok(outcome) => {
+                    return Err(err(format!(
+                        "uncertain: watcher restore incomplete unresolved_windows={} mouse_snap_unresolved={}",
+                        outcome.unresolved_windows.len(),
+                        outcome.snap_unresolved,
+                    )));
                 }
                 Err(e) if e.to_string() == "refuse: owner-replaced" => {
                     return Ok(serde_json::json!({
@@ -148,8 +213,6 @@ fn watcher_restore(expected: &ProcessIdentity) -> Result<String> {
             },
             Err(crate::storage::StorageError::LockContended) => match peek_ledger(&dir)? {
                 None => {
-                    let _ =
-                        std::fs::remove_file(watcher_ready_path(&dir, &expected.process_creation));
                     return Ok(
                         serde_json::json!({"watched": true, "outcome": "no-ledger"}).to_string()
                     );
@@ -204,76 +267,94 @@ pub fn cmd_watch_owner(pid: u32, creation: &str) -> Result<String> {
         Err(IdentityError::Absent) => (None, None),
         Err(e) => return Err(err(format!("error: owner bind {e}"))),
     };
-    std::fs::write(
-        watcher_ready_path(&dir, creation),
-        render_watcher_ready(creation, me.pid, &me.process_creation),
-    )
-    .map_err(|e| err(format!("error: watcher ready write: {e}")))?;
-    if let Some(held) = held_opt {
-        held.wait(u32::MAX);
-    }
-    let expected = match captured {
-        Some(full) => full,
-        None => match peek_ledger(&dir)? {
-            Some(record)
-                if record.owner.pid == pid && record.owner.process_creation == creation =>
-            {
-                record.owner
-            }
-            _ => {
-                return Ok(serde_json::json!({
-                    "watched": false, "outcome": "owner-replaced",
-                })
-                .to_string());
-            }
-        },
-    };
-    watcher_restore(&expected)
+    let ready_contents = render_watcher_ready(creation, me.pid, &me.process_creation);
+    std::fs::write(watcher_ready_path(&dir, creation), &ready_contents)
+        .map_err(|e| err(format!("error: watcher ready write: {e}")))?;
+    // Every exit past the ready write (restored, owner-replaced, error)
+    // removes this watcher's exact marker; a successor marker written
+    // under the same file name meanwhile is left untouched.
+    with_watcher_ready_cleanup(&dir, creation, &ready_contents, || {
+        if let Some(held) = held_opt {
+            held.wait(u32::MAX);
+        }
+        let expected = match captured {
+            Some(full) => full,
+            None => match peek_ledger(&dir)? {
+                Some(record)
+                    if record.owner.pid == pid && record.owner.process_creation == creation =>
+                {
+                    record.owner
+                }
+                _ => {
+                    return Ok(serde_json::json!({
+                        "watched": false, "outcome": "owner-replaced",
+                    })
+                    .to_string());
+                }
+            },
+        };
+        watcher_restore(&expected)
+    })
 }
 
-/// Restore dead-owner residue before a new product owner starts. Unknown
-/// identity errors propagate (never treated as absent); contention without
-/// a restore reports no work so the guarded refusal below still applies.
-pub fn reclaim_dead_residue() -> Result<bool> {
-    let dir =
-        crate::native::ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
-    if !dir.exists() {
-        return Ok(false);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "omnitiler-watcher-ready-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
     }
-    let record = match peek_ledger(&dir)? {
-        Some(r) => r,
-        None => return Ok(false),
-    };
-    let me = crate::native::current_identity().map_err(|e| err(format!("error: identity {e}")))?;
-    if me.user_sid != record.owner.user_sid || me.session_id != record.owner.session_id {
-        return Ok(false);
+
+    #[test]
+    fn watcher_ready_cleanup_on_error_removes_own_marker() {
+        let dir = temp_dir("own-on-error");
+        let path = watcher_ready_path(&dir, "owner-hex");
+        let contents = render_watcher_ready("owner-hex", 4242, "watcher-hex");
+        std::fs::write(&path, &contents).expect("ready seed");
+        let result: Result<String> =
+            with_watcher_ready_cleanup(&dir, "owner-hex", &contents, || {
+                Err(err("error: restore failed"))
+            });
+        assert!(result.is_err(), "the body error still propagates");
+        assert!(!path.exists(), "own ready marker removed even on Err");
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    if !exe_paths_equal(&me.exe_path, &record.owner.exe_path) {
-        return Ok(false);
-    }
-    let dead = match HeldProcess::open(record.owner.pid) {
-        Ok(held) => match held.identity() {
-            Ok(live) => {
-                if live != record.owner {
-                    true
-                } else {
-                    !held
-                        .liveness()
-                        .map_err(|e| err(format!("error: owner bind {e}")))?
-                }
-            }
-            Err(IdentityError::Absent) => true,
-            Err(e) => return Err(err(format!("error: owner bind {e}"))),
-        },
-        Err(IdentityError::Absent) => true,
-        Err(e) => return Err(err(format!("error: owner bind {e}"))),
-    };
-    if !dead {
-        return Ok(false);
-    }
-    match crate::lifecycle::sys::cmd_restore() {
-        Ok(_) => Ok(true),
-        Err(e) if e.to_string().contains("another owner holds the store") => Ok(false),
-        Err(e) => Err(e),
+
+    #[test]
+    fn watcher_ready_cleanup_preserves_successor_marker() {
+        let dir = temp_dir("successor");
+        let path = watcher_ready_path(&dir, "owner-hex");
+        let contents = render_watcher_ready("owner-hex", 4242, "watcher-hex");
+        let successor = render_watcher_ready("owner-hex", 5555, "successor-hex");
+        std::fs::write(&path, &contents).expect("ready seed");
+        let body_path = path.clone();
+        let result: Result<String> =
+            with_watcher_ready_cleanup(&dir, "owner-hex", &contents, || {
+                std::fs::write(&body_path, &successor).expect("successor seed");
+                Ok("{}".to_owned())
+            });
+        assert!(result.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("successor marker"),
+            successor,
+            "successor marker untouched by the old watcher cleanup"
+        );
+        // Owner-side exact-pid removal follows the same branding: the old
+        // owner's stopped-child pid leaves the successor marker, the
+        // successor pid removes only its own.
+        remove_watcher_ready_for_pid(&dir, "owner-hex", 4242);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("successor marker"),
+            successor
+        );
+        remove_watcher_ready_for_pid(&dir, "owner-hex", 5555);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

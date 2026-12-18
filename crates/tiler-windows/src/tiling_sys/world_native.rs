@@ -364,6 +364,12 @@ pub(super) struct LiveNative<'a> {
     /// [`NativeOps::take_visibility_posts`] into the pass stats with an
     /// honest omitted count. Empty unless trace is armed.
     vis_posts: VisibilityPostTrace,
+    /// Trace-only executed geometry setter calls this pass (actual
+    /// `set_outer` at the frame-write site). Drained by
+    /// [`NativeOps::take_frame_posts`] into the pass stats with an honest
+    /// omitted count. Empty unless trace is armed.
+    frame_posts: Vec<super::world_diff::FramePostDiag>,
+    frame_post_total: usize,
 }
 
 impl<'a> LiveNative<'a> {
@@ -430,6 +436,8 @@ impl<'a> LiveNative<'a> {
             prims,
             trace: false,
             vis_posts: VisibilityPostTrace::default(),
+            frame_posts: Vec::new(),
+            frame_post_total: 0,
             desired_frames,
             areas,
             hidden_seeds: Vec::new(),
@@ -610,7 +618,19 @@ impl<'a> LiveNative<'a> {
                     .is_some_and(|view| view == &row.workspace)
             };
             let live_visible = (self.prims.is_visible)(key.hwnd);
-            if live_visible == expected_visible {
+            // A marked claim on a visibly shown member leaves its
+            // outstanding hide post free to land underneath this proof, so
+            // visibility alone never settles shown homing for it; the
+            // negative (hidden) proof stays untouched. The claim lookup
+            // runs only on a matching shown pair, so hidden and mismatch
+            // rows pay nothing for it.
+            if live_visible == expected_visible
+                && !(live_visible
+                    && self
+                        .hidden_claims
+                        .get(&key)
+                        .is_some_and(|record| record.claim.hide_uncertain))
+            {
                 homing.insert(
                     token.to_owned(),
                     (row.output.0.clone(), row.workspace.clone()),

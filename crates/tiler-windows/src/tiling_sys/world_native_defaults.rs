@@ -172,6 +172,24 @@ fn real_hide_claim(
     .map_err(|e| e.to_string())
 }
 
+/// Map one typed product teardown onto the [`Revealed`] lane vocabulary.
+/// A verified still-visible marked claim reports typed
+/// `ProductTeardown::Uncertain` with no post: it must never read as
+/// `Shown` (the queued hide may yet land), so it surfaces on the lane's
+/// existing `uncertain:` error vocabulary, which the actuator settles as
+/// an ambiguous hold that keeps the claim. Exhaustive on purpose: a new
+/// teardown variant refuses to compile until it is classified here.
+fn map_revealed(teardown: crate::product_hide::ProductTeardown) -> Result<Revealed, String> {
+    use crate::product_hide::ProductTeardown;
+    match teardown {
+        ProductTeardown::Retired => Ok(Revealed::Retired),
+        ProductTeardown::Uncertain => {
+            Err("uncertain: reveal marked claim still visible".to_owned())
+        }
+        ProductTeardown::Revealed | ProductTeardown::AlreadyVisible => Ok(Revealed::Shown),
+    }
+}
+
 fn real_reveal_claim(
     store: &LedgerStore,
     owner: &ProcessIdentity,
@@ -180,19 +198,17 @@ fn real_reveal_claim(
     sink: Option<&mut crate::product_hide::sys::VisibilityPostTrace>,
 ) -> Result<Revealed, String> {
     use crate::product_hide::sys::VisibilityMode;
-    match crate::product_hide::sys::reveal_product_claim_to_with_mode_traced(
-        store,
-        owner,
-        claim,
-        minimized,
-        VisibilityMode::PumpedShowAsync,
-        sink,
+    map_revealed(
+        crate::product_hide::sys::reveal_product_claim_to_with_mode_traced(
+            store,
+            owner,
+            claim,
+            minimized,
+            VisibilityMode::PumpedShowAsync,
+            sink,
+        )
+        .map_err(|e| e.to_string())?,
     )
-    .map_err(|e| e.to_string())?
-    {
-        crate::product_hide::ProductTeardown::Retired => Ok(Revealed::Retired),
-        _ => Ok(Revealed::Shown),
-    }
 }
 
 fn real_hide_claim_nonactivating(
@@ -215,14 +231,12 @@ fn real_reveal_claim_nonactivating(
     minimized: bool,
     sink: Option<&mut crate::product_hide::sys::VisibilityPostTrace>,
 ) -> Result<Revealed, String> {
-    match crate::product_hide::sys::reveal_product_claim_to_nonactivating_traced(
-        store, owner, claim, minimized, sink,
+    map_revealed(
+        crate::product_hide::sys::reveal_product_claim_to_nonactivating_traced(
+            store, owner, claim, minimized, sink,
+        )
+        .map_err(|e| e.to_string())?,
     )
-    .map_err(|e| e.to_string())?
-    {
-        crate::product_hide::ProductTeardown::Retired => Ok(Revealed::Retired),
-        _ => Ok(Revealed::Shown),
-    }
 }
 
 impl Default for NativePrimitives {
@@ -253,5 +267,118 @@ impl Default for NativePrimitives {
             move_size: real_move_size,
             observe_hidden: real_observe_hidden,
         }
+    }
+}
+
+#[cfg(test)]
+mod reveal_mapping_tests {
+    use super::*;
+    use crate::model::{
+        LEDGER_SCHEMA_VERSION, ProcessIdentity, RecoveryLedger, WindowClaimKind, WindowIdentity,
+        WindowShowState,
+    };
+    use crate::product_hide::sys::fake::{FakeWindow, unregister_all};
+
+    const TAG: &str = "abcdef0123456789";
+
+    fn owner() -> ProcessIdentity {
+        ProcessIdentity {
+            pid: 999,
+            process_creation: "owner-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\owner.exe".to_owned(),
+        }
+    }
+
+    fn target() -> ProcessIdentity {
+        ProcessIdentity {
+            pid: 4242,
+            process_creation: "proc-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        }
+    }
+
+    fn claim(hwnd: u64, marked: bool) -> WindowIdentity {
+        WindowIdentity {
+            hwnd,
+            process: target(),
+            tag: TAG.to_owned(),
+            kind: WindowClaimKind::Product,
+            show: WindowShowState::default(),
+            hide_uncertain: marked,
+        }
+    }
+
+    fn register(hwnd: u64, visible: bool, alive: bool) {
+        crate::product_hide::sys::fake::register(
+            hwnd,
+            FakeWindow {
+                pid: 4242,
+                process: target(),
+                nonce: Some(TAG.to_owned()),
+                member_tag: Some("member-tag-1".to_owned()),
+                visible,
+                iconic: false,
+                maximized: false,
+                alive,
+                post_ok: true,
+                defer: false,
+            },
+        );
+    }
+
+    #[test]
+    fn marked_still_visible_maps_uncertain_in_both_modes() {
+        let owner = owner();
+        let marked = claim(8101, true);
+        let unmarked = claim(8102, false);
+        let gone = claim(8103, false);
+        let dir = std::env::temp_dir().join(format!("omnitiler-reveal-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = LedgerStore::open(&dir).expect("store open");
+        store
+            .commit(&RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: owner.clone(),
+                windows: vec![marked.clone(), unmarked.clone(), gone.clone()],
+                mouse_snap: None,
+            })
+            .expect("seed ledger");
+        register(8101, true, true);
+        register(8102, true, true);
+        register(8103, true, false);
+
+        for reveal in [real_reveal_claim, real_reveal_claim_nonactivating] {
+            let mapped = reveal(&store, &owner, &marked, false, None);
+            assert!(
+                matches!(
+                    &mapped,
+                    Err(message) if message.as_str() == "uncertain: reveal marked claim still visible"
+                ),
+                "typed Uncertain never reads as Shown in either mode"
+            );
+            register(8102, true, true);
+            assert_eq!(
+                reveal(&store, &owner, &unmarked, false, None),
+                Ok(Revealed::Shown),
+                "an unmarked already-visible claim still shows in either mode"
+            );
+        }
+        assert_eq!(
+            real_reveal_claim(&store, &owner, &gone, false, None),
+            Ok(Revealed::Retired),
+            "a destroyed claim still retires"
+        );
+        let committed = store.committed().expect("committed").expect("ledger");
+        assert!(
+            committed.windows.iter().any(|w| w.hwnd == 8101),
+            "the marked note survives both uncertain reveals"
+        );
+        unregister_all();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

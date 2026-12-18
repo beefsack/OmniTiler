@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 mod watcher;
 
 pub use watcher::{
-    cmd_watch_owner, reclaim_dead_residue, spawn_watcher, stop_watcher, verify_watcher_ready,
-    watcher_ready_path,
+    cmd_watch_owner, spawn_watcher, stop_watcher, verify_watcher_ready, watcher_ready_path,
 };
 
 type DynError = Box<dyn std::error::Error>;
@@ -766,24 +765,56 @@ fn pump_once() {
 }
 
 /// Post one visibility effect, then pump until the readback observes it.
+#[allow(dead_code)]
 fn post_visibility(hwnd_u64: u64, cmd: i32, expect_visible: bool, timeout_ms: u64) -> Result<()> {
     post_visibility_traced(hwnd_u64, cmd, expect_visible, timeout_ms, None)
 }
 
+/// Trace-only record of one [`poll_visibility`] wait: wall duration on the
+/// poll's own preexisting start instant, the count of issued 25 ms sleeps,
+/// and the categorical exit (`observed` / `absent` / `timeout`). Armed only
+/// when a trace sink is present: with no sink the poll carries `None`, no
+/// sleep counter increments, and no extra elapsed read runs beyond the
+/// budget check the loop already made. Never a policy input: the poll
+/// verdict itself is unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PollNote {
+    pub(crate) wait_ms: u64,
+    pub(crate) sleeps: u64,
+    pub(crate) outcome: &'static str,
+}
+
 /// Traced visibility post for the world route: records the actual host API
-/// that ran (never the configured mode) into `sink` when armed. `None`
-/// keeps the legacy behavior exactly (no record, no clock).
+/// that ran (never the configured mode) into `sink` when armed, then joins
+/// the poll wait onto that same row. `None` keeps the legacy behavior
+/// exactly (no record, no clock beyond the poll's own start).
 fn post_visibility_traced(
     hwnd_u64: u64,
     cmd: i32,
     expect_visible: bool,
     timeout_ms: u64,
-    sink: Option<&mut VisibilityPostTrace>,
+    mut sink: Option<&mut VisibilityPostTrace>,
 ) -> Result<()> {
-    if !post_async_traced(hwnd_u64, cmd, sink) {
+    let posted = post_async_traced(hwnd_u64, cmd, sink.as_deref_mut());
+    if !posted {
         return Err(err("error: visibility post failed"));
     }
-    poll_visibility(hwnd_u64, expect_visible, timeout_ms, true)
+    let mut poll_note = PollNote::default();
+    let result = poll_visibility_traced(
+        hwnd_u64,
+        expect_visible,
+        timeout_ms,
+        true,
+        if sink.is_some() {
+            Some(&mut poll_note)
+        } else {
+            None
+        },
+    );
+    if let Some(rows) = sink {
+        rows.note_poll(hwnd_u64, &poll_note);
+    }
+    result
 }
 
 /// Pump-free nonactivating visibility post for remembered-focus view
@@ -804,12 +835,28 @@ fn post_visibility_pos_traced(
     hide: bool,
     expect_visible: bool,
     timeout_ms: u64,
-    sink: Option<&mut VisibilityPostTrace>,
+    mut sink: Option<&mut VisibilityPostTrace>,
 ) -> Result<()> {
-    if !post_async_pos_traced(hwnd_u64, hide, sink) {
+    let posted = post_async_pos_traced(hwnd_u64, hide, sink.as_deref_mut());
+    if !posted {
         return Err(err("error: visibility post failed"));
     }
-    poll_visibility(hwnd_u64, expect_visible, timeout_ms, false)
+    let mut poll_note = PollNote::default();
+    let result = poll_visibility_traced(
+        hwnd_u64,
+        expect_visible,
+        timeout_ms,
+        false,
+        if sink.is_some() {
+            Some(&mut poll_note)
+        } else {
+            None
+        },
+    );
+    if let Some(rows) = sink {
+        rows.note_poll(hwnd_u64, &poll_note);
+    }
+    result
 }
 
 /// ---- Joint hide/reveal primitives (select/send/rollback) ---- ///
@@ -864,7 +911,14 @@ pub(crate) fn pre_hide_checks(
 /// returns the pre-hide state even on paths that never saw the hide.
 #[must_use]
 pub(crate) fn durable_hide_claim(claim: &WindowIdentity, pre: &ProductSnapshot) -> WindowIdentity {
+    // Intent-first mark: the claim committed before the post carries
+    // `hide_uncertain: true`, so a crash during the post/poll keeps the
+    // possibly-landing hide recoverable. Proven hidden clears only the
+    // returned in-memory claim (see the hide wrapper); the durable bit
+    // stays conservatively `true` while hidden until the next natural
+    // ledger write flushes it.
     WindowIdentity {
+        hide_uncertain: true,
         show: WindowShowState {
             minimized: pre.iconic,
             maximized: pre.maximized,
@@ -873,21 +927,83 @@ pub(crate) fn durable_hide_claim(claim: &WindowIdentity, pre: &ProductSnapshot) 
     }
 }
 
-/// Commit-before-hide: append the durable claim to the recovery ledger.
-/// No visibility effect. The claim is owned from here even when the later
-/// post/readback reports uncertain. Times only the store commit into
-/// `ledger_ms`.
+/// Outcome of committing the durable hide claim before its post: the
+/// marked claim to post, or the already-marked exact ledger row that
+/// must not be posted again.
+pub(crate) enum HideCommit {
+    /// Fresh append, or an exact existing row re-armed: the claim to
+    /// post carries `hide_uncertain: true` durably before any post.
+    Committed(WindowIdentity),
+    /// An exact `(hwnd, process, tag, Product)` row already reads
+    /// marked pending through this store (durable mark, no staged
+    /// clear): the caller returns it without posting again.
+    Pending(WindowIdentity),
+}
+
+/// Commit-before-hide: append the durable claim to the recovery ledger,
+/// or upsert an exact existing row. No visibility effect. The claim is
+/// owned from here even when the later post/readback reports uncertain.
+/// Times only the store commit into `ledger_ms`.
+///
+/// A same-HWND row that is not the exact `(hwnd, process, tag,
+/// Product)` claim is a collision and refuses with no write. An exact
+/// row reading confirmed (including a lease-staged clear over the
+/// conservative durable mark) is re-armed in place: only the mark is
+/// rewritten, so exactly one row survives and the row's original show
+/// preimage is retained rather than the fresh pre-hide read an
+/// externally revealed window now presents. An exact row still reading
+/// pending returns [`HideCommit::Pending`] and commits nothing.
 pub(crate) fn commit_hide_claim(
     store: &LedgerStore,
     owner: &ProcessIdentity,
     durable: &WindowIdentity,
     ledger_ms: &mut u64,
-) -> Result<()> {
+) -> Result<HideCommit> {
+    let committed = store.committed().map_err(store_err)?;
+    let Some(existing) = committed else {
+        return Err(err("refuse: ledger missing under owner lease"));
+    };
+    if existing.owner != *owner {
+        return Err(err("refuse: ledger owner changed under lease"));
+    }
+    if let Some(row) = existing.windows.iter().find(|w| w.hwnd == durable.hwnd) {
+        let exact = row.kind == WindowClaimKind::Product
+            && row.process == durable.process
+            && row.tag == durable.tag;
+        if !exact {
+            return Err(err("refuse: hide claim collides with existing ledger row"));
+        }
+        if row.hide_uncertain {
+            return Ok(HideCommit::Pending(row.clone()));
+        }
+        let mut rearmed = row.clone();
+        rearmed.hide_uncertain = true;
+        let windows: Vec<WindowIdentity> = existing
+            .windows
+            .iter()
+            .map(|w| {
+                if w.hwnd == durable.hwnd {
+                    rearmed.clone()
+                } else {
+                    w.clone()
+                }
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let result = commit_windows(store, owner, windows);
+        *ledger_ms =
+            ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        result?;
+        return Ok(HideCommit::Committed(rearmed));
+    }
+    let mut windows = existing.windows;
+    windows.push(durable.clone());
     let t0 = std::time::Instant::now();
-    let result = append_product_claim(store, owner, durable);
+    let result = commit_windows(store, owner, windows);
     *ledger_ms =
         ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-    result
+    result?;
+    Ok(HideCommit::Committed(durable.clone()))
 }
 
 /// Visibility actuation mode: pumped `ShowWindowAsync` versus
@@ -924,7 +1040,16 @@ pub(crate) const VIEW_POST_API_SHOW: &str = "ShowWindowAsync";
 /// (async `SetWindowPos` flag word or `ShowWindowAsync` command), the
 /// post verdict, and stamps strictly around the primitive on the shared
 /// log `mono_ms` basis. Call-to-return alone never proves arrival; the
-/// existing visibility readback does.
+/// existing visibility readback does. The poll fields join the wait that
+/// follows this post onto the same row (`poll_outcome` stays `not-run`
+/// when no poll followed: a refused post, or a bare post call); the
+/// ledger field joins the claim operation's accumulated `ledger_ms`
+/// (commit-before-post plus any note removal before/after the poll),
+/// stamped by the hide/reveal wrapper once its finish ran. Attempts that
+/// never post (shape or pre-read refusals, reveal preparation
+/// short-circuits) record no row, so their ledger touches (orphan
+/// cleanup) stay unattributed: there is no per-attempt row to join.
+/// All trace-only: never a settlement input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VisibilityPostDiag {
     pub(crate) hwnd: u64,
@@ -935,13 +1060,23 @@ pub(crate) struct VisibilityPostDiag {
     pub(crate) posted: bool,
     pub(crate) call_mono_ms: u64,
     pub(crate) ret_mono_ms: u64,
+    pub(crate) poll_wait_ms: u64,
+    pub(crate) poll_sleeps: u64,
+    pub(crate) poll_outcome: &'static str,
+    pub(crate) ledger_ms: u64,
 }
 
 /// Bound for retained executed-visibility-post rows per pass. The
 /// production posts themselves are never capped (actuation runs every
 /// hide/reveal); only this diagnostic storage caps, with the unbounded
-/// total below keeping the world-apply omission honest.
-pub(crate) const MAX_VISIBILITY_POSTS: usize = 8;
+/// total below keeping the world-apply omission honest. Sixteen covers
+/// the widest measured switch legs (responsive N=10 plus sentinel and
+/// slow-target rows) with margin. Widening this bound changes no
+/// product semantics: retention feeds only trace rows and the
+/// diagnostic show boundary (`show_posts_done_mono_ms`, serialized in
+/// the world-apply diag and read by no gate), so past-cap shows now
+/// count toward that boundary stamp instead of truncating it.
+pub(crate) const MAX_VISIBILITY_POSTS: usize = 16;
 
 /// Bounded trace accumulator for executed visibility posts: the actual
 /// host API records from the post sites, in execution order. `total`
@@ -960,6 +1095,43 @@ impl VisibilityPostTrace {
         self.total = self.total.saturating_add(1);
         if self.rows.len() < MAX_VISIBILITY_POSTS {
             self.rows.push(row);
+        }
+    }
+
+    /// Join one finished poll wait onto the most recent retained post row
+    /// for the same HWND (the post that immediately preceded the poll).
+    /// Retention guard: joins run immediately after their post, and
+    /// retention is a strict prefix of attempts, so the just-finished
+    /// post was retained exactly when every attempt so far fits
+    /// (`total == rows.len()`). Past the cap the join must skip: a
+    /// reverse HWND search would otherwise overwrite an earlier
+    /// same-HWND row with this post's poll fields. The skipped post's
+    /// omission rides `total`, exactly like its row itself.
+    pub(crate) fn note_poll(&mut self, hwnd: u64, poll: &PollNote) {
+        if self.total != self.rows.len() {
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().rev().find(|row| row.hwnd == hwnd) {
+            row.poll_wait_ms = poll.wait_ms;
+            row.poll_sleeps = poll.sleeps;
+            row.poll_outcome = poll.outcome;
+        }
+    }
+
+    /// Join the claim operation's accumulated ledger time onto the most
+    /// recent retained post row for the same HWND. The hide/reveal wrapper
+    /// stamps this only after its post/finish ledger touches ran, so the
+    /// value is the operation total known at that point, never a partial
+    /// pre-post read. Same retention guard as [`Self::note_poll`]: the
+    /// wrapper's post is the latest attempt when this runs, so a full
+    /// accumulator means it was never retained and no earlier same-HWND
+    /// row may be overwritten.
+    pub(crate) fn note_ledger(&mut self, hwnd: u64, ledger_ms: u64) {
+        if self.total != self.rows.len() {
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().rev().find(|row| row.hwnd == hwnd) {
+            row.ledger_ms = ledger_ms;
         }
     }
 
@@ -997,6 +1169,7 @@ fn post_async_traced(hwnd_u64: u64, cmd: i32, sink: Option<&mut VisibilityPostTr
                 true
             })
             .unwrap_or(false);
+            fake::queue_deferred_post(hwnd_u64, hide);
             if let Some(trace) = sink {
                 let call_mono_ms = crate::tiling_sys::trace::log_mono_ms();
                 let ret_mono_ms = crate::tiling_sys::trace::log_mono_ms();
@@ -1009,6 +1182,10 @@ fn post_async_traced(hwnd_u64: u64, cmd: i32, sink: Option<&mut VisibilityPostTr
                     posted,
                     call_mono_ms,
                     ret_mono_ms,
+                    poll_wait_ms: 0,
+                    poll_sleeps: 0,
+                    poll_outcome: "not-run",
+                    ledger_ms: 0,
                 });
             }
             return posted;
@@ -1031,6 +1208,10 @@ fn post_async_traced(hwnd_u64: u64, cmd: i32, sink: Option<&mut VisibilityPostTr
             posted,
             call_mono_ms,
             ret_mono_ms: crate::tiling_sys::trace::log_mono_ms(),
+            poll_wait_ms: 0,
+            poll_sleeps: 0,
+            poll_outcome: "not-run",
+            ledger_ms: 0,
         });
     }
     posted
@@ -1065,6 +1246,7 @@ fn post_async_pos_traced(
                 true
             })
             .unwrap_or(false);
+            fake::queue_deferred_post(hwnd_u64, hide);
             if let Some(trace) = sink {
                 let call_mono_ms = crate::tiling_sys::trace::log_mono_ms();
                 let ret_mono_ms = crate::tiling_sys::trace::log_mono_ms();
@@ -1081,6 +1263,10 @@ fn post_async_pos_traced(
                     posted,
                     call_mono_ms,
                     ret_mono_ms,
+                    poll_wait_ms: 0,
+                    poll_sleeps: 0,
+                    poll_outcome: "not-run",
+                    ledger_ms: 0,
                 });
             }
             return posted;
@@ -1122,15 +1308,38 @@ fn post_async_pos_traced(
             posted,
             call_mono_ms,
             ret_mono_ms: crate::tiling_sys::trace::log_mono_ms(),
+            poll_wait_ms: 0,
+            poll_sleeps: 0,
+            poll_outcome: "not-run",
+            ledger_ms: 0,
         });
     }
     posted
 }
 
 /// Shared visibility poll. Reuses the existing budgets and sleep cadence.
+#[allow(dead_code)]
 fn poll_visibility(hwnd_u64: u64, expect_visible: bool, timeout_ms: u64, pump: bool) -> Result<()> {
+    poll_visibility_traced(hwnd_u64, expect_visible, timeout_ms, pump, None)
+}
+
+/// Traced poll (see [`post_visibility_traced`]): when `note` is armed the
+/// wait fills it from the poll's own preexisting start instant (wall
+/// duration, 25 ms sleep count, categorical exit); unarmed runs the exact
+/// legacy loop with no counter and no extra elapsed reads beyond the
+/// budget check. The existing start instant, budget check, pump, and
+/// sleep cadence are unchanged in both modes.
+fn poll_visibility_traced(
+    hwnd_u64: u64,
+    expect_visible: bool,
+    timeout_ms: u64,
+    pump: bool,
+    mut note: Option<&mut PollNote>,
+) -> Result<()> {
+    let armed = note.is_some();
     let start = Instant::now();
     let budget = Duration::from_millis(timeout_ms);
+    let mut sleeps: u64 = 0;
     loop {
         if pump {
             pump_once();
@@ -1138,12 +1347,37 @@ fn poll_visibility(hwnd_u64: u64, expect_visible: bool, timeout_ms: u64, pump: b
         // Fake-aware readback (identical native calls in production), so the
         // shared post semantics hold on both paths.
         match batch_is_visible(hwnd_u64) {
-            None => return Err(err("absent: hwnd destroyed")),
-            Some(visible) if visible == expect_visible => return Ok(()),
+            None => {
+                if let Some(note) = note.as_deref_mut() {
+                    note.wait_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    note.sleeps = sleeps;
+                    note.outcome = "absent";
+                }
+                return Err(err("absent: hwnd destroyed"));
+            }
+            Some(visible) if visible == expect_visible => {
+                if let Some(note) = note.as_deref_mut() {
+                    note.wait_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    note.sleeps = sleeps;
+                    note.outcome = "observed";
+                }
+                return Ok(());
+            }
             Some(_) => {}
         }
-        if start.elapsed() >= budget {
+        let elapsed = start.elapsed();
+        if elapsed >= budget {
+            if let Some(note) = note.as_deref_mut() {
+                // The budget-check elapsed itself is the wait: no second
+                // clock read in either mode.
+                note.wait_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+                note.sleeps = sleeps;
+                note.outcome = "timeout";
+            }
             return Err(err("uncertain: visibility not observed"));
+        }
+        if armed {
+            sleeps = sleeps.saturating_add(1);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -1183,6 +1417,7 @@ pub(crate) fn batch_is_visible(hwnd_u64: u64) -> Option<bool> {
     #[cfg(test)]
     {
         if fake::active(hwnd_u64) {
+            fake::on_visibility_read(hwnd_u64);
             fake::record_snapshot(hwnd_u64);
             return fake::with(hwnd_u64, |w| w.alive.then_some(w.visible)).flatten();
         }
@@ -1193,27 +1428,49 @@ pub(crate) fn batch_is_visible(hwnd_u64: u64) -> Option<bool> {
     Some(crate::ffi::is_visible(hwnd_u64))
 }
 
-/// Post-hide finish for one window: the post-pid fence plus the
-/// identity/nonce/hidden readback. The ledger entry (committed before the
-/// post) is kept on mismatch, exactly like the single path.
-pub(crate) fn finish_hide_confirm(
+/// Classified post-hide finish for one window: the post-pid fence plus
+/// the identity/nonce/hidden readback, in one classification. The post
+/// already ran (accepted), so callers must not lose the in-session
+/// record on an ambiguous finish: only `LifetimeEnd` - independently
+/// proven destroyed/recycled - retires the claim; `Ambiguous` keeps
+/// the durable mark and returns the marked accepted claim.
+pub(crate) enum HideFinish {
+    /// Fence held and exact identity proven hidden.
+    Confirmed,
+    /// Destroyed/recycled proven by the readback (absent, sid/session
+    /// mismatch, or process/nonce mismatch): retire the note.
+    LifetimeEnd,
+    /// Everything else: fence broken without lifetime proof, read
+    /// error, or still visible at finish. Mark retained.
+    Ambiguous,
+}
+
+pub(crate) fn classify_hide_finish(
     owner: &ProcessIdentity,
     claim: &WindowIdentity,
     held: &HeldProcess,
     pre_pid: u32,
-) -> Result<()> {
-    if !held.is_alive() || !pid_current(claim.hwnd, pre_pid) {
-        return Err(err("uncertain: hide post-pid changed"));
+) -> HideFinish {
+    let fence_ok = held.is_alive() && pid_current(claim.hwnd, pre_pid);
+    match query_recovery(claim.hwnd, owner) {
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.starts_with("absent:") || msg.contains("sid/session mismatch") {
+                HideFinish::LifetimeEnd
+            } else {
+                HideFinish::Ambiguous
+            }
+        }
+        Ok(back) => {
+            if back.process != claim.process || back.nonce.as_deref() != Some(claim.tag.as_str()) {
+                HideFinish::LifetimeEnd
+            } else if back.visible || !fence_ok {
+                HideFinish::Ambiguous
+            } else {
+                HideFinish::Confirmed
+            }
+        }
     }
-    let back = query_recovery(claim.hwnd, owner)?;
-    if back.pid != claim.process.pid
-        || back.process != claim.process
-        || back.nonce.as_deref() != Some(claim.tag.as_str())
-        || back.visible
-    {
-        return Err(err("uncertain: hide readback mismatch (kept ledger)"));
-    }
-    Ok(())
 }
 
 /// One prepared reveal awaiting its post: the live pid plus hold plus show
@@ -1276,6 +1533,16 @@ pub(crate) fn prepare_reveal(
         return Ok(RevealReady::Done(ProductTeardown::Retired));
     }
     if snap.visible {
+        if claim.hide_uncertain {
+            // Exact-verified still-visible marked claim: the queued
+            // hide may yet land, so keep the nonce and the ledger note
+            // and report the expected hold as typed `Uncertain` (not an
+            // error): graceful teardown keeps the ledger like any
+            // uncertain residue without treating it as a failure; the
+            // watcher stops for typed-`Uncertain`-only holds, so the
+            // retained row waits for a later restore or adoption pass.
+            return Ok(RevealReady::Done(ProductTeardown::Uncertain));
+        }
         remove_nonce_checked(hwnd, &claim.tag, &claim.process, owner)?;
         remove_product_note(store, owner, hwnd, ledger_ms)?;
         return Ok(RevealReady::Done(ProductTeardown::AlreadyVisible));
@@ -1630,61 +1897,186 @@ pub fn admit_managed_claim_for_hide(
             minimized: snap.iconic,
             maximized: snap.maximized,
         },
+        hide_uncertain: false,
     })
 }
 
-/// Re-hide a known committed claim without a new admission or ledger
-/// append: an app external reveal without foreground must return to
-/// hidden under the same identity, never re-admitted into the wrong
-/// domain. Verifies live process plus exact nonce before and after the
-/// posted hide; retired (destroyed/recycled) claims report retired so the
-/// caller can drop the ledger note.
+/// Outcome of one durable re-hide of a known committed claim. The
+/// returned claim is the exact original claim (same HWND, process,
+/// nonce, and show preimage): `Confirmed`/`Pending` differ only in the
+/// durable mark, so the caller's stored record distinguishes a proven
+/// hide from an accepted post lacking proof by `claim.hide_uncertain`.
+/// `Retired` means definite lifetime end; its ledger note is already
+/// removed.
+pub enum RehideOutcome {
+    /// Proven exact hidden. The returned claim reads cleared in memory
+    /// only; the durable bit stays conservatively marked while hidden
+    /// until the next natural ledger write flushes it.
+    Confirmed(WindowIdentity),
+    /// Accepted post lacking proof (poll timeout), or an already-marked
+    /// claim still visible (no duplicate post issued). The returned
+    /// claim is marked; the durable mark stays.
+    Pending(WindowIdentity),
+    /// Destroyed/recycled: ledger note retired, no window write ran
+    /// for the retirement itself.
+    Retired,
+}
+
+/// Re-hide a known committed claim without a new admission: an app
+/// external reveal without foreground must return to hidden under the
+/// exact same claim, never re-admitted into the wrong domain. The
+/// uncertain-hide mark is persisted BEFORE the post (the claim already
+/// has a ledger row, so this rewrites only its mark), so the quiet
+/// re-hide of a confirmed claim never leaves unmarked queued work; a
+/// claim whose row is already marked is not posted again. Verifies
+/// live process plus exact nonce before and after the posted hide.
+/// Signature note for callers: this API now takes the store (for the
+/// pre-post mark) and returns [`RehideOutcome`] instead of `bool`;
+/// production callers in the quiet-tick sweep migrate with it.
 pub fn rehide_known_claim(
+    store: &LedgerStore,
     owner: &ProcessIdentity,
     claim: &WindowIdentity,
-) -> std::result::Result<bool, DynError> {
+) -> std::result::Result<RehideOutcome, DynError> {
+    rehide_known_claim_traced(store, owner, claim, None)
+}
+
+/// Traced rehide for the quiet-tick sweep: when `sink` is armed the posted
+/// hide records its API row and the poll wait joins it like every other
+/// post (see [`post_visibility_traced`]); the row's `ledger_ms` carries
+/// the pre-post mark commit (and any retire/unwind commit) exactly like
+/// the hide wrapper. `None` records nothing.
+pub(crate) fn rehide_known_claim_traced(
+    store: &LedgerStore,
+    owner: &ProcessIdentity,
+    claim: &WindowIdentity,
+    mut sink: Option<&mut VisibilityPostTrace>,
+) -> std::result::Result<RehideOutcome, DynError> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     if claim.kind != WindowClaimKind::Product {
         return Err(err("refuse: not a product claim"));
     }
-    let back = match query_recovery(claim.hwnd, owner) {
+    let hwnd = claim.hwnd;
+    let mut ledger_ms = 0u64;
+    let back = match query_recovery(hwnd, owner) {
         Ok(s) => s,
         Err(e) => {
             let msg = e.to_string();
             if msg.starts_with("absent:") || msg.contains("sid/session mismatch") {
-                return Ok(false);
+                remove_product_note(store, owner, hwnd, &mut ledger_ms)?;
+                return Ok(RehideOutcome::Retired);
             }
             return Err(err(format!("uncertain: rehide pre-read {msg}")));
         }
     };
     if back.process != claim.process || back.nonce.as_deref() != Some(claim.tag.as_str()) {
-        return Ok(false);
+        remove_product_note(store, owner, hwnd, &mut ledger_ms)?;
+        return Ok(RehideOutcome::Retired);
     }
     if !back.visible {
-        return Ok(true);
+        // Exact hidden already: confirmed in memory only (no post, no
+        // clear commit; the clear stages lease-locally and the durable
+        // bit stays conservative until the next natural commit).
+        let mut confirmed = claim.clone();
+        confirmed.hide_uncertain = false;
+        store.stage_hide_cleared(&confirmed);
+        return Ok(RehideOutcome::Confirmed(confirmed));
+    }
+    if claim.hide_uncertain {
+        // A hide is already queued/accepted for this exact claim and
+        // it is visible again: cancel any staged clear (re-arm) and
+        // never post a duplicate into the possibly-hung target.
+        store.cancel_hide_cleared(claim);
+        return Ok(RehideOutcome::Pending(claim.clone()));
     }
     let held = match hold_target_verified(back.pid, &back.process) {
         Ok(h) => h,
-        Err(e) if e.to_string().starts_with("absent:") => return Ok(false),
+        Err(e) if e.to_string().starts_with("absent:") => {
+            remove_product_note(store, owner, hwnd, &mut ledger_ms)?;
+            return Ok(RehideOutcome::Retired);
+        }
         Err(e) => return Err(err(format!("uncertain: rehide held {e}"))),
     };
-    match post_visibility(claim.hwnd, SW_HIDE, false, HIDE_TIMEOUT_MS) {
+    // Persist the mark before the post: no post runs without a durable
+    // marked row. A row already marked in the ledger (stale in-memory
+    // claim) reports pending with no duplicate post.
+    let marked_claim = match update_hide_uncertain_note(store, owner, hwnd, true, &mut ledger_ms)? {
+        Some((row, true)) => {
+            store.cancel_hide_cleared(&row);
+            return Ok(RehideOutcome::Pending(row));
+        }
+        Some((row, false)) => row,
+        None => return Err(err("refuse: rehide claim missing from ledger")),
+    };
+    let post_result =
+        post_visibility_traced(hwnd, SW_HIDE, false, HIDE_TIMEOUT_MS, sink.as_deref_mut());
+    match post_result {
         Ok(()) => {}
-        Err(e) if e.to_string().starts_with("absent:") => return Ok(false),
-        Err(e) => return Err(e),
+        Err(e) if e.to_string().starts_with("absent:") => {
+            let _ = remove_product_note(store, owner, hwnd, &mut ledger_ms);
+            if let Some(rows) = sink.as_deref_mut() {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            return Ok(RehideOutcome::Retired);
+        }
+        Err(e) if e.to_string().starts_with("error: visibility post failed") => {
+            // Definitely rejected: unwind only the preparatory mark,
+            // restoring this pre-existing (confirmed) claim's row.
+            let unwound = update_hide_uncertain_note(store, owner, hwnd, false, &mut ledger_ms);
+            if let Some(rows) = sink.as_deref_mut() {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            return match unwound {
+                Ok(_) => Err(e),
+                Err(ue) => Err(err(format!(
+                    "uncertain: rehide post rejected and marker unwind failed: {ue}"
+                ))),
+            };
+        }
+        Err(e) if e.to_string().starts_with("uncertain:") => {
+            // Accepted post lacking proof: pending with the marked
+            // claim, durable mark retained; no synthetic success.
+            if let Some(rows) = sink.as_deref_mut() {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            return Ok(RehideOutcome::Pending(marked_claim));
+        }
+        Err(e) => {
+            if let Some(rows) = sink.as_deref_mut() {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            return Err(e);
+        }
     }
-    let _ = &held;
-    if !held.is_alive() || !pid_current(claim.hwnd, back.pid) {
-        return Err(err("uncertain: rehide post-pid changed"));
+    match classify_hide_finish(owner, &marked_claim, &held, back.pid) {
+        HideFinish::Confirmed => {
+            if let Some(rows) = sink.as_deref_mut() {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            // Proven exact hidden: clear only the returned in-memory
+            // claim and stage it lease-locally (no standalone clear
+            // commit; see the hide wrapper).
+            let mut confirmed = marked_claim;
+            confirmed.hide_uncertain = false;
+            store.stage_hide_cleared(&confirmed);
+            Ok(RehideOutcome::Confirmed(confirmed))
+        }
+        HideFinish::LifetimeEnd => {
+            let _ = remove_product_note(store, owner, hwnd, &mut ledger_ms);
+            if let Some(rows) = sink.as_deref_mut() {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            Ok(RehideOutcome::Retired)
+        }
+        HideFinish::Ambiguous => {
+            // Accepted post, ambiguous finish readback: keep the
+            // in-session record as pending with the durable mark.
+            if let Some(rows) = sink {
+                rows.note_ledger(hwnd, ledger_ms);
+            }
+            Ok(RehideOutcome::Pending(marked_claim))
+        }
     }
-    let after = query_recovery(claim.hwnd, owner)?;
-    if after.process != claim.process
-        || after.nonce.as_deref() != Some(claim.tag.as_str())
-        || after.visible
-    {
-        return Err(err("uncertain: rehide readback mismatch (kept ledger)"));
-    }
-    Ok(true)
 }
 
 /// Best-effort orphan cleanup for an admitted-but-uncommitted nonce.
@@ -1765,7 +2157,7 @@ pub(crate) fn hide_managed_claim_with_mode_traced(
     claim: &WindowIdentity,
     dir: &Path,
     mode: VisibilityMode,
-    sink: Option<&mut VisibilityPostTrace>,
+    mut sink: Option<&mut VisibilityPostTrace>,
 ) -> Result<WindowIdentity> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     // Shape refusal takes no cleanup, as before.
@@ -1777,31 +2169,121 @@ pub(crate) fn hide_managed_claim_with_mode_traced(
             return Err(e);
         }
     };
-    let durable = durable_hide_claim(claim, &pre);
+    let fresh = durable_hide_claim(claim, &pre);
     let mut ledger_ms = 0;
-    if let Err(e) = commit_hide_claim(store, owner, &durable, &mut ledger_ms) {
-        maybe_cleanup_orphan(store, owner, claim);
-        return Err(e);
-    }
+    // Exact-row outcomes ride the same commit-before-post gate: a
+    // pending row returns unposted, and a confirmed reused row posts
+    // with its retained original show preimage (see `commit_hide_claim`).
+    let durable = match commit_hide_claim(store, owner, &fresh, &mut ledger_ms) {
+        Ok(HideCommit::Pending(row)) => return Ok(row),
+        Ok(HideCommit::Committed(marked)) => marked,
+        Err(e) => {
+            maybe_cleanup_orphan(store, owner, claim);
+            return Err(e);
+        }
+    };
     let _ = &held;
+    // The sink is split so the post borrows it for the poll join while the
+    // wrapper keeps the handle to stamp the operation ledger total onto
+    // the same row after the finish leg ran (or the absent note removal).
     let post_result = match mode {
-        VisibilityMode::PumpedShowAsync => {
-            post_visibility_traced(claim.hwnd, SW_HIDE, false, HIDE_TIMEOUT_MS, sink)
-        }
-        VisibilityMode::NonactivatingPos => {
-            post_visibility_pos_traced(claim.hwnd, true, false, HIDE_TIMEOUT_MS, sink)
-        }
+        VisibilityMode::PumpedShowAsync => post_visibility_traced(
+            claim.hwnd,
+            SW_HIDE,
+            false,
+            HIDE_TIMEOUT_MS,
+            sink.as_deref_mut(),
+        ),
+        VisibilityMode::NonactivatingPos => post_visibility_pos_traced(
+            claim.hwnd,
+            true,
+            false,
+            HIDE_TIMEOUT_MS,
+            sink.as_deref_mut(),
+        ),
     };
     match post_result {
         Ok(()) => {}
         Err(e) if e.to_string().starts_with("absent:") => {
+            // Exact lifetime end during the post/poll: retire the note
+            // (the durable mark dies with the row), as before.
             let _ = remove_product_note(store, owner, claim.hwnd, &mut ledger_ms);
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
             return Err(e);
         }
-        Err(e) => return Err(e),
+        Err(e) if e.to_string().starts_with("error: visibility post failed") => {
+            // Definitely rejected post: no work was queued, so unwind
+            // only the preparatory mark (the note stays, exactly as a
+            // failed hide kept its ledger claim before the mark
+            // existed). A failed unwind retains the durable mark and
+            // reports uncertain instead of a clean refusal.
+            let unwound =
+                update_hide_uncertain_note(store, owner, claim.hwnd, false, &mut ledger_ms);
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            return match unwound {
+                Ok(_) => Err(e),
+                Err(ue) => Err(err(format!(
+                    "uncertain: hide post rejected and marker unwind failed: {ue}"
+                ))),
+            };
+        }
+        Err(e) if e.to_string().starts_with("uncertain:") => {
+            // Accepted post lacking proof (poll timeout): the queued
+            // work may yet land, so the durable mark stays and the
+            // caller gets `Ok` with the marked claim - accepted, never
+            // synthetic success. The caller's own readback (the stored
+            // claim's mark) distinguishes this from a proven hide; a
+            // later exact-hidden observation confirms it.
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            return Ok(durable);
+        }
+        Err(e) => {
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            return Err(e);
+        }
     }
-    finish_hide_confirm(owner, claim, &held, pre.pid)?;
-    Ok(durable)
+    match classify_hide_finish(owner, claim, &held, pre.pid) {
+        HideFinish::Confirmed => {
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            // Proven exact hidden: clear only the returned in-memory
+            // claim. No standalone clear commit runs here (switch
+            // budget): the clear is staged lease-locally in the store
+            // and the durable bit conservatively stays `true` while
+            // hidden until the next natural commit through this store
+            // flushes it.
+            let mut confirmed = durable;
+            confirmed.hide_uncertain = false;
+            store.stage_hide_cleared(&confirmed);
+            Ok(confirmed)
+        }
+        HideFinish::LifetimeEnd => {
+            let _ = remove_product_note(store, owner, claim.hwnd, &mut ledger_ms);
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            Err(err("absent: hide target lifetime ended"))
+        }
+        HideFinish::Ambiguous => {
+            // Accepted post, ambiguous finish readback: return the
+            // marked claim so the in-session record is kept; the
+            // durable mark stays and the caller's own readback decides
+            // the receipt. No synthetic success.
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            Ok(durable)
+        }
+    }
 }
 
 /// Nonactivating hide for remembered-focus pure-view switches.
@@ -1853,26 +2335,6 @@ fn commit_windows(
             mouse_snap: existing.mouse_snap,
         })
         .map_err(store_err)
-}
-
-fn append_product_claim(
-    store: &LedgerStore,
-    owner: &ProcessIdentity,
-    claim: &WindowIdentity,
-) -> Result<()> {
-    let committed = store.committed().map_err(store_err)?;
-    let Some(existing) = committed else {
-        return Err(err("refuse: ledger missing under owner lease"));
-    };
-    if existing.owner != *owner {
-        return Err(err("refuse: ledger owner changed under lease"));
-    }
-    if existing.windows.iter().any(|w| w.hwnd == claim.hwnd) {
-        return Err(err("refuse: duplicate product hwnd"));
-    }
-    let mut windows = existing.windows;
-    windows.push(claim.clone());
-    commit_windows(store, owner, windows)
 }
 
 pub fn reveal_product_claim(
@@ -1933,7 +2395,7 @@ pub(crate) fn reveal_product_claim_to_with_mode_traced(
     claim: &WindowIdentity,
     minimized: bool,
     mode: VisibilityMode,
-    sink: Option<&mut VisibilityPostTrace>,
+    mut sink: Option<&mut VisibilityPostTrace>,
 ) -> std::result::Result<super::ProductTeardown, DynError> {
     use super::ProductTeardown;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
@@ -1944,31 +2406,61 @@ pub(crate) fn reveal_product_claim_to_with_mode_traced(
         RevealReady::Post(prep) => prep,
     };
     let post_result = match mode {
-        VisibilityMode::PumpedShowAsync => {
-            post_visibility_traced(claim.hwnd, prep.show_cmd, true, REVEAL_TIMEOUT_MS, sink)
-        }
+        VisibilityMode::PumpedShowAsync => post_visibility_traced(
+            claim.hwnd,
+            prep.show_cmd,
+            true,
+            REVEAL_TIMEOUT_MS,
+            sink.as_deref_mut(),
+        ),
         VisibilityMode::NonactivatingPos if prep.show_cmd == SW_SHOWMINNOACTIVE => {
-            post_visibility_traced(claim.hwnd, prep.show_cmd, true, REVEAL_TIMEOUT_MS, sink)
+            post_visibility_traced(
+                claim.hwnd,
+                prep.show_cmd,
+                true,
+                REVEAL_TIMEOUT_MS,
+                sink.as_deref_mut(),
+            )
         }
-        VisibilityMode::NonactivatingPos => {
-            post_visibility_pos_traced(claim.hwnd, false, true, REVEAL_TIMEOUT_MS, sink)
-        }
+        VisibilityMode::NonactivatingPos => post_visibility_pos_traced(
+            claim.hwnd,
+            false,
+            true,
+            REVEAL_TIMEOUT_MS,
+            sink.as_deref_mut(),
+        ),
     };
     match post_result {
         Ok(()) => {}
         Err(e) if e.to_string().starts_with("absent:") => {
-            remove_product_note(store, owner, claim.hwnd, &mut ledger_ms)?;
+            // Capture the removal verdict, stamp its ledger time onto the
+            // post row, then propagate: a failed removal must not skip
+            // the stamp (the ledger touch already ran).
+            let removed = remove_product_note(store, owner, claim.hwnd, &mut ledger_ms);
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            removed?;
             return Ok(ProductTeardown::Retired);
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            if let Some(rows) = sink {
+                rows.note_ledger(claim.hwnd, ledger_ms);
+            }
+            return Err(e);
+        }
     }
-    finish_reveal_guarded(
+    let finished = finish_reveal_guarded(
         store,
         owner,
         claim,
         Some((&prep.held, prep.pid)),
         &mut ledger_ms,
-    )
+    );
+    if let Some(rows) = sink {
+        rows.note_ledger(claim.hwnd, ledger_ms);
+    }
+    finished
 }
 
 /// Nonactivating reveal for remembered-focus pure-view switches.
@@ -2035,6 +2527,162 @@ pub(crate) fn remove_product_note(
     *ledger_ms =
         ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
     result
+}
+
+/// Rewrite one ledger row's uncertain-hide mark under the owner lease:
+/// the pre-post mark (`true`, before any native hide post can queue
+/// work) and the definitely-rejected-post unwind (`false`, error path
+/// only). Proven-hidden clearing never uses this: it clears only the
+/// returned in-memory claim, with no standalone clear commit, and the
+/// durable bit flushes on the next natural ledger write. Returns the
+/// row after the update plus whether it already carried `value` (no
+/// commit ran then), or `None` when the ledger or the row is absent.
+/// Times only the store commit into `ledger_ms`.
+fn update_hide_uncertain_note(
+    store: &LedgerStore,
+    owner: &ProcessIdentity,
+    hwnd: u64,
+    value: bool,
+    ledger_ms: &mut u64,
+) -> Result<Option<(WindowIdentity, bool)>> {
+    let committed = store.committed().map_err(store_err)?;
+    let Some(existing) = committed else {
+        return Ok(None);
+    };
+    if existing.owner != *owner {
+        return Err(err("refuse: ledger owner changed under lease"));
+    }
+    let Some(row) = existing.windows.iter().find(|w| w.hwnd == hwnd) else {
+        return Ok(None);
+    };
+    let already = row.hide_uncertain == value;
+    let mut updated = row.clone();
+    updated.hide_uncertain = value;
+    if already {
+        return Ok(Some((updated, true)));
+    }
+    let windows: Vec<WindowIdentity> = existing
+        .windows
+        .iter()
+        .map(|w| {
+            if w.hwnd == hwnd {
+                updated.clone()
+            } else {
+                w.clone()
+            }
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    let result = commit_windows(store, owner, windows);
+    *ledger_ms =
+        ledger_ms.saturating_add(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+    result?;
+    Ok(Some((updated, false)))
+}
+
+/// Observation of one claimed uncertain hide against fresh live state:
+/// verifies the full process identity plus the exact window-lifetime
+/// nonce, then classifies without any visibility post of its own.
+pub enum UncertainHideObservation {
+    /// Exact identity still visible: the queued hide has not landed
+    /// (or not observably). No mutation; the durable mark stays. Also
+    /// returned for an already-unmarked claim after exact lifetime
+    /// verification, regardless of visibility: live and unchanged, with
+    /// no staged-clear cancel or re-stage, so callers may poll such a
+    /// claim for lifetime-end retirement only.
+    Pending,
+    /// Exact identity proven hidden: the returned claim reads cleared
+    /// (`hide_uncertain: false`) in memory only. No ledger write runs:
+    /// the durable bit stays conservatively `true` while hidden until
+    /// the next natural ledger write flushes it (identical recovery
+    /// while hidden), so this adds no standalone clear commit to the
+    /// switch budget.
+    Confirmed(WindowIdentity),
+    /// Definite lifetime end (destroyed, sid/session mismatch, or
+    /// process/nonce mismatch: recycled): the ledger note is retired,
+    /// exactly like the reveal-preparation retirements. No window write.
+    Retired,
+}
+
+/// Non-mutating exact proof that a marked claim is still visible:
+/// product kind, marked claim, live full-process plus exact-nonce
+/// readback, and visible. Every other outcome (unmarked, absent,
+/// recycled, ambiguous read) is `false`. Callers (observation,
+/// startup sweeps) can rely on `true` without retiring anything: this
+/// predicate never touches the window or the ledger.
+#[must_use]
+pub fn marked_visible(owner: &ProcessIdentity, claim: &WindowIdentity) -> bool {
+    use crate::model::WindowClaimKind;
+    if claim.kind != WindowClaimKind::Product || !claim.hide_uncertain {
+        return false;
+    }
+    match query_recovery(claim.hwnd, owner) {
+        Ok(snap) => {
+            snap.process == claim.process
+                && snap.nonce.as_deref() == Some(claim.tag.as_str())
+                && snap.visible
+        }
+        Err(_) => false,
+    }
+}
+
+/// Observe one uncertain hide (`store`/`owner`/`claim` as in the hide
+/// primitives) without posting: exact-identity hidden confirms (see
+/// [`UncertainHideObservation::Confirmed`]), exact-identity visible
+/// stays pending, definite lifetime end retires the note, and every
+/// ambiguous readback returns `Err` with the mark retained and no
+/// mutation (the only ledger touch is the retire-note removal on
+/// definite lifetime end). An already-unmarked input whose exact
+/// lifetime verifies returns `Pending` unchanged regardless of
+/// visibility (retirement above still applies). Never re-reads the
+/// store to recover an in-session result: the returned claim is this
+/// observation's own.
+pub fn observe_uncertain_hide(
+    store: &LedgerStore,
+    owner: &ProcessIdentity,
+    claim: &WindowIdentity,
+) -> Result<UncertainHideObservation> {
+    use crate::model::WindowClaimKind;
+    if claim.kind != WindowClaimKind::Product {
+        return Err(err("refuse: not a product claim"));
+    }
+    let hwnd = claim.hwnd;
+    let mut ledger_ms = 0;
+    if !live_hwnd(hwnd) {
+        remove_product_note(store, owner, hwnd, &mut ledger_ms)?;
+        return Ok(UncertainHideObservation::Retired);
+    }
+    let snap = match query_recovery(hwnd, owner) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.starts_with("absent:") || msg.contains("sid/session mismatch") {
+                remove_product_note(store, owner, hwnd, &mut ledger_ms)?;
+                return Ok(UncertainHideObservation::Retired);
+            }
+            return Err(err(format!("uncertain: observe hide pre-read {msg}")));
+        }
+    };
+    if snap.process != claim.process || snap.nonce.as_deref() != Some(claim.tag.as_str()) {
+        remove_product_note(store, owner, hwnd, &mut ledger_ms)?;
+        return Ok(UncertainHideObservation::Retired);
+    }
+    if !claim.hide_uncertain {
+        // Already cleared in memory (e.g. a failed-recovery residue the
+        // caller keeps unmarked): exact lifetime is proven live, so
+        // classify as unchanged without cancelling or re-staging any
+        // staged clear - retirement above is the only outcome left.
+        return Ok(UncertainHideObservation::Pending);
+    }
+    if snap.visible {
+        // Visible again: any staged clear for this claim is re-armed.
+        store.cancel_hide_cleared(claim);
+        return Ok(UncertainHideObservation::Pending);
+    }
+    let mut confirmed = claim.clone();
+    confirmed.hide_uncertain = false;
+    store.stage_hide_cleared(&confirmed);
+    Ok(UncertainHideObservation::Confirmed(confirmed))
 }
 
 pub fn reveal_all_product(
@@ -2133,6 +2781,15 @@ pub(crate) mod fake {
         /// the marker install/read-back lane offline.
         static MARK_ONLY: RefCell<std::collections::HashSet<u64>> =
             RefCell::new(std::collections::HashSet::new());
+        /// Deferred posts that reported success without applying (`defer`
+        /// windows only): `(hwnd, hide)` for the actual queued operation a
+        /// test may land explicitly. Instant posts never queue here.
+        static QUEUED_POSTS: RefCell<HashMap<u64, bool>> = RefCell::new(HashMap::new());
+        /// Remaining visibility reads before a queued post lands on its
+        /// own, by HWND. Lets a poll observe a late landing after a
+        /// deterministic number of reads without a second thread (the
+        /// fake registry is thread-local).
+        static LAND_AFTER_READS: RefCell<HashMap<u64, u32>> = RefCell::new(HashMap::new());
     }
 
     pub(crate) fn any_registered() -> bool {
@@ -2159,6 +2816,8 @@ pub(crate) mod fake {
         POST_MODE_LOG.with(|log| log.borrow_mut().clear());
         SNAPSHOT_LOG.with(|log| log.borrow_mut().clear());
         OP_LOG.with(|log| log.borrow_mut().clear());
+        QUEUED_POSTS.with(|map| map.borrow_mut().clear());
+        LAND_AFTER_READS.with(|map| map.borrow_mut().clear());
     }
 
     pub(crate) fn active(hwnd: u64) -> bool {
@@ -2298,6 +2957,61 @@ pub(crate) mod fake {
         POST_MODE_LOG.with(|log| log.borrow().clone())
     }
 
+    /// Record a successful post on a `defer` window as the queued
+    /// operation still to land; a refused or instant post queues nothing.
+    pub(crate) fn queue_deferred_post(hwnd: u64, hide: bool) {
+        let deferred = with(hwnd, |w| w.defer && w.post_ok && w.alive).unwrap_or(false);
+        if deferred {
+            QUEUED_POSTS.with(|map| map.borrow_mut().insert(hwnd, hide));
+        }
+    }
+
+    /// Explicitly land the actual queued deferred post for `hwnd`:
+    /// applies its recorded direction to visibility and drops the queue
+    /// entry. `false` when nothing is queued (no post ran, the post was
+    /// instant or refused, or it already landed).
+    pub(crate) fn land_queued_post(hwnd: u64) -> bool {
+        let queued = QUEUED_POSTS.with(|map| map.borrow_mut().remove(&hwnd));
+        let Some(hide) = queued else {
+            return false;
+        };
+        with_mut(hwnd, |w| {
+            if !w.alive {
+                return false;
+            }
+            w.visible = !hide;
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Schedule the queued post to land when the `reads`-th next
+    /// visibility read (`batch_is_visible`) runs, so a poll in progress on
+    /// this thread observes the late landing deterministically.
+    pub(crate) fn schedule_queued_land_after_visibility_reads(hwnd: u64, reads: u32) {
+        assert!(reads > 0, "landing must be scheduled on a future read");
+        LAND_AFTER_READS.with(|map| map.borrow_mut().insert(hwnd, reads));
+    }
+
+    /// One visibility read against a scheduled landing: counts down and
+    /// lands the queued post when the countdown reaches this read.
+    pub(crate) fn on_visibility_read(hwnd: u64) {
+        let due = LAND_AFTER_READS.with(|map| {
+            let mut map = map.borrow_mut();
+            match map.get_mut(&hwnd) {
+                Some(remaining) => {
+                    *remaining = remaining.saturating_sub(1);
+                    *remaining == 0
+                }
+                None => false,
+            }
+        });
+        if due {
+            LAND_AFTER_READS.with(|map| map.borrow_mut().remove(&hwnd));
+            let _ = land_queued_post(hwnd);
+        }
+    }
+
     pub(crate) fn record_snapshot(hwnd: u64) {
         SNAPSHOT_LOG.with(|log| log.borrow_mut().push(hwnd));
         OP_LOG.with(|log| log.borrow_mut().push(('s', hwnd)));
@@ -2367,7 +3081,7 @@ mod mode_tests {
     use crate::storage::LedgerStore;
     use crate::tiling_sys::IntentStorage;
     use std::cell::{Cell, RefCell};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const TAG: &str = "abcdef0123456789";
 
@@ -2417,6 +3131,7 @@ mod mode_tests {
                 minimized,
                 maximized: false,
             },
+            hide_uncertain: false,
         }
     }
 
@@ -2722,6 +3437,10 @@ mod mode_tests {
                 posted: true,
                 call_mono_ms: 11,
                 ret_mono_ms: 13,
+                poll_wait_ms: 0,
+                poll_sleeps: 0,
+                poll_outcome: "not-run",
+                ledger_ms: 0,
             });
         }
         assert_eq!(sink.rows.len(), MAX_VISIBILITY_POSTS);
@@ -2730,6 +3449,830 @@ mod mode_tests {
         assert_eq!(rows.len(), MAX_VISIBILITY_POSTS);
         assert_eq!(total, MAX_VISIBILITY_POSTS + 3);
         assert_eq!(rows[0].hwnd, 9200);
+    }
+
+    /// Over-cap joins never overwrite an earlier same-HWND row: once the
+    /// accumulator is full, a later post for a retained HWND was not
+    /// retained itself, so its poll/ledger joins skip instead of
+    /// stamping the earlier row. Within the cap the joins still land on
+    /// the latest same-HWND row only.
+    #[test]
+    fn traced_joins_skip_when_current_post_past_cap() {
+        use super::{MAX_VISIBILITY_POSTS, PollNote, VisibilityPostDiag};
+        let row = |hwnd: u64| VisibilityPostDiag {
+            hwnd,
+            hide: true,
+            api: super::VIEW_POST_API_POS,
+            flags: Some(super::NA_POS_HIDE_FLAGS),
+            cmd: None,
+            posted: true,
+            call_mono_ms: 11,
+            ret_mono_ms: 13,
+            poll_wait_ms: 0,
+            poll_sleeps: 0,
+            poll_outcome: "not-run",
+            ledger_ms: 0,
+        };
+        let mut sink = super::VisibilityPostTrace::default();
+        for _ in 0..(MAX_VISIBILITY_POSTS + 2) {
+            sink.push(row(4242));
+        }
+        sink.note_poll(
+            4242,
+            &PollNote {
+                wait_ms: 9,
+                sleeps: 2,
+                outcome: "timeout",
+            },
+        );
+        sink.note_ledger(4242, 7);
+        assert_eq!(sink.rows.len(), MAX_VISIBILITY_POSTS);
+        assert_eq!(sink.total, MAX_VISIBILITY_POSTS + 2);
+        for kept in &sink.rows {
+            assert_eq!(
+                kept.poll_outcome, "not-run",
+                "past-cap join overwrote: {kept:?}"
+            );
+            assert_eq!(kept.poll_sleeps, 0);
+            assert_eq!(kept.poll_wait_ms, 0);
+            assert_eq!(kept.ledger_ms, 0);
+        }
+        // Within cap: joins land on the latest same-HWND row only.
+        let mut sink = super::VisibilityPostTrace::default();
+        sink.push(row(4242));
+        sink.push(row(4242));
+        sink.note_poll(
+            4242,
+            &PollNote {
+                wait_ms: 9,
+                sleeps: 2,
+                outcome: "timeout",
+            },
+        );
+        sink.note_ledger(4242, 7);
+        assert_eq!(sink.rows[0].poll_outcome, "not-run");
+        assert_eq!(sink.rows[0].ledger_ms, 0);
+        assert_eq!(sink.rows[1].poll_outcome, "timeout");
+        assert_eq!(sink.rows[1].poll_wait_ms, 9);
+        assert_eq!(sink.rows[1].poll_sleeps, 2);
+        assert_eq!(sink.rows[1].ledger_ms, 7);
+    }
+
+    /// The traced post joins its poll wait onto the same row: an instantly
+    /// landing fake post observes with zero sleeps, a deferred fake post
+    /// times out after at least one 25 ms sleep, and a destroyed fake
+    /// reports the absent exit. Durations ride the poll's own start
+    /// instant (timeout exit guarantees `wait_ms >= budget`); the verdicts
+    /// themselves are unchanged.
+    #[test]
+    fn traced_post_joins_poll_wait_outcomes() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        // Instant landing: the post flips visibility, first read observes.
+        register_window(9301, true, false, Some(TAG.to_owned()));
+        let mut sink = super::VisibilityPostTrace::default();
+        super::post_visibility_traced(9301, SW_HIDE, false, 100, Some(&mut sink))
+            .expect("instant hide observes");
+        assert_eq!(sink.rows.len(), 1);
+        assert_eq!(sink.rows[0].poll_outcome, "observed");
+        assert_eq!(sink.rows[0].poll_sleeps, 0);
+        fake::unregister_all();
+        // Deferred landing: the post succeeds but never flips, so the poll
+        // sleeps at least once and times out at the budget.
+        fake::register(
+            9302,
+            FakeWindow {
+                pid: 4242,
+                process: target_process(),
+                nonce: Some(TAG.to_owned()),
+                member_tag: Some("member-tag-1".to_owned()),
+                visible: true,
+                iconic: false,
+                maximized: false,
+                alive: true,
+                post_ok: true,
+                defer: true,
+            },
+        );
+        let mut sink = super::VisibilityPostTrace::default();
+        let result = super::post_visibility_traced(9302, SW_HIDE, false, 40, Some(&mut sink));
+        assert!(result.is_err(), "deferred hide must time out");
+        assert_eq!(sink.rows.len(), 1);
+        assert_eq!(sink.rows[0].poll_outcome, "timeout");
+        assert!(sink.rows[0].poll_sleeps >= 1, "slept at least once");
+        assert!(sink.rows[0].poll_wait_ms >= 40, "wait covers the budget");
+        fake::unregister_all();
+        // Destroyed window: the post itself refuses (no poll follows, the
+        // row stays `not-run`); the poll alone reports the absent exit on
+        // its first readback.
+        fake::register(
+            9303,
+            FakeWindow {
+                pid: 4242,
+                process: target_process(),
+                nonce: Some(TAG.to_owned()),
+                member_tag: Some("member-tag-1".to_owned()),
+                visible: true,
+                iconic: false,
+                maximized: false,
+                alive: false,
+                post_ok: true,
+                defer: false,
+            },
+        );
+        let mut sink = super::VisibilityPostTrace::default();
+        let result = super::post_visibility_traced(9303, SW_HIDE, false, 100, Some(&mut sink));
+        assert!(result.is_err(), "destroyed window cannot post");
+        assert_eq!(sink.rows.len(), 1);
+        assert_eq!(sink.rows[0].poll_outcome, "not-run");
+        let mut note = super::PollNote::default();
+        let result = super::poll_visibility_traced(9303, false, 100, false, Some(&mut note));
+        assert!(result.is_err(), "destroyed window cannot observe");
+        assert_eq!(note.outcome, "absent");
+        assert_eq!(note.sleeps, 0);
+        fake::unregister_all();
+    }
+
+    /// The traced rehire joins its poll onto the sink row: the pre-post
+    /// mark commit rides the row's `ledger_ms`, the returned claim reads
+    /// confirmed-unmarked in memory, and the durable bit stays
+    /// conservatively marked (no standalone clear commit on proven
+    /// hidden).
+    #[test]
+    fn traced_rehide_joins_poll_onto_sink() {
+        let owner = owner();
+        let claim = hide_claim(9304, false);
+        let dir = open_store("trace-rehide", &owner, vec![claim.clone()]);
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_window(9304, true, false, Some(TAG.to_owned()));
+        let mut sink = super::VisibilityPostTrace::default();
+        let outcome = super::rehide_known_claim_traced(&store, &owner, &claim, Some(&mut sink))
+            .expect("rehide corrected");
+        let super::RehideOutcome::Confirmed(confirmed) = outcome else {
+            panic!("instant rehide must confirm");
+        };
+        assert!(!confirmed.hide_uncertain, "returned claim clears in memory");
+        assert_eq!(confirmed.hwnd, 9304);
+        assert_eq!(confirmed.tag, claim.tag);
+        assert_eq!(sink.rows.len(), 1);
+        assert_eq!(sink.rows[0].hwnd, 9304);
+        assert!(sink.rows[0].hide && sink.rows[0].posted);
+        assert_eq!(sink.rows[0].poll_outcome, "observed");
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9304),
+            serde_json::json!(true),
+            "durable bit stays conservatively marked until the next natural write"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Raw `hide_uncertain` JSON value for one HWND in the durable ledger
+    /// file: asserted as JSON (never a struct field) so this test band
+    /// keeps compiling before the field exists and pins the on-disk
+    /// literal the implementation must write.
+    fn raw_hide_uncertain(dir: &Path, hwnd: u64) -> serde_json::Value {
+        let raw = std::fs::read_to_string(dir.join(crate::storage::LEDGER_FILE_NAME))
+            .expect("durable ledger file");
+        let ledger: serde_json::Value = serde_json::from_str(&raw).expect("durable ledger JSON");
+        let windows = ledger["windows"].as_array().expect("ledger windows array");
+        let window = windows
+            .iter()
+            .find(|w| w["hwnd"] == hwnd)
+            .expect("ledger row for the hidden HWND");
+        window["hide_uncertain"].clone()
+    }
+
+    fn register_deferred_window(hwnd: u64) {
+        fake::register(
+            hwnd,
+            FakeWindow {
+                pid: 4242,
+                process: target_process(),
+                nonce: Some(TAG.to_owned()),
+                member_tag: Some("member-tag-1".to_owned()),
+                visible: true,
+                iconic: false,
+                maximized: false,
+                alive: true,
+                post_ok: true,
+                defer: true,
+            },
+        );
+    }
+
+    /// A-B (intent-first durable mark): the claim is committed with
+    /// `hide_uncertain` already true BEFORE the async post runs, so a
+    /// crash during the poll cannot lose the possibly-landed hide; the
+    /// deferred post then times out on a short budget and the ledger row
+    /// is still marked. The test lands the actual queued post explicitly
+    /// and the shared finish confirms it. Drives the real
+    /// prepare/commit/post/poll/finish primitives the wrapper composes.
+    #[test]
+    fn hide_uncertain_persisted_before_post_and_kept_on_timeout() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let owner = owner();
+        let dir = open_store("hide-uncertain-before", &owner, Vec::new());
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_deferred_window(9401);
+        let claim = hide_claim(9401, false);
+        let (pre, held) = super::pre_hide_checks(&owner, &claim, &dir).expect("hide pre-read");
+        let durable = super::durable_hide_claim(&claim, &pre);
+        let mut ledger_ms = 0;
+        assert!(matches!(
+            super::commit_hide_claim(&store, &owner, &durable, &mut ledger_ms)
+                .expect("commit before post"),
+            super::HideCommit::Committed(_)
+        ));
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9401),
+            serde_json::json!(true),
+            "hide_uncertain must be durable before the async post"
+        );
+        assert!(
+            fake::post_modes().is_empty(),
+            "no visibility post may run before the marked commit"
+        );
+        let mut sink = super::VisibilityPostTrace::default();
+        let result = super::post_visibility_traced(9401, SW_HIDE, false, 40, Some(&mut sink));
+        let err = result.expect_err("deferred hide must time out");
+        assert!(
+            err.to_string().starts_with("uncertain:"),
+            "timeout stays uncertain: {err}"
+        );
+        assert_eq!(sink.rows.len(), 1);
+        assert!(sink.rows[0].posted && sink.rows[0].hide);
+        assert_eq!(sink.rows[0].poll_outcome, "timeout");
+        // B: still marked on timeout - the queued post may yet land.
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9401),
+            serde_json::json!(true),
+            "hide_uncertain must survive the poll timeout"
+        );
+        // Land the actual queued deferred operation, then confirm through
+        // the shared finish readback.
+        assert!(
+            fake::land_queued_post(9401),
+            "the deferred post must be queued to land"
+        );
+        assert!(!fake::with(9401, |w| w.visible).expect("fake window"));
+        assert!(matches!(
+            super::classify_hide_finish(&owner, &claim, &held, pre.pid),
+            super::HideFinish::Confirmed
+        ));
+        assert_eq!(fake::post_modes(), vec![(9401, true, true)]);
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D (clear on confirmed hidden): the wrapper hide with a deferred
+    /// post scheduled to land during its poll confirms hidden. Per the
+    /// no-standalone-clear-commit rule the returned claim clears in
+    /// memory only: it reads `hide_uncertain: false` while the durable
+    /// row stays conservatively `true` until the next natural ledger
+    /// write flushes it (identical recovery while hidden).
+    #[test]
+    fn hide_confirmed_clears_hide_uncertain_in_returned_claim_only() {
+        let owner = owner();
+        let dir = open_store("hide-uncertain-confirmed", &owner, Vec::new());
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_deferred_window(9402);
+        fake::schedule_queued_land_after_visibility_reads(9402, 2);
+        let claim = hide_claim(9402, false);
+        let mut sink = super::VisibilityPostTrace::default();
+        let durable = super::hide_managed_claim_with_mode_traced(
+            &store,
+            &owner,
+            &claim,
+            &dir,
+            VisibilityMode::PumpedShowAsync,
+            Some(&mut sink),
+        )
+        .expect("deferred hide landing inside the poll confirms");
+        assert_eq!(sink.rows.len(), 1);
+        assert!(sink.rows[0].posted && sink.rows[0].hide);
+        assert_eq!(sink.rows[0].poll_outcome, "observed");
+        assert!(!fake::with(9402, |w| w.visible).expect("fake window"));
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9402),
+            serde_json::json!(true),
+            "no standalone clear commit: the durable bit stays \
+             conservatively marked until the next natural ledger write"
+        );
+        assert_eq!(
+            serde_json::to_value(&durable).expect("returned claim JSON")["hide_uncertain"],
+            serde_json::json!(false),
+            "the returned durable claim must read cleared in memory"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B (accepted post lacking proof): the wrapper hide over a deferred
+    /// post that never lands inside the poll returns `Ok` with the marked
+    /// claim - accepted, never synthetic success - and the durable row
+    /// stays marked. Landing the queued post afterwards lets
+    /// `observe_uncertain_hide` confirm it in memory.
+    #[test]
+    fn hide_uncertain_timeout_returns_ok_marked_claim() {
+        let owner = owner();
+        let dir = open_store("hide-uncertain-timeout", &owner, Vec::new());
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_deferred_window(9406);
+        let claim = hide_claim(9406, false);
+        let mut sink = super::VisibilityPostTrace::default();
+        let durable = super::hide_managed_claim_with_mode_traced(
+            &store,
+            &owner,
+            &claim,
+            &dir,
+            VisibilityMode::PumpedShowAsync,
+            Some(&mut sink),
+        )
+        .expect("accepted post lacking proof returns Ok, not Err");
+        assert!(
+            durable.hide_uncertain,
+            "timeout returns the marked claim: accepted, not proven"
+        );
+        assert_eq!(durable.hwnd, 9406);
+        assert_eq!(durable.tag, claim.tag);
+        assert_eq!(sink.rows.len(), 1);
+        assert!(sink.rows[0].posted && sink.rows[0].hide);
+        assert_eq!(sink.rows[0].poll_outcome, "timeout");
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9406),
+            serde_json::json!(true),
+            "durable mark retained while the hide is unproven"
+        );
+        assert!(fake::with(9406, |w| w.visible).expect("fake window"));
+        assert!(fake::land_queued_post(9406), "queued post lands");
+        let observed =
+            super::observe_uncertain_hide(&store, &owner, &durable).expect("observe after landing");
+        let super::UncertainHideObservation::Confirmed(confirmed) = observed else {
+            panic!("landed hide must observe confirmed");
+        };
+        assert!(!confirmed.hide_uncertain);
+        assert_eq!(confirmed.tag, claim.tag);
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B1 regression: a confirmed reused claim (externally revealed,
+    /// exact nonce/process, ledger row already present) re-hides
+    /// through the real product hide wrapper in either post mode with
+    /// a fresh post, exactly one ledger row, the original show
+    /// preimage retained (not the fresh iconic/maximized read), and no
+    /// extra synced clear on proven hidden.
+    #[test]
+    fn reused_claim_hide_confirmed_posts_both_modes_no_duplicate() {
+        for (label, mode, pumped, hwnd) in [
+            ("reused-pumped", VisibilityMode::PumpedShowAsync, true, 9501),
+            ("reused-na", VisibilityMode::NonactivatingPos, false, 9502),
+        ] {
+            let owner = owner();
+            let mut original = hide_claim(hwnd, false);
+            original.show = WindowShowState {
+                minimized: false,
+                maximized: true,
+            };
+            let mut durable_row = original.clone();
+            durable_row.hide_uncertain = true;
+            let dir = open_store(label, &owner, vec![durable_row]);
+            let store = LedgerStore::open(&dir).expect("ledger reopen");
+            // The first hide proved hidden: the durable file still
+            // reads marked, while the same-lease stage reads confirmed.
+            store.stage_hide_cleared(&original);
+            // Externally revealed again; the fresh read (iconic, not
+            // maximized) differs from the original preimage on purpose.
+            register_window(hwnd, true, true, Some(TAG.to_owned()));
+            let mut sink = super::VisibilityPostTrace::default();
+            let returned = super::hide_managed_claim_with_mode_traced(
+                &store,
+                &owner,
+                &original,
+                &dir,
+                mode,
+                Some(&mut sink),
+            )
+            .expect("confirmed reused claim re-hides");
+            assert!(
+                !returned.hide_uncertain,
+                "proven hidden returns the claim cleared in memory"
+            );
+            assert_eq!(
+                returned.show, original.show,
+                "original show preimage retained for the reused claim"
+            );
+            assert_eq!(returned.process, original.process);
+            assert_eq!(returned.tag, original.tag);
+            assert_eq!(
+                fake::post_modes(),
+                vec![(hwnd, true, pumped)],
+                "fresh post runs in the selected mode"
+            );
+            assert_eq!(sink.rows.len(), 1);
+            assert!(sink.rows[0].posted && sink.rows[0].hide);
+            let committed = store.committed().expect("committed").expect("ledger");
+            let rows: Vec<_> = committed
+                .windows
+                .iter()
+                .filter(|w| w.hwnd == hwnd)
+                .collect();
+            assert_eq!(rows.len(), 1, "exactly one claim row preserved");
+            assert_eq!(rows[0].process, original.process);
+            assert_eq!(rows[0].tag, original.tag);
+            assert_eq!(rows[0].show, original.show);
+            assert!(
+                !rows[0].hide_uncertain,
+                "same lease reads the staged clear after proven hidden"
+            );
+            assert_eq!(
+                raw_hide_uncertain(&dir, hwnd),
+                serde_json::json!(true),
+                "no extra synced successful clear: durable bit stays marked"
+            );
+            assert_eq!(
+                fake::with(hwnd, |w| w.nonce.clone()),
+                Some(Some(TAG.to_owned())),
+                "nonce untouched: no re-admission"
+            );
+            fake::unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// B1 pending branch: the effective ledger row is still marked, so
+    /// the product wrapper returns that row without a duplicate post,
+    /// a duplicate row, or any nonce change, even when the caller
+    /// hands it the confirmed in-memory claim.
+    #[test]
+    fn reused_claim_hide_pending_row_returns_without_post() {
+        let owner = owner();
+        let mut original = hide_claim(9503, false);
+        original.show = WindowShowState {
+            minimized: false,
+            maximized: true,
+        };
+        let mut pending_row = original.clone();
+        pending_row.hide_uncertain = true;
+        let dir = open_store("reused-pending", &owner, vec![pending_row.clone()]);
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_window(9503, true, true, Some(TAG.to_owned()));
+        let mut sink = super::VisibilityPostTrace::default();
+        let returned = super::hide_managed_claim_with_mode_traced(
+            &store,
+            &owner,
+            &original,
+            &dir,
+            VisibilityMode::PumpedShowAsync,
+            Some(&mut sink),
+        )
+        .expect("pending exact row returns the marked claim");
+        assert_eq!(
+            returned, pending_row,
+            "effective pending row returned as-is"
+        );
+        assert!(
+            fake::post_modes().is_empty(),
+            "no duplicate post while the original hide is outstanding"
+        );
+        assert!(
+            sink.rows.is_empty() && sink.total == 0,
+            "no post means no traced row"
+        );
+        let committed = store.committed().expect("committed").expect("ledger");
+        assert_eq!(committed.windows, vec![pending_row]);
+        assert_eq!(raw_hide_uncertain(&dir, 9503), serde_json::json!(true));
+        assert_eq!(
+            fake::with(9503, |w| w.nonce.clone()),
+            Some(Some(TAG.to_owned()))
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B1 collision branch: a same-HWND ledger row that is not the
+    /// exact `(hwnd, process, tag, Product)` claim refuses the re-hide
+    /// with no post, no row change, and the live nonce preserved.
+    #[test]
+    fn reused_claim_hide_collision_refuses_preserving_nonce() {
+        let owner = owner();
+        let mut colliding = hide_claim(9504, false);
+        colliding.tag = "0123456789abcdef".to_owned();
+        let dir = open_store("reused-collision", &owner, vec![colliding.clone()]);
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_window(9504, true, false, Some(TAG.to_owned()));
+        let claim = hide_claim(9504, false);
+        let result = super::hide_managed_claim_with_mode_traced(
+            &store,
+            &owner,
+            &claim,
+            &dir,
+            VisibilityMode::PumpedShowAsync,
+            None,
+        );
+        let err = result.expect_err("colliding ledger row must refuse");
+        assert!(
+            err.to_string().starts_with("refuse:"),
+            "collision is a refusal, not absent/uncertain: {err}"
+        );
+        assert!(
+            fake::post_modes().is_empty(),
+            "no post may run against a colliding row"
+        );
+        let committed = store.committed().expect("committed").expect("ledger");
+        assert_eq!(committed.windows, vec![colliding]);
+        assert_eq!(
+            fake::with(9504, |w| w.nonce.clone()),
+            Some(Some(TAG.to_owned())),
+            "collision must preserve the live nonce"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Observe-only classification: exact visible stays pending with no
+    /// mutation, exact hidden confirms in memory (staged lease-locally,
+    /// disk still marked), and nonce loss (recycled lifetime end)
+    /// retires the note.
+    #[test]
+    fn hide_uncertain_observe_pending_confirmed_retired() {
+        let owner = owner();
+        let mut marked = hide_claim(9405, false);
+        marked.hide_uncertain = true;
+        let dir = open_store("observe-uncertain", &owner, vec![marked.clone()]);
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_deferred_window(9405);
+        let pending =
+            super::observe_uncertain_hide(&store, &owner, &marked).expect("observe visible");
+        assert!(
+            matches!(pending, super::UncertainHideObservation::Pending),
+            "exact visible stays pending"
+        );
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9405),
+            serde_json::json!(true),
+            "pending mutates nothing durable"
+        );
+        fake::with_mut(9405, |w| w.visible = false).expect("fake window");
+        let observed =
+            super::observe_uncertain_hide(&store, &owner, &marked).expect("observe hidden");
+        let super::UncertainHideObservation::Confirmed(confirmed) = observed else {
+            panic!("exact hidden must confirm");
+        };
+        assert!(!confirmed.hide_uncertain, "returned claim cleared");
+        assert_eq!(confirmed.hwnd, 9405);
+        assert_eq!(confirmed.tag, marked.tag);
+        assert_eq!(confirmed.process, marked.process);
+        assert_eq!(
+            raw_hide_uncertain(&dir, 9405),
+            serde_json::json!(true),
+            "confirmed runs no clear commit: disk stays conservatively marked"
+        );
+        assert!(
+            !store
+                .committed()
+                .expect("committed")
+                .expect("ledger")
+                .windows[0]
+                .hide_uncertain,
+            "same lease reads the staged clear as cleared"
+        );
+        // Definite lifetime end: nonce gone (recycled HWND).
+        fake::with_mut(9405, |w| {
+            w.visible = true;
+            w.nonce = None;
+        })
+        .expect("fake window");
+        let retired =
+            super::observe_uncertain_hide(&store, &owner, &marked).expect("observe recycled");
+        assert!(
+            matches!(retired, super::UncertainHideObservation::Retired),
+            "lifetime end retires"
+        );
+        assert!(
+            store
+                .committed()
+                .expect("committed")
+                .expect("ledger")
+                .windows
+                .is_empty(),
+            "retired note removed from the ledger"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unmarked input (a failed-recovery residue kept cleared in
+    /// memory): exact live lifetime classifies `Pending` unchanged in
+    /// either visibility, with no staged-clear cancel or re-stage, and
+    /// definite lifetime end still retires the note.
+    #[test]
+    fn hide_uncertain_observe_unmarked_live_pending_then_retired() {
+        let owner = owner();
+        let mut durable = hide_claim(9415, false);
+        durable.hide_uncertain = true;
+        let dir = open_store("observe-unmarked", &owner, vec![durable]);
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_window(9415, true, false, Some(TAG.to_owned()));
+        let mut unmarked = hide_claim(9415, false);
+        unmarked.hide_uncertain = false;
+        store.stage_hide_cleared(&unmarked);
+        let pending = super::observe_uncertain_hide(&store, &owner, &unmarked)
+            .expect("observe unmarked visible");
+        assert!(
+            matches!(pending, super::UncertainHideObservation::Pending),
+            "unmarked exact-visible stays pending"
+        );
+        assert!(
+            !store
+                .committed()
+                .expect("committed")
+                .expect("ledger")
+                .windows[0]
+                .hide_uncertain,
+            "visible unmarked input never cancels the staged clear"
+        );
+        store.cancel_hide_cleared(&unmarked);
+        fake::with_mut(9415, |w| w.visible = false).expect("fake window");
+        let pending = super::observe_uncertain_hide(&store, &owner, &unmarked)
+            .expect("observe unmarked hidden");
+        assert!(
+            matches!(pending, super::UncertainHideObservation::Pending),
+            "unmarked exact-hidden is unchanged, never re-confirmed"
+        );
+        assert!(
+            store
+                .committed()
+                .expect("committed")
+                .expect("ledger")
+                .windows[0]
+                .hide_uncertain,
+            "hidden unmarked input never re-stages a clear"
+        );
+        fake::with_mut(9415, |w| w.alive = false).expect("fake window");
+        let retired = super::observe_uncertain_hide(&store, &owner, &unmarked)
+            .expect("observe unmarked destroyed");
+        assert!(
+            matches!(retired, super::UncertainHideObservation::Retired),
+            "lifetime end still retires an unmarked claim"
+        );
+        assert!(
+            store
+                .committed()
+                .expect("committed")
+                .expect("ledger")
+                .windows
+                .is_empty(),
+            "retired note removed from the ledger"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E (teardown hold): revealing a marked claim whose window is
+    /// exact-verified still visible persists - typed `Uncertain`, nonce
+    /// and ledger note kept, because the queued hide may yet land -
+    /// while the same visible proof on an unmarked claim retires as
+    /// already-visible exactly as before.
+    #[test]
+    fn hide_uncertain_marked_visible_teardown_persists_unmarked_retires() {
+        let owner = owner();
+        let mut marked = hide_claim(9410, false);
+        marked.hide_uncertain = true;
+        let unmarked = hide_claim(9411, false);
+        let dir = open_store(
+            "hide-uncertain-teardown",
+            &owner,
+            vec![marked.clone(), unmarked.clone()],
+        );
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_window(9410, true, false, Some(TAG.to_owned()));
+        register_window(9411, true, false, Some(TAG.to_owned()));
+        let outcome = super::reveal_product_claim_to(&store, &owner, &marked, false)
+            .expect("marked visible reveal resolves typed");
+        assert!(matches!(outcome, super::super::ProductTeardown::Uncertain));
+        assert_eq!(
+            fake::with(9410, |w| w.nonce.clone()).expect("fake window"),
+            Some(TAG.to_owned()),
+            "marked visible keeps the window nonce"
+        );
+        let committed = store.committed().expect("committed").expect("ledger");
+        assert!(
+            committed.windows.iter().any(|w| w.hwnd == 9410),
+            "marked visible keeps the ledger note"
+        );
+        let outcome = super::reveal_product_claim_to(&store, &owner, &unmarked, false)
+            .expect("unmarked visible reveal");
+        assert!(matches!(
+            outcome,
+            super::super::ProductTeardown::AlreadyVisible
+        ));
+        assert_eq!(
+            fake::with(9411, |w| w.nonce.clone()).expect("fake window"),
+            None,
+            "unmarked visible retires the nonce as before"
+        );
+        let committed = store.committed().expect("committed").expect("ledger");
+        assert!(
+            !committed.windows.iter().any(|w| w.hwnd == 9411),
+            "unmarked visible retires the ledger note as before"
+        );
+        assert!(
+            committed.windows.iter().any(|w| w.hwnd == 9410),
+            "marked note still persisted"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `marked_visible` proof: true only for the exact marked,
+    /// exact-identity, still-visible claim, and it mutates nothing
+    /// (nonce and ledger note survive every probe).
+    #[test]
+    fn hide_uncertain_marked_visible_is_exact_and_nonmutating() {
+        let owner = owner();
+        let mut marked = hide_claim(9412, false);
+        marked.hide_uncertain = true;
+        let dir = open_store("marked-visible", &owner, vec![marked.clone()]);
+        let store = LedgerStore::open(&dir).expect("ledger reopen");
+        register_window(9412, true, false, Some(TAG.to_owned()));
+        assert!(
+            super::marked_visible(&owner, &marked),
+            "exact marked visible proves"
+        );
+        let mut unmarked = marked.clone();
+        unmarked.hide_uncertain = false;
+        assert!(
+            !super::marked_visible(&owner, &unmarked),
+            "unmarked visible does not prove"
+        );
+        fake::with_mut(9412, |w| w.visible = false).expect("fake window");
+        assert!(
+            !super::marked_visible(&owner, &marked),
+            "marked hidden does not prove"
+        );
+        fake::with_mut(9412, |w| w.visible = true).expect("fake window");
+        let mut wrong_process = marked.clone();
+        wrong_process.process.pid = 9999;
+        assert!(
+            !super::marked_visible(&owner, &wrong_process),
+            "process mismatch does not prove"
+        );
+        fake::with_mut(9412, |w| w.nonce = None).expect("fake window");
+        assert!(
+            !super::marked_visible(&owner, &marked),
+            "nonce mismatch does not prove"
+        );
+        assert_eq!(
+            fake::with(9412, |w| w.nonce.clone()).expect("fake window"),
+            None,
+            "only the test flip changed the nonce: predicate removed nothing"
+        );
+        let committed = store.committed().expect("committed").expect("ledger");
+        assert_eq!(committed.windows.len(), 1, "predicate retired no note");
+        assert!(
+            committed.windows[0].hide_uncertain,
+            "durable mark untouched"
+        );
+        fake::unregister_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finish classification after an accepted post: exact hidden with
+    /// the fence held confirms, nonce loss (recycled) and destruction
+    /// are lifetime ends, and still-visible is ambiguous - the branch
+    /// that keeps the marked accepted claim instead of losing the
+    /// in-session record on a readback error.
+    #[test]
+    fn hide_uncertain_finish_classification_branches() {
+        let owner = owner();
+        let claim = hide_claim(9413, false);
+        register_window(9413, false, false, Some(TAG.to_owned()));
+        let held = super::hold_target_verified(4242, &target_process()).expect("fake target holds");
+        assert!(matches!(
+            super::classify_hide_finish(&owner, &claim, &held, 4242),
+            super::HideFinish::Confirmed
+        ));
+        fake::with_mut(9413, |w| w.visible = true).expect("fake window");
+        assert!(matches!(
+            super::classify_hide_finish(&owner, &claim, &held, 4242),
+            super::HideFinish::Ambiguous
+        ));
+        fake::with_mut(9413, |w| {
+            w.visible = false;
+            w.nonce = None;
+        })
+        .expect("fake window");
+        assert!(matches!(
+            super::classify_hide_finish(&owner, &claim, &held, 4242),
+            super::HideFinish::LifetimeEnd
+        ));
+        fake::with_mut(9413, |w| w.alive = false).expect("fake window");
+        assert!(matches!(
+            super::classify_hide_finish(&owner, &claim, &held, 4242),
+            super::HideFinish::LifetimeEnd
+        ));
+        fake::unregister_all();
     }
 
     // ---- one packed lifetime-bound intent slot (D1/D2) ----

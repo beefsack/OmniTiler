@@ -417,6 +417,189 @@ pub mod ffi_ext {
     }
 }
 
+/// Per-HWND `WM_GETMINMAXINFO` receipt witness for fixture windows.
+///
+/// Subclasses one fixture-owned HWND and counts every delivery of the
+/// message. Windows itself sends this message for its own
+/// resize/maximize handling, so the raw `total` proves nothing about
+/// who asked. Any `ISMEX_SEND` bit from `InSendMessageEx` (including
+/// mixed/nested flags) marks a cross-thread candidate - the only shape
+/// a foreign query (for example the daemon's bounded
+/// `SendMessageTimeoutW` hint query) can take - so it bumps
+/// `external_send` and stamps `last_external_send_mono_ms`
+/// (`GetTickCount64` at receive, before chaining). The witness never
+/// reclassifies deliveries beyond that bit: possible false positives
+/// are left to the README's positive/quiet controls, where ambiguity
+/// rejects the claim instead of the witness guessing, and a missed
+/// genuine send is worse than a spurious candidate. It never claims a
+/// sender thread or process id. Counters live in thread-local storage
+/// because winit subclassing, delivery and snapshot sampling all run
+/// on the fixture UI thread; the borrow is never held across the
+/// chained `DefSubclassProc` call. `WM_NCDESTROY` owns teardown: it
+/// removes the subclass and the entry, so no caller-held raw handle
+/// can ever touch a reused HWND. Recording uses `get_mut`, so a
+/// delivery after removal never resurrects an absent entry.
+pub mod minmax_witness {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SUBCLASSPROC, SetWindowSubclass,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ISMEX_SEND, InSendMessageEx, WM_GETMINMAXINFO, WM_NCDESTROY,
+    };
+
+    /// Delivery counters for one HWND. A `Some` value is itself the
+    /// install witness (installed and not yet torn down); there is no
+    /// separate installed flag. `0` tick means no external candidate
+    /// delivery yet. One last tick only, deliberately no ring: a
+    /// sequence of external deliveries overwrites it and stays
+    /// inconclusive beyond the most recent one.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Counts {
+        pub total: u64,
+        pub external_send: u64,
+        pub last_external_send_mono_ms: u64,
+    }
+
+    thread_local! {
+        static REGISTRY: RefCell<HashMap<isize, Counts>> = RefCell::new(HashMap::new());
+    }
+
+    const SUBCLASS_ID: usize = 0x5449_4C45;
+
+    fn proc_ptr() -> SUBCLASSPROC {
+        Some(subclass_proc)
+    }
+
+    fn hwnd_of(window: &winit::window::Window) -> Option<isize> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => {
+                let raw = handle.hwnd.get();
+                (raw > 0).then_some(raw)
+            }
+            _ => None,
+        }
+    }
+
+    /// Install on a fixture-owned window; `true` only on success.
+    /// Removal is owned by `WM_NCDESTROY` in the proc, so no raw handle
+    /// escapes to callers. Failure stays honestly absent (`None`).
+    pub fn install(window: &winit::window::Window) -> bool {
+        let Some(raw) = hwnd_of(window) else {
+            return false;
+        };
+        // SAFETY: live fixture window on this UI thread; plain fn proc,
+        // no refdata (thread-local registry owns the counters).
+        let ok = unsafe { SetWindowSubclass(raw as HWND, proc_ptr(), SUBCLASS_ID, 0) };
+        if ok == 0 {
+            return false;
+        }
+        REGISTRY.with(|r| {
+            r.borrow_mut().insert(raw, Counts::default());
+        });
+        true
+    }
+
+    /// Sample one owned window's counters, `None` when not installed.
+    pub fn counts(window: &winit::window::Window) -> Option<Counts> {
+        let raw = hwnd_of(window)?;
+        REGISTRY.with(|r| r.borrow().get(&raw).copied())
+    }
+
+    /// One delivery: total always; candidate on any `ISMEX_SEND` bit
+    /// (mixed flags included, per the conservative-candidate rule).
+    /// `mono_ms` is the receive tick, supplied by the live proc/tests.
+    /// `get_mut`, never `or_default`: an absent entry (never installed
+    /// or already destroyed) stays absent instead of resurrecting.
+    fn record(raw_hwnd: isize, ismex_flags: u32, mono_ms: u64) {
+        REGISTRY.with(|r| {
+            let mut guard = r.borrow_mut();
+            let Some(entry) = guard.get_mut(&raw_hwnd) else {
+                return;
+            };
+            entry.total = entry.total.saturating_add(1);
+            if ismex_flags & ISMEX_SEND != 0 {
+                entry.external_send = entry.external_send.saturating_add(1);
+                entry.last_external_send_mono_ms = mono_ms;
+            }
+        });
+    }
+
+    fn tick_ms() -> u64 {
+        // SAFETY: scalar read, no arguments.
+        unsafe { GetTickCount64() }
+    }
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _refdata: usize,
+    ) -> LRESULT {
+        let raw = hwnd as isize;
+        if msg == WM_GETMINMAXINFO {
+            // SAFETY: null is the documented read of this thread's
+            // current-message state; no pointers dereferenced.
+            let flags = unsafe { InSendMessageEx(std::ptr::null()) };
+            record(raw, flags, tick_ms());
+        } else if msg == WM_NCDESTROY {
+            // SAFETY: pairs with this proc's own install on this HWND;
+            // runs before chaining so no later delivery can record
+            // into the dying entry.
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, proc_ptr(), SUBCLASS_ID);
+            }
+            REGISTRY.with(|r| {
+                r.borrow_mut().remove(&raw);
+            });
+        }
+        // SAFETY: framework values chained unchanged; no registry
+        // borrow is live here (`record` returned before this call).
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn raw(tag: isize) -> isize {
+            0x6000_0000 + tag
+        }
+
+        #[test]
+        fn record_counts_total_candidates_and_last_tick_only() {
+            const ISMEX_CALLBACK: u32 = 4;
+            // Seed the entry directly (install needs a live window);
+            // recording on an absent handle must never create one.
+            REGISTRY.with(|r| {
+                r.borrow_mut().insert(raw(1), Counts::default());
+            });
+            record(raw(9), ISMEX_SEND, 999);
+            assert_eq!(REGISTRY.with(|r| r.borrow().get(&raw(9)).copied()), None);
+            // Any ISMEX_SEND bit counts as a candidate, mixed flags
+            // included; callback-only and no-send count in total only.
+            record(raw(1), ISMEX_SEND, 111);
+            record(raw(1), ISMEX_SEND, 222);
+            record(raw(1), ISMEX_CALLBACK, 333);
+            record(raw(1), ISMEX_SEND | ISMEX_CALLBACK, 444);
+            record(raw(1), 0, 555);
+            let got = REGISTRY.with(|r| r.borrow().get(&raw(1)).copied().unwrap());
+            assert_eq!(got.total, 5);
+            assert_eq!(got.external_send, 3);
+            assert_eq!(got.last_external_send_mono_ms, 444);
+            // Per-HWND isolation: an untouched handle stays absent.
+            assert_eq!(REGISTRY.with(|r| r.borrow().get(&raw(2)).copied()), None);
+        }
+    }
+}
+
 /// Fixture-only DXGI fullscreen-request helpers for `win-dxgi-probe`
 /// (own device/swapchain; never attached to a fixture HWND).
 pub mod dxgi {

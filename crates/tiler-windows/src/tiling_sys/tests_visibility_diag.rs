@@ -144,6 +144,7 @@ fn vd_hidden(state: &mut TileLoop, key: &crate::native_guards::WindowKey) {
                 tag: format!("vd-claim-{}", key.hwnd),
                 kind: crate::model::WindowClaimKind::Product,
                 show: crate::model::WindowShowState::default(),
+                hide_uncertain: false,
             },
             iconic: false,
         },
@@ -212,81 +213,6 @@ fn reveal_outcome_maps_teardown_honestly() {
     );
     assert_eq!(reveal_outcome(&ProductTeardown::Retired), "retired");
     assert_eq!(reveal_outcome(&ProductTeardown::Uncertain), "uncertain");
-    vd_teardown();
-}
-
-#[test]
-fn reveal_err_outcome_maps_contract_categories() {
-    // Every string below is verbatim production vocabulary from
-    // `reveal_product_claim_to` / `post_visibility` / `query_recovery`.
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal pre-read uncertain: target access-denied"),
-        ("uncertain", "reveal-pre-read-access")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal pre-read error: nonce read e"),
-        ("uncertain", "reveal-pre-read-nonce")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal pre-read error: target identity e"),
-        ("uncertain", "reveal-pre-read")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal held absent: target pid absent"),
-        ("uncertain", "reveal-held-absent")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal held error: target held e"),
-        ("uncertain", "reveal-held-error")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal post-pid changed"),
-        ("uncertain", "reveal-post-pid")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal readback mismatch (kept ledger)"),
-        ("uncertain", "reveal-readback-mismatch")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal readback absent: hwnd destroyed"),
-        ("uncertain", "reveal-readback-absent")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal readback uncertain: target access-denied"),
-        ("uncertain", "reveal-readback-access")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: reveal readback error: target identity e"),
-        ("uncertain", "reveal-readback-error")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: visibility not observed"),
-        ("uncertain", "reveal-post-unobserved")
-    );
-    assert_eq!(
-        reveal_err_outcome("uncertain: something new"),
-        ("uncertain", "reveal-uncertain")
-    );
-    assert_eq!(
-        reveal_err_outcome("refuse: not a product claim"),
-        ("refused", "not-product-claim")
-    );
-    assert_eq!(
-        reveal_err_outcome("refuse: ledger owner changed under lease"),
-        ("refused", "reveal-refused")
-    );
-    assert_eq!(
-        reveal_err_outcome("absent: hwnd destroyed"),
-        ("failed", "reveal-absent")
-    );
-    assert_eq!(
-        reveal_err_outcome("error: visibility post failed"),
-        ("failed", "reveal-post-failed")
-    );
-    assert_eq!(
-        reveal_err_outcome("error: brand new failure"),
-        ("failed", "reveal-unknown")
-    );
     vd_teardown();
 }
 
@@ -1061,18 +987,105 @@ fn rehide_sweep_bounds_flood_to_one_line_per_second() {
 }
 
 #[test]
-fn rehide_retired_detail_names_phase_without_raw_text() {
+fn rehide_trace_flushes_rows_only_when_trace_armed() {
+    // Executed rehide posts drain into pending rows at sweep end and emit
+    // one bounded `rehide-trace` line per second with honest omission:
+    // poll fields ride each entry, off-trace flushes never emit (pending
+    // retained), and the throttle keeps later rounds pending.
+    use crate::product_hide::sys::{NA_POS_HIDE_FLAGS, VIEW_POST_API_SHOW, VisibilityPostDiag};
+    let row = |hwnd: u64| VisibilityPostDiag {
+        hwnd,
+        hide: true,
+        api: VIEW_POST_API_SHOW,
+        flags: None,
+        cmd: Some(0),
+        posted: true,
+        call_mono_ms: 30,
+        ret_mono_ms: 31,
+        poll_wait_ms: 26,
+        poll_sleeps: 1,
+        poll_outcome: "observed",
+        ledger_ms: 0,
+    };
+    let mut f = vd_setup();
+    f.state.tick = 93;
+    // Off-trace: nothing emits even with pending rows.
+    f.state.vis_diag.rehide_posts.push(row(4001));
+    drain_rehide_posts(&mut f.state);
+    assert!(flush_rehide_trace(&mut f.state).is_none());
+    assert_eq!(f.state.vis_diag.rehide_trace_pending.len(), 1);
+    // Armed: the retained row emits with its poll fields.
+    f.state.trace = true;
+    let traced = flush_rehide_trace(&mut f.state).expect("armed flush emits");
+    assert_eq!(traced["event"], "rehide-trace");
+    assert_eq!(traced["tick"], 93);
+    let entries = traced["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["hwnd"], 4001);
+    assert_eq!(entries[0]["api"], serde_json::json!(VIEW_POST_API_SHOW));
+    assert_eq!(entries[0]["poll_wait_ms"], 26);
+    assert_eq!(entries[0]["poll_sleeps"], 1);
+    assert_eq!(entries[0]["poll_outcome"], "observed");
+    assert_eq!(entries[0]["ledger_ms"], 0);
+    assert_eq!(traced["omitted"], 0);
+    // Throttled round stays pending until interval expiry.
+    f.state.vis_diag.rehide_posts.push(row(4002));
+    drain_rehide_posts(&mut f.state);
+    assert!(flush_rehide_trace(&mut f.state).is_none());
+    vd_advance(&mut f, 1100);
+    let second = flush_rehide_trace(&mut f.state).expect("interval expiry emits");
+    assert_eq!(second["entries"][0]["hwnd"], 4002);
+    let _ = NA_POS_HIDE_FLAGS;
+    vd_teardown();
+}
+
+#[test]
+fn rehide_trace_pending_caps_at_max_entries_while_total_counts_every_row() {
+    use crate::product_hide::sys::{VIEW_POST_API_SHOW, VisibilityPostDiag};
+    let row = |hwnd: u64| VisibilityPostDiag {
+        hwnd,
+        hide: true,
+        api: VIEW_POST_API_SHOW,
+        flags: None,
+        cmd: Some(0),
+        posted: true,
+        call_mono_ms: 30,
+        ret_mono_ms: 31,
+        poll_wait_ms: 26,
+        poll_sleeps: 1,
+        poll_outcome: "observed",
+        ledger_ms: 0,
+    };
+    let mut f = vd_setup();
+    f.state.tick = 94;
+    f.state.trace = true;
+    for hwnd in 5000..5020 {
+        f.state.vis_diag.rehide_posts.push(row(hwnd));
+    }
+    drain_rehide_posts(&mut f.state);
     assert_eq!(
-        rehide_retired_detail("uncertain"),
-        "retired-reveal-uncertain"
+        f.state.vis_diag.rehide_trace_pending.len(),
+        REHIDE_DIAG_MAX_ENTRIES,
+        "pending rows cap at the diag bound"
     );
-    assert_eq!(rehide_retired_detail("refused"), "retired-reveal-refused");
-    assert_eq!(rehide_retired_detail("failed"), "retired-reveal-failed");
+    assert_eq!(f.state.vis_diag.rehide_trace_total, 20);
+    // A second sweep inside the throttle window has no pending room left:
+    // its rows fold into the honest total without growing pending.
+    for hwnd in 5020..5025 {
+        f.state.vis_diag.rehide_posts.push(row(hwnd));
+    }
+    drain_rehide_posts(&mut f.state);
     assert_eq!(
-        rehide_retired_detail("anything-else"),
-        "retired-reveal-failed",
-        "unknown outcomes fail closed, never a verified retirement"
+        f.state.vis_diag.rehide_trace_pending.len(),
+        REHIDE_DIAG_MAX_ENTRIES
     );
+    assert_eq!(f.state.vis_diag.rehide_trace_total, 25);
+    let traced = flush_rehide_trace(&mut f.state).expect("armed flush emits");
+    let entries = traced["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), REHIDE_DIAG_MAX_ENTRIES);
+    assert_eq!(entries[0]["hwnd"], 5000);
+    assert_eq!(entries[REHIDE_DIAG_MAX_ENTRIES - 1]["hwnd"], 5015);
+    assert_eq!(traced["omitted"], 25 - REHIDE_DIAG_MAX_ENTRIES);
     vd_teardown();
 }
 

@@ -653,6 +653,17 @@ impl<'a> LiveNative<'a> {
     }
 
     /// Choose the hide post after the exact-lifetime and claim gates.
+    ///
+    /// An existing claim for this exact membership is reused, never
+    /// re-admitted: a still-unconfirmed claim keeps the exact record
+    /// (original frame seed and iconic preimage) and skips the repost
+    /// while the original post is outstanding; a confirmed claim skips
+    /// nonce admission and routes the reusable claim to the same product
+    /// hide callback with the chosen post mode. The returned claim is
+    /// retained exactly as the product layer marked it, so an accepted
+    /// but unconfirmed hide stays registered while the window may yet
+    /// read visible; visibility proof afterwards decides the receipt,
+    /// never this commit.
     pub(super) fn commit_hide_with(
         &mut self,
         key: &WindowKey,
@@ -663,6 +674,15 @@ impl<'a> LiveNative<'a> {
         self.admit_gates(key, expected)?;
         if !self.identity_ok(key, expected) {
             return Err(AdmitOutcome::IdentityChanged);
+        }
+        let existing = self.hidden_claims.get(key).cloned();
+        if existing
+            .as_ref()
+            .is_some_and(|record| record.claim.hide_uncertain)
+        {
+            // Original post still outstanding: no repost, no admission,
+            // and no fresh seed or iconic preimage replaces the original.
+            return Ok(());
         }
         // Fresh proven frame for the hidden snapshot cache: the
         // exact-lifetime physical frame read before the hide post makes it
@@ -676,13 +696,20 @@ impl<'a> LiveNative<'a> {
                     && w.identity.process_creation == key.creation
             })
             .map(|w| w.visible);
-        let stored = self.stored_tag(key).unwrap_or_default().to_owned();
-        let topmost = (self.prims.read_topmost)(key.hwnd).ok_or(AdmitOutcome::Refused)?;
-        let allow_topmost = crate::product_hide::project_topmost_hide_allowed(
-            self.above_prior_topmost(key),
-            topmost,
-        );
-        let claim = (self.prims.admit)(key.hwnd, self.me, expected, &stored, allow_topmost)?;
+        let claim = match existing {
+            // Same confirmed claim: the nonce is already ours, so admission
+            // is skipped and the reusable claim routes to the callback.
+            Some(record) => record.claim,
+            None => {
+                let stored = self.stored_tag(key).unwrap_or_default().to_owned();
+                let topmost = (self.prims.read_topmost)(key.hwnd).ok_or(AdmitOutcome::Refused)?;
+                let allow_topmost = crate::product_hide::project_topmost_hide_allowed(
+                    self.above_prior_topmost(key),
+                    topmost,
+                );
+                (self.prims.admit)(key.hwnd, self.me, expected, &stored, allow_topmost)?
+            }
+        };
         let hide = match post {
             HidePost::Pumped => self.prims.hide_claim,
             HidePost::ReleaseForeground if (self.prims.foreground)() == key.hwnd => {
@@ -742,6 +769,12 @@ impl<'a> LiveNative<'a> {
     /// outcome (`revealed`/`retired`/`refused`/`uncertain`), never the raw
     /// product error text. A call with no claim is a no-op and records
     /// nothing.
+    ///
+    /// A still-unconfirmed claim whose window yet reads visible holds
+    /// uncertain under exact identity/lifetime proof: the claim stays
+    /// registered and no product reveal runs, so a late-landing hide can
+    /// never strand a spent show. Once the window reads hidden the
+    /// ordinary reveal path runs unchanged.
     pub(super) fn commit_reveal_with(
         &mut self,
         key: &WindowKey,
@@ -753,7 +786,19 @@ impl<'a> LiveNative<'a> {
             // Nothing hidden: no native effect.
             return Ok(false);
         };
-        let result = self.reveal_claim(key, expected, nonactivating, &record);
+        let result = if record.claim.hide_uncertain
+            && crate::model::valid_claim_tag(&record.claim.tag)
+            && record.claim.hwnd == key.hwnd
+            && record.claim.process.pid == key.pid
+            && record.claim.process.process_creation == key.creation
+            && self.identity_ok(key, expected)
+            && self.lifetime_ok(key)
+            && (self.prims.is_visible)(key.hwnd)
+        {
+            Err(AdmitOutcome::Uncertain)
+        } else {
+            self.reveal_claim(key, expected, nonactivating, &record)
+        };
         let (outcome, detail) = match result {
             Ok(true) => ("revealed", None),
             Ok(false) => ("retired", Some("absent")),

@@ -922,6 +922,10 @@ fn visibility_post_attribution_counts_past_row_cap() {
             posted: true,
             call_mono_ms: 11,
             ret_mono_ms: 13,
+            poll_wait_ms: 0,
+            poll_sleeps: 0,
+            poll_outcome: "not-run",
+            ledger_ms: 0,
         });
     }
     assert_eq!(stats.visibility_posts.len(), MAX_VISIBILITY_DIAG);

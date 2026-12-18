@@ -22,6 +22,25 @@ pub const MAX_ID_LEN: usize = 64;
 /// Maximum request id length in bytes.
 pub const MAX_REQUEST_ID_LEN: usize = 128;
 
+/// Shortest accepted `pause_ui` duration in milliseconds. The short band
+/// stays the default: an overlap window that is long enough to observe a
+/// daemon reaction, never a stall someone can mistake for a hang.
+pub const PAUSE_UI_MIN_MS: u64 = 200;
+
+/// Longest accepted `pause_ui` duration in milliseconds. The cap is hard:
+/// 10000 ms forces a 2 s hide timeout with margin for both a graceful
+/// stop and a hard-kill adoption inside the same pause, while still
+/// bounding damage if a caller misfires.
+pub const PAUSE_UI_MAX_MS: u64 = 10_000;
+
+/// Accepted `pause_ui` durations: the short band `200..=500` ms and the
+/// long band `3000..=10000` ms. The gap between the bands is rejected so a
+/// caller can never accidentally land in an unplanned middle duration.
+pub fn pause_ui_duration_allowed(duration_ms: u64) -> bool {
+    (PAUSE_UI_MIN_MS..=500).contains(&duration_ms)
+        || (3000..=PAUSE_UI_MAX_MS).contains(&duration_ms)
+}
+
 /// X11 `WM_CLASS` and Wayland `app_id` shared by every fixture window.
 /// Linux-only: native window identity is only set on the Linux backend.
 #[cfg(target_os = "linux")]
@@ -178,6 +197,7 @@ pub enum Op {
     Batch { items: Vec<BatchItem> },
     Subscribe { events: Option<Vec<String>> },
     Unsubscribe,
+    PauseUi { duration_ms: u64 },
     Shutdown,
 }
 
@@ -449,6 +469,25 @@ pub fn parse_request(line: &str) -> Result<Request, ParseFailure> {
             }
         }
         "unsubscribe" => Op::Unsubscribe,
+        "pause_ui" => {
+            let body: PauseUiBody = serde_json::from_value(value)
+                .map_err(|e| fail(format!("invalid pause_ui body: {e}")))?;
+            let Some(duration_ms) = body.duration_ms else {
+                return Err(fail("pause_ui needs duration_ms".to_string()));
+            };
+            // Bounded so a pause is always a short, deterministic
+            // overlap window, never an indefinite stall. Two bands: the
+            // short-lived 200..=500 overlap probe and the long
+            // 3000..=10000 band that forces a 2 s hide timeout (with
+            // room for a graceful stop and a hard-kill adoption); the gap
+            // in between is rejected so no unplanned middle duration lands.
+            if !pause_ui_duration_allowed(duration_ms) {
+                return Err(fail(
+                    "duration_ms must be 200..=500 or 3000..=10000".to_string(),
+                ));
+            }
+            Op::PauseUi { duration_ms }
+        }
         "shutdown" => Op::Shutdown,
         "" => return Err(fail("missing op".to_string())),
         other => return Err(fail(format!("unknown op '{other}'"))),
@@ -490,6 +529,12 @@ struct BatchBody {
 struct SubscribeBody {
     #[serde(default)]
     events: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PauseUiBody {
+    #[serde(default)]
+    duration_ms: Option<u64>,
 }
 
 /// Per-field application outcome: an accepted setter is only proof the
@@ -539,6 +584,36 @@ pub struct Observed {
     pub logical_size_px: Option<[u32; 2]>,
     /// Real focus readback (`has_focus`). `None` means unknown.
     pub focused: Option<bool>,
+    /// `WM_GETMINMAXINFO` delivery counters for this exact HWND, Windows
+    /// only (see [`GetMinmaxInfoCounts`]). `None` on every other backend
+    /// and when the receipt witness could not be installed.
+    pub getminmaxinfo: Option<GetMinmaxInfoCounts>,
+}
+
+/// Per-HWND `WM_GETMINMAXINFO` delivery counters (Windows only).
+///
+/// The fixture subclasses each of its own windows and counts every
+/// delivery of `WM_GETMINMAXINFO` to that exact HWND. Windows itself
+/// sends this message to a window, so `total` alone proves nothing
+/// about who asked. `external_send` counts plain cross-thread
+/// candidates: deliveries whose `InSendMessageEx` report is `ISMEX_SEND`
+/// without the callback bit - the only shape a foreign query such as
+/// the daemon's bounded `SendMessageTimeoutW` can take. Nested and
+/// other reports are not reclassified by the witness; false positives
+/// are resolved by the README's positive/quiet controls, where any
+/// ambiguity rejects the claim. `last_external_send_mono_ms` is the
+/// `GetTickCount64` receipt tick of the most recent candidate (0 = none
+/// yet): one value, no ring, so a single delivery can be bracketed
+/// against independent evidence (for example a PMv2 exit) while a
+/// sequence of them stays inconclusive. Totals are cumulative from
+/// window creation; compare snapshots around an experiment. Scope:
+/// deliveries to this fixture's own HWNDs only. A `Some` value is itself
+/// the install witness - there is no separate installed flag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct GetMinmaxInfoCounts {
+    pub total: u64,
+    pub external_send: u64,
+    pub last_external_send_mono_ms: u64,
 }
 
 /// Full per-window snapshot: requested values beside currently observed ones.
@@ -704,6 +779,85 @@ mod tests {
                 "op {op} must be rejected in batch"
             );
         }
+    }
+
+    #[test]
+    fn pause_ui_duration_boundaries() {
+        let pause = |duration_ms: u64| {
+            parse_request(&format!(
+                r#"{{"v":1,"request_id":"r","nonce":"n","op":"pause_ui","duration_ms":{duration_ms}}}"#
+            ))
+        };
+        // Short band edges and the long band edges are accepted; just
+        // outside either band and anywhere in the unplanned middle gap
+        // are rejected with the two-band message.
+        for duration_ms in [199, 501, 2999, 2000, 10001, 0, u64::MAX] {
+            let err = pause(duration_ms).unwrap_err();
+            assert!(
+                err.message
+                    .contains("duration_ms must be 200..=500 or 3000..=10000"),
+                "{duration_ms}: {err:?}"
+            );
+        }
+        for duration_ms in [200, 500, 3000, 4500, 10000] {
+            let req = pause(duration_ms).unwrap();
+            assert_eq!(req.op, Op::PauseUi { duration_ms });
+        }
+        // The pure predicate agrees with the request-level band, including
+        // the numeric caps the long band exists to force (a 2 s hide
+        // timeout needs > 2000 ms of unpumped time, and the 10 s cap
+        // leaves room for a graceful stop plus a hard-kill adoption).
+        assert_eq!(PAUSE_UI_MIN_MS, 200);
+        assert_eq!(PAUSE_UI_MAX_MS, 10_000);
+        assert!(pause_ui_duration_allowed(3000));
+        assert!(pause_ui_duration_allowed(10_000));
+        assert!(!pause_ui_duration_allowed(2999));
+        assert!(!pause_ui_duration_allowed(10_001));
+    }
+
+    #[test]
+    fn minmax_counters_serialize_null_when_unavailable() {
+        // Non-Windows snapshots keep the honest null: the counters field
+        // is present on the wire as null, never omitted and never faked
+        // with zeroes.
+        let observed = Observed::default();
+        let value = serde_json::to_value(&observed).unwrap();
+        assert_eq!(value["getminmaxinfo"], serde_json::Value::Null);
+        let counts = GetMinmaxInfoCounts {
+            total: 4,
+            external_send: 1,
+            last_external_send_mono_ms: 987_654,
+        };
+        let value = serde_json::to_value(counts).unwrap();
+        assert_eq!(value["total"], 4);
+        assert_eq!(value["external_send"], 1);
+        assert_eq!(value["last_external_send_mono_ms"], 987_654);
+        // No separate installed flag: `Some` is the install witness.
+        assert!(value.get("installed").is_none(), "{value}");
+        assert!(value.get("same_thread").is_none(), "{value}");
+        assert!(value.get("callback").is_none(), "{value}");
+    }
+
+    #[test]
+    fn pause_ui_needs_an_integer_duration() {
+        // Missing, and present but not an integer.
+        for body in [
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"pause_ui"}"#,
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"pause_ui","duration_ms":"300"}"#,
+        ] {
+            assert!(parse_request(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn batch_rejects_pause_ui() {
+        let item = BatchItem {
+            op: "pause_ui".to_string(),
+            windows: vec![],
+            ids: vec![],
+            patch: Fields::default(),
+        };
+        assert!(batch_item_op(&item).unwrap_err().contains("not permitted"));
     }
 
     #[test]

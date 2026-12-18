@@ -166,6 +166,15 @@ pub(in super::super) trait NativeOps {
     fn hide_window(&mut self, _token: &str, _release_foreground: bool) -> Result<bool, ()> {
         Err(())
     }
+    /// Whether the window's committed hide claim is still unconfirmed: the
+    /// async hide post is outstanding and the window may yet read visible.
+    /// The show lane holds its target while this is true and the window
+    /// reads visible, so a late landing hide cannot strand a spent show
+    /// row. The production seam answers from the retained claim's durable
+    /// mark; the default reports no unconfirmed claim.
+    fn hide_uncertain(&mut self, _token: &str) -> bool {
+        false
+    }
     /// Fallback authority is conditional on a fresh native foreground veto
     /// check immediately before the hide. Unsupported backends hold.
     fn fallback_hide_allowed(&mut self, _token: &str) -> bool {
@@ -245,6 +254,15 @@ pub(in super::super) trait NativeOps {
     fn take_visibility_posts(
         &mut self,
     ) -> (Vec<crate::product_hide::sys::VisibilityPostDiag>, usize) {
+        (Vec::new(), 0)
+    }
+    /// Trace-only executed geometry settler calls collected this pass
+    /// (actual `SetWindowPos` at the native frame-write site, one row per
+    /// executed call). Drained into the pass stats with an honest omitted
+    /// count, like [`Self::take_visibility_posts`]. The default reports
+    /// none; the production seam drains its armed accumulator. Never a
+    /// policy input.
+    fn take_frame_posts(&mut self) -> (Vec<super::state::FramePostDiag>, usize) {
         (Vec::new(), 0)
     }
     /// Live cursor position in adapter units (same space as screen FULL
@@ -348,6 +366,11 @@ pub(in super::super) struct FakeNative {
     pub(in super::super) fail_hide: HashSet<String>,
     /// An accepted hide can leave the window visible until a later sample.
     pub(in super::super) pending_hide: HashSet<String>,
+    /// Tokens whose accepted hide timed out unconfirmed: the setter still
+    /// reports success and commits the claim (`hidden = true`), but the
+    /// window stays visible and the claim reads uncertain until
+    /// [`FakeNative::land_deferred_hide`] lands the late post.
+    pub(in super::super) uncertain_hide: HashSet<String>,
     pub(in super::super) throw_hide: HashSet<String>,
     pub(in super::super) skip_reveal: HashSet<String>,
     /// Every per-window reveal/hide setter attempted, in order (vetoes and
@@ -433,6 +456,20 @@ impl FakeNative {
     }
 
     fn note_write(&mut self) {}
+
+    /// Land a deferred hide explicitly: the outstanding async post takes
+    /// effect (`facts.visible = false`) and the unconfirmed mark clears.
+    /// The committed claim (`hidden = true`) stays, exactly like a
+    /// confirmed hide whose marker the product layer cleared.
+    pub(in super::super) fn land_deferred_hide(&mut self, token: &str) {
+        self.uncertain_hide.remove(token);
+        self.pending_hide.remove(token);
+        if let Some(window) = self.windows.get_mut(token)
+            && let Some(facts) = window.facts.as_mut()
+        {
+            facts.visible = false;
+        }
+    }
 }
 
 /// Offline stand-in for an unmanaged foreign foreground: stable per-token
@@ -608,6 +645,7 @@ impl NativeOps for FakeNative {
         if let Some(window) = self.windows.get_mut(token) {
             window.hidden = true;
             if !self.pending_hide.contains(token)
+                && !self.uncertain_hide.contains(token)
                 && let Some(facts) = window.facts.as_mut()
             {
                 facts.visible = false;
@@ -615,6 +653,9 @@ impl NativeOps for FakeNative {
         }
         self.note_write();
         Ok(true)
+    }
+    fn hide_uncertain(&mut self, token: &str) -> bool {
+        self.uncertain_hide.contains(token)
     }
     fn fallback_hide_allowed(&mut self, _token: &str) -> bool {
         true

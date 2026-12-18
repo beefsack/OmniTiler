@@ -215,6 +215,5 @@ pub(super) fn admit_retained(
     areas: &[MonitorArea],
 ) {
     super::super::restart::admit_born_fullscreen(state, me, retained, areas);
-    let mut hint_cx = super::super::HintCx::new();
-    super::super::restart::admit_slotless_maximized(state, me, retained, areas, &mut hint_cx);
+    super::super::restart::admit_slotless_maximized(state, me, retained, areas);
 }

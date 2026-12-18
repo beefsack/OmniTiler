@@ -616,6 +616,7 @@ fn shared_observations_record_no_bounds_without_proof_through_sequencing() {
                                 minimized: false,
                                 maximized: false,
                             },
+                            hide_uncertain: false,
                         },
                         iconic: true,
                     },

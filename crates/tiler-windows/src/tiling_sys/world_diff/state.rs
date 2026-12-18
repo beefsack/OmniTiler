@@ -655,6 +655,17 @@ pub(in super::super) struct ApplyStats {
     /// Trace-only count of every fresh proven homing entry this pass,
     /// including rows past the cap.
     pub(in super::super) receipt_homing_total: usize,
+    /// Trace-only synchronous geometry setter rows this pass: one row per
+    /// executed `set_outer` (`SetWindowPos`) call in `frame_write_inner`,
+    /// with call/return stamps on the shared log `mono_ms` basis and the
+    /// microsecond call duration. Bounded to [`MAX_FRAME_POST_DIAG`]
+    /// entries; the unbounded total rides `frame_post_total` below so the
+    /// tick diag reports an honest omitted count past the cap. Empty
+    /// unless trace is armed; the setter verdict never proves arrival.
+    pub(in super::super) frame_posts: Vec<FramePostDiag>,
+    /// Trace-only count of every executed geometry setter call this pass,
+    /// including rows past the [`MAX_FRAME_POST_DIAG`] storage cap.
+    pub(in super::super) frame_post_total: usize,
 }
 
 impl ApplyStats {
@@ -682,4 +693,36 @@ impl ApplyStats {
             self.visibility_posts.push(row);
         }
     }
+
+    /// Trace-only executed geometry setter: counts every call in
+    /// `frame_post_total` and retains only the first
+    /// [`MAX_FRAME_POST_DIAG`] rows. Never a policy input: the call
+    /// already ran before this records its stamps.
+    pub(in super::super) fn note_frame_post(&mut self, row: FramePostDiag) {
+        self.frame_post_total = self.frame_post_total.saturating_add(1);
+        if self.frame_posts.len() < MAX_FRAME_POST_DIAG {
+            self.frame_posts.push(row);
+        }
+    }
+}
+
+/// Bound for retained executed-geometry-setter rows per pass. Production
+/// writes themselves are never capped; only this diagnostic storage caps,
+/// with the unbounded total above keeping the omission honest.
+pub(in super::super) const MAX_FRAME_POST_DIAG: usize = 16;
+
+/// Trace-only record of one executed synchronous geometry setter call
+/// (`frame_write_inner`'s `set_outer`, the `SetWindowPos` with
+/// `SWP_NOACTIVATE | SWP_NOZORDER`): the target HWND (the join key to
+/// the pass's `FrameAttempt` rows), call/return stamps strictly around
+/// the primitive on the shared log `mono_ms` basis, and the microsecond
+/// call-to-return duration. Call-to-return alone never proves arrival;
+/// the immediate readback does. Recorded only when the seam runs
+/// trace-armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) struct FramePostDiag {
+    pub(in super::super) hwnd: u64,
+    pub(in super::super) call_mono_ms: u64,
+    pub(in super::super) ret_mono_ms: u64,
+    pub(in super::super) duration_us: u64,
 }

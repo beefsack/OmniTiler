@@ -80,6 +80,12 @@ pub(super) const MONITOR_FALLBACK_SECS: u64 = 2;
 /// cannot be established or breaks. Bounds stop/request/settings latency
 /// while unwatched; setup retries on every fallback wake.
 pub(super) const DEGRADED_POLL_MS: u64 = 100;
+/// Explicit backoff after a tick that owed a hint observation but
+/// entered no world tick (pause, suspension, or failed enumeration):
+/// the consumed completion signal must not re-stage a zero-timeout
+/// collect every pass. Armed only while results remain undrained, so
+/// healthy idle after the merge carries no timer.
+pub(super) const HINT_OBSERVE_BACKOFF_MS: u64 = 50;
 
 /// Armed deadlines for one owner wait. Every field is `None`/false at
 /// healthy idle (no retries, no restore, unbounded run, no gesture), which
@@ -102,6 +108,16 @@ pub(super) struct OwnerDeadlines {
     pub pager_maintenance_at: Option<Instant>,
     pub pager_retry_at: Option<Instant>,
     pub pager_icon_retry_at: Option<Instant>,
+    /// Unproven hint retry deadline from `rows::hint_retry_at`: armed
+    /// only while an eligible unproven entry awaits its bounded retry.
+    /// `None` at healthy idle and while suspended or mid-gesture, so a
+    /// due retry never manufactures work behind a pause.
+    pub hint_retry_at: Option<Instant>,
+    /// Explicit bounded backoff after an owed hint observation entered
+    /// no world tick (failed enumeration): arms one bounded wait while
+    /// results remain, replacing the would-be zero-timeout collect.
+    /// `None` once a collect enters a tick or the results drain.
+    pub hint_observe_backoff_until: Option<Instant>,
     pub gaming_due_at: Option<Instant>,
     pub monitor_due_at: Option<Instant>,
     pub run_end: Option<Instant>,
@@ -129,11 +145,12 @@ pub(super) enum OwnerWaitSource {
     Gesture = 9,
     DegradedPoll = 10,
     NoneIdle = 11,
+    HintRetry = 12,
 }
 
 /// JSON column order for the `owner_src_timeouts` array in `pump-waits`
 /// lines, parallel to [`OwnerWaitSource`] discriminants.
-pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
+pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 13] = [
     "staged",
     "restore",
     "pending",
@@ -146,6 +163,7 @@ pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
     "gesture",
     "degraded-poll",
     "none",
+    "hint-retry",
 ];
 
 /// Trace-only per-wait diagnostic accompanying one [`WaitWake`]: whether the
@@ -243,6 +261,11 @@ pub(super) fn owner_deadline_source(now: Instant, deadlines: &OwnerDeadlines) ->
     push(deadlines.pager_maintenance_at, OwnerWaitSource::Pager);
     push(deadlines.pager_retry_at, OwnerWaitSource::PagerRetry);
     push(deadlines.pager_icon_retry_at, OwnerWaitSource::IconRetry);
+    push(deadlines.hint_retry_at, OwnerWaitSource::HintRetry);
+    push(
+        deadlines.hint_observe_backoff_until,
+        OwnerWaitSource::HintRetry,
+    );
     push(deadlines.gaming_due_at, OwnerWaitSource::Gaming);
     push(deadlines.monitor_due_at, OwnerWaitSource::Monitor);
     push(deadlines.run_end, OwnerWaitSource::RunEnd);
@@ -387,18 +410,33 @@ pub(super) fn tray_staged_source(
     None
 }
 
-/// Single short-circuit staged classification at wait entry: the first
-/// predicate, in the original wait-predicate order, that forced the
-/// staged zero-timeout collect. Later predicates (and the pager-sync
-/// time read, taken only on its own leg) never run once a leg hits, so
-/// wait selection pays exactly the peeks the boolean predicate paid.
-/// The caller derives `staged` from `is_some()`; the label itself is
-/// trace attribution only.
-pub(super) fn staged_source(
+/// Single short-circuit staged classification at wait entry (with the
+/// B3 hint legs): the first predicate, in the original wait-predicate
+/// order, that forced the staged zero-timeout collect. Later
+/// predicates never run once a leg hits, so wait selection pays
+/// exactly the peeks the boolean predicate paid. The caller derives
+/// `staged` from `is_some()`; the label itself is trace attribution
+/// only. The hint-result leg replaces
+/// the `pager-sync` leg when an observation is owed and collectable
+/// (eligible turn, results remain, no backoff armed): the consumed
+/// completion signal must drive one zero-timeout collect into the tick
+/// instead of stranding behind the next unrelated wake. The
+/// hint-retry leg stages only a due unproven retry (`hint_retry_at`
+/// already reached, no backoff armed) so the tick re-offers on this
+/// turn; a future deadline never stages (it arms the wait instead)
+/// and a past-due deadline stages exactly once because the consuming
+/// refresh clears or re-arms it. Both legs refuse while suspended or
+/// mid-gesture: undrained results stay parked in the worker until an
+/// eligible turn. `now` is the caller's single sampled wait instant,
+/// shared with deadline selection so a deadline expiring between the
+/// staged read and the deadline read cannot fall out of both.
+pub(super) fn staged_source_with_hint(
     state: &TileLoop,
     tray: &Option<crate::tray_sys::TrayOwner>,
     pre_messages: bool,
     areas: &[MonitorArea],
+    hint_observe_backoff_until: Option<Instant>,
+    now: Instant,
 ) -> Option<&'static str> {
     if pre_messages {
         return Some("pre-messages");
@@ -412,10 +450,60 @@ pub(super) fn staged_source(
     if let Some(tray_source) = tray_staged_source(state, tray) {
         return Some(tray_source);
     }
-    if super::pager_host::pager_sync_pending(state, areas, Instant::now()) {
+    if !hint_collection_blocked(state) {
+        if hint_collect_due(state, now, hint_observe_backoff_until) {
+            return Some("hint-results");
+        }
+        if hint_retry_due(state, now, hint_observe_backoff_until) {
+            return Some("hint-retry");
+        }
+    }
+    if super::pager_host::pager_sync_pending(state, areas, now) {
         return Some("pager-sync");
     }
     None
+}
+
+/// Whether hint collection must refuse this turn: suspended, or any
+/// managed window still active (mid-gesture). Stronger than
+/// `gesture_sampling_open` (which also needs START capture): a
+/// capture-less active gesture still pauses the tick, so results and
+/// retries must park behind it instead of zero-collect spinning.
+#[must_use]
+pub(super) fn hint_collection_blocked(state: &TileLoop) -> bool {
+    state.suspended || state.active.iter().any(|hwnd| state.managed.contains(hwnd))
+}
+
+/// Whether undrained hint results may collect this turn: results
+/// remain, the turn is eligible (not suspended, no active gesture),
+/// and no enumeration-failure backoff is still armed. Pure table reads.
+#[must_use]
+pub(super) fn hint_collect_due(
+    state: &TileLoop,
+    now: Instant,
+    backoff_until: Option<Instant>,
+) -> bool {
+    !hint_collection_blocked(state)
+        && !backoff_until.is_some_and(|until| until > now)
+        && state
+            .hint_worker
+            .as_ref()
+            .is_some_and(|worker| worker.has_results())
+}
+
+/// Whether an unproven hint retry may stage now: due at `now` and no
+/// enumeration-failure backoff still armed. Delegates the deadline to
+/// `rows::hint_retry_at`; a future deadline never stages, and a due
+/// retry behind an active backoff waits for the bounded backoff wait
+/// instead of zero-collect spinning on repeated enum failure.
+#[must_use]
+pub(super) fn hint_retry_due(
+    state: &TileLoop,
+    now: Instant,
+    backoff_until: Option<Instant>,
+) -> bool {
+    !backoff_until.is_some_and(|until| until > now)
+        && super::rows::hint_retry_at(state).is_some_and(|at| at <= now)
 }
 
 pub(super) fn drain_hook_edges(

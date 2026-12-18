@@ -73,7 +73,7 @@ impl<'a> LiveNative<'a> {
         let Some(outer) = w.insets.visible_to_outer(rect) else {
             return Ok(false);
         };
-        let ok = (self.prims.set_outer)(key.hwnd, outer);
+        let ok = self.set_outer_timed(key.hwnd, outer);
         if (self.prims.window_pid)(key.hwnd) != key.pid {
             return Err(());
         }
@@ -139,10 +139,38 @@ impl<'a> LiveNative<'a> {
         if self.write_vetoed(key.hwnd) {
             return Ok(true);
         }
-        let corrected_ok = (self.prims.set_outer)(key.hwnd, corrected);
+        let corrected_ok = self.set_outer_timed(key.hwnd, corrected);
         if (self.prims.window_pid)(key.hwnd) != key.pid {
             return Err(());
         }
         Ok(corrected_ok)
+    }
+
+    /// One executed geometry setter with trace-only timing: when trace is
+    /// armed, call/return stamps strictly around the primitive on the
+    /// shared log `mono_ms` basis plus the microsecond duration ride the
+    /// pass accumulator; unarmed runs skip the record and the clocks
+    /// entirely. The setter verdict itself is unchanged and never proves
+    /// arrival (the caller re-reads the frame).
+    fn set_outer_timed(&mut self, hwnd: u64, outer: Rect) -> bool {
+        if !self.trace {
+            return (self.prims.set_outer)(hwnd, outer);
+        }
+        let call_mono_ms = super::super::trace::log_mono_ms();
+        let start = std::time::Instant::now();
+        let ok = (self.prims.set_outer)(hwnd, outer);
+        let duration_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let ret_mono_ms = super::super::trace::log_mono_ms();
+        self.frame_post_total = self.frame_post_total.saturating_add(1);
+        if self.frame_posts.len() < super::super::world_diff::MAX_FRAME_POST_DIAG {
+            self.frame_posts
+                .push(super::super::world_diff::FramePostDiag {
+                    hwnd,
+                    call_mono_ms,
+                    ret_mono_ms,
+                    duration_us,
+                });
+        }
+        ok
     }
 }

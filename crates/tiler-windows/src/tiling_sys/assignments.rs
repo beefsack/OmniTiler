@@ -34,14 +34,13 @@ pub(super) fn ensure_workspace_assignments(
             pid: window.identity.pid,
             creation: window.identity.process_creation.clone(),
         };
-        // Uncertain-hide ownership persists across visible observations: a
-        // prior single-path hide may have committed a durable ledger claim
-        // while its rescue re-read failed, so visibility alone never proves
-        // absence. Only authoritative durable-ledger evidence (see
-        // `audit_hidden_claims` resolution) clears the hold, never a visible
-        // read. Hidden-claim and HWND-recycle paths below stay authoritative.
-        // Never re-admit a claimed HWND nonce into another domain: any
-        // same-HWND hidden claim blocks assignment regardless of key.
+        // Ownership persists across visible observations: a prior hide may
+        // be accepted but still unconfirmed, with the retained claim in
+        // the owner table while the window yet reads visible, so a visible
+        // read alone never proves absence. Only the reveal/audit paths
+        // retire the claim. Never re-admit a claimed HWND nonce into
+        // another domain: any same-HWND hidden claim blocks assignment
+        // regardless of key.
         if state.hidden_claims.keys().any(|k| k.hwnd == window.hwnd) {
             continue;
         }
@@ -184,16 +183,10 @@ pub(super) fn ensure_workspace_assignments(
     // (membership without homing); later fullscreen on a lifetime-known
     // window stays a managed overlay transition.
     let _ = admit_born_fullscreen(state, me, retained, areas);
-    // One aggregate hint-query budget for the whole preamble (item 13): the
-    // slotless fixed verdicts share it, so many fresh maximized windows
-    // cannot reset the timer per row or per domain. Op assemblies keep their
-    // existing per-op budget: coupling multi-intent ticks (notably
-    // keyboard_tick) to this timer would change pre-existing move/focus
-    // budget behavior.
-    let mut hint_cx = HintCx::new();
     // First-seen maximized members bind slotless the same way; the
-    // mode-gated clear restores them on tiled.
-    let _ = admit_slotless_maximized(state, me, retained, areas, &mut hint_cx);
+    // mode-gated clear restores them on tiled. No hint query runs here:
+    // the D4 fixed verdict resolves on the worker-proven hint.
+    let _ = admit_slotless_maximized(state, me, retained, areas);
     // Trailing lifecycle is core-owned: the adapter mints nothing here.
     let _ = admitted_outputs;
     if state.active_output.is_empty()
@@ -256,8 +249,6 @@ fn queue_verified_close(state: &mut TileLoop, key: &crate::native_guards::Window
 /// - member with workspace location, token, and non-empty stored tag;
 /// - present in the raw enumeration inventory (`last_hwnds`);
 /// - no tiler hide claim for the key or the HWND (workspace hides hold);
-/// - no single-path uncertain-hide hold for the key or the HWND (a hide
-///   whose ledger may be kept but whose rescue re-read failed holds);
 /// - not minimized-omitted and not natively iconic (minimize holds);
 /// - live window (`IsWindow`), invisible (`IsWindowVisible` false),
 ///   readable uncloaked (`DWMWA_CLOAKED` false; `None` or `true` holds as
@@ -265,25 +256,15 @@ fn queue_verified_close(state: &mut TileLoop, key: &crate::native_guards::Window
 /// - lifetime-fenced alive: stored tag still reads live plus owning PID
 ///   still current and non-zero (unknown/unreadable holds).
 ///
-/// Ledger-backed hidden retirement stays with the audit path. The joint
-/// batch registers its in-memory claim before posting, but the single-path
-/// rescue re-read is fallible: an uncertain hide whose rescue read fails
-/// leaves a durable ledger claim with no owner-table entry, covered here by
-/// the uncertain-hide hold (never a close). Restart needs no marker:
-/// ledger-hidden windows cannot admit while invisible, and the tagged
-/// lifetime fences already hold.
+/// Ledger-backed hidden retirement stays with the audit path. Every hide
+/// commit registers its in-memory claim on accepted post, confirmed or
+/// still unconfirmed, so tiler hides hold here on the claim check above
+/// and never queue as an app close while the late post is outstanding.
+/// Restart needs no marker: ledger-hidden windows cannot admit while
+/// invisible, and the tagged lifetime fences already hold.
 fn external_hide_candidate(state: &TileLoop, key: &crate::native_guards::WindowKey) -> bool {
     if state.hidden_claims.contains_key(key)
         || state.hidden_claims.keys().any(|k| k.hwnd == key.hwnd)
-    {
-        return false;
-    }
-    if state.vis_diag.uncertain_hides.contains(key)
-        || state
-            .vis_diag
-            .uncertain_hides
-            .iter()
-            .any(|k| k.hwnd == key.hwnd)
     {
         return false;
     }
@@ -448,14 +429,6 @@ pub(super) fn workspace_close_cleanup(state: &mut TileLoop) {
             .defer_last
             .retain(|domain, _| live.contains(domain));
     }
-    // Uncertain-hide holds never outlive their member and never shadow a
-    // real claim: drop with membership, and resolve where the owner table
-    // now carries the durable claim (joint-path and rescue-success inserts
-    // land between ticks without touching this file).
-    state
-        .vis_diag
-        .uncertain_hides
-        .retain(|k| state.member_tokens.contains_key(k) && !state.hidden_claims.contains_key(k));
     prune_float_state(state);
 }
 

@@ -927,6 +927,7 @@ mod focus_fence_tests {
                 tag: TAG.to_owned(),
                 kind: crate::model::WindowClaimKind::Product,
                 show: crate::model::WindowShowState::default(),
+                hide_uncertain: false,
             },
             iconic: true,
         }

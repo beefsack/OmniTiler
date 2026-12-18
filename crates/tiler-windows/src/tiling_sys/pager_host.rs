@@ -1627,7 +1627,7 @@ mod pager_host_tests {
         emit_pager_cells, emit_pager_gate, foreground_elevated, foreground_elevated_detailed,
         foreground_pager_elevated, foreground_pager_elevated_detailed, inject_pending_elev_probe,
         inject_pending_elevated, inject_pending_fg_class, inject_pending_observe,
-        inject_pending_suspend, inject_pending_zorder, note_pager_suppress,
+        inject_pending_suspend, inject_pending_tag, inject_pending_zorder, note_pager_suppress,
         pager_cells_trace_signature, pager_cells_trace_value, pager_fg_surface,
         pager_suppress_diag, pager_suppress_facts, pager_suppress_signature, poll_pager_select,
     };
@@ -2992,12 +2992,23 @@ mod pager_host_tests {
         state
             .member_rects
             .insert("tok-creation-fb".to_owned(), frame);
+        // Fixture tags: bound member tags let hint lanes build (and the
+        // injected live-tag seam below proves the same lifetime), like
+        // production admission stamps.
+        state
+            .member_tags
+            .insert(key_a.clone(), "tag-creation-fa".to_owned());
+        state
+            .member_tags
+            .insert(key_b.clone(), "tag-creation-fb".to_owned());
         let areas = vec![super::MonitorArea {
             device: output.clone(),
             work: pager_full(),
             full: pager_full(),
             dpi: 96,
         }];
+        inject_pending_tag(911, Some("tag-creation-fa".to_owned()));
+        inject_pending_tag(912, Some("tag-creation-fb".to_owned()));
         inject_pending_observe(
             vec![
                 live_observed_hwnd(911, 7, "creation-fa", frame),

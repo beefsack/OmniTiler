@@ -75,6 +75,40 @@ thread_local! {
     /// [`clear_pending_seams`].
     pub(super) static INJECTED_ELEVATED_SEQ: std::cell::RefCell<std::collections::VecDeque<bool>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// Scripted live-fullscreen verdicts for the hint gate (test-only,
+    /// offline): `Some(Some(true))` fullscreen, `Some(Some(false))`
+    /// proven non-fullscreen, `Some(None)` unreadable. Consumed only by
+    /// `minmax::live_fullscreen_verdict`; unscripted HWNDs fall through
+    /// to the native reads. Cleared by [`clear_pending_seams`].
+    #[allow(clippy::missing_const_for_thread_local)]
+    static INJECTED_FULLSCREEN: std::cell::RefCell<std::collections::HashMap<u64, Option<bool>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static INJECTED_FULLSCREEN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Script one live-fullscreen verdict for the hint gate (test-only).
+/// Activates the seam: unscripted HWNDs then read unreadable (`None`)
+/// without a native call, keeping fake-window fixtures native-free.
+#[cfg(test)]
+pub(super) fn inject_live_fullscreen(hwnd: u64, verdict: Option<bool>) {
+    INJECTED_FULLSCREEN.with(|map| {
+        map.borrow_mut().insert(hwnd, verdict);
+    });
+    INJECTED_FULLSCREEN_ACTIVE.with(|active| active.set(true));
+}
+
+/// Scripted live-fullscreen verdict for `hwnd` when the seam is active
+/// (test-only): outer `None` means no script stands in. When active but
+/// unscripted for this HWND, returns `Some(None)` (unreadable) without a
+/// native call so fixtures stay native-free.
+#[cfg(test)]
+pub(super) fn live_fullscreen_scripted(hwnd: u64) -> Option<Option<bool>> {
+    if INJECTED_FULLSCREEN_ACTIVE.with(|active| active.get()) {
+        return Some(
+            INJECTED_FULLSCREEN.with(|map| map.borrow().get(&hwnd).copied().unwrap_or(None)),
+        );
+    }
+    None
 }
 
 /// Inject one observed/enumeration snapshot for offline ticks (test-only).
@@ -214,6 +248,10 @@ pub(super) fn clear_pending_seams() {
     INJECTED_ELEVATED_SEQ.with(|slot| {
         slot.borrow_mut().clear();
     });
+    INJECTED_FULLSCREEN.with(|map| {
+        map.borrow_mut().clear();
+    });
+    INJECTED_FULLSCREEN_ACTIVE.with(|active| active.set(false));
     clear_test_hints();
 }
 

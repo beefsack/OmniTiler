@@ -303,6 +303,23 @@ impl Drop for DpiObserver {
     }
 }
 
+/// Full `rcMonitor` bounds of the monitor nearest `hwnd`, for the
+/// captionless-fullscreen containment re-read. `None` on monitor-info
+/// failure fails open at callers that pair it with a style check: a bare
+/// style never classifies fullscreen alone.
+pub fn monitor_full_for_window(hwnd: u64) -> Option<RECT> {
+    let monitor = unsafe { MonitorFromWindow(hwnd_of(hwnd), MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast()) } == 0 {
+        return None;
+    }
+    Some(info.monitorInfo.rcMonitor)
+}
+
 /// Whether `hwnd`'s nearest monitor is the named output.
 fn observer_device_matches(hwnd: HWND, device: &str) -> bool {
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };

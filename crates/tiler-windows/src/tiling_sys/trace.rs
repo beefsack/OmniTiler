@@ -17,6 +17,26 @@ pub(crate) fn log_mono_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+/// Trace-only monotonic-to-wall calibration sample: one Unix-ms reading
+/// bracketed by `log_mono_ms` lower/upper bounds on the shared log
+/// basis, for the daemon `tile-start` row. A live fixture records its
+/// own controller UTC around daemon start and proves the daemon
+/// interval against this bracket with margin; consumer code must error
+/// when the calibration is absent rather than guess an offset. `None`
+/// only when the wall clock reads before the Unix epoch. Std
+/// `SystemTime` only: no new FFI, no clock when trace is off (callers
+/// gate on trace).
+pub(crate) fn wall_clock_calibration() -> Option<(u64, u64, u64)> {
+    let lo = log_mono_ms();
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let hi = log_mono_ms();
+    Some((lo, unix_ms, hi))
+}
+
 pub(super) fn log_json_at(owner: &crate::owner_log::OwnerLog, mut value: serde_json::Value) {
     if let Some(row) = value.as_object_mut()
         && row.get("mono_ms").is_none()
@@ -55,6 +75,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("trace log dir");
         dir.join("run.log")
+    }
+
+    #[test]
+    fn wall_clock_calibration_brackets_one_unix_reading() {
+        let unix_ms_of = |at: std::time::SystemTime| {
+            at.duration_since(std::time::UNIX_EPOCH)
+                .expect("wall clock after epoch")
+                .as_millis() as u64
+        };
+        let before = unix_ms_of(std::time::SystemTime::now());
+        let (lo, unix_ms, hi) = wall_clock_calibration().expect("calibration sample");
+        let after = unix_ms_of(std::time::SystemTime::now());
+        assert!(lo <= hi, "mono bracket ordered: {lo}..{hi}");
+        assert!(
+            before <= unix_ms && unix_ms <= after,
+            "unix reading inside surrounding reads: {before} <= {unix_ms} <= {after}"
+        );
+        // Same basis as the log stamp: the bracket sits on the shared
+        // process-relative clock, never a wall-derived value.
+        assert!(hi >= log_mono_ms().saturating_sub(1));
     }
 
     #[test]

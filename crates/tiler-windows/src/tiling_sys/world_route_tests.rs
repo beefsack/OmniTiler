@@ -1534,6 +1534,400 @@ fn co_woken_active_turn_consumes_pending_motion_notify() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn hintwake_gate() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
+    static GATE: std::sync::LazyLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+        std::sync::LazyLock::new(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    &GATE
+}
+
+fn hintwake_responder(request: super::HintRequest) -> super::HintResult {
+    let (lock, available) = hintwake_gate();
+    let mut released = lock.lock().unwrap();
+    while !*released {
+        released = available.wait(released).unwrap();
+    }
+    drop(released);
+    super::HintResult {
+        sample: request.sample,
+        hints: tiler_core::size_hints::WindowSizeHints {
+            min_w: Some(320),
+            min_h: Some(240),
+            max_w: Some(2560),
+            max_h: Some(1440),
+        },
+        outcome: super::HintOutcome::Hint,
+        generation: request.generation,
+        ticket: request.ticket,
+        cancelled: false,
+    }
+}
+
+#[test]
+fn pure_hint_completion_wakes_active_turn_and_merges() {
+    // Pure hint wake regression: a worker completion carries no hook
+    // edge and no other wake. The active tick must promote pending
+    // results before its idle skip, enter the observation, and merge
+    // them instead of stranding behind an unrelated wake.
+    clear_pending_seams();
+    *hintwake_gate().0.lock().unwrap() = false;
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    let key = crate::native_guards::WindowKey {
+        hwnd: 501_900,
+        pid: 9901,
+        creation: "proc-hintwake".to_owned(),
+    };
+    state.member_tokens.insert(key.clone(), "w1".to_owned());
+    state.member_tags.insert(key.clone(), "tag-hw".to_owned());
+    state.member_identity.insert(
+        key.clone(),
+        crate::model::ProcessIdentity {
+            pid: key.pid,
+            process_creation: key.creation.clone(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        },
+    );
+    super::inject_pending_tag(key.hwnd, Some("tag-hw".to_owned()));
+    state.hint_worker = super::hint_worker::HintWorker::try_new_with_responder(hintwake_responder);
+    let mut window = observed_window();
+    window.hwnd = key.hwnd;
+    window.identity.hwnd = key.hwnd;
+    window.identity.pid = key.pid;
+    window.identity.process_creation = key.creation.clone();
+    window.member_tag = Some("tag-hw".to_owned());
+    let observed = vec![window];
+    let (dir, store, areas, _) = route_dirs("hint-completion-wake");
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(observed.clone(), Vec::new(), false);
+    // First turn submits; the gated responder cannot complete yet.
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, true);
+    assert!(matches!(flow, TickFlow::Done));
+    assert!(
+        !state.hint_logged.contains_key("w1"),
+        "pending newcomer publishes nothing yet"
+    );
+    // Release the completion; it lands with no other wake pending.
+    {
+        let mut released = hintwake_gate().0.lock().unwrap();
+        *released = true;
+        hintwake_gate().1.notify_all();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !state
+        .hint_worker
+        .as_ref()
+        .is_some_and(|worker| worker.has_results())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hint completion never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Pure hint turn: no wake flag, no events. It must not idle-skip.
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Done),
+        "pure hint completion must enter the tick, not idle-skip"
+    );
+    assert_eq!(
+        state.hint_logged.get("w1").and_then(|hints| hints.min_w),
+        Some(320),
+        "completion merged on the pure hint wake"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stage the `pure_hint_completion_wakes_active_turn_and_merges`
+/// fixture up to a landed-but-undrained completion: first turn submits
+/// (gated responder), then the gate releases and the test waits for
+/// `has_results`. Returns `(state, dir, store, areas)` with the
+/// completion parked in the worker; the caller injects the observe
+/// seam for the turn under test.
+fn staged_hint_completion(
+    tag: &str,
+) -> (
+    super::TileLoop,
+    std::path::PathBuf,
+    crate::storage::LedgerStore,
+    Vec<MonitorArea>,
+) {
+    clear_pending_seams();
+    *hintwake_gate().0.lock().unwrap() = false;
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    let key = crate::native_guards::WindowKey {
+        hwnd: 501_900,
+        pid: 9901,
+        creation: "proc-hintwake".to_owned(),
+    };
+    state.member_tokens.insert(key.clone(), "w1".to_owned());
+    state.member_tags.insert(key.clone(), "tag-hw".to_owned());
+    state.member_identity.insert(
+        key.clone(),
+        crate::model::ProcessIdentity {
+            pid: key.pid,
+            process_creation: key.creation.clone(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        },
+    );
+    super::inject_pending_tag(key.hwnd, Some("tag-hw".to_owned()));
+    state.hint_worker = super::hint_worker::HintWorker::try_new_with_responder(hintwake_responder);
+    let mut window = observed_window();
+    window.hwnd = key.hwnd;
+    window.identity.hwnd = key.hwnd;
+    window.identity.pid = key.pid;
+    window.identity.process_creation = key.creation.clone();
+    window.member_tag = Some("tag-hw".to_owned());
+    let observed = vec![window];
+    let (dir, store, areas, _) = route_dirs(tag);
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(observed, Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, true);
+    assert!(matches!(flow, TickFlow::Done), "staging turn submits");
+    {
+        let mut released = hintwake_gate().0.lock().unwrap();
+        *released = true;
+        hintwake_gate().1.notify_all();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !state
+        .hint_worker
+        .as_ref()
+        .is_some_and(|worker| worker.has_results())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hint completion never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    (state, dir, store, areas)
+}
+
+#[test]
+fn hint_results_on_coincident_command_turn_enter_owed_observation() {
+    // B3 stranded shape (events lane): a command batch drains on the
+    // same turn the hint completion lands, the lane enters no world
+    // tick, and `hook_drain_woke` is false. The owed observation
+    // (`has_results && !entered_world_tick`) must still collect and
+    // merge instead of waiting for an unrelated wake. The injected
+    // reconcile short-circuit records the owed pass as a tick only, so
+    // the merge assertion rides the follow-up pure hint turn: the owed
+    // pass is what re-promotes the parked results on that turn.
+    let (mut state, dir, store, areas) = staged_hint_completion("hint-cmd-owed");
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    let mut window = observed_window();
+    window.hwnd = 501_900;
+    window.identity.hwnd = 501_900;
+    window.identity.pid = 9901;
+    window.identity.process_creation = "proc-hintwake".to_owned();
+    window.member_tag = Some("tag-hw".to_owned());
+    inject_pending_observe(vec![window.clone()], Vec::new(), false);
+    state.keyboard.takeover = true;
+    let delta = drive_command_lane(
+        &mut state,
+        &me,
+        &dir,
+        &store,
+        &areas,
+        vec![keyup_intent()],
+        false,
+    );
+    assert_eq!(
+        delta, 1,
+        "coincident command turn owes one observation for the hint results"
+    );
+    assert!(
+        state
+            .hint_worker
+            .as_ref()
+            .is_some_and(|worker| worker.has_results()),
+        "injected short-circuit leaves results parked for the observing turn"
+    );
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(vec![window], Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(matches!(flow, TickFlow::Done));
+    assert_eq!(
+        state.hint_logged.get("w1").and_then(|hints| hints.min_w),
+        Some(320),
+        "stranded completion merged after the owed pass"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hint_results_survive_enum_failed_owed_pass_without_spinning() {
+    // B3 enum-failed shape: the owed pass runs but enumeration fails,
+    // so no world tick enters and the results stay parked in the
+    // worker (drained only on an observing tick). The run-loop
+    // backoff (armed by the caller on `entered == false`) bounds the
+    // retry; here the tick itself must leave the results undrained
+    // and unmerged, then merge cleanly once enumeration succeeds.
+    let (mut state, dir, store, areas) = staged_hint_completion("hint-enum-fail");
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), true);
+    state.keyboard.takeover = true;
+    let _delta = drive_command_lane(
+        &mut state,
+        &me,
+        &dir,
+        &store,
+        &areas,
+        vec![keyup_intent()],
+        false,
+    );
+    // The injected short-circuit still records the owed pass as a
+    // tick delta; the contract under test is that no world tick
+    // entered, so the results stay parked (the run-loop backoff
+    // bounds the retry) instead of merging or spinning.
+    assert!(
+        state
+            .hint_worker
+            .as_ref()
+            .is_some_and(|worker| worker.has_results()),
+        "results stay parked after the failed pass (backoff retries, no zero-spin)"
+    );
+    assert!(
+        !state.hint_logged.contains_key("w1"),
+        "no merge without an observation"
+    );
+    // Enumeration recovers: the parked results merge on the next turn
+    // with no unrelated wake (pure hint wake promotes again).
+    let mut window = observed_window();
+    window.hwnd = 501_900;
+    window.identity.hwnd = 501_900;
+    window.identity.pid = 9901;
+    window.identity.process_creation = "proc-hintwake".to_owned();
+    window.member_tag = Some("tag-hw".to_owned());
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(vec![window], Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(matches!(flow, TickFlow::Done));
+    assert_eq!(
+        state.hint_logged.get("w1").and_then(|hints| hints.min_w),
+        Some(320),
+        "parked results merge once enumeration succeeds"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn due_retry_behind_enum_failure_parks_until_observation_recovers() {
+    // Spot-check shape: a due unproven retry (no undrained results)
+    // promotes the tick, enumeration fails so no world tick enters,
+    // and the retry stays armed (the run-loop backoff now covers this
+    // owed kind too) instead of re-staging every pass. Once
+    // enumeration recovers the same due retry re-offers on the next
+    // eligible turn with no unrelated wake.
+    clear_pending_seams();
+    let mut state = test_state();
+    state.ensure_device("DEV1");
+    let key = crate::native_guards::WindowKey {
+        hwnd: 501_950,
+        pid: 9903,
+        creation: "proc-retry-enum".to_owned(),
+    };
+    state.member_tokens.insert(key.clone(), "w1".to_owned());
+    state.member_tags.insert(key.clone(), "tag-re".to_owned());
+    state.member_identity.insert(
+        key.clone(),
+        crate::model::ProcessIdentity {
+            pid: key.pid,
+            process_creation: key.creation.clone(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\Apps\\app.exe".to_owned(),
+        },
+    );
+    super::inject_pending_tag(key.hwnd, Some("tag-re".to_owned()));
+    let mut window = observed_window();
+    window.hwnd = key.hwnd;
+    window.identity.hwnd = key.hwnd;
+    window.identity.pid = key.pid;
+    window.identity.process_creation = key.creation.clone();
+    window.member_tag = Some("tag-re".to_owned());
+    let observed = vec![window];
+    let (dir, store, areas, _) = route_dirs("hint-retry-enum-fail");
+    let me = route_me();
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(observed.clone(), Vec::new(), false);
+    // Seed through one observing turn, then arm a due retry as an
+    // accepted unproven failure would (proven stays None). The
+    // seeding turn may create the entry via the refresh lanes; when
+    // it does not (injected short-circuit), insert the exact row.
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, true);
+    assert!(matches!(flow, TickFlow::Done), "seeding turn observes");
+    state.hint_entries.insert(
+        key.clone(),
+        super::hints::HintEntry::new("w1".to_owned(), "tag-re".to_owned()),
+    );
+    let due = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    for entry in state.hint_entries.values_mut() {
+        entry.retry_at = Some(due);
+        entry.retry_attempts = 1;
+    }
+    assert_eq!(
+        super::rows::hint_retry_at(&state),
+        Some(due),
+        "retry armed and due"
+    );
+    assert!(
+        !state
+            .hint_worker
+            .as_ref()
+            .is_some_and(|worker| worker.has_results()),
+        "no undrained results on this shape"
+    );
+    // Enum-failed turn: the due retry promotes, enumeration fails, no
+    // world tick enters, nothing re-offers, retry stays armed.
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), true);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(
+        matches!(flow, TickFlow::Done),
+        "due retry promotes the enum-failed turn instead of idle-skipping"
+    );
+    assert_eq!(
+        super::rows::hint_retry_at(&state),
+        Some(due),
+        "failed observation leaves the due retry armed for the bounded backoff"
+    );
+    // Enumeration recovers: the still-due retry re-offers on the next
+    // eligible turn (consumed by the refreshing tick) with no other wake.
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(observed, Vec::new(), false);
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    assert!(matches!(flow, TickFlow::Done));
+    assert!(
+        super::rows::hint_retry_at(&state).is_none_or(|at| at > due),
+        "recovering observation consumes or re-arms the retry, never spins due"
+    );
+    clear_pending_seams();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Drive one production active-tick turn with an explicit wake flag and
 /// return its flow (the command-lane driver above always passes a wake).
 /// No gesture deadline expired on this turn.
@@ -1974,6 +2368,8 @@ fn gesture_deadline_expiry_alone_reaches_preview_refresh() {
             pager_maintenance_at: None,
             pager_retry_at: None,
             pager_icon_retry_at: None,
+            hint_retry_at: None,
+            hint_observe_backoff_until: None,
             gaming_due_at: None,
             monitor_due_at: None,
             run_end: None,
@@ -2117,7 +2513,14 @@ fn pager_sync_only_staged_turn_does_not_promote_sampling() {
     state.pager_presented_rev = Some(rev.wrapping_sub(1));
     assert!(super::pager_host::pager_revision_pending(&state));
     assert_eq!(
-        super::run_loop_wait::staged_source(&state, &None, false, &areas),
+        super::run_loop_wait::staged_source_with_hint(
+            &state,
+            &None,
+            false,
+            &areas,
+            None,
+            std::time::Instant::now()
+        ),
         Some("pager-sync"),
         "only the pager-sync leg stages this wait"
     );

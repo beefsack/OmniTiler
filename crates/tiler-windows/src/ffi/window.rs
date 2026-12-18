@@ -362,8 +362,10 @@ pub struct MinmaxQuery {
     pub info: MINMAXINFO,
 }
 
-pub fn query_minmax(hwnd: u64, timeout_ms: u32) -> MinmaxQuery {
-    let mut info = seed_minmax_info(dpi_for_window(hwnd));
+pub fn query_minmax(hwnd: u64, timeout_ms: u32, seed: MINMAXINFO) -> MinmaxQuery {
+    // The caller seeds once at its sampled DPI; never re-seed from an
+    // independently sampled DPI here.
+    let mut info = seed;
     let mut result: usize = 0;
     let sent = unsafe {
         SetLastError(0);

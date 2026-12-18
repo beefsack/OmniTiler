@@ -363,10 +363,11 @@ pub mod sys {
     /// mutex following the Settings singleton pattern
     /// (`Local\OmniTilerProduct-{sid}`). `Ok(None)` means a live product
     /// owner in this session already holds it. The reservation is taken
-    /// before every startup side effect (recovery reclaim, first-run
-    /// prompt) and held through owner cleanup; the recovery store below
-    /// remains the sole restore/lease authority — the reservation only
-    /// makes overlapping product startups idempotent, atomically, with
+    /// before every startup side effect (startup restore/adoption,
+    /// first-run prompt) and held through owner cleanup; the recovery
+    /// store below remains the sole restore/lease authority; the
+    /// reservation only makes overlapping product startups idempotent,
+    /// atomically, with
     /// no readiness inspection. The OS releases it if the holder dies.
     fn acquire_product_reservation(
         me: &crate::model::ProcessIdentity,
@@ -389,10 +390,12 @@ pub mod sys {
     /// `SPI_SETWINARRANGING FALSE` effect with ledger-backed conditional
     /// restoration.
     ///
-    /// Dead-owner residue is reclaimed before the new owner commits. The
-    /// crash watcher is managed centrally by the guarded run below: spawned
-    /// before the body, stopped after the reveal, and left running when the
-    /// reveal keeps residue so owner exit still triggers recovery.
+    /// Dead-owner residue is restored under the startup lease inside the
+    /// guarded run below: a clean sweep commits empty, and holds-only
+    /// residue is adopted at the initial commit. The crash watcher is
+    /// managed centrally by the guarded run: spawned before the body,
+    /// stopped after the reveal, and left running when the reveal keeps
+    /// residue so owner exit still triggers recovery.
     ///
     /// Overlapping product startups are idempotent before any side
     /// effect: after the medium-integrity guard, the product reservation
@@ -425,7 +428,6 @@ pub mod sys {
         // exits alike). Install failure degrades (default handler
         // stands), never a refused run.
         let _console_guard = crate::tray_sys::ConsoleControlGuard::install();
-        crate::product_hide::sys::reclaim_dead_residue()?;
         match run_guarded(
             &dir,
             &me,
@@ -715,15 +717,20 @@ pub mod sys {
 
     /// Graceful product teardown reveals claims on success and error paths.
     /// Reports structured JSON without native IDs and preserves the caller's
-    /// result. Returns true
-    /// when residue was kept (the watcher must stay running in that case so
-    /// owner exit still triggers recovery).
+    /// result. Returns true only when the crash watcher must stay running:
+    /// a genuine reveal error (the Err-derived claims from
+    /// `reveal_all_product`) keeps it so owner exit still triggers recovery.
+    /// A typed verified-visible pending hold (`Ok(Uncertain)`, whose ledger
+    /// row and nonce the reveal kept) is residue but not a watcher reason:
+    /// with no genuine error alongside, the watcher stops cleanly and the
+    /// slim ledger row is left for a later restore or adoption pass. The
+    /// caller ORs in pending durable preimages, which keep the watcher.
     fn teardown_product_claims(
         owner: &crate::owner_log::OwnerLog,
         me: &crate::model::ProcessIdentity,
         store: &LedgerStore,
     ) -> bool {
-        let (outcomes, _) = crate::product_hide::sys::reveal_all_product(store, me);
+        let (outcomes, genuine) = crate::product_hide::sys::reveal_all_product(store, me);
         if outcomes.is_empty() {
             return false;
         }
@@ -736,13 +743,14 @@ pub mod sys {
                 crate::product_hide::ProductTeardown::Uncertain => "uncertain",
             })
             .collect();
-        let uncertain = crate::product_hide::teardown_keep_ledger(&outcomes);
+        let residue = crate::product_hide::teardown_keep_ledger(&outcomes);
+        let keep_watcher = !genuine.is_empty();
         owner.append_value(&serde_json::json!({
             "event": "product-hide-teardown",
             "outcomes": summary,
-            "residue": uncertain,
+            "residue": residue,
         }));
-        uncertain
+        keep_watcher
     }
 
     fn run_guarded(
@@ -763,8 +771,19 @@ pub mod sys {
             snap_prevention,
         } = config;
         let store = open_store(dir)?;
-        if committed_or_none(&store)?.is_some() {
-            return Err(err("refuse: ledger committed until stopped cleanup"));
+        // Product startups restore a dead owner's record under this same
+        // lease (no separate preflight lease): a clean sweep removes the
+        // ledger and the normal empty commit follows, while holds-only
+        // residue is adopted at the initial commit below. Genuinely
+        // unresolved residue refuses startup with the slim ledger kept.
+        // The spike path keeps the plain committed-ledger refusal.
+        let mut adopt_from: Option<crate::model::ProcessIdentity> = None;
+        if let Some(existing) = committed_or_none(&store)? {
+            if !product {
+                return Err(err("refuse: ledger committed until stopped cleanup"));
+            }
+            let outcome = restore_under_lease(&store, Some(&existing.owner))?;
+            adopt_from = startup_adoption_candidate(&outcome, &existing.owner)?;
         }
         cleanup_own_stop(dir, &me.process_creation)?;
         // No live owner holds the lease here: any workspace request residue is
@@ -818,9 +837,18 @@ pub mod sys {
             windows,
             mouse_snap: None,
         };
-        store
-            .commit(&record)
-            .map_err(|e| err(format!("error: ledger commit: {e}")))?;
+        // Initial ledger commit point: adopted holds keep their exact rows
+        // under the new owner (re-verified here, fail closed); every other
+        // startup commits the normal empty record.
+        let adopted_holds = if let Some(old_owner) = &adopt_from {
+            adopt_startup_holds(&store, me, old_owner)?;
+            true
+        } else {
+            store
+                .commit(&record)
+                .map_err(|e| err(format!("error: ledger commit: {e}")))?;
+            false
+        };
         // Product crash watcher starts after the commit and before the body
         // (no hide can precede it) so a crash past any later commit still
         // auto-reveals. Diagnostics-only runs never spawn one.
@@ -829,7 +857,13 @@ pub mod sys {
             match crate::product_hide::sys::spawn_watcher(me, dir) {
                 Ok(child) => watcher = Some(child),
                 Err(e) => {
-                    let _ = std::fs::remove_file(dir.join(LEDGER_FILE_NAME));
+                    // Adopted claims are never deleted on a watcher failure:
+                    // the ledger stays under this owner for the next
+                    // restore/adoption. The no-claim branch removes its
+                    // just-committed empty record as before.
+                    if !adopted_holds {
+                        let _ = std::fs::remove_file(dir.join(LEDGER_FILE_NAME));
+                    }
                     cleanup_stale_workspace_request(dir);
                     cleanup_stale_directional_request(dir);
                     cleanup_stale_send_output_request(dir);
@@ -987,14 +1021,17 @@ pub mod sys {
             for w in &record.windows {
                 // Hidden claims verify identity-only: a safely hidden
                 // retained member may read maximized or captionless, which
-                // the strict admission gates would refuse.
+                // the strict admission gates would refuse. A row marked
+                // unconfirmed may yet read visible while its accepted
+                // hide post is outstanding; only an unmarked row reading
+                // visible refuses readiness.
                 let snap = match crate::product_hide::sys::query_recovery(w.hwnd, &record.owner) {
                     Ok(s) => s,
                     Err(_) => return not_ready(),
                 };
                 if snap.process != w.process
                     || snap.nonce.as_deref() != Some(w.tag.as_str())
-                    || snap.visible
+                    || (snap.visible && !w.hide_uncertain)
                 {
                     return not_ready();
                 }
@@ -1051,18 +1088,116 @@ pub mod sys {
         Ok(!alive)
     }
 
+    /// Same-lease dead-owner restore result, shared by the CLI restore, the
+    /// crash watcher, and a later startup adoption pass. Expected holds are
+    /// the verified-visible pending claims (typed `Ok(Uncertain)` from the
+    /// reveal): their ledger rows and nonces stay for a later restore or
+    /// adoption, but they are not genuine failures. Genuine unresolved rows
+    /// are reveal errors, and a Snap claim that could not be resolved (read
+    /// failure, unverified setter, or a failed relinquish persist) also
+    /// stays. `windows` counts the committed rows at sweep start.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub(crate) struct LeaseRestoreOutcome {
+        pub windows: usize,
+        pub snap_restored: bool,
+        pub verified_visible_holds: Vec<crate::model::WindowIdentity>,
+        pub unresolved_windows: Vec<crate::model::WindowIdentity>,
+        pub snap_unresolved: bool,
+    }
+
+    impl LeaseRestoreOutcome {
+        /// True when any exact claim or the Snap claim remains unresolved
+        /// for a reason other than the expected verified-visible holds.
+        #[must_use]
+        pub fn has_genuine_unresolved(&self) -> bool {
+            !self.unresolved_windows.is_empty() || self.snap_unresolved
+        }
+
+        /// True when the slim ledger residue is kept: any unresolved row
+        /// (expected hold or genuine) or an unresolved owned Snap claim.
+        /// Only a fully resolved sweep removes the ledger file.
+        #[must_use]
+        pub fn keeps_ledger(&self) -> bool {
+            !self.verified_visible_holds.is_empty() || self.has_genuine_unresolved()
+        }
+    }
+
+    /// Startup adoption candidate from a same-lease restore outcome: `None`
+    /// for a clean sweep (the ledger file is gone), `Some(old_owner)` for
+    /// holds-only residue, and a refusal for genuinely unresolved rows or
+    /// Snap. Adoption itself is re-verified at the initial commit point in
+    /// [`adopt_startup_holds`].
+    fn startup_adoption_candidate(
+        outcome: &LeaseRestoreOutcome,
+        old_owner: &crate::model::ProcessIdentity,
+    ) -> Result<Option<crate::model::ProcessIdentity>> {
+        if outcome.has_genuine_unresolved() {
+            return Err(err(format!(
+                "refuse: dead-owner residue unresolved unresolved_windows={} mouse_snap_unresolved={}",
+                outcome.unresolved_windows.len(),
+                outcome.snap_unresolved,
+            )));
+        }
+        if outcome.keeps_ledger() {
+            return Ok(Some(old_owner.clone()));
+        }
+        Ok(None)
+    }
+
+    /// Adopt holds-only dead-owner residue at the initial ledger commit
+    /// point. Re-reads the committed record under this lease: the exact
+    /// old owner must still own it, no owned Snap claim may remain, and
+    /// every surviving row must still prove as an exact marked-visible
+    /// claim (`marked_visible` fails closed on unreadable reads, so a
+    /// hide landing late or a recycled window refuses here instead of
+    /// adopting). Only then does the exact-owner-checked atomic adoption
+    /// replace the owner, preserving version, rows, and preimage. Every
+    /// refusal leaves the old record untouched for a later restore.
+    fn adopt_startup_holds(
+        store: &LedgerStore,
+        me: &crate::model::ProcessIdentity,
+        old_owner: &crate::model::ProcessIdentity,
+    ) -> Result<()> {
+        let Some(current) = committed_or_none(store)? else {
+            return Err(err("refuse: adopted ledger missing at startup commit"));
+        };
+        if current.owner != *old_owner {
+            return Err(err("refuse: ledger owner changed at startup adoption"));
+        }
+        if mouse_snap_owned(current.mouse_snap) || current.windows.is_empty() {
+            return Err(err("refuse: startup adoption residue not holds-only"));
+        }
+        for claim in &current.windows {
+            if !crate::product_hide::sys::marked_visible(old_owner, claim) {
+                return Err(err("refuse: startup adoption claim not marked-visible"));
+            }
+        }
+        match store.adopt_dead_owner(old_owner, me) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(err("refuse: ledger owner changed at startup adoption")),
+            Err(crate::storage::StorageError::Ledger(_)) => Err(err("refuse: corrupt ledger")),
+            Err(crate::storage::StorageError::LockContended) => {
+                Err(err("refuse: another owner holds the store"))
+            }
+            Err(e) => Err(err(format!("error: ledger commit: {e}"))),
+        }
+    }
+
     /// Dead-owner independent restore under an already-held lease: verified
     /// hidden windows (helper and product claims) plus the optional Snap
     /// preimage. `expected` binds the exact owner while the lock is held; a
     /// replacement ledger refuses with `owner-replaced` instead of touching
     /// it. Product nonces leave only after a verified reveal or release;
-    /// missing/destroyed/recycled windows retire with no writes; uncertain
-    /// identities refuse and retain the ledger. Returns the window count and
-    /// whether a Snap write ran.
+    /// missing/destroyed/recycled windows retire with no writes. The full
+    /// sweep runs in [`restore_sweep_under_lease`]: every row is attempted,
+    /// Snap is decided independently of the rows, dead-owner requests are
+    /// cleaned, and the ledger file is removed only when nothing remains
+    /// unresolved. Residue cases return `Ok` with the typed outcome (the
+    /// slim ledger is kept); pre-sweep refusals stay `Err`.
     pub(crate) fn restore_under_lease(
         store: &LedgerStore,
         expected: Option<&crate::model::ProcessIdentity>,
-    ) -> Result<(usize, bool)> {
+    ) -> Result<LeaseRestoreOutcome> {
         let dir = ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
         let me = medium_caller()?;
         let Some(record) = committed_or_none(store)? else {
@@ -1081,7 +1216,7 @@ pub mod sys {
             // No committed owner means no live icon: prune a crash ghost, if
             // any, through the stable project GUID (tolerant, unclaimed).
             let _ = crate::tray_sys::remove_stale_icon();
-            return Ok((0, false));
+            return Ok(LeaseRestoreOutcome::default());
         };
         if !caller_owns(&me, &record)? {
             return Err(err("refuse: owner mismatch"));
@@ -1104,69 +1239,121 @@ pub mod sys {
         // ghost through the stable GUID before revealing windows (tolerant,
         // unclaimed; same-user trust like every recovery step here).
         let _ = crate::tray_sys::remove_stale_icon();
+        restore_sweep_under_lease(
+            &dir,
+            store,
+            &record,
+            || crate::mouse_snap::sys::get().ok(),
+            || crate::mouse_snap::sys::set_verified(true),
+        )
+    }
+
+    /// Full dead-owner sweep under an already-held lease, after the caller
+    /// proved caller ownership, the exact-owner binding, and owner death
+    /// (and ran the durable-preimage and tray pre-steps). `record` is the
+    /// committed snapshot at sweep start; per-claim reveals trim the
+    /// durable rows under the same lease as they resolve. Every row is
+    /// attempted: hidden rows reveal, absent/recycled rows retire through
+    /// the reveal, verified-visible pending holds keep their row and
+    /// nonce, and genuine errors keep their row without stopping later
+    /// rows. Snap is then decided independently of the rows. Dead-owner
+    /// request markers are cleaned either way. The ledger file is removed
+    /// only when nothing remains unresolved (no holds, no genuine rows,
+    /// no unresolved owned Snap); otherwise the file stays as the slim
+    /// residue (unresolved rows plus any unresolved Snap claim). A
+    /// resolved Snap claim is relinquished into that residue with one
+    /// persist when rows remain; when the ledger is about to be removed
+    /// the relinquish write is skipped, since per-claim reveals already
+    /// trimmed the file and deletion cleans the claim with no extra
+    /// synced write. The Snap live read and the verified restore setter
+    /// are leaf seams: production passes the native calls, tests script
+    /// them without native actions.
+    fn restore_sweep_under_lease(
+        dir: &Path,
+        store: &LedgerStore,
+        record: &RecoveryLedger,
+        snap_live: impl FnOnce() -> Option<bool>,
+        snap_set_true: impl FnOnce() -> Result<bool>,
+    ) -> Result<LeaseRestoreOutcome> {
+        let mut outcome = LeaseRestoreOutcome {
+            windows: record.windows.len(),
+            ..LeaseRestoreOutcome::default()
+        };
         for w in &record.windows {
             match crate::product_hide::sys::reveal_product_claim(store, &record.owner, w) {
-                Ok(_) => {}
-                Err(e) => {
-                    let msg = e.to_string();
-                    // Retired claims already cleaned their ledger note;
-                    // uncertain identities keep the residue.
-                    if msg.starts_with("uncertain:") || msg.starts_with("error:") {
-                        return Err(e);
-                    }
-                    return Err(err(format!("refuse: restore hwnd={} {msg}", w.hwnd)));
+                // Verified-visible pending hold: the reveal kept the
+                // nonce and the ledger note; record the exact claim and
+                // move on without any live-window wait.
+                Ok(crate::product_hide::ProductTeardown::Uncertain) => {
+                    outcome.verified_visible_holds.push(w.clone());
                 }
+                Ok(_) => {}
+                Err(_) => outcome.unresolved_windows.push(w.clone()),
             }
         }
-        let mut snap_restored = false;
         if mouse_snap_owned(record.mouse_snap) {
-            let live = crate::mouse_snap::sys::get().ok();
-            match mouse_snap_restore_decision(record.mouse_snap, live) {
-                MouseSnapRestoreDecision::Restore => {
-                    match crate::mouse_snap::sys::set_verified(true) {
-                        Ok(true) => snap_restored = true,
-                        Ok(false) => {
-                            return Err(err("error: mouse-snap restore mismatch"));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                // Foreign `TRUE` drift: preserve it, clean the resolved claim
-                // with the windows below. No write under any drift.
+            match mouse_snap_restore_decision(record.mouse_snap, snap_live()) {
+                MouseSnapRestoreDecision::Restore => match snap_set_true() {
+                    // Verified TRUE readback completes the activation.
+                    Ok(true) => outcome.snap_restored = true,
+                    Ok(false) | Err(_) => outcome.snap_unresolved = true,
+                },
+                // Foreign `TRUE` drift: preserve it, no write under drift;
+                // the resolved claim is relinquished below or with the
+                // ledger deletion.
                 MouseSnapRestoreDecision::PreserveDrift => {}
                 MouseSnapRestoreDecision::NoOwnedMutation => {}
                 MouseSnapRestoreDecision::UncertainRetain => {
-                    return Err(err("error: mouse-snap preimage read failed"));
+                    outcome.snap_unresolved = true;
                 }
             }
         }
-        let count = record.windows.len();
-        cleanup_own_stop(&dir, &record.owner.process_creation)?;
-        cleanup_own_workspace_request(&dir, &record.owner.process_creation);
-        cleanup_own_directional_request(&dir, &record.owner.process_creation);
-        cleanup_own_send_output_request(&dir, &record.owner.process_creation);
-        cleanup_own_migrate_workspace_request(&dir, &record.owner.process_creation);
-        std::fs::remove_file(dir.join(LEDGER_FILE_NAME))
-            .map_err(|e| err(format!("error: ledger cleanup: {e}")))?;
-        Ok((count, snap_restored))
+        let window_residue =
+            !outcome.verified_visible_holds.is_empty() || !outcome.unresolved_windows.is_empty();
+        if !outcome.snap_unresolved && mouse_snap_owned(record.mouse_snap) && window_residue {
+            // The ledger stays for the window residue: persist the
+            // resolved Snap relinquish (preserving the trimmed rows) so
+            // the slim residue carries no owned Snap claim.
+            if snap_note(store, &record.owner, None).is_err() {
+                outcome.snap_unresolved = true;
+            }
+        }
+        cleanup_own_stop(dir, &record.owner.process_creation)?;
+        cleanup_own_workspace_request(dir, &record.owner.process_creation);
+        cleanup_own_directional_request(dir, &record.owner.process_creation);
+        cleanup_own_send_output_request(dir, &record.owner.process_creation);
+        cleanup_own_migrate_workspace_request(dir, &record.owner.process_creation);
+        if !outcome.keeps_ledger() {
+            std::fs::remove_file(dir.join(LEDGER_FILE_NAME))
+                .map_err(|e| err(format!("error: ledger cleanup: {e}")))?;
+        }
+        Ok(outcome)
     }
 
-    fn restore_locked() -> Result<(usize, bool)> {
+    fn restore_locked() -> Result<LeaseRestoreOutcome> {
         let dir = ledger_directory().map_err(|e| err(format!("error: ledger dir: {e}")))?;
         if !dir.exists() {
-            return Ok((0, false));
+            return Ok(LeaseRestoreOutcome::default());
         }
         let store = open_store(&dir)?;
         restore_under_lease(&store, None)
     }
 
     pub fn cmd_restore() -> Result<String> {
-        let (windows, snap_restored) = restore_locked()?;
+        let outcome = restore_locked()?;
+        if outcome.keeps_ledger() {
+            return Err(err(format!(
+                "uncertain: restore incomplete unresolved_windows={} verified_visible_holds={} mouse_snap_unresolved={}",
+                outcome.unresolved_windows.len(),
+                outcome.verified_visible_holds.len(),
+                outcome.snap_unresolved,
+            )));
+        }
         Ok(serde_json::json!({
             "restored": true,
-            "windows": windows,
+            "windows": outcome.windows,
             "ledger_cleaned": true,
-            "mouse_snap_restored": snap_restored,
+            "mouse_snap_restored": outcome.snap_restored,
         })
         .to_string())
     }
@@ -1250,6 +1437,489 @@ pub mod sys {
         };
         serde_json::json!({key: exited, "owner_exited": exited, "recovery_required": recovery_required})
             .to_string()
+    }
+
+    /// Offline sweep/teardown proofs through the fake leaf seams with an
+    /// isolated temp ledger: the real reveal phase, Snap decision, and
+    /// ledger trimming run; no native window, Snap, tray, or identity
+    /// action does (the core receives scripted Snap leaves and the caller
+    /// gates live in the wrapper).
+    #[cfg(test)]
+    mod restore_sweep_tests {
+        use super::*;
+        use crate::model::{ProcessIdentity, WindowClaimKind, WindowIdentity};
+        use crate::product_hide::sys::fake::{
+            FakeWindow, post_modes, register, unregister_all, with, with_mut,
+        };
+        use std::cell::Cell;
+
+        fn owner() -> ProcessIdentity {
+            ProcessIdentity {
+                pid: 999,
+                process_creation: "owner-creation".to_owned(),
+                user_sid: "S-1-5-21-1000".to_owned(),
+                session_id: 1,
+                exe_path: "C:\\owner.exe".to_owned(),
+            }
+        }
+
+        fn target(pid: u32) -> ProcessIdentity {
+            ProcessIdentity {
+                pid,
+                process_creation: format!("target-creation-{pid}"),
+                user_sid: "S-1-5-21-1000".to_owned(),
+                session_id: 1,
+                exe_path: "C:\\Apps\\app.exe".to_owned(),
+            }
+        }
+
+        fn claim(hwnd: u64, pid: u32, tag: &str, hide_uncertain: bool) -> WindowIdentity {
+            WindowIdentity {
+                hwnd,
+                process: target(pid),
+                tag: tag.to_owned(),
+                kind: WindowClaimKind::Product,
+                show: Default::default(),
+                hide_uncertain,
+            }
+        }
+
+        fn seed(tag: &str, record: &RecoveryLedger) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "omnitiler-lifecycle-restore-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let store = LedgerStore::open(&dir).expect("seed store open");
+            store.commit(record).expect("seed commit");
+            drop(store);
+            dir
+        }
+
+        fn register_window(
+            hwnd: u64,
+            pid: u32,
+            nonce: Option<String>,
+            visible: bool,
+            post_ok: bool,
+        ) {
+            register(
+                hwnd,
+                FakeWindow {
+                    pid,
+                    process: target(pid),
+                    nonce,
+                    member_tag: Some("member-tag-1".to_owned()),
+                    visible,
+                    iconic: false,
+                    maximized: false,
+                    alive: true,
+                    post_ok,
+                    defer: false,
+                },
+            );
+        }
+
+        fn committed(store: &LedgerStore) -> RecoveryLedger {
+            store
+                .committed()
+                .expect("committed read")
+                .expect("committed ledger")
+        }
+
+        fn hwnds(record: &RecoveryLedger) -> Vec<u64> {
+            record.windows.iter().map(|w| w.hwnd).collect()
+        }
+
+        const OWNED_SNAP: Option<MouseSnapPreimage> = Some(MouseSnapPreimage {
+            original: true,
+            owned: true,
+        });
+
+        #[test]
+        fn restore_sweep_continues_past_genuine_error_and_retires_absent() {
+            let dead = owner();
+            let genuine = claim(9511, 5101, "0000000000009511", true);
+            let absent = claim(9512, 5102, "0000000000009512", true);
+            let revealable = claim(9513, 5103, "0000000000009513", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead.clone(),
+                windows: vec![genuine.clone(), absent, revealable.clone()],
+                mouse_snap: OWNED_SNAP,
+            };
+            let dir = seed("continues-past-error", &record);
+            std::fs::write(dir.join(STOP_REQUEST_FILE), "owner-creation").expect("stop seed");
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9511, 5101, Some(genuine.tag.clone()), false, false);
+            register_window(9512, 5102, None, true, true);
+            register_window(9513, 5103, Some(revealable.tag.clone()), false, true);
+            let setter_calls = Cell::new(0);
+            let outcome = restore_sweep_under_lease(
+                &dir,
+                &store,
+                &record,
+                || Some(false),
+                || {
+                    setter_calls.set(setter_calls.get() + 1);
+                    Ok(true)
+                },
+            )
+            .expect("sweep completes past the genuine error");
+            assert_eq!(outcome.windows, 3);
+            assert_eq!(outcome.unresolved_windows, vec![genuine]);
+            assert!(outcome.verified_visible_holds.is_empty());
+            assert!(outcome.has_genuine_unresolved());
+            assert!(outcome.keeps_ledger());
+            assert!(outcome.snap_restored);
+            assert!(!outcome.snap_unresolved);
+            assert_eq!(setter_calls.get(), 1, "Snap decided independent of rows");
+            assert_eq!(
+                with(9513, |w| w.visible),
+                Some(true),
+                "row after the error still revealed"
+            );
+            let slim = committed(&store);
+            assert_eq!(hwnds(&slim), vec![9511], "only the genuine row remains");
+            assert_eq!(
+                slim.mouse_snap, None,
+                "resolved Snap relinquished in residue"
+            );
+            assert!(
+                !dir.join(STOP_REQUEST_FILE).exists(),
+                "dead-owner stop cleaned"
+            );
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn restore_sweep_verified_visible_hold_keeps_slim_ledger_and_persists_snap() {
+            let dead = owner();
+            let hold = claim(9601, 5201, "0000000000009601", true);
+            let revealable = claim(9602, 5202, "0000000000009602", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead.clone(),
+                windows: vec![hold.clone(), revealable.clone()],
+                mouse_snap: OWNED_SNAP,
+            };
+            let dir = seed("verified-visible-hold", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9601, 5201, Some(hold.tag.clone()), true, true);
+            register_window(9602, 5202, Some(revealable.tag.clone()), false, true);
+            let outcome =
+                restore_sweep_under_lease(&dir, &store, &record, || Some(false), || Ok(true))
+                    .expect("hold sweep");
+            assert_eq!(outcome.verified_visible_holds, vec![hold.clone()]);
+            assert!(outcome.unresolved_windows.is_empty());
+            assert!(!outcome.has_genuine_unresolved());
+            assert!(outcome.keeps_ledger());
+            assert!(outcome.snap_restored);
+            let slim = committed(&store);
+            assert_eq!(hwnds(&slim), vec![9601]);
+            assert!(slim.windows[0].hide_uncertain);
+            assert_eq!(
+                slim.mouse_snap, None,
+                "resolved Snap persisted despite the hold"
+            );
+            assert_eq!(
+                with(9601, |w| w.nonce.clone()),
+                Some(Some(hold.tag.clone()))
+            );
+            assert_eq!(
+                with(9601, |w| w.visible),
+                Some(true),
+                "hold never posted or waited on"
+            );
+            assert!(
+                post_modes().iter().all(|(hwnd, _, _)| *hwnd != 9601),
+                "no visibility post for the verified-visible hold"
+            );
+            // The queued hide lands: a later pass reveals the held row and
+            // removes the ledger with no Snap claim left to decide.
+            with_mut(9601, |w| w.visible = false);
+            let later = committed(&store);
+            let setter_calls = Cell::new(0);
+            let outcome = restore_sweep_under_lease(
+                &dir,
+                &store,
+                &later,
+                || None,
+                || {
+                    setter_calls.set(setter_calls.get() + 1);
+                    Ok(true)
+                },
+            )
+            .expect("later sweep after the hide lands");
+            assert!(outcome.verified_visible_holds.is_empty());
+            assert!(!outcome.keeps_ledger());
+            assert_eq!(setter_calls.get(), 0);
+            assert!(
+                !dir.join(LEDGER_FILE_NAME).exists(),
+                "ledger removed once resolved"
+            );
+            assert_eq!(with(9601, |w| w.visible), Some(true));
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn restore_sweep_clean_removes_ledger_and_preserves_snap_drift() {
+            let dead = owner();
+            let revealable = claim(9701, 5301, "0000000000009701", false);
+            let absent = claim(9702, 5302, "0000000000009702", false);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead.clone(),
+                windows: vec![revealable.clone(), absent],
+                mouse_snap: OWNED_SNAP,
+            };
+            let dir = seed("clean-drift", &record);
+            std::fs::write(dir.join(STOP_REQUEST_FILE), "owner-creation").expect("stop seed");
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9701, 5301, Some(revealable.tag.clone()), false, true);
+            register_window(9702, 5302, None, true, true);
+            let setter_calls = Cell::new(0);
+            let outcome = restore_sweep_under_lease(
+                &dir,
+                &store,
+                &record,
+                || Some(true),
+                || {
+                    setter_calls.set(setter_calls.get() + 1);
+                    Ok(true)
+                },
+            )
+            .expect("clean sweep");
+            assert_eq!(outcome.windows, 2);
+            assert!(
+                !outcome.snap_restored,
+                "foreign TRUE drift preserved, no write"
+            );
+            assert_eq!(setter_calls.get(), 0);
+            assert!(!outcome.snap_unresolved && !outcome.keeps_ledger());
+            assert!(
+                !dir.join(LEDGER_FILE_NAME).exists(),
+                "resolved ledger removed"
+            );
+            assert!(!dir.join(STOP_REQUEST_FILE).exists());
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn restore_sweep_snap_unresolved_keeps_owned_snap_slim_residue() {
+            let dead = owner();
+            let revealable = claim(9801, 5401, "0000000000009801", false);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead,
+                windows: vec![revealable.clone()],
+                mouse_snap: OWNED_SNAP,
+            };
+            let dir = seed("snap-unresolved", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9801, 5401, Some(revealable.tag.clone()), false, true);
+            let setter_calls = Cell::new(0);
+            let outcome = restore_sweep_under_lease(
+                &dir,
+                &store,
+                &record,
+                || None,
+                || {
+                    setter_calls.set(setter_calls.get() + 1);
+                    Ok(true)
+                },
+            )
+            .expect("sweep with unreadable Snap");
+            assert!(outcome.snap_unresolved);
+            assert!(!outcome.snap_restored);
+            assert_eq!(
+                setter_calls.get(),
+                0,
+                "unreadable Snap never reaches the setter"
+            );
+            assert!(outcome.keeps_ledger(), "owned Snap blocks ledger removal");
+            let slim = committed(&store);
+            assert!(
+                slim.windows.is_empty(),
+                "revealed row trimmed from the residue"
+            );
+            assert_eq!(slim.mouse_snap, OWNED_SNAP, "owned Snap claim retained");
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn teardown_expected_hold_keeps_ledger_but_not_watcher() {
+            let me = owner();
+            let hold = claim(9901, 5501, "0000000000009901", true);
+            let revealable = claim(9902, 5502, "0000000000009902", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: me.clone(),
+                windows: vec![hold.clone(), revealable.clone()],
+                mouse_snap: None,
+            };
+            let dir = seed("teardown-hold", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9901, 5501, Some(hold.tag.clone()), true, true);
+            register_window(9902, 5502, Some(revealable.tag.clone()), false, true);
+            let keep_watcher =
+                teardown_product_claims(&crate::owner_log::OwnerLog::disabled(), &me, &store);
+            assert!(
+                !keep_watcher,
+                "expected hold alone stops the watcher cleanly"
+            );
+            let slim = committed(&store);
+            assert_eq!(hwnds(&slim), vec![9901], "ledger kept for the pending hold");
+            assert_eq!(
+                with(9901, |w| w.nonce.clone()),
+                Some(Some(hold.tag.clone()))
+            );
+            assert!(post_modes().iter().all(|(hwnd, _, _)| *hwnd != 9901));
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn teardown_genuine_error_keeps_watcher() {
+            let me = owner();
+            let genuine = claim(9951, 5601, "0000000000009951", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: me.clone(),
+                windows: vec![genuine.clone()],
+                mouse_snap: None,
+            };
+            let dir = seed("teardown-genuine", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9951, 5601, Some(genuine.tag.clone()), false, false);
+            let keep_watcher =
+                teardown_product_claims(&crate::owner_log::OwnerLog::disabled(), &me, &store);
+            assert!(keep_watcher, "genuine reveal error keeps the watcher");
+            assert_eq!(hwnds(&committed(&store)), vec![9951]);
+            assert_eq!(with(9951, |w| w.visible), Some(false));
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        fn successor_owner() -> ProcessIdentity {
+            let mut me = owner();
+            me.pid = 1000;
+            me.process_creation = "successor-creation".to_owned();
+            me
+        }
+
+        #[test]
+        fn startup_adopts_exact_marked_visible_dead_owner_holds() {
+            let dead = owner();
+            let successor = successor_owner();
+            let hold = claim(9861, 5711, "0000000000009861", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead.clone(),
+                windows: vec![hold.clone()],
+                mouse_snap: None,
+            };
+            let dir = seed("startup-adopt-holds", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9861, 5711, Some(hold.tag.clone()), true, true);
+            let outcome = restore_sweep_under_lease(&dir, &store, &record, || None, || Ok(true))
+                .expect("startup sweep");
+            assert_eq!(outcome.verified_visible_holds, vec![hold.clone()]);
+            assert!(!outcome.has_genuine_unresolved());
+            assert!(outcome.keeps_ledger());
+            assert_eq!(
+                committed(&store).owner,
+                dead,
+                "the sweep alone never re-owns the record"
+            );
+            let candidate =
+                startup_adoption_candidate(&outcome, &dead).expect("holds-only candidate");
+            assert_eq!(candidate, Some(dead.clone()));
+            adopt_startup_holds(&store, &successor, &dead)
+                .expect("exact marked-visible holds adopt at startup");
+            let adopted = committed(&store);
+            assert_eq!(adopted.owner, successor);
+            assert_eq!(adopted.windows, vec![hold.clone()]);
+            assert_eq!(
+                with(9861, |w| w.nonce.clone()),
+                Some(Some(hold.tag.clone())),
+                "adoption keeps the exact nonce for the new owner"
+            );
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn startup_refuses_genuinely_unresolved_dead_owner_residue() {
+            let dead = owner();
+            let genuine = claim(9862, 5712, "0000000000009862", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead.clone(),
+                windows: vec![genuine.clone()],
+                mouse_snap: None,
+            };
+            let dir = seed("startup-refuses-genuine", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9862, 5712, Some(genuine.tag.clone()), false, false);
+            let outcome = restore_sweep_under_lease(&dir, &store, &record, || None, || Ok(true))
+                .expect("startup sweep");
+            assert_eq!(outcome.unresolved_windows, vec![genuine.clone()]);
+            assert!(outcome.has_genuine_unresolved());
+            let refusal =
+                startup_adoption_candidate(&outcome, &dead).expect_err("genuine residue refuses");
+            assert!(
+                refusal.to_string().contains("unresolved"),
+                "refusal names the residue: {refusal}"
+            );
+            let kept = committed(&store);
+            assert_eq!(kept.owner, dead, "refused startup preserves the old owner");
+            assert_eq!(kept.windows, vec![genuine]);
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn startup_adoption_fails_closed_when_hide_lands_late() {
+            let dead = owner();
+            let successor = successor_owner();
+            let hold = claim(9863, 5713, "0000000000009863", true);
+            let record = RecoveryLedger {
+                v: LEDGER_SCHEMA_VERSION,
+                owner: dead.clone(),
+                windows: vec![hold.clone()],
+                mouse_snap: None,
+            };
+            let dir = seed("startup-adopt-late-hide", &record);
+            let store = LedgerStore::open(&dir).expect("store reopen");
+            register_window(9863, 5713, Some(hold.tag.clone()), true, true);
+            let outcome = restore_sweep_under_lease(&dir, &store, &record, || None, || Ok(true))
+                .expect("startup sweep");
+            assert_eq!(
+                startup_adoption_candidate(&outcome, &dead).expect("holds-only candidate"),
+                Some(dead.clone())
+            );
+            // The queued hide lands between the sweep and adoption: the claim
+            // no longer proves marked-visible, so adoption fails closed and
+            // the old record is preserved untouched.
+            with_mut(9863, |w| w.visible = false);
+            let refusal = adopt_startup_holds(&store, &successor, &dead)
+                .expect_err("late hide refuses adoption");
+            assert!(
+                refusal.to_string().contains("marked-visible"),
+                "refusal names the failed proof: {refusal}"
+            );
+            let kept = committed(&store);
+            assert_eq!(kept.owner, dead, "failed adoption preserves the old owner");
+            assert_eq!(kept.windows, vec![hold]);
+            unregister_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

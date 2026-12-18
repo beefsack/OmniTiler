@@ -167,3 +167,56 @@ fn owner_work_guard_outlier_is_immediate_and_counted_in_summary() {
     assert_eq!(trailing[0]["samples"], 1);
     assert_eq!(trailing[0]["outliers"], 1, "summary keeps the total");
 }
+
+#[test]
+fn owner_work_guard_emits_turn_sample_only_with_evidence() {
+    // Evidence turns emit one full per-turn `busy_us` sample even below
+    // the outlier threshold; armed turns without evidence stay silent
+    // below threshold; an evidence outlier carries the turn row once
+    // (no separate outlier line) while the window still counts it.
+    let log_path = temp_log("turn-sample");
+    let mut health = Health::new();
+    let owner = crate::owner_log::OwnerLog::proof_at(&log_path);
+    {
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 21, 31, Some(&mut health));
+        guard.arm(2, 1, 0, 0, false);
+        guard.note_evidence();
+        guard.finish_turn(false);
+    }
+    {
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 22, 32, Some(&mut health));
+        guard.arm(0, 0, 0, 0, false);
+        guard.finish_turn(false);
+    }
+    {
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 23, 33, Some(&mut health));
+        guard.arm(2, 1, 0, 0, false);
+        guard.note_evidence();
+        std::thread::sleep(Duration::from_millis(60));
+        guard.finish_turn(false);
+    }
+    owner.shutdown();
+    let lines = log_lines(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    assert_eq!(lines.len(), 2, "evidence turns only: {lines:?}");
+    let first: serde_json::Value = serde_json::from_str(&lines[0]).expect("turn parses");
+    assert_eq!(first["event"], "owner-work-turn");
+    assert_eq!(first["seq"], 21);
+    assert_eq!(first["tick_at_start"], 31);
+    assert_eq!(first["outlier"], serde_json::json!(false));
+    assert!(first["busy_us"].as_u64().is_some(), "{first}");
+    assert_eq!(first["scope"], crate::input_health::OWNER_SCOPE);
+    let second: serde_json::Value = serde_json::from_str(&lines[1]).expect("turn parses");
+    assert_eq!(second["event"], "owner-work-turn");
+    assert_eq!(second["seq"], 23);
+    assert_eq!(second["tick_at_start"], 33);
+    assert_eq!(second["outlier"], serde_json::json!(true));
+    assert!(
+        second["busy_us"].as_u64().unwrap_or(0) > crate::input_health::OWNER_BUSY_OUTLIER_US,
+        "{second}"
+    );
+    let trailing = health.take_end_of_run(Instant::now());
+    assert_eq!(trailing.len(), 1);
+    assert_eq!(trailing[0]["samples"], 3, "every armed turn aggregates");
+    assert_eq!(trailing[0]["outliers"], 1, "evidence outlier still counted");
+}

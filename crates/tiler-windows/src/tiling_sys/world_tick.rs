@@ -242,7 +242,7 @@ pub(super) fn run_observation_tick(
     admit_retained(state, me, retained, areas);
     refresh_intent_snapshot(state);
     snapshot_frames(state, observed);
-    super::rows::refresh_world_hints(state, observed, retained);
+    super::rows::refresh_world_hints(state, observed, retained, areas);
     // The native stacking snapshot stashed by the latest observation;
     // capture maps it to opaque lifetimes for the pager order.
     let presentation_native_order = state.last_native_order.clone();

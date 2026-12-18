@@ -1,115 +1,121 @@
 #![forbid(unsafe_code)]
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Slow or hung managed windows supply unknown instead of blocking the loop.
-const MIN_HINT_TIMEOUT_MS: u32 = 10;
+/// One minimum-hint query outcome. `Hint` carries a usable hint; `NoHint`
+/// is a successful query that reported no usable hint (proven empty: it
+/// replaces last-good state). `Timeout`, `Failed`, and `Invalid` are
+/// unproven: same-DPI last-good keeps serving unchanged, while an entry
+/// with no last-good (newcomer, or DPI-invalidated) arms a bounded-backoff
+/// retry so a transiently busy app cannot wedge the workspace forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HintOutcome {
+    Hint,
+    NoHint,
+    Timeout,
+    Failed,
+    Invalid,
+}
 
-/// Share a deadline across domains, reserving most of the poll interval for
-/// other work. Native identity/frame calls and scheduling are not hard realtime.
-const MIN_HINT_OP_BUDGET_MS: u64 = (TICK_POLL_MS * 2 / 5) as u64;
-
-/// Last successful declared-hint state for one live member: the behavioral
-/// fallback for a later native query Timeout. Keyed by full member identity
-/// (`WindowKey`); `token` plus `tag` bind the opaque member-token/tag
-/// lifecycle so HWND reuse or a new member never inherits. Replaced only by
-/// the next successful query (usable hints store, successful-but-empty
-/// clears); unperformed or failed queries never touch it. `at` stamps the
-/// successful query for diagnostic age only and never expires anything.
+/// Per-member hint scheduling state, keyed by full member identity plus
+/// the token/tag lifecycle. `offered` is the sample last submitted to (or
+/// retained for) the worker: an unchanged sample never re-offers, error
+/// outcomes included (except a due unproven retry, which clears `offered`
+/// once so the same sample re-offers). `proven`/`proven_hints` are the
+/// last accepted Hint/NoHint sample and its converted hints: while they
+/// stand, `hint_logged` carries the hints (usable, or truthful empty for
+/// NoHint) on every lane, fullscreen included (zero queries there, but
+/// already-proven same-DPI hints keep publishing so core never holds;
+/// born-fullscreen entries simply have no proven hints). A proven
+/// effective-DPI change or identity break clears them and `hint_logged`
+/// at once; same-DPI refreshes and failures keep serving them.
+/// `retry_at`/`retry_attempts` arm only while unproven after an accepted
+/// Timeout/Failed/Invalid (bounded exponential backoff, capped), expose
+/// `rows::hint_retry_at` to the owner wait, and clear on proof, identity
+/// change, generation supersession, or an ineligible/missing lane.
+/// `generation` advances on every owner-observed sample change (before
+/// merge) and identity reset; only a completion stamped with the current
+/// generation may publish. `inflight` is the causal ticket of the one
+/// submission physically with the worker: at most one per HWND, and only
+/// its own terminal completion (result or cancellation) may clear it.
 #[derive(Debug, Clone)]
-pub(super) struct LastGoodHint {
-    pub(super) hints: WindowSizeHints,
+pub(super) struct HintTicket {
+    /// Globally unique submission id: never reused across lifetimes,
+    /// entries, or generations for the same HWND.
+    pub(super) id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HintTicket {
+    pub(super) fn new(id: u64, cancelled: Arc<AtomicBool>) -> Self {
+        Self { id, cancelled }
+    }
+
+    /// Per-accepted-request atomic cancellation: queued work retires
+    /// on this flag without native work, running work stops before
+    /// open/send and discards its result on landing. Either way the
+    /// transport still owes exactly one terminal completion carrying
+    /// this ticket.
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HintEntry {
     pub(super) token: String,
     pub(super) tag: String,
-    pub(super) at: Instant,
+    pub(super) offered: Option<HintSample>,
+    pub(super) proven: Option<HintSample>,
+    pub(super) proven_hints: Option<WindowSizeHints>,
+    pub(super) generation: u64,
+    pub(super) generation_sample: Option<HintSample>,
+    pub(super) inflight: Option<HintTicket>,
+    /// Bounded-backoff retry deadline for an unproven eligible lane
+    /// (Timeout/Failed/Invalid with no same-DPI last-good): armed only
+    /// while unproven, so settled entries expose no idle deadline.
+    pub(super) retry_at: Option<Instant>,
+    pub(super) retry_attempts: u32,
 }
 
-/// Lightweight per-token Timeout-reuse report: whether the row's hints rode
-/// the last-good fallback, the reused entry's age, the deciding tick, and
-/// the lane reason (`fresh`, `reused`, `no-entry`, `no-hint`, `identity`,
-/// `invalid`, `failed`, `budget`, `retained`, `retained-hint`). Read by
-/// minimum-hint and per-window diagnostics; no log lines here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HintFallbackUse {
-    pub(super) reused: bool,
-    pub(super) age_ms: u64,
-    pub(super) tick: u64,
-    pub(super) reason: &'static str,
-}
-
-/// Store one fresh usable declared hint for `key`, replacing any previous
-/// entry immediately. `now` is the assembly tick time read before the queries
-/// run, so the stored timestamp slightly predates query completion; it feeds
-/// diagnostic age only. A fresh empty hint is contradictory (usable outcomes
-/// never carry one) and clears instead, fail-closed.
-pub(super) fn note_last_good(
-    cache: &mut HashMap<crate::native_guards::WindowKey, LastGoodHint>,
-    key: &crate::native_guards::WindowKey,
-    token: &str,
-    tag: &str,
-    hints: WindowSizeHints,
-    now: Instant,
-) {
-    if hints.is_empty() {
-        cache.remove(key);
-        return;
+impl HintEntry {
+    pub(super) fn new(token: String, tag: String) -> Self {
+        Self {
+            token,
+            tag,
+            offered: None,
+            proven: None,
+            proven_hints: None,
+            generation: 0,
+            generation_sample: None,
+            inflight: None,
+            retry_at: None,
+            retry_attempts: 0,
+        }
     }
-    cache.insert(
-        key.clone(),
-        LastGoodHint {
-            hints,
-            token: token.to_owned(),
-            tag: tag.to_owned(),
-            at: now,
-        },
-    );
-}
 
-/// Drop any last-good entry for `key`: a successful-but-empty query
-/// (`NoHint`) or a proven identity break must clear so a later Timeout cannot
-/// revive stale hints. Unperformed queries (`Invalid`), failures, and budget
-/// skips never call this: they preserve the entry.
-pub(super) fn invalidate_last_good(
-    cache: &mut HashMap<crate::native_guards::WindowKey, LastGoodHint>,
-    key: &crate::native_guards::WindowKey,
-) {
-    cache.remove(key);
-}
-
-/// Timeout candidate for `key`: the stored hints plus diagnostic age when an
-/// entry is still bound to the live member identity (stored token/tag equal
-/// the live ones). Identity-moved entries drop here with no native read. The
-/// caller still verifies the live lifetime tag before reusing: a same-process
-/// HWND reuse keeps HWND/PID/creation, so the property check is the actual
-/// reuse fence. Consulted on Timeout only: unperformed, failed, and
-/// budget-skipped queries never reach here and never touch the entry.
-/// Miss reasons are explicit: `no-entry` (absent or token/tag lifecycle
-/// moved), `identity` reserved by the caller for a live lifetime-tag
-/// mismatch.
-pub(super) fn timeout_candidate(
-    cache: &mut HashMap<crate::native_guards::WindowKey, LastGoodHint>,
-    key: &crate::native_guards::WindowKey,
-    token: &str,
-    stored_tag: &str,
-    now: Instant,
-) -> std::result::Result<(WindowSizeHints, u64), &'static str> {
-    let Some(entry) = cache.get(key) else {
-        return Err("no-entry");
-    };
-    if entry.token != token || entry.tag != stored_tag {
-        cache.remove(key);
-        return Err("no-entry");
+    /// Identity moved: clear every sample-bound field and advance the
+    /// generation so pre-reset completions can never publish. The
+    /// in-flight ticket is cancelled but kept: its causal terminal
+    /// completion retires only its own slot when it lands.
+    pub(super) fn reset_identity(&mut self, token: String, tag: String) {
+        if let Some(ticket) = &self.inflight {
+            ticket.cancel();
+        }
+        self.token = token;
+        self.tag = tag;
+        self.generation += 1;
+        self.offered = None;
+        self.proven = None;
+        self.proven_hints = None;
+        self.generation_sample = None;
+        self.retry_at = None;
+        self.retry_attempts = 0;
     }
-    let age = now.saturating_duration_since(entry.at);
-    Ok((
-        entry.hints,
-        age.as_millis().min(u128::from(u64::MAX)) as u64,
-    ))
 }
 
-/// Test-controlled clock for diagnostic age and the diagnostics emission
-/// throttle (unit tests only; compiled out of production builds).
-/// Production always reads live time, so no timer, wait, or deadline changes
-/// ride this seam.
+/// Test-controlled clock for diagnostics (unit tests only).
 pub(super) fn hint_now() -> Instant {
     #[cfg(test)]
     {
@@ -125,73 +131,24 @@ thread_local! {
     static INJECTED_NOW: std::cell::Cell<Option<Instant>> = const {
         std::cell::Cell::new(None)
     };
-    static INJECTED_OUTCOMES: std::cell::RefCell<std::collections::HashMap<u64, HintOutcome>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Pin the last-good clock (test-only). `None` restores the live clock.
-/// Cleared by [`clear_test_hints`].
+/// Pin the diagnostics clock (test-only). Cleared by [`clear_test_hints`].
 #[cfg(test)]
 pub(super) fn inject_hint_now(now: Option<Instant>) {
     INJECTED_NOW.with(|slot| slot.set(now));
 }
 
-/// One minimum-hint query outcome for bounded summaries. `Hint` carries a
-/// usable hint; `NoHint` is a successful query that reported no usable hint
-/// (and therefore replaces last-good state); every other variant is a raw
-/// unknown whose row carries no fresh hint. Only `Timeout` consults the
-/// last-good fallback; unperformed, failed, and budget-skipped queries never
-/// touch it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HintOutcome {
-    Hint,
-    NoHint,
-    Timeout,
-    Failed,
-    Invalid,
-    Budget,
-}
-
-/// Fresh query deadline shared by all domains in this operation.
-pub(super) struct HintCx {
-    deadline: Instant,
-}
-
-impl HintCx {
-    pub(super) fn new() -> Self {
-        Self {
-            deadline: Instant::now() + Duration::from_millis(MIN_HINT_OP_BUDGET_MS),
-        }
-    }
-
-    pub(super) fn over_budget(&self) -> bool {
-        Instant::now() >= self.deadline
-    }
-
-    pub(super) fn timeout_ms(&self) -> u32 {
-        self.deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(u128::from(MIN_HINT_TIMEOUT_MS)) as u32
-    }
-}
-
-// Test-only controlled fresh-hint results, keyed by HWND (see
-// `inject_test_hints`): unit tests inject already-converted production
-// hints here so assembly exercises the real query call sites without native
-// windows; ordinary tests leave the map empty and keep the fail-closed
-// native behavior. Compiled out of non-test builds: no production path can
-// observe it.
+// Test-only controlled fresh-hint results, keyed by HWND: tests inject
+// already-converted hints so owner scheduling/merge exercise the real
+// lanes without native windows. Compiled out of production builds.
 #[cfg(test)]
 thread_local! {
     static INJECTED_HINTS: std::cell::RefCell<std::collections::HashMap<u64, WindowSizeHints>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Inject one controlled fresh-hint result for `hwnd` (test-only). Overwrites
-/// any previous injection for the same window; [`clear_test_hints`] resets
-/// all of them. Tests must use distinct fake HWNDs per member and clear
-/// before arranging.
+/// Inject one controlled fresh-hint result for `hwnd` (test-only).
 #[cfg(test)]
 pub(super) fn inject_test_hints(hwnd: u64, hints: WindowSizeHints) {
     INJECTED_HINTS.with(|map| {
@@ -199,28 +156,19 @@ pub(super) fn inject_test_hints(hwnd: u64, hints: WindowSizeHints) {
     });
 }
 
-/// Drop every injected fresh-hint result and outcome plus the pinned clock
-/// (test-only).
+/// Drop every injected fresh-hint result plus the pinned clock (test-only).
 #[cfg(test)]
 pub(super) fn clear_test_hints() {
     INJECTED_HINTS.with(|map| {
         map.borrow_mut().clear();
     });
-    INJECTED_OUTCOMES.with(|map| {
-        map.borrow_mut().clear();
-    });
     INJECTED_NOW.with(|slot| slot.set(None));
 }
 
-/// Controlled fresh-hint result for `hwnd`, if injected (test-only). An
-/// injected Timeout/Failed/Budget/Invalid outcome reads first with no hint
-/// and no native call; otherwise non-empty hints read `Hint` and empty hints
-/// read successful-empty `NoHint`.
+/// Controlled fresh-hint result for `hwnd`, if injected (test-only):
+/// non-empty hints read `Hint`, empty hints read successful-empty `NoHint`.
 #[cfg(test)]
 pub(super) fn test_hint_for(hwnd: u64) -> Option<(WindowSizeHints, HintOutcome)> {
-    if let Some(outcome) = INJECTED_OUTCOMES.with(|map| map.borrow().get(&hwnd).copied()) {
-        return Some((WindowSizeHints::none(), outcome));
-    }
     INJECTED_HINTS
         .with(|map| map.borrow().get(&hwnd).copied())
         .map(|hints| {

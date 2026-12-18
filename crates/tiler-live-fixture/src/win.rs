@@ -27,6 +27,8 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 #[cfg(target_os = "linux")]
 use crate::protocol::APP_ID;
+#[cfg(windows)]
+use crate::protocol::GetMinmaxInfoCounts;
 use crate::protocol::{
     Attention, FieldOutcome, Fields, Observed, Theme, WindowButton, WindowLevel, WindowMode,
     X11WindowType,
@@ -132,6 +134,10 @@ struct Windows {
     /// show it (see `create_window`). Inert unless the server enabled it;
     /// the CLI refuses the flag off macOS.
     all_desktops: bool,
+    /// Accepted `pause_ui` waiting for the event loop to sleep after the
+    /// reply is queued to the IO thread. Set and taken on the UI thread,
+    /// so no lock or channel is involved.
+    pending_pause_ms: Option<u64>,
 }
 
 /// One accepted outcome for a field the host took.
@@ -239,6 +245,33 @@ impl Windows {
 
     fn capabilities(&self) -> Capabilities {
         capabilities_for_backend(&self.backend_name())
+    }
+
+    /// Queue a `pause_ui` block for after the current reply is queued to
+    /// the IO thread. Windows only; other backends refuse and queue
+    /// nothing.
+    fn queue_ui_pause(&mut self, duration_ms: u64) -> Result<(), String> {
+        if !crate::platform::action_supported("pause_ui", &self.backend_name()) {
+            return Err("pause_ui is only supported on the Windows backend".to_string());
+        }
+        self.pending_pause_ms = Some(duration_ms);
+        Ok(())
+    }
+
+    /// Take a queued `pause_ui` block, if any.
+    fn take_pending_pause(&mut self) -> Option<std::time::Duration> {
+        self.pending_pause_ms
+            .take()
+            .map(std::time::Duration::from_millis)
+    }
+
+    /// Install the `WM_GETMINMAXINFO` receipt witness on a fresh fixture
+    /// window (Windows only). Teardown is owned by `WM_NCDESTROY` in the
+    /// witness proc, so no raw handle is stored here; a failed install
+    /// reports honestly as absent counters, never faked zeroes.
+    #[cfg(windows)]
+    fn install_minmax_witness(&self, window: &Window) -> bool {
+        tiler_live_fixture::pipe_win::minmax_witness::install(window)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -641,6 +674,12 @@ impl Windows {
         }
 
         let native_handle = describe_handle(&window);
+        // Windows receipt witness: install after creation, before the
+        // first observation. Deliveries before this install (creation
+        // plumbing) are not counted; counters start at install.
+        // Failure leaves the field absent (`None`), never faked.
+        #[cfg(windows)]
+        let _ = self.install_minmax_witness(&window);
         let observed = read_observed(&window, &backend);
         let window = Arc::new(window);
         window.request_redraw();
@@ -949,7 +988,8 @@ impl Windows {
 
     fn destroy(&mut self, id: &str) {
         if let Some(wid) = self.ids.remove(id) {
-            // Dropping the window and its surface closes the host window.
+            // Dropping the window and its surface closes the host window;
+            // `WM_NCDESTROY` removes the receipt witness itself.
             self.windows.remove(&wid);
         }
     }
@@ -984,6 +1024,10 @@ impl Host for LiveHost<'_> {
     fn destroy(&mut self, key: &str) {
         self.windows.destroy(key);
     }
+
+    fn pause_ui(&mut self, duration_ms: u64) -> Result<(), String> {
+        self.windows.queue_ui_pause(duration_ms)
+    }
 }
 
 struct App {
@@ -1003,14 +1047,15 @@ impl App {
                 events_tx,
                 reply_tx,
             } => {
-                let mut host = LiveHost {
-                    windows: &mut self.windows,
-                    event_loop,
-                };
                 let was_shutting_down = self.server.is_shutting_down();
-                let reply = self
-                    .server
-                    .handle_line(&mut host, &line, conn, Some(&events_tx));
+                let reply = {
+                    let mut host = LiveHost {
+                        windows: &mut self.windows,
+                        event_loop,
+                    };
+                    self.server
+                        .handle_line(&mut host, &line, conn, Some(&events_tx))
+                };
                 // Only the connection that accepted shutdown can open the
                 // exit fence, after its writer has flushed the reply.
                 let shutting_down = !was_shutting_down && self.server.is_shutting_down();
@@ -1018,6 +1063,36 @@ impl App {
                     reply,
                     shutting_down,
                 });
+                // A queued pause blocks only this UI thread, after the
+                // reply above is queued to the IO thread (client receipt
+                // is later and unproven): window messages go unpumped
+                // for the duration while transport threads keep accepting
+                // and queue further requests untouched. Ack receipt
+                // proves nothing about timing, so one structured stderr
+                // row stamps the actual sleep: Unix start/end when the
+                // system clock is readable, and monotonic elapsed either
+                // way (unknown UTC stays null, never a fabricated zero).
+                // Stderr keeps stdout announcement-only.
+                if let Some(duration) = self.windows.take_pending_pause() {
+                    let unix_ms = |at: std::time::SystemTime| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_millis() as i64)
+                    };
+                    let started = std::time::SystemTime::now();
+                    let mono = std::time::Instant::now();
+                    std::thread::sleep(duration);
+                    let ended = std::time::SystemTime::now();
+                    eprintln!(
+                        "tiler-live-fixture: pause_ui {}",
+                        serde_json::json!({
+                            "requested_ms": duration.as_millis() as u64,
+                            "started_unix_ms": unix_ms(started),
+                            "ended_unix_ms": unix_ms(ended),
+                            "slept_ms": mono.elapsed().as_millis() as u64,
+                        })
+                    );
+                }
             }
             MainJob::Disconnect { conn } => {
                 self.server.remove_connection(conn);
@@ -1252,6 +1327,18 @@ fn read_observed(window: &Window, backend: &str) -> Observed {
             mode_from_zoom_state(zoom_known, maximized, window.is_minimized())
         }
     };
+    // Windows only: sample the receipt witness here so every readback
+    // path (create/apply/observe/host notifications) carries counters
+    // with no per-callsite wiring. Off-Windows it stays `None`.
+    #[cfg(windows)]
+    let getminmaxinfo =
+        tiler_live_fixture::pipe_win::minmax_witness::counts(window).map(|c| GetMinmaxInfoCounts {
+            total: c.total,
+            external_send: c.external_send,
+            last_external_send_mono_ms: c.last_external_send_mono_ms,
+        });
+    #[cfg(not(windows))]
+    let getminmaxinfo = None;
     Observed {
         size_px: Some([size.width, size.height]),
         position_outer_px: position,
@@ -1260,6 +1347,7 @@ fn read_observed(window: &Window, backend: &str) -> Observed {
         scale_factor: Some(scale),
         logical_size_px: Some(logical_size_for([size.width, size.height], scale)),
         focused: Some(focused),
+        getminmaxinfo,
     }
 }
 
@@ -1520,6 +1608,7 @@ pub(crate) fn run(
             ids: HashMap::new(),
             renderer_error: None,
             all_desktops,
+            pending_pause_ms: None,
         },
         shutdown,
         jobs: requests_rx,

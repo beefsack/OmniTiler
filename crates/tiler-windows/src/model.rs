@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 
-pub const LEDGER_SCHEMA_VERSION: u32 = 4;
+pub const LEDGER_SCHEMA_VERSION: u32 = 5;
 
 /// Project-specific window-lifetime property backing product (ordinary-app)
 /// hide claims. Distinct from [`MEMBER_TAG_PROP`] so the domains never
@@ -53,6 +53,20 @@ pub struct WindowIdentity {
     /// teardown) is available.
     #[serde(default)]
     pub show: WindowShowState,
+    /// Durable uncertain-hide mark: persisted before the visibility post
+    /// (`true` from the pre-post commit until the returned claim is
+    /// proven hidden), so a crash during the post/poll cannot lose a
+    /// hide that may still land. v5 writes it explicitly (including
+    /// `false`); ledgers written before v5 parse it as `false`. A marked
+    /// claim under any pre-v5 version is version confusion and refuses
+    /// to parse, so an older binary can never silently ignore the mark,
+    /// retire a still-visible marked claim, and delete the ledger.
+    /// Proven-hidden clears only the returned in-memory claim (no
+    /// standalone clear commit); the durable bit stays conservatively
+    /// `true` while hidden until the next natural ledger write flushes
+    /// it or the note is removed.
+    #[serde(default)]
+    pub hide_uncertain: bool,
 }
 
 /// Minimal show-state preimage for one product claim: iconic and maximized at
@@ -113,8 +127,8 @@ pub struct RecoveryLedger {
     pub owner: ProcessIdentity,
     pub windows: Vec<WindowIdentity>,
     /// Optional so ledgers written before mouse-Snap prevention still parse
-    /// (missing means no Snap work). Writes use schema v4; older v1/v2/v3-only
-    /// readers refuse v4 outright, so they can never silently ignore the field
+    /// (missing means no Snap work). Writes use schema v5; older v1/v2/v3/v4-only
+    /// readers refuse v5 outright, so they can never silently ignore the field
     /// or a product claim, restore windows, and delete the ledger while
     /// leaving the setting off. The same version gate protects the v4
     /// show-state preimage: a v3-only reader refuses v4 instead of ignoring
@@ -217,6 +231,12 @@ impl std::fmt::Display for LedgerError {
 impl std::error::Error for LedgerError {}
 
 pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
+    // The uncertain-hide mark exists only from v5: a marked claim under
+    // any pre-v5 version is version confusion and must not parse as
+    // evidence (an older reader would silently ignore the mark).
+    if ledger.v < 5 && ledger.windows.iter().any(|w| w.hide_uncertain) {
+        return Err(LedgerError::UnsupportedVersion);
+    }
     match ledger.v {
         // v1 predates Snap work: accept only with no Snap claim. A v1 tag
         // carrying a Snap field is version confusion and must not parse as
@@ -260,6 +280,13 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
         // gate, so they can never silently ignore the preimage, restore
         // retained windows unminimized, and delete the ledger.
         4 => {}
+        // Current writes: product claims plus the show-state preimage and
+        // the uncertain-hide mark. Older v4-only readers refuse v5
+        // outright via the version gate, so they can never silently
+        // ignore the mark, retire a marked visible claim as
+        // already-visible, and delete the ledger while its queued hide
+        // may still land.
+        5 => {}
         _ => return Err(LedgerError::UnsupportedVersion),
     }
     for window in &ledger.windows {
@@ -268,10 +295,10 @@ pub fn validate_ledger(ledger: &RecoveryLedger) -> Result<(), LedgerError> {
         {
             return Err(LedgerError::OwnerWindowMismatch);
         }
-        // v3/v4 binds the window-lifetime nonce: a product tag must be a nonzero
+        // v3/v4/v5 binds the window-lifetime nonce: a product tag must be a nonzero
         // 16-digit lowercase hex token, otherwise it cannot distinguish
         // same-process HWND reuse and must never commit.
-        if matches!(ledger.v, 3 | 4) && !valid_claim_tag(&window.tag) {
+        if matches!(ledger.v, 3..=5) && !valid_claim_tag(&window.tag) {
             return Err(LedgerError::Malformed);
         }
     }

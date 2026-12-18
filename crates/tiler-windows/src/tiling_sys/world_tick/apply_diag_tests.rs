@@ -169,6 +169,8 @@ fn stats_shell() -> super::super::world_diff::ApplyStats {
         departures_hidden_mono_ms: None,
         receipt_homing: Vec::new(),
         receipt_homing_total: 0,
+        frame_posts: Vec::new(),
+        frame_post_total: 0,
     }
 }
 
@@ -1205,6 +1207,10 @@ fn visibility_posts_log_quiet_observation() {
         posted: true,
         call_mono_ms: 11,
         ret_mono_ms: 13,
+        poll_wait_ms: 26,
+        poll_sleeps: 1,
+        poll_outcome: "observed",
+        ledger_ms: 3,
     });
     assert!(should_log_apply(
         "observation",
@@ -1242,7 +1248,13 @@ fn visibility_posts_log_quiet_observation() {
     assert_eq!(rows[0]["api"], serde_json::json!(VIEW_POST_API_POS));
     assert_eq!(rows[0]["flags"], serde_json::json!(NA_POS_HIDE_FLAGS));
     assert_eq!(rows[0]["posted"], serde_json::json!(true));
+    assert_eq!(rows[0]["poll_wait_ms"], serde_json::json!(26));
+    assert_eq!(rows[0]["poll_sleeps"], serde_json::json!(1));
+    assert_eq!(rows[0]["poll_outcome"], serde_json::json!("observed"));
+    assert_eq!(rows[0]["ledger_ms"], serde_json::json!(3));
     assert_eq!(value["visibility_posts_omitted"], serde_json::json!(0));
+    assert_eq!(value["frame_posts"], serde_json::json!([]));
+    assert_eq!(value["frame_posts_omitted"], serde_json::json!(0));
     // Omitted-count-only evidence logs too.
     let folded = super::super::world_diff::ApplyStats {
         visibility_total: 9,
@@ -1271,6 +1283,10 @@ fn visibility_posts_log_quiet_observation() {
             posted: true,
             call_mono_ms: 11,
             ret_mono_ms: 13,
+            poll_wait_ms: 0,
+            poll_sleeps: 0,
+            poll_outcome: "not-run",
+            ledger_ms: 0,
         });
     }
     let capped_value = apply_diag_value(
@@ -1302,6 +1318,61 @@ fn visibility_posts_log_quiet_observation() {
         capped_value["visibility_posts_omitted"],
         serde_json::json!(3)
     );
+}
+
+/// Executed geometry setters serialize honestly: frame rows render
+/// with stamps/duration, over-cap totals fold into the omitted count,
+/// and a frame-only pass logs (never quiet).
+#[test]
+fn frame_posts_serialize_and_log() {
+    use super::super::world_diff::{ApplyStats as DiagStats, FramePostDiag, MAX_FRAME_POST_DIAG};
+    let empty_members: Vec<tiler_core::world_report::MemberAttempt> = Vec::new();
+    let empty_views = Vec::new();
+    let empty_frames: Vec<tiler_core::world_report::FrameAttempt> = Vec::new();
+    let idle_reply = reply_shell();
+    let mut stats = DiagStats::default();
+    for n in 0..(MAX_FRAME_POST_DIAG + 2) {
+        stats.note_frame_post(FramePostDiag {
+            hwnd: 3000 + n as u64,
+            call_mono_ms: 20,
+            ret_mono_ms: 21,
+            duration_us: 42,
+        });
+    }
+    assert!(should_log_apply(
+        "observation",
+        &stats,
+        &empty_members,
+        &empty_views,
+        &empty_frames,
+        &[],
+        &idle_reply,
+    ));
+    let value = apply_diag_value(
+        11,
+        &idle_reply,
+        "accepted",
+        "observation",
+        &stats,
+        &empty_members,
+        &empty_views,
+        None,
+        &empty_frames,
+        &[],
+        serde_json::json!({}),
+        None,
+        false,
+        &report_shell(vec![]),
+        &[],
+        None,
+    );
+    let rows = value["frame_posts"].as_array().expect("frame rows");
+    assert_eq!(rows.len(), MAX_FRAME_POST_DIAG);
+    assert_eq!(rows[0]["hwnd"], serde_json::json!(3000));
+    assert_eq!(rows[0]["call_mono_ms"], serde_json::json!(20));
+    assert_eq!(rows[0]["ret_mono_ms"], serde_json::json!(21));
+    assert_eq!(rows[0]["duration_us"], serde_json::json!(42));
+    assert_eq!(value["frame_posts_omitted"], serde_json::json!(2));
 }
 
 #[test]
@@ -3334,6 +3405,10 @@ fn show_boundary_reports_latest_accepted_show() {
         posted: true,
         call_mono_ms: 10,
         ret_mono_ms: ret,
+        poll_wait_ms: 0,
+        poll_sleeps: 0,
+        poll_outcome: "not-run",
+        ledger_ms: 0,
     };
     let posted_hide = VisibilityPostDiag {
         hide: true,

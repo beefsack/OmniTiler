@@ -56,6 +56,7 @@ fn window(hwnd: u64, tag: &str) -> WindowIdentity {
         tag: tag.to_owned(),
         kind: WindowClaimKind::Product,
         show: tiler_windows::model::WindowShowState::default(),
+        hide_uncertain: false,
     }
 }
 

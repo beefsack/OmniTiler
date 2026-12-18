@@ -27,9 +27,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND,
-    EVENT_SYSTEM_SWITCHSTART, MINMAXINFO, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
+    EVENT_SYSTEM_SWITCHSTART, SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOZORDER, WPF_ASYNCWINDOWPLACEMENT, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME, WS_VISIBLE,
 };
 
 use self::action_context::{ActionCtx, ActionLine, ActionTimings, SelectEffect, SendEffect};
@@ -77,10 +77,8 @@ use self::group_underlay::{
     chord_held_now, classify_move_size_start, hide_preview, hide_underlay, live_outer_rect,
     refresh_group_underlay,
 };
-use self::hints::{
-    HintCx, HintFallbackUse, HintOutcome, LastGoodHint, hint_now, invalidate_last_good,
-    note_last_good, timeout_candidate,
-};
+use self::hint_worker::HintWorker;
+use self::hints::{HintEntry, HintOutcome, HintTicket, hint_now};
 #[cfg(test)]
 use self::hints::{clear_test_hints, inject_hint_now, inject_test_hints};
 use self::history::{log_workspace_action, workspace_log};
@@ -93,7 +91,7 @@ pub use self::inspection::{
 use self::inspection::{hosted_gate_allows, medium_caller};
 use self::keyboard_tick::keyboard_tick;
 use self::migration::workspace_migrate_one;
-use self::minmax::{FreshHint, fixed_birth_for_slotless, hidden_hint_for, min_hint_for};
+use self::minmax::{HintRequest, HintResult, HintSample, live_fullscreen_refuses_hint_query};
 pub(crate) use self::monitors::ensure_pm_v2;
 use self::monitors::{MonitorArea, all_monitors, monitor_fulls};
 pub(crate) use self::monitors::{mark_monitor_dirty, take_monitor_dirty};
@@ -167,9 +165,9 @@ use self::visibility_diag::{
     REHIDE_DIAG_MAX_ENTRIES, REVEAL_DIAG_PER_SELECT, clear_visibility, inject_visibility,
 };
 use self::visibility_diag::{
-    VisibilityDiagnostics, drop_visibility_sample, flush_exceptions, flush_rehide_diag,
-    flush_visibility, note_rehide_diag, rehide_err_outcome, rehide_retired_detail,
-    reveal_err_outcome, reveal_outcome, stage_exceptions, stage_visibility,
+    VisibilityDiagnostics, drain_rehide_posts, drop_visibility_sample, flush_exceptions,
+    flush_rehide_diag, flush_rehide_trace, flush_visibility, note_rehide_diag, rehide_err_outcome,
+    reveal_outcome, stage_exceptions, stage_visibility,
 };
 #[cfg(test)]
 use self::visibility_diag::{note_hide_diag, note_reveal_diag, omission_summary, reveal_log_line};
@@ -229,8 +227,6 @@ type Result<T> = std::result::Result<T, DynError>;
 fn err(msg: impl Into<String>) -> DynError {
     Box::new(std::io::Error::other(msg.into()))
 }
-
-const TICK_POLL_MS: u32 = 100;
 
 /// Unconfirmed workspace-mode toggle releases queue keyed by domain with
 /// latest-intent-wins so a stale float can never fire at a retiled layout,
@@ -547,30 +543,28 @@ struct TileLoop {
     /// Monitor snapshot from the last loop pass: disconnect-time geometry
     /// for the survivor chooser, never post-disconnect frames as proxy.
     last_areas: Vec<MonitorArea>,
-    /// Last logged minimum-size hint per Engine token, for bounded
-    /// hint-change summaries plus the lifetime-bound retained overlay reuse:
-    /// a retained tiled maximized/fullscreen member rides its last-known
-    /// declared hint until a normal fresh query resumes. Keyed by Engine
-    /// token (never HWND alone) so a recycled HWND mints a fresh token and
-    /// never inherits; pruned by live membership plus row presence, and
-    /// dropped immediately with member state. Float, born-hold, hidden-fresh,
-    /// minimized, and cloaked rows never reuse it.
+    /// Published declared hints per Engine token: presence is proven
+    /// (usable hints, or truthful empty after a successful-empty query);
+    /// absence is unknown (newcomer still pending, or proven hints
+    /// invalidated by an effective-DPI/identity break). Same-DPI
+    /// last-good keeps serving during refresh/failure. Pruned by live
+    /// membership, dropped with member state.
     hint_logged: HashMap<String, WindowSizeHints>,
-    /// Last successful declared-hint state per live member key: the
-    /// behavioral fallback for a later native query Timeout on that same
-    /// live member, with no time bound. Separate behavioral state from the
-    /// `hint_logged` diagnostics cache above (which row assembly overwrites
-    /// per row): fresh usable queries store (replacing immediately),
-    /// successful-but-empty queries clear, and unperformed, failed, Timeout,
-    /// and budget-skipped queries leave it untouched. Keyed by full member
-    /// identity plus the opaque token/tag lifecycle; dropped only with member
-    /// state, reveal retirement, or a moved native identity. Domain release
-    /// and float toggles never drop it.
-    hint_last_good: HashMap<crate::native_guards::WindowKey, LastGoodHint>,
-    /// Lightweight per-token Timeout-reuse report (`reused`, entry age, tick)
-    /// for minimum-hint diagnostics. Written on every fresh-query lane row;
-    /// pruned with membership. No log lines here.
-    hint_fallback_uses: HashMap<String, HintFallbackUse>,
+    /// Per-member hint scheduling state (last offered/proven samples),
+    /// keyed by full member identity plus token/tag lifecycle.
+    hint_entries: HashMap<crate::native_guards::WindowKey, HintEntry>,
+    /// Saturation-retained hint requests awaiting the next completion
+    /// wake, keyed by member identity; superseded retentions coalesce
+    /// to the newest owner sample and are never submitted stale.
+    hint_pending: HashMap<crate::native_guards::WindowKey, HintRequest>,
+    /// Exact slotless-max birth candidacies recorded at admission for
+    /// the D4 fixed latch: consumed by the first proven hint result,
+    /// a non-maximized owner snapshot, or exact-lifetime retirement.
+    fixed_birth_candidates: std::collections::BTreeSet<crate::native_guards::WindowKey>,
+    /// Lazily spawned background hint-query group (`None` until the
+    /// first offer, and after a failed spawn until the next retry).
+    /// The owner waits only on its completion event.
+    hint_worker: Option<hint_worker::HintWorker>,
     /// Latest per-window diagnostic sample per member token (hint lane from
     /// row assembly, write lane from geometry application). Completed samples
     /// stay flush-eligible across ticks until they emit. Pruned with
@@ -867,6 +861,8 @@ mod observe;
 
 mod hints;
 
+mod hint_worker;
+
 mod pending_seams;
 
 mod minmax;
@@ -1019,6 +1015,10 @@ mod send_preflight;
 #[cfg(test)]
 #[path = "tests_hint_fallback.rs"]
 mod hint_fallback_tests;
+
+#[cfg(test)]
+#[path = "tests_hint_fullscreen.rs"]
+mod hint_fullscreen_tests;
 
 mod sends;
 

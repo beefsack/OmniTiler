@@ -41,6 +41,8 @@ fn idle_deadlines() -> OwnerDeadlines {
         pager_maintenance_at: None,
         pager_retry_at: None,
         pager_icon_retry_at: None,
+        hint_retry_at: None,
+        hint_observe_backoff_until: None,
         gaming_due_at: None,
         monitor_due_at: None,
         run_end: None,
@@ -685,6 +687,136 @@ fn ledger_name_watch_catches_atomic_publish_and_consume_delete() {
     assert!(settle_watch(&watch), "settles quiet: no self-wake loop");
     assert!(!watch.pending());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn hint_retry_deadline_bounds_the_wait_and_past_due_is_immediate() {
+    // B3: an armed unproven retry bounds the wait with its own cause;
+    // a future deadline never reads as a zero collect, and a past-due
+    // deadline (refresh not yet consumed) expires immediately once.
+    let now = Instant::now();
+    let mut deadlines = idle_deadlines();
+    deadlines.hint_retry_at = Some(now + Duration::from_millis(250));
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::HintRetry);
+    assert!(
+        (150..=250).contains(&sel.requested_ms),
+        "{}",
+        sel.requested_ms
+    );
+    assert!(!sel.already_due);
+    let mut deadlines = idle_deadlines();
+    deadlines.hint_retry_at = Some(now - Duration::from_secs(1));
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::HintRetry);
+    assert_eq!(sel.requested_ms, 0);
+    assert!(sel.already_due);
+    // The enumeration-failure backoff arms the same bounded cause: one
+    // bounded wait replaces a zero re-collect while results remain.
+    let mut deadlines = idle_deadlines();
+    deadlines.hint_observe_backoff_until =
+        Some(now + Duration::from_millis(super::run_loop_wait::HINT_OBSERVE_BACKOFF_MS));
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::HintRetry);
+    assert!(
+        (1..=super::run_loop_wait::HINT_OBSERVE_BACKOFF_MS as u32).contains(&sel.requested_ms),
+        "{}",
+        sel.requested_ms
+    );
+    // A later run-end never masks an earlier hint retry.
+    let mut deadlines = idle_deadlines();
+    deadlines.hint_retry_at = Some(now + Duration::from_millis(100));
+    deadlines.run_end = Some(now + Duration::from_secs(7));
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::HintRetry);
+    assert!((1..=100).contains(&sel.requested_ms));
+}
+
+#[test]
+fn hint_wait_selection_uses_one_now_for_staged_and_deadline() {
+    // Spot-check regressions, both folded into one sampled instant:
+    // (a) a retry still future at `now` never stages, and the deadline
+    // scan at the same `now` arms it (never omitted from both, never
+    // an unbounded sleep past its due instant); (b) a due retry behind
+    // an active enumeration-failure backoff never stages either, and
+    // the scan arms the backoff instead of a zero re-collect.
+    let mut state = super::rmax03_adapter_tests::test_state();
+    let key = crate::native_guards::WindowKey {
+        hwnd: 701_900,
+        pid: 9902,
+        creation: "proc-waitnow".to_owned(),
+    };
+    state.member_tokens.insert(key.clone(), "w-now".to_owned());
+    state.member_tags.insert(key.clone(), "tag-now".to_owned());
+    let mut entry = super::hints::HintEntry::new("w-now".to_owned(), "tag-now".to_owned());
+    entry.retry_attempts = 1;
+    state.hint_entries.insert(key, entry);
+    // Settle the pager gate so only the hint legs can stage here.
+    state.pager_native_dirty = false;
+    state.pager_gate_dirty = false;
+    state.pager_present_dirty = false;
+    state.pager_areas_fp = super::pager_host::areas_fingerprint(&[]);
+    state.pager_presented_rev = state.world.last_reply().map(|reply| reply.presentation.rev);
+    let now = Instant::now();
+    // (a) future retry: staged refuses, deadline arms.
+    state
+        .hint_entries
+        .values_mut()
+        .for_each(|entry| entry.retry_at = Some(now + Duration::from_millis(250)));
+    assert_eq!(
+        super::run_loop_wait::staged_source_with_hint(&state, &None, false, &[], None, now),
+        None,
+        "a future retry never stages a zero-collect"
+    );
+    let mut deadlines = idle_deadlines();
+    deadlines.hint_retry_at = super::rows::hint_retry_at(&state).filter(|at| *at > now);
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::HintRetry);
+    assert!(
+        (150..=250).contains(&sel.requested_ms),
+        "{}",
+        sel.requested_ms
+    );
+    assert!(!sel.already_due);
+    // Deadline expiring exactly at the sampled instant: the staged leg
+    // owns it (due stages), so the pair still never sleeps past due.
+    state
+        .hint_entries
+        .values_mut()
+        .for_each(|entry| entry.retry_at = Some(now));
+    assert_eq!(
+        super::run_loop_wait::staged_source_with_hint(&state, &None, false, &[], None, now),
+        Some("hint-retry"),
+        "a retry due at the sampled instant stages exactly once"
+    );
+    // (b) due retry behind an armed backoff: staged refuses, the
+    // backoff deadline arms the next bounded wait (no zero spin).
+    let backoff = Some(now + Duration::from_millis(super::run_loop_wait::HINT_OBSERVE_BACKOFF_MS));
+    assert_eq!(
+        super::run_loop_wait::staged_source_with_hint(&state, &None, false, &[], backoff, now),
+        None,
+        "a due retry behind the backoff never zero-collects"
+    );
+    let mut deadlines = idle_deadlines();
+    deadlines.hint_retry_at = super::rows::hint_retry_at(&state).filter(|at| *at > now);
+    deadlines.hint_observe_backoff_until = backoff.filter(|until| *until > now);
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::HintRetry);
+    assert!(
+        (1..=super::run_loop_wait::HINT_OBSERVE_BACKOFF_MS as u32).contains(&sel.requested_ms),
+        "{}",
+        sel.requested_ms
+    );
+    assert!(!sel.already_due);
+    // Blocked state: neither leg stages and the caller disarms both
+    // deadlines (builder gates on `hint_collection_blocked`).
+    state.suspended = true;
+    assert!(super::run_loop_wait::hint_collection_blocked(&state));
+    assert_eq!(
+        super::run_loop_wait::staged_source_with_hint(&state, &None, false, &[], None, now),
+        None,
+        "suspended never stages hint work"
+    );
 }
 
 #[test]

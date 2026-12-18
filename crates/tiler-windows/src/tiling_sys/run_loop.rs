@@ -103,6 +103,22 @@ pub(super) fn run_tile_loop(
             }),
         );
     }
+    // Seed hidden claims from the exact startup ledger under this lease:
+    // after the startup initial commit the committed record carries either
+    // zero claims or the exact adopted claims re-owned by this owner. A
+    // read failure or an owner mismatch fails closed before any hook,
+    // observation, or admission can invent membership for a claimed HWND.
+    let seeded_hidden_claims = seed_hidden_claims(store, me)?;
+    if !seeded_hidden_claims.is_empty() {
+        log_json_at(
+            &log_path,
+            serde_json::json!({
+                "event": "startup-hidden-claims",
+                "outcome": "seeded",
+                "count": seeded_hidden_claims.len(),
+            }),
+        );
+    }
     let last_bindings = std::sync::Arc::new(settings_live.as_ref().map_or_else(
         || crate::settings::build_bindings(&crate::settings::Settings::default()),
         |live| crate::settings::build_bindings(&live.settings),
@@ -182,7 +198,7 @@ pub(super) fn run_tile_loop(
         monitor_identities: HashMap::new(),
         member_tokens: std::collections::BTreeMap::new(),
         member_rects: HashMap::new(),
-        hidden_claims: std::collections::BTreeMap::new(),
+        hidden_claims: seeded_hidden_claims,
         member_identity: std::collections::BTreeMap::new(),
         member_tags: std::collections::BTreeMap::new(),
         active_output: String::new(),
@@ -218,8 +234,10 @@ pub(super) fn run_tile_loop(
         pending_closed: std::collections::BTreeMap::new(),
         last_areas: Vec::new(),
         hint_logged: HashMap::new(),
-        hint_last_good: HashMap::new(),
-        hint_fallback_uses: HashMap::new(),
+        hint_entries: HashMap::new(),
+        hint_pending: HashMap::new(),
+        fixed_birth_candidates: std::collections::BTreeSet::new(),
+        hint_worker: None,
         diag_pending: HashMap::new(),
         diag_emitted: HashMap::new(),
         diag_class: HashMap::new(),
@@ -335,32 +353,42 @@ pub(super) fn run_tile_loop(
     {
         state.active_output = first;
     }
-    log_json_at(
-        &log_path,
-        serde_json::json!({
-            "event": "tile-start",
-            "mode": mode,
-            "trace": trace,
-            "monitors": monitor_count,
-            "work": [monitor.work.x, monitor.work.y, monitor.work.w, monitor.work.h],
-            "full": [monitor.full.x, monitor.full.y, monitor.full.w, monitor.full.h],
-            "inner": state.inner_gap,
-            "outer": state.outer_gap,
-            "keyboard": {"takeover": takeover, "allow_win_l": state.keyboard.allow_win_l},
-            "mouse_snap_prevention": snap_want,
-            "settings": state.settings_live.as_ref().map(|live| live.status.clone()),
-            "first_run": first_run,
-            "scope_count": state.scope.len(),
-            "active_border": {
-                "enabled": state.border.enabled,
-                "width": state.border.style.width,
-                "gap": state.border.style.gap,
-                "radius": state.border.style.radius,
-                "color": crate::active_border::render_color(state.border.style.color),
-                "use_theme": state.border.style.use_theme,
-            },
-        }),
-    );
+    let mut tile_start = serde_json::json!({
+        "event": "tile-start",
+        "mode": mode,
+        "trace": trace,
+        "monitors": monitor_count,
+        "work": [monitor.work.x, monitor.work.y, monitor.work.w, monitor.work.h],
+        "full": [monitor.full.x, monitor.full.y, monitor.full.w, monitor.full.h],
+        "inner": state.inner_gap,
+        "outer": state.outer_gap,
+        "keyboard": {"takeover": takeover, "allow_win_l": state.keyboard.allow_win_l},
+        "mouse_snap_prevention": snap_want,
+        "settings": state.settings_live.as_ref().map(|live| live.status.clone()),
+        "first_run": first_run,
+        "scope_count": state.scope.len(),
+        "active_border": {
+            "enabled": state.border.enabled,
+            "width": state.border.style.width,
+            "gap": state.border.style.gap,
+            "radius": state.border.style.radius,
+            "color": crate::active_border::render_color(state.border.style.color),
+            "use_theme": state.border.style.use_theme,
+        },
+    });
+    // Trace-only monotonic-to-wall calibration: one Unix-ms reading
+    // bracketed by shared-log `mono_ms` bounds, so live fixtures can
+    // project wall-clock pauses onto the mono basis (and must error
+    // when it is absent instead of guessing). Off-trace rows carry no
+    // calibration and no clock is sampled.
+    if trace && let Some((lo, unix_ms, hi)) = super::trace::wall_clock_calibration() {
+        tile_start["clock_calibration"] = serde_json::json!({
+            "unix_ms": unix_ms,
+            "mono_ms_lo": lo,
+            "mono_ms_hi": hi,
+        });
+    }
+    log_json_at(&log_path, tile_start);
     // Hooks on this thread; this thread pumps messages, so foreground,
     // move/size, create/destroy/show/hide (and trace-only switch)
     // callbacks run here with unchanged ordering and epoch semantics.
@@ -722,6 +750,13 @@ pub(super) fn run_tile_loop(
         // Trace-only owner-work sequence: counted only when tracing so
         // default runs pay no timer/counter work.
         let mut owner_seq: u64 = 0;
+        // Bounded backoff after a tick that owed a hint observation but
+        // entered no world tick (enumeration failure): the consumed
+        // completion signal must not re-stage a zero-timeout collect
+        // every pass. Armed in `HINT_OBSERVE_BACKOFF_MS` steps while
+        // results remain; cleared once a collect enters a world tick
+        // or the results drain.
+        let mut hint_observe_backoff_until: Option<Instant> = None;
         // Last observed pump turn/offer counts for change-only input
         // observations: a fresh turn (or batch/drop) samples the slot
         // once; an unchanged diag is never resampled. No per-turn file
@@ -778,9 +813,20 @@ pub(super) fn run_tile_loop(
             // predicate mirrors the sync gate, so parked/retry states
             // stay idle). One short-circuit classification selects the
             // wait exactly as the boolean predicate did; the token rides
-            // the trace row only.
-            let staged_source =
-                super::run_loop_wait::staged_source(&state, &tray, pre_messages, &areas);
+            // the trace row only. `wait_now` is the single instant
+            // shared by this classification and the deadline scan
+            // below: a hint deadline expiring between two separate
+            // reads would stage in neither and arm in neither, sleeping
+            // past its due tick indefinitely.
+            let wait_now = Instant::now();
+            let staged_source = super::run_loop_wait::staged_source_with_hint(
+                &state,
+                &tray,
+                pre_messages,
+                &areas,
+                hint_observe_backoff_until,
+                wait_now,
+            );
             let staged = staged_source.is_some();
             // Event-driven wait: infinite at healthy idle; otherwise the
             // minimum over the armed deadlines (retries, restore, gaming,
@@ -829,6 +875,18 @@ pub(super) fn run_tile_loop(
                     },
                     pager_retry_at: state.pager_retry_at,
                     pager_icon_retry_at: state.pager_icon_retry_at,
+                    hint_retry_at: if super::run_loop_wait::hint_collection_blocked(&state) {
+                        None
+                    } else {
+                        super::rows::hint_retry_at(&state).filter(|at| *at > wait_now)
+                    },
+                    hint_observe_backoff_until: if super::run_loop_wait::hint_collection_blocked(
+                        &state,
+                    ) {
+                        None
+                    } else {
+                        hint_observe_backoff_until.filter(|until| *until > wait_now)
+                    },
                     gaming_due_at: gaming.as_ref().and_then(|m| m.interval_due_at()),
                     monitor_due_at: if tray.is_none() {
                         monitor_last.checked_add(Duration::from_secs(MONITOR_FALLBACK_SECS))
@@ -842,7 +900,7 @@ pub(super) fn run_tile_loop(
                             && !settings_same_dir
                             && settings_watch.is_none()),
                 };
-                let sel = owner_deadline_source(Instant::now(), &deadlines);
+                let sel = owner_deadline_source(wait_now, &deadlines);
                 selected_source = Some(sel.source);
                 if state.trace {
                     wait_diag = Some(OwnerWaitDiag {
@@ -858,9 +916,11 @@ pub(super) fn run_tile_loop(
             };
             // Wait capacity: input + ack are the 2 reserved handles;
             // the extras are ledger, settings, pager icon, gaming,
-            // console wake, cursor, location, and control (8) —
-            // inside the pump's 16-handle cap with room to spare.
-            let mut extras = [std::ptr::null_mut(); 8];
+            // console wake, cursor, location, control, and hint
+            // completion (9), with one spare slot — inside the pump's
+            // 16-handle cap with room to spare. Every append is
+            // bounds-guarded so a full house can never write past.
+            let mut extras = [std::ptr::null_mut(); 10];
             let mut extra_count: usize = 0;
             if let Some(watch) = ledger_watch.as_ref() {
                 extras[extra_count] = watch.raw();
@@ -914,8 +974,21 @@ pub(super) fn run_tile_loop(
                 extras[extra_count] = location_pump.owner_raw();
                 extra_count += 1;
             }
-            if let Some(control) = &control {
+            if extra_count < extras.len()
+                && let Some(control) = &control
+            {
                 extras[extra_count] = control.wake().as_handle().as_raw_handle();
+                extra_count += 1;
+            }
+            // Hint-query completion (pager-icon precedent): appended
+            // as an extra so the signaled event is a full-turn notify
+            // whose observation merges results before publishing.
+            // Only the signal is consumed by the wait; results are
+            // taken solely on tick paths that observe.
+            if extra_count < extras.len()
+                && let Some(worker) = state.hint_worker.as_ref()
+            {
+                extras[extra_count] = worker.completion_handle().as_handle().as_raw_handle();
                 extra_count += 1;
             }
             // Trace-only wait-duration sample for early-vs-genuine timeout
@@ -1185,6 +1258,7 @@ pub(super) fn run_tile_loop(
             // Pre-tick suspend value: the tick below owns the
             // suspend/resume transition, observed after the call.
             let was_suspended = state.suspended;
+            let obs_before_tick = state.world.current_obs();
             let tick_flow = run_active_tick(
                 &mut state,
                 me,
@@ -1219,6 +1293,34 @@ pub(super) fn run_tile_loop(
             // exits on the next pass.
             if crate::tray_sys::terminal_stop_requested() {
                 continue;
+            }
+            // Hint-observe backoff bookkeeping (B3): a turn that owed
+            // an observation (results pending OR a retry now due) but
+            // entered no world tick arms the bounded backoff so the
+            // next wait blocks instead of re-staging a zero-timeout
+            // collect; an entered tick, a drained worker with no due
+            // retry, or a blocked (suspended/mid-gesture) turn clears
+            // or leaves it disarmed. Healthy idle with neither owed
+            // kind arms nothing.
+            {
+                let now = Instant::now();
+                let entered = state.world.current_obs() != obs_before_tick;
+                let owes_observation = !entered
+                    && !super::run_loop_wait::hint_collection_blocked(&state)
+                    && (state
+                        .hint_worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.has_results())
+                        || super::rows::hint_retry_at(&state).is_some_and(|at| at <= now));
+                if !owes_observation {
+                    hint_observe_backoff_until = None;
+                } else if matches!(tick_flow, TickFlow::Done)
+                    && hint_observe_backoff_until.is_none_or(|until| until <= now)
+                {
+                    hint_observe_backoff_until = Some(
+                        now + Duration::from_millis(super::run_loop_wait::HINT_OBSERVE_BACKOFF_MS),
+                    );
+                }
             }
             // Keep input and the ordinary settings/apply turn ahead of
             // remote reads. A response borrows the last applied world.
@@ -1294,6 +1396,13 @@ pub(super) fn run_tile_loop(
             }
         }
     })();
+    // N3: drop the hint worker immediately after the main loop exits,
+    // before input/render shutdown and recovery reveal. `Drop` closes
+    // the shared group (queued work retires without invoking, running
+    // work discards its result via the shared closed atomic checked
+    // in `query_hint` before any process open/send); never joined.
+    // Ordinary per-ticket cancellation wake is unchanged.
+    drop(state.hint_worker.take());
     if let Some(control) = control {
         control.shutdown();
     }
@@ -1328,7 +1437,7 @@ pub(super) fn run_tile_loop(
     for line in state.render_frames.take_end_of_run(Instant::now()) {
         log_json_at(&log_path, line);
     }
-    // Location pump stops first: signal + join unhooks on the pump
+    // Location pump stops after the hint worker above: signal + join unhooks on the pump
     // thread, so no side-thread edge can stash after this point. The
     // private stash then dies with the run (no promotion in teardown).
     location_pump.stop();
@@ -1502,4 +1611,158 @@ pub(super) fn run_tile_loop(
         ));
     }
     result
+}
+
+/// Seed `hidden_claims` from the exact startup ledger under the current
+/// lease. The committed record after the startup initial commit carries
+/// either zero claims or the exact adopted claims re-owned by this owner:
+/// a read failure propagates and an owner mismatch refuses, so seeding
+/// never proceeds from a foreign or unreadable record. The durable
+/// `show.minimized` preimage is the original iconic state.
+fn seed_hidden_claims(
+    store: &LedgerStore,
+    me: &ProcessIdentity,
+) -> Result<std::collections::BTreeMap<crate::native_guards::WindowKey, HiddenRecord>> {
+    let committed = store
+        .committed()
+        .map_err(|e| err(format!("error: startup ledger read: {e}")))?;
+    seed_hidden_claims_from(committed, me)
+}
+
+fn seed_hidden_claims_from(
+    committed: Option<crate::model::RecoveryLedger>,
+    me: &ProcessIdentity,
+) -> Result<std::collections::BTreeMap<crate::native_guards::WindowKey, HiddenRecord>> {
+    let Some(ledger) = committed else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    if ledger.owner != *me {
+        return Err(err("refuse: ledger owner changed under lease"));
+    }
+    let mut seeded = std::collections::BTreeMap::new();
+    for claim in ledger.windows {
+        let key = crate::native_guards::WindowKey {
+            hwnd: claim.hwnd,
+            pid: claim.process.pid,
+            creation: claim.process.process_creation.clone(),
+        };
+        seeded.insert(
+            key,
+            HiddenRecord {
+                iconic: claim.show.minimized,
+                claim,
+            },
+        );
+    }
+    Ok(seeded)
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    fn me() -> ProcessIdentity {
+        ProcessIdentity {
+            pid: 999,
+            process_creation: "owner-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\owner.exe".to_owned(),
+        }
+    }
+
+    fn claim(hwnd: u64, minimized: bool) -> crate::model::WindowIdentity {
+        crate::model::WindowIdentity {
+            hwnd,
+            process: ProcessIdentity {
+                pid: 4242,
+                process_creation: "proc-creation".to_owned(),
+                user_sid: "S-1-5-21-1000".to_owned(),
+                session_id: 1,
+                exe_path: "C:\\Apps\\app.exe".to_owned(),
+            },
+            tag: "abcdef0123456789".to_owned(),
+            kind: crate::model::WindowClaimKind::Product,
+            show: crate::model::WindowShowState {
+                minimized,
+                maximized: false,
+            },
+            hide_uncertain: true,
+        }
+    }
+
+    fn ledger(
+        owner: ProcessIdentity,
+        windows: Vec<crate::model::WindowIdentity>,
+    ) -> crate::model::RecoveryLedger {
+        crate::model::RecoveryLedger {
+            v: crate::model::LEDGER_SCHEMA_VERSION,
+            owner,
+            windows,
+            mouse_snap: None,
+        }
+    }
+
+    #[test]
+    fn seed_from_empty_and_adopted_records() {
+        let owner = me();
+        assert!(
+            seed_hidden_claims_from(None, &owner)
+                .expect("no ledger seeds empty")
+                .is_empty(),
+            "zero claims seed an empty table"
+        );
+        let seeded = seed_hidden_claims_from(
+            Some(ledger(
+                owner.clone(),
+                vec![claim(7001, true), claim(7002, false)],
+            )),
+            &owner,
+        )
+        .expect("adopted claims seed");
+        assert_eq!(seeded.len(), 2, "both adopted claims seed");
+        let key = crate::native_guards::WindowKey {
+            hwnd: 7001,
+            pid: 4242,
+            creation: "proc-creation".to_owned(),
+        };
+        let record = seeded.get(&key).expect("exact lifetime key");
+        assert!(record.iconic, "iconic rides the show.minimized preimage");
+        assert!(record.claim.hide_uncertain, "the durable mark rides along");
+        assert!(
+            !seeded
+                .values()
+                .find(|r| r.claim.hwnd == 7002)
+                .expect("second claim")
+                .iconic,
+            "a normal preimage seeds non-iconic"
+        );
+    }
+
+    #[test]
+    fn seed_refuses_a_foreign_owner() {
+        let mut foreign = me();
+        foreign.process_creation = "other-creation".to_owned();
+        let err = seed_hidden_claims_from(Some(ledger(foreign, vec![claim(7003, false)])), &me())
+            .expect_err("foreign owner must refuse");
+        assert!(
+            err.to_string().contains("owner changed"),
+            "refusal names the owner fence: {err}"
+        );
+    }
+
+    #[test]
+    fn seed_read_failure_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("omnitiler-seed-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = LedgerStore::open(&dir).expect("store open");
+        std::fs::write(dir.join(crate::storage::LEDGER_FILE_NAME), "not a ledger")
+            .expect("corrupt ledger");
+        assert!(
+            seed_hidden_claims(&store, &me()).is_err(),
+            "an unreadable startup ledger refuses instead of seeding empty"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

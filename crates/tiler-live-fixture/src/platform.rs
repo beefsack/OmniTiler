@@ -15,12 +15,22 @@
 //! The same creation-only pattern covers X11 `override_redirect`: unmanaged
 //! windows for negative-path tests. Runtime changes are reported as
 //! unsupported everywhere.
+//!
+//! The runtime counterpart is `pause_ui`: Windows only, it blocks the
+//! fixture UI thread after queueing the acknowledgement to its IO thread,
+//! so a caller can overlap known daemon control with an unresponsive
+//! window while transport threads stay alive and queue requests for
+//! resumption. Two bands are accepted: the short 200..=500 ms overlap
+//! probe and the hard-capped long 3000..=10000 ms band that forces a 2 s
+//! hide timeout; the gap between them is rejected. The fixture stamps
+//! actual start/end evidence around the sleep itself. Everywhere else it
+//! is refused and nothing pauses.
 
 #[cfg(target_os = "linux")]
 use crate::protocol::X11WindowType;
 
 /// Extension action names accepted by [`action_supported`].
-pub const EXTENSION_ACTIONS: &[&str] = &["x11_window_type", "x11_override_redirect"];
+pub const EXTENSION_ACTIONS: &[&str] = &["x11_window_type", "x11_override_redirect", "pause_ui"];
 
 /// Actions supported on a live backend, derived from [`EXTENSION_ACTIONS`].
 /// Future Windows/macOS actions extend the catalog, not the call pattern.
@@ -39,6 +49,7 @@ pub fn action_supported(action: &str, backend: &str) -> bool {
     match action {
         "x11_window_type" => backend == "x11",
         "x11_override_redirect" => backend == "x11",
+        "pause_ui" => backend == "windows",
         _ => false,
     }
 }
@@ -79,6 +90,7 @@ mod tests {
             supported_actions("x11"),
             vec!["x11_window_type", "x11_override_redirect"]
         );
+        assert_eq!(supported_actions("windows"), vec!["pause_ui"]);
         assert!(supported_actions("wayland").is_empty());
     }
 

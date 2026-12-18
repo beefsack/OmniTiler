@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use tiler_windows::model::{
-    LEDGER_SCHEMA_VERSION, ProcessIdentity, ProductShowRestore, RecoveryLedger, WindowClaimKind,
-    WindowIdentity, WindowShowState, generate_claim_tag, parse_ledger, product_show_restore,
-    valid_claim_tag, validate_ledger, watcher_may_restore,
+    LEDGER_SCHEMA_VERSION, LedgerError, ProcessIdentity, ProductShowRestore, RecoveryLedger,
+    WindowClaimKind, WindowIdentity, WindowShowState, generate_claim_tag, parse_ledger,
+    product_show_restore, valid_claim_tag, validate_ledger, watcher_may_restore,
 };
 use tiler_windows::product_hide::{
     ProductTeardown, committed_has_same_claim, parse_watcher_ready, product_claim,
@@ -33,6 +33,7 @@ fn product_window() -> WindowIdentity {
         tag: "0123456789abcde1".to_owned(),
         kind: WindowClaimKind::Product,
         show: WindowShowState::default(),
+        hide_uncertain: false,
     }
 }
 
@@ -132,7 +133,7 @@ fn v4_roundtrip_and_older_refusal() {
         windows: vec![product_window()],
         mouse_snap: None,
     };
-    assert_eq!(LEDGER_SCHEMA_VERSION, 4);
+    assert_eq!(LEDGER_SCHEMA_VERSION, 5);
     validate_ledger(&ledger).expect("v4 product ledger validates");
     let json = serde_json::to_string(&ledger).expect("json");
     assert_eq!(parse_ledger(&json).expect("parse"), ledger);
@@ -253,7 +254,7 @@ fn v3_reader_refuses_v4_show_ledger() {
         windows: vec![product_window()],
         mouse_snap: None,
     };
-    assert_eq!(LEDGER_SCHEMA_VERSION, 4);
+    assert_eq!(LEDGER_SCHEMA_VERSION, 5);
     assert!(!validate_as_v3_reader(&ledger));
     let v3 = RecoveryLedger { v: 3, ..ledger };
     assert!(validate_as_v3_reader(&v3));
@@ -316,6 +317,114 @@ fn v3_product_tag_format_enforced() {
             "product tag must be rejected: {bad_tag:?}"
         );
     }
+}
+
+/// Raw v5-era ledger JSON for one product window, with the
+/// `hide_uncertain` member present at the given literal value. Built as
+/// JSON (never a struct literal) so the test compiles before the field
+/// exists and fails on parser behaviour.
+fn v5_ledger_json(hide_uncertain: bool) -> String {
+    serde_json::json!({
+        "v": 5,
+        "owner": owner(),
+        "windows": [{
+            "hwnd": 0xBEEF_u64,
+            "process": {
+                "pid": 200, "process_creation": "c-200", "user_sid": "S-owner",
+                "session_id": 1, "exe_path": "C:\\apps\\notepad.exe"},
+            "tag": "0123456789abcde1",
+            "kind": "product",
+            "hide_uncertain": hide_uncertain,
+        }],
+        "mouse_snap": null,
+    })
+    .to_string()
+}
+
+/// The `hide_uncertain` value `parse_ledger` hands back for a one-window
+/// ledger, read from the re-serialized JSON (never a struct field).
+fn parsed_hide_uncertain(json: &str) -> serde_json::Value {
+    let parsed = parse_ledger(json).expect("ledger parses");
+    let roundtripped: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&parsed).expect("re-serialize"))
+            .expect("roundtripped JSON");
+    roundtripped["windows"][0]["hide_uncertain"].clone()
+}
+
+#[test]
+fn v5_hide_uncertain_roundtrips_and_older_versions_default_false() {
+    // v5 carries the durable uncertain-hide mark through the parser:
+    // both literals survive a parse/re-serialize round trip.
+    assert_eq!(
+        parsed_hide_uncertain(&v5_ledger_json(true)),
+        serde_json::json!(true),
+        "v5 marked claim must parse and round-trip"
+    );
+    assert_eq!(
+        parsed_hide_uncertain(&v5_ledger_json(false)),
+        serde_json::json!(false),
+        "v5 cleared claim must parse and round-trip"
+    );
+    // v4 and v3 ledgers written before the field existed parse with the
+    // mark defaulting to false (unmarked claims keep their semantics):
+    // a missing member must round-trip as an explicit false, never true.
+    for v in [4, 3] {
+        let fixture = serde_json::json!({
+            "v": v,
+            "owner": owner(),
+            "windows": [{
+                "hwnd": 0xBEEF_u64,
+                "process": {
+                    "pid": 200, "process_creation": "c-200", "user_sid": "S-owner",
+                    "session_id": 1, "exe_path": "C:\\apps\\notepad.exe"},
+                "tag": "0123456789abcde1",
+                "kind": "product",
+            }],
+            "mouse_snap": null,
+        });
+        assert_eq!(
+            parsed_hide_uncertain(&fixture.to_string()),
+            serde_json::json!(false),
+            "v{v} ledger without the field must default hide_uncertain false"
+        );
+    }
+}
+
+#[test]
+fn v5_version_gates_hold_at_the_parser() {
+    // A simulated v4-era reader (versions 1..=4 only, the pre-mark gate)
+    // refuses the v5 ledger the current parser accepts, so an older
+    // binary can never silently ignore the mark, retire a marked visible
+    // claim, and delete the ledger.
+    fn validate_as_v4_reader(ledger: &RecoveryLedger) -> bool {
+        matches!(ledger.v, 1..=4)
+    }
+    let v5 = parse_ledger(&v5_ledger_json(true)).expect("current parser accepts v5");
+    assert!(!validate_as_v4_reader(&v5));
+    let v4_json = serde_json::json!({
+        "v": 4,
+        "owner": owner(),
+        "windows": [],
+        "mouse_snap": null,
+    });
+    let v4 = parse_ledger(&v4_json.to_string()).expect("current parser accepts v4");
+    assert!(validate_as_v4_reader(&v4));
+    // Unknown future versions refuse outright at the parser.
+    let mut future: serde_json::Value =
+        serde_json::from_str(&v5_ledger_json(true)).expect("v5 fixture JSON");
+    future["v"] = serde_json::json!(6);
+    assert_eq!(
+        parse_ledger(&future.to_string()).expect_err("v6 must refuse"),
+        LedgerError::UnsupportedVersion
+    );
+    // v5 binds the nonce exactly like v3/v4: an unbindable tag refuses.
+    let mut bad_tag: serde_json::Value =
+        serde_json::from_str(&v5_ledger_json(true)).expect("v5 fixture JSON");
+    bad_tag["windows"][0]["tag"] = serde_json::json!("short");
+    assert_eq!(
+        parse_ledger(&bad_tag.to_string()).expect_err("v5 bad tag must refuse"),
+        LedgerError::Malformed
+    );
 }
 
 #[test]

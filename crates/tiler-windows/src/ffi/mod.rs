@@ -96,6 +96,7 @@ pub(crate) use dpi::with_pm_v2;
 pub use dpi::{set_process_pm_v2, system_metric, system_metric_for_dpi, thread_pm_v2_active};
 pub use enumeration::{
     MonitorInfo, enumerate_child_windows, enumerate_monitors, enumerate_windows,
+    monitor_full_for_window,
 };
 pub use fs::{
     ChangeNotification, move_file_no_replace, move_file_replace, rearm_watch, watch_directory,

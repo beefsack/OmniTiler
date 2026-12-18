@@ -61,7 +61,7 @@ pub(super) fn run_world_command_impl(
     admit_retained(state, me, retained, areas);
     refresh_intent_snapshot(state);
     snapshot_frames(state, observed);
-    super::super::rows::refresh_world_hints(state, observed, retained);
+    let hint_merged = super::super::rows::refresh_world_hints(state, observed, retained, areas);
     // Catch-up handling does not differ by cut length: an owed fence is
     // never serviced between preparation and admission. A cut the fence
     // refuses drops once below (per-entry refusal rows, no
@@ -218,13 +218,16 @@ pub(super) fn run_world_command_impl(
                     dispatch,
                     super::super::world_sequencer::DispatchError::CatchupRequired
                 );
-                if catchup_owed {
+                if catchup_owed || hint_merged {
                     // Owed catch-up serviced synchronously on this turn's
                     // tick products: the fence stays (the refused command
                     // never queues or replays) but the next command must
                     // not strand behind an idle wait for an unrelated
-                    // wake. Unserviceable fences (busy flight, exhausted
-                    // counters) keep today's behavior.
+                    // wake. A hint completion merged above likewise
+                    // enters an observation on this same turn even when
+                    // the coincident command turn refused before capture
+                    // (its wake is already consumed). Other
+                    // unserviceable fences keep today's behavior.
                     run_observation_tick(
                         state,
                         me,
@@ -798,7 +801,7 @@ pub(in super::super) fn dispatch_test_observation(
     cursor: Option<(i32, i32)>,
     monotonic_ms: u64,
 ) -> Option<tiler_core::world_report::WorldReplyV4> {
-    super::super::rows::refresh_world_hints(state, observed, retained);
+    super::super::rows::refresh_world_hints(state, observed, retained, areas);
     // Test seeding carries the loop's gesture tables as ingress (same as
     // production): tests needing terminal phases set the override slot
     // before dispatching.

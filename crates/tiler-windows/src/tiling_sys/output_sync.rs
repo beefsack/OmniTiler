@@ -515,8 +515,16 @@ pub(super) fn poll_foreground_workspace(
 /// per-second `rehide-sweep` buckets (one summary line per second at most),
 /// so a corrected transient is never silently lost even when no reconcile
 /// samples it, and persistent failures cannot flood. `corrected` means the
-/// drift was re-hidden; `retired` means the claim died and the retirement
-/// reveal outcome rides the detail; anything else names the failing leg.
+/// drift was re-hidden; `retired` means the claim died and the product
+/// layer already retired its ledger note; anything else names the
+/// failing leg.
+///
+/// Marked claims are skipped entirely: an accepted hide whose proof is
+/// still outstanding must never be re-posted or polled again here;
+/// reconcile's marker observation owns that outcome. Unbound records
+/// (no live member token) are skipped too: an adopted window is never
+/// re-hidden by the sweep, so a late visibility after its one recovery
+/// attempt is never squashed.
 fn rehide_pass(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) {
     let foreground = crate::ffi::foreground_window();
     let keys: Vec<crate::native_guards::WindowKey> = state.hidden_claims.keys().cloned().collect();
@@ -527,6 +535,12 @@ fn rehide_pass(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) 
         let Some(record) = state.hidden_claims.get(&key).cloned() else {
             continue;
         };
+        // Skip any currently marked record (no repeated suppression post
+        // or poll; reconcile handles the observation) and any unbound
+        // record (adopted windows are never re-hidden here).
+        if record.claim.hide_uncertain || !state.member_tokens.contains_key(&key) {
+            continue;
+        }
         let visible = crate::ffi::is_visible(key.hwnd);
         if !visible {
             continue;
@@ -553,28 +567,43 @@ fn rehide_pass(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) 
         } else {
             Some(token.as_str())
         };
-        match crate::product_hide::sys::rehide_known_claim(me, &record.claim) {
-            Ok(true) => {
+        // Trace-armed sink only: unarmed passes `None` so the rehide post
+        // records nothing and the poll skips its counter.
+        let rehide_result = if state.trace {
+            crate::product_hide::sys::rehide_known_claim_traced(
+                store,
+                me,
+                &record.claim,
+                Some(&mut state.vis_diag.rehide_posts),
+            )
+        } else {
+            crate::product_hide::sys::rehide_known_claim(store, me, &record.claim)
+        };
+        match rehide_result {
+            Ok(crate::product_hide::sys::RehideOutcome::Confirmed(claim)) => {
+                if let Some(current) = state.hidden_claims.get_mut(&key) {
+                    current.claim = claim;
+                }
                 note_rehide_diag(state, sample, "corrected", "rehidden");
             }
-            Ok(false) => {
-                // Retired: drop the ledger note through the identity-safe
-                // reveal path and forget session membership safely. The
-                // retirement reveal outcome logs before the state removal.
-                match crate::product_hide::sys::reveal_product_claim_to(
-                    store,
-                    me,
-                    &record.claim,
-                    record.iconic,
-                ) {
-                    Ok(teardown) => {
-                        note_rehide_diag(state, sample, "retired", reveal_outcome(&teardown));
-                    }
-                    Err(e) => {
-                        let (outcome, _) = reveal_err_outcome(&e.to_string());
-                        note_rehide_diag(state, sample, outcome, rehide_retired_detail(outcome));
-                    }
+            Ok(crate::product_hide::sys::RehideOutcome::Pending(claim)) => {
+                // Accepted post lacking proof: persist the returned
+                // marked claim and report uncertain, never corrected.
+                if let Some(current) = state.hidden_claims.get_mut(&key) {
+                    current.claim = claim;
                 }
+                note_rehide_diag(state, sample, "uncertain", "rehide-post-unobserved");
+            }
+            Ok(crate::product_hide::sys::RehideOutcome::Retired) => {
+                // The product layer already removed the ledger note on
+                // definite lifetime end; never repeat that removal (or a
+                // reveal post) here. Forget only the session record.
+                note_rehide_diag(
+                    state,
+                    sample,
+                    "retired",
+                    reveal_outcome(&crate::product_hide::ProductTeardown::Retired),
+                );
                 state.hidden_claims.remove(&key);
             }
             Err(e) => {
@@ -583,7 +612,11 @@ fn rehide_pass(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) 
             }
         }
     }
+    drain_rehide_posts(state);
     if let Some(line) = flush_rehide_diag(state) {
+        log_json_at(&state.log_path.clone(), line);
+    }
+    if let Some(line) = flush_rehide_trace(state) {
         log_json_at(&state.log_path.clone(), line);
     }
 }

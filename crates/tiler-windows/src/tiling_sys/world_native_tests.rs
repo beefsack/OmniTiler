@@ -18,7 +18,10 @@ use super::super::world_owner::WorldOwner;
 use super::super::world_sequencer::AckOutcome;
 use super::super::world_tick::merge_applied_transfers;
 use super::{AdmitOutcome, LiveNative, NativePrimitives, Revealed};
-use crate::model::{ProcessIdentity, WindowClaimKind, WindowIdentity, WindowShowState};
+use crate::model::{
+    LEDGER_SCHEMA_VERSION, ProcessIdentity, RecoveryLedger, WindowClaimKind, WindowIdentity,
+    WindowShowState,
+};
 use crate::native_guards::WindowKey;
 use crate::storage::LedgerStore;
 use crate::tiling::{FrameInsets, ObservedTarget, WindowFacts};
@@ -216,6 +219,8 @@ thread_local! {
         RefCell::new(HashMap::new());
     static S_MOVE_SIZE: RefCell<HashMap<u64, Option<bool>>> = RefCell::new(HashMap::new());
     static S_ADMIT_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Every scripted durable-uncertain hide post, in order. Reset per test.
+    static S_DURABLE_HIDE_POSTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// Scripted live cursor position (`None` = unreadable). Warp writes
     /// update it so re-reads observe the move, like the real position.
     static S_CURSOR: RefCell<Option<(i32, i32)>> = const { RefCell::new(None) };
@@ -259,6 +264,7 @@ fn reset_script() {
     S_REVEAL.with(|m| m.borrow_mut().clear());
     S_MOVE_SIZE.with(|m| m.borrow_mut().clear());
     S_ADMIT_CALLS.with(|m| m.borrow_mut().clear());
+    S_DURABLE_HIDE_POSTS.with(|m| m.borrow_mut().clear());
     S_DPI.with(|m| m.borrow_mut().clear());
     S_MONITORS.with(|m| m.borrow_mut().clear());
     S_GAME_FG.with(|m| *m.borrow_mut() = None);
@@ -276,6 +282,7 @@ fn script_claim(hwnd: u64, identity: &ProcessIdentity) -> WindowIdentity {
         tag: format!("nonce-{hwnd}"),
         kind: WindowClaimKind::Product,
         show: WindowShowState::default(),
+        hide_uncertain: false,
     }
 }
 
@@ -290,6 +297,7 @@ fn valid_claim(hwnd: u64, identity: &ProcessIdentity) -> WindowIdentity {
         tag: "abcdef1234567890".to_owned(),
         kind: WindowClaimKind::Product,
         show: WindowShowState::default(),
+        hide_uncertain: false,
     }
 }
 
@@ -1440,6 +1448,406 @@ fn arrival_call(env: &mut Env, provenance: bool, token: &str) -> (Result<bool, (
     let mut native = assemble(env, scripted());
     native.set_diagnostics_trace(true);
     native.focus_window_traced_selected(token, provenance)
+}
+
+/// Scripted product-layer hide post for a hung thread, mirroring the
+/// product wrapper exactly: the durable claim stamped marked
+/// (`hide_uncertain: true`) persists to the ledger before the fake async
+/// post is staged (counted in `S_DURABLE_HIDE_POSTS`), then the
+/// visibility poll times out while the window still reads visible and
+/// the wrapper returns `Ok` with that exact marked claim - accepted,
+/// never synthetic success. Once the late post lands (the HWND leaves
+/// `S_VISIBLE`) the same prim reports the confirmed (cleared) claim.
+fn s_hide_durable_uncertain(
+    store: &LedgerStore,
+    me: &ProcessIdentity,
+    claim: &WindowIdentity,
+    _dir: &Path,
+    _sink: Option<&mut crate::product_hide::sys::VisibilityPostTrace>,
+) -> Result<WindowIdentity, String> {
+    let mut marked = claim.clone();
+    marked.hide_uncertain = true;
+    let ledger = RecoveryLedger {
+        v: LEDGER_SCHEMA_VERSION,
+        owner: me.clone(),
+        windows: vec![marked.clone()],
+        mouse_snap: None,
+    };
+    store
+        .commit(&ledger)
+        .expect("scripted durable claim persists before the post");
+    S_DURABLE_HIDE_POSTS.with(|posts| posts.borrow_mut().push(claim.hwnd));
+    if S_VISIBLE.with(|m| m.borrow().contains(&claim.hwnd)) {
+        Ok(marked)
+    } else {
+        let mut confirmed = claim.clone();
+        confirmed.hide_uncertain = false;
+        Ok(confirmed)
+    }
+}
+
+/// One admitted member whose hide post hangs: durable claim first, poll
+/// timeout second, window still visible throughout.
+fn uncertain_hide_rig(base_hwnd: u64) -> (Env, WindowKey) {
+    let mut env = env_with(base_hwnd);
+    let key = win_key(base_hwnd, 2601, "proc-601");
+    admit_member(&mut env, &key, "ws1", "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    S_ADMIT.with(|m| {
+        m.borrow_mut()
+            .insert(key.hwnd, Ok(valid_claim(key.hwnd, &identity_of(&key))))
+    });
+    (env, key)
+}
+
+fn uncertain_hide_prims() -> NativePrimitives {
+    let mut prims = moving_prims();
+    prims.hide_claim = s_hide_durable_uncertain;
+    prims.hide_claim_na = s_hide_durable_uncertain;
+    prims
+}
+
+/// Hung-hide recovery, in-session: a hide whose visibility poll times out
+/// retains its exact marked claim in the owner (still visible, still
+/// ours), committed marked to the durable ledger with exactly one post.
+/// When the late post lands, the real external-close cleanup
+/// (`workspace_close_cleanup`, external-hide lane) still holds on the
+/// retained claim - no close queues - the retained record reveals
+/// normally, and the same fences queue a close only once the claim is
+/// gone (control).
+#[test]
+fn timed_out_hide_retains_claim_until_late_landing_then_reveals() {
+    let (mut env, key) = uncertain_hide_rig(110_601);
+    // Seed engine homing through one real observation tick on this
+    // state (the `live_tick` harness runs a separate owner, so its
+    // homing never reaches `env.state.world`), making the close-cleanup
+    // fences (`member_home`) genuinely satisfiable below.
+    let areas = one_area();
+    let fulls = vec![rect(0, 0, 1920, 1080)];
+    let seed_row = observed_for(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    super::super::world_tick::run_observation_tick(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        &env.dir,
+        &[seed_row],
+        &[],
+        &areas,
+        0,
+        &fulls,
+        None,
+    )
+    .expect("seed tick converges");
+    assert!(
+        env.state.member_home(&key).is_some(),
+        "seeded ticks establish engine homing for the cleanup fences"
+    );
+    let mut native = assemble(&mut env, uncertain_hide_prims());
+    assert_eq!(
+        native.hide_window("w1", false),
+        Ok(true),
+        "a timed-out hide retains its claim in-session instead of throwing"
+    );
+    assert!(native.hidden_claims.contains_key(&key));
+    assert_eq!(native.hidden_claims[&key].claim.tag, "abcdef1234567890");
+    assert!(
+        native.hidden_claims[&key].claim.hide_uncertain,
+        "the accepted-but-unproven post retains the exact marked claim"
+    );
+    assert_eq!(
+        S_DURABLE_HIDE_POSTS.with(|posts| posts.borrow().clone()),
+        vec![key.hwnd],
+        "exactly one staged post"
+    );
+    assert!(
+        S_VISIBLE.with(|m| m.borrow().contains(&key.hwnd)),
+        "the poll timed out: the window still reads visible"
+    );
+    drop(native);
+    let committed = env
+        .store
+        .committed()
+        .expect("ledger reads")
+        .expect("durable claim persists");
+    assert!(
+        committed
+            .windows
+            .iter()
+            .any(|w| w.hwnd == key.hwnd && w.hide_uncertain),
+        "the durable ledger row carries the mark before the post"
+    );
+
+    // The late hide lands: the window reads invisible while still
+    // enumerated. Drive the real close cleanup with every fence
+    // satisfiable (fake-registered alive/invisible window, injected
+    // live tag) - the retained claim alone must hold the lane.
+    S_VISIBLE.with(|m| m.borrow_mut().remove(&key.hwnd));
+    env.state.last_hwnds.insert(key.hwnd);
+    crate::product_hide::sys::fake::register(
+        key.hwnd,
+        crate::product_hide::sys::fake::FakeWindow {
+            pid: key.pid,
+            process: identity_of(&key),
+            nonce: Some("abcdef1234567890".to_owned()),
+            member_tag: Some("member-tag-1".to_owned()),
+            visible: false,
+            iconic: false,
+            maximized: false,
+            alive: true,
+            post_ok: true,
+            defer: false,
+        },
+    );
+    super::super::inject_pending_tag(key.hwnd, Some("member-tag-1".to_owned()));
+    super::super::workspace_close_cleanup(&mut env.state);
+    assert!(
+        env.state.pending_closed.is_empty(),
+        "the late landing settles as our hide, never an external close"
+    );
+    assert!(
+        env.state.member_tokens.contains_key(&key),
+        "membership survives the cleanup hold"
+    );
+    assert!(
+        env.state.hidden_claims.contains_key(&key),
+        "the retained claim survives the cleanup hold"
+    );
+
+    // The retained record still reveals normally.
+    let mut native = assemble(&mut env, uncertain_hide_prims());
+    assert_eq!(native.reveal_window("w1"), Ok(true));
+    assert!(!native.hidden_claims.contains_key(&key));
+    assert!(S_VISIBLE.with(|m| m.borrow().contains(&key.hwnd)));
+    drop(native);
+
+    // Control: with the claim gone, the identical fences queue the
+    // external-hide close - proving the hold above came from the claim.
+    super::super::workspace_close_cleanup(&mut env.state);
+    assert!(
+        env.state.pending_closed.contains_key("w1"),
+        "control: no claim, same fences, the close queues"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Hung-hide recovery, in-session: a later hide decision for the same
+/// lifetime, before the original post lands, reuses the retained marked
+/// claim with no new admission and no new post.
+#[test]
+fn later_hide_reuses_retained_claim_without_readmitting() {
+    let (mut env, key) = uncertain_hide_rig(110_602);
+    let mut native = assemble(&mut env, uncertain_hide_prims());
+    assert_eq!(native.hide_window("w1", false), Ok(true));
+    assert!(
+        native.hidden_claims[&key].claim.hide_uncertain,
+        "the original post is still outstanding (window still visible)"
+    );
+    assert_eq!(
+        native.hide_window("w1", false),
+        Ok(true),
+        "the later hide reuses the retained claim"
+    );
+    assert_eq!(
+        S_ADMIT_CALLS.with(|m| m.borrow().clone()),
+        vec![key.hwnd],
+        "admitted once: the retained claim is served, never re-admitted"
+    );
+    assert_eq!(
+        S_DURABLE_HIDE_POSTS.with(|posts| posts.borrow().clone()),
+        vec![key.hwnd],
+        "no new post for the still-outstanding hide"
+    );
+    assert_eq!(native.hidden_claims[&key].claim.tag, "abcdef1234567890");
+    assert!(native.hidden_claims[&key].claim.hide_uncertain);
+}
+
+/// Trace-only geometry timing at the fake boundary: an armed frame write
+/// records one `SetWindowPos` row (HWND, stamps around the call) while the
+/// setter verdict is unchanged; an unarmed write records nothing and
+/// creates no clock. The row never proves arrival (readback does).
+#[test]
+fn traced_frame_write_records_setter_row_unarmed_records_nothing() {
+    let mut env = env_with(110_501);
+    let ws = "ws1".to_owned();
+    let key = win_key(110_501, 2501, "proc-501");
+    admit_member(&mut env, &key, &ws, "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let mut native = assemble(&mut env, scripted());
+    native.set_diagnostics_trace(true);
+    assert_eq!(native.write_frame("w1", rect(10, 10, 400, 300)), Ok(true));
+    let (rows, total) = native.take_frame_posts();
+    assert_eq!(total, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].hwnd, 110_501);
+    assert!(rows[0].call_mono_ms <= rows[0].ret_mono_ms);
+    // Unarmed: the same write records nothing.
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(native.write_frame("w1", rect(20, 20, 400, 300)), Ok(true));
+    let (rows, total) = native.take_frame_posts();
+    assert!(rows.is_empty() && total == 0);
+}
+
+/// A marked (`hide_uncertain`) claim on a still-visible member of the
+/// active workspace means that member's outstanding hide post could yet
+/// land underneath the proof: it must never prove the active view shown
+/// nor settle shown homing, so receipts cannot settle on it. Clearing
+/// the mark on the identical rig settles both (contrast).
+#[test]
+fn marked_active_member_never_proves_shown_view_or_homing() {
+    let mut env = env_with(110_701);
+    let ws = "ws1".to_owned();
+    let out = env.state.output_token(DEV1);
+    let key = win_key(110_701, 2701, "proc-701");
+    admit_member(&mut env, &key, &ws, "w1", false);
+    env.state.applied_views.insert(out.clone(), ws.clone());
+    let mut claim = valid_claim(key.hwnd, &identity_of(&key));
+    claim.hide_uncertain = true;
+    env.state.hidden_claims.insert(
+        key.clone(),
+        super::super::HiddenRecord {
+            claim,
+            iconic: false,
+        },
+    );
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let mut native = assemble(&mut env, scripted());
+    let mut reply = reply_shell(7, 1, &[(out.as_str(), ws.as_str())]);
+    reply.windows.push(WindowDesire {
+        lifetime: WindowId("w1".to_owned()),
+        output: OutputId(out.clone()),
+        workspace: ws.clone(),
+        allocation: None,
+        effective_frame: None,
+        frame_authority: Auth::Untouched,
+        membership_authority: Auth::Controlled,
+        floating: false,
+        float_origin: None,
+        frame_operation: None,
+        command_seq: None,
+        visibility: None,
+        visibility_authority: Auth::Untouched,
+        state: Vec::new(),
+    });
+    reply.outputs.push(tiler_core::world_report::OutputDesire {
+        output: OutputId(out.clone()),
+        logical_view: Some(ws.clone()),
+        tiling_mode: tiler_core::world_report::TilingMode::Tiled,
+        hold: None,
+    });
+    // Compute every marked outcome before asserting any of them, so one
+    // red run names all three false proofs (direct view read, receipt
+    // view, receipt homing) together.
+    let view = native.read_view(&out);
+    let (homing, views) = native.receipt_updates(&reply);
+    assert_eq!(
+        (
+            view.as_deref(),
+            views.get(&out),
+            homing.get("w1").map(|home| home.1.as_str())
+        ),
+        (None, None, None),
+        "a marked visible active member must prove no shown view, receipt view, or shown homing"
+    );
+    // Contrast: the same rig with the mark cleared settles both.
+    native
+        .hidden_claims
+        .get_mut(&key)
+        .expect("marked claim retained")
+        .claim
+        .hide_uncertain = false;
+    assert_eq!(
+        native.read_view(&out).as_deref(),
+        Some(ws.as_str()),
+        "settled active member proves the shown view"
+    );
+    let (homing, views) = native.receipt_updates(&reply);
+    assert_eq!(
+        homing.get("w1"),
+        Some(&(out.clone(), ws.clone())),
+        "settled shown homing stores: {homing:?}"
+    );
+    assert_eq!(views.get(&out), Some(&ws), "settled view stores: {views:?}");
+}
+
+/// The marked-active guard must not disturb negative proof: a marked
+/// but genuinely invisible member of an inactive workspace is exactly
+/// the settled hidden state, so the active view and both homings
+/// (shown positive, hidden negative) still prove through receipts.
+#[test]
+fn marked_inactive_member_keeps_negative_view_and_homing_proof() {
+    let mut env = env_with(110_702);
+    let ws1 = "ws1".to_owned();
+    let ws2 = "ws2".to_owned();
+    let out = env.state.output_token(DEV1);
+    let active = win_key(110_702, 2702, "proc-702");
+    let inactive = win_key(110_703, 2703, "proc-703");
+    admit_member(&mut env, &active, &ws1, "w1", false);
+    admit_member(&mut env, &inactive, &ws2, "w2", true);
+    env.state.applied_views.insert(out.clone(), ws1.clone());
+    let mut claim = valid_claim(inactive.hwnd, &identity_of(&inactive));
+    claim.hide_uncertain = true;
+    env.state.hidden_claims.insert(
+        inactive.clone(),
+        super::super::HiddenRecord {
+            claim,
+            iconic: false,
+        },
+    );
+    script_live(&active, "w1", rect(0, 0, 800, 600), plain_facts());
+    script_live(&inactive, "w2", rect(0, 0, 800, 600), plain_facts());
+    S_VISIBLE.with(|m| m.borrow_mut().remove(&inactive.hwnd));
+    let mut native = assemble(&mut env, scripted());
+    assert_eq!(
+        native.read_view(&out).as_deref(),
+        Some(ws1.as_str()),
+        "marked invisible inactive member keeps negative view proof"
+    );
+    let mut reply = reply_shell(
+        7,
+        1,
+        &[(out.as_str(), ws1.as_str()), (out.as_str(), ws2.as_str())],
+    );
+    for (token, ws) in [("w1", ws1.clone()), ("w2", ws2.clone())] {
+        reply.windows.push(WindowDesire {
+            lifetime: WindowId(token.to_owned()),
+            output: OutputId(out.clone()),
+            workspace: ws,
+            allocation: None,
+            effective_frame: None,
+            frame_authority: Auth::Untouched,
+            membership_authority: Auth::Controlled,
+            floating: false,
+            float_origin: None,
+            frame_operation: None,
+            command_seq: None,
+            visibility: None,
+            visibility_authority: Auth::Untouched,
+            state: Vec::new(),
+        });
+    }
+    reply.outputs.push(tiler_core::world_report::OutputDesire {
+        output: OutputId(out.clone()),
+        logical_view: Some(ws1.clone()),
+        tiling_mode: tiler_core::world_report::TilingMode::Tiled,
+        hold: None,
+    });
+    let (homing, views) = native.receipt_updates(&reply);
+    assert_eq!(
+        homing.get("w1"),
+        Some(&(out.clone(), ws1.clone())),
+        "shown active homing still stores: {homing:?}"
+    );
+    assert_eq!(
+        homing.get("w2"),
+        Some(&(out.clone(), ws2.clone())),
+        "marked hidden homing keeps negative proof: {homing:?}"
+    );
+    assert_eq!(
+        views.get(&out),
+        Some(&ws1),
+        "view still stores on negative proof: {views:?}"
+    );
 }
 
 #[path = "world_native_composition_tests.rs"]

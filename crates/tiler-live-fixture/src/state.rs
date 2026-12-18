@@ -195,6 +195,17 @@ pub trait Host {
     fn apply(&mut self, key: &str, patch: &Fields, full_title: Option<&str>) -> ApplyReport;
     fn observe(&mut self, key: &str) -> Option<Observed>;
     fn destroy(&mut self, key: &str);
+    /// Agree to pause the UI thread for `duration_ms` milliseconds.
+    ///
+    /// Implementations must not block here: the live backend records the
+    /// pause and the event loop sleeps after queueing the reply to its IO
+    /// thread, so queueing precedes the block. Client receipt is later
+    /// and unproven, so callers time daemon control against the
+    /// conservative provable interval documented for `pause_ui`; the
+    /// fixture also emits one structured stderr evidence row around the
+    /// actual sleep. Returns `Err` on backends that cannot pause (every
+    /// backend except Windows).
+    fn pause_ui(&mut self, duration_ms: u64) -> Result<(), String>;
 }
 
 struct LiveEntry {
@@ -462,6 +473,10 @@ impl Server {
                 self.subscribers.remove(&conn);
                 Reply::ok(&req.request_id, json!({ "subscribed": [] }))
             }
+            Op::PauseUi { duration_ms } => match host.pause_ui(*duration_ms) {
+                Ok(()) => Reply::ok(&req.request_id, json!({ "duration_ms": duration_ms })),
+                Err(message) => Reply::fail(&req.request_id, message),
+            },
             Op::Shutdown => {
                 self.shutting_down = true;
                 Reply::ok(
@@ -1053,6 +1068,10 @@ fn geometry_matches(requested: &Fields, observed: &Observed) -> bool {
 
 /// Merge a possibly-partial apply readback into the stored observation:
 /// only `Some` fields overwrite, so unrelated sets never clear known values.
+/// Exception: `getminmaxinfo` is a complete native read on Windows, so a
+/// fresh `None` (witness lost/never installed) clears any stale counters
+/// instead of preserving a false zero - a missed proof is honest, a
+/// fabricated absence is not. Off-Windows both sides are always `None`.
 fn merge_observed(into: &mut Observed, update: &Observed) {
     if update.size_px.is_some() {
         into.size_px = update.size_px;
@@ -1075,6 +1094,7 @@ fn merge_observed(into: &mut Observed, update: &Observed) {
     if update.focused.is_some() {
         into.focused = update.focused;
     }
+    into.getminmaxinfo = update.getminmaxinfo;
 }
 
 /// Persistent capability limits derived from current requested values.
@@ -1224,6 +1244,9 @@ pub mod test_host {
         /// Ids the fake pretends to hold.
         pub live: std::collections::HashSet<String>,
         pub applied: Vec<(String, Fields)>,
+        /// Accepted `pause_ui` durations, in request order. The fake
+        /// records instead of sleeping, so tests never wait out a pause.
+        pub pauses: Vec<u64>,
         state: std::collections::HashMap<String, Observed>,
     }
 
@@ -1243,6 +1266,7 @@ pub mod test_host {
                 fail_hittest: false,
                 live: Default::default(),
                 applied: vec![],
+                pauses: vec![],
                 state: Default::default(),
             }
         }
@@ -1499,6 +1523,7 @@ pub mod test_host {
                 scale_factor: Some(1.0),
                 logical_size_px: None,
                 focused,
+                getminmaxinfo: None,
             };
             self.state.insert(id.to_string(), observed.clone());
             // `configured` keeps only what the host took; unsupported fields
@@ -1592,12 +1617,21 @@ pub mod test_host {
                 scale_factor: Some(1.0),
                 logical_size_px: None,
                 focused: Some(false),
+                getminmaxinfo: None,
             }))
         }
 
         fn destroy(&mut self, key: &str) {
             self.live.remove(key);
             self.state.remove(key);
+        }
+
+        fn pause_ui(&mut self, duration_ms: u64) -> Result<(), String> {
+            if !crate::platform::action_supported("pause_ui", &self.backend) {
+                return Err("pause_ui is only supported on the Windows backend".to_string());
+            }
+            self.pauses.push(duration_ms);
+            Ok(())
         }
     }
 }
@@ -1635,6 +1669,94 @@ mod tests {
         let reply = reply_of(&out);
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "bad nonce");
+    }
+
+    #[test]
+    fn pause_ui_is_accepted_and_recorded_on_windows_only() {
+        // Windows fake: accepted and recorded.
+        let mut win_server = Server::new(4242, "run1".to_string(), "secret".to_string());
+        let mut host = FakeHost::for_backend("windows");
+        let out = win_server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"pause_ui","duration_ms":300}"#,
+            1,
+            None,
+        );
+        let reply = reply_of(&out);
+        assert_eq!(reply["ok"], true, "{out}");
+        assert_eq!(host.pauses, vec![300]);
+
+        // Non-Windows fake (the shared x11 helper): refused, nothing
+        // recorded, and the server stays usable afterwards.
+        let (mut server, mut host) = server();
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"pause_ui","duration_ms":300}"#,
+            1,
+            None,
+        );
+        let reply = reply_of(&out);
+        assert_eq!(reply["ok"], false, "{out}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("only supported on the Windows backend"),
+            "{out}"
+        );
+        assert!(host.pauses.is_empty());
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r2","nonce":"secret","op":"list"}"#,
+            1,
+            None,
+        );
+        assert_eq!(reply_of(&out)["ok"], true);
+    }
+
+    #[test]
+    fn pause_ui_long_band_forces_hide_timeout_and_short_band_unchanged() {
+        // The long band exists to force a 2 s hide timeout: every long
+        // value exceeds 2000 ms of unpumped time, the short band stays
+        // the sub-500 ms overlap probe, and the gap between is refused
+        // before the host is ever touched.
+        let mut win_server = Server::new(4242, "run1".to_string(), "secret".to_string());
+        let mut host = FakeHost::for_backend("windows");
+        for duration_ms in [200, 500, 3000, 10_000] {
+            let out = win_server.handle_line(
+                &mut host,
+                &format!(
+                    r#"{{"v":1,"request_id":"r","nonce":"secret","op":"pause_ui","duration_ms":{duration_ms}}}"#
+                ),
+                1,
+                None,
+            );
+            let reply = reply_of(&out);
+            assert_eq!(reply["ok"], true, "{duration_ms}: {out}");
+            assert_eq!(reply["result"]["duration_ms"], duration_ms);
+        }
+        assert_eq!(host.pauses, vec![200, 500, 3000, 10_000]);
+        for duration_ms in [501, 2000, 2999, 10_001] {
+            let out = win_server.handle_line(
+                &mut host,
+                &format!(
+                    r#"{{"v":1,"request_id":"r","nonce":"secret","op":"pause_ui","duration_ms":{duration_ms}}}"#
+                ),
+                1,
+                None,
+            );
+            let reply = reply_of(&out);
+            assert_eq!(reply["ok"], false, "{duration_ms}: {out}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("duration_ms must be 200..=500 or 3000..=10000"),
+                "{out}"
+            );
+        }
+        // Refusals never reach the host: no extra pause recorded.
+        assert_eq!(host.pauses, vec![200, 500, 3000, 10_000]);
     }
 
     #[test]

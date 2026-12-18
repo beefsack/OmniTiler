@@ -8,6 +8,42 @@
 
 use super::*;
 
+// File-local hint oracle: the shared global seam is cleared/raced by
+// parallel tests under the async worker, so this regression answers
+// from its own map through an injected responder.
+static COMP_HINTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, tiler_core::size_hints::WindowSizeHints>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn comp_hint_responder(
+    request: super::super::super::super::HintRequest,
+) -> super::super::super::super::HintResult {
+    use super::super::super::super::{HintOutcome, HintResult};
+    match COMP_HINTS
+        .lock()
+        .unwrap()
+        .get(&request.sample.key.hwnd)
+        .copied()
+    {
+        Some(hints) => HintResult {
+            sample: request.sample,
+            hints,
+            outcome: HintOutcome::Hint,
+            generation: request.generation,
+            ticket: request.ticket,
+            cancelled: false,
+        },
+        None => HintResult {
+            sample: request.sample,
+            hints: tiler_core::size_hints::WindowSizeHints::none(),
+            outcome: HintOutcome::NoHint,
+            generation: request.generation,
+            ticket: request.ticket,
+            cancelled: false,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2b admission/startup/restart truth hardening: named regressions for
 // the deleted Windows accepted fixed/admission/hint/first-exit/restart
@@ -35,7 +71,10 @@ fn world_fixed_hint_producer_shapes_fixed_admission() {
         max_w: Some(400),
         max_h: Some(300),
     };
-    super::super::super::super::inject_test_hints(301_001, pinned);
+    COMP_HINTS.lock().unwrap().insert(301_001, pinned);
+    state.hint_worker = super::super::super::super::hint_worker::HintWorker::try_new_with_responder(
+        comp_hint_responder,
+    );
     let observed = vec![observed_for(
         &key,
         "w1",
@@ -53,7 +92,21 @@ fn world_fixed_hint_producer_shapes_fixed_admission() {
         0,
     )
     .expect("dispatch converges");
-    super::super::super::super::clear_test_hints();
+    // The query completes on the worker; the next owner tick merges it
+    // against the fresh observation before publishing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        super::super::super::super::rows::refresh_world_hints(&mut state, &observed, &[], &areas);
+        if state.hint_logged.get("w1") == Some(&pinned) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hint merge timed out, got {:?}",
+            state.hint_logged
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert_eq!(
         state.hint_logged.get("w1"),
         Some(&pinned),
@@ -74,11 +127,11 @@ fn world_fixed_hint_producer_shapes_fixed_admission() {
     assert!(reply.ready, "fixed admission still converges");
     assert!(
         state
-            .hint_fallback_uses
-            .get("w1")
-            .is_some_and(|use_| !use_.reused),
-        "fresh query reports fresh, got {:?}",
-        state.hint_fallback_uses.get("w1")
+            .hint_entries
+            .values()
+            .any(|entry| entry.token == "w1" && entry.proven.is_some()),
+        "fresh query proves the sample, got {:?}",
+        state.hint_entries
     );
 }
 
@@ -384,9 +437,9 @@ fn world_first_exit_tiles_quietly() {
     state.member_identity.insert(key.clone(), identity_of(&key));
     state.born_fullscreen.insert(key.clone());
     state.born_first_exit.insert(key.clone());
-    super::super::super::super::inject_test_hints(
-        307_001,
-        tiler_core::size_hints::WindowSizeHints::none(),
+    COMP_HINTS.lock().unwrap().remove(&307_001);
+    state.hint_worker = super::super::super::super::hint_worker::HintWorker::try_new_with_responder(
+        comp_hint_responder,
     );
     let observed = vec![observed_for(
         &key,
@@ -405,7 +458,21 @@ fn world_first_exit_tiles_quietly() {
         0,
     )
     .expect("dispatch converges");
-    super::super::super::super::clear_test_hints();
+    // The worker proves the empty answer off-thread; merge it on the
+    // next owner ticks before capturing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        super::super::super::super::rows::refresh_world_hints(&mut state, &observed, &[], &areas);
+        if state.hint_logged.get("w1") == Some(&tiler_core::size_hints::WindowSizeHints::none()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hint merge timed out, got {:?}",
+            state.hint_logged
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let captured = capture_world(&state.inputs(), Some(&observed), &[], &areas, 0);
     let fact = captured
         .windows

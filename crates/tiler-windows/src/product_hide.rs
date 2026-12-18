@@ -108,6 +108,7 @@ pub fn product_claim(hwnd: u64, process: ProcessIdentity, tag: String) -> Window
         tag,
         kind: WindowClaimKind::Product,
         show: WindowShowState::default(),
+        hide_uncertain: false,
     }
 }
 

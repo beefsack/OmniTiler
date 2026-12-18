@@ -158,16 +158,16 @@ pub(super) fn admit_born_fullscreen(
 /// mode-gated clear skips) while select-away/back still hides and reveals.
 /// Born-maximized overlay policy (both `core.born_maximized` values) is
 /// core-owned from the captured facts: the adapter keeps no keep-overlay
-/// latch. An admitted explicit tile override (canonical intent slot, read
-/// here before the tick snapshot) only suppresses the D4 automatic fixed
-/// latch. Same exact-lifetime, scope, hosted-child, and proof fences as the
-/// born-fullscreen admission.
+/// latch. The D4 automatic fixed latch resolves later, on the
+/// worker-proven hint, under the live predicate plus the canonical tile
+/// override (see `rows::resolve_fixed_latch`); admission itself never
+/// queries. Same exact-lifetime, scope, hosted-child, and proof fences
+/// as the born-fullscreen admission.
 pub(super) fn admit_slotless_maximized(
     state: &mut TileLoop,
     me: &ProcessIdentity,
     retained: &[RetainedRow],
     areas: &[MonitorArea],
-    hint_cx: &mut HintCx,
 ) -> Vec<String> {
     let mut admitted: Vec<String> = Vec::new();
     let log_path = state.log_path.clone();
@@ -186,6 +186,16 @@ pub(super) fn admit_slotless_maximized(
         let Some(frame) = row.rect else {
             continue;
         };
+        // Gaming safety: once captured eligibility has passed, never
+        // open the owner process for slotless admission when the live
+        // window is fullscreen or unreadable (a fullscreen game carrying
+        // `WS_MAXIMIZE` must not reach `HeldProcess::open` here). This
+        // is the membership identity lane, not a hint query; the live
+        // verdict closes the capture-to-admission race without spending
+        // native reads on rows the eligibility rule already disqualified.
+        if live_fullscreen_refuses_hint_query(row.key.hwnd) {
+            continue;
+        }
         if holdable_key(state, me, row.key.hwnd).is_none_or(|key| key != row.key) {
             continue;
         }
@@ -221,52 +231,20 @@ pub(super) fn admit_slotless_maximized(
         let token = row.token.clone();
         let output = output_for_rect(areas, &frame);
         state.ensure_device(&output);
-        // R-SPC-04 D7: a durable explicit tile win rides the canonical packed
-        // intent slot. This first admission classifies before the tick's
-        // intent snapshot refresh, so it reads the slot once for the exact
-        // admitted lifetime (pid, creation, and the tag proven above) and
-        // keeps no adapter mirror: every later tick reads the same slot
-        // through the snapshot, and this admission uses the snapshot's own
-        // tile-override projection. Only a verified tile override suppresses
-        // the D4 automatic fixed latch below; absent, unverifiable, sticky,
-        // and float lanes recompute ordinary fixed classification with no
-        // hold or retry.
-        let tile_override = super::world_native::intent_storage_of(&row.key, &member_tag)
-            .is_some_and(super::IntentStorage::is_tiled);
         // Homing is core-owned: the adapter binds only the mechanical
         // token/identity/tag triple, never a workspace.
         state.member_tokens.insert(row.key.clone(), token.clone());
         state.member_identity.insert(row.key.clone(), live);
         state.member_tags.insert(row.key.clone(), member_tag);
-        // R-SPC-04 D4: a fixed max-birth floats beneath native maximize
-        // (membership-only, no clear, no reserved tile slot). The verdict
-        // uses fresh tracks under the live predicate with the same
-        // failure-as-unknown rules; unknown fails closed to the existing
-        // lane. The latch is lifetime-bound and pruned with membership;
-        // later explicit intent comes from the canonical slot, never this
-        // latch.
-        // `hint_cx` is the preamble-shared aggregate: many fresh maximized
-        // windows share one timer, never one per row. A durable tile
-        // override never probes or latches (D7 wins).
-        let fixed_birth = !tile_override
-            && fixed_birth_for_slotless(
-                row.key.hwnd,
-                fixed_predicate_for(state.settings_live.as_ref()),
-                hint_cx,
-            );
-        if fixed_birth {
-            state.fixed_auto_seen.insert(row.key.clone());
-            log_json_at(
-                &log_path,
-                serde_json::json!({
-                    "event": "maximize-admitted-slotless",
-                    "window": token,
-                    "outcome": "fixed-float",
-                }),
-            );
-        }
-        // No tile seed here: tiled row assembly reserves the overlay slot,
-        // or the one-shot clear permits ordinary observed admission.
+        // Record the exact slotless-max birth for the D4 latch: the
+        // first proven hint result consumes it (tile override and the
+        // current fixed predicate decide at merge, before capture).
+        state.fixed_birth_candidates.insert(row.key.clone());
+        // No tile seed and no fixed verdict here: tiled row assembly
+        // reserves the overlay slot, or the one-shot clear permits
+        // ordinary observed admission. A fixed max-birth latches on the
+        // worker-proven hint at merge time (canonical tile override in
+        // the intent snapshot wins there, D7).
         log_json_at(
             &log_path,
             serde_json::json!({

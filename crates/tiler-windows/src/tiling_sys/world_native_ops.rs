@@ -344,6 +344,16 @@ impl NativeOps for LiveNative<'_> {
             if !self.identity_ok(key, &expected) || !self.lifetime_ok(key) {
                 return None;
             }
+            // A marked claim on a still-visible active member leaves its
+            // outstanding hide post free to land underneath this proof, so
+            // the view never proves shown; receipts hold instead.
+            if self
+                .hidden_claims
+                .get(key)
+                .is_some_and(|record| record.claim.hide_uncertain)
+            {
+                return None;
+            }
             if !(self.prims.is_visible)(key.hwnd) || (self.prims.is_iconic)(key.hwnd) {
                 return None;
             }
@@ -607,6 +617,15 @@ impl NativeOps for LiveNative<'_> {
         }
     }
 
+    fn hide_uncertain(&mut self, token: &str) -> bool {
+        let Some(key) = self.key_of(token) else {
+            return false;
+        };
+        self.hidden_claims
+            .get(&key)
+            .is_some_and(|record| record.claim.hide_uncertain)
+    }
+
     fn fallback_hide_allowed(&mut self, token: &str) -> bool {
         self.key_of(token)
             .is_some_and(|key| !self.write_vetoed(key.hwnd))
@@ -649,6 +668,13 @@ impl NativeOps for LiveNative<'_> {
 
     fn take_visibility_posts(&mut self) -> (Vec<VisibilityPostDiag>, usize) {
         self.vis_posts.take()
+    }
+
+    fn take_frame_posts(&mut self) -> (Vec<super::super::world_diff::FramePostDiag>, usize) {
+        (
+            std::mem::take(&mut self.frame_posts),
+            std::mem::take(&mut self.frame_post_total),
+        )
     }
 
     fn set_diagnostics_trace(&mut self, trace: bool) {

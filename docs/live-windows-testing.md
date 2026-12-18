@@ -415,5 +415,52 @@ Graceful stop and independent restore left neither owned process running or
 a button held. Settings bytes, Mouse Snap, taskbar state and the native
 show-contents setting matched their preimages.
 
+### Timer-present drag wake recheck (2026-12-18)
+
+Two trace builds of the same revision differed only in whether an open
+gesture promoted a wake to preview sampling without a genuine deadline
+expiry. Both retained the armed 100 ms deadline. The fixture-only runs
+used a freshly empty workspace, identical geometry and FFC and cursor
+warp off. A fresh native occupancy read and a cold-start logical ring
+put pre-existing windows no later than the initial workspace; the fixture
+pair moved beyond it. The outline runs verified show-contents was off.
+
+Both move types on both builds refused at the first preview target:
+no preview rectangle was posted and no paint could be joined. The
+guarded release ended each gesture with a refused drop and no tile swap.
+The second target, fixed-frame outline hold and visible-preview acceptance
+were not reached. These runs do not establish timer removal or clamp coverage.
+
+The following is a diagnostic comparison of equal two-second windows
+starting one second after the first refusal, not matched holds over a
+valid preview. Columns show owner wake-attribution rows per second;
+genuine gesture timeouts were 18 per window with the fix and zero with
+old promotion. No location or input-wait rows occurred in these windows.
+
+| Build and caption move | Pager-sync ACK / timeout | Gesture timeout | Pager timeout | Total rows/s |
+| --- | ---: | ---: | ---: | ---: |
+| Old promotion, ordinary | 187.5 / 187.5 | 0 | 0 | 375 |
+| Expiry-only, ordinary | 9.5 / 9.5 | 9 | 0.5 | 28.5 |
+| Old promotion, outline | 189.5 / 189.5 | 0 | 0 | 379 |
+| Expiry-only, outline | 9 / 9 | 9 | 0 | 27 |
+
+This shows that the fix removed the sustained pager-sync feedback after a
+refusal; timer-driven sampling and associated pager sync remained. These
+are not process-wide wake counts. The [matched recheck plan](changes/windows-staged-drag-wakes.md)
+remains open for two independently visible targets and a committed drop.
+Independent restoration and hook-release checks passed. Final readbacks
+showed matching settings bytes, Mouse Snap, taskbar state and native
+show-contents setting, no held mouse button, no owned process and no ledger
+or pending control request.
+
+### Fixture settlement stalls (2026-12-18)
+
+The [settlement live leg](changes/windows-jank-g3.md#live-results-2026-12-18)
+records three responsive samples per size and direction, and separate
+paused-target switch and reflow samples. Both responsive 10-window cases
+exceeded the 16-33 ms owner budget: switch even under a favourable bound
+on the unmeasured CLI preamble, and reflow on its inclusive observation
+turn. The results do not establish physical G3 or heavy-app behaviour.
+
 Hook facts: [Microsoft LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc),
 checked 2026-09-30; other setup/API evidence is linked from the runbook.

@@ -175,6 +175,668 @@ fn async_hide_holds_visible_or_unreadable_until_a_later_proven_sample() {
     assert_eq!(post.minimized, Some(false));
 }
 
+/// Hung-hide recovery, in-session: a hide that timed out unconfirmed
+/// retains its claim while the window still reads visible. A switch-back
+/// (per-window show target, no View transfer in this reply) must hold
+/// without spending the show tuple or calling reveal; when the late hide
+/// finally lands, the same show target reveals exactly once and settles
+/// as our own suppression, never as an unsupported external close.
+#[test]
+fn uncertain_hide_switch_back_holds_while_visible_then_reveals_once_after_late_landing() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w1".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+
+    let (stats, _, _) = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert_eq!(stats.staged_hides, 1);
+    assert_eq!(native.hide_calls, ["w1"]);
+    assert!(native.windows["w1"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+    assert!(
+        diff.take_visibility_attempts().is_empty(),
+        "an unconfirmed hide stays pending, never a verdict"
+    );
+
+    // Switch back while the window still reads visible: the show target
+    // holds unspent (no row, no reveal), however often it is redelivered.
+    let mut show_reply = reply_shell(7, 2, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut show_row = member_row(&rig.out, &rig.ws, "w1");
+    show_row.visibility = Some(VisibilityTarget {
+        shown: true,
+        revision: 2,
+        fallback: false,
+    });
+    show_row.visibility_authority = Auth::Controlled;
+    show_reply.windows.push(show_row);
+    for _ in 0..2 {
+        let (stats, _, _) = apply(&mut diff, &show_reply, &fresh, &mut native);
+        assert!(
+            native.reveal_calls.is_empty(),
+            "no reveal while the hide claim is unconfirmed and visible"
+        );
+        assert!(
+            diff.take_visibility_attempts().is_empty(),
+            "the show tuple stays unspent while the late hide is outstanding"
+        );
+        assert!(stats.held >= 1, "the switch-back holds, never settles");
+    }
+
+    // The late hide lands: the retained claim now reads as our own
+    // suppression, so the held show target reveals (once, pending proof).
+    native.skip_reveal.insert("w1".to_owned());
+    native.land_deferred_hide("w1");
+    assert!(!native.windows["w1"].facts.unwrap().visible);
+    let _ = apply(&mut diff, &show_reply, &fresh, &mut native);
+    assert_eq!(native.reveal_calls, ["w1"]);
+    assert!(
+        diff.take_visibility_attempts().is_empty(),
+        "an accepted reveal that has not landed emits no row"
+    );
+
+    // Redelivery re-reads without re-actuating; the landed reveal settles
+    // exactly one Called row for the held tuple.
+    let _ = apply(&mut diff, &show_reply, &fresh, &mut native);
+    assert_eq!(native.reveal_calls.len(), 1, "never re-actuate the reveal");
+    native.skip_reveal.clear();
+    let live = native.windows.get_mut("w1").expect("live w1");
+    live.hidden = false;
+    live.facts.as_mut().expect("facts").visible = true;
+    let _ = apply(&mut diff, &show_reply, &fresh, &mut native);
+    assert_eq!(native.reveal_calls.len(), 1);
+    let attempts = diff.take_visibility_attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    let attempt = &attempts[0];
+    assert!(attempt.target);
+    assert!(matches!(
+        attempt.disposition,
+        VisibilityDisposition::Called {
+            setter: FrameSetter::Accepted,
+            ..
+        }
+    ));
+    let post = attempt.post.expect("proven post");
+    assert_eq!(post.visibility.visible, Some(true));
+    assert_eq!(post.visibility.suppression_owned, Some(false));
+}
+
+/// Combined-route twin of the hung-hide recovery above: an ordinary
+/// (non-yielding) View transfer must hold before its op is spent while an
+/// entering shown target's committed hide is unconfirmed and still reads
+/// visible. Once the late hide lands, the retained switch runs exactly
+/// once as the single reveal authority - the per-window lane never
+/// duplicates it with its own reveal.
+#[test]
+fn uncertain_hide_combined_view_holds_before_spending_then_switches_once_after_landing() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w1".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert!(native.windows["w1"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+    assert!(diff.take_visibility_attempts().is_empty());
+
+    // Entering shown target on ws2 under an ordinary combined View.
+    let ws2 = "ws2".to_owned();
+    native.windows.get_mut("w1").unwrap().workspace = ws2.clone();
+    native.views.insert(rig.out.clone(), rig.ws.clone());
+    let mut reply = reply_shell(
+        7,
+        2,
+        &[
+            (rig.out.as_str(), rig.ws.as_str()),
+            (rig.out.as_str(), ws2.as_str()),
+        ],
+    );
+    let mut row = member_row(&rig.out, &ws2, "w1");
+    row.visibility = Some(VisibilityTarget {
+        shown: true,
+        revision: 2,
+        fallback: false,
+    });
+    row.visibility_authority = Auth::Controlled;
+    reply.windows.push(row);
+    reply
+        .transfers
+        .push(view_transfer("op-view-combined", &rig.out, &ws2));
+
+    let (stats, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.is_empty(),
+        "no view result while the hide is unconfirmed: {views:?}"
+    );
+    assert!(
+        !diff.effects.is_view_spent("op-view-combined"),
+        "the view op stays unspent"
+    );
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(rig.ws.as_str())
+    );
+    assert!(
+        native.reveal_calls.is_empty(),
+        "no per-window reveal either"
+    );
+    assert!(diff.take_visibility_attempts().is_empty());
+    assert!(stats.held >= 1, "the combined switch holds, never settles");
+
+    native.land_deferred_hide("w1");
+    assert!(!native.windows["w1"].facts.unwrap().visible);
+    let (stats, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(views.len(), 1, "the retained switch runs once: {views:?}");
+    assert_eq!(views[0].operation_id, "op-view-combined");
+    assert!(diff.effects.is_view_spent("op-view-combined"));
+    assert_eq!(stats.view_writes, 1);
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the switch reveals the entering target"
+    );
+    assert!(!native.windows["w1"].hidden);
+    assert!(
+        native.reveal_calls.is_empty(),
+        "the combined switch is the one reveal authority"
+    );
+
+    // Redelivery: the view already shows, so no second switch and no
+    // duplicate per-window reveal; only the read-only receipt settles.
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(views.is_empty());
+    assert!(native.reveal_calls.is_empty());
+    let attempts = diff.take_visibility_attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert!(attempts[0].target);
+}
+
+/// Unreadable twin of the combined-route guard above: the entering
+/// target's window cannot be read at all (`read_window` returns `None`,
+/// not merely missing visibility facts), but its committed hide claim is
+/// still marked unconfirmed. The marker alone must hold the combined
+/// view unspent: an unreadable window proves nothing either way.
+#[test]
+fn uncertain_hide_marked_unreadable_combined_view_holds_unspent_until_landed() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w1".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert!(native.windows["w1"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+    assert!(diff.take_visibility_attempts().is_empty());
+
+    let ws2 = "ws2".to_owned();
+    native.windows.get_mut("w1").unwrap().workspace = ws2.clone();
+    native.views.insert(rig.out.clone(), rig.ws.clone());
+    let mut reply = reply_shell(
+        7,
+        2,
+        &[
+            (rig.out.as_str(), rig.ws.as_str()),
+            (rig.out.as_str(), ws2.as_str()),
+        ],
+    );
+    let mut row = member_row(&rig.out, &ws2, "w1");
+    row.visibility = Some(VisibilityTarget {
+        shown: true,
+        revision: 2,
+        fallback: false,
+    });
+    row.visibility_authority = Auth::Controlled;
+    reply.windows.push(row);
+    reply
+        .transfers
+        .push(view_transfer("op-view-combined-unreadable", &rig.out, &ws2));
+
+    // The window itself becomes unreadable: no live row remains for
+    // `read_window` to return, while the unconfirmed mark persists.
+    let saved = native.windows.remove("w1").expect("live w1");
+    assert!(
+        native.hide_uncertain("w1"),
+        "the mark is known without a read"
+    );
+
+    let (stats, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.is_empty(),
+        "no combined view spends over a marked unreadable target: {views:?}"
+    );
+    assert!(
+        !diff.effects.is_view_spent("op-view-combined-unreadable"),
+        "the view op stays unspent"
+    );
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(rig.ws.as_str())
+    );
+    assert!(native.reveal_calls.is_empty());
+    assert!(diff.take_visibility_attempts().is_empty());
+    assert!(stats.held >= 1, "the combined switch holds, never settles");
+
+    // Readable again and the late hide landed: the retained switch runs
+    // exactly once as the single reveal authority.
+    native.windows.insert("w1".to_owned(), saved);
+    native.land_deferred_hide("w1");
+    assert!(!native.windows["w1"].facts.unwrap().visible);
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(views.len(), 1, "the retained switch runs once: {views:?}");
+    assert_eq!(views[0].operation_id, "op-view-combined-unreadable");
+    assert!(diff.effects.is_view_spent("op-view-combined-unreadable"));
+    assert!(native.reveal_calls.is_empty());
+}
+
+/// Migration-route twin of the hung-hide recovery: the pass-3b migration
+/// target view is the same combined reveal authority, so it must hold
+/// before spending the migration op while an entering member's committed
+/// hide is unconfirmed. Landing the hide lets the target view spend once
+/// and the paired refill follow in the same pass, ordering unchanged.
+#[test]
+fn uncertain_hide_migration_target_view_holds_before_spending_until_landed() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w1".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert!(native.windows["w1"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+    assert!(diff.take_visibility_attempts().is_empty());
+
+    let ws2 = "ws2".to_owned();
+    for token in ["w1", "w2"] {
+        native.windows.get_mut(token).unwrap().workspace = ws2.clone();
+    }
+    native
+        .views
+        .insert(rig.out.clone(), "ws-elsewhere".to_owned());
+    let mut reply = reply_shell(
+        7,
+        2,
+        &[
+            (rig.out.as_str(), rig.ws.as_str()),
+            (rig.out.as_str(), ws2.as_str()),
+        ],
+    );
+    for token in ["w1", "w2"] {
+        reply.windows.push(member_row(&rig.out, &ws2, token));
+    }
+    reply.transfers.push(TransferTargetV4 {
+        operation_id: "op-mig-uncertain".to_owned(),
+        kind: TransferKind::Migration,
+        target_output: OutputId(rig.out.clone()),
+        target_workspace: ws2.clone(),
+        follow: false,
+        held: false,
+        command_seq: None,
+        parent: None,
+        detached_destination: None,
+    });
+    let mut refill = view_transfer("op-mig-uncertain-refill", &rig.out, &rig.ws);
+    refill.parent = Some("op-mig-uncertain".to_owned());
+    reply.transfers.push(refill);
+
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.is_empty(),
+        "no migration view spends over an unconfirmed hide: {views:?}"
+    );
+    assert!(
+        !diff.effects.is_view_spent("op-mig-uncertain"),
+        "the migration view op stays unspent"
+    );
+    assert!(!diff.effects.is_view_spent("op-mig-uncertain-refill"));
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some("ws-elsewhere")
+    );
+
+    native.land_deferred_hide("w1");
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.iter().any(|v| v.operation_id == "op-mig-uncertain"),
+        "the target view spends once the hide has landed: {views:?}"
+    );
+    assert!(diff.effects.is_view_spent("op-mig-uncertain"));
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(rig.ws.as_str()),
+        "the paired refill follows the proven target in the same pass"
+    );
+}
+
+/// Follow-route twin: a follow view is the same combined switch for the
+/// transferred window, so it holds unspent while that window's committed
+/// hide reads visible-unconfirmed, then switches exactly once on landing.
+#[test]
+fn uncertain_hide_follow_view_holds_before_spending_until_landed() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w1".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert!(native.windows["w1"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+    assert!(diff.take_visibility_attempts().is_empty());
+
+    let ws2 = "ws2".to_owned();
+    native.windows.get_mut("w1").unwrap().workspace = ws2.clone();
+    native.views.insert(rig.out.clone(), rig.ws.clone());
+    let mut reply = reply_shell(
+        7,
+        2,
+        &[
+            (rig.out.as_str(), rig.ws.as_str()),
+            (rig.out.as_str(), ws2.as_str()),
+        ],
+    );
+    reply.windows.push(member_row(&rig.out, &rig.ws, "w1"));
+    reply.transfers.push(window_transfer(
+        "op-follow-uncertain",
+        "w1",
+        &rig.out,
+        &ws2,
+        false,
+        true,
+    ));
+
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.is_empty(),
+        "no follow view spends over an unconfirmed hide: {views:?}"
+    );
+    assert!(
+        !diff.effects.is_view_spent("op-follow-uncertain"),
+        "the follow view op stays unspent"
+    );
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(rig.ws.as_str())
+    );
+    assert!(native.reveal_calls.is_empty());
+
+    native.land_deferred_hide("w1");
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(views.len(), 1, "the follow view switches once: {views:?}");
+    assert_eq!(views[0].operation_id, "op-follow-uncertain");
+    assert!(diff.effects.is_view_spent("op-follow-uncertain"));
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(ws2.as_str())
+    );
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the follow switch reveals the transferred window"
+    );
+    assert!(native.reveal_calls.is_empty(), "never the per-window lane");
+}
+
+/// Shared follow-sibling scenario: transfer `w1` with `follow: true`
+/// into `ws2` while marked sibling `w2` also enters that scope. The
+/// native switch reveals every window homed at the target, so the
+/// sibling's visibility desire only parameterises the entering row -
+/// a shown command or a commandless (`None`) row. Either way the
+/// follow view must hold unspent while the sibling hide reads
+/// visible-unconfirmed, then spend once on landing and really reveal
+/// the sibling through the combined switch, never the per-window lane.
+fn follow_sibling_holds_for_marked_sibling_until_landed(
+    operation_id: &str,
+    sibling_visibility: Option<VisibilityTarget>,
+) {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w2".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w2");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert!(native.windows["w2"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w2"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+
+    let ws2 = "ws2".to_owned();
+    for token in ["w1", "w2"] {
+        native.windows.get_mut(token).unwrap().workspace = ws2.clone();
+    }
+    native.views.insert(rig.out.clone(), rig.ws.clone());
+    let mut reply = reply_shell(
+        7,
+        2,
+        &[
+            (rig.out.as_str(), rig.ws.as_str()),
+            (rig.out.as_str(), ws2.as_str()),
+        ],
+    );
+    reply.windows.push(member_row(&rig.out, &rig.ws, "w1"));
+    let mut sibling = member_row(&rig.out, &ws2, "w2");
+    sibling.visibility = sibling_visibility;
+    if sibling.visibility.is_some() {
+        sibling.visibility_authority = Auth::Controlled;
+    }
+    reply.windows.push(sibling);
+    reply.transfers.push(window_transfer(
+        operation_id,
+        "w1",
+        &rig.out,
+        &ws2,
+        false,
+        true,
+    ));
+
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.is_empty(),
+        "no follow view spends over a marked sibling: {views:?}"
+    );
+    assert!(
+        !diff.effects.is_view_spent(operation_id),
+        "the follow view op stays unspent"
+    );
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(rig.ws.as_str())
+    );
+    assert!(native.reveal_calls.is_empty());
+
+    native.land_deferred_hide("w2");
+    assert!(
+        !native.windows["w2"].facts.unwrap().visible,
+        "the landed hide is proven hidden before the switch"
+    );
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(views.len(), 1, "the follow view switches once: {views:?}");
+    assert_eq!(views[0].operation_id, operation_id);
+    assert!(diff.effects.is_view_spent(operation_id));
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(ws2.as_str())
+    );
+    assert!(
+        native.windows["w2"].facts.unwrap().visible,
+        "the follow switch really reveals the marked sibling"
+    );
+    if sibling_visibility.is_none() {
+        // A commandless sibling has no per-window show target at all, so
+        // the combined follow switch is the only possible reveal authority.
+        assert!(
+            native.reveal_calls.is_empty(),
+            "the combined follow switch is the reveal authority, never the per-window lane"
+        );
+    }
+}
+
+/// Sibling variant of the follow guard with an explicit shown sibling:
+/// a marked sibling entering the same scope holds the follow view
+/// unspent even when the transferred window itself is clean. Landing
+/// the sibling hide lets the switch spend once.
+#[test]
+fn uncertain_hide_follow_view_holds_for_marked_sibling_until_landed() {
+    follow_sibling_holds_for_marked_sibling_until_landed(
+        "op-follow-sibling",
+        Some(VisibilityTarget {
+            shown: true,
+            revision: 2,
+            fallback: false,
+        }),
+    );
+}
+
+/// Standalone `None`-visibility twin of the combined-route guard: a
+/// floating (Untouched) target whose only entering row is commandless
+/// (`visibility: None`) has no shown desire, so the view does not yield
+/// to the per-window lane and the combined switch owns the reveal. The
+/// marked row must hold that switch unspent while its hide reads
+/// visible-unconfirmed; landing lets the retained switch run once.
+#[test]
+fn uncertain_hide_none_visibility_combined_view_holds_before_spending_until_landed() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.uncertain_hide.insert("w1".to_owned());
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert!(native.windows["w1"].hidden, "the claim is committed");
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the timed-out post has not landed"
+    );
+    assert!(diff.take_visibility_attempts().is_empty());
+
+    let ws_float = "ws-float".to_owned();
+    native.windows.get_mut("w1").unwrap().workspace = ws_float.clone();
+    native.views.insert(rig.out.clone(), rig.ws.clone());
+    let mut reply = reply_shell(
+        7,
+        2,
+        &[
+            (rig.out.as_str(), rig.ws.as_str()),
+            (rig.out.as_str(), ws_float.as_str()),
+        ],
+    );
+    for status in &mut reply.scopes {
+        if status
+            .scope
+            .covers_workspace(&OutputId(rig.out.clone()), ws_float.as_str())
+        {
+            status.authority = Auth::Untouched;
+        }
+    }
+    reply.outputs.push(output_row(&rig.out, &ws_float, None));
+    // Commandless entering row: `member_row` stays `visibility: None`.
+    reply.windows.push(member_row(&rig.out, &ws_float, "w1"));
+    reply
+        .transfers
+        .push(view_transfer("op-view-none-combined", &rig.out, &ws_float));
+
+    let (stats, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(
+        views.is_empty(),
+        "no combined view spends over a marked None row: {views:?}"
+    );
+    assert!(
+        !diff.effects.is_view_spent("op-view-none-combined"),
+        "the view op stays unspent"
+    );
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(rig.ws.as_str())
+    );
+    assert!(native.reveal_calls.is_empty());
+    assert!(stats.held >= 1, "the combined switch holds, never settles");
+
+    native.land_deferred_hide("w1");
+    assert!(!native.windows["w1"].facts.unwrap().visible);
+    let (_, _, views) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(views.len(), 1, "the retained switch runs once: {views:?}");
+    assert_eq!(views[0].operation_id, "op-view-none-combined");
+    assert!(diff.effects.is_view_spent("op-view-none-combined"));
+    assert_eq!(
+        native.views.get(&rig.out).map(String::as_str),
+        Some(ws_float.as_str())
+    );
+    assert!(
+        native.windows["w1"].facts.unwrap().visible,
+        "the switch reveals the entering target"
+    );
+    assert!(native.reveal_calls.is_empty());
+}
+
+/// Follow-sibling `None`-visibility twin: the marked sibling entering
+/// the follow scope carries no visibility command, yet the native
+/// follow switch still reveals it, so it holds the follow view unspent
+/// while its hide reads visible-unconfirmed. Landing spends once.
+#[test]
+fn uncertain_hide_none_visibility_follow_sibling_holds_before_spending_until_landed() {
+    follow_sibling_holds_for_marked_sibling_until_landed("op-follow-sibling-none", None);
+}
+
 #[test]
 fn async_show_holds_until_a_later_pass_proves() {
     let rig = rig();

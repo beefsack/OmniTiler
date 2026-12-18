@@ -18,7 +18,9 @@ use super::state::{ApplyStats, HostDiff};
 use super::state_targets::frame_setter;
 use super::state_targets::{reconcile_intent, stage_state_targets};
 use super::transfer::{LogicalViewWrite, float_no_effect_proven, settle_transfer_proven};
-use super::visibility::{stage_visibility_hides, stage_visibility_shows};
+use super::visibility::{
+    stage_visibility_hides, stage_visibility_shows, token_uncertain_hide_unproven_hidden,
+};
 use std::collections::HashSet;
 use tiler_core::world_report::{
     FrameAttempt, FramePurpose, HoldReason, MemberAttempt, MemberDisposition, ScopeAuthority,
@@ -48,6 +50,21 @@ pub(in super::super) fn show_boundary_ret_max(
         .filter(|row| !row.hide && row.posted)
         .map(|row| row.ret_mono_ms)
         .max()
+}
+
+/// Drain executed geometry setter calls (actual `SetWindowPos` per frame
+/// write) into the pass stats with an honest omitted count, exactly like
+/// [`drain_visibility_posts`]: the source total already counted the
+/// returned rows, so only the remainder past storage is added.
+pub(super) fn drain_frame_posts(stats: &mut ApplyStats, ops: &mut dyn NativeOps) {
+    let (rows, total) = ops.take_frame_posts();
+    let returned = rows.len();
+    for row in rows {
+        stats.note_frame_post(row);
+    }
+    stats.frame_post_total = stats
+        .frame_post_total
+        .saturating_add(total.saturating_sub(returned));
 }
 
 /// Drain executed visibility posts (actual host API per hide/reveal post)
@@ -102,6 +119,10 @@ pub(in super::super) fn apply_world_reply(
     view_out: &mut Vec<LogicalViewWrite>,
     attempt_ms: u64,
 ) -> ApplyStats {
+    // No pass-local stall bracket: whole-turn owner stall is the
+    // `owner-work-turn` sample (guard begin after the pump through the
+    // tick finish), which also covers capture/dispatch/receipt around
+    // this pass. This wrapper stays the single public entry.
     apply_world_reply_inner(
         state, reply, fresh, ops, frame_out, member_out, view_out, attempt_ms,
     )
@@ -306,6 +327,7 @@ fn apply_world_reply_inner(
     );
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -328,6 +350,7 @@ fn apply_world_reply_inner(
     );
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -679,6 +702,7 @@ fn apply_world_reply_inner(
     }
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -818,6 +842,7 @@ fn apply_world_reply_inner(
     }
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -901,6 +926,29 @@ fn apply_world_reply_inner(
             stats.held += 1;
             continue;
         }
+        // Narrow hung-hide guard: this combined switch is the authority
+        // that reveals entering members, but an entering shown target
+        // whose committed hide is still unconfirmed may yet read visible
+        // and land hidden after the switch. Switch only once an exact
+        // fresh read proves every such target hidden; until then hold
+        // before the view op is spent, so the retained transfer retries
+        // and no per-window duplicate reveal is needed. Unmarked targets
+        // keep the existing path unchanged.
+        let marked_unproven = reply
+            .windows
+            .iter()
+            .filter(|row| {
+                row.output == t.target_output
+                    && row.workspace == ws
+                    && row.visibility.is_none_or(|visibility| visibility.shown)
+            })
+            .any(|row| {
+                token_uncertain_hide_unproven_hidden(ops, fresh, &row.lifetime.0, gate.current_obs)
+            });
+        if marked_unproven {
+            stats.held += 1;
+            continue;
+        }
         if !ensure_fresh(reply, gate, entry_obs, ops) {
             stats.stopped_mid_apply = true;
             break;
@@ -955,6 +1003,7 @@ fn apply_world_reply_inner(
     }
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -1133,6 +1182,19 @@ fn apply_world_reply_inner(
                 stats.held += 1;
                 continue;
             }
+            // Same hung-hide guard as pass 3, over this migration's exact
+            // entering members: the target switch reveals them, so hold
+            // before spending the migration view op while any member's
+            // committed hide is unconfirmed and not proven hidden.
+            // Ordering is unchanged: the refill below still runs only
+            // after the target view proves.
+            if members
+                .iter()
+                .any(|id| token_uncertain_hide_unproven_hidden(ops, fresh, id, gate.current_obs))
+            {
+                stats.held += 1;
+                continue;
+            }
             if !ensure_fresh(reply, gate, entry_obs, ops) {
                 stats.stopped_mid_apply = true;
                 break;
@@ -1193,6 +1255,26 @@ fn apply_world_reply_inner(
                 stats.held += 1;
                 continue;
             } else {
+                // Same hung-hide guard over the refill's entering rows
+                // (homed on the refill target): hold before spending the
+                // refill op while any of them carries an unconfirmed hide
+                // not yet proven hidden by an exact fresh read.
+                let refill_marked_unproven = reply
+                    .windows
+                    .iter()
+                    .filter(|row| row.output == refill.target_output && row.workspace == refill_ws)
+                    .any(|row| {
+                        token_uncertain_hide_unproven_hidden(
+                            ops,
+                            fresh,
+                            &row.lifetime.0,
+                            gate.current_obs,
+                        )
+                    });
+                if refill_marked_unproven {
+                    stats.held += 1;
+                    continue;
+                }
                 if !ensure_fresh(reply, gate, entry_obs, ops) {
                     stats.stopped_mid_apply = true;
                     break;
@@ -1234,6 +1316,7 @@ fn apply_world_reply_inner(
     }
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -1278,6 +1361,7 @@ fn apply_world_reply_inner(
     );
     if stats.stopped_mid_apply {
         drain_visibility_posts(&mut stats, ops);
+        drain_frame_posts(&mut stats, ops);
         finalize(&mut stats);
         return stats;
     }
@@ -1386,6 +1470,7 @@ fn apply_world_reply_inner(
     }
 
     drain_visibility_posts(&mut stats, ops);
+    drain_frame_posts(&mut stats, ops);
     finalize(&mut stats);
     stats
 }

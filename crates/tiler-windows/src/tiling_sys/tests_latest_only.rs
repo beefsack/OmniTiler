@@ -1465,6 +1465,11 @@ fn burst_selects_and_linked_send_apply_in_one_cut() {
     // foreground the capture path grounds focus from, so the linked send
     // carries a deterministic origin on every host.
     inject_pending_observe(observed.clone(), Vec::new(), false);
+    // Fixture lifetime tags: the assignments lifetime gate reads the
+    // injected seam, so seeded members survive the burst tick like
+    // production-stamped windows.
+    inject_pending_tag(101, Some("tag-win-a".to_owned()));
+    inject_pending_tag(102, Some("tag-win-b".to_owned()));
     inject_pending_foreground(Some(101));
     inject_pending_suspend(Some(false));
     inject_pending_elevated(Some(false));

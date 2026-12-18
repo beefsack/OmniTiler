@@ -247,6 +247,21 @@ pub(super) fn drag_demand_must_retire(state: &TileLoop, armed_gid: u64) -> bool 
     state.settings_live.is_none() || drag_candidate_gid(state) != armed_gid
 }
 
+/// Whether this turn landed world-apply or rehide evidence, for the
+/// per-turn owner-work sample: any command/observation entry this turn
+/// advanced `state.tick` past the guard's start tick (every world tick
+/// entry increments first, and the world-apply row carries that tick),
+/// or pending rehide evidence (sweep buckets, drained trace rows, or
+/// retained rehide posts) is present at turn end. Quiet turns advance
+/// neither and stay unsampled.
+fn turn_has_evidence(state: &TileLoop, tick_at_start: u64) -> bool {
+    state.tick != tick_at_start
+        || !state.vis_diag.rehide_pending.is_empty()
+        || !state.vis_diag.rehide_trace_pending.is_empty()
+        || state.vis_diag.rehide_trace_total > 0
+        || state.vis_diag.rehide_posts.total > 0
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_active_tick(
     state: &mut TileLoop,
@@ -425,6 +440,29 @@ pub(super) fn run_active_tick(
     if state.cursor_wake.take_notify() {
         woke = true;
     }
+    // Hint-query completion: a pure completion wake carries no hook
+    // edge, so promote pending worker results before the idle skip or
+    // the finished merge would strand behind an unrelated wake. The
+    // signal consumes nothing; results drain only on tick paths that
+    // observe (refresh merges before that tick's capture).
+    if state
+        .hint_worker
+        .as_ref()
+        .is_some_and(|worker| worker.has_results())
+    {
+        woke = true;
+    }
+    // Due unproven hint retry: the armed deadline expiry must enter an
+    // observing tick so `refresh_world_hints` re-offers the same sample
+    // (it consumes the due deadline exactly once). A future deadline
+    // never wakes here; the owner wait carries it. Suspended and
+    // mid-gesture turns never promote: the deadline stays armed and
+    // the first eligible turn after resume/settle consumes it.
+    if !super::run_loop_wait::hint_collection_blocked(state)
+        && super::rows::hint_retry_at(state).is_some_and(|at| at <= now)
+    {
+        woke = true;
+    }
     // Transient drag motion wake: consume the separate pending drag bit on
     // every active turn (even one another edge already woke, so it cannot
     // strand), but count it only while the pending identity is still the
@@ -535,6 +573,9 @@ pub(super) fn run_active_tick(
         // guard would otherwise record it silently on drop with
         // no summary flush); then the disarmed guard drops.
         if state.trace {
+            if turn_has_evidence(state, owner_work.tick_at_start()) {
+                owner_work.note_evidence();
+            }
             owner_work.finish_turn(false);
         }
         return Ok(TickFlow::Suspended);
@@ -778,6 +819,12 @@ pub(super) fn run_active_tick(
                 log_json_at(log_path, line);
             }
         }
+        // Held turns drop-commit on return (no finish_turn here by
+        // design); mark evidence so the Drop commit still emits the
+        // per-turn sample when this turn landed world evidence.
+        if state.trace && turn_has_evidence(state, owner_work.tick_at_start()) {
+            owner_work.note_evidence();
+        }
         return Ok(TickFlow::Paused);
     }
     if ended.is_empty() {
@@ -830,13 +877,28 @@ pub(super) fn run_active_tick(
             // entered a world tick (capture runs at tick entry, before
             // dispatch fences). Pending foreground edges owe it too.
             let entered_world_tick = state.world.current_obs() != obs_before;
-            if state.world.has_pending_foreground() || (hook_drain_woke && !entered_world_tick) {
+            // A coincident command/fifo lane that entered no world tick
+            // leaves merged-or-pending hint results unpublished: owe
+            // the capture here too (its wake is already consumed).
+            let hint_pending = state
+                .hint_worker
+                .as_ref()
+                .is_some_and(|worker| worker.has_results());
+            if state.world.has_pending_foreground()
+                || ((hook_drain_woke || hint_pending) && !entered_world_tick)
+            {
                 reconcile_tick(state, me, store, dir, &fulls, areas);
             }
         }
     } else {
         // A just-ended managed gesture settles before keyboard
-        // continuation resumes.
+        // continuation resumes. Mirror the owed observation from the
+        // events lane above: a settle that entered no world tick
+        // (bridged pending finish, or a failed enumeration inside
+        // `gesture_tick`) must not strand consumed hint results behind
+        // the next unrelated wake. `obs_before` is sampled before the
+        // settle so any world entry during it counts as entered.
+        let obs_before = state.world.current_obs();
         state.snap_advance = None;
         super::fifo::dispatch_fifo(
             state,
@@ -857,6 +919,18 @@ pub(super) fn run_active_tick(
         poll_directional_cli_request(state, me, store, dir, &fulls, areas);
         poll_send_output_cli_request(state, me, store, dir, &fulls, areas);
         poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
+        // Owed hint observation after the settle (see `obs_before`
+        // above): collect only when the settle entered no world tick
+        // and results remain. A failed enumeration here leaves the
+        // results parked for the run loop's bounded backoff retry.
+        let entered_world_tick = state.world.current_obs() != obs_before;
+        let hint_pending = state
+            .hint_worker
+            .as_ref()
+            .is_some_and(|worker| worker.has_results());
+        if hint_pending && !entered_world_tick {
+            reconcile_tick(state, me, store, dir, &fulls, areas);
+        }
     }
     // Post-mutation border refresh: reconciliation may have moved the
     // target this tick, so revalidate against the fresh reply instead of
@@ -871,6 +945,9 @@ pub(super) fn run_active_tick(
     // and flushes due summaries, plus trailing activity on
     // maintenance-quiet turns. The guard then drops disarmed.
     if state.trace {
+        if turn_has_evidence(state, owner_work.tick_at_start()) {
+            owner_work.note_evidence();
+        }
         owner_work.finish_turn(maintenance_quiet);
     }
     // Routine-frame summaries flush on this existing turn (no new

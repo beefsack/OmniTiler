@@ -169,12 +169,25 @@ impl TileLoop {
         let Some(token) = self.member_tokens.remove(key) else {
             self.member_identity.remove(key);
             self.member_tags.remove(key);
+            if let Some(entry) = self.hint_entries.remove(key)
+                && let Some(ticket) = &entry.inflight
+            {
+                ticket.cancel();
+            }
+            self.hint_pending.remove(key);
+            self.fixed_birth_candidates.remove(key);
             return false;
         };
         self.member_rects.remove(&token);
         self.float_rects.remove(&token);
         self.hint_logged.remove(&token);
-        self.hint_fallback_uses.remove(&token);
+        if let Some(entry) = self.hint_entries.remove(key)
+            && let Some(ticket) = &entry.inflight
+        {
+            ticket.cancel();
+        }
+        self.hint_pending.remove(key);
+        self.fixed_birth_candidates.remove(key);
         self.overlay_now.remove(&token);
         self.member_identity.remove(key);
         self.member_tags.remove(key);
@@ -209,7 +222,6 @@ impl TileLoop {
     }
 
     /// Whether the durable snapshot has an active explicit tile override.
-    #[cfg(test)]
     pub(super) fn tile_override_of(&self, key: &crate::native_guards::WindowKey) -> bool {
         self.intent_snapshot
             .get(key)

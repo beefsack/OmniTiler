@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use crate::model::{LedgerError, RecoveryLedger, parse_ledger, validate_ledger};
+use crate::model::{
+    LedgerError, ProcessIdentity, RecoveryLedger, WindowIdentity, parse_ledger, validate_ledger,
+};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -245,6 +247,12 @@ fn write_tmp(
 pub struct LedgerStore {
     dir: PathBuf,
     _lock: File,
+    /// Lease-local proven-hidden hide clears keyed by exact claim
+    /// (hwnd, tag): staged on exact-hidden proof, overlaid by
+    /// `committed()` so the next natural commit flushes them, consumed
+    /// by any successful commit and cancelled on re-arm. Never
+    /// persisted itself: a fresh lease reads only the durable bits.
+    cleared_hides: std::sync::Mutex<std::collections::HashMap<u64, String>>,
 }
 
 impl LedgerStore {
@@ -258,7 +266,34 @@ impl LedgerStore {
         Ok(Self {
             dir: dir.to_path_buf(),
             _lock: lock,
+            cleared_hides: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn cleared_hides_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, String>> {
+        self.cleared_hides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Stage a proven-hidden clear for this exact claim in this lease
+    /// only: `committed()` then reads the row cleared, so the next
+    /// natural commit through this store flushes `false` without a
+    /// standalone clear commit. Stage only on exact-hidden proof.
+    pub fn stage_hide_cleared(&self, claim: &WindowIdentity) {
+        self.cleared_hides_lock()
+            .insert(claim.hwnd, claim.tag.clone());
+    }
+
+    /// Cancel a staged clear for this exact claim (re-arm: the claim is
+    /// visible/pending again), leaving the durable mark untouched.
+    pub fn cancel_hide_cleared(&self, claim: &WindowIdentity) {
+        let mut cleared = self.cleared_hides_lock();
+        if cleared.get(&claim.hwnd) == Some(&claim.tag) {
+            cleared.remove(&claim.hwnd);
+        }
     }
 
     pub fn committed(&self) -> Result<Option<RecoveryLedger>, StorageError> {
@@ -267,22 +302,74 @@ impl LedgerStore {
             Ok(bytes) => {
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| StorageError::Ledger(LedgerError::Malformed))?;
-                Ok(Some(parse_ledger(text).map_err(StorageError::Ledger)?))
+                let mut ledger = parse_ledger(text).map_err(StorageError::Ledger)?;
+                // Lease-local overlay: staged proven-hidden clears read
+                // cleared through this store (graceful reads and every
+                // natural write sourcing `committed()`), while the file
+                // keeps the conservative durable bit until a commit
+                // flushes it. Fresh leases have an empty set.
+                let cleared = self.cleared_hides_lock();
+                if !cleared.is_empty() {
+                    for window in &mut ledger.windows {
+                        if cleared.get(&window.hwnd) == Some(&window.tag) {
+                            window.hide_uncertain = false;
+                        }
+                    }
+                }
+                Ok(Some(ledger))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StorageError::Io(e)),
         }
     }
 
+    /// Atomically adopt a dead owner's ledger under this lease: the
+    /// current committed owner must equal `expected_current` exactly,
+    /// otherwise `Ok(false)` and nothing is written. On a match the
+    /// lease-checked record is preserved exactly (same version,
+    /// windows, and mouse-Snap preimage) with only the owner replaced,
+    /// through the existing synced commit; unreadable committed state
+    /// propagates as `Err` and writes nothing.
+    pub fn adopt_dead_owner(
+        &self,
+        expected_current: &ProcessIdentity,
+        new_owner: &ProcessIdentity,
+    ) -> Result<bool, StorageError> {
+        let Some(existing) = self.committed()? else {
+            return Ok(false);
+        };
+        if existing.owner != *expected_current {
+            return Ok(false);
+        }
+        let record = RecoveryLedger {
+            v: existing.v,
+            owner: new_owner.clone(),
+            windows: existing.windows,
+            mouse_snap: existing.mouse_snap,
+        };
+        validate_ledger(&record).map_err(StorageError::Ledger)?;
+        self.publish_committed(&record)?;
+        Ok(true)
+    }
+
     pub fn commit(&self, ledger: &RecoveryLedger) -> Result<(), StorageError> {
         validate_ledger(ledger).map_err(StorageError::Ledger)?;
-        let committed = self.dir.join(LEDGER_FILE_NAME);
         if self
             .committed()?
             .is_some_and(|existing| existing.owner != ledger.owner)
         {
             return Err(StorageError::DifferentOwner);
         }
+        self.publish_committed(ledger)
+    }
+
+    /// Synced atomic publish of an already-validated ledger (the exact
+    /// owner gate belongs to the caller: `commit`'s different-owner
+    /// check, adoption's exact-current-owner check). A successful
+    /// publish consumes every staged clear: rows it carried are now
+    /// durable, rows it re-armed cancel their staging.
+    fn publish_committed(&self, ledger: &RecoveryLedger) -> Result<(), StorageError> {
+        let committed = self.dir.join(LEDGER_FILE_NAME);
         let bytes = serde_json::to_vec_pretty(ledger)
             .map_err(|_| StorageError::Ledger(LedgerError::Malformed))?;
         let pending = self.dir.join(PENDING_FILE_NAME);
@@ -291,6 +378,249 @@ impl LedgerStore {
         file.sync_all()?;
         drop(file);
         atomic_replace(&pending, &committed)?;
+        self.cleared_hides_lock().clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hide_uncertain_tests {
+    use super::*;
+    use crate::model::{MouseSnapPreimage, ProcessIdentity, WindowClaimKind, WindowShowState};
+
+    fn owner() -> ProcessIdentity {
+        ProcessIdentity {
+            pid: 999,
+            process_creation: "owner-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\owner.exe".to_owned(),
+        }
+    }
+
+    fn marked_claim(hwnd: u64, tag: &str) -> WindowIdentity {
+        WindowIdentity {
+            hwnd,
+            process: ProcessIdentity {
+                pid: 4242,
+                process_creation: "proc-creation".to_owned(),
+                user_sid: "S-1-5-21-1000".to_owned(),
+                session_id: 1,
+                exe_path: "C:\\Apps\\app.exe".to_owned(),
+            },
+            tag: tag.to_owned(),
+            kind: WindowClaimKind::Product,
+            show: WindowShowState::default(),
+            hide_uncertain: true,
+        }
+    }
+
+    fn seed(tag: &str, claim: WindowIdentity) -> (PathBuf, LedgerStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "omnitiler-storage-hide-uncertain-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LedgerStore::open(&dir).expect("store open");
+        store
+            .commit(&RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: owner(),
+                windows: vec![claim],
+                mouse_snap: None,
+            })
+            .expect("seed commit");
+        (dir, store)
+    }
+
+    fn disk_hide_uncertain(dir: &Path, hwnd: u64) -> bool {
+        let raw = std::fs::read_to_string(dir.join(LEDGER_FILE_NAME)).expect("ledger file");
+        let ledger: serde_json::Value = serde_json::from_str(&raw).expect("ledger JSON");
+        ledger["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .find(|w| w["hwnd"] == hwnd)
+            .expect("row")["hide_uncertain"]
+            .as_bool()
+            .expect("bool")
+    }
+
+    fn committed_mark(store: &LedgerStore, hwnd: u64) -> bool {
+        store
+            .committed()
+            .expect("committed read")
+            .expect("ledger present")
+            .windows
+            .iter()
+            .find(|w| w.hwnd == hwnd)
+            .expect("row")
+            .hide_uncertain
+    }
+
+    /// Graceful-owner overlay read + genuine flush: the staging lease
+    /// reads the row cleared while the file still says marked, and the
+    /// next commit sourced from `committed()` persists `false`.
+    #[test]
+    fn hide_uncertain_graceful_owner_overlay_then_natural_commit_flushes() {
+        let claim = marked_claim(7101, "abcdef0123456789");
+        let (dir, store) = seed("overlay", claim.clone());
+        assert!(committed_mark(&store, 7101), "seeded marked");
+        store.stage_hide_cleared(&claim);
+        assert!(
+            !committed_mark(&store, 7101),
+            "same-lease committed() overlays the staged clear"
+        );
+        assert!(
+            disk_hide_uncertain(&dir, 7101),
+            "no standalone clear commit: disk still marked"
+        );
+        let current = store.committed().expect("read").expect("ledger");
+        store.commit(&current).expect("natural commit");
+        assert!(
+            !disk_hide_uncertain(&dir, 7101),
+            "the natural commit flushed the cleared bit"
+        );
+        assert!(!committed_mark(&store, 7101), "persisted cleared readback");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Commit consumes staging: a commit that writes the row back
+    /// marked (re-arm through the store) cancels the overlay instead
+    /// of leaving it to contradict the new durable truth.
+    #[test]
+    fn hide_uncertain_commit_consumes_staged_clear() {
+        let claim = marked_claim(7102, "abcdef0123456789");
+        let (dir, store) = seed("consume", claim.clone());
+        store.stage_hide_cleared(&claim);
+        assert!(!committed_mark(&store, 7102), "staged overlay applies");
+        store
+            .commit(&RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: owner(),
+                windows: vec![claim],
+                mouse_snap: None,
+            })
+            .expect("re-arm commit writes marked");
+        assert!(
+            committed_mark(&store, 7102),
+            "commit consumed the staging: durable true reads back"
+        );
+        assert!(disk_hide_uncertain(&dir, 7102));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exact-key staging and explicit re-arm cancellation: a staged
+    /// clear covers only its exact (hwnd, tag), and cancelling it
+    /// restores the durable marked read.
+    #[test]
+    fn hide_uncertain_staging_is_exact_and_rearm_cancels() {
+        let claim = marked_claim(7103, "abcdef0123456789");
+        let (dir, store) = seed("exact", claim.clone());
+        let mut wrong_tag = claim.clone();
+        wrong_tag.tag = "0123456789abcdef".to_owned();
+        store.stage_hide_cleared(&wrong_tag);
+        assert!(
+            committed_mark(&store, 7103),
+            "a different tag stages nothing for this row"
+        );
+        store.stage_hide_cleared(&claim);
+        assert!(!committed_mark(&store, 7103), "exact claim overlays");
+        store.cancel_hide_cleared(&wrong_tag);
+        assert!(
+            !committed_mark(&store, 7103),
+            "unrelated re-arm has no effect"
+        );
+        store.cancel_hide_cleared(&claim);
+        assert!(
+            committed_mark(&store, 7103),
+            "re-arm cancellation restores the durable read"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Adoption is exact-owner only and preserves the lease-checked
+    /// record contents (version, windows, mouse-Snap) byte-for-byte
+    /// apart from the owner.
+    #[test]
+    fn adopt_dead_owner_requires_exact_current_owner_and_preserves_contents() {
+        let claim = marked_claim(7105, "abcdef0123456789");
+        let dir =
+            std::env::temp_dir().join(format!("omnitiler-storage-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LedgerStore::open(&dir).expect("store open");
+        let snap = MouseSnapPreimage {
+            original: true,
+            owned: true,
+        };
+        store
+            .commit(&RecoveryLedger {
+                v: crate::model::LEDGER_SCHEMA_VERSION,
+                owner: owner(),
+                windows: vec![claim.clone()],
+                mouse_snap: Some(snap),
+            })
+            .expect("seed commit");
+        let substitute = ProcessIdentity {
+            pid: 555,
+            process_creation: "substitute-creation".to_owned(),
+            user_sid: "S-1-5-21-1000".to_owned(),
+            session_id: 1,
+            exe_path: "C:\\substitute.exe".to_owned(),
+        };
+        let mut wrong_expected = owner();
+        wrong_expected.process_creation = "someone-else".to_owned();
+        assert!(
+            !store
+                .adopt_dead_owner(&wrong_expected, &substitute)
+                .expect("adopt check"),
+            "non-exact expected owner adopts nothing"
+        );
+        assert_eq!(
+            store.committed().expect("read").expect("ledger").owner,
+            owner(),
+            "owner unchanged after refused adoption"
+        );
+        assert!(
+            store
+                .adopt_dead_owner(&owner(), &substitute)
+                .expect("exact adoption"),
+            "exact expected owner adopts"
+        );
+        let adopted = store.committed().expect("read").expect("ledger");
+        assert_eq!(adopted.owner, substitute);
+        assert_eq!(adopted.v, crate::model::LEDGER_SCHEMA_VERSION);
+        assert_eq!(adopted.windows, vec![claim]);
+        assert_eq!(adopted.mouse_snap, Some(snap));
+        assert!(
+            !store
+                .adopt_dead_owner(&owner(), &substitute)
+                .expect("second adopt check"),
+            "the dead owner no longer matches after adoption"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lease locality: a fresh store on the same directory has no
+    /// staged clears and reads only the persisted marked bit.
+    #[test]
+    fn hide_uncertain_fresh_store_sees_persisted_true() {
+        let claim = marked_claim(7104, "abcdef0123456789");
+        let (dir, store) = seed("fresh", claim.clone());
+        store.stage_hide_cleared(&claim);
+        assert!(!committed_mark(&store, 7104), "first lease overlays");
+        drop(store);
+        let reopened = LedgerStore::open(&dir).expect("fresh lease");
+        assert!(
+            committed_mark(&reopened, 7104),
+            "fresh lease reads the persisted marked bit only"
+        );
+        assert!(disk_hide_uncertain(&dir, 7104));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

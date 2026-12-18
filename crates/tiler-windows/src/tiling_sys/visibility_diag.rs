@@ -60,22 +60,24 @@ pub(super) struct VisibilityDiagnostics {
     pub(super) rehide_pending:
         std::collections::BTreeMap<(&'static str, &'static str), RehideBucket>,
     pub(super) rehide_last_emit: Option<Instant>,
+    /// Trace-only executed rehide posts for one sweep: the
+    /// `VisibilityPostTrace` accumulator behind the armed sweep sink (the
+    /// same capped storage as world-apply posts). Drained into
+    /// `rehide_trace_pending` at sweep end; empty unless trace is armed.
+    pub(super) rehide_posts: crate::product_hide::sys::VisibilityPostTrace,
+    /// Trace-only rehide post rows retained for the next `rehide-trace`
+    /// emission, with the unbounded total behind the honest omitted count.
+    /// Pending until the per-second throttle allows emission, so a traced
+    /// correction never strands behind the sweep summary throttle.
+    pub(super) rehide_trace_pending: Vec<crate::product_hide::sys::VisibilityPostDiag>,
+    pub(super) rehide_trace_total: usize,
+    pub(super) rehide_trace_last_emit: Option<Instant>,
     /// Last domain-deferral reason per `(output, workspace)` for
     /// transition-only `reconcile-deferred` logging: the first deferral,
     /// reason changes, and recovery (deferred to complete) emit at normal
     /// level with the actual categorical cause; identical repeats stay
     /// silent. Pruned by live domains alongside membership.
     pub(super) defer_last: std::collections::BTreeMap<(String, String), String>,
-    /// Narrow single-path uncertain-hide hold per member key: set when
-    /// `workspace_hide_one` fails with a possibly-kept ledger
-    /// but no registered in-memory claim (rescue re-read failed), so the
-    /// external-hide close fence holds instead of mistaking our own hidden
-    /// window for an app close. Cleared only on authoritative ledger absence,
-    /// real-claim success, or membership removal, never on visibility. Session-only,
-    /// never persisted; restart needs none (ledger-hidden windows cannot
-    /// admit while invisible, and tagged fences already hold). No retry or
-    /// timer: persistence is the hold itself until ownership resolves or drops.
-    pub(super) uncertain_hides: std::collections::BTreeSet<crate::native_guards::WindowKey>,
 }
 
 /// One rehide-sweep bucket: honest instance count plus capped opaque sample
@@ -168,58 +170,6 @@ pub(super) fn reveal_outcome(outcome: &ProductTeardown) -> &'static str {
     }
 }
 
-/// Categorical (outcome, detail) for one failed reveal `Err`, drawn from the
-/// `reveal_product_claim_to` contract vocabulary only: `uncertain:*` keeps
-/// the ledger, `refuse:*` is a fence, `absent:*` means verifiably gone, and
-/// anything else is a plain failed attempt. Never raw error text.
-pub(super) fn reveal_err_outcome(message: &str) -> (&'static str, &'static str) {
-    if let Some(rest) = message.strip_prefix("uncertain: ") {
-        if rest.starts_with("reveal pre-read") {
-            if rest.contains("access-denied") {
-                ("uncertain", "reveal-pre-read-access")
-            } else if rest.contains("nonce") {
-                ("uncertain", "reveal-pre-read-nonce")
-            } else {
-                ("uncertain", "reveal-pre-read")
-            }
-        } else if rest.starts_with("reveal held") {
-            if rest.contains("absent:") {
-                ("uncertain", "reveal-held-absent")
-            } else {
-                ("uncertain", "reveal-held-error")
-            }
-        } else if rest.starts_with("reveal post-pid") {
-            ("uncertain", "reveal-post-pid")
-        } else if rest.starts_with("reveal readback mismatch") {
-            ("uncertain", "reveal-readback-mismatch")
-        } else if rest.starts_with("reveal readback") {
-            if rest.contains("absent:") {
-                ("uncertain", "reveal-readback-absent")
-            } else if rest.contains("access-denied") {
-                ("uncertain", "reveal-readback-access")
-            } else {
-                ("uncertain", "reveal-readback-error")
-            }
-        } else if rest.starts_with("visibility not observed") {
-            ("uncertain", "reveal-post-unobserved")
-        } else {
-            ("uncertain", "reveal-uncertain")
-        }
-    } else if message.starts_with("refuse:") {
-        if message.contains("not a product claim") {
-            ("refused", "not-product-claim")
-        } else {
-            ("refused", "reveal-refused")
-        }
-    } else if message.starts_with("absent:") {
-        ("failed", "reveal-absent")
-    } else if message.starts_with("error: visibility post failed") {
-        ("failed", "reveal-post-failed")
-    } else {
-        ("failed", "reveal-unknown")
-    }
-}
-
 /// Categorical (outcome, detail) for one failed `rehide_known_claim` `Err`,
 /// drawn from the rehide contract vocabulary only. `rehide-*` details name
 /// the failing leg; raw `query_recovery` passthrough errors collapse to the
@@ -248,18 +198,6 @@ pub(super) fn rehide_err_outcome(message: &str) -> (&'static str, &'static str) 
         ("failed", "rehide-error")
     } else {
         ("failed", "rehide-unknown")
-    }
-}
-
-/// Categorical phase detail for a rehide retirement whose identity-safe
-/// reveal failed: the actual `reveal_err_outcome` outcome names the result,
-/// this names the retirement phase, so a failed retirement can never read as
-/// a verified ledger retirement.
-pub(super) fn rehide_retired_detail(outcome: &str) -> &'static str {
-    match outcome {
-        "uncertain" => "retired-reveal-uncertain",
-        "refused" => "retired-reveal-refused",
-        _ => "retired-reveal-failed",
     }
 }
 
@@ -334,6 +272,75 @@ pub(super) fn flush_rehide_diag(state: &mut TileLoop) -> Option<serde_json::Valu
         "event": "rehide-sweep",
         "tick": tick,
         "buckets": buckets,
+        "entries": entries,
+        "omitted": omitted,
+    }))
+}
+
+/// Drain one sweep's executed rehide posts into the pending trace rows.
+/// Rows past the pending cap fold into the honest total; the retained
+/// rows keep execution order. Emits nothing.
+pub(super) fn drain_rehide_posts(state: &mut TileLoop) {
+    let (rows, total) = state.vis_diag.rehide_posts.take();
+    state.vis_diag.rehide_trace_total = state.vis_diag.rehide_trace_total.saturating_add(total);
+    let room = REHIDE_DIAG_MAX_ENTRIES.saturating_sub(state.vis_diag.rehide_trace_pending.len());
+    state
+        .vis_diag
+        .rehide_trace_pending
+        .extend(rows.into_iter().take(room));
+}
+
+/// Emit one batched `rehide-trace` row for executed rehide posts retained
+/// since the last emission: per-post HWND, API, direction, verdict, poll
+/// wait/sleeps/outcome, and ledger time (zero on pure rehide rows, which
+/// touch no ledger; retirement-reveal rows sharing this sink carry their
+/// reveal ledger total), plus the honest omitted count. At most one row
+/// per second; throttled rounds keep pending. Emits nothing while trace
+/// is off (the accumulator stays empty) or when no post executed.
+pub(super) fn flush_rehide_trace(state: &mut TileLoop) -> Option<serde_json::Value> {
+    if !state.trace {
+        return None;
+    }
+    let tick = state.tick;
+    let diag = &mut state.vis_diag;
+    if diag.rehide_trace_total == 0 && diag.rehide_trace_pending.is_empty() {
+        return None;
+    }
+    let now = hint_now();
+    if diag
+        .rehide_trace_last_emit
+        .is_some_and(|at| now.saturating_duration_since(at) < REHIDE_DIAG_INTERVAL)
+    {
+        return None;
+    }
+    let pending = std::mem::take(&mut diag.rehide_trace_pending);
+    let total = std::mem::take(&mut diag.rehide_trace_total);
+    diag.rehide_trace_last_emit = Some(now);
+    let shown = pending.len().min(REHIDE_DIAG_MAX_ENTRIES);
+    let entries: Vec<serde_json::Value> = pending
+        .iter()
+        .take(shown)
+        .map(|row| {
+            serde_json::json!({
+                "hwnd": row.hwnd,
+                "hide": row.hide,
+                "api": row.api,
+                "flags": row.flags,
+                "cmd": row.cmd,
+                "posted": row.posted,
+                "call_mono_ms": row.call_mono_ms,
+                "ret_mono_ms": row.ret_mono_ms,
+                "poll_wait_ms": row.poll_wait_ms,
+                "poll_sleeps": row.poll_sleeps,
+                "poll_outcome": row.poll_outcome,
+                "ledger_ms": row.ledger_ms,
+            })
+        })
+        .collect();
+    let omitted = total.saturating_sub(shown);
+    Some(serde_json::json!({
+        "event": "rehide-trace",
+        "tick": tick,
         "entries": entries,
         "omitted": omitted,
     }))
