@@ -479,30 +479,35 @@ tile swap. The exact cursor point in the earlier refused runs remains
 unverified; the centre result establishes a refusal mechanism, not the
 historical aim point.
 
-The two-second second-target hold yielded 76 owner wake-attribution rows
-(38/s), including 37 pager-sync rows (19 ACK, 18 timeout), 18 genuine
+The last two-second second-target hold yielded 76 owner wake-attribution
+rows (38/s), including 37 pager-sync rows (19 ACK, 18 timeout), 18 genuine
 gesture timeouts and one pager timeout. It had no effective location
 rows and three shared notify returns, which do not identify Raw Input
 claims. The trace recorded preview posts and paint acknowledgements;
-the native visibility check did not depend on them. This is one ordinary
+the native visibility check did not depend on them. This is an ordinary
 diagnosis, not a matched rate comparison.
 
-The trace reported a proved hide at finish. The independent post-END
-clear check returned unknown (`visible=-1`), not a visible carrier count,
-so the gate stopped before the first matched leg. Offline, a valid hidden
-or empty inspection response reproduced the count failure: the harness
-enumerated an empty result and then read `.Count` from no object. The
-live exception was discarded, so it cannot be confirmed from the trace.
-Before repeating, count empty results as zero, preserve inspection errors,
-and require a successful post-END native zero-visibility readback. Then
-run the four legs of the [matched procedure](https://github.com/beefsack/OmniTiler/blob/e977acef0dafd503291b62170bebefffc22e987d/docs/changes/windows-staged-drag-wakes.md),
-using equal two-second pre-END holds and reporting paint joins separately
-from native visibility.
+The original independent clear check mishandled empty inspection results.
+The corrected check counted zero visible preview windows after END, with
+no inspection errors, on both follow-up diagnoses. The product trace also
+reported a proved hide at finish.
+
+The first inter-leg reset waited for a settled empty apply row even though
+the owner had already observed zero managed windows. The corrected reset
+joined that observation after the fixtures closed and proved the replacement
+sentinel's admission. The old sentinel nevertheless remained in the desired
+world with an `unreadable` hold on its workspace after the replacement was
+observed. The reset timed out before the first matched leg. Resolve the
+retained hold or establish that a fresh scoped owner per leg gives matched
+settled placements, then run the four legs of the
+[matched procedure](https://github.com/beefsack/OmniTiler/blob/e977acef0dafd503291b62170bebefffc22e987d/docs/changes/windows-staged-drag-wakes.md).
+The payloads predate the drag-demand change on `observe-failed` (`ba742b57`).
+No enumeration failure was observed in either follow-up.
 
 Cleanup verified no owner, fixture windows, held button, ledger or pending
 control request; settings bytes, Mouse Snap, show-contents and taskbar state
-matched their preimages. Neither outline mode nor the old build was run in
-the comparison. Timer removal and physical clamp coverage remain unqualified.
+matched their preimages. No matched leg ran. Timer removal and physical
+clamp coverage remain unqualified.
 
 ### Fixture settlement stalls (2026-12-18)
 
