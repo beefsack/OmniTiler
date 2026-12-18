@@ -2041,9 +2041,19 @@ fn bound_unmarked_dead_claim_retires_queues_close_and_completes() {
         );
     }
 
-    super::super::reconcile::sample_marked_hidden_claims(&mut env.state, &env.me, &env.store);
+    super::super::reconcile::sample_marked_hidden_claims(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        &mut [],
+        &mut [],
+    );
     super::super::workspace_close_cleanup(&mut env.state);
 
+    assert!(
+        crate::product_hide::sys::fake::snapshot_reads().is_empty(),
+        "absent claim retires without a recovery snapshot read"
+    );
     assert!(
         !env.state.hidden_claims.contains_key(&key),
         "destroyed bound unmarked claim retires in-session"
@@ -2149,80 +2159,118 @@ fn bound_unmarked_dead_claim_retires_queues_close_and_completes() {
     super::super::clear_pending_seams();
 }
 
-/// Recycled bound unmarked claim (same HWND, same process lifetime
-/// identity - identical `WindowKey`, nonce and member tag lost with the
-/// old window object): the old key must queue its verified close and
-/// drop in the sampler, before the admission preamble can overwrite it,
-/// so the successor generation admits fresh under a new token.
-#[test]
-fn bound_unmarked_recycled_hwnd_retires_old_key_without_writes() {
-    let mut env = env_with(110_702);
-    let key = win_key(110_702, 2702, "proc-702");
-    admit_member(&mut env, &key, "ws2", "w-recycled", false);
-    bound_unmarked_rig(&mut env, &key, "w-recycled");
-    let recycled_home = env.state.member_home(&key).expect("non-viewed home");
-    let recycled_home_output = recycled_home.output.clone();
-    let recycled_home_workspace = recycled_home.workspace.clone();
+/// Same-process HWND recycle rig: the old token is seeded in the real
+/// `TokenMap`, the claim's home is non-viewed, and the successor
+/// (identical `WindowKey`; nonce and member tag lost with the old
+/// window object) sits behind the fake seams `observe` would stamp
+/// through `token_for`. Returns env, key, old token, and home.
+fn recycled_rig(
+    base_hwnd: u64,
+    pid: u32,
+    creation: &str,
+    marked: bool,
+    born_fullscreen: bool,
+) -> (Env, WindowKey, String, String, String) {
+    let mut env = env_with(base_hwnd);
+    let key = win_key(base_hwnd, pid, creation);
+    let old_token = env.state.tokens.token_for(key.hwnd, &key.creation);
+    admit_member(&mut env, &key, "ws2", &old_token, false);
+    bound_unmarked_rig(&mut env, &key, &old_token);
+    if marked {
+        env.state
+            .hidden_claims
+            .get_mut(&key)
+            .expect("rig claim")
+            .claim
+            .hide_uncertain = true;
+    }
+    if born_fullscreen {
+        env.state.born_fullscreen.insert(key.clone());
+    }
+    let home = env.state.member_home(&key).expect("non-viewed home");
     assert_ne!(
-        recycled_home_workspace,
+        home.workspace,
         env.state.active_view(DEV1).expect("viewed workspace"),
-        "the claim's home is non-viewed (domain {DEV1}, wire {})",
-        env.state.output_token(DEV1)
+        "the claim's home is non-viewed"
     );
-    // The recycled HWND is present in the raw inventory: the gate opens
-    // on the member-tag mismatch below (successor window, no stored
-    // tag), never on absence. Same PID and process creation as the
-    // claim - the identical `WindowKey` - with nonce and member tag
-    // lost (a fresh window object in the same process). The successor
-    // register carries its own fresh member tag below for the later
-    // admission-ordering step (offline stand-in for the live stamp,
-    // whose `SetProp` install has no fake); the injected seam still
-    // reads no-tag for the gate and the close queue.
     env.state.last_hwnds.insert(key.hwnd);
-    let successor = ProcessIdentity {
-        pid: 2702,
-        process_creation: key.creation.clone(),
-        user_sid: "S-1-5-21-1000".to_owned(),
-        session_id: 1,
-        exe_path: EXE.to_owned(),
-    };
-    assert_eq!(successor, identity_of(&key), "same process identity");
     register_bound_fake(
         &key,
-        successor.clone(),
+        identity_of(&key),
         None,
         Some("successor-tag-1".to_owned()),
         true,
     );
     super::super::inject_pending_tag(key.hwnd, None);
+    (env, key, old_token, home.output, home.workspace)
+}
 
-    super::super::reconcile::sample_marked_hidden_claims(&mut env.state, &env.me, &env.store);
+/// Stamp as `observe` would, through the real `TokenMap`: before
+/// retirement it hands back the seeded old token for the recycled key.
+fn stamp_via_token_map(env: &mut Env, key: &WindowKey, old_token: &str) -> String {
+    let stamped = env.state.tokens.token_for(key.hwnd, &key.creation);
+    assert_eq!(
+        stamped, old_token,
+        "pre-retirement TokenMap hands out the old token"
+    );
+    stamped
+}
+
+/// Production phase order after observation stamped the rows: sampler,
+/// admission preamble, workspace cleanup.
+fn recycled_phases(
+    env: &mut Env,
+    observed: &mut [super::super::ObservedWindow],
+    retained: &mut [super::super::RetainedRow],
+) {
+    super::super::reconcile::sample_marked_hidden_claims(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        observed,
+        retained,
+    );
+    super::super::ensure_workspace_assignments(
+        &mut env.state,
+        &env.me,
+        observed,
+        retained,
+        &one_area(),
+    );
     super::super::workspace_close_cleanup(&mut env.state);
+}
 
+fn assert_recycled_retired(
+    env: &Env,
+    key: &WindowKey,
+    old_token: &str,
+    output: &str,
+    workspace: &str,
+) {
+    assert!(
+        !env.state.hidden_claims.contains_key(key),
+        "recycled HWND retires the old claim"
+    );
+    assert!(
+        !env.state.member_tokens.contains_key(key),
+        "old membership key drops in the sampler"
+    );
+    assert_eq!(
+        env.state.pending_closed.get(old_token),
+        Some(&super::super::PendingClosed {
+            output: output.to_owned(),
+            workspace: workspace.to_owned(),
+        }),
+        "verified close queues with the known live-time home"
+    );
     assert_eq!(
         crate::product_hide::sys::fake::snapshot_reads(),
         vec![key.hwnd],
         "the candidate is sampled exactly once through the exact observer"
     );
     assert!(
-        !env.state.hidden_claims.contains_key(&key),
-        "recycled HWND retires the old claim"
-    );
-    assert!(
-        !env.state.member_tokens.contains_key(&key),
-        "old membership key retires; the new lifetime is not admitted as it"
-    );
-    assert!(
-        env.state.pending_closed.contains_key("w-recycled"),
-        "verified close queues for the recycled lifetime"
-    );
-    assert_eq!(
-        env.state.pending_closed.get("w-recycled"),
-        Some(&super::super::PendingClosed {
-            output: recycled_home_output.clone(),
-            workspace: recycled_home_workspace.clone(),
-        }),
-        "the queued close carries its known live-time home"
+        !env.state.born_fullscreen.contains(key),
+        "no born-fullscreen residue survives on the recycled key"
     );
     let committed = env
         .store
@@ -2237,79 +2285,253 @@ fn bound_unmarked_recycled_hwnd_retires_old_key_without_writes() {
         crate::product_hide::sys::fake::post_modes().is_empty(),
         "retirement posts no visibility change"
     );
-    let live = crate::product_hide::sys::fake::with(key.hwnd, |w| {
-        (w.process.clone(), w.nonce.clone(), w.alive)
-    })
-    .expect("successor fake stays registered");
-    assert_eq!(live.0, successor, "successor process identity untouched");
-    assert_eq!(live.1, None, "successor nonce untouched (still lost)");
-    assert!(live.2, "successor window still alive");
+}
+
+fn capture_recycled(
+    env: &Env,
+    observed: &[super::super::ObservedWindow],
+    retained: &[super::super::RetainedRow],
+    old_token: &str,
+) -> super::super::world_capture::CapturedWorld {
     let mut inputs = env.state.inputs();
     let empty_reads = BTreeMap::new();
     inputs.hidden_reads = Some(&empty_reads);
-    let captured = capture_world(&inputs, Some(&[]), &[], &one_area(), 0);
+    let captured = capture_world(&inputs, Some(observed), retained, &one_area(), 0);
     assert!(
-        captured.closed.iter().any(|c| c.0 == "w-recycled"),
-        "capture carries the close row: {:?}",
+        captured.closed.iter().any(|c| c.0 == old_token),
+        "old token reaches closed: {:?}",
         captured.closed
     );
     assert!(
-        captured.inventory_complete,
-        "inventory completes once the recycled claim retires"
+        captured.windows.iter().all(|f| f.window.0 != old_token),
+        "old token is no window fact"
     );
     assert!(
-        captured.windows.iter().all(|f| f.window.0 != "w-recycled"),
-        "the closed token is not also a window row"
+        captured.held_members.iter().all(|t| t != old_token),
+        "old token is not held"
     );
     assert!(
-        captured.held_members.iter().all(|t| t != "w-recycled"),
-        "the closed token is not also a held row"
+        captured.dropped_stale_closed.iter().all(|t| t != old_token),
+        "old token is not in capture's live set (no stale-close drop)"
     );
+    captured
+}
 
-    // Admission ordering: the successor generation (now reading
-    // visible, its own tag live) runs the real assignment preamble
-    // after retirement. The old key was already closed and dropped in
-    // the sampler, so the preamble fresh-admits under a new token and
-    // successor tag - never inheriting the old token, tag, or slot -
-    // while the old token's queued close still stands beside it.
-    crate::product_hide::sys::fake::with_mut(key.hwnd, |w| w.visible = true);
-    super::super::inject_pending_tag(key.hwnd, Some("successor-tag-1".to_owned()));
-    let mut successor_rows = vec![observed_for(
+fn maximized_facts() -> WindowFacts {
+    WindowFacts {
+        maximized: true,
+        ..plain_facts()
+    }
+}
+
+/// Recycled successor retained as born-maximized: the sampler must
+/// patch the row to a fresh token (and clear any born-fullscreen
+/// residue) before admission binds it, so the old token closes and
+/// never steals the successor's slot. Offline, `holdable_key` needs a
+/// real foreign window the fake cannot supply, so after the real
+/// phases this copies the slotless lane's token binding (`row.token`
+/// verbatim - see `restart.rs`) for capture.
+#[test]
+fn bound_unmarked_recycled_retained_born_max_closes_old_token() {
+    let (mut env, key, old_token, home_out, home_ws) =
+        recycled_rig(110_712, 2712, "proc-712", false, true);
+    let stamped = stamp_via_token_map(&mut env, &key, &old_token);
+    let mut retained = vec![super::super::RetainedRow {
+        key: key.clone(),
+        token: stamped,
+        rect: Some(rect(0, 0, 800, 600)),
+        maximized: true,
+        fullscreen: false,
+        facts: Some(maximized_facts()),
+    }];
+    let mut observed: Vec<super::super::ObservedWindow> = Vec::new();
+    recycled_phases(&mut env, &mut observed, &mut retained);
+    assert_recycled_retired(&env, &key, &old_token, &home_out, &home_ws);
+    let fresh_token = retained[0].token.clone();
+    assert_ne!(fresh_token, old_token, "row patched to a fresh token");
+    assert_eq!(
+        fresh_token,
+        env.state.tokens.token_for(key.hwnd, &key.creation),
+        "TokenMap now hands out the fresh token"
+    );
+    assert!(
+        tiler_core::window_policy::should_admit_slotless_maximized(
+            retained[0].maximized,
+            retained[0].fullscreen,
+            env.state.member_tokens.contains_key(&key),
+            env.state.member_rects.contains_key(&fresh_token),
+        ),
+        "patched row stays eligible for slotless admission"
+    );
+    env.state
+        .member_tokens
+        .insert(key.clone(), fresh_token.clone());
+    env.state
+        .member_identity
+        .insert(key.clone(), identity_of(&key));
+    env.state
+        .member_tags
+        .insert(key.clone(), "successor-tag-1".to_owned());
+    let captured = capture_recycled(&env, &observed, &retained, &old_token);
+    assert!(
+        captured.windows.iter().any(|f| f.window.0 == fresh_token),
+        "fresh born-max fact rides, never the old token"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Recycled successor retained but ineligible (dialog): no lane
+/// admits it, yet the old token must still close beside the fresh
+/// row token - capture's live set carries retained tokens verbatim.
+#[test]
+fn bound_unmarked_recycled_retained_ineligible_closes_old_token() {
+    let (mut env, key, old_token, home_out, home_ws) =
+        recycled_rig(110_713, 2713, "proc-713", false, false);
+    let stamped = stamp_via_token_map(&mut env, &key, &old_token);
+    let mut retained = vec![super::super::RetainedRow {
+        key: key.clone(),
+        token: stamped,
+        rect: Some(rect(0, 0, 800, 600)),
+        maximized: false,
+        fullscreen: false,
+        facts: Some(WindowFacts {
+            dialog: true,
+            ..plain_facts()
+        }),
+    }];
+    let mut observed: Vec<super::super::ObservedWindow> = Vec::new();
+    recycled_phases(&mut env, &mut observed, &mut retained);
+    assert_recycled_retired(&env, &key, &old_token, &home_out, &home_ws);
+    let fresh_token = retained[0].token.clone();
+    assert_ne!(fresh_token, old_token, "row patched to a fresh token");
+    assert!(
+        !env.state.member_tokens.contains_key(&key),
+        "ineligible successor stays unadmitted"
+    );
+    let captured = capture_recycled(&env, &observed, &retained, &old_token);
+    assert!(
+        captured.closed.iter().all(|c| c.0 != fresh_token),
+        "fresh token never rides closed"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Recycled successor observed but admission refuses it this tick
+/// (the fake successor is not visible, so `classify_candidate`
+/// refuses): the observed row must still be patched before capture,
+/// or the old token suppresses its own close and rides as a fact.
+#[test]
+fn bound_unmarked_recycled_observed_skipped_closes_old_token() {
+    let (mut env, key, old_token, home_out, home_ws) =
+        recycled_rig(110_714, 2714, "proc-714", false, false);
+    let stamped = stamp_via_token_map(&mut env, &key, &old_token);
+    let mut observed = vec![observed_for(
         &key,
-        "w-recycled",
+        &stamped,
         rect(0, 0, 800, 600),
         plain_facts(),
     )];
-    super::super::ensure_workspace_assignments(
-        &mut env.state,
-        &env.me,
-        &mut successor_rows,
-        &[],
-        &one_area(),
+    let mut retained: Vec<super::super::RetainedRow> = Vec::new();
+    recycled_phases(&mut env, &mut observed, &mut retained);
+    assert_recycled_retired(&env, &key, &old_token, &home_out, &home_ws);
+    let fresh_token = observed[0].token.clone();
+    assert_ne!(fresh_token, old_token, "row patched to a fresh token");
+    assert!(
+        !env.state.member_tokens.contains_key(&key),
+        "refused successor stays unadmitted this tick"
     );
-    let fresh_token = env
-        .state
+    let captured = capture_recycled(&env, &observed, &retained, &old_token);
+    assert!(
+        captured.windows.iter().any(|f| f.window.0 == fresh_token),
+        "fresh observed fact rides, never the old token"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Successor invisible on the retirement tick (no row exists for the
+/// sampler to patch), then retained on tick 2: tick 2 stamps through
+/// the real `token_for`, so the reissue must already have happened on
+/// tick 1 - otherwise `token_for` hands the closed token out again.
+#[test]
+fn bound_unmarked_recycled_invisible_then_retained_tick2_fresh() {
+    let (mut env, key, old_token, home_out, home_ws) =
+        recycled_rig(110_715, 2715, "proc-715", false, false);
+    let mut observed: Vec<super::super::ObservedWindow> = Vec::new();
+    let mut retained: Vec<super::super::RetainedRow> = Vec::new();
+    recycled_phases(&mut env, &mut observed, &mut retained);
+    assert_recycled_retired(&env, &key, &old_token, &home_out, &home_ws);
+    capture_recycled(&env, &observed, &retained, &old_token);
+
+    let tick2_token = env.state.tokens.token_for(key.hwnd, &key.creation);
+    assert_ne!(
+        tick2_token, old_token,
+        "tick-2 token_for must not resurrect the closed token"
+    );
+    let mut retained = vec![super::super::RetainedRow {
+        key: key.clone(),
+        token: tick2_token.clone(),
+        rect: Some(rect(0, 0, 800, 600)),
+        maximized: false,
+        fullscreen: false,
+        facts: Some(WindowFacts {
+            dialog: true,
+            ..plain_facts()
+        }),
+    }];
+    recycled_phases(&mut env, &mut observed, &mut retained);
+    assert_eq!(retained[0].token, tick2_token, "tick-2 row keeps its token");
+    capture_recycled(&env, &observed, &retained, &old_token);
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Bound marked claim retiring on a recycled HWND shares the verified
+/// close queue: with born-fullscreen initially set on the old key, the
+/// successor retained as born-maximized still patches fresh, clears
+/// the born residue, and the old token closes.
+#[test]
+fn bound_marked_recycled_retained_born_max_closes_old_token() {
+    let (mut env, key, old_token, home_out, home_ws) =
+        recycled_rig(110_716, 2716, "proc-716", true, true);
+    let stamped = stamp_via_token_map(&mut env, &key, &old_token);
+    let mut retained = vec![super::super::RetainedRow {
+        key: key.clone(),
+        token: stamped,
+        rect: Some(rect(0, 0, 800, 600)),
+        maximized: true,
+        fullscreen: false,
+        facts: Some(maximized_facts()),
+    }];
+    let mut observed: Vec<super::super::ObservedWindow> = Vec::new();
+    recycled_phases(&mut env, &mut observed, &mut retained);
+    assert_recycled_retired(&env, &key, &old_token, &home_out, &home_ws);
+    let fresh_token = retained[0].token.clone();
+    assert_ne!(fresh_token, old_token, "row patched to a fresh token");
+    assert!(
+        tiler_core::window_policy::should_admit_slotless_maximized(
+            retained[0].maximized,
+            retained[0].fullscreen,
+            env.state.member_tokens.contains_key(&key),
+            env.state.member_rects.contains_key(&fresh_token),
+        ),
+        "patched row stays eligible for slotless admission"
+    );
+    env.state
         .member_tokens
-        .get(&key)
-        .cloned()
-        .expect("successor generation admits fresh after the retired key drops");
-    assert_ne!(fresh_token, "w-recycled", "fresh token, never the old slot");
-    assert_eq!(
-        successor_rows[0].token, fresh_token,
-        "observed row patched to the fresh token"
-    );
+        .insert(key.clone(), fresh_token.clone());
+    env.state
+        .member_identity
+        .insert(key.clone(), identity_of(&key));
+    env.state
+        .member_tags
+        .insert(key.clone(), "successor-tag-1".to_owned());
+    let captured = capture_recycled(&env, &observed, &retained, &old_token);
     assert!(
-        env.state.pending_closed.contains_key("w-recycled"),
-        "old close still queued beside the fresh admission"
-    );
-    assert!(
-        !env.state.hidden_claims.contains_key(&key),
-        "no claim resurrects for the successor"
-    );
-    assert_eq!(
-        env.state.member_tags.get(&key).map(String::as_str),
-        Some("successor-tag-1"),
-        "successor binds its own tag, never the retired stored tag"
+        captured.windows.iter().any(|f| f.window.0 == fresh_token),
+        "fresh born-max fact rides, never the old token"
     );
     crate::product_hide::sys::fake::unregister_all();
     super::super::clear_pending_seams();
@@ -2325,6 +2547,8 @@ fn bound_unmarked_alive_claim_untouched_unposted_unopened() {
     admit_member(&mut env, &key, "ws2", "w-alive", false);
     bound_unmarked_rig(&mut env, &key, "w-alive");
     env.state.last_hwnds.insert(key.hwnd);
+    // Born hold on the live claim: sampler and cleanup must leave it
+    // untouched (asserted below alongside the claim itself).
     env.state.born_fullscreen.insert(key.clone());
     register_bound_fake(
         &key,
@@ -2336,9 +2560,19 @@ fn bound_unmarked_alive_claim_untouched_unposted_unopened() {
     super::super::inject_pending_tag(key.hwnd, Some("member-tag-1".to_owned()));
     crate::native::reset_open_attempts();
 
-    super::super::reconcile::sample_marked_hidden_claims(&mut env.state, &env.me, &env.store);
+    super::super::reconcile::sample_marked_hidden_claims(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        &mut [],
+        &mut [],
+    );
     super::super::workspace_close_cleanup(&mut env.state);
 
+    assert!(
+        env.state.born_fullscreen.contains(&key),
+        "live exact claim keeps its born hold untouched"
+    );
     assert!(
         env.state.hidden_claims.contains_key(&key),
         "live exact claim retained"
@@ -2440,6 +2674,8 @@ fn bound_unmarked_ambiguous_observation_holds_claim_and_membership() {
         &mut env.state,
         &mut observe,
         &mut reveal,
+        &mut [],
+        &mut [],
     );
     super::super::workspace_close_cleanup(&mut env.state);
 

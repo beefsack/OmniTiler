@@ -49,10 +49,12 @@ pub(super) fn ensure_workspace_assignments(
         // whose number the OS recycled while visible) drop here instead of
         // stalling Engine convergence with a viewless member. Live hidden
         // claims never drop here; they retire through the ledger/audit
-        // path. A bound unmarked claim retired this tick already queued
-        // its verified close and dropped its membership in the sampler,
-        // so neither fence below sees the old key: the fresh generation
-        // admits clean, never as the old identity.
+        // path. A bound claim retired this tick already queued its
+        // verified close, dropped its membership, and reissued its
+        // token in the sampler (patching this row), so neither fence
+        // below sees the old key: the fresh generation admits clean,
+        // never as the old identity.
+
         let stale = crate::native_guards::reused_hwnd_stale(
             &state.member_tokens.keys().cloned().collect::<Vec<_>>(),
             &state.hidden_claims.keys().cloned().collect(),

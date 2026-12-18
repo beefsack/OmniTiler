@@ -55,7 +55,8 @@ pub(super) fn prune_float_state(state: &mut TileLoop) {
 }
 
 /// Drop every runtime table for one dead member: tokens, rects, bands, sticky,
-/// identity, tags, hints, and workspace membership. No writes, no ledger.
+/// born hold, identity, tags, hints, and workspace membership. No writes,
+/// no ledger.
 /// Classification markers (window properties) die with the window and are
 /// never pruned here: only the runtime maps.
 pub(super) fn drop_member_state(state: &mut TileLoop, key: &crate::native_guards::WindowKey) {
@@ -71,7 +72,9 @@ pub(super) fn drop_member_state(state: &mut TileLoop, key: &crate::native_guards
         state.restore_wake = None;
     }
     state.born_first_exit.remove(key);
+    state.born_fullscreen.remove(key);
     state.fixed_auto_seen.remove(key);
+
     // The canonical intent snapshot never outlives membership: the next
     // tick's refresh would prune it anyway, and keeping it here means no
     // stale sticky/float/tile classification survives a same-tick drop or

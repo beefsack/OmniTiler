@@ -115,7 +115,7 @@ pub(super) fn reconcile_tick(
     // a landed (confirmed) bound claim only clears its mark so the core
     // show acts once later, and a landed unbound seeded claim recovers
     // once here because no core tuple can ever name it.
-    sample_marked_hidden_claims(state, me, store);
+    sample_marked_hidden_claims(state, me, store, &mut observed, &mut retained);
     // Retire owned fullscreen markers whose chrome the application already
     // restored before this tick's capture reads ownership metadata: metadata
     // only, exact-lifetime fenced, and never a geometry or style write.
@@ -189,9 +189,11 @@ pub(super) fn reconcile_tick(
 /// via `retain`. Marked claims: pending (exact identity still visible)
 /// keeps the mark untouched; an ambiguous read error also holds with the
 /// mark retained for the next tick and never posts. Exact
-/// destroyed/recycled retires the record here with no native writes, and
-/// the existing workspace cleanup later this tick owns any membership
-/// drop. A landed (confirmed) claim clears in memory - the product
+/// destroyed/recycled retires the record here with no native writes; an
+/// unbound record owns no membership to drop, a bound marked `Retired`
+/// shares the verified queue below, and the existing workspace cleanup
+/// later this tick owns any remaining membership drop. A landed
+/// (confirmed) claim clears in memory - the product
 /// observation already staged the ledger overlay clear - and then: a
 /// bound claim (`member_tokens` holds the key) stays recovery-free so
 /// the core show acts once; an unbound seeded claim has no token and can
@@ -210,13 +212,21 @@ pub(super) fn reconcile_tick(
 /// already removed the ledger note) queues the verified close and
 /// drops the membership here, before the admission preamble can
 /// overwrite the key, so a same-process HWND reuse mints a fresh
-/// lifetime instead of inheriting the old one. A live exact claim is
-/// never sampled, so a steady tick opens no target process for it.
+/// lifetime instead of inheriting the old one. A bound marked record
+/// whose exact observation returns `Retired` queues through the same
+/// lane. Either queued verdict drops membership, reissues the token
+/// map entry, and patches any matching observed/retained row (stamped
+/// by this tick's earlier observation) to the fresh token, so the
+/// closed token can never ride capture's live set or a later tick's
+/// `token_for`. A bound unmarked claim with a matching live tag stays
+/// outside the gate, so its steady tick opens no target process.
 /// Anything retained keeps its durable residue for stop/restore.
 pub(super) fn sample_marked_hidden_claims(
     state: &mut TileLoop,
     me: &ProcessIdentity,
     store: &LedgerStore,
+    observed: &mut [ObservedWindow],
+    retained: &mut [RetainedRow],
 ) {
     use crate::product_hide::sys::observe_uncertain_hide;
     let mut observe = |claim: &crate::model::WindowIdentity| {
@@ -226,13 +236,15 @@ pub(super) fn sample_marked_hidden_claims(
         crate::product_hide::sys::reveal_product_claim_to(store, me, claim, minimized)
             .map_err(|e| e.to_string())
     };
-    sample_marked_hidden_claims_with(state, &mut observe, &mut reveal);
+    sample_marked_hidden_claims_with(state, &mut observe, &mut reveal, observed, retained);
 }
 
 pub(super) fn sample_marked_hidden_claims_with<O, R>(
     state: &mut TileLoop,
     observe: &mut O,
     reveal: &mut R,
+    observed: &mut [ObservedWindow],
+    retained: &mut [RetainedRow],
 ) where
     O: FnMut(
         &crate::model::WindowIdentity,
@@ -249,7 +261,7 @@ pub(super) fn sample_marked_hidden_claims_with<O, R>(
     let last_hwnds = &state.last_hwnds;
     let member_tags = &state.member_tags;
     let log_path = state.log_path.clone();
-    let mut retired_bound_unmarked: Vec<crate::native_guards::WindowKey> = Vec::new();
+    let mut retired_bound: Vec<crate::native_guards::WindowKey> = Vec::new();
     state.hidden_claims.retain(|key, record| {
         if !record.claim.hide_uncertain {
             if member_tokens.contains_key(key) {
@@ -280,7 +292,7 @@ pub(super) fn sample_marked_hidden_claims_with<O, R>(
                     Ok(UncertainHideObservation::Retired)
                 );
                 if retired {
-                    retired_bound_unmarked.push(key.clone());
+                    retired_bound.push(key.clone());
                 }
                 return !retired;
             }
@@ -295,7 +307,12 @@ pub(super) fn sample_marked_hidden_claims_with<O, R>(
         }
         match observe(&record.claim) {
             Err(_) | Ok(UncertainHideObservation::Pending) => true,
-            Ok(UncertainHideObservation::Retired) => false,
+            Ok(UncertainHideObservation::Retired) => {
+                if member_tokens.contains_key(key) {
+                    retired_bound.push(key.clone());
+                }
+                false
+            }
             Ok(UncertainHideObservation::Confirmed(confirmed)) => {
                 let bound = member_tokens.contains_key(key);
                 let iconic = record.iconic;
@@ -325,20 +342,40 @@ pub(super) fn sample_marked_hidden_claims_with<O, R>(
             }
         }
     });
-    // Retired bound-unmarked keys close and drop here, before the
-    // admission preamble below can overwrite the key or re-admit a
-    // recycled generation as the old identity. The verified-close
-    // queue re-checks the stored tag and reads live-time homing
-    // while membership still stands; only this call's queued verdict
-    // drops the membership now (no pending-map re-read, so a stale
-    // entry can never false-positive). An unqueued key (tag still
-    // live, tagless, or unhomed) keeps its membership for the existing
+    // Retired bound keys (unmarked candidates and marked `Retired`
+    // alike) close and drop here, before the admission preamble below
+    // can overwrite the key or re-admit a recycled generation as the
+    // old identity. The verified-close queue re-checks the stored tag
+    // and reads live-time homing while membership still stands; only
+    // its queued verdict drops, reissues the token map, and patches
+    // this tick's rows (no pending-map re-read, so a stale entry can
+    // never false-positive). A refused queue (tag still live,
+    // tagless, or unhomed) keeps membership for the existing
     // assignment/cleanup lanes - no close is inferred from empty or
-    // unreadable evidence, for this key or any other.
-    for key in retired_bound_unmarked {
-        if super::assignments::queue_verified_close(state, &key) {
-            drop_member_state(state, &key);
+    // unreadable evidence, for this key or any other. Reissue runs on
+    // every queued verdict, including when no row matches, so a later
+    // tick's `token_for` can never hand the closed token out again.
+    for key in retired_bound {
+        if !super::assignments::queue_verified_close(state, &key) {
+            continue;
         }
+        let old_token = &state.member_tokens[&key];
+        let fresh_token = state.tokens.reissue(key.hwnd, &key.creation);
+        for window in observed.iter_mut() {
+            if window.hwnd == key.hwnd
+                && window.identity.pid == key.pid
+                && window.identity.process_creation == key.creation
+                && window.token == *old_token
+            {
+                window.token = fresh_token.clone();
+            }
+        }
+        for row in retained.iter_mut() {
+            if row.key == key && row.token == *old_token {
+                row.token = fresh_token.clone();
+            }
+        }
+        drop_member_state(state, &key);
     }
 }
 
@@ -465,7 +502,8 @@ mod marked_sampling_tests {
             reveals.borrow_mut().push(claim.hwnd);
             Ok(ProductTeardown::Revealed)
         };
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert_eq!(
             *observed.borrow(),
             vec![8001],
@@ -496,7 +534,8 @@ mod marked_sampling_tests {
             reveals.borrow_mut().push(claim.hwnd);
             Ok(ProductTeardown::Revealed)
         };
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert!(
             reveals.borrow().is_empty(),
             "a bound claim waits for the core show, which acts once"
@@ -537,7 +576,8 @@ mod marked_sampling_tests {
                 Ok(ProductTeardown::Revealed)
             }
         };
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert_eq!(
             *calls.borrow(),
             vec![(8004, false), (8005, true)],
@@ -555,7 +595,8 @@ mod marked_sampling_tests {
             !retained.claim.hide_uncertain,
             "the cleared mark is what prevents any later repost"
         );
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert_eq!(
             calls.borrow().len(),
             2,
@@ -595,7 +636,8 @@ mod marked_sampling_tests {
             reveals.borrow_mut().push(claim.hwnd);
             Err("uncertain: reveal readback".to_owned())
         };
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert_eq!(
             *reveals.borrow(),
             vec![8007],
@@ -606,7 +648,8 @@ mod marked_sampling_tests {
             "a failed recovery retains the unmarked residue"
         );
         *ended.borrow_mut() = true;
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert_eq!(
             *reveals.borrow(),
             vec![8007],
@@ -643,7 +686,8 @@ mod marked_sampling_tests {
             reveals.borrow_mut().push(claim.hwnd);
             Ok(ProductTeardown::Revealed)
         };
-        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal);
+        sample_marked_hidden_claims_with(&mut state, &mut observe, &mut reveal, &mut [], &mut []);
+
         assert!(reveals.borrow().is_empty(), "retirement writes nothing");
         assert!(
             !state.hidden_claims.contains_key(&bound),
