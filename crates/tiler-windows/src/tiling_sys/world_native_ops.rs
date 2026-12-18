@@ -87,7 +87,7 @@ pub(super) fn release_above(
     readback: impl FnOnce() -> Option<bool>,
 ) -> StateWrite {
     let loaded = {
-        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::AboveLoad);
         super::super::above_preimage::load(dir, key.hwnd, key.pid, &key.creation, tag)
     };
     let Some(row) = loaded else {
@@ -960,7 +960,11 @@ impl NativeOps for LiveNative<'_> {
         }
         // Stamps strictly around the primitive, never the preflight above.
         let call_mono_ms = super::super::trace::log_mono_ms();
-        let ok = (self.prims.focus)(key.hwnd);
+        let ok = {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::ApplyFocus);
+            (self.prims.focus)(key.hwnd)
+        };
         let ret_mono_ms = super::super::trace::log_mono_ms();
         // Full post-setter fences, not just the pid: a same-HWND recycle
         // or a swapped membership tag across the call must read ambiguous

@@ -297,6 +297,8 @@ impl LedgerStore {
     }
 
     pub fn committed(&self) -> Result<Option<RecoveryLedger>, StorageError> {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::LedgerRead);
         let path = self.dir.join(LEDGER_FILE_NAME);
         match std::fs::read(&path) {
             Ok(bytes) => {

@@ -19,8 +19,14 @@ fn real_observe(
     fulls: &[Rect],
     tokens: &mut TokenMap,
 ) -> Result<ObservedWindow, ObserveError> {
-    super::super::observe::observe_window(hwnd as isize as HWND, me, fulls, tokens)
-        .map_err(|_| ObserveError::Unknown)
+    super::super::observe::observe_window(
+        hwnd as isize as HWND,
+        me,
+        fulls,
+        tokens,
+        super::super::trace::ObserveSite::ApplyPrim,
+    )
+    .map_err(|_| ObserveError::Unknown)
 }
 
 fn real_observe_hidden(
@@ -29,8 +35,14 @@ fn real_observe_hidden(
     fulls: &[Rect],
     tokens: &mut TokenMap,
 ) -> Result<ObservedWindow, ObserveError> {
-    super::super::observe::observe_window_hidden_verified(hwnd as isize as HWND, me, fulls, tokens)
-        .map_err(|_| ObserveError::Unknown)
+    super::super::observe::observe_window_hidden_verified(
+        hwnd as isize as HWND,
+        me,
+        fulls,
+        tokens,
+        super::super::trace::ObserveSite::ApplyPrimHidden,
+    )
+    .map_err(|_| ObserveError::Unknown)
 }
 
 fn real_window_pid(hwnd: u64) -> u32 {

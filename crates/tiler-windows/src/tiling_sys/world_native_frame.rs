@@ -158,7 +158,11 @@ impl<'a> LiveNative<'a> {
         }
         let call_mono_ms = super::super::trace::log_mono_ms();
         let start = std::time::Instant::now();
-        let ok = (self.prims.set_outer)(hwnd, outer);
+        let ok = {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::SetPosFrame);
+            (self.prims.set_outer)(hwnd, outer)
+        };
         let duration_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let ret_mono_ms = super::super::trace::log_mono_ms();
         self.frame_post_total = self.frame_post_total.saturating_add(1);

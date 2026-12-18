@@ -98,6 +98,8 @@ impl HeldProcess {
     /// exited with status 259 are indistinguishable; callers pair this with
     /// window/PID proof, and own-process targets never exit with 259.
     pub fn open(pid: u32) -> Result<Self, IdentityError> {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::ProcOpen);
         let inner = ffi::open_process_query(pid).map_err(map_error)?;
         match ffi::process_liveness(&inner) {
             Ok(true) => Ok(Self { inner, pid }),
@@ -107,6 +109,8 @@ impl HeldProcess {
     }
 
     pub fn identity(&self) -> Result<ProcessIdentity, IdentityError> {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::ProcMeta);
         Ok(ProcessIdentity {
             pid: self.pid,
             process_creation: ffi::creation_key_of(&self.inner).map_err(map_error)?,
@@ -117,6 +121,8 @@ impl HeldProcess {
     }
 
     pub fn integrity(&self) -> Result<u32, IdentityError> {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::ProcMeta);
         ffi::integrity_rid_of(&self.inner).map_err(map_error)
     }
 
@@ -125,12 +131,16 @@ impl HeldProcess {
     /// 259 caveat is documented on [`ffi::process_liveness`]; guards pair
     /// this with live HWND/PID verification.
     pub fn is_alive(&self) -> bool {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::ProcMeta);
         ffi::process_liveness(&self.inner).unwrap_or(true)
     }
 
     /// Strict liveness read: errors propagate, so death proofs never treat
     /// an unreadable exit code as dead or alive.
     pub fn liveness(&self) -> Result<bool, IdentityError> {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::ProcMeta);
         ffi::process_liveness(&self.inner).map_err(map_error)
     }
 }

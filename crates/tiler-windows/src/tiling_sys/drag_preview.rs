@@ -333,7 +333,14 @@ pub(super) fn refresh_drag_preview_with_cursor(
         bound.hover_prior = next_prior;
     }
     let probe = hwnd as isize as HWND;
-    let live_frame = match observe_window(probe, me, fulls, &mut state.tokens) {
+    let observed = observe_window(
+        probe,
+        me,
+        fulls,
+        &mut state.tokens,
+        super::trace::ObserveSite::DragPreview,
+    );
+    let live_frame = match observed {
         Ok(window) => window,
         Err(_) => {
             hide_preview(state, "no-target");

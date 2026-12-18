@@ -1990,8 +1990,9 @@ pub(super) fn observe_window(
     me: &ProcessIdentity,
     fulls: &[Rect],
     tokens: &mut TokenMap,
+    site: super::trace::ObserveSite,
 ) -> std::result::Result<ObservedWindow, ObserveFailure> {
-    observe_window_inner(hwnd, me, fulls, tokens, false)
+    observe_window_inner(hwnd, me, fulls, tokens, false, site)
 }
 
 /// Fresh facts read of a hidden window the caller already proved: the
@@ -2006,8 +2007,9 @@ pub(super) fn observe_window_hidden_verified(
     me: &ProcessIdentity,
     fulls: &[Rect],
     tokens: &mut TokenMap,
+    site: super::trace::ObserveSite,
 ) -> std::result::Result<ObservedWindow, ObserveFailure> {
-    observe_window_inner(hwnd, me, fulls, tokens, true)
+    observe_window_inner(hwnd, me, fulls, tokens, true, site)
 }
 
 fn observe_window_inner(
@@ -2016,8 +2018,11 @@ fn observe_window_inner(
     fulls: &[Rect],
     tokens: &mut TokenMap,
     allow_hidden: bool,
+    site: super::trace::ObserveSite,
 ) -> std::result::Result<ObservedWindow, ObserveFailure> {
-    let _cost_span = super::trace::cost_span(super::trace::CostBucket::ObserveWindow);
+    // One shared span: total, apply context, and the caller's site
+    // all record this same elapsed value (trace-only `site`).
+    let _cost_span = super::trace::cost_observe_span(site);
     use ObserveFailure::{Known, Unknown};
     let hwnd_u64 = hwnd as usize as u64;
     if !allow_hidden && !crate::ffi::is_visible(hwnd_u64) {

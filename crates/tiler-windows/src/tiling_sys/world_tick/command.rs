@@ -63,6 +63,9 @@ pub(super) fn run_world_command_impl(
     refresh_intent_snapshot(state);
     snapshot_frames(state, observed);
     let hint_merged = super::super::rows::refresh_world_hints(state, observed, retained, areas);
+    // Trace-only snapshot segment (presentation ingress plus hidden
+    // reads): same statements in the same order under one span.
+    let ingress_span = super::super::trace::cost_span(super::super::trace::CostBucket::Snapshot);
     // Catch-up handling does not differ by cut length: an owed fence is
     // never serviced between preparation and admission. A cut the fence
     // refuses drops once below (per-entry refusal rows, no
@@ -90,6 +93,7 @@ pub(super) fn run_world_command_impl(
     // scope holds.
     let hidden_reads =
         super::super::world_capture::hidden_claim_reads(&state.hidden_claims, Some(observed));
+    drop(ingress_span);
     // Disjoint borrows: `world` mutably alongside every read-only input
     // field, never the whole loop (see `TileLoop::owner_inputs`).
     let TileLoop {
@@ -137,6 +141,7 @@ pub(super) fn run_world_command_impl(
     // observation path above).
     let tick_ms = super::super::trace::log_mono_ms();
     let report = {
+        let inputs_span = super::super::trace::cost_span(super::super::trace::CostBucket::Snapshot);
         let mut inputs = TileLoop::owner_inputs(
             member_tokens,
             member_identity,
@@ -169,16 +174,22 @@ pub(super) fn run_world_command_impl(
         inputs.hidden_reads = Some(&hidden_reads);
         inputs.fullscreen_meta = Some(&fullscreen_meta);
         inputs.intent_storage = Some(intent_snapshot);
-        match world.try_dispatch_command_cut(
-            &inputs,
-            Some(observed),
-            retained,
-            areas,
-            foreground_hwnd,
-            tick_ms,
-            commands,
-            renderer_input,
-        ) {
+        drop(inputs_span);
+        let dispatched = {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::Dispatch);
+            world.try_dispatch_command_cut(
+                &inputs,
+                Some(observed),
+                retained,
+                areas,
+                foreground_hwnd,
+                tick_ms,
+                commands,
+                renderer_input,
+            )
+        };
+        match dispatched {
             Ok(report) => report,
             // Observation-only catch-up is pending or the owner is busy:
             // the command never dispatched (never queued, never replayed),
@@ -250,7 +261,10 @@ pub(super) fn run_world_command_impl(
             }
         }
     };
-    let outcome = world.deliver_production_traced(&report, &log_path);
+    let outcome = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Core);
+        world.deliver_production_traced(&report, &log_path)
+    };
     // Per-entry correlated results for the whole cut, aligned with the
     // dispatched commands by their strictly increasing sequences; the
     // apply-diagnostic tail below keeps reading the first entry's result
@@ -325,6 +339,10 @@ pub(super) fn run_world_command_impl(
             return None;
         }
     };
+    // Trace-only snapshot segment: second inputs assembly, fresh
+    // capture, and native assembly under one span (explicit drop
+    // before the apply span opens inside `apply_accepted`).
+    let snapshot_span = super::super::trace::cost_span(super::super::trace::CostBucket::Snapshot);
     let mut inputs = TileLoop::owner_inputs(
         member_tokens,
         member_identity,
@@ -396,6 +414,7 @@ pub(super) fn run_world_command_impl(
     native.set_diagnostics_trace(trace);
     native.vis_waiter = world.vis_waiter();
     world.sync_diff_gate();
+    drop(snapshot_span);
     let mut frame_attempts = Vec::new();
     let mut member_attempts = Vec::new();
     let mut view_attempts = Vec::new();
@@ -410,12 +429,16 @@ pub(super) fn run_world_command_impl(
     );
     #[cfg(test)]
     COMMAND_APPLY_COUNT.with(|slot| slot.set(slot.get() + 1));
-    let hover_hit = captured.cursor_hit.as_ref().map(|hit| hit.0.clone());
-    let hover_changed = world.hover_trace_changed(
-        hover_hit.as_deref(),
-        &captured.focused_global,
-        captured.focus_follows_cursor,
-    );
+    let (hover_hit, hover_changed) = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Diag);
+        let hover_hit = captured.cursor_hit.as_ref().map(|hit| hit.0.clone());
+        let hover_changed = world.hover_trace_changed(
+            hover_hit.as_deref(),
+            &captured.focused_global,
+            captured.focus_follows_cursor,
+        );
+        (hover_hit, hover_changed)
+    };
     // Bounded accepted trace-proof snapshot (TRACE-ONLY), same contract
     // as the observation path: command-consumed replies incorporate like
     // accepted ones, so they capture too; duplicates never relabel.
@@ -429,23 +452,30 @@ pub(super) fn run_world_command_impl(
     // fresh homing arrival proof first, the world-apply JSON builds after,
     // with the owner-clock stamp immediately after `receipt_updates` and
     // both maps captured before merge. Trace-off builds no extra payload.
-    let (mut proven_h, mut proven_v) = native.receipt_updates(&reply);
+    let (mut proven_h, mut proven_v) = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Receipt);
+        native.receipt_updates(&reply)
+    };
     let receipt_proof_mono_ms = if trace && fresh_run {
         Some(super::super::trace::log_mono_ms())
     } else {
         None
     };
-    let mut receipt_views: Vec<(String, String)> = if trace && fresh_run {
-        let mut rows: Vec<(String, String)> = proven_v
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        rows.sort();
-        rows
-    } else {
-        Vec::new()
+    let mut receipt_views: Vec<(String, String)> = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Receipt);
+        if trace && fresh_run {
+            let mut rows: Vec<(String, String)> = proven_v
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            rows.sort();
+            rows
+        } else {
+            Vec::new()
+        }
     };
     if trace && fresh_run {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Receipt);
         let mut homing_rows: Vec<(String, String, String)> = proven_h
             .iter()
             .map(|(token, (out, ws))| (token.clone(), out.clone(), ws.clone()))
@@ -461,47 +491,54 @@ pub(super) fn run_world_command_impl(
             stats.arrivals_visible_mono_ms = receipt_proof_mono_ms;
         }
     }
-    merge_applied_transfers(
-        &reply,
-        &member_attempts,
-        &view_attempts,
-        &fresh,
-        &mut native,
-        &mut proven_h,
-        &mut proven_v,
-    );
-    let proof_row = if trace && fresh_run {
-        let mut row = apply_diag_value(
-            tick,
+    {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Receipt);
+        merge_applied_transfers(
             &reply,
-            delivery,
-            command_kind,
-            &stats,
             &member_attempts,
             &view_attempts,
-            result.as_ref(),
-            &frame_attempts,
-            world.last_state_attempts(),
-            fresh_route_value(
-                &captured.focused_global,
-                captured.cursor,
-                captured.fresh_placement.as_wire_str(),
-                captured.switch_target.as_wire_str(),
-                world.engine().fresh_focus_trace(),
-            ),
-            hover_hit.clone(),
-            captured.focus_follows_cursor,
-            &report,
-            &receipt_views,
-            receipt_proof_mono_ms,
+            &fresh,
+            &mut native,
+            &mut proven_h,
+            &mut proven_v,
         );
-        attach_warp_witness(&mut row, world.report_witness());
-        row["recv_mono_ms"] = serde_json::json!(recv_mono_ms);
-        Some(row)
-    } else {
-        receipt_views.clear();
-        None
+    }
+    let proof_row = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Diag);
+        if trace && fresh_run {
+            let mut row = apply_diag_value(
+                tick,
+                &reply,
+                delivery,
+                command_kind,
+                &stats,
+                &member_attempts,
+                &view_attempts,
+                result.as_ref(),
+                &frame_attempts,
+                world.last_state_attempts(),
+                fresh_route_value(
+                    &captured.focused_global,
+                    captured.cursor,
+                    captured.fresh_placement.as_wire_str(),
+                    captured.switch_target.as_wire_str(),
+                    world.engine().fresh_focus_trace(),
+                ),
+                hover_hit.clone(),
+                captured.focus_follows_cursor,
+                &report,
+                &receipt_views,
+                receipt_proof_mono_ms,
+            );
+            attach_warp_witness(&mut row, world.report_witness());
+            row["recv_mono_ms"] = serde_json::json!(recv_mono_ms);
+            Some(row)
+        } else {
+            receipt_views.clear();
+            None
+        }
     };
+    let diag_span = super::super::trace::cost_span(super::super::trace::CostBucket::Diag);
     let receipt_changed = trace
         && fresh_run
         && receipt_proof_changed(
@@ -547,17 +584,26 @@ pub(super) fn run_world_command_impl(
             captured.focus_follows_cursor,
         );
     }
+    drop(diag_span);
     // Hide-commit snapshot seeds, routed exactly like the observation path
     // above (see `run_observation_tick`).
-    let hidden_seeds = native.take_hidden_seeds();
-    let reveals = native.take_reveals();
+    let (hidden_seeds, reveals) = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Receipt);
+        let hidden_seeds = native.take_hidden_seeds();
+        let reveals = native.take_reveals();
+        (hidden_seeds, reveals)
+    };
     drop(native);
-    super::super::visibility_diag::emit_reveal_records(
-        &log_path,
-        tick,
-        &format!("tick-{tick}"),
-        &reveals,
-    );
+    {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Diag);
+        super::super::visibility_diag::emit_reveal_records(
+            &log_path,
+            tick,
+            &format!("tick-{tick}"),
+            &reveals,
+        );
+    }
+    let _ack_span = super::super::trace::cost_span(super::super::trace::CostBucket::Ack);
     super::super::world_native::apply_hidden_seeds(
         hidden_seeds,
         member_tokens,

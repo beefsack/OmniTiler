@@ -77,10 +77,13 @@ impl<'a> LiveNative<'a> {
     /// band and cleared only after a proven restore). Absent means the
     /// project never raised it, so no hide bypass.
     fn above_prior_topmost(&self, key: &WindowKey) -> Option<bool> {
-        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
         let tag = self.stored_tag(key)?;
-        super::super::above_preimage::load(self.dir, key.hwnd, key.pid, &key.creation, tag)
-            .map(|row| row.prior_topmost)
+        let loaded = {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::AboveLoad);
+            super::super::above_preimage::load(self.dir, key.hwnd, key.pid, &key.creation, tag)
+        };
+        loaded.map(|row| row.prior_topmost)
     }
 
     pub(super) fn stored_tag(&self, key: &WindowKey) -> Option<&str> {
@@ -1495,7 +1498,7 @@ fn batch_gate<'a>(
         }
         let prior = {
             let _cost_span =
-                super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
+                super::super::trace::cost_span(super::super::trace::CostBucket::AboveLoad);
             super::super::above_preimage::load(dir, check.hwnd, key.pid, &key.creation, stored)
         }
         .map(|row| row.prior_topmost);

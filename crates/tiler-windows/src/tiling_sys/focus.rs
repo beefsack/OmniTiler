@@ -312,7 +312,14 @@ pub(super) fn refresh_active_border(state: &mut TileLoop, me: &ProcessIdentity, 
         return;
     }
     let hwnd = foreground as isize as HWND;
-    let window = match observe_window(hwnd, me, fulls, &mut state.tokens) {
+    let observed = observe_window(
+        hwnd,
+        me,
+        fulls,
+        &mut state.tokens,
+        super::trace::ObserveSite::BorderRefresh,
+    );
+    let window = match observed {
         Ok(window) => window,
         Err(ObserveFailure::Known(_, reason)) => {
             hide_border(

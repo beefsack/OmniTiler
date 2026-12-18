@@ -36,9 +36,14 @@ impl TileLoop {
         fulls: &[Rect],
         hwnd: u64,
     ) -> Option<Rect> {
-        let window =
-            super::observe::observe_window(hwnd as isize as HWND, me, fulls, &mut self.tokens)
-                .ok()?;
+        let window = super::observe::observe_window(
+            hwnd as isize as HWND,
+            me,
+            fulls,
+            &mut self.tokens,
+            super::trace::ObserveSite::Readback,
+        )
+        .ok()?;
         (window.hwnd == hwnd).then_some(window.visible)
     }
 }

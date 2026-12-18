@@ -459,7 +459,11 @@ pub(super) fn post_async_traced(
     } else {
         0
     };
-    let posted = crate::ffi::show_window_async(hwnd_u64, cmd);
+    let posted = {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::VisShow);
+        crate::ffi::show_window_async(hwnd_u64, cmd)
+    };
     if let Some(rows) = sink {
         rows.push(VisibilityPostDiag {
             hwnd: hwnd_u64,
@@ -559,7 +563,11 @@ pub(super) fn post_async_pos_traced(
     } else {
         0
     };
-    let posted = crate::ffi::set_window_pos(hwnd_u64, 0, 0, 0, 0, flags);
+    let posted = {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::SetPosVis);
+        crate::ffi::set_window_pos(hwnd_u64, 0, 0, 0, 0, flags)
+    };
     if let Some(rows) = sink {
         rows.push(VisibilityPostDiag {
             hwnd: hwnd_u64,

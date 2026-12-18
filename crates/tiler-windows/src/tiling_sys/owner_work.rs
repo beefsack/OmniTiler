@@ -33,6 +33,7 @@ pub(super) struct OwnerWorkGuard<'h> {
     tick_at_start: u64,
     start: Option<Instant>,
     border_refresh_us: u64,
+    border_refresh_calls: u64,
     batch_events: u64,
     wakes: u64,
     starts: u64,
@@ -64,6 +65,7 @@ impl<'h> OwnerWorkGuard<'h> {
                 tick_at_start: tick,
                 start: None,
                 border_refresh_us: 0,
+                border_refresh_calls: 0,
                 batch_events: 0,
                 wakes: 0,
                 starts: 0,
@@ -80,6 +82,7 @@ impl<'h> OwnerWorkGuard<'h> {
             tick_at_start: tick,
             start: Some(Instant::now()),
             border_refresh_us: 0,
+            border_refresh_calls: 0,
             batch_events: 0,
             wakes: 0,
             starts: 0,
@@ -144,6 +147,7 @@ impl<'h> OwnerWorkGuard<'h> {
         if !self.enabled {
             return;
         }
+        self.border_refresh_calls = self.border_refresh_calls.saturating_add(1);
         self.border_refresh_us = self
             .border_refresh_us
             .saturating_add(elapsed.as_micros().try_into().unwrap_or(u64::MAX));
@@ -257,8 +261,32 @@ impl<'h> OwnerWorkGuard<'h> {
                     .saturating_add(cost.intent_us)
                     .saturating_add(cost.hints_us)
                     .saturating_add(cost.fullscreen_meta_us)
-                    .saturating_add(cost.apply_us),
+                    .saturating_add(cost.dispatch_us)
+                    .saturating_add(cost.core_us)
+                    .saturating_add(cost.snapshot_us)
+                    .saturating_add(cost.apply_us)
+                    .saturating_add(cost.receipt_us)
+                    .saturating_add(cost.diag_us)
+                    .saturating_add(cost.ack_us),
             );
+            // Observe-site residual: inner total minus the site sum.
+            // Each site records the same elapsed/count as its inner
+            // observe span, so this is exact (site-less spans only);
+            // the saturating subtractions are defensive, not load-bearing.
+            let mut observe_site_us_sum: u64 = 0;
+            let mut observe_site_calls_sum: u64 = 0;
+            for index in 0..super::trace::ObserveSite::COUNT {
+                observe_site_us_sum =
+                    observe_site_us_sum.saturating_add(cost.observe_site_us[index]);
+                observe_site_calls_sum =
+                    observe_site_calls_sum.saturating_add(cost.observe_site_calls[index]);
+            }
+            let observe_unattributed_us =
+                cost.observe_window_us.saturating_sub(observe_site_us_sum);
+            let observe_unattributed_calls = cost
+                .observe_window_apply_calls
+                .saturating_add(cost.observe_window_arrival_calls)
+                .saturating_sub(observe_site_calls_sum);
             // Cost fields are inserted below rather than expanding the
             // `json!` object past its recursion limit.
             let mut row = serde_json::json!({
@@ -269,6 +297,7 @@ impl<'h> OwnerWorkGuard<'h> {
                     "threshold_us": crate::input_health::OWNER_BUSY_OUTLIER_US,
                     "outlier": sample.busy_us > crate::input_health::OWNER_BUSY_OUTLIER_US,
                     "border_refresh_us": sample.border_refresh_us,
+                    "border_refresh_calls": self.border_refresh_calls,
                     "batch_events": sample.batch_events,
                     "wakes": sample.wakes,
                     "starts": sample.starts,
@@ -278,7 +307,10 @@ impl<'h> OwnerWorkGuard<'h> {
                     "excludes": crate::input_health::OWNER_EXCLUDES,
             });
             if let Some(obj) = row.as_object_mut() {
-                let cost_fields: [(&str, u64); 58] = [
+                // Table-driven emission: one row per field, extended
+                // by appending entries (observe-site fields follow
+                // the loop from `ObserveSite::NAMES`).
+                let cost_fields: &[(&str, u64)] = &[
                     ("cost_reconcile_us", cost.reconcile_us),
                     ("cost_reconcile_passes", cost.reconcile_passes),
                     ("cost_maintenance_us", cost.maintenance_us),
@@ -310,14 +342,19 @@ impl<'h> OwnerWorkGuard<'h> {
                     ("cost_world_other_us", cost.world_other_us),
                     ("cost_world_other_passes", cost.world_other_passes),
                     ("cost_admission_us", cost.admission_us),
+                    ("cost_admission_calls", cost.admission_calls),
                     ("cost_baseline_us", cost.baseline_us),
                     ("cost_intent_us", cost.intent_us),
+                    ("cost_intent_calls", cost.intent_calls),
                     ("cost_hints_us", cost.hints_us),
+                    ("cost_hints_calls", cost.hints_calls),
                     ("cost_lane_us", cost.lane_us),
                     ("cost_lane_base_us", cost.lane_base_us),
                     ("cost_lane_frame_us", cost.lane_frame_us),
                     ("cost_fullscreen_meta_us", cost.fullscreen_meta_us),
+                    ("cost_fullscreen_meta_calls", cost.fullscreen_meta_calls),
                     ("cost_apply_us", cost.apply_us),
+                    ("cost_apply_calls", cost.apply_calls),
                     ("cost_hide_batch_us", cost.hide_batch_us),
                     ("cost_hide_batch_passes", cost.hide_batch_passes),
                     ("cost_hide_prepare_us", cost.hide_prepare_us),
@@ -361,9 +398,66 @@ impl<'h> OwnerWorkGuard<'h> {
                     ("cost_hide_above_calls", cost.hide_above_calls),
                     ("cost_baseline_write_us", cost.baseline_write_us),
                     ("cost_baseline_write_calls", cost.baseline_write_calls),
+                    ("cost_dispatch_us", cost.dispatch_us),
+                    ("cost_dispatch_calls", cost.dispatch_calls),
+                    ("cost_core_us", cost.core_us),
+                    ("cost_core_calls", cost.core_calls),
+                    ("cost_snapshot_us", cost.snapshot_us),
+                    ("cost_snapshot_spans", cost.snapshot_spans),
+                    ("cost_receipt_us", cost.receipt_us),
+                    ("cost_receipt_calls", cost.receipt_calls),
+                    ("cost_diag_us", cost.diag_us),
+                    ("cost_diag_calls", cost.diag_calls),
+                    ("cost_ack_us", cost.ack_us),
+                    ("cost_ack_calls", cost.ack_calls),
+                    ("cost_proc_open_us", cost.proc_open_us),
+                    ("cost_proc_open_calls", cost.proc_open_calls),
+                    ("cost_proc_open_apply_us", cost.proc_open_apply_us),
+                    ("cost_proc_open_apply_calls", cost.proc_open_apply_calls),
+                    ("cost_proc_meta_us", cost.proc_meta_us),
+                    ("cost_proc_meta_calls", cost.proc_meta_calls),
+                    ("cost_proc_meta_apply_us", cost.proc_meta_apply_us),
+                    ("cost_proc_meta_apply_calls", cost.proc_meta_apply_calls),
+                    ("cost_above_load_us", cost.above_load_us),
+                    ("cost_above_load_calls", cost.above_load_calls),
+                    ("cost_ledger_read_us", cost.ledger_read_us),
+                    ("cost_ledger_read_calls", cost.ledger_read_calls),
+                    ("cost_ledger_read_apply_us", cost.ledger_read_apply_us),
+                    ("cost_ledger_read_apply_calls", cost.ledger_read_apply_calls),
+                    ("cost_setpos_frame_us", cost.setpos_frame_us),
+                    ("cost_setpos_frame_calls", cost.setpos_frame_calls),
+                    ("cost_setpos_vis_us", cost.setpos_vis_us),
+                    ("cost_setpos_vis_calls", cost.setpos_vis_calls),
+                    ("cost_setpos_vis_apply_us", cost.setpos_vis_apply_us),
+                    ("cost_setpos_vis_apply_calls", cost.setpos_vis_apply_calls),
+                    ("cost_vis_show_us", cost.vis_show_us),
+                    ("cost_vis_show_calls", cost.vis_show_calls),
+                    ("cost_vis_show_apply_us", cost.vis_show_apply_us),
+                    ("cost_vis_show_apply_calls", cost.vis_show_apply_calls),
+                    ("cost_focus_us", cost.focus_us),
+                    ("cost_focus_calls", cost.focus_calls),
+                    ("cost_underlay_passes", cost.underlay_passes),
+                    (
+                        "cost_observe_window_unattributed_us",
+                        observe_unattributed_us,
+                    ),
+                    (
+                        "cost_observe_window_unattributed_calls",
+                        observe_unattributed_calls,
+                    ),
                 ];
-                for (key, value) in cost_fields {
+                for &(key, value) in cost_fields {
                     obj.insert(key.to_owned(), serde_json::json!(value));
+                }
+                for (index, name) in super::trace::ObserveSite::NAMES.iter().enumerate() {
+                    obj.insert(
+                        format!("cost_observe_site_{name}_us"),
+                        serde_json::json!(cost.observe_site_us[index]),
+                    );
+                    obj.insert(
+                        format!("cost_observe_site_{name}_calls"),
+                        serde_json::json!(cost.observe_site_calls[index]),
+                    );
                 }
             }
             log_json_at(log_path, row);

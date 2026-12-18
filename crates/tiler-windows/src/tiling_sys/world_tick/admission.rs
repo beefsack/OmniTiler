@@ -181,6 +181,7 @@ pub(in super::super) fn refresh_intent_snapshot(state: &mut TileLoop) {
 /// the live frame in `float_rects` and never plant a tile slot (automatic
 /// floats additionally drop any first-contact seed).
 pub(in super::super) fn snapshot_frames(state: &mut TileLoop, observed: &[ObservedWindow]) {
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Snapshot);
     for window in observed {
         let key = crate::native_guards::WindowKey {
             hwnd: window.hwnd,

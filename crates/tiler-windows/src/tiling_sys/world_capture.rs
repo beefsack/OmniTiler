@@ -547,7 +547,14 @@ impl TileLoop {
             None
         } else {
             let hwnd = foreground_hwnd as isize as HWND;
-            match super::observe::observe_window(hwnd, me, fulls, &mut self.tokens) {
+            let observed = super::observe::observe_window(
+                hwnd,
+                me,
+                fulls,
+                &mut self.tokens,
+                super::trace::ObserveSite::Presentation,
+            );
+            match observed {
                 Ok(window) => {
                     let key = crate::native_guards::WindowKey {
                         hwnd: window.hwnd,

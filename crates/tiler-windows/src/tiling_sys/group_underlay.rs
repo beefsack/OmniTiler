@@ -214,7 +214,14 @@ pub(super) fn refresh_group_underlay(
         return;
     }
     let hwnd = foreground as isize as HWND;
-    let window = match observe_window(hwnd, me, fulls, &mut state.tokens) {
+    let observed = observe_window(
+        hwnd,
+        me,
+        fulls,
+        &mut state.tokens,
+        super::trace::ObserveSite::GroupUnderlay,
+    );
+    let window = match observed {
         Ok(window) => window,
         Err(ObserveFailure::Known(_, reason)) => {
             hide_underlay(

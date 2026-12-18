@@ -249,6 +249,76 @@ fn owner_work_turn_carries_reconciled_cost_fields() {
                 let _observe = super::trace::cost_span(super::trace::CostBucket::Observe);
             }
         }
+        {
+            // Finer split: world children and apply subsets in one
+            // armed turn, plus border/underlay counts and one
+            // attributed observe site enclosing its inner span.
+            {
+                let _span = super::trace::cost_span(super::trace::CostBucket::Dispatch);
+            }
+            {
+                let _span = super::trace::cost_span(super::trace::CostBucket::Core);
+            }
+            {
+                let _span = super::trace::cost_span(super::trace::CostBucket::Snapshot);
+            }
+            {
+                let _span = super::trace::cost_span(super::trace::CostBucket::Receipt);
+            }
+            {
+                let _span = super::trace::cost_span(super::trace::CostBucket::Diag);
+            }
+            {
+                let _span = super::trace::cost_span(super::trace::CostBucket::Ack);
+            }
+            for bucket in [
+                super::trace::CostBucket::Admission,
+                super::trace::CostBucket::Intent,
+                super::trace::CostBucket::Hints,
+                super::trace::CostBucket::FullscreenMeta,
+            ] {
+                let _span = super::trace::cost_span(bucket);
+            }
+            {
+                let _apply = super::trace::cost_span(super::trace::CostBucket::Apply);
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::ProcOpen);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::ProcMeta);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::LedgerRead);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::SetPosVis);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::VisShow);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::SetPosFrame);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::ApplyFocus);
+                }
+                {
+                    let _span = super::trace::cost_span(super::trace::CostBucket::AboveLoad);
+                }
+            }
+        }
+        {
+            let _underlay = super::trace::cost_span(super::trace::CostBucket::Underlay);
+        }
+        guard.add_border_refresh(Duration::from_micros(5));
+        {
+            // One span per call carries total + legacy arrival
+            // context + its distinct named site.
+            let _inner = super::trace::cost_observe_span(super::trace::ObserveSite::Arrival);
+        }
+        {
+            let _inner = super::trace::cost_observe_span(super::trace::ObserveSite::Presentation);
+        }
         guard.note_evidence();
         guard.finish_turn(false);
     }
@@ -281,12 +351,23 @@ fn owner_work_turn_carries_reconciled_cost_fields() {
         "{row}"
     );
     for key in [
+        "cost_admission_calls",
+        "cost_intent_calls",
+        "cost_hints_calls",
+        "cost_fullscreen_meta_calls",
+        "cost_apply_calls",
+    ] {
+        assert_eq!(row[key].as_u64(), Some(1), "count {key}: {row}");
+    }
+    for key in [
         "cost_remainder_us",
         "cost_maintenance_remainder_us",
         "cost_world_remainder_us",
         "cost_apply_us",
         "cost_hide_batch_us",
         "cost_underlay_us",
+        "cost_underlay_passes",
+        "border_refresh_calls",
         "cost_observe_window_apply_calls",
         "cost_observe_window_arrival_calls",
         "cost_intent_proof_calls",
@@ -294,9 +375,96 @@ fn owner_work_turn_carries_reconciled_cost_fields() {
         "cost_hide_process_calls",
         "cost_hide_above_calls",
         "cost_baseline_write_calls",
+        "cost_dispatch_calls",
+        "cost_core_calls",
+        "cost_snapshot_spans",
+        "cost_receipt_calls",
+        "cost_diag_calls",
+        "cost_ack_calls",
+        "cost_proc_open_calls",
+        "cost_proc_open_apply_calls",
+        "cost_proc_meta_calls",
+        "cost_proc_meta_apply_calls",
+        "cost_above_load_calls",
+        "cost_ledger_read_calls",
+        "cost_ledger_read_apply_calls",
+        "cost_setpos_frame_calls",
+        "cost_setpos_vis_calls",
+        "cost_setpos_vis_apply_calls",
+        "cost_vis_show_calls",
+        "cost_vis_show_apply_calls",
+        "cost_focus_calls",
+        "cost_observe_window_unattributed_calls",
+        "cost_observe_window_arrival_calls",
+        "cost_observe_site_presentation_calls",
+        "cost_observe_site_apply_prim_calls",
+        "cost_observe_site_apply_prim_hidden_calls",
+        "cost_observe_site_readback_calls",
+        "cost_observe_site_probe_calls",
+        "cost_observe_site_drag_preview_calls",
+        "cost_observe_site_border_refresh_calls",
+        "cost_observe_site_group_underlay_calls",
     ] {
         assert!(row[key].as_u64().is_some(), "missing {key}: {row}");
     }
+    assert_eq!(row["cost_dispatch_calls"], 1, "{row}");
+    assert_eq!(row["cost_core_calls"], 1, "{row}");
+    assert_eq!(row["cost_snapshot_spans"], 1, "{row}");
+    assert_eq!(row["cost_receipt_calls"], 1, "{row}");
+    assert_eq!(row["cost_diag_calls"], 1, "{row}");
+    assert_eq!(row["cost_ack_calls"], 1, "{row}");
+    assert_eq!(row["cost_proc_open_apply_calls"], 1, "{row}");
+    assert_eq!(row["cost_proc_meta_apply_calls"], 1, "{row}");
+    assert_eq!(row["cost_ledger_read_apply_calls"], 1, "{row}");
+    assert_eq!(row["cost_setpos_vis_apply_calls"], 1, "{row}");
+    assert_eq!(row["cost_vis_show_apply_calls"], 1, "{row}");
+    assert_eq!(row["cost_setpos_frame_calls"], 1, "{row}");
+    assert_eq!(row["cost_focus_calls"], 1, "{row}");
+    assert_eq!(row["cost_above_load_calls"], 1, "{row}");
+    assert_eq!(row["cost_underlay_passes"], 1, "{row}");
+    assert_eq!(row["border_refresh_calls"], 1, "{row}");
+    // Legacy arrival-context counts both Other-context calls (2);
+    // the named arrival site counts only the arrival call (1). They
+    // must differ: a shared key would collide and overwrite.
+    assert_eq!(row["cost_observe_window_arrival_calls"], 2, "{row}");
+    assert_eq!(row["cost_observe_site_arrival_calls"], 1, "{row}");
+    assert_eq!(row["cost_observe_site_presentation_calls"], 1, "{row}");
+    assert_ne!(
+        row["cost_observe_window_arrival_calls"], row["cost_observe_site_arrival_calls"],
+        "legacy arrival-context and named arrival-site keys collide: {row}"
+    );
+    // Exact partition: inner total = site sum + unattributed (0).
+    assert_eq!(
+        row["cost_observe_window_unattributed_calls"], 0,
+        "both observe calls carry a site and reconcile exactly: {row}"
+    );
+    assert_eq!(
+        row["cost_observe_window_unattributed_us"], 0,
+        "site _us is the inner _us, so no residual: {row}"
+    );
+    // World remainder recomputes from the emitted disjoint children.
+    let world_us = row["cost_world_us"].as_u64().expect("world present");
+    let children: u64 = [
+        "cost_admission_us",
+        "cost_intent_us",
+        "cost_hints_us",
+        "cost_fullscreen_meta_us",
+        "cost_dispatch_us",
+        "cost_core_us",
+        "cost_snapshot_us",
+        "cost_apply_us",
+        "cost_receipt_us",
+        "cost_diag_us",
+        "cost_ack_us",
+    ]
+    .iter()
+    .map(|key| row[*key].as_u64().expect("child present"))
+    .sum();
+    assert_eq!(
+        row["cost_world_remainder_us"].as_u64(),
+        Some(world_us.saturating_sub(children)),
+        "{row}"
+    );
     let lower = row.to_string().to_lowercase();
     for banned in ["hwnd", "exe_path", "title", "token"] {
         assert!(

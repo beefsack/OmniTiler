@@ -193,7 +193,14 @@ impl TileLoop {
                 continue;
             }
             let hwnd = raw as HWND;
-            let window = match observe_window(hwnd, me, fulls, &mut self.tokens) {
+            let observed = observe_window(
+                hwnd,
+                me,
+                fulls,
+                &mut self.tokens,
+                super::trace::ObserveSite::Arrival,
+            );
+            let window = match observed {
                 Ok(window) => window,
                 Err(Known(known, reason)) => {
                     // Identity known: retain it and skip with the accurate

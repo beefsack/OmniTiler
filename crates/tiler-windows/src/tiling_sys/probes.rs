@@ -39,7 +39,8 @@ pub(super) fn revalidate_target(
     if !is_medium_rid(rid) {
         return Err("integrity-changed");
     }
-    let fresh = observe_window(hwnd, me, fulls, tokens).map_err(|_| "ineligible")?;
+    let fresh = observe_window(hwnd, me, fulls, tokens, super::trace::ObserveSite::Probe)
+        .map_err(|_| "ineligible")?;
     if !scope_allows(scope, &fresh.identity.exe_path) {
         return Err("scope-excluded");
     }
