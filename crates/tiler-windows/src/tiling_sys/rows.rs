@@ -921,6 +921,12 @@ pub(super) fn refresh_world_hints(
         }
         let (entry_proven_hints, inflight_busy, generation, offered_matches, retry_due) = {
             let entry = state.hint_entries.get(key).expect("entry ensured above");
+            // Armed only post-terminal (`apply_hint_results` retires
+            // the own ticket first), never while a submission is live.
+            debug_assert!(
+                entry.retry_at.is_none() || entry.inflight.is_none(),
+                "retry_at armed only after inflight=None"
+            );
             // A due retry retires unproven-offered state exactly once so
             // the unchanged sample re-offers below; before the deadline
             // the terminal sample stays offered (zero re-queries). An
