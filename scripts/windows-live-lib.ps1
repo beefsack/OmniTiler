@@ -410,35 +410,89 @@ function Save-LiveSettingsPreimage([string]$SettingsPath, [string]$OrigPath,
   return @{ path = $OrigPath; sha = $obH; spi_path = $SpiPath }
 }
 
-function Close-LiveHelperExact([string]$HelperExe, [uint64]$Hwnd, [int]$ProcId,
-    [string]$Creation, [string]$Htag, [string]$StepsFile, [string]$Tag) {
-  # Exact-tag close with inspect re-verify before and liveness poll after.
-  # Returns "exited", "still-alive-after-5s", or "absent-unexpected" (an
-  # already-absent helper is an anomaly, never success).
-  try { $null = Assert-LiveOsCreation $ProcId $Creation $HelperExe "$Tag-oscross" }
-  catch {
-    if ("$($_.FullyQualifiedErrorId)" -like "NoProcessFound*") {
+function Close-LiveHelpersExact([string]$HelperExe, [array]$Helpers,
+    [string]$StepsFile) {
+  # Verify identity and send each tagged close before starting the one
+  # shared 5s wait. The wait accounts for liveness, not identity.
+  # Only absence at the OS lookup is "absent-unexpected"; later errors
+  # and audit-log failures are recorded per helper without stopping the batch.
+  $records = [System.Collections.ArrayList]@()
+  $pending = [System.Collections.ArrayList]@()
+  foreach ($hh in $Helpers) {
+    $rec = $null
+    $proc = $null
+    try {
+      $hwnd = [uint64]$hh.hwnd
+      $pidNum = [int]$hh.pid
+      $rec = @{ index = $hh.index; hwnd = $hwnd; pid = $pidNum;
+        tag = "cleanup-$($hh.index)" }
+      $null = $records.Add($rec)
+      try {
+        $proc = Assert-LiveOsCreation $pidNum "$($hh.creation)" $HelperExe "$($rec.tag)-oscross"
+      } catch {
+        if ("$($_.FullyQualifiedErrorId)" -like "NoProcessFound*") {
+          $rec.result = "absent-unexpected"
+          if ($StepsFile -ne "") {
+            try {
+              Write-LiveStep $StepsFile "helper-close-out" @{
+                tag = $rec.tag; hwnd = $hwnd; out = "absent-unexpected"
+              }
+            } catch {
+              $rec.logError = "$($_.Exception.Message)"
+            }
+          }
+          continue
+        }
+        throw
+      }
+      $snap = Get-LiveHelperInspect $HelperExe $hwnd
+      Assert-LiveHelperIdentity $snap $hwnd $pidNum "$($hh.creation)" "$($hh.tag)" $HelperExe "$($rec.tag)-preclose"
+      $out = Invoke-LiveNative $HelperExe @("close", "$hwnd", "--tag", "$($hh.tag)")
       if ($StepsFile -ne "") {
-        Write-LiveStep $StepsFile "helper-close-out" @{
-          tag = $Tag; hwnd = $Hwnd; out = "absent-unexpected"
+        try {
+          Write-LiveStep $StepsFile "helper-close-out" @{
+            tag = $rec.tag; hwnd = $hwnd; out = "$out"
+          }
+        } catch {
+          $rec.logError = "$($_.Exception.Message)"
         }
       }
-      return "absent-unexpected"
+      $null = $pending.Add(@{ rec = $rec; proc = $proc })
+    } catch {
+      if ($null -ne $rec) { $rec.error = "$($_.Exception.Message)" }
+      else {
+        $null = $records.Add(@{ index = $hh.index; error = "$($_.Exception.Message)" })
+      }
     }
-    throw
   }
-  $snap = Get-LiveHelperInspect $HelperExe $Hwnd
-  Assert-LiveHelperIdentity $snap $Hwnd $ProcId $Creation $Htag $HelperExe "$Tag-preclose"
-  $out = Invoke-LiveNative $HelperExe @("close", "$Hwnd", "--tag", "$Htag")
-  if ($StepsFile -ne "") {
-    Write-LiveStep $StepsFile "helper-close-out" @{ tag = $Tag; hwnd = $Hwnd; out = "$out" }
+  if ($pending.Count -gt 0) {
+    $procs = @($pending | ForEach-Object { $_.proc })
+    $waitFailed = $null
+    $isTimeout = $false
+    try {
+      Wait-Process -InputObject $procs -Timeout 5 -ErrorAction Stop
+    } catch {
+      $waitFailed = "$($_.Exception.Message)"
+      $isTimeout = ($_.FullyQualifiedErrorId -like "ProcessNotTerminated*" -and
+        $_.Exception -is [System.TimeoutException])
+      if (-not $isTimeout) {
+        foreach ($p in $pending) {
+          $p.rec.error = "wait-failed: $waitFailed"
+        }
+      }
+    }
+    if ($null -eq $waitFailed -or $isTimeout) {
+      foreach ($p in $pending) {
+        try {
+          if ($p.proc.HasExited) { $p.rec.result = "exited" }
+          else { $p.rec.result = "still-alive-after-5s" }
+        } catch {
+          $p.rec.error = "wait-check-failed: $($_.Exception.Message)"
+        }
+      }
+    }
   }
-  $dl = (Get-Date).AddSeconds(5)
-  while ((Get-Date) -lt $dl) {
-    try { $null = Get-Process -Id $ProcId -ErrorAction Stop; Start-Sleep -Milliseconds 250 }
-    catch { return "exited" }
-  }
-  return "still-alive-after-5s"
+  Write-Output -NoEnumerate $records
 }
 
 function Restore-LiveLegSafety([string]$StepsFile, [array]$Helpers,
@@ -449,8 +503,9 @@ function Restore-LiveLegSafety([string]$StepsFile, [array]$Helpers,
   # itself (Step-Leg never throws; logging failures accumulate as
   # step-log anomalies). Anomalies accumulate and the run parks once at the
   # end. Phases: settings-bytes restore from the preimage, exact
-  # owned-helper closes (best effort each), owner stop AND restore AND ready
-  # readback, then the shared `mise exec -- just stop` probe, and only then
+  # owned-helper closes (one batched close, best effort per helper), owner
+  # stop AND restore AND ready readback, then the shared
+  # `mise exec -- just stop` probe, and only then
   # the post-leg settings-byte plus SPI verify against the original, so a
   # final stop cannot invalidate an already-verified state. RepoRoot is
   # required so the just-stop probe cannot be silently skipped. Uncertain
@@ -475,21 +530,27 @@ function Restore-LiveLegSafety([string]$StepsFile, [array]$Helpers,
     $null = $anomalies.Add(@{ phase = "settings-restore"; error = "$($_.Exception.Message)" })
     Step-Leg "settings-restore-anomaly" @{ error = "$($_.Exception.Message)" }
   }
-  foreach ($hh in $Helpers) {
-    try {
-      $r = Close-LiveHelperExact $HelperExe ([uint64]$hh.hwnd) ([int]$hh.pid) `
-        $hh.creation $hh.tag $StepsFile ("cleanup-$($hh.index)")
-      if ($r -ne "exited") {
-        $null = $anomalies.Add(@{ phase = "helper-close"; tag = "cleanup-$($hh.index)";
-          hwnd = $hh.hwnd; result = $r })
+  try {
+    $closed = Close-LiveHelpersExact $HelperExe $Helpers $StepsFile
+    foreach ($cr in $closed) {
+      if ($null -ne $cr.logError) {
+        $null = $anomalies.Add(@{ phase = "helper-close-log"; tag = $cr.tag;
+          hwnd = $cr.hwnd; error = "$($cr.logError)" })
       }
-    } catch {
-      $null = $anomalies.Add(@{ phase = "helper-close"; tag = "cleanup-$($hh.index)";
-        hwnd = $hh.hwnd; error = "$($_.Exception.Message)" })
-      Step-Leg "helper-close-anomaly" @{
-        index = $hh.index; hwnd = $hh.hwnd; error = "$($_.Exception.Message)"
+      if ($null -ne $cr.error) {
+        $null = $anomalies.Add(@{ phase = "helper-close"; tag = $cr.tag;
+          hwnd = $cr.hwnd; error = "$($cr.error)" })
+        Step-Leg "helper-close-anomaly" @{
+          index = $cr.index; hwnd = $cr.hwnd; error = "$($cr.error)"
+        }
+      } elseif ("$($cr.result)" -ne "exited") {
+        $null = $anomalies.Add(@{ phase = "helper-close"; tag = $cr.tag;
+          hwnd = $cr.hwnd; result = $cr.result })
       }
     }
+  } catch {
+    $null = $anomalies.Add(@{ phase = "helper-close"; error = "$($_.Exception.Message)" })
+    Step-Leg "helper-close-anomaly" @{ error = "$($_.Exception.Message)" }
   }
   if ($OwnerLaunched) {
     try {

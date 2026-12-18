@@ -40,7 +40,7 @@ foreach ($fn in @(
     "Assert-LiveHelperIdentity", "Assert-LiveOsCreation", "Invoke-LiveJustStop",
     "Test-LiveClientExposure", "Confirm-LiveForeground", "Read-LiveOwnerLog",
     "Wait-LiveObservedAdmission", "Assert-LiveTokenMap",
-    "Save-LiveSettingsPreimage", "Close-LiveHelperExact",
+    "Save-LiveSettingsPreimage", "Close-LiveHelpersExact",
     "Restore-LiveLegSafety", "Invoke-LiveFinalCleanup",
     "Assert-LiveSpiFields"
   )) {

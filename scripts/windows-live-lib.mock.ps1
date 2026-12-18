@@ -25,9 +25,24 @@ function Mock-Throws([string]$Name, [scriptblock]$Sb, [string]$Want) {
 }
 
 # ---- live-API shadows (no user32, no processes, no external tools) ----
-function Start-Sleep { param([int]$Seconds = 0, [int]$Milliseconds = 0) }
+# Fake clock: Start-Sleep advances MockNow, so polling-loop deadlines are
+# deterministic and the batched wait can prove it opened one shared 5s
+# window instead of one window per PID.
+$script:MockNow = (Get-Date)
+$script:MockSleepCalls = 0
+function Get-Date {
+  param([string]$Format)
+  if ($Format) { return $script:MockNow.ToString($Format) }
+  return $script:MockNow
+}
+function Start-Sleep {
+  param([int]$Seconds = 0, [int]$Milliseconds = 0)
+  $script:MockSleepCalls++
+  $script:MockNow = $script:MockNow.AddSeconds($Seconds).AddMilliseconds($Milliseconds)
+}
 $script:MockProcs = @{}
 $script:MockGoneIds = @()
+$script:MockProcObjs = @{}
 function Get-Process {
   [CmdletBinding()]
   param([int]$Id)
@@ -37,13 +52,59 @@ function Get-Process {
       "NoProcessFoundForGivenId", "ObjectNotFound", $Id)
     $PSCmdlet.ThrowTerminatingError($er)
   }
-  $e = $script:MockProcs[$Id]
-  return (New-Object PSObject -Property @{ Path = $e.Path; StartTime = $e.StartTime })
+  if (-not $script:MockProcObjs.ContainsKey($Id)) {
+    $e = $script:MockProcs[$Id]
+    $obj = New-Object PSObject -Property @{ Path = $e.Path; StartTime = $e.StartTime }
+    $obj | Add-Member -MemberType ScriptProperty -Name HasExited -Value {
+      $script:MockGoneIds -contains $this.MockPid
+    }
+    $obj | Add-Member -NotePropertyName MockPid -NotePropertyValue $Id
+    $script:MockProcObjs[$Id] = $obj
+  }
+  return $script:MockProcObjs[$Id]
 }
+$script:MockWaitCalls = 0
+$script:MockWaitSeen = @()
+$script:MockWaitTimeouts = @()
+$script:MockWaitMode = ""
+function Wait-Process {
+  [CmdletBinding()]
+  param([int]$Timeout = 0, [switch]$PassThru, [Parameter(ValueFromPipeline = $true)]$InputObject)
+  process {
+    if ($null -eq $InputObject) { return }
+    $objs = @($InputObject)
+    $script:MockWaitCalls++
+    $script:MockWaitTimeouts += @($Timeout)
+    $script:MockWaitSeen = @($script:MockWaitSeen) + @(0..($objs.Count - 1) | ForEach-Object { $objs[$_] })
+    if ($script:MockWaitMode -eq "throw-unknown") {
+      $er = New-Object Management.Automation.ErrorRecord(
+        (New-Object InvalidOperationException("mock wait exploded")),
+        "MockWaitFailed", "InvalidOperation", $null)
+      $PSCmdlet.ThrowTerminatingError($er)
+    }
+    $stillLive = @($objs | Where-Object { -not $_.HasExited })
+    if ($stillLive.Count -gt 0) {
+      $o = $stillLive[0]
+      $er = New-Object Management.Automation.ErrorRecord(
+        (New-Object TimeoutException(
+          "This command stopped operation because process `"$($o.MockPid)`" is not stopped in the specified time-out.")),
+        "ProcessNotTerminated", "CloseError", $o)
+      $PSCmdlet.ThrowTerminatingError($er)
+    }
+    if ($PassThru) { return $objs }
+  }
+}
+$script:MockStepsThrowFor = @()
+$script:MockStepsInner = $null
 $script:MockNative = @{}
 $script:MockCalls = @()
+$script:MockCloseCalls = 0
 function Invoke-LiveNative([string]$Exe, [string[]]$CliArgs) {
   $key = "$($CliArgs[0])"
+  if ($key -eq "close") {
+    $script:MockCloseCalls++
+    $key = "close:$($CliArgs[1])"
+  }
   $script:MockCalls += @("native:$key")
   if (-not $script:MockNative.ContainsKey($key)) { throw "mock: no native response for $key" }
   $r = $script:MockNative[$key]
@@ -55,7 +116,16 @@ function Invoke-LiveNative([string]$Exe, [string[]]$CliArgs) {
   return $r
 }
 $script:MockSnaps = @{}
-function Get-LiveHelperInspect([string]$HelperExe, [uint64]$Hwnd) {
+$script:MockInspectAbsent = @()
+function Get-LiveHelperInspect {
+  [CmdletBinding()]
+  param([string]$HelperExe, [uint64]$Hwnd)
+  if ($script:MockInspectAbsent -contains "$Hwnd") {
+    $er = New-Object Management.Automation.ErrorRecord(
+      (New-Object Exception("No process associated with hwnd $Hwnd")),
+      "NoProcessFoundForHwnd", "ObjectNotFound", $Hwnd)
+    $PSCmdlet.ThrowTerminatingError($er)
+  }
   if (-not $script:MockSnaps.ContainsKey("$Hwnd")) { throw "mock: no snap for $Hwnd" }
   return $script:MockSnaps["$Hwnd"]
 }
@@ -121,31 +191,160 @@ Mock-Throws "os-creation-refuses-stale" {
   Assert-LiveOsCreation 4242 "deadbeefdeadbeef" $MockExe "os-stale"
 } "OS creation changed"
 
-# ---- 3. exact close paths ----
+# ---- 3. exact close paths (one-helper batches through the batch API) ----
 $script:MockSnaps["111"] = $snap
-$script:MockNative["close"] = @{ Out = '{"closed": true}';
+$script:MockNative["close:111"] = @{ Out = '{"closed": true}';
   Then = { $script:MockGoneIds += @(4242) } }
+$oneBatch = @(@{ index = 1; hwnd = [uint64]111; pid = 4242; creation = $MockCreation; tag = "tagA" })
 try {
-  $r = Close-LiveHelperExact $MockExe 111 4242 $MockCreation "tagA" "" "close-exit"
-  if ($r -eq "exited") { Mock-Ok "close-exited" } else { Mock-Bad "close-exited" "got $r" }
+  $r = Close-LiveHelpersExact $MockExe $oneBatch ""
+  if (@($r).Count -eq 1 -and @($r)[0].result -eq "exited") { Mock-Ok "close-exited" }
+  else { Mock-Bad "close-exited" "got $(@($r)[0].result)" }
 } catch { Mock-Bad "close-exited" "$($_.Exception.Message)" }
 $script:MockGoneIds = @()
-$script:MockNative["close"] = '{"closed": true}'
+$script:MockNative["close:111"] = '{"closed": true}'
 try {
-  $r = Close-LiveHelperExact $MockExe 111 4242 $MockCreation "tagA" "" "close-stuck"
-  if ($r -eq "still-alive-after-5s") { Mock-Ok "close-still-alive" }
-  else { Mock-Bad "close-still-alive" "got $r" }
+  $r = Close-LiveHelpersExact $MockExe $oneBatch ""
+  if (@($r)[0].result -eq "still-alive-after-5s") { Mock-Ok "close-still-alive" }
+  else { Mock-Bad "close-still-alive" "got $(@($r)[0].result)" }
 } catch { Mock-Bad "close-still-alive" "$($_.Exception.Message)" }
 $script:MockGoneIds = @(4242)
 try {
-  $r = Close-LiveHelperExact $MockExe 111 4242 $MockCreation "tagA" "" "close-absent"
-  if ($r -eq "absent-unexpected") { Mock-Ok "close-absent-anomaly" }
-  else { Mock-Bad "close-absent-anomaly" "got $r" }
+  $r = Close-LiveHelpersExact $MockExe $oneBatch ""
+  if (@($r)[0].result -eq "absent-unexpected") { Mock-Ok "close-absent-anomaly" }
+  else { Mock-Bad "close-absent-anomaly" "got $(@($r)[0].result)" }
 } catch { Mock-Bad "close-absent-anomaly" "$($_.Exception.Message)" }
 $script:MockGoneIds = @()
-Mock-Throws "close-refuses-foreign-pid" {
-  Close-LiveHelperExact $MockExe 111 4243 $MockCreation "tagA" "" "close-foreign"
-} "not the helper"
+try {
+  $r = Close-LiveHelpersExact $MockExe @(@{ index = 1; hwnd = [uint64]111; pid = 4243; creation = $MockCreation; tag = "tagA" }) ""
+  if ($null -ne @($r)[0].error -and @($r)[0].error -match "not the helper") { Mock-Ok "batch-refuses-foreign-pid-recorded" }
+  else { Mock-Bad "batch-refuses-foreign-pid-recorded" "got $(@($r)[0].error)" }
+} catch { Mock-Bad "batch-refuses-foreign-pid-recorded" "$($_.Exception.Message)" }
+
+# ---- 3b. batched close: mixed outcomes behind one shared Wait-Process ----
+# 111 exits after close, 222 and 444 stay alive past the shared 5s window,
+# 333 is absent at the OS lookup (never closed, never waited on). One
+# Wait-Process invocation must see the exact captured Process objects.
+$script:MockSnaps["222"] = (Mock-Snap 222 4244 $MockCreation "tagB" $MockExe $false)
+$script:MockSnaps["333"] = (Mock-Snap 333 4245 $MockCreation "tagC" $MockExe $false)
+$script:MockSnaps["444"] = (Mock-Snap 444 4246 $MockCreation "tagD" $MockExe $false)
+$script:MockProcs[4244] = @{ Path = $MockExe; StartTime = $MockDt }
+$script:MockProcs[4246] = @{ Path = $MockExe; StartTime = $MockDt }
+# Prior cases left 4242 gone; the batch needs it alive at pre-verify and
+# exiting only after its close, so reset then remove in Then.
+$goneBefore = @($script:MockGoneIds)
+$script:MockGoneIds = @()
+$script:MockNative["close:111"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4242) } }
+$script:MockNative["close:222"] = '{"closed": true}'
+$script:MockNative["close:444"] = '{"closed": true}'
+$script:MockCloseCalls = 0
+$script:MockWaitCalls = 0
+$script:MockWaitSeen = @()
+$script:MockWaitTimeouts = @()
+$batch = @(
+  @{ index = 1; hwnd = [uint64]111; pid = 4242; creation = $MockCreation; tag = "tagA" }
+  @{ index = 2; hwnd = [uint64]222; pid = 4244; creation = $MockCreation; tag = "tagB" }
+  @{ index = 3; hwnd = [uint64]333; pid = 4245; creation = $MockCreation; tag = "tagC" }
+  @{ index = 4; hwnd = [uint64]444; pid = 4246; creation = $MockCreation; tag = "tagD" }
+)
+try {
+  $got = Close-LiveHelpersExact $MockExe $batch ""
+  $flat = @($got)
+  if ($flat.Count -eq 4 -and $flat[0].result -eq "exited" -and
+      $flat[1].result -eq "still-alive-after-5s" -and
+      $flat[2].result -eq "absent-unexpected" -and
+      $flat[3].result -eq "still-alive-after-5s" -and
+      $flat[0].index -eq 1 -and $flat[3].index -eq 4) {
+    Mock-Ok "batch-mixed-outcomes"
+  } else { Mock-Bad "batch-mixed-outcomes" "got $($flat | ConvertTo-Json -Compress)" }
+} catch { Mock-Bad "batch-mixed-outcomes" "$($_.Exception.Message)" }
+if ($script:MockCloseCalls -eq 3) { Mock-Ok "batch-closes-all-present-helpers" }
+else { Mock-Bad "batch-closes-all-present-helpers" "close calls=$($script:MockCloseCalls)" }
+if ($script:MockWaitCalls -eq 1) { Mock-Ok "batch-single-wait-invocation" }
+else { Mock-Bad "batch-single-wait-invocation" "wait calls=$($script:MockWaitCalls)" }
+if ($script:MockWaitTimeouts.Count -eq 1 -and $script:MockWaitTimeouts[0] -eq 5) {
+  Mock-Ok "batch-wait-timeout-5"
+} else { Mock-Bad "batch-wait-timeout-5" "timeouts=$($script:MockWaitTimeouts -join ',')" }
+$seenIds = @($script:MockWaitSeen | ForEach-Object { $_.MockPid })
+if ($seenIds -contains 4242 -and $seenIds -contains 4244 -and $seenIds -contains 4246 -and
+    -not ($seenIds -contains 4245) -and $seenIds.Count -eq 3) {
+  Mock-Ok "batch-waits-exact-process-objects"
+} else { Mock-Bad "batch-waits-exact-process-objects" "seen=$($seenIds -join ',')" }
+$sameObj = $true
+foreach ($o in $script:MockWaitSeen) {
+  if (-not [object]::ReferenceEquals($o, $script:MockProcObjs[$o.MockPid])) { $sameObj = $false }
+}
+if ($sameObj) { Mock-Ok "batch-wait-same-object-references" }
+else { Mock-Bad "batch-wait-same-object-references" "wait saw a re-obtained process object" }
+$script:MockGoneIds = $goneBefore
+
+# ---- 3c. batch isolation: refusal, inspect NoProcessFound, log failure ----
+# Helper 1 (111): close ok. Helper 2 (555): inspect throws NoProcessFound
+# (injected above) - that is NOT the OS lookup, so it must record error,
+# never absent-unexpected.
+# Helper 3 (666): close ok but its audit log step throws - recorded as
+# logError on that helper only; helper 4 (777) still closes and waits.
+$script:MockSnaps["555"] = (Mock-Snap 555 4247 $MockCreation "tagE" $MockExe $false)
+$script:MockSnaps["666"] = (Mock-Snap 666 4248 $MockCreation "tagF" $MockExe $false)
+$script:MockSnaps["777"] = (Mock-Snap 777 4249 $MockCreation "tagG" $MockExe $false)
+$script:MockProcs[4247] = @{ Path = $MockExe; StartTime = $MockDt }
+$script:MockProcs[4248] = @{ Path = $MockExe; StartTime = $MockDt }
+$script:MockProcs[4249] = @{ Path = $MockExe; StartTime = $MockDt }
+$script:MockInspectAbsent = @("555")
+$script:MockNative["close:555"] = '{"closed": true}'
+$script:MockNative["close:666"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4248) } }
+$script:MockNative["close:777"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4249) } }
+if ($null -eq $script:MockStepsInner) {
+  $script:MockStepsInner = (Get-Command Write-LiveStep).ScriptBlock
+}
+function Write-LiveStep {
+  param([string]$StepsFile, [string]$Name, $Data)
+  if ($script:MockStepsThrowFor -contains $Data.tag) { throw "mock-log-failure-for-$($Data.tag)" }
+  & $script:MockStepsInner $StepsFile $Name $Data
+}
+$script:MockStepsThrowFor = @("cleanup-3")
+$script:MockWaitCalls = 0
+$script:MockWaitSeen = @()
+$goneBefore2 = @($script:MockGoneIds)
+$script:MockGoneIds = @()
+$isoSteps = Join-Path $MockRoot "iso.jsonl"
+$batchIso = @(
+  @{ index = 1; hwnd = [uint64]111; pid = 4242; creation = $MockCreation; tag = "tagA" }
+  @{ index = 2; hwnd = [uint64]555; pid = 4247; creation = $MockCreation; tag = "tagE" }
+  @{ index = 3; hwnd = [uint64]666; pid = 4248; creation = $MockCreation; tag = "tagF" }
+  @{ index = 4; hwnd = [uint64]777; pid = 4249; creation = $MockCreation; tag = "tagG" }
+)
+$script:MockNative["close:111"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4242) } }
+$closeBeforeIso = $script:MockCloseCalls
+try {
+  $iso = Close-LiveHelpersExact $MockExe $batchIso $isoSteps
+  $iso = @($iso)
+  if ($iso.Count -eq 4 -and $iso[0].result -eq "exited" -and
+      $null -ne $iso[1].error -and $iso[1].error -match "No process associated" -and $null -eq $iso[1].result -and
+      $iso[2].result -eq "exited" -and $iso[2].logError -match "mock-log-failure-for-cleanup-3" -and
+      $iso[3].result -eq "exited") {
+    Mock-Ok "batch-isolates-refusal-inspectabsent-and-logfailure"
+  } else { Mock-Bad "batch-isolates-refusal-inspectabsent-and-logfailure" "got $($iso | ConvertTo-Json -Compress)" }
+} catch { Mock-Bad "batch-isolates-refusal-inspectabsent-and-logfailure" "$($_.Exception.Message)" }
+$script:MockInspectAbsent = @()
+$isoCloses = $script:MockCloseCalls - $closeBeforeIso
+if ($isoCloses -eq 3) { Mock-Ok "batch-logfailure-still-closes-later-helpers" }
+else { Mock-Bad "batch-logfailure-still-closes-later-helpers" "closes delta=$isoCloses" }
+$script:MockStepsThrowFor = @()
+$script:MockGoneIds = $goneBefore2
+$script:MockWaitMode = "throw-unknown"
+try {
+  $unk = Close-LiveHelpersExact $MockExe $oneBatch ""
+  $unk = @($unk)
+  if ($null -ne $unk[0].error -and $unk[0].error -match "wait-failed" -and $null -eq $unk[0].result) {
+    Mock-Ok "batch-unknown-wait-failure-is-error-not-success"
+  } else { Mock-Bad "batch-unknown-wait-failure-is-error-not-success" "got $($unk | ConvertTo-Json -Compress)" }
+} catch { Mock-Bad "batch-unknown-wait-failure-is-error-not-success" "$($_.Exception.Message)" }
+$script:MockWaitMode = ""
 
 # ---- 4. preimage roundtrip + mismatch refusals ----
 $liveSettings = Join-Path $MockRoot "settings.json"
@@ -223,7 +422,7 @@ $script:MockSnaps["111"] = (Mock-Snap 111 4242 $MockCreation "tagA" $MockExe $fa
 $script:MockProcs[4242] = @{ Path = $MockExe; StartTime = $MockDt }
 $script:MockGoneIds = @()
 $script:MockNative = @{
-  close   = @{ Out = '{"closed": true}'; Then = { $script:MockGoneIds += @(4242) } }
+  "close:111" = @{ Out = '{"closed": true}'; Then = { $script:MockGoneIds += @(4242) } }
   stop    = @{ Throw = "boom-stop" }
   restore = @{ Out = '{"restored": true}' }
   ready   = @{ Out = '{"ready": false}' }
@@ -249,6 +448,46 @@ $liveBack = Get-LiveBytesSha ([IO.File]::ReadAllBytes($liveSettings))
 if ($liveBack -eq $g.sha) { Mock-Ok "leg-restores-settings-bytes" }
 else { Mock-Bad "leg-restores-settings-bytes" "live differs from orig" }
 
+# Real caller: batched-close per-helper anomalies reach the leg park.
+# Helpers: 111 exits, 4245 absent at OS lookup, 4243 foreign (refusal).
+# The leg must park with ALL THREE helper-close phases, and the absent and
+# foreign helpers must never consume a close or a wait slot.
+$script:MockNative["close:111"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4242) } }
+$script:MockNative["stop"] = @{ Out = '{"owner_exited": true}' }
+$script:MockGoneIds = @(4245)
+$legStepsM = Join-Path $MockRoot "legmixed.jsonl"
+"drift" | Add-Content -LiteralPath $liveSettings -Encoding utf8NoBOM
+$mixedHelpers = @(
+  @{ index = 1; hwnd = [uint64]111; pid = 4242; creation = $MockCreation; tag = "tagA" }
+  @{ index = 2; hwnd = [uint64]333; pid = 4245; creation = $MockCreation; tag = "tagC" }
+  @{ index = 3; hwnd = [uint64]111; pid = 4243; creation = $MockCreation; tag = "tagA" }
+)
+try {
+  Restore-LiveLegSafety $legStepsM $mixedHelpers $MockExe $liveSettings $g $true "owner.exe" $fakeRoot
+  Mock-Bad "leg-batched-helper-anomalies-park" "expected park throw"
+} catch {
+  $msg = "$($_.Exception.Message)"
+  if ($msg -match "leg-cleanup-uncertain" -and $msg -match "helper-close") {
+    Mock-Ok "leg-batched-helper-anomalies-park"
+  } else { Mock-Bad "leg-batched-helper-anomalies-park" "$msg" }
+}
+$legTextM = Get-Content -LiteralPath $legStepsM -Raw
+$closeAnom = ([regex]::Matches($legTextM, "helper-close-anomaly")).Count
+$hasAbsent = ($legTextM -match "absent-unexpected")
+$hasForeign = ($legTextM -match "not the helper")
+if ($closeAnom -ge 1 -and $hasAbsent -and $hasForeign) {
+  Mock-Ok "leg-batched-helper-detail-steps"
+} else {
+  Mock-Bad "leg-batched-helper-detail-steps" "anom=$closeAnom absent=$hasAbsent foreign=$hasForeign"
+}
+$anomsText = $legTextM
+if ($anomsText -match "close-anomalies" -and $anomsText -match "absent-unexpected" -and
+    $anomsText -match "still-alive|not the helper") {
+  Mock-Ok "leg-batched-helper-anomaly-records"
+} else { Mock-Bad "leg-batched-helper-anomaly-records" "aggregate missing per-helper detail" }
+$script:MockGoneIds = @()
+
 # ---- 8. leg cleanup survives settings-restore failure ----
 $badLive = Join-Path $MockRoot "no-such-dir" "settings.json"
 $script:MockNative["stop"] = @{ Out = '{"owner_exited": true}' }
@@ -263,6 +502,37 @@ try {
 $legText2 = Get-Content -LiteralPath $legSteps2 -Raw
 if ($legText2 -match "owner-stop") { Mock-Ok "leg-still-stops-owner" }
 else { Mock-Bad "leg-still-stops-owner" "owner phase skipped after restore failure" }
+
+# ---- 8b. real caller: helper-close log failure still closes later helpers ----
+# Restore-LiveLegSafety with helper 3's audit step throwing: phases must
+# park with helper-close-log, native stop/restore/ready must still run,
+# and all four helpers' closes must have executed regardless.
+$script:MockStepsThrowFor = @("cleanup-3")
+$script:MockNative["stop"] = @{ Out = '{"owner_exited": true}' }
+$script:MockNative["close:555"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4247) } }
+$script:MockNative["close:666"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4248) } }
+$script:MockNative["close:777"] = @{ Out = '{"closed": true}';
+  Then = { $script:MockGoneIds += @(4249) } }
+$script:MockGoneIds = @()
+$legStepsL = Join-Path $MockRoot "leglog.jsonl"
+$closeBeforeLegL = $script:MockCloseCalls
+$legMsg = ""
+try {
+  Restore-LiveLegSafety $legStepsL $batchIso $MockExe $liveSettings $g $true "owner.exe" $fakeRoot
+  Mock-Bad "leglog-parks-on-helper-log-failure" "expected park throw"
+} catch {
+  $legMsg = "$($_.Exception.Message)"
+  if ($legMsg -match "leg-cleanup-uncertain") { Mock-Ok "leglog-parks-on-helper-log-failure" }
+  else { Mock-Bad "leglog-parks-on-helper-log-failure" "$legMsg" }
+}
+$legCloses = $script:MockCloseCalls - $closeBeforeLegL
+if ($legCloses -eq 4) { Mock-Ok "leglog-closes-later-helpers-after-logfailure" }
+else { Mock-Bad "leglog-closes-later-helpers-after-logfailure" "closes delta=$legCloses" }
+if ($legMsg -match "helper-close-log") { Mock-Ok "leglog-records-helper-close-log-phase" }
+else { Mock-Bad "leglog-records-helper-close-log-phase" "park phases: $legMsg" }
+$script:MockStepsThrowFor = @()
 
 # ---- 9. final cleanup: success, aggregate, location balance ----
 $ledgerDir = Join-Path $MockRoot "session"
@@ -339,7 +609,7 @@ $script:MockSnaps["111"] = (Mock-Snap 111 4242 $MockCreation "tagA" $MockExe $fa
 $script:MockProcs[4242] = @{ Path = $MockExe; StartTime = $MockDt }
 $script:MockGoneIds = @()
 $script:MockNative = @{
-  close   = @{ Out = '{"closed": true}'; Then = { $script:MockGoneIds += @(4242) } }
+  "close:111" = @{ Out = '{"closed": true}'; Then = { $script:MockGoneIds += @(4242) } }
   stop    = @{ Out = '{"owner_exited": true}' }
   restore = @{ Out = '{"restored": true}' }
   ready   = @{ Out = '{"ready": false}' }
