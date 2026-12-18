@@ -2048,3 +2048,189 @@ fn receipt_updates_store_only_visibility_proven_arrival() {
     );
     assert_eq!(views.get(&out), Some(&ws2), "proven view stores: {views:?}");
 }
+
+/// Focusless combined-View late reveal over the production actuator: a
+/// `TransferKind::View` reply (no `focus_request`, no frozen arrival) to a
+/// Controlled `ws2` whose entering floating member carries a marked
+/// (unconfirmed) hide claim that still reads visible. The first pass must
+/// hold before the combined switch spends: no reveal batch post, no view
+/// row, and no focus attempt; the per-window lane must not reveal or
+/// retire either (the floating row carries no visibility command and the
+/// frame lane is membership-only, so only the combined switch owns this
+/// reveal). Once the late hide lands and the same reply is redelivered,
+/// the retained combined switch runs exactly once through
+/// `LiveNative::switch_view_inner`, reveals the floating member, retires
+/// the marked claim, and proves the target view - still with no staged
+/// per-window reveal and no focus setter.
+#[test]
+fn combined_view_focusless_float_marked_owns_late_reveal() {
+    let mut env = env_with(120_001);
+    let ws1 = "ws1".to_owned();
+    let ws2 = "ws2".to_owned();
+    let out = env.state.output_token(DEV1);
+    // The floating member `w1` is homed on the entering workspace `ws2` in
+    // every projection the actuator reads: applied receipt, desired core
+    // homing (via `assemble_with_views`' desired-homing mirror), and capture
+    // baseline. Its float intent rides the intent snapshot exactly as the
+    // capture/fresh/baseline lanes read it.
+    let float_key = win_key(120_001, 2901, "proc-901");
+    let frame = rect(0, 0, 800, 600);
+    admit_member(&mut env, &float_key, &ws2, "w1", true);
+    env.state.intent_snapshot.insert(
+        float_key.clone(),
+        crate::tiling_sys::IntentStorage::from_data(Some(
+            tiler_core::intent_data::IntentData::new(Some(true), None),
+        )),
+    );
+    env.state.float_rects.insert("w1".to_owned(), frame);
+    env.state.hint_logged.insert(
+        "w1".to_owned(),
+        tiler_core::size_hints::WindowSizeHints::none(),
+    );
+    // Marked committed claim: well-formed tag (capture association proof
+    // passes) with the outstanding-post mark set. The window still reads
+    // visible through every scripted leaf, so the first pass holds.
+    let mut marked = valid_claim(float_key.hwnd, &identity_of(&float_key));
+    marked.hide_uncertain = true;
+    env.state.hidden_claims.insert(
+        float_key.clone(),
+        super::super::HiddenRecord {
+            claim: marked,
+            iconic: false,
+        },
+    );
+    script_live(&float_key, "w1", frame, plain_facts());
+    S_REVEAL.with(|m| m.borrow_mut().insert(float_key.hwnd, Ok(Revealed::Shown)));
+    // Proven view starts on the source; the reply's desired view is the
+    // entering workspace. No focus request is published anywhere below.
+    env.state.applied_views.insert(out.clone(), ws1.clone());
+    let observed = vec![observed_for(&float_key, "w1", frame, plain_facts())];
+    let (mut diff, fresh) = convert(&env, &observed);
+    assert!(
+        fresh.baseline["w1"].floating,
+        "rig sanity: the capture baseline reads the member floating"
+    );
+    assert!(
+        fresh.baseline["w1"].hidden,
+        "rig sanity: the capture baseline reads the committed hide claim"
+    );
+
+    let mut reply = reply_shell(
+        7,
+        1,
+        &[(out.as_str(), ws1.as_str()), (out.as_str(), ws2.as_str())],
+    );
+    reply.focus_request = None;
+    reply.outputs.push(tiler_core::world_report::OutputDesire {
+        output: OutputId(out.clone()),
+        logical_view: Some(ws2.clone()),
+        tiling_mode: tiler_core::world_report::TilingMode::Tiled,
+        hold: None,
+    });
+    // Floating entering row with no visibility command: the per-window
+    // show lane has nothing to actuate, so the combined switch is the only
+    // possible reveal authority for this member.
+    let mut row = float_row(&out, &ws2, "w1", frame, "op-float-frame");
+    row.visibility = None;
+    row.visibility_authority = Auth::Untouched;
+    reply.windows.push(row);
+    reply
+        .transfers
+        .push(tiler_core::world_report::TransferTargetV4 {
+            operation_id: "op-view-float".to_owned(),
+            kind: TransferKind::View,
+            target_output: OutputId(out.clone()),
+            target_workspace: ws2.clone(),
+            follow: false,
+            held: false,
+            command_seq: None,
+            parent: None,
+            detached_destination: None,
+        });
+
+    let mut prims = moving_prims();
+    prims.focus = |hwnd| {
+        S_FOCUS_CALLS.with(|m| m.borrow_mut().push(hwnd));
+        true
+    };
+    prims.batch_reveal_claims = s_batch_reveal_moving;
+
+    let mut native = assemble_with_views(&mut env, prims, Some((out.clone(), ws2.clone())));
+    let mut members = Vec::new();
+    let mut views = Vec::new();
+    let first = apply_world_reply(
+        &mut diff,
+        &reply,
+        &fresh,
+        &mut native,
+        &mut Vec::new(),
+        &mut members,
+        &mut views,
+        0,
+    );
+    assert!(
+        views.is_empty() && members.is_empty(),
+        "first pass holds before spending: members={members:?} views={views:?}"
+    );
+    assert_eq!(first.view_writes, 0, "no combined switch spends: {first:?}");
+    assert_eq!(first.staged_reveals, 0, "no staged reveal: {first:?}");
+    assert!(first.held > 0, "the combined view holds: {first:?}");
+    assert!(
+        S_FOCUS_CALLS.with(|m| m.borrow().is_empty()),
+        "no focus setter on a focusless view"
+    );
+    assert!(
+        native.hide_uncertain("w1"),
+        "the marked claim is retained with its outstanding mark, not retired early"
+    );
+    assert_eq!(
+        native.read_view(&out),
+        None,
+        "the marked still-visible member proves no shown view"
+    );
+
+    // The late hide lands: the window now reads hidden under the exact
+    // marked claim, so the retained combined switch may spend.
+    S_VISIBLE.with(|m| m.borrow_mut().remove(&float_key.hwnd));
+    let mut members = Vec::new();
+    let mut views = Vec::new();
+    let second = apply_world_reply(
+        &mut diff,
+        &reply,
+        &fresh,
+        &mut native,
+        &mut Vec::new(),
+        &mut members,
+        &mut views,
+        0,
+    );
+    assert_eq!(views.len(), 1, "the retained switch runs once: {views:?}");
+    assert_eq!(views[0].operation_id, "op-view-float");
+    assert_eq!(
+        views[0].post.as_deref(),
+        Some(ws2.as_str()),
+        "the switch proves the target view"
+    );
+    assert_eq!(second.view_writes, 1, "{second:?}");
+    assert_eq!(
+        second.staged_reveals, 0,
+        "the combined switch, never the staged lane, revealed: {second:?}"
+    );
+    assert!(
+        !native.hidden_claims.contains_key(&float_key),
+        "the switch retires the marked claim"
+    );
+    assert!(
+        S_VISIBLE.with(|m| m.borrow().contains(&float_key.hwnd)),
+        "the switch reveals the floating member"
+    );
+    assert!(
+        S_FOCUS_CALLS.with(|m| m.borrow().is_empty()),
+        "a focusless view never calls the focus setter"
+    );
+    assert_eq!(
+        native.read_view(&out).as_deref(),
+        Some(ws2.as_str()),
+        "the revealed view proves shown"
+    );
+}
