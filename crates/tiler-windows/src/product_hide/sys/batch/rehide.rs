@@ -54,7 +54,7 @@ pub(super) fn rehide_claims_batch_with_deadline(
     budget: Duration,
 ) -> Vec<BatchRehideOutcome> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let deadline = Instant::now() + budget;
+    let deadline = DeadlineClock::now() + budget;
     let BatchRehideContext {
         gate,
         waiter,

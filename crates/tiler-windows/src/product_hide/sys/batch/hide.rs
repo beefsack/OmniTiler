@@ -67,7 +67,7 @@ pub(super) fn hide_claims_batch_with_deadline(
     budget: Duration,
 ) -> Vec<BatchHideOutcome> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let deadline = Instant::now() + budget;
+    let deadline = DeadlineClock::now() + budget;
     let BatchHideContext {
         dir,
         gate,

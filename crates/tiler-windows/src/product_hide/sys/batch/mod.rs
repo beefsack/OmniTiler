@@ -13,6 +13,12 @@ pub(crate) use rehide::rehide_claims_batch;
 use rehide::rehide_claims_batch_with_deadline;
 pub(crate) use reveal::reveal_claims_batch;
 
+// Only settlement deadlines and hookless sleeps can be virtual in tests.
+#[cfg(not(test))]
+use std::{thread::sleep as batch_sleep, time::Instant as DeadlineClock};
+#[cfg(test)]
+use tests::{FakeDeadline as DeadlineClock, batch_sleep};
+
 /// Shared absolute deadline (ms) for one batch hide/reveal/rehide
 /// phase, starting before any post: preparation, ledger commits, and
 /// posts all consume the same budget, and settlement never extends
@@ -383,7 +389,7 @@ fn confirm_shared(
         if all_settled(&snapshot, expect_visible) {
             break "batch-observed";
         }
-        let now = Instant::now();
+        let now = DeadlineClock::now();
         if now >= deadline {
             snapshot = visibility_snapshot(hwnds);
             break if all_settled(&snapshot, expect_visible) {
@@ -408,7 +414,7 @@ fn confirm_shared(
             }
             None => {
                 let slice = remaining.min(Duration::from_millis(HOOKLESS_SLICE_MS));
-                std::thread::sleep(slice);
+                batch_sleep(slice);
                 sleeps = sleeps.saturating_add(1);
                 snapshot = visibility_snapshot(hwnds);
             }

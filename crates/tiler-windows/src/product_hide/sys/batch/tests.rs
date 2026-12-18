@@ -120,6 +120,56 @@ fn cleanup(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+thread_local! {
+    static FAKE_DEADLINE: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
+
+/// Freeze the settlement clock for this test and advance it only on waits.
+pub(super) struct FakeDeadline;
+
+impl FakeDeadline {
+    fn new() -> Self {
+        FAKE_DEADLINE.with(|clock| {
+            assert!(clock.get().is_none(), "nested fake deadline clocks");
+            clock.set(Some((Instant::now(), Duration::ZERO)));
+        });
+        Self
+    }
+
+    pub(super) fn now() -> Instant {
+        FAKE_DEADLINE.with(|clock| match clock.get() {
+            Some((base, advanced)) => base + advanced,
+            None => Instant::now(),
+        })
+    }
+
+    fn advance(by: Duration) -> bool {
+        FAKE_DEADLINE.with(|clock| {
+            let Some((base, advanced)) = clock.get() else {
+                return false;
+            };
+            clock.set(Some((base, advanced + by)));
+            true
+        })
+    }
+
+    fn elapsed(&self) -> Duration {
+        FAKE_DEADLINE.with(|clock| clock.get().expect("fake deadline installed").1)
+    }
+}
+
+pub(super) fn batch_sleep(slice: Duration) {
+    if !FakeDeadline::advance(slice) {
+        std::thread::sleep(slice);
+    }
+}
+
+impl Drop for FakeDeadline {
+    fn drop(&mut self) {
+        FAKE_DEADLINE.with(|clock| clock.set(None));
+    }
+}
+
 /// Scripted side-pump waiter: each wait performs one scripted action
 /// (generation bump alone, landing a queued post, killing a window,
 /// or landing plus corrupting the ledger file), mirroring the sink's
@@ -184,7 +234,8 @@ impl BatchVisibilityWaiter for ScriptedWaiter {
                 true
             }
             None => {
-                std::thread::sleep(Duration::from_millis(2));
+                let timeout = Duration::from_millis(u64::from(timeout_ms));
+                assert!(FakeDeadline::advance(timeout));
                 false
             }
         }
@@ -196,8 +247,7 @@ impl BatchVisibilityWaiter for ScriptedWaiter {
 /// sat after the snapshot, so the edge landed exactly in the
 /// snapshot-to-wait gap and was consumed unseen. Waits follow the
 /// trait contract (prompt return when the generation already moved
-/// past `from`); a wait that would block sleeps 2 ms and reports no
-/// wake, keeping the regression fast on the old loop.
+/// past `from`); a blocking timeout advances only the virtual clock.
 struct GapEdgeWaiter {
     hwnd: u64,
     generation: Cell<u64>,
@@ -234,7 +284,8 @@ impl BatchVisibilityWaiter for GapEdgeWaiter {
         if self.generation.get() != from {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        let timeout = Duration::from_millis(u64::from(timeout_ms));
+        assert!(FakeDeadline::advance(timeout));
         false
     }
 }
@@ -302,9 +353,8 @@ fn hide_batch_instant_confirms_posts_before_snapshots_watcher_once() {
     cleanup(&dir);
 }
 
-/// Shared deadline: three never-landing posts all settle Pending
-/// under ONE 150 ms budget (serial per-window bounds would cost
-/// 450 ms), with durable marks retained.
+/// An expired shared deadline settles all three deferred hides as
+/// Pending in one batch poll, with durable marks retained.
 #[test]
 fn hide_batch_shared_deadline_all_pending_marked() {
     let owner = owner();
@@ -318,41 +368,22 @@ fn hide_batch_shared_deadline_all_pending_marked() {
     for c in &claims {
         register(c.hwnd, c.process.pid, true, true, true);
     }
-    // Deterministic waiter (never signals): the recorded wait
-    // timeouts carry the one-shared-deadline evidence below, so the
-    // wall-clock upper bound only guards gross blowout and stays
-    // generously relaxed; the lower bound is deadline-driven (the
-    // loop cannot exit before the deadline while unsettled).
     let waiter = ScriptedWaiter::new(vec![]);
+    let mut sink = super::super::VisibilityPostTrace::default();
     let mut ctx = BatchHideContext::new(&dir);
     ctx.waiter = Some(&waiter);
-    let start = Instant::now();
-    let outcomes = hide_claims_batch_with_deadline(
-        &store,
-        &owner,
-        &hide_reqs(&claims),
-        ctx,
-        Duration::from_millis(150),
-    );
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(140),
-        "the shared deadline ran: {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_millis(2000),
-        "one shared budget, not serial bounds: {elapsed:?}"
-    );
-    let waits = waiter.waits();
-    assert!(!waits.is_empty(), "shared wait consulted the waiter");
-    assert!(
-        waits.iter().all(|ms| *ms <= 150),
-        "every wait bounded by the one shared budget: {waits:?}"
-    );
-    assert!(
-        waits.windows(2).all(|w| w[0] >= w[1]),
-        "remaining only shrinks against one absolute deadline \
-         (serial per-window bounds would reset upward): {waits:?}"
+    ctx.sink = Some(&mut sink);
+    let outcomes =
+        hide_claims_batch_with_deadline(&store, &owner, &hide_reqs(&claims), ctx, Duration::ZERO);
+    assert!(waiter.waits().is_empty(), "an expired budget never blocks");
+    let [shared] = sink.batch_polls.as_slice() else {
+        panic!("expected one settlement poll, got {:?}", sink.batch_polls);
+    };
+    assert_eq!(shared.poll.outcome, "batch-timeout");
+    assert_eq!(
+        (shared.first_ordinal, shared.count, shared.hide),
+        (0, 3, true),
+        "one shared timeout covers every hide post"
     );
     assert_eq!(outcomes.len(), 3);
     for (outcome, input) in outcomes.iter().zip(&claims) {
@@ -369,40 +400,44 @@ fn hide_batch_shared_deadline_all_pending_marked() {
 
 /// Hookless delayed readback: with no waiter, a post landing after
 /// deterministic snapshot reads confirms promptly (25 ms recheck
-/// slices), far inside the phase deadline.
+/// slices), far inside the phase deadline. The fake deadline makes
+/// the prompt bound virtual: three reads land after two slices.
 #[test]
 fn hide_batch_hookless_delayed_readback_confirms_promptly() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10021, 5121, false);
     let dir = open_store("hookless-delayed", &owner, Vec::new());
     let store = reopen(&dir);
     register(10021, 5121, true, true, true);
     fake::schedule_queued_land_after_visibility_reads(10021, 3);
-    let start = Instant::now();
     let outcomes = hide_claims_batch(
         &store,
         &owner,
         &hide_reqs(&[c]),
         BatchHideContext::new(&dir),
     );
-    let elapsed = start.elapsed();
     assert!(
         matches!(outcomes[0], BatchHideOutcome::Confirmed(_)),
         "delayed landing confirms: {:?}",
         outcomes[0]
     );
-    assert!(
-        elapsed < Duration::from_millis(1000),
-        "responsive readback returns promptly: {elapsed:?}"
+    assert_eq!(
+        clock.elapsed(),
+        Duration::from_millis(50),
+        "landing observed after two 25 ms hookless slices, not the deadline"
     );
     cleanup(&dir);
 }
 
 /// Events never prove a post: a waiter generation bump without any
 /// state change re-snapshots, finds the window still visible, and
-/// the window settles Pending at the deadline.
+/// the window settles Pending at the deadline. The fake deadline
+/// expires the budget regardless of preparation time, while the
+/// scripted bump and re-snapshot still run first.
 #[test]
 fn hide_batch_waiter_event_without_state_never_confirms() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10031, 5131, false);
     let dir = open_store("waiter-bump", &owner, Vec::new());
@@ -429,12 +464,18 @@ fn hide_batch_waiter_event_without_state_never_confirms() {
         "waits bounded by the remaining shared budget: {:?}",
         waiter.waits()
     );
+    assert_eq!(
+        clock.elapsed(),
+        Duration::from_millis(150),
+        "the bump re-snapshotted, then the shared budget expired"
+    );
     cleanup(&dir);
 }
 
 /// A waiter-driven landing confirms on the prompted snapshot.
 #[test]
 fn hide_batch_waiter_landing_confirms() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10041, 5141, false);
     let dir = open_store("waiter-land", &owner, Vec::new());
@@ -450,6 +491,11 @@ fn hide_batch_waiter_landing_confirms() {
         outcomes[0]
     );
     assert_eq!(waiter.waits().len(), 1, "one prompted wake sufficed");
+    assert_eq!(
+        clock.elapsed(),
+        Duration::ZERO,
+        "prompt wake blocks nothing"
+    );
     cleanup(&dir);
 }
 
@@ -460,10 +506,11 @@ fn hide_batch_waiter_landing_confirms() {
 /// deadline on an already-settled window. With the generation
 /// captured before the snapshot the landing is observed at once:
 /// confirmed with at most one prompt wake, far inside the deadline.
-/// (On the old loop this takes the full 400 ms and hundreds of
-/// waits; the fake's 2 ms blocking waits keep that failure fast.)
+/// (On the old loop the edge is consumed unseen and the budget
+/// expires; the fake clock expires it in one virtual wait.)
 #[test]
 fn hide_batch_waiter_gap_edge_not_consumed_unseen() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10071, 5171, false);
     let dir = open_store("waiter-gap", &owner, Vec::new());
@@ -472,7 +519,6 @@ fn hide_batch_waiter_gap_edge_not_consumed_unseen() {
     let waiter = GapEdgeWaiter::new(10071);
     let mut ctx = BatchHideContext::new(&dir);
     ctx.waiter = Some(&waiter);
-    let start = Instant::now();
     let outcomes = hide_claims_batch_with_deadline(
         &store,
         &owner,
@@ -480,15 +526,15 @@ fn hide_batch_waiter_gap_edge_not_consumed_unseen() {
         ctx,
         Duration::from_millis(400),
     );
-    let elapsed = start.elapsed();
     assert!(
         matches!(outcomes[0], BatchHideOutcome::Confirmed(_)),
         "gap landing confirms: {:?}",
         outcomes[0]
     );
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "settled window must not wait out the deadline: {elapsed:?}"
+    assert_eq!(
+        clock.elapsed(),
+        Duration::ZERO,
+        "settled window must not wait out the deadline"
     );
     assert!(
         waiter.waits().len() <= 1,
@@ -670,6 +716,7 @@ fn hide_batch_already_pending_and_collision_skip_posts() {
 /// post) retires the accepted row as Absent.
 #[test]
 fn hide_batch_lifetime_end_at_settle_retires_row() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10081, 5181, false);
     let dir = open_store("lifetime-settle", &owner, Vec::new());
@@ -687,6 +734,11 @@ fn hide_batch_lifetime_end_at_settle_retires_row() {
     assert!(
         committed_rows(&store).is_empty(),
         "accepted row retired by the settlement commit"
+    );
+    assert_eq!(
+        clock.elapsed(),
+        Duration::ZERO,
+        "prompt kill wake blocks nothing"
     );
     cleanup(&dir);
 }
@@ -1061,6 +1113,7 @@ fn reveal_batch_marked_visible_at_recheck_holds_without_removing_nonce() {
 /// Uncertain with the row retained in the corrupt file.
 #[test]
 fn reveal_batch_nonce_removed_before_failed_retirement_commit() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10111, 5211, false);
     let dir = open_store("reveal-nonce-order", &owner, vec![c.clone()]);
@@ -1090,26 +1143,35 @@ fn reveal_batch_nonce_removed_before_failed_retirement_commit() {
         Some(None),
         "nonce removal ran before the failing ledger commit"
     );
+    assert_eq!(
+        clock.elapsed(),
+        Duration::ZERO,
+        "prompt wake blocks nothing"
+    );
     cleanup(&dir);
 }
 
 /// Hookless reveal on a delayed landing confirms promptly.
 #[test]
 fn reveal_all_product_hookless_delayed_readback() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let c = claim(10121, 5221, false);
     let dir = open_store("reveal-hookless", &owner, vec![c]);
     let store = reopen(&dir);
     register(10121, 5221, false, true, true);
     fake::schedule_queued_land_after_visibility_reads(10121, 3);
-    let start = Instant::now();
     let (outcomes, genuine) = crate::product_hide::sys::reveal_all_product(&store, &owner);
     assert!(matches!(
         outcomes.as_slice(),
         [crate::product_hide::ProductTeardown::Revealed]
     ));
     assert!(genuine.is_empty(), "no watcher needed for a proven reveal");
-    assert!(start.elapsed() < Duration::from_millis(1000));
+    assert_eq!(
+        clock.elapsed(),
+        Duration::from_millis(50),
+        "landing observed after two 25 ms hookless slices"
+    );
     assert!(committed_rows(&store).is_empty(), "row retired");
     cleanup(&dir);
 }
@@ -1165,9 +1227,11 @@ fn reveal_batch_nonactivating_minimized_semantics_and_trace() {
 
 /// Mixed rehide batch under one shared deadline: instant confirm,
 /// already-marked skip (no post), rejected post unwound (exact row
-/// kept), and a never-landing post stays Pending marked.
+/// kept), and a never-landing post stays Pending marked. The fake
+/// deadline expires the budget regardless of preparation time.
 #[test]
 fn rehide_batch_mixed_outcomes() {
+    let clock = FakeDeadline::new();
     let owner = owner();
     let h1 = claim(10141, 5241, false);
     let h2 = claim(10142, 5242, true);
@@ -1221,5 +1285,10 @@ fn rehide_batch_mixed_outcomes() {
     assert_eq!(raw_mark(&dir, 10143), Some(false), "rejected mark unwound");
     assert_eq!(raw_mark(&dir, 10144), Some(true), "timeout mark retained");
     assert_eq!(committed_rows(&store).len(), 4, "no exact row deleted");
+    assert_eq!(
+        clock.elapsed(),
+        Duration::from_millis(150),
+        "the never-landing post waited out the one shared budget"
+    );
     cleanup(&dir);
 }
