@@ -171,11 +171,11 @@ impl Drop for FakeDeadline {
 }
 
 /// Scripted side-pump waiter: each wait performs one scripted action
-/// (generation bump alone, landing a queued post, killing a window,
-/// or landing plus corrupting the ledger file), mirroring the sink's
-/// bump-then-signal contract offline.
+/// (generation bump after a virtual delay, landing a queued post, killing
+/// a window, or landing plus corrupting the ledger file), mirroring the
+/// sink's bump-then-signal contract offline.
 enum WaitAction {
-    BumpOnly,
+    BumpAfter(Duration),
     Land(u64),
     Kill(u64),
     LandAndCorrupt(u64, PathBuf),
@@ -213,7 +213,8 @@ impl BatchVisibilityWaiter for ScriptedWaiter {
     fn wait_for_generation(&self, _from: u64, timeout_ms: u32) -> bool {
         self.waits.borrow_mut().push(timeout_ms);
         match self.actions.borrow_mut().pop_front() {
-            Some(WaitAction::BumpOnly) => {
+            Some(WaitAction::BumpAfter(delay)) => {
+                assert!(FakeDeadline::advance(delay));
                 self.bump();
                 true
             }
@@ -353,29 +354,24 @@ fn hide_batch_instant_confirms_posts_before_snapshots_watcher_once() {
     cleanup(&dir);
 }
 
-/// An expired shared deadline settles all three deferred hides as
-/// Pending in one batch poll, with durable marks retained.
-#[test]
-fn hide_batch_shared_deadline_all_pending_marked() {
+fn assert_pending_shared_hide(name: &str, budget: Duration, waiter: &ScriptedWaiter) {
     let owner = owner();
     let claims = [
         claim(10011, 5111, false),
         claim(10012, 5112, false),
         claim(10013, 5113, false),
     ];
-    let dir = open_store("shared-deadline", &owner, Vec::new());
+    let dir = open_store(name, &owner, Vec::new());
     let store = reopen(&dir);
     for c in &claims {
         register(c.hwnd, c.process.pid, true, true, true);
     }
-    let waiter = ScriptedWaiter::new(vec![]);
     let mut sink = super::super::VisibilityPostTrace::default();
     let mut ctx = BatchHideContext::new(&dir);
-    ctx.waiter = Some(&waiter);
+    ctx.waiter = Some(waiter);
     ctx.sink = Some(&mut sink);
     let outcomes =
-        hide_claims_batch_with_deadline(&store, &owner, &hide_reqs(&claims), ctx, Duration::ZERO);
-    assert!(waiter.waits().is_empty(), "an expired budget never blocks");
+        hide_claims_batch_with_deadline(&store, &owner, &hide_reqs(&claims), ctx, budget);
     let [shared] = sink.batch_polls.as_slice() else {
         panic!("expected one settlement poll, got {:?}", sink.batch_polls);
     };
@@ -396,6 +392,23 @@ fn hide_batch_shared_deadline_all_pending_marked() {
     }
     assert_eq!(fake::post_modes().len(), 3, "all posts issued");
     cleanup(&dir);
+}
+
+#[test]
+fn hide_batch_expired_budget_all_pending_marked() {
+    let waiter = ScriptedWaiter::new(vec![]);
+    assert_pending_shared_hide("expired-budget", Duration::ZERO, &waiter);
+    assert!(waiter.waits().is_empty(), "an expired budget never blocks");
+}
+
+#[test]
+fn hide_batch_shared_deadline_all_pending_marked() {
+    let clock = FakeDeadline::new();
+    let budget = Duration::from_millis(150);
+    let waiter = ScriptedWaiter::new(vec![WaitAction::BumpAfter(Duration::from_millis(40))]);
+    assert_pending_shared_hide("shared-deadline", budget, &waiter);
+    assert_eq!(waiter.waits(), [150, 110]);
+    assert_eq!(clock.elapsed(), budget);
 }
 
 /// Hookless delayed readback: with no waiter, a post landing after
@@ -443,7 +456,7 @@ fn hide_batch_waiter_event_without_state_never_confirms() {
     let dir = open_store("waiter-bump", &owner, Vec::new());
     let store = reopen(&dir);
     register(10031, 5131, true, true, true);
-    let waiter = ScriptedWaiter::new(vec![WaitAction::BumpOnly]);
+    let waiter = ScriptedWaiter::new(vec![WaitAction::BumpAfter(Duration::ZERO)]);
     let mut ctx = BatchHideContext::new(&dir);
     ctx.waiter = Some(&waiter);
     let outcomes = hide_claims_batch_with_deadline(
@@ -458,12 +471,7 @@ fn hide_batch_waiter_event_without_state_never_confirms() {
         "event alone never confirms: {:?}",
         outcomes[0]
     );
-    assert!(!waiter.waits().is_empty(), "waiter was consulted");
-    assert!(
-        waiter.waits().iter().all(|ms| *ms <= 150),
-        "waits bounded by the remaining shared budget: {:?}",
-        waiter.waits()
-    );
+    assert_eq!(waiter.waits(), [150, 150], "bump followed by timeout");
     assert_eq!(
         clock.elapsed(),
         Duration::from_millis(150),
