@@ -552,11 +552,71 @@ timeout or evidence of a send that never reached the receiver. Settings
 bytes and session readbacks matched their preimages, and no owner, watcher,
 fixture, recovery ledger or control request remained.
 
+#### Batched visibility live results (2026-12-19)
+
+Fixture-only runs of the uncommitted phase-batched implementation on
+`8daac86b`, on one output, with focus follows cursor and cursor warp off
+and no injected input. Three round trips and three reflows per tile count,
+excluding the sentinel from that count. Switch time sums owner work in
+the dispatch and any follow-up departure turn, not wall-clock latency.
+Poll and ledger costs are summed from unique batch trace records.
+
+| Responsive tiles | Hide median / max, ms | Reveal median / max, ms |
+| --- | ---: | ---: |
+| 2 | 42.1 / 44.6 | 42.7 / 46.4 |
+| 5 | 49.6 / 50.1 | 59.7 / 59.9 |
+| 10 | 64.9 / 66.9 | 83.4 / 95.0 |
+
+The 10-tile switch was about 377-402 ms before batching. Shared readback
+now took 8-9 ms on hide and 17-19 ms on reveal, with no sleeps; durable
+ledger writes took 7-8 ms. About 47-68 ms remained unattributed after
+subtracting poll and ledger time. Native visibility, foreground and
+reveal geometry settled without corrective rehide. The 10-tile switch
+still misses the 16-33 ms target.
+
+Responsive reflow actuation took about 16-28 ms across the tile counts.
+At ten tiles it took 23.4 ms median and 27.8 ms max; including the
+preceding owner turn gives 46-51 ms. Each actuation turn had two
+synchronous frame setters and no visibility batch. In a separate paused
+stack-tile reflow, one synchronous setter took 3,020 ms during a 3 s pause;
+that measures geometry, not visibility settlement.
+
+With one of ten tiles paused, the hide phase posted ten hides and waited
+one shared 2,002 ms deadline in one 2,031.7 ms owner turn. Nine peers hid
+and the slow tile stayed visibly marked. On switch-back the nine responsive
+arrivals revealed first. After the queued hide landed, a native hidden
+read preceded the slow tile's sole show; subject focus was dispatched
+before the sentinel hide. Stop and restore left no recovery residue and
+settings matched their preimages.
+
+**Paused or hung switch-back (User 2026-12-19):** Keep the existing
+staged-authority foreground-proof guard. The departing sentinel was
+still visible about 7.8 s after switch-back while the arriving focus
+subject was paused behind `after_shown`. This overlap is a known
+limitation for paused or hung targets, not a change to the guard. The
+pre-batch source has the same guard; no matched baseline live timing was
+taken. Revisit only with physical G3 feel evidence.
+
+**Combined-view late reveal (User 2026-12-19):** Keep the combined lane.
+The [live switch-backs](#timed-out-hide-live-results-2026-12-19) reached
+only the staged lane: shortcut, pager and CLI returns did not produce a
+non-yielding standalone View. The offline
+[`combined_view_focusless_float_marked_owns_late_reveal`](../../crates/tiler-windows/src/tiling_sys/world_native_seam_tests.rs)
+regression exercises a focusless View on a controlled workspace: it holds
+the marked floater while visible, then the combined lane alone reveals
+it after the late hide lands, without dispatching focus. This closes the
+live qualification item without claiming the route was exercised live.
+
+**Remaining budget gap (User 2026-12-19):** Attribute residual owner
+work and apply the remaining cheap fixes under Windows jank and G3 in the
+[backlog](../backlog.md) before remeasuring. D4.2 remains deferred under the
+[existing settlement](#windows-geometry-and-visibility-settlement-user-2026-12-18-option-1).
+
 ## Verification
 
 Offline Windows regressions cover visibility poll attribution and capped rows,
 frame setter timing, owner-turn emission, and fixture pause validation.
 Both Windows feature configurations and the fixture crate passed their tests;
-scoped strict Clippy, formatting and anti-cheat passed. The fixture live leg
-above measures baseline owner stalls; neither it nor the offline checks
-establish physical G3 or heavy-app behaviour.
+scoped strict Clippy, formatting and anti-cheat passed. The fixture live
+legs and offline checks do not establish physical G3 or heavy-app
+behaviour.
