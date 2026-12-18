@@ -456,10 +456,12 @@ or pending control request.
 
 ### Matched staged drag wake recheck (2026-12-19)
 
-Inconclusive as a matched comparison. Two release trace builds from `e977acef`
-used the same fixture and attribution code and retained the armed 100 ms
-deadline. Only the old build restored open-gesture promotion. The scoped
-owner managed only fixtures, with FFC and cursor warp off.
+Passed the timer-present matched comparison. Both release trace builds
+came from `41f3d0bc`, so both had the hidden-close fix needed for the
+shared reset. They used the same fixture and attribution code and retained
+the armed 100 ms deadline. Only the old-promotion build removed the
+gesture-expiry condition from `09b51486`. Both owners managed only
+fixtures, with FFC and cursor warp off.
 
 Initial preflights stopped before input on trace rectangle decoding and a
 Win32 rectangle type binding. A follow-up moved the pair to the empty
@@ -479,41 +481,47 @@ tile swap. The exact cursor point in the earlier refused runs remains
 unverified; the centre result establishes a refusal mechanism, not the
 historical aim point.
 
-The last two-second second-target hold yielded 76 owner wake-attribution
-rows (38/s), including 37 pager-sync rows (19 ACK, 18 timeout), 18 genuine
-gesture timeouts and one pager timeout. It had no effective location
-rows and three shared notify returns, which do not identify Raw Input
-claims. The trace recorded preview posts and paint acknowledgements;
-the native visibility check did not depend on them. This is an ordinary
-diagnosis, not a matched rate comparison.
+The initial `e977acef` runs stopped before comparison: first the native
+clear check mishandled an empty result, then a closed sentinel retained an
+`unreadable` workspace hold. On `41f3d0bc` the shared reset passed. Every
+leg started with the pair alone on a fresh workspace, identical native
+tile frames and no unsettled holds. Both aims gave distinct native
+previews in all four legs. END committed, independent native frames
+confirmed the swap, and post-END inspection found zero visible previews
+without errors. Both outline legs read back show-contents off before and
+after END and held the native mover frame fixed until release.
 
-The original independent clear check mishandled empty inspection results.
-The corrected check counted zero visible preview windows after END, with
-no inspection errors, on both follow-up diagnoses. The product trace also
-reported a proved hide at finish.
+Owner wake-attribution rates from the equal two-second second-target
+holds:
 
-The first inter-leg reset waited for a settled empty apply row even though
-the owner had already observed zero managed windows. The corrected reset
-joined that observation after the fixtures closed and proved the replacement
-sentinel's admission. The old sentinel nevertheless remained in the desired
-world with an `unreadable` hold on its workspace after the replacement was
-observed. The reset timed out before the first matched leg. Resolve the
-retained hold or establish that a fresh scoped owner per leg gives matched
-settled placements, then run the four legs of the
-[matched procedure](https://github.com/beefsack/OmniTiler/blob/e977acef0dafd503291b62170bebefffc22e987d/docs/changes/windows-staged-drag-wakes.md).
-The payloads predate the drag-demand change on `observe-failed` (`ba742b57`).
-No enumeration failure was observed in either follow-up.
+| Build and modality | All rows/s | Pager-sync rows/s | Gesture timeouts/s | Pager timeouts/s | Shared notify/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Old promotion, ordinary | 1137 | 1137 | 0 | 0 | 1.5 |
+| Expiry-only, ordinary | 38 | 18.5 | 9 | 0.5 | 1.5 |
+| Old promotion, outline | 1147.5 | 1147.5 | 0 | 0 | 0 |
+| Expiry-only, outline | 38 | 18.5 | 9 | 0.5 | 1.5 |
+
+All old-promotion rows had staged wait source. Each expiry-only hold had
+37 staged, 37 gesture and 2 pager wait rows; the 37 staged pager-sync
+rows comprised 19 ACK and 18 timeout returns. The change cut owner wake
+rows by about 97% in both modalities without losing native preview or
+commit. None of the holds recorded effective location rows. Shared notify
+returns do not establish Raw Input claims. Preview posts, joined ACK rows
+and paint rows were counted separately; a shared tick correlation is not
+a unique paint join. The old outline leg showed native previews and paint
+rows despite no joined ACKs.
+
+**Hidden workspace close (2026-12-19):** With `cb5f7036` and `41f3d0bc`,
+the shared reset observed zero managed windows after close. The next
+accepted world omitted the closed sentinel and its hold before a new
+sentinel was admitted and settled. This verifies closed-sentinel
+retirement, not HWND recycling.
 
 Cleanup verified no owner, fixture windows, held button, ledger or pending
 control request; settings bytes, Mouse Snap, show-contents and taskbar state
-matched their preimages. No matched leg ran. Timer removal and physical
-clamp coverage remain unqualified.
-
-**Hidden workspace close (2026-12-19):** An offline regression covers the
-old sentinel's failure mode. A hidden window whose lifetime is proved ended
-now releases its recovery claim and workspace slot without showing the
-window. An unreadable lifetime still holds the workspace. This does not
-qualify the matched drag wake recheck.
+matched their preimages. Both builds included `ba742b57`, but no enumeration
+failure occurred during these legs. The timer stayed enabled: timer-free
+gesture qualification and physical clamp coverage remain open.
 
 ### Fixture settlement stalls (2026-12-18)
 
