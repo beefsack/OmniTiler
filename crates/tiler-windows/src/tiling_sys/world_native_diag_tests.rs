@@ -267,6 +267,114 @@ fn script_above_release(
 }
 
 #[test]
+fn hide_lanes_read_above_preimage_only_for_topmost() {
+    use crate::tiling_sys::{above_preimage, trace};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+
+    thread_local! {
+        static STYLES: RefCell<VecDeque<Option<bool>>> = const { RefCell::new(VecDeque::new()) };
+        static ADMITTED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    struct RemoveDir(Option<std::path::PathBuf>);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    let key = win_key(110_441, 2441, "proc-441");
+    let expected = identity_of(&key);
+    let claim = script_claim(key.hwnd, &expected);
+    for batch in [false, true] {
+        for (initial, post, tag, bypass, hides) in [
+            (Some(false), Some(false), "member-tag-1", Some(false), true),
+            (None, None, "member-tag-1", None, false),
+            (Some(true), Some(true), "member-tag-1", Some(true), true),
+            (Some(true), Some(true), "obsolete-tag", Some(false), false),
+            (Some(false), None, "member-tag-1", Some(false), !batch),
+        ] {
+            let mut remove = RemoveDir(None);
+            let mut env = env_with(key.hwnd);
+            remove.0 = Some(env.dir.clone());
+            admit_member(&mut env, &key, "ws1", "w1", false);
+            script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+            let row = above_preimage::AbovePreimage::new(
+                key.hwnd,
+                key.pid,
+                &key.creation,
+                tag,
+                false,
+                &env.me.process_creation,
+            )
+            .expect("valid preimage");
+            above_preimage::persist(&env.dir, &row).expect("persist preimage");
+            crate::product_hide::sys::fake::register(
+                key.hwnd,
+                crate::product_hide::sys::fake::FakeWindow {
+                    pid: key.pid,
+                    process: expected.clone(),
+                    nonce: Some(claim.tag.clone()),
+                    member_tag: None,
+                    visible: true,
+                    iconic: false,
+                    maximized: false,
+                    alive: true,
+                    post_ok: true,
+                    defer: false,
+                },
+            );
+            S_ADMIT.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+            S_HIDE.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+            STYLES.with(|s| *s.borrow_mut() = VecDeque::from([initial, post]));
+            ADMITTED.set(None);
+
+            let mut prims = scripted();
+            prims.read_topmost = |_| STYLES.with(|s| s.borrow_mut().pop_front().unwrap());
+            prims.admit = |hwnd, me, expected, tag, allowed| {
+                ADMITTED.set(Some(allowed));
+                // Model the final classifier's refusal of a band without proof.
+                let topmost = STYLES.with(|s| s.borrow().front() == Some(&Some(true)));
+                if topmost && !allowed {
+                    return Err(AdmitOutcome::Refused);
+                }
+                (scripted().admit)(hwnd, me, expected, tag, allowed)
+            };
+            prims.batch_hide_claims = s_batch_hide_gated_moving;
+            let mut native = assemble(&mut env, prims);
+            trace::cost_begin();
+            let hidden = if batch {
+                native.hide_windows_batch(&[HideBatchItem {
+                    token: "w1".to_owned(),
+                    release_foreground: false,
+                    fallback: false,
+                }]) == [Ok(true)]
+            } else {
+                native.commit_hide(&key, &expected, false).is_ok()
+            };
+            let reads = trace::cost_take().above_load_calls;
+            crate::product_hide::sys::fake::unregister_all();
+
+            assert_eq!(
+                hidden, hides,
+                "batch={batch}, initial={initial:?}, post={post:?}, tag={tag}"
+            );
+            assert_eq!(ADMITTED.get(), bypass);
+            assert_eq!(
+                STYLES.with(|s| s.borrow().is_empty()),
+                batch && initial.is_some() && (bypass == Some(true) || post != Some(true)),
+                "the admitted batch must exercise the pre-post gate"
+            );
+            let expected_reads =
+                u64::from(initial == Some(true)) + u64::from(batch && hides && post == Some(true));
+            assert_eq!(reads, expected_reads);
+        }
+    }
+}
+
+#[test]
 fn write_state_refuses_out_of_scope_above_release() {
     let mut env = env_with(110_401);
     let ws = "ws1".to_owned();

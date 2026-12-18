@@ -72,20 +72,6 @@ impl<'a> LiveNative<'a> {
         self.read_intent_for(key).unwrap_or_default()
     }
 
-    /// Prior topmost band owned by this exact window lifetime, read from the
-    /// durable `above` preimage (written only when the project raises the
-    /// band and cleared only after a proven restore). Absent means the
-    /// project never raised it, so no hide bypass.
-    fn above_prior_topmost(&self, key: &WindowKey) -> Option<bool> {
-        let tag = self.stored_tag(key)?;
-        let loaded = {
-            let _cost_span =
-                super::super::trace::cost_span(super::super::trace::CostBucket::AboveLoad);
-            super::super::above_preimage::load(self.dir, key.hwnd, key.pid, &key.creation, tag)
-        };
-        loaded.map(|row| row.prior_topmost)
-    }
-
     pub(super) fn stored_tag(&self, key: &WindowKey) -> Option<&str> {
         self.member_tags.get(key).map(String::as_str)
     }
@@ -711,10 +697,8 @@ impl<'a> LiveNative<'a> {
             None => {
                 let stored = self.stored_tag(key).unwrap_or_default().to_owned();
                 let topmost = (self.prims.read_topmost)(key.hwnd).ok_or(AdmitOutcome::Refused)?;
-                let allow_topmost = crate::product_hide::project_topmost_hide_allowed(
-                    self.above_prior_topmost(key),
-                    topmost,
-                );
+                let allow_topmost =
+                    allow_project_topmost_hide(self.dir, key, self.stored_tag(key), topmost);
                 (self.prims.admit)(key.hwnd, self.me, expected, &stored, allow_topmost)?
             }
         };
@@ -954,10 +938,8 @@ impl<'a> LiveNative<'a> {
                         results[index] = Some(Ok(false));
                         continue;
                     };
-                    let allow_topmost = crate::product_hide::project_topmost_hide_allowed(
-                        self.above_prior_topmost(key),
-                        topmost,
-                    );
+                    let allow_topmost =
+                        allow_project_topmost_hide(self.dir, key, self.stored_tag(key), topmost);
                     match (self.prims.admit)(key.hwnd, self.me, expected, &stored, allow_topmost) {
                         Ok(claim) => claim,
                         Err(outcome) => {
@@ -1430,6 +1412,23 @@ impl<'a> LiveNative<'a> {
     }
 }
 
+fn allow_project_topmost_hide(
+    dir: &std::path::Path,
+    key: &WindowKey,
+    tag: Option<&str>,
+    live_topmost: bool,
+) -> bool {
+    // The final hide classifier reads style again. If the band appears
+    // after this sample, it must refuse without an authenticated bypass.
+    let Some(tag) = tag.filter(|_| live_topmost) else {
+        return false;
+    };
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::AboveLoad);
+    let prior = super::super::above_preimage::load(dir, key.hwnd, key.pid, &key.creation, tag)
+        .map(|row| row.prior_topmost);
+    crate::product_hide::project_topmost_hide_allowed(prior, live_topmost)
+}
+
 /// Fresh per-post gate shared by the batch hide and reveal lanes.
 /// Runs immediately before each post with the product's fresh
 /// snapshot already in hand, after the bulk ledger commit. Order:
@@ -1496,16 +1495,10 @@ fn batch_gate<'a>(
         if !crate::native_guards::visible_lifetime_ok(stored, live_tag.as_deref()) {
             return BatchGateVerdict::Refuse;
         }
-        let prior = {
-            let _cost_span =
-                super::super::trace::cost_span(super::super::trace::CostBucket::AboveLoad);
-            super::super::above_preimage::load(dir, check.hwnd, key.pid, &key.creation, stored)
-        }
-        .map(|row| row.prior_topmost);
-        let allow_topmost = match (prims.read_topmost)(check.hwnd) {
-            Some(topmost) => crate::product_hide::project_topmost_hide_allowed(prior, topmost),
-            None => return BatchGateVerdict::Uncertain,
+        let Some(topmost) = (prims.read_topmost)(check.hwnd) else {
+            return BatchGateVerdict::Uncertain;
         };
+        let allow_topmost = allow_project_topmost_hide(dir, &key, Some(stored), topmost);
         match classify_claimed_for_hide(check.hwnd, me, check.claim, allow_topmost) {
             CandidateStatus::Admissible(_) | CandidateStatus::Retained(_) => {
                 // Fallback authority (no proven foreground owns this
