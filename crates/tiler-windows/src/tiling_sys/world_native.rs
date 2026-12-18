@@ -117,6 +117,9 @@ mod defaults;
 #[path = "world_native_actuator.rs"]
 mod actuator;
 
+#[path = "world_native_actuator_batch.rs"]
+mod actuator_batch;
+
 #[path = "world_native_ops.rs"]
 mod ops;
 

@@ -5,7 +5,7 @@
 
 use super::super::MonitorArea;
 use super::super::world_diff::{FreshWindow, HideBatchItem, IntentStorage, NativeOps, StateWrite};
-use super::actuator::{BatchHideInput, BatchRevealInput, BatchRevealSettle};
+use super::actuator_batch::{BatchHideInput, BatchRevealInput, BatchRevealSettle};
 use super::{LiveNative, settle_commit};
 use crate::model::ProcessIdentity;
 use crate::native_guards::WindowKey;
