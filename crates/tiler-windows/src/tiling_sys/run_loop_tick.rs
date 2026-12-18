@@ -656,7 +656,10 @@ pub(super) fn run_active_tick(
     refresh_border_timed(state, me, &fulls, owner_work);
     // The group fill follows on the same wake: fresh chord/move trigger
     // over the reply-projected source union, same freshness contract.
-    refresh_group_underlay(state, me, store, dir, &fulls, areas);
+    {
+        let _cost_span = super::trace::cost_span(super::trace::CostBucket::Underlay);
+        refresh_group_underlay(state, me, store, dir, &fulls, areas);
+    }
     // Only gestures on managed windows pause tiling; unrelated
     // windows never stall the loop.
     let ended: Vec<u64> = state
@@ -939,7 +942,10 @@ pub(super) fn run_active_tick(
     refresh_border_timed(state, me, &fulls, owner_work);
     // Same for the group fill: a moved target may have joined another
     // group, so the reply-projected union re-resolves instead of lingering.
-    refresh_group_underlay(state, me, store, dir, &fulls, areas);
+    {
+        let _cost_span = super::trace::cost_span(super::trace::CostBucket::Underlay);
+        refresh_group_underlay(state, me, store, dir, &fulls, areas);
+    }
     // End-of-turn health commit: records the armed owner sample
     // (pre-log exclusive span, including this turn's refreshes)
     // and flushes due summaries, plus trailing activity on

@@ -171,6 +171,7 @@ fn base_sample(
     areas: &[MonitorArea],
     frame: &Rect,
 ) -> Option<HintSample> {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::LaneBase);
     let tag = state.member_tags.get(key)?;
     if tag.is_empty() {
         return None;
@@ -211,6 +212,7 @@ fn lane_frame(
     _token: &str,
     _fallback: Option<Rect>,
 ) -> Option<LaneFrameSample> {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::LaneFrame);
     if let (Some(outer_raw), Some(visible_raw)) = (
         crate::ffi::window_rect(key.hwnd),
         crate::ffi::extended_frame_bounds(key.hwnd),
@@ -246,6 +248,7 @@ pub(super) fn current_lane_samples(
     retained: &[RetainedRow],
     areas: &[MonitorArea],
 ) -> HashMap<crate::native_guards::WindowKey, LaneSample> {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::Lane);
     let mut lanes: HashMap<crate::native_guards::WindowKey, LaneSample> = HashMap::new();
     for window in observed {
         let key = crate::native_guards::WindowKey {
@@ -667,6 +670,7 @@ pub(super) fn refresh_world_hints(
     retained: &[RetainedRow],
     areas: &[MonitorArea],
 ) -> bool {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::Hints);
     let current = current_lane_samples(state, observed, retained, areas);
     // Generation maintenance BEFORE merge: every owner-observed sample
     // change (including missing/fullscreen/minimized lanes and A->B->A

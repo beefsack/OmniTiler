@@ -105,6 +105,7 @@ impl TileLoop {
         skipped: &mut Vec<(String, String)>,
         retained: &mut Vec<RetainedRow>,
     ) -> Option<Vec<ObservedWindow>> {
+        let _cost_span = super::trace::cost_span(super::trace::CostBucket::Observe);
         // Every observation pass drops cached process pins whose handles no
         // longer prove liveness, so short-lived apps cannot keep query
         // handles pinned across the session. Safe on fixtures too: the sweep

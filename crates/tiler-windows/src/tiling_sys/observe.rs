@@ -2017,6 +2017,7 @@ fn observe_window_inner(
     tokens: &mut TokenMap,
     allow_hidden: bool,
 ) -> std::result::Result<ObservedWindow, ObserveFailure> {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::ObserveWindow);
     use ObserveFailure::{Known, Unknown};
     let hwnd_u64 = hwnd as usize as u64;
     if !allow_hidden && !crate::ffi::is_visible(hwnd_u64) {

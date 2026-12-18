@@ -708,6 +708,7 @@ pub(super) fn workspace_maintenance(
     fulls: &[Rect],
     areas: &[MonitorArea],
 ) {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::Maintenance);
     sync_monitor_outputs(state, areas);
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut retained: Vec<RetainedRow> = Vec::new();

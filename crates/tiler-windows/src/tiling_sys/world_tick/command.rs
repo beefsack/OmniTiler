@@ -50,6 +50,7 @@ pub(super) fn run_world_command_impl(
     if commands.is_empty() {
         return None;
     }
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::WorldCmd);
     let command_kinds: Vec<&'static str> = commands.iter().map(world_command_kind).collect();
     let command_kind = command_kinds[0];
     // Command-receipt clock, sampled at command entry before the admission
@@ -121,12 +122,16 @@ pub(super) fn run_world_command_impl(
     // lifetimes, built before both captures below (capture stays pure over
     // the seam). A failed read leaves its key absent: unknown/app-owned
     // fullscreen, never an inferred desire.
-    let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = member_tokens
-        .keys()
-        .filter_map(|key| {
-            super::read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta))
-        })
-        .collect();
+    let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = {
+        let _cost_span =
+            super::super::trace::cost_span(super::super::trace::CostBucket::FullscreenMeta);
+        member_tokens
+            .keys()
+            .filter_map(|key| {
+                super::read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta))
+            })
+            .collect()
+    };
     world.invalidate();
     // One monotonic sample for this command tick (same contract as the
     // observation path above).

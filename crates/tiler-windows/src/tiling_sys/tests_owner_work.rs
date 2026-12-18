@@ -220,3 +220,88 @@ fn owner_work_guard_emits_turn_sample_only_with_evidence() {
     assert_eq!(trailing[0]["samples"], 3, "every armed turn aggregates");
     assert_eq!(trailing[0]["outliers"], 1, "evidence outlier still counted");
 }
+
+#[test]
+fn owner_work_turn_carries_reconciled_cost_fields() {
+    // One armed evidence turn with a reconcile pass (observe + world
+    // slices inside it) and a maintenance pass (observe inside it):
+    // the emitted row carries the pass counts, the context splits, and
+    // saturating remainders derived from the same numbers.
+    let log_path = temp_log("cost-turn");
+    let mut health = Health::new();
+    let owner = crate::owner_log::OwnerLog::proof_at(&log_path);
+    {
+        let mut guard = OwnerWorkGuard::begin(true, &owner, 31, 41, Some(&mut health));
+        guard.arm(1, 1, 0, 0, false);
+        {
+            let _reconcile = super::trace::cost_span(super::trace::CostBucket::Reconcile);
+            {
+                let _observe = super::trace::cost_span(super::trace::CostBucket::Observe);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            {
+                let _world = super::trace::cost_span(super::trace::CostBucket::WorldObs);
+            }
+        }
+        {
+            let _maintenance = super::trace::cost_span(super::trace::CostBucket::Maintenance);
+            {
+                let _observe = super::trace::cost_span(super::trace::CostBucket::Observe);
+            }
+        }
+        guard.note_evidence();
+        guard.finish_turn(false);
+    }
+    owner.shutdown();
+    let lines = log_lines(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let row: serde_json::Value = serde_json::from_str(&lines[0]).expect("turn parses");
+    assert_eq!(row["event"], "owner-work-turn");
+    assert_eq!(row["cost_reconcile_passes"], 1, "{row}");
+    assert_eq!(row["cost_maintenance_passes"], 1, "{row}");
+    assert_eq!(row["cost_observe_passes"], 2, "{row}");
+    assert_eq!(row["cost_observe_reconcile_passes"], 1, "{row}");
+    assert_eq!(row["cost_observe_maintenance_passes"], 1, "{row}");
+    assert_eq!(row["cost_observe_other_passes"], 0, "{row}");
+    assert_eq!(row["cost_world_reconcile_passes"], 1, "{row}");
+    assert_eq!(row["cost_world_obs_passes"], 1, "{row}");
+    let busy = row["busy_us"].as_u64().expect("busy present");
+    let reconcile = row["cost_reconcile_us"].as_u64().expect("cost present");
+    let observe_rec = row["cost_observe_reconcile_us"]
+        .as_u64()
+        .expect("cost present");
+    let world_rec = row["cost_world_reconcile_us"]
+        .as_u64()
+        .expect("cost present");
+    assert!(busy >= reconcile, "pass slice inside turn total: {row}");
+    assert_eq!(
+        row["cost_reconcile_remainder_us"].as_u64(),
+        Some(reconcile.saturating_sub(observe_rec.saturating_add(world_rec))),
+        "{row}"
+    );
+    for key in [
+        "cost_remainder_us",
+        "cost_maintenance_remainder_us",
+        "cost_world_remainder_us",
+        "cost_apply_us",
+        "cost_hide_batch_us",
+        "cost_underlay_us",
+        "cost_observe_window_apply_calls",
+        "cost_observe_window_arrival_calls",
+        "cost_intent_proof_calls",
+        "cost_intent_process_calls",
+        "cost_hide_process_calls",
+        "cost_hide_above_calls",
+        "cost_baseline_write_calls",
+    ] {
+        assert!(row[key].as_u64().is_some(), "missing {key}: {row}");
+    }
+    let lower = row.to_string().to_lowercase();
+    for banned in ["hwnd", "exe_path", "title", "token"] {
+        assert!(
+            !lower.contains(banned),
+            "no identity in cost row ({banned}): {row}"
+        );
+    }
+}

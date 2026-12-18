@@ -327,6 +327,7 @@ impl WorldOwner {
         view_out: &mut Vec<super::world_diff::LogicalViewWrite>,
         attempt_ms: u64,
     ) -> super::world_diff::ApplyStats {
+        let _cost_span = super::trace::cost_span(super::trace::CostBucket::Apply);
         self.last_state_attempts.clear();
         let selection_focus_authority = self.seq.selection_focus_authority(reply);
         self.diff.arm_selection_focus(selection_focus_authority);

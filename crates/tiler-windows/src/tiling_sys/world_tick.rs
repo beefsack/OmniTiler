@@ -238,6 +238,7 @@ pub(super) fn run_observation_tick(
     let trace = state.trace;
     let tick = state.tick;
     let log_path = state.log_path.clone();
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::WorldObs);
     admit_observed(state, me, observed);
     admit_retained(state, me, retained, areas);
     refresh_intent_snapshot(state);
@@ -299,10 +300,13 @@ pub(super) fn run_observation_tick(
     // from the disjoint table borrows before every capture below (capture
     // stays pure over the seam). A failed read leaves its key absent:
     // unknown/app-owned fullscreen, never an inferred desire.
-    let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = member_tokens
-        .keys()
-        .filter_map(|key| read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta)))
-        .collect();
+    let fullscreen_meta: BTreeMap<crate::native_guards::WindowKey, FullscreenMeta> = {
+        let _cost_span = super::trace::cost_span(super::trace::CostBucket::FullscreenMeta);
+        member_tokens
+            .keys()
+            .filter_map(|key| read_tick_fullscreen_meta(key.hwnd).map(|meta| (key.clone(), meta)))
+            .collect()
+    };
     // Invalidate synchronously on every tick input (dirty-until-ack).
     world.invalidate();
     // One monotonic sample for this tick (same epoch as the log stamp):

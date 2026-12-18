@@ -48,6 +48,8 @@ pub(crate) fn prepare_hide(
     owner: &ProcessIdentity,
     claim: &WindowIdentity,
 ) -> Result<(ProductSnapshot, HeldProcess)> {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HidePrepare);
     check_claim_shape(claim)?;
     let pre = query_recovery(claim.hwnd, owner)?;
     if pre.pid != claim.process.pid
@@ -57,7 +59,11 @@ pub(crate) fn prepare_hide(
     {
         return Err(err("refuse: hide pre-readback mismatch"));
     }
-    let held = hold_target_verified(pre.pid, &pre.process)?;
+    let held = {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideProcess);
+        hold_target_verified(pre.pid, &pre.process)?
+    };
     Ok((pre, held))
 }
 
@@ -237,8 +243,15 @@ pub(crate) fn classify_hide_finish(
     held: &HeldProcess,
     pre_pid: u32,
 ) -> HideFinish {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideFinish);
     let fence_ok = held.is_alive() && pid_current(claim.hwnd, pre_pid);
-    match query_recovery(claim.hwnd, owner) {
+    let recovered = {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideProcess);
+        query_recovery(claim.hwnd, owner)
+    };
+    match recovered {
         Err(e) => {
             let msg = e.to_string();
             if msg.starts_with("absent:") || msg.contains("sid/session mismatch") {
@@ -289,6 +302,8 @@ pub(crate) fn prepare_reveal(
     minimized: bool,
     ledger_ms: &mut u64,
 ) -> Result<RevealReady> {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HidePrepare);
     use super::ProductTeardown;
     use crate::model::WindowClaimKind;
     if claim.kind != WindowClaimKind::Product {
@@ -333,13 +348,17 @@ pub(crate) fn prepare_reveal(
         remove_product_note(store, owner, hwnd, ledger_ms)?;
         return Ok(RevealReady::Done(ProductTeardown::AlreadyVisible));
     }
-    let held = match hold_target_verified(snap.pid, &snap.process) {
-        Ok(h) => h,
-        Err(e) if e.to_string().starts_with("absent:") => {
-            remove_product_note(store, owner, hwnd, ledger_ms)?;
-            return Ok(RevealReady::Done(ProductTeardown::Retired));
+    let held = {
+        let _cost_span =
+            crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideProcess);
+        match hold_target_verified(snap.pid, &snap.process) {
+            Ok(h) => h,
+            Err(e) if e.to_string().starts_with("absent:") => {
+                remove_product_note(store, owner, hwnd, ledger_ms)?;
+                return Ok(RevealReady::Done(ProductTeardown::Retired));
+            }
+            Err(e) => return Err(err(format!("uncertain: reveal held {e}"))),
         }
-        Err(e) => return Err(err(format!("uncertain: reveal held {e}"))),
     };
     let show_cmd = reveal_show_cmd(claim, minimized);
     Ok(RevealReady::Post(PreparedReveal {
@@ -360,6 +379,8 @@ pub(crate) fn finish_reveal_guarded(
     guard: Option<(&HeldProcess, u32)>,
     ledger_ms: &mut u64,
 ) -> Result<super::ProductTeardown> {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideFinish);
     use super::ProductTeardown;
     let hwnd = claim.hwnd;
     if let Some((held, pid)) = guard {

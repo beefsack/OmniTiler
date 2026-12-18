@@ -428,6 +428,8 @@ fn recheck_exact(
     owner: &ProcessIdentity,
     claim: &WindowIdentity,
 ) -> std::result::Result<Option<ProductSnapshot>, DynError> {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideRecheck);
     match query_recovery(claim.hwnd, owner) {
         Ok(snap) => {
             if snap.process != claim.process || snap.nonce.as_deref() != Some(claim.tag.as_str()) {

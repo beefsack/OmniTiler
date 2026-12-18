@@ -159,6 +159,8 @@ fn intent_slot_identity(hwnd: u64) -> Option<(u32, String, String)> {
 /// must equal `key.pid`, the held process must report `key.creation`, and the
 /// live member tag must equal `tag` (nonempty). Every mismatch fails closed.
 fn verified_slot_lifetime(key: &crate::native_guards::WindowKey, tag: &str) -> Option<HeldProcess> {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::IntentProcess);
     if tag.is_empty() || !crate::ffi::is_window(key.hwnd) {
         return None;
     }
@@ -227,6 +229,8 @@ pub(crate) fn read_intent_slot_for(
     key: &crate::native_guards::WindowKey,
     tag: &str,
 ) -> Option<Option<IntentStorage>> {
+    let _cost_span =
+        crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::IntentProof);
     let held = verified_slot_lifetime(key, tag)?;
     let stored = crate::ffi::get_prop(key.hwnd, INTENT_SLOT_PROP);
     if !slot_lifetime_still_live(key, tag, &held) {

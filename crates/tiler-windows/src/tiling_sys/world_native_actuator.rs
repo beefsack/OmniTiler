@@ -77,6 +77,7 @@ impl<'a> LiveNative<'a> {
     /// band and cleared only after a proven restore). Absent means the
     /// project never raised it, so no hide bypass.
     fn above_prior_topmost(&self, key: &WindowKey) -> Option<bool> {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
         let tag = self.stored_tag(key)?;
         super::super::above_preimage::load(self.dir, key.hwnd, key.pid, &key.creation, tag)
             .map(|row| row.prior_topmost)
@@ -899,6 +900,7 @@ impl<'a> LiveNative<'a> {
         &mut self,
         inputs: Vec<BatchHideInput>,
     ) -> Vec<Result<bool, ()>> {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideBatch);
         let mut results: Vec<Option<Result<bool, ()>>> = vec![None; inputs.len()];
         struct Prepared {
             index: usize,
@@ -909,6 +911,8 @@ impl<'a> LiveNative<'a> {
         }
         let mut prepared: Vec<Prepared> = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::HidePrepare);
             let key = &input.key;
             let expected = &input.expected;
             if let Err(outcome) = self.admit_gates(key, expected) {
@@ -1086,6 +1090,7 @@ impl<'a> LiveNative<'a> {
         inputs: Vec<BatchRevealInput>,
         nonactivating: bool,
     ) -> Vec<BatchRevealSettle> {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideBatch);
         let mut settles: Vec<Option<BatchRevealSettle>> = vec![None; inputs.len()];
         let mut records: Vec<Option<(&'static str, Option<&'static str>)>> =
             vec![None; inputs.len()];
@@ -1447,6 +1452,7 @@ fn batch_gate<'a>(
     tokens: Option<&'a std::cell::RefCell<super::super::TokenMap>>,
 ) -> impl Fn(&BatchGateCheck) -> BatchGateVerdict + 'a {
     move |check: &BatchGateCheck| -> BatchGateVerdict {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideGate);
         if (prims.hook_pending)() {
             return BatchGateVerdict::Uncertain;
         }
@@ -1487,9 +1493,12 @@ fn batch_gate<'a>(
         if !crate::native_guards::visible_lifetime_ok(stored, live_tag.as_deref()) {
             return BatchGateVerdict::Refuse;
         }
-        let prior =
+        let prior = {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
             super::super::above_preimage::load(dir, check.hwnd, key.pid, &key.creation, stored)
-                .map(|row| row.prior_topmost);
+        }
+        .map(|row| row.prior_topmost);
         let allow_topmost = match (prims.read_topmost)(check.hwnd) {
             Some(topmost) => crate::product_hide::project_topmost_hide_allowed(prior, topmost),
             None => return BatchGateVerdict::Uncertain,
@@ -1570,6 +1579,7 @@ fn gate_identity(
     key: &WindowKey,
     expected: &ProcessIdentity,
 ) -> Option<bool> {
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideProcess);
     if key.pid != expected.pid || key.creation != expected.process_creation {
         return Some(false);
     }

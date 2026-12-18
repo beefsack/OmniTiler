@@ -235,7 +235,11 @@ pub(super) fn persist_first(dir: &Path, row: &AdoptionBaseline) -> Result<bool, 
     }
     rows.retain(|existing| !existing.same_window(row));
     rows.push(row.clone());
-    write_store(dir, &rows).map(|()| true)
+    let written = {
+        let _cost_span = super::trace::cost_span(super::trace::CostBucket::BaselineWrite);
+        write_store(dir, &rows)
+    };
+    written.map(|()| true)
 }
 
 /// Load the row for one exact lifetime, if any. Unreadable slots return
@@ -435,6 +439,7 @@ pub(super) fn capture_with_trace(
     trace: bool,
     log_path: &crate::owner_log::OwnerLog,
 ) {
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::Baseline);
     let outcome = capture(dir, window);
     if trace {
         super::trace::log_json_at(log_path, trace_line(&window.token, outcome));

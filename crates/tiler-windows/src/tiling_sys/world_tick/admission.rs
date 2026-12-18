@@ -15,6 +15,7 @@ pub(super) fn admit_observed(
     me: &crate::model::ProcessIdentity,
     observed: &[ObservedWindow],
 ) {
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Admission);
     for window in observed {
         let key = crate::native_guards::WindowKey {
             hwnd: window.hwnd,
@@ -145,6 +146,7 @@ pub(super) fn admit_observed(
 /// each currently bound member. Unreadable or foreign-lifetime slots leave
 /// their key absent (unknown, never an inferred desire).
 pub(in super::super) fn refresh_intent_snapshot(state: &mut TileLoop) {
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Intent);
     state
         .intent_snapshot
         .retain(|key, _| state.member_tokens.contains_key(key));
@@ -214,6 +216,7 @@ pub(super) fn admit_retained(
     retained: &[RetainedRow],
     areas: &[MonitorArea],
 ) {
+    let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::Admission);
     super::super::restart::admit_born_fullscreen(state, me, retained, areas);
     super::super::restart::admit_slotless_maximized(state, me, retained, areas);
 }

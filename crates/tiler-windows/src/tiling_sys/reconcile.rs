@@ -96,6 +96,7 @@ pub(super) fn reconcile_tick(
         let _ = (me, fulls, areas);
         return;
     }
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::Reconcile);
     state.tick += 1;
     let tick = state.tick;
     let correlation = state.correlation();
@@ -298,6 +299,7 @@ pub(super) fn reconcile_limited_tick(
     if foreground_hw == 0 {
         return;
     }
+    let _cost_span = super::trace::cost_span(super::trace::CostBucket::Reconcile);
     state.tick += 1;
     let tick = state.tick;
     let mut skipped: Vec<(String, String)> = Vec::new();

@@ -45,7 +45,12 @@ fn write_above(native: &mut LiveNative<'_>, key: &WindowKey, value: bool) -> Sta
         ) else {
             return StateWrite::NotAttempted;
         };
-        if super::super::above_preimage::persist(native.dir, &row).is_err() {
+        let persisted = {
+            let _cost_span =
+                super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
+            super::super::above_preimage::persist(native.dir, &row)
+        };
+        if persisted.is_err() {
             return StateWrite::NotAttempted;
         }
         if !(native.prims.set_topmost)(key.hwnd, true) {
@@ -81,8 +86,11 @@ pub(super) fn release_above(
     restore: impl FnOnce(bool) -> bool,
     readback: impl FnOnce() -> Option<bool>,
 ) -> StateWrite {
-    let Some(row) = super::super::above_preimage::load(dir, key.hwnd, key.pid, &key.creation, tag)
-    else {
+    let loaded = {
+        let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideAbove);
+        super::super::above_preimage::load(dir, key.hwnd, key.pid, &key.creation, tag)
+    };
+    let Some(row) = loaded else {
         // No owned preimage: this lifetime's above was never raised by the
         // project, so there is nothing to restore.
         return StateWrite::NotAttempted;

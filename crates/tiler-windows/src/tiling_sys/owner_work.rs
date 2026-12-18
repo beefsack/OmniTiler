@@ -109,6 +109,10 @@ impl<'h> OwnerWorkGuard<'h> {
         self.ends = ends;
         self.gesture_held = gesture_held;
         self.evidence = false;
+        // Trace-only aggregated phase timers for this turn (see
+        // `trace::OwnerCost`): reset here, drained at commit. Turns
+        // that never arm never activate it, so no clock runs.
+        super::trace::cost_begin();
         self.enabled = true;
     }
 
@@ -186,6 +190,10 @@ impl<'h> OwnerWorkGuard<'h> {
             return;
         }
         self.enabled = false;
+        // Drain this turn's aggregated phase timers up front so every
+        // exit (explicit finish, Drop, error) leaves the accumulator
+        // inactive and reset for the next armed turn.
+        let cost = super::trace::cost_take();
         let (Some(health), Some(log_path), Some(start)) =
             (self.health.as_mut(), self.log_path.as_ref(), self.start)
         else {
@@ -220,9 +228,40 @@ impl<'h> OwnerWorkGuard<'h> {
         // turns keep the throttled outlier-only behavior.
         let outlier_line = health.observe_owner(now, sample);
         if self.evidence {
-            log_json_at(
-                log_path,
-                serde_json::json!({
+            // Reconciliation (see `trace::OwnerCost` for the full
+            // hierarchy): the disjoint top-level slices of `busy_us`
+            // are reconcile, maintenance, border, underlay, and the
+            // observe/world work outside both passes; everything else
+            // below is a subset of one of those slices and is never
+            // added to the total. Remainders saturate at zero so a
+            // timer-overhead-only overshoot reads as zero, not a
+            // wrapped negative.
+            let top_disjoint = cost
+                .reconcile_us
+                .saturating_add(cost.maintenance_us)
+                .saturating_add(sample.border_refresh_us)
+                .saturating_add(cost.underlay_us)
+                .saturating_add(cost.observe_other_us)
+                .saturating_add(cost.world_other_us);
+            let cost_remainder_us = sample.busy_us.saturating_sub(top_disjoint);
+            let cost_reconcile_remainder_us = cost.reconcile_us.saturating_sub(
+                cost.observe_reconcile_us
+                    .saturating_add(cost.world_reconcile_us),
+            );
+            let cost_maintenance_remainder_us = cost.maintenance_us.saturating_sub(
+                cost.observe_maintenance_us
+                    .saturating_add(cost.world_maintenance_us),
+            );
+            let cost_world_remainder_us = cost.world_us.saturating_sub(
+                cost.admission_us
+                    .saturating_add(cost.intent_us)
+                    .saturating_add(cost.hints_us)
+                    .saturating_add(cost.fullscreen_meta_us)
+                    .saturating_add(cost.apply_us),
+            );
+            // Cost fields are inserted below rather than expanding the
+            // `json!` object past its recursion limit.
+            let mut row = serde_json::json!({
                     "event": "owner-work-turn",
                     "seq": sample.seq,
                     "tick_at_start": sample.tick_at_start,
@@ -237,8 +276,97 @@ impl<'h> OwnerWorkGuard<'h> {
                     "gesture_held": sample.gesture_held,
                     "scope": crate::input_health::OWNER_SCOPE,
                     "excludes": crate::input_health::OWNER_EXCLUDES,
-                }),
-            );
+            });
+            if let Some(obj) = row.as_object_mut() {
+                let cost_fields: [(&str, u64); 58] = [
+                    ("cost_reconcile_us", cost.reconcile_us),
+                    ("cost_reconcile_passes", cost.reconcile_passes),
+                    ("cost_maintenance_us", cost.maintenance_us),
+                    ("cost_maintenance_passes", cost.maintenance_passes),
+                    ("cost_observe_us", cost.observe_us),
+                    ("cost_observe_passes", cost.observe_passes),
+                    ("cost_observe_reconcile_us", cost.observe_reconcile_us),
+                    (
+                        "cost_observe_reconcile_passes",
+                        cost.observe_reconcile_passes,
+                    ),
+                    ("cost_observe_maintenance_us", cost.observe_maintenance_us),
+                    (
+                        "cost_observe_maintenance_passes",
+                        cost.observe_maintenance_passes,
+                    ),
+                    ("cost_observe_other_us", cost.observe_other_us),
+                    ("cost_observe_other_passes", cost.observe_other_passes),
+                    ("cost_world_us", cost.world_us),
+                    ("cost_world_obs_passes", cost.world_obs_passes),
+                    ("cost_world_cmd_passes", cost.world_cmd_passes),
+                    ("cost_world_reconcile_us", cost.world_reconcile_us),
+                    ("cost_world_reconcile_passes", cost.world_reconcile_passes),
+                    ("cost_world_maintenance_us", cost.world_maintenance_us),
+                    (
+                        "cost_world_maintenance_passes",
+                        cost.world_maintenance_passes,
+                    ),
+                    ("cost_world_other_us", cost.world_other_us),
+                    ("cost_world_other_passes", cost.world_other_passes),
+                    ("cost_admission_us", cost.admission_us),
+                    ("cost_baseline_us", cost.baseline_us),
+                    ("cost_intent_us", cost.intent_us),
+                    ("cost_hints_us", cost.hints_us),
+                    ("cost_lane_us", cost.lane_us),
+                    ("cost_lane_base_us", cost.lane_base_us),
+                    ("cost_lane_frame_us", cost.lane_frame_us),
+                    ("cost_fullscreen_meta_us", cost.fullscreen_meta_us),
+                    ("cost_apply_us", cost.apply_us),
+                    ("cost_hide_batch_us", cost.hide_batch_us),
+                    ("cost_hide_batch_passes", cost.hide_batch_passes),
+                    ("cost_hide_prepare_us", cost.hide_prepare_us),
+                    ("cost_hide_gate_us", cost.hide_gate_us),
+                    ("cost_hide_recheck_us", cost.hide_recheck_us),
+                    ("cost_hide_finish_us", cost.hide_finish_us),
+                    ("cost_underlay_us", cost.underlay_us),
+                    ("cost_remainder_us", cost_remainder_us),
+                    ("cost_reconcile_remainder_us", cost_reconcile_remainder_us),
+                    (
+                        "cost_maintenance_remainder_us",
+                        cost_maintenance_remainder_us,
+                    ),
+                    ("cost_world_remainder_us", cost_world_remainder_us),
+                    ("cost_observe_window_us", cost.observe_window_us),
+                    ("cost_observe_window_apply_us", cost.observe_window_apply_us),
+                    (
+                        "cost_observe_window_apply_calls",
+                        cost.observe_window_apply_calls,
+                    ),
+                    (
+                        "cost_observe_window_arrival_us",
+                        cost.observe_window_arrival_us,
+                    ),
+                    (
+                        "cost_observe_window_arrival_calls",
+                        cost.observe_window_arrival_calls,
+                    ),
+                    ("cost_intent_proof_us", cost.intent_proof_us),
+                    ("cost_intent_proof_calls", cost.intent_proof_calls),
+                    ("cost_intent_proof_apply_us", cost.intent_proof_apply_us),
+                    (
+                        "cost_intent_proof_apply_calls",
+                        cost.intent_proof_apply_calls,
+                    ),
+                    ("cost_intent_process_us", cost.intent_process_us),
+                    ("cost_intent_process_calls", cost.intent_process_calls),
+                    ("cost_hide_process_us", cost.hide_process_us),
+                    ("cost_hide_process_calls", cost.hide_process_calls),
+                    ("cost_hide_above_us", cost.hide_above_us),
+                    ("cost_hide_above_calls", cost.hide_above_calls),
+                    ("cost_baseline_write_us", cost.baseline_write_us),
+                    ("cost_baseline_write_calls", cost.baseline_write_calls),
+                ];
+                for (key, value) in cost_fields {
+                    obj.insert(key.to_owned(), serde_json::json!(value));
+                }
+            }
+            log_json_at(log_path, row);
         } else if let Some(line) = outlier_line {
             log_json_at(log_path, line);
         }
