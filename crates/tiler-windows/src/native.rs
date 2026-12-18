@@ -91,6 +91,28 @@ pub struct HeldProcess {
     pid: u32,
 }
 
+// Test-only proof that retirement never opens the target process: counts
+// entries into `HeldProcess::open`, the single `OpenProcess` the recovery
+// read performs. Production behavior is unchanged: the counter is never
+// read outside tests.
+#[cfg(test)]
+thread_local! {
+    static OPEN_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the process-open attempt counter (test-only).
+#[cfg(test)]
+pub fn reset_open_attempts() {
+    OPEN_ATTEMPTS.with(|slot| slot.set(0));
+}
+
+/// Read the process-open attempt counter (test-only).
+#[cfg(test)]
+#[must_use]
+pub fn open_attempts() -> u64 {
+    OPEN_ATTEMPTS.with(|slot| slot.get())
+}
+
 impl HeldProcess {
     /// Query-limited handle plus a `GetExitCodeProcess` liveness read: an
     /// exited process is [`IdentityError::Absent`], and a failed exit-code
@@ -98,6 +120,8 @@ impl HeldProcess {
     /// exited with status 259 are indistinguishable; callers pair this with
     /// window/PID proof, and own-process targets never exit with 259.
     pub fn open(pid: u32) -> Result<Self, IdentityError> {
+        #[cfg(test)]
+        OPEN_ATTEMPTS.with(|slot| slot.set(slot.get() + 1));
         let _cost_span =
             crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::ProcOpen);
         let inner = ffi::open_process_query(pid).map_err(map_error)?;

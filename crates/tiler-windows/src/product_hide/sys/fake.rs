@@ -65,6 +65,10 @@ thread_local! {
     /// deterministic number of reads without a second thread (the
     /// fake registry is thread-local).
     static LAND_AFTER_READS: RefCell<HashMap<u64, u32>> = RefCell::new(HashMap::new());
+    /// Recovery-snapshot reads against scripted windows, in call order.
+    /// Lets offline fixtures prove a live claim was never sampled (zero
+    /// entries) rather than merely never posted.
+    static SNAPSHOT_READ_LOG: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn any_registered() -> bool {
@@ -83,6 +87,7 @@ pub(crate) fn register(hwnd: u64, window: FakeWindow) {
 /// later tests on this thread observe the bare OS again.
 pub(crate) fn unregister_all() {
     WINDOWS.with(|map| map.borrow_mut().clear());
+    SNAPSHOT_READ_LOG.with(|log| log.borrow_mut().clear());
     FLOAT_MARKS.with(|map| map.borrow_mut().clear());
     STICKY_MARKS.with(|map| map.borrow_mut().clear());
     TILE_MARKS.with(|map| map.borrow_mut().clear());
@@ -300,6 +305,7 @@ pub(crate) fn record_snapshot(hwnd: u64) {
 }
 
 pub(crate) fn snapshot(hwnd: u64) -> Option<ProductSnapshot> {
+    SNAPSHOT_READ_LOG.with(|log| log.borrow_mut().push(hwnd));
     with(hwnd, |w| ProductSnapshot {
         hwnd,
         pid: w.pid,
@@ -311,6 +317,11 @@ pub(crate) fn snapshot(hwnd: u64) -> Option<ProductSnapshot> {
         class: String::new(),
     })
     .filter(|_| with(hwnd, |w| w.alive).unwrap_or(false))
+}
+
+/// Recovery-snapshot reads against scripted windows, in call order.
+pub(crate) fn snapshot_reads() -> Vec<u64> {
+    SNAPSHOT_READ_LOG.with(|log| log.borrow().clone())
 }
 
 /// Test-only target hold: validates pid/process binding against the fake

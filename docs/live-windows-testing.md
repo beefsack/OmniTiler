@@ -509,6 +509,12 @@ control request; settings bytes, Mouse Snap, show-contents and taskbar state
 matched their preimages. No matched leg ran. Timer removal and physical
 clamp coverage remain unqualified.
 
+**Hidden workspace close (2026-12-19):** An offline regression covers the
+old sentinel's failure mode. A hidden window whose lifetime is proved ended
+now releases its recovery claim and workspace slot without showing the
+window. An unreadable lifetime still holds the workspace. This does not
+qualify the matched drag wake recheck.
+
 ### Fixture settlement stalls (2026-12-18)
 
 The [settlement live leg](changes/windows-jank-g3.md#live-results-2026-12-18)

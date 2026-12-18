@@ -1851,6 +1851,653 @@ fn timed_out_hide_retains_claim_until_late_landing_then_reveals() {
     super::super::clear_pending_seams();
 }
 
+// ---------------------------------------------------------------------------
+// Bound unmarked hidden claim on a non-viewed workspace: a destroyed or
+// recycled HWND must retire through the real sampler in reconcile order
+// (its verified close queues with known homing before the admission
+// preamble, then workspace cleanup is a no-op for the key), clear the
+// ledger note, and leave capture complete - with no visibility post.
+// A still-live exact claim is untouched (never even sampled, never
+// opened), and an ambiguous read holds the claim and membership.
+// ---------------------------------------------------------------------------
+
+const BOUND_CLAIM_TAG: &str = "abcdef0123456789";
+
+fn bound_unmarked_rig(env: &mut Env, key: &WindowKey, token: &str) -> crate::model::WindowIdentity {
+    // Seed engine homing through one real observation tick, exactly as
+    // `timed_out_hide_retains_claim_until_late_landing_then_reveals`
+    // does, so `member_home` is genuinely satisfiable. The Engine homes
+    // the seeded row on its first logical workspace (`ws-1`); a real
+    // trailing-select command then moves the view to a fresh workspace,
+    // so the authoritative `member_home` sits on a non-viewed workspace
+    // (the legacy `admit_member` applied homing is never consulted here).
+    let areas = one_area();
+    let seed_row = observed_for(key, token, rect(0, 0, 800, 600), plain_facts());
+    super::super::world_tick::run_observation_tick(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        &env.dir,
+        &[seed_row],
+        &[],
+        &areas,
+        0,
+        &env.fulls.clone(),
+        None,
+    )
+    .expect("seed tick converges");
+    let seeded_home = env
+        .state
+        .member_home(key)
+        .expect("seeded tick establishes engine homing for the cleanup fences");
+    let seeded_view = env.state.active_view(DEV1).expect("seeded view");
+    assert_eq!(
+        seeded_home.workspace, "ws-1",
+        "seed homes on the first workspace: {seeded_home:?} view {seeded_view}"
+    );
+    assert_eq!(seeded_home.output, DEV1, "seed domain: {seeded_home:?}");
+    assert_eq!(seeded_home.workspace, seeded_view, "seed starts viewed");
+    let wire = env.state.output_token(DEV1);
+    let view_row = observed_for(key, token, rect(0, 0, 800, 600), plain_facts());
+    super::super::world_tick::run_world_command(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        &env.dir,
+        &[view_row],
+        &[],
+        &areas,
+        0,
+        &env.fulls.clone(),
+        WorldCommand::SelectTrailing {
+            output: Some(OutputId(wire)),
+        },
+        None,
+    )
+    .expect("trailing select settles");
+    let home = env.state.member_home(key).expect("home survives view move");
+    let view = env
+        .state
+        .active_view(DEV1)
+        .expect("view after trailing select");
+    assert_eq!(home.output, DEV1, "non-viewed home domain: {home:?}");
+    assert_eq!(
+        home.workspace, "ws-1",
+        "window stays on its seeded workspace: {home:?} view {view}"
+    );
+    assert_eq!(view, "ws-2", "trailing select mints and views ws-2");
+    assert_ne!(home.workspace, view, "member home is non-viewed");
+    let claim = WindowIdentity {
+        hwnd: key.hwnd,
+        process: identity_of(key),
+        tag: BOUND_CLAIM_TAG.to_owned(),
+        kind: WindowClaimKind::Product,
+        show: WindowShowState {
+            minimized: false,
+            maximized: false,
+        },
+        hide_uncertain: false,
+    };
+    env.state.hidden_claims.insert(
+        key.clone(),
+        super::super::HiddenRecord {
+            claim: claim.clone(),
+            iconic: false,
+        },
+    );
+    env.state
+        .member_rects
+        .insert(token.to_owned(), rect(5, 5, 400, 300));
+    env.state.hint_logged.insert(
+        token.to_owned(),
+        tiler_core::size_hints::WindowSizeHints::none(),
+    );
+    env.store
+        .commit(&RecoveryLedger {
+            v: LEDGER_SCHEMA_VERSION,
+            owner: env.me.clone(),
+            windows: vec![claim.clone()],
+            mouse_snap: None,
+        })
+        .expect("durable claim commits");
+    claim
+}
+
+fn register_bound_fake(
+    key: &WindowKey,
+    process: ProcessIdentity,
+    nonce: Option<String>,
+    member_tag: Option<String>,
+    alive: bool,
+) {
+    crate::product_hide::sys::fake::register(
+        key.hwnd,
+        crate::product_hide::sys::fake::FakeWindow {
+            pid: process.pid,
+            process,
+            nonce,
+            member_tag,
+            visible: false,
+            iconic: false,
+            maximized: false,
+            alive,
+            post_ok: true,
+            defer: false,
+        },
+    );
+}
+
+/// Destroyed bound unmarked claim: sampler retires and queues the
+/// verified close, capture carries the close row with complete
+/// inventory, and the ledger product note is gone - no post, no open.
+#[test]
+fn bound_unmarked_dead_claim_retires_queues_close_and_completes() {
+    let mut env = env_with(110_701);
+    let key = win_key(110_701, 2701, "proc-701");
+    admit_member(&mut env, &key, "ws2", "w-dead", false);
+    let claim = bound_unmarked_rig(&mut env, &key, "w-dead");
+    assert_eq!(claim.tag, BOUND_CLAIM_TAG);
+    let dead_home = env.state.member_home(&key).expect("non-viewed home");
+    let dead_home_output = dead_home.output.clone();
+    let dead_home_workspace = dead_home.workspace.clone();
+    assert_ne!(
+        dead_home_workspace,
+        env.state.active_view(DEV1).expect("viewed workspace"),
+        "the claim's home is non-viewed (domain {DEV1}, wire {})",
+        env.state.output_token(DEV1)
+    );
+    // The dead lifetime is absent from the raw enumeration inventory.
+    env.state.last_hwnds.clear();
+    register_bound_fake(
+        &key,
+        identity_of(&key),
+        Some(BOUND_CLAIM_TAG.to_owned()),
+        Some("member-tag-1".to_owned()),
+        false,
+    );
+    super::super::inject_pending_tag(key.hwnd, None);
+    crate::native::reset_open_attempts();
+
+    // Pre-sampler hold (the pre-fix stall): the dead bound claim still
+    // sits in membership with no live read, so capture holds its domain
+    // unreadable and incomplete - never a fabricated close row.
+    {
+        let mut inputs = env.state.inputs();
+        let empty_reads = BTreeMap::new();
+        inputs.hidden_reads = Some(&empty_reads);
+        let held = capture_world(&inputs, Some(&[]), &[], &one_area(), 0);
+        assert!(
+            !held.inventory_complete,
+            "pre-sampler capture holds incomplete for the dead claim"
+        );
+        assert!(
+            held.held_members.iter().any(|t| t == "w-dead"),
+            "pre-sampler capture holds the dead member unreadable: {:?}",
+            held.held_members
+        );
+        assert!(
+            held.closed.iter().all(|c| c.0 != "w-dead"),
+            "no close row rides before retirement"
+        );
+    }
+
+    super::super::reconcile::sample_marked_hidden_claims(&mut env.state, &env.me, &env.store);
+    super::super::workspace_close_cleanup(&mut env.state);
+
+    assert!(
+        !env.state.hidden_claims.contains_key(&key),
+        "destroyed bound unmarked claim retires in-session"
+    );
+    assert!(
+        !env.state.member_tokens.contains_key(&key),
+        "verified close retires the dead membership"
+    );
+    assert!(
+        env.state.pending_closed.contains_key("w-dead"),
+        "verified close queues for the destroyed lifetime"
+    );
+    assert_eq!(
+        env.state.pending_closed.get("w-dead"),
+        Some(&super::super::PendingClosed {
+            output: dead_home_output.clone(),
+            workspace: dead_home_workspace.clone(),
+        }),
+        "the queued close carries its known live-time home"
+    );
+    let committed = env
+        .store
+        .committed()
+        .expect("ledger reads")
+        .expect("ledger");
+    assert!(
+        committed.windows.iter().all(|w| w.hwnd != key.hwnd),
+        "ledger product note removed on retirement"
+    );
+    assert!(
+        crate::product_hide::sys::fake::post_modes().is_empty(),
+        "retirement posts no visibility change"
+    );
+    assert_eq!(
+        crate::native::open_attempts(),
+        0,
+        "retirement opens no target process"
+    );
+    let mut inputs = env.state.inputs();
+    let empty_reads = BTreeMap::new();
+    inputs.hidden_reads = Some(&empty_reads);
+    let captured = capture_world(&inputs, Some(&[]), &[], &one_area(), 0);
+    assert!(
+        captured.closed.iter().any(|c| c.0 == "w-dead"),
+        "capture carries the close row: {:?}",
+        captured.closed
+    );
+    assert!(
+        captured.inventory_complete,
+        "inventory completes once the dead claim retires"
+    );
+    assert!(captured.held_members.is_empty(), "no held members remain");
+    assert!(
+        captured.windows.iter().all(|f| f.window.0 != "w-dead"),
+        "the closed token is not also a window row"
+    );
+
+    // Core delivery: one real observation tick with a live sibling row
+    // emits the queued close in the report; the Engine forgets the old
+    // slot and the ack prunes the pending obligation.
+    let sibling = win_key(110_711, 2711, "proc-711");
+    admit_member(&mut env, &sibling, "ws2", "w-sibling", false);
+    let sibling_row = observed_for(&sibling, "w-sibling", rect(0, 0, 800, 600), plain_facts());
+    let wire = env.state.output_token(DEV1);
+    let reply = super::super::world_tick::run_observation_tick(
+        &mut env.state,
+        &env.me,
+        &env.store,
+        &env.dir,
+        &[sibling_row],
+        &[],
+        &one_area(),
+        0,
+        &env.fulls.clone(),
+        None,
+    )
+    .expect("closed delivery tick accepted");
+    assert!(
+        reply.windows.iter().all(|w| w.lifetime.0 != "w-dead"),
+        "delivered reply carries no window row for the closed token"
+    );
+    assert!(
+        !env.state.pending_closed.contains_key("w-dead"),
+        "ack prunes the delivered close obligation"
+    );
+    let engine = env.state.world.engine();
+    assert!(
+        !engine
+            .logical_members(&wire, &dead_home_workspace)
+            .iter()
+            .any(|m| m.0 == "w-dead"),
+        "engine forgets the closed slot on its home workspace"
+    );
+    assert!(
+        !engine.logical_ring(&wire).iter().any(|t| t == "w-dead"),
+        "engine ring no longer holds the closed token"
+    );
+    assert!(
+        env.state.member_tokens.contains_key(&sibling),
+        "sibling membership survives the delivery tick"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Recycled bound unmarked claim (same HWND, same process lifetime
+/// identity - identical `WindowKey`, nonce and member tag lost with the
+/// old window object): the old key must queue its verified close and
+/// drop in the sampler, before the admission preamble can overwrite it,
+/// so the successor generation admits fresh under a new token.
+#[test]
+fn bound_unmarked_recycled_hwnd_retires_old_key_without_writes() {
+    let mut env = env_with(110_702);
+    let key = win_key(110_702, 2702, "proc-702");
+    admit_member(&mut env, &key, "ws2", "w-recycled", false);
+    bound_unmarked_rig(&mut env, &key, "w-recycled");
+    let recycled_home = env.state.member_home(&key).expect("non-viewed home");
+    let recycled_home_output = recycled_home.output.clone();
+    let recycled_home_workspace = recycled_home.workspace.clone();
+    assert_ne!(
+        recycled_home_workspace,
+        env.state.active_view(DEV1).expect("viewed workspace"),
+        "the claim's home is non-viewed (domain {DEV1}, wire {})",
+        env.state.output_token(DEV1)
+    );
+    // The recycled HWND is present in the raw inventory: the gate opens
+    // on the member-tag mismatch below (successor window, no stored
+    // tag), never on absence. Same PID and process creation as the
+    // claim - the identical `WindowKey` - with nonce and member tag
+    // lost (a fresh window object in the same process). The successor
+    // register carries its own fresh member tag below for the later
+    // admission-ordering step (offline stand-in for the live stamp,
+    // whose `SetProp` install has no fake); the injected seam still
+    // reads no-tag for the gate and the close queue.
+    env.state.last_hwnds.insert(key.hwnd);
+    let successor = ProcessIdentity {
+        pid: 2702,
+        process_creation: key.creation.clone(),
+        user_sid: "S-1-5-21-1000".to_owned(),
+        session_id: 1,
+        exe_path: EXE.to_owned(),
+    };
+    assert_eq!(successor, identity_of(&key), "same process identity");
+    register_bound_fake(
+        &key,
+        successor.clone(),
+        None,
+        Some("successor-tag-1".to_owned()),
+        true,
+    );
+    super::super::inject_pending_tag(key.hwnd, None);
+
+    super::super::reconcile::sample_marked_hidden_claims(&mut env.state, &env.me, &env.store);
+    super::super::workspace_close_cleanup(&mut env.state);
+
+    assert_eq!(
+        crate::product_hide::sys::fake::snapshot_reads(),
+        vec![key.hwnd],
+        "the candidate is sampled exactly once through the exact observer"
+    );
+    assert!(
+        !env.state.hidden_claims.contains_key(&key),
+        "recycled HWND retires the old claim"
+    );
+    assert!(
+        !env.state.member_tokens.contains_key(&key),
+        "old membership key retires; the new lifetime is not admitted as it"
+    );
+    assert!(
+        env.state.pending_closed.contains_key("w-recycled"),
+        "verified close queues for the recycled lifetime"
+    );
+    assert_eq!(
+        env.state.pending_closed.get("w-recycled"),
+        Some(&super::super::PendingClosed {
+            output: recycled_home_output.clone(),
+            workspace: recycled_home_workspace.clone(),
+        }),
+        "the queued close carries its known live-time home"
+    );
+    let committed = env
+        .store
+        .committed()
+        .expect("ledger reads")
+        .expect("ledger");
+    assert!(
+        committed.windows.iter().all(|w| w.hwnd != key.hwnd),
+        "ledger product note removed on retirement"
+    );
+    assert!(
+        crate::product_hide::sys::fake::post_modes().is_empty(),
+        "retirement posts no visibility change"
+    );
+    let live = crate::product_hide::sys::fake::with(key.hwnd, |w| {
+        (w.process.clone(), w.nonce.clone(), w.alive)
+    })
+    .expect("successor fake stays registered");
+    assert_eq!(live.0, successor, "successor process identity untouched");
+    assert_eq!(live.1, None, "successor nonce untouched (still lost)");
+    assert!(live.2, "successor window still alive");
+    let mut inputs = env.state.inputs();
+    let empty_reads = BTreeMap::new();
+    inputs.hidden_reads = Some(&empty_reads);
+    let captured = capture_world(&inputs, Some(&[]), &[], &one_area(), 0);
+    assert!(
+        captured.closed.iter().any(|c| c.0 == "w-recycled"),
+        "capture carries the close row: {:?}",
+        captured.closed
+    );
+    assert!(
+        captured.inventory_complete,
+        "inventory completes once the recycled claim retires"
+    );
+    assert!(
+        captured.windows.iter().all(|f| f.window.0 != "w-recycled"),
+        "the closed token is not also a window row"
+    );
+    assert!(
+        captured.held_members.iter().all(|t| t != "w-recycled"),
+        "the closed token is not also a held row"
+    );
+
+    // Admission ordering: the successor generation (now reading
+    // visible, its own tag live) runs the real assignment preamble
+    // after retirement. The old key was already closed and dropped in
+    // the sampler, so the preamble fresh-admits under a new token and
+    // successor tag - never inheriting the old token, tag, or slot -
+    // while the old token's queued close still stands beside it.
+    crate::product_hide::sys::fake::with_mut(key.hwnd, |w| w.visible = true);
+    super::super::inject_pending_tag(key.hwnd, Some("successor-tag-1".to_owned()));
+    let mut successor_rows = vec![observed_for(
+        &key,
+        "w-recycled",
+        rect(0, 0, 800, 600),
+        plain_facts(),
+    )];
+    super::super::ensure_workspace_assignments(
+        &mut env.state,
+        &env.me,
+        &mut successor_rows,
+        &[],
+        &one_area(),
+    );
+    let fresh_token = env
+        .state
+        .member_tokens
+        .get(&key)
+        .cloned()
+        .expect("successor generation admits fresh after the retired key drops");
+    assert_ne!(fresh_token, "w-recycled", "fresh token, never the old slot");
+    assert_eq!(
+        successor_rows[0].token, fresh_token,
+        "observed row patched to the fresh token"
+    );
+    assert!(
+        env.state.pending_closed.contains_key("w-recycled"),
+        "old close still queued beside the fresh admission"
+    );
+    assert!(
+        !env.state.hidden_claims.contains_key(&key),
+        "no claim resurrects for the successor"
+    );
+    assert_eq!(
+        env.state.member_tags.get(&key).map(String::as_str),
+        Some("successor-tag-1"),
+        "successor binds its own tag, never the retired stored tag"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Still-live exact bound unmarked claim: untouched by sampler and
+/// cleanup - never sampled, never posted, never opened - and capture
+/// rides its snapshot completely.
+#[test]
+fn bound_unmarked_alive_claim_untouched_unposted_unopened() {
+    let mut env = env_with(110_703);
+    let key = win_key(110_703, 2703, "proc-703");
+    admit_member(&mut env, &key, "ws2", "w-alive", false);
+    bound_unmarked_rig(&mut env, &key, "w-alive");
+    env.state.last_hwnds.insert(key.hwnd);
+    env.state.born_fullscreen.insert(key.clone());
+    register_bound_fake(
+        &key,
+        identity_of(&key),
+        Some(BOUND_CLAIM_TAG.to_owned()),
+        Some("member-tag-1".to_owned()),
+        true,
+    );
+    super::super::inject_pending_tag(key.hwnd, Some("member-tag-1".to_owned()));
+    crate::native::reset_open_attempts();
+
+    super::super::reconcile::sample_marked_hidden_claims(&mut env.state, &env.me, &env.store);
+    super::super::workspace_close_cleanup(&mut env.state);
+
+    assert!(
+        env.state.hidden_claims.contains_key(&key),
+        "live exact claim retained"
+    );
+    assert!(
+        env.state.member_tokens.contains_key(&key),
+        "live membership retained"
+    );
+    assert!(
+        env.state.pending_closed.is_empty(),
+        "no close queues for a live claim"
+    );
+    assert!(
+        crate::product_hide::sys::fake::post_modes().is_empty(),
+        "live claim posts nothing"
+    );
+    assert_eq!(
+        crate::native::open_attempts(),
+        0,
+        "live claim opens no process"
+    );
+    assert!(
+        crate::product_hide::sys::fake::snapshot_reads().is_empty(),
+        "live bound unmarked claim is never sampled"
+    );
+    let committed = env
+        .store
+        .committed()
+        .expect("ledger reads")
+        .expect("ledger");
+    assert!(
+        committed.windows.iter().any(|w| w.hwnd == key.hwnd),
+        "ledger product note retained for the live claim"
+    );
+    let reads = BTreeMap::from([(
+        key.clone(),
+        HiddenClaimRead {
+            visible: false,
+            cloaked: false,
+            owned: false,
+            tool_window: false,
+            topmost: false,
+            dialog: false,
+        },
+    )]);
+    let mut inputs = env.state.inputs();
+    inputs.hidden_reads = Some(&reads);
+    let captured = capture_world(&inputs, Some(&[]), &[], &one_area(), 0);
+    let fact = captured
+        .windows
+        .iter()
+        .find(|f| f.window.0 == "w-alive")
+        .expect("alive fact rides");
+    assert_eq!(
+        fact.rect,
+        Some(rect(5, 5, 400, 300)),
+        "hidden snapshot rides from the member rect slot"
+    );
+    assert!(captured.inventory_complete, "live claim inventory complete");
+    assert!(captured.held_members.is_empty(), "no held members");
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
+/// Ambiguous observation of a bound unmarked claim holds everything:
+/// the candidate (raw-inventory omission) is sampled, the injected
+/// `Err` keeps claim and membership with no close and no reveal post,
+/// the durable note stays, and capture holds the member unreadable.
+#[test]
+fn bound_unmarked_ambiguous_observation_holds_claim_and_membership() {
+    let mut env = env_with(110_704);
+    let key = win_key(110_704, 2704, "proc-704");
+    admit_member(&mut env, &key, "ws2", "w-ambiguous", false);
+    bound_unmarked_rig(&mut env, &key, "w-ambiguous");
+    // Raw omission is the true candidate: the HWND never enters the
+    // inventory, so the gate opens even though the live tag matches.
+    register_bound_fake(
+        &key,
+        identity_of(&key),
+        Some(BOUND_CLAIM_TAG.to_owned()),
+        Some("member-tag-1".to_owned()),
+        true,
+    );
+    super::super::inject_pending_tag(key.hwnd, Some("member-tag-1".to_owned()));
+    let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+    let observed: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+    let mut observe = |claim: &WindowIdentity| -> Result<
+        crate::product_hide::sys::UncertainHideObservation,
+        String,
+    > {
+        observed.borrow_mut().push(claim.hwnd);
+        Err("uncertain: observe hide pre-read synthetic".to_owned())
+    };
+    let mut reveal = |claim: &WindowIdentity, _minimized: bool| {
+        reveals.borrow_mut().push(claim.hwnd);
+        Ok(crate::product_hide::ProductTeardown::Revealed)
+    };
+    super::super::reconcile::sample_marked_hidden_claims_with(
+        &mut env.state,
+        &mut observe,
+        &mut reveal,
+    );
+    super::super::workspace_close_cleanup(&mut env.state);
+
+    assert_eq!(
+        *observed.borrow(),
+        vec![key.hwnd],
+        "the candidate gate opened and the observer was queried"
+    );
+    assert!(
+        reveals.borrow().is_empty(),
+        "ambiguous observation never posts a reveal"
+    );
+    assert!(
+        env.state.hidden_claims.contains_key(&key),
+        "ambiguous claim retained for the next tick"
+    );
+    assert!(
+        env.state.member_tokens.contains_key(&key),
+        "membership retained under ambiguity"
+    );
+    assert!(
+        env.state.pending_closed.is_empty(),
+        "no close queues under ambiguity"
+    );
+    assert!(
+        crate::product_hide::sys::fake::post_modes().is_empty(),
+        "ambiguity posts nothing"
+    );
+    let committed = env
+        .store
+        .committed()
+        .expect("ledger reads")
+        .expect("ledger");
+    assert!(
+        committed.windows.iter().any(|w| w.hwnd == key.hwnd),
+        "durable product note retained under ambiguity"
+    );
+    let mut inputs = env.state.inputs();
+    let empty_reads = BTreeMap::new();
+    inputs.hidden_reads = Some(&empty_reads);
+    let captured = capture_world(&inputs, Some(&[]), &[], &one_area(), 0);
+    assert!(
+        !captured.inventory_complete,
+        "capture holds incomplete while the observation is ambiguous"
+    );
+    assert!(
+        captured.held_members.iter().any(|t| t == "w-ambiguous"),
+        "the ambiguous member holds unreadable: {:?}",
+        captured.held_members
+    );
+    assert!(
+        captured.closed.iter().all(|c| c.0 != "w-ambiguous"),
+        "no close row rides under ambiguity"
+    );
+    crate::product_hide::sys::fake::unregister_all();
+    super::super::clear_pending_seams();
+}
+
 /// Hung-hide recovery, in-session: a later hide decision for the same
 /// lifetime, before the original post lands, reuses the retained marked
 /// claim with no new admission and no new post.

@@ -48,7 +48,11 @@ pub(super) fn ensure_workspace_assignments(
         // is authoritative, so stale same-HWND members (a destroyed window
         // whose number the OS recycled while visible) drop here instead of
         // stalling Engine convergence with a viewless member. Live hidden
-        // claims never drop here; they retire through the ledger/audit path.
+        // claims never drop here; they retire through the ledger/audit
+        // path. A bound unmarked claim retired this tick already queued
+        // its verified close and dropped its membership in the sampler,
+        // so neither fence below sees the old key: the fresh generation
+        // admits clean, never as the old identity.
         let stale = crate::native_guards::reused_hwnd_stale(
             &state.member_tokens.keys().cloned().collect::<Vec<_>>(),
             &state.hidden_claims.keys().cloned().collect(),
@@ -198,10 +202,11 @@ pub(super) fn ensure_workspace_assignments(
 
 /// D23 close-versus-minimize classification at the observation/lifetime
 /// boundary: queue one verified native close for Engine slot cleanup. The
-/// caller already established enumeration absence (the HWND left the raw
-/// inventory, so this is never minimize, transient, or unreadable evidence);
-/// the stored lifetime tag must additionally no longer read live (a destroyed
-/// window loses its tag with the window, while a live window still reads it).
+/// caller must have either raw inventory absence or an exact product
+/// observation retiring a bound unmarked claim. The stored lifetime tag
+/// must also no longer read live: a destroyed or recycled window loses
+/// its tag with the window, while minimize or unreadable inventory alone
+/// is not closure evidence.
 /// Members without a stored tag keep the existing drop-only behavior, and
 /// empty ids never queue. No production slot leaks through that lane: every
 /// production admission stamps or adopts a tag (born-fullscreen,
@@ -210,24 +215,27 @@ pub(super) fn ensure_workspace_assignments(
 /// read now, while the member still has a workspace location, and covers
 /// hidden workspaces and every domain, so multi-domain close bursts all
 /// queue before their member state drops.
-fn queue_verified_close(state: &mut TileLoop, key: &crate::native_guards::WindowKey) {
+pub(super) fn queue_verified_close(
+    state: &mut TileLoop,
+    key: &crate::native_guards::WindowKey,
+) -> bool {
     let Some(token) = state.member_tokens.get(key).cloned() else {
-        return;
+        return false;
     };
     if token.is_empty() {
-        return;
+        return false;
     }
     let Some(loc) = state.member_home(key) else {
-        return;
+        return false;
     };
     let Some(stored) = state.member_tags.get(key).cloned() else {
-        return;
+        return false;
     };
     if stored.is_empty() {
-        return;
+        return false;
     }
     if crate::native_guards::visible_lifetime_ok(&stored, live_member_tag(key.hwnd).as_deref()) {
-        return;
+        return false;
     }
     state.pending_closed.insert(
         token,
@@ -236,6 +244,7 @@ fn queue_verified_close(state: &mut TileLoop, key: &crate::native_guards::Window
             workspace: loc.workspace,
         },
     );
+    true
 }
 
 /// App-initiated hide as close (adapter-only, no shared-core change):
@@ -338,10 +347,13 @@ fn queue_external_hide_close(state: &mut TileLoop, key: &crate::native_guards::W
 /// Drop membership for windows that vanished from the raw enumeration
 /// inventory. Iconic (minimized) members stay enumerated with identity, as do
 /// maximized/fullscreen/overlaid members, so only a truly absent HWND cleans
-/// up; hidden claims retire through the reveal path, never here. Unknown
-/// identities (enumeration without resolution) retain membership. Born holds
-/// clean here too: a closed born window releases its hold with the
-/// once-per-lifecycle line and drops its snapshot seed.
+/// up; hidden claims retire through the reveal/exact-observation paths,
+/// never here - a claim still present blocks this lane, which is also
+/// why direct CLI/pager calls keep their normal behavior (no claim
+/// retirement runs there). Unknown identities (enumeration without
+/// resolution) retain membership. Born holds clean here too: a closed
+/// born window releases its hold with the once-per-lifecycle line and
+/// drops its snapshot seed.
 ///
 /// D23 close-versus-minimize distinction: an absent member whose stored
 /// lifetime tag no longer reads live queues its Engine token with live-time

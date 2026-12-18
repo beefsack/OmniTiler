@@ -157,13 +157,19 @@
 //! Production prerequisites consumed read-only (rest of the module is pure;
 //! only [`read_hidden_claim`] touches native reads, for claims without a
 //! live observed row):
-//! - `assignments::audit_hidden_claims` retires dead claims through the
-//!   identity-safe reveal path; `queue_verified_close` gates close queueing
-//!   on the stored lifetime tag no longer reading live; admission stamps and
-//!   re-verifies the visible-membership tag via `visible_lifetime_ok` (plus
-//!   same-HWND reuse repair). Capture re-checks only what its inputs carry
+//! - The reconcile sampler retires dead claims only through the exact
+//!   product observation (`observe_uncertain_hide`); a retired bound
+//!   unmarked candidate queues its verified close here in the sampler
+//!   (known live-time homing in `pending_closed`) before admission.
+//!   `queue_verified_close` gates close queueing on the stored lifetime
+//!   tag no longer reading live; admission stamps and re-verifies the
+//!   visible-membership tag via `visible_lifetime_ok` (plus same-HWND
+//!   reuse repair). Capture re-checks only what its inputs carry
 //!   (claim-tag format, identity triple, token match, tag presence) and
-//!   holds on any gap.
+//!   holds on any gap. A queued close whose recorded output has no live
+//!   wire id stays pending with the caller and rides no report (the
+//!   existing unknown/live-output deferral); a queued token observed
+//!   live again is stale and drops.
 
 use super::*;
 use crate::model::ProcessIdentity;

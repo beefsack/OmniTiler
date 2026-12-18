@@ -202,10 +202,22 @@ pub(super) fn reconcile_tick(
 /// behind is then polled only for exact lifetime-end retirement (the
 /// product observation classifies a live unmarked claim unchanged and
 /// never re-reveals it), so a destroyed/recycled HWND cannot stall
-/// admission forever; ordinary bound unmarked records are skipped
-/// entirely. Anything retained keeps its durable residue for
-/// stop/restore.
-fn sample_marked_hidden_claims(state: &mut TileLoop, me: &ProcessIdentity, store: &LedgerStore) {
+/// admission forever. A bound unmarked record is sampled only as a
+/// candidate - its HWND left the raw inventory, or its stored member
+/// tag no longer reads live (an absent/empty stored tag is unreadable
+/// evidence and never opens the gate alone) - and the exact product
+/// observation alone decides: only its `Retired` verdict (which has
+/// already removed the ledger note) queues the verified close and
+/// drops the membership here, before the admission preamble can
+/// overwrite the key, so a same-process HWND reuse mints a fresh
+/// lifetime instead of inheriting the old one. A live exact claim is
+/// never sampled, so a steady tick opens no target process for it.
+/// Anything retained keeps its durable residue for stop/restore.
+pub(super) fn sample_marked_hidden_claims(
+    state: &mut TileLoop,
+    me: &ProcessIdentity,
+    store: &LedgerStore,
+) {
     use crate::product_hide::sys::observe_uncertain_hide;
     let mut observe = |claim: &crate::model::WindowIdentity| {
         observe_uncertain_hide(store, me, claim).map_err(|e| e.to_string())
@@ -217,8 +229,11 @@ fn sample_marked_hidden_claims(state: &mut TileLoop, me: &ProcessIdentity, store
     sample_marked_hidden_claims_with(state, &mut observe, &mut reveal);
 }
 
-fn sample_marked_hidden_claims_with<O, R>(state: &mut TileLoop, observe: &mut O, reveal: &mut R)
-where
+pub(super) fn sample_marked_hidden_claims_with<O, R>(
+    state: &mut TileLoop,
+    observe: &mut O,
+    reveal: &mut R,
+) where
     O: FnMut(
         &crate::model::WindowIdentity,
     )
@@ -231,11 +246,43 @@ where
     use crate::product_hide::ProductTeardown;
     use crate::product_hide::sys::UncertainHideObservation;
     let member_tokens = &state.member_tokens;
+    let last_hwnds = &state.last_hwnds;
+    let member_tags = &state.member_tags;
     let log_path = state.log_path.clone();
+    let mut retired_bound_unmarked: Vec<crate::native_guards::WindowKey> = Vec::new();
     state.hidden_claims.retain(|key, record| {
         if !record.claim.hide_uncertain {
             if member_tokens.contains_key(key) {
-                return true;
+                // Cheap candidate gate, inside the retain: raw-inventory
+                // absence, or a stored member tag that no longer reads
+                // live. Both reads are inventory/property checks - no
+                // process handle is acquired at the gate; only a
+                // candidate reaches the exact observation.
+                let absent = !last_hwnds.contains(&key.hwnd);
+                let tag_mismatch = !absent
+                    && member_tags.get(key).is_some_and(|stored| {
+                        !stored.is_empty()
+                            && !crate::native_guards::visible_lifetime_ok(
+                                stored,
+                                live_member_tag(key.hwnd).as_deref(),
+                            )
+                    });
+                if !absent && !tag_mismatch {
+                    return true;
+                }
+                // Candidate bound unmarked: the exact observation
+                // decides. Only `Retired` drops the record (the
+                // membership close/drop runs after the retain, while
+                // homing is still known); pending, confirmed, and
+                // ambiguous reads retain everything untouched.
+                let retired = matches!(
+                    observe(&record.claim),
+                    Ok(UncertainHideObservation::Retired)
+                );
+                if retired {
+                    retired_bound_unmarked.push(key.clone());
+                }
+                return !retired;
             }
             // Unbound unmarked residue (a failed one-shot recovery kept
             // cleared): exact lifetime-end retirement only. The product
@@ -278,6 +325,21 @@ where
             }
         }
     });
+    // Retired bound-unmarked keys close and drop here, before the
+    // admission preamble below can overwrite the key or re-admit a
+    // recycled generation as the old identity. The verified-close
+    // queue re-checks the stored tag and reads live-time homing
+    // while membership still stands; only this call's queued verdict
+    // drops the membership now (no pending-map re-read, so a stale
+    // entry can never false-positive). An unqueued key (tag still
+    // live, tagless, or unhomed) keeps its membership for the existing
+    // assignment/cleanup lanes - no close is inferred from empty or
+    // unreadable evidence, for this key or any other.
+    for key in retired_bound_unmarked {
+        if super::assignments::queue_verified_close(state, &key) {
+            drop_member_state(state, &key);
+        }
+    }
 }
 
 /// Narrow observation lane for an unmanageable fullscreen foreground: one
@@ -390,6 +452,9 @@ mod marked_sampling_tests {
         state
             .member_tokens
             .insert(key(8002), "w-bound-unmarked".to_owned());
+        // Present in the raw inventory with no stored-tag mismatch
+        // proof (synthetic fixture): the candidate gate stays closed.
+        state.last_hwnds.insert(8002);
         let observed: RefCell<Vec<u64>> = RefCell::new(Vec::new());
         let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
         let mut observe = |claim: &crate::model::WindowIdentity| {
@@ -404,7 +469,7 @@ mod marked_sampling_tests {
         assert_eq!(
             *observed.borrow(),
             vec![8001],
-            "ordinary bound unmarked records are skipped entirely"
+            "a bound unmarked record inside the inventory is not sampled"
         );
         assert!(reveals.borrow().is_empty(), "pending never posts a reveal");
         assert!(
@@ -510,6 +575,9 @@ mod marked_sampling_tests {
         state
             .member_tokens
             .insert(key(8009), "w-bound-unmarked".to_owned());
+        // Inside the raw inventory: the candidate gate stays closed
+        // for the whole test, steady ticks included.
+        state.last_hwnds.insert(8009);
         let ended: RefCell<bool> = RefCell::new(false);
         let observed: RefCell<Vec<u64>> = RefCell::new(Vec::new());
         let reveals: RefCell<Vec<u64>> = RefCell::new(Vec::new());
@@ -550,11 +618,11 @@ mod marked_sampling_tests {
         );
         assert!(
             !observed.borrow().contains(&8009),
-            "bound unmarked records are never sampled"
+            "an in-inventory bound unmarked record is never sampled"
         );
         assert!(
             state.hidden_claims.contains_key(&key(8009)),
-            "bound unmarked records are untouched"
+            "an in-inventory bound unmarked record is untouched"
         );
     }
 
