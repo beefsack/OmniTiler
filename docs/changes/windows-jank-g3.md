@@ -620,3 +620,97 @@ Both Windows feature configurations and the fixture crate passed their tests;
 scoped strict Clippy, formatting and anti-cheat passed. The fixture live
 legs and offline checks do not establish physical G3 or heavy-app
 behaviour.
+
+## Optimised release fixture results (2026-12-19)
+
+The same fixture and native settlement checks measured responsive 2-, 5-
+and 10-window switches and reflows in debug and optimised release builds.
+There were six samples per cell, before the topmost preimage optimisation.
+Trace-on owner busy time includes the unique relevant turns, not the idle
+gap between them. The reflow total sums the preceding and actuation turns
+per sample. Medians (maxima), ms:
+
+| Windows | Operation | Debug owner busy | Release owner busy |
+| ---: | --- | ---: | ---: |
+| 2 | Hide | 45.0 (48.6) | 33.3 (34.1) |
+| 2 | Reveal | 44.7 (59.0) | 30.0 (43.0) |
+| 2 | Reflow, both turns | 26.8 (34.4) | 32.0 (45.7) |
+| 5 | Hide | 54.1 (70.5) | 37.9 (38.7) |
+| 5 | Reveal | 63.6 (66.5) | 47.1 (55.3) |
+| 5 | Reflow, both turns | 40.0 (48.3) | 26.7 (28.1) |
+| 10 | Hide | 73.1 (80.7) | 54.4 (61.7) |
+| 10 | Reveal | 86.4 (87.3) | 72.3 (76.8) |
+| 10 | Reflow, preceding | 25.8 (30.0) | 17.2 (19.5) |
+| 10 | Reflow, actuation | 23.6 (25.3) | 16.3 (18.1) |
+| 10 | Reflow, both turns | 49.0 (54.8) | 33.4 (36.5) |
+
+The median longest single release switch turn was 35.0 ms on hide and
+42.1 ms on reveal. The 10-window reflow moved one existing tile plus
+the arrival; only three of six two-turn sums met 33 ms. Shared visibility
+polling was 10.0/21.5 ms on hide/reveal and durable ledger work 10.5/8.5 ms.
+The per-sample native apply remainder after those two costs was 18.1/19.7 ms
+at the median, including setters and proof work. Process metadata alone
+was 7.9/8.5 ms inside apply (overlapping subset), and visibility setters
+were 0.7/2.3 ms. Core tick time fell from 8.1/8.5 ms in debug to 2.4/2.6 ms
+in release; receipt reproof still took 5.2/6.5 ms. The reflow's two frame
+setters took 5.8 ms. Individual span medians need not sum.
+
+Receiver send-to-final bounds measure native changes, not owner busy time.
+Below are median midpoints [median lower, median upper] in ms, six samples
+per 10-window cell. A negative lower bound reflects the send bracket, not a
+negative duration.
+
+| Event | Debug trace off | Release trace off | Debug trace on | Release trace on |
+| --- | ---: | ---: | ---: | ---: |
+| Hide | 69.1 [52.6, 84.9] | 57.6 [42.8, 72.8] | 71.6 [55.8, 87.0] | 60.3 [41.7, 76.0] |
+| Reveal | 83.0 [68.3, 96.9] | 74.5 [60.5, 89.1] | 84.3 [68.3, 99.6] | 75.2 [60.2, 91.0] |
+| Reflow spawn | 30.9 [-1.9, 61.9] | 29.6 [-1.8, 60.9] | 28.9 [-1.9, 59.7] | 28.2 [-2.2, 58.2] |
+| Reflow close | 29.1 [19.5, 39.2] | 13.3 [3.6, 23.4] | 25.3 [15.6, 34.8] | 12.8 [3.0, 22.4] |
+
+Trace-off release first-to-last bounds were [34.9, 39.6] ms on hide and
+[51.1, 54.1] ms on reveal. The bounds do not resolve trace overhead or
+measure trace-off owner stalls. These results are fixture evidence only;
+the physical G3 and heavy-app feel checks remain open. The topmost
+preimage optimisation has offline coverage, not a measured live gain.
+
+## Windows settlement amendment (User 2026-12-19)
+
+Keep 16-33 ms as the responsive target. Accept the optimised release
+fixture results as the 0.1 baseline for 10 responsive windows: 54.4 ms
+hide, 72.3 ms reveal, and 33.4 ms reflow across both turns (maxima
+61.7/76.8/36.5 ms; reflow actuation alone 16.3 ms median, 18.1 ms max).
+This amends the [2026-12-18 budget condition](#windows-geometry-and-visibility-settlement-user-2026-12-18-option-1)
+and supersedes the remaining cheap-wins directive above. The target is
+not a pass claim. Keep synchronous native settlement on the owner and
+defer off-owner actuation past 0.1. Do not pursue the remaining read-view,
+intent and receipt-proof micro-optimisations. Attribute and fix regressions
+above the recorded baseline first; they do not automatically reopen
+worker actuation.
+
+Use physical G3 or dogfooding evidence to match any escalation to its
+symptom:
+
+- Objectionable paused/hung-target visibility stalls or heavy-app
+  visibility-poll stalls: consider off-owner synchronous visibility posts,
+  polling and readback only, with geometry still on the owner. Before
+  implementation, write a standalone design note proving cross-report
+  retirement and non-blocking owner input and observation service.
+- Off-owner geometry stays deferred unless physical testing finds
+  objectionable hung-target or multi-setter reflow stalls.
+
+These are prerequisites for a worker design, not an approved design:
+
+- Bound queued work and bind each immutable job to the exact window
+  lifetime, nonce, revision and target. Revalidate before posting, make
+  the recovery preimage durable before any effect, and join the actual
+  readback to current authority before retiring a claim.
+- Preserve arrival, visibility proof, focus, foreground proof and departure
+  ordering. Cancel only unposted jobs. Fence conflicting writes while a
+  native call may still land; never turn ambiguous or superseded work
+  into a success or retry it automatically. Prove retirement across
+  reports, including when an owning flight retires before the evidence.
+- Keep input and observation responsive without a synchronous owner join.
+  Bound the owner wait, not the foreign call: a wedged worker must not
+  admit overtaking posts, spawn replay workers or block shutdown and
+  recovery. The design must cover late return, lifetime reuse and recovery
+  while a call is pending.

@@ -111,6 +111,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-17: User decision: amend the [Rust unsafe guardrail](decisions/windows.md#rust-unsafe-guardrail) so the no-`unsafe impl Send`/`Sync` rule applies workspace-wide (every workspace crate, not only Windows FFI), enforced mechanically by `crates/tiler-core/tests/unsafe_guardrail.rs` (`cc78ca6f`).
 - 2026-12-17: User decision: amend [ordered core commands](decisions/commands.md#ordered-core-commands-and-latest-world-application) with snapshot-only `CurrentFocus` cuts, split-cut foreground refusal, isolated un-admitted cut drops and FIFO-position `Launch` boundaries; accept an entirely unseen foreground round-trip as a host limitation.
 - 2026-12-18: User decision: amend [Windows owner recovery](decisions/workspaces.md#windows-owner-workspace-storage-and-recovery) with ledger v5 and retained unconfirmed hide claims that standalone restore or a replacement owner can recover, without a long-lived watcher.
+- 2026-12-19: User decision: amend [Windows D4.2](decisions/windows.md#windows-async-window-positioning-swp_asyncwindowpos) to keep synchronous owner-thread settlement, accept the 0.1 release fixture baseline without changing the 16-33 ms target, and defer off-owner actuation past 0.1 under symptom-matched escalation.
 
 ## Tentative decisions
 
