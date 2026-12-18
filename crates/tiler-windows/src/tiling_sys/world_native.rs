@@ -524,7 +524,7 @@ impl<'a> LiveNative<'a> {
     /// carries the effective frame). Tiled rows require the exact live
     /// frame on the row output; membership-only rows (floating, no
     /// frame) require the proven view to name the row workspace.
-    /// Sticky and iconic read through. Never an echo: any gap fails.
+    /// Iconic rows prove logical membership only, not frame or view arrival; sticky rows read through.
     fn arrival_proven_for_row(
         &mut self,
         key: &WindowKey,
