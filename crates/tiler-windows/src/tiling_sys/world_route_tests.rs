@@ -1977,6 +1977,47 @@ fn drive_turn(
     .expect("active turn completes")
 }
 
+#[test]
+fn quiet_dir_watch_notify_consumes_pending_migrate_request() {
+    use crate::tiling::MIGRATE_WORKSPACE_REQUEST_FILE;
+
+    let (dir, store, areas, _) = route_dirs("quiet-migrate-notify");
+    let me = route_me();
+    let mut state = test_state();
+    assert!(matches!(
+        drive_turn(&mut state, &me, &dir, &store, &areas, false),
+        TickFlow::Idle
+    ));
+
+    let watch = super::dir_watch::DirWatch::watched_names(&dir).expect("watch temp dir");
+    let raw = watch.raw() as _;
+    // The malformed body exercises consume/refuse without native migration.
+    crate::storage::publish_no_overwrite(&dir, MIGRATE_WORKSPACE_REQUEST_FILE, b"not json", "test")
+        .expect("publish migrate request");
+    let wake = super::observe::pump_wait_with_intent(0, None, None, std::slice::from_ref(&raw));
+    assert!(
+        wake.notify && wake.full_turn(),
+        "directory notify reaches the tick"
+    );
+    assert!(watch.rearm());
+
+    inject_pending_suspend(Some(false));
+    inject_pending_elevated(Some(false));
+    inject_pending_observe(Vec::new(), Vec::new(), false);
+    // The outer wait's notify permits intake but is not itself tick work.
+    let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+    let consumed = !dir.join(MIGRATE_WORKSPACE_REQUEST_FILE).exists();
+    clear_pending_seams();
+    drop(watch);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        matches!(flow, TickFlow::Done),
+        "pending migrate promotes the turn"
+    );
+    assert!(consumed, "migrate poll consumes the pending request");
+}
+
 /// Stage a proved open gesture through the production START path: seed
 /// homing with the ordinary observation tick, script the process
 /// identity seams the native identity reads consume, then drain a real

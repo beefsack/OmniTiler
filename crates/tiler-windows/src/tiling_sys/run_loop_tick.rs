@@ -386,6 +386,7 @@ pub(super) fn run_active_tick(
         || dir.join(RESIZE_REQUEST_FILE).exists()
         || dir.join(DIRECTIONAL_REQUEST_FILE).exists()
         || dir.join(SEND_OUTPUT_REQUEST_FILE).exists()
+        || dir.join(MIGRATE_WORKSPACE_REQUEST_FILE).exists()
     {
         woke = true;
     }
