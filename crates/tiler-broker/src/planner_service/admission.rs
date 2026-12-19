@@ -209,7 +209,7 @@ impl PlannerEndpoint {
     }
 
     /// Armed auth state bound to this exact serving connection, if any.
-    fn armed_auth(&self, connection: &zbus::Connection) -> Option<&Arc<ServingAuth>> {
+    pub(super) fn armed_auth(&self, connection: &zbus::Connection) -> Option<&Arc<ServingAuth>> {
         self.serving_auth
             .as_ref()
             .filter(|auth| auth.is_bound_to(connection))

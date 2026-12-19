@@ -351,7 +351,6 @@ impl CapturePause {
                 }
             }
         }
-        drop(decision);
         if emit_true {
             self.emit_paused(connection, true).await;
         } else if emit_false {

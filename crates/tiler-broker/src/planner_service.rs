@@ -4,19 +4,17 @@
 //! `/com/omnitiler/Planner`, interface `com.omnitiler.Planner1`,
 //! methods `DiscoverWorld`, `DescribeWorld`, `QueueWorldCommand`,
 //! `TakeCommandResult`, `ReadWorldPresentation`, `ReadFloatIntent`,
-//! `WriteFloatIntent`, `ReadNativePreimage`, `WriteNativePreimage`. The world capture route carries the sole broker; the
-//! query/command routes share its backend; the intent routes carry the
-//! session-scoped opaque intent snapshot; the preimage routes carry the
-//! separate adapter-owned native-state preimage snapshot.
+//! `WriteFloatIntent`, `ReadNativePreimage`, and `WriteNativePreimage`,
+//! plus the Linux settings control plane. The capture-pause methods
+//! manage a single fail-open recording lease and send the GNOME adapter
+//! `CapturePauseChanged(b)` on transitions. The world capture route
+//! carries the sole broker; query/command routes share its backend.
 //!
-//! Boundary rules: no Rust-to-compositor calls except `org.freedesktop.DBus`
-//! identity/owner queries (`GetConnectionUnixUser` for same-UID caller
-//! verification, `GetId` plus `GetNameOwner(<selected trusted owner>)` for
-//! opaque-intent and native-preimage namespace derivation and live
-//! selected-owner authorization), no other persistence beyond the
-//! session-scoped opaque intent snapshot plus the separate native preimage
-//! snapshot, no
-//! tray coupling, no autostart, no native mutation. Bounded single-flight
+//! Boundary rules: no tray coupling, no autostart, no native window
+//! mutation. Besides bus-daemon identity, owner and namespace queries,
+//! diagnostics may read `ShellVersion` from the selected GNOME Shell
+//! owner. Runtime opaque intent and native window preimages are
+//! separate from the durable GNOME shortcut ledger. Bounded single-flight
 //! endpoint handling via independent world-capture, intent, and preimage
 //! non-queuing async locks (the query/command routes are short broker
 //! critical sections under the backend mutex and never take the capture
@@ -68,6 +66,7 @@ mod capture_pause;
 mod diagnostics;
 mod interface;
 mod serving;
+mod shortcut_preimage;
 
 pub use serving::run;
 
@@ -138,6 +137,7 @@ pub struct PlannerEndpoint {
     /// drainer (disconnect release) and per-arm expiry sleepers.
     /// Cloned endpoints share one lease.
     capture_pause: Arc<capture_pause::CapturePause>,
+    shortcut_preimage_path: Option<std::path::PathBuf>,
     /// Per-serving-connection ordered authorization cache. Remains `None`
     /// for endpoints attached directly to an object server (tests and other
     /// local seams): those cache nothing and query the bus live. The armed
@@ -184,6 +184,11 @@ impl PlannerEndpoint {
             intent_lock: Arc::new(async_lock::Mutex::new(())),
             preimage_lock: Arc::new(async_lock::Mutex::new(())),
             capture_pause: capture_pause::CapturePause::new(host),
+            shortcut_preimage_path: if host == Host::Gnome {
+                shortcut_preimage::gnome_shortcut_preimage_path()
+            } else {
+                None
+            },
             serving_auth: None,
             log: BrokerLog::default(),
             #[cfg(test)]
@@ -200,6 +205,13 @@ impl PlannerEndpoint {
     pub(crate) fn with_log(mut self, log: BrokerLog) -> Self {
         self.world.set_log(log.clone());
         self.log = log;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_shortcut_preimage_path(mut self, path: std::path::PathBuf) -> Self {
+        self.shortcut_preimage_path = Some(path);
         self
     }
 

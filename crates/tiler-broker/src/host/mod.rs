@@ -270,9 +270,11 @@ mod tests {
             ("gnome", Host::Gnome, HostReason::Explicit),
             ("auto", Host::Gnome, HostReason::Auto),
         ] {
-            let selection =
-                parse_service_args(&[format!("--host={value}"), "--debug".into()], Some("GNOME"))
-                    .expect("joined host flag is valid");
+            let selection = parse_service_args(
+                &[format!("--host={value}"), "--debug".into()],
+                Some("GNOME"),
+            )
+            .expect("joined host flag is valid");
             assert_eq!(selection.host, HostSelection::new(host, reason));
             assert!(selection.debug);
         }

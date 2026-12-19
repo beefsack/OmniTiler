@@ -17,6 +17,8 @@
 
 mod client;
 mod codec;
+#[cfg(target_os = "linux")]
+mod dbus_client;
 mod error;
 mod frames;
 mod health;
@@ -40,6 +42,8 @@ use crate::diagnostics::ActiveLogLevel;
 
 pub use client::*;
 pub use codec::*;
+#[cfg(target_os = "linux")]
+pub use dbus_client::*;
 pub use error::*;
 pub use frames::*;
 pub use health::*;

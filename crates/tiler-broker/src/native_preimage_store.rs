@@ -843,7 +843,7 @@ mod tests {
         let ns = namespace("bus-preimage", ":1.7");
         // Mixed partial records ride one snapshot: untouched slots stay
         // null, and `[]` desktops (sticky) differs from null (untouched).
-        let records = vec![
+        let records = [
             NativePreimage {
                 win: "win-full".to_owned(),
                 maximize_mode: Some(3),

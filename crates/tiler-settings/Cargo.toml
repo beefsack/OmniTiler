@@ -17,5 +17,8 @@ zip = { version = "8.6", default-features = false, features = ["deflate-flate2"]
 # Select the pure-Rust miniz_oxide backend for zip's flate2 dependency.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
 [lints]
 workspace = true

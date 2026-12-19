@@ -44,7 +44,6 @@ pub(super) fn decide_owner_signal(
         None,
         None,
         None,
-        None,
     )
 }
 
@@ -55,8 +54,7 @@ fn decide_owner_signal_with_world(
     planner_name_acquired: &mut bool,
     world: Option<&WorldService>,
     auth: Option<&ServingAuth>,
-    capture: Option<&CapturePause>,
-    connection: Option<&zbus::Connection>,
+    capture: Option<(&CapturePause, &zbus::Connection)>,
 ) -> zbus::Result<OwnerSignalDecision> {
     if !message
         .header()
@@ -117,7 +115,7 @@ fn decide_owner_signal_with_world(
         if let Some(world) = world {
             world.retire_bus_sender(&name);
         }
-        if let (Some(capture), Some(connection)) = (capture, connection) {
+        if let Some((capture, connection)) = capture {
             capture.release_on_disconnect(&name, connection);
         }
     }
@@ -463,16 +461,11 @@ pub(super) fn publish_serving_endpoint_inner(
 ) -> zbus::Result<(Arc<ServingAuth>, ServingObserver)> {
     let trusted_name = endpoint.world.host().trusted_owner_name();
     let (auth, messages) = crate::serving_auth::arm(connection, trusted_name)?;
-    let our_unique = connection.unique_name().map(ToString::to_string);
-    let log = endpoint.log.clone();
     let observer = spawn_serving_observer(
         connection,
         messages,
-        endpoint.world.clone(),
+        &endpoint,
         Arc::clone(&auth),
-        Some(Arc::clone(&endpoint.capture_pause)),
-        our_unique,
-        log,
         drainer_exited,
     )?;
 
@@ -519,16 +512,16 @@ pub(super) fn publish_serving_endpoint_inner(
 fn spawn_serving_observer(
     connection: &Connection,
     messages: MessageIterator,
-    world: WorldService,
+    endpoint: &PlannerEndpoint,
     auth: Arc<ServingAuth>,
-    capture: Option<Arc<CapturePause>>,
-    our_unique: Option<String>,
-    log: BrokerLog,
     drainer_exited: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> zbus::Result<ServingObserver> {
     let thread_connection = connection.clone();
     let thread_auth = Arc::clone(&auth);
-    let thread_capture = capture;
+    let thread_capture = Arc::clone(&endpoint.capture_pause);
+    let world = endpoint.world.clone();
+    let our_unique = connection.unique_name().map(ToString::to_string);
+    let log = endpoint.log.clone();
     let thread_log = log.clone();
     let thread = std::thread::Builder::new()
         .name("planner-serving-receive".to_owned())
@@ -539,7 +532,7 @@ fn spawn_serving_observer(
                 messages,
                 &world,
                 &thread_auth,
-                thread_capture.as_deref(),
+                Some(&thread_capture),
                 our_unique.as_deref(),
                 &thread_log,
             );
@@ -615,8 +608,7 @@ pub(super) fn run_serving_receive_loop(
                 &mut planner_name_acquired,
                 Some(world),
                 Some(auth),
-                capture,
-                Some(connection.inner()),
+                capture.map(|pause| (pause, connection.inner())),
             ) {
                 Ok(OwnerSignalDecision::SkippedMalformed) => {
                     log.owner_signal_skipped("malformed-signal");

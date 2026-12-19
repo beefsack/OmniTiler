@@ -1218,6 +1218,21 @@ impl PlannerEndpoint {
         }
     }
 
+    /// Restore the shortcut ledger only for the authenticated GNOME Shell owner.
+    #[zbus(name = "RestoreShortcutPreimage")]
+    async fn restore_shortcut_preimage(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> Result<(), super::shortcut_preimage::ShortcutPreimageError> {
+        super::shortcut_preimage::handle_restore_shortcut_preimage(
+            self,
+            &header,
+            emitter.connection(),
+        )
+        .await
+    }
+
     /// Diagnostics control: switch this serving lifetime's broker log
     /// threshold. The existing fail-closed same-UID authorization runs before
     /// the level string is validated, so an unauthorized caller always sees
@@ -1247,5 +1262,59 @@ impl PlannerEndpoint {
         };
         self.log.set_level(applied);
         Ok(applied.token().to_owned())
+    }
+
+    /// Diagnostics health snapshot (S1 Linux envelope). Same-UID
+    /// authorization first, exactly like `GetSanitizedWorldSummary` (no
+    /// compositor ownership is required of the caller), then the
+    /// tied-owner snapshot from [`crate::health`]: daemon version, the
+    /// live log level, and - GNOME only - the connected selected
+    /// owner's `ShellVersion`, UID-verified and fenced to this request
+    /// there. `capture_armed`/`workspace_mode`/`host` have no honest
+    /// broker source yet and stay omitted. An unrepresentable live log
+    /// threshold surfaces as `Planner1.Unavailable`.
+    #[zbus(name = "GetHealthSnapshot")]
+    async fn get_health_snapshot(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> Result<String, PlannerError> {
+        const OP: &str = "get-health-snapshot";
+        if self
+            .authorize_caller(emitter.connection(), &header)
+            .await
+            .is_none()
+        {
+            log_world_rejection(&self.log, OP, BrokerReason::Unauthorized);
+            return Err(PlannerError::Unauthorized);
+        }
+        let connection = emitter.connection();
+        let auth = self.armed_auth(connection);
+        let target = auth.and_then(|auth| auth.claim_request(&header));
+        match crate::health::health_snapshot_json(
+            connection,
+            self.world.host(),
+            auth.map(|auth| auth.as_ref()),
+            target,
+            self.log.level(),
+            0,
+        )
+        .await
+        {
+            Some(snapshot) => Ok(snapshot),
+            None => {
+                self.log.log(
+                    Level::Warn,
+                    Event::BrokerFault,
+                    &[
+                        Field::text(FieldKey::Op, OP),
+                        Field::text(FieldKey::Reason, "snapshot-unavailable"),
+                    ],
+                );
+                Err(PlannerError::Unavailable(
+                    "health snapshot unavailable".to_owned(),
+                ))
+            }
+        }
     }
 }

@@ -14,6 +14,7 @@ pub mod world_service;
 
 pub(crate) mod broker_log;
 pub(crate) mod float_intent_store;
+pub(crate) mod health;
 pub(crate) mod native_preimage_store;
 pub(crate) mod serving_auth;
 

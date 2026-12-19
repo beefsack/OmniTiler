@@ -1986,6 +1986,7 @@ dependencies = [
  "tiler-core",
  "tiler-log",
  "tiler-protocol",
+ "tiler-settings",
  "zbus",
 ]
 
@@ -2073,6 +2074,7 @@ dependencies = [
  "tiler-core",
  "tiler-log",
  "time",
+ "zbus",
  "zip",
 ]
 
