@@ -62,6 +62,7 @@
 - Why: shares one Linux D-Bus broker cleanly across KDE and GNOME while eliminating KDE's steady-state D-Bus auth RTT overhead.
 - Rejected: keeping `crates/omnitiler/` KDE-coupled, writing a second broker for GNOME, probing bus names (races compositor registration), or requiring `--host` (breaks existing KDE launch units).
 - Assumes / revisit if: KDE and GNOME use the user session D-Bus. Revisit transport if a future desktop requires a non-D-Bus transport; revisit `--host=<val>` and the `"not-kwin-owner"` wire reason in Wave 3 GNOME.
+  Wave 3 resolution (User 2026-12-19): accept `--host=<val>` alongside `--host <val>` and use `not-compositor-owner` for refusal when the caller does not own the selected compositor name. The former wire token is not accepted.
 - Status: active, User 2026-12-02; host selection approved 2026-12-04 (D5.1).
 
 ### KWin-to-Rust migration routes

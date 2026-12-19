@@ -110,7 +110,7 @@ function sanitizeCorrelation(value: string): string {
 }
 
 const WRITE_FAILURE_REASONS: ReadonlySet<string> = new Set([
-    "invalid-request", "invalid-members", "unauthorized", "not-kwin-owner",
+    "invalid-request", "invalid-members", "unauthorized", "not-compositor-owner",
     "store-unavailable", "namespace-unavailable", "unavailable",
 ]);
 const READ_DEGRADED_REASONS: ReadonlySet<string> = new Set([

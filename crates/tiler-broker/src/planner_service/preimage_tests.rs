@@ -111,7 +111,7 @@ fn private_bus_kwin_owner_preimage_coupled_roundtrip() {
             serde_json::from_str(&call_intent(&outsider_proxy, method, &body))
                 .expect("rejection is JSON");
         assert_eq!(rejected["outcome"], "rejected", "{method}");
-        assert_eq!(rejected["reason"], "not-kwin-owner", "{method}");
+        assert_eq!(rejected["reason"], "not-compositor-owner", "{method}");
         assert_eq!(rejected["v"], 1, "{method}");
     }
     // Missing content reads plain empty before any write.
@@ -537,7 +537,7 @@ fn private_bus_gnome_selected_owner_preimage_roundtrip_and_restart() {
             serde_json::from_str(&call_intent(&kde_proxy, method, &body))
                 .expect("rejection is JSON");
         assert_eq!(rejected["outcome"], "rejected", "{method}");
-        assert_eq!(rejected["reason"], "not-kwin-owner", "{method}");
+        assert_eq!(rejected["reason"], "not-compositor-owner", "{method}");
         assert_eq!(rejected["v"], 1, "{method}");
     }
     let proxy = intent_proxy(&owner);

@@ -609,13 +609,13 @@ impl PlannerEndpoint {
             .await
         {
             Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = intent_rejection(&parsed.correlation, "not-kwin-owner");
+            Err("not-compositor-owner") => {
+                let reply = intent_rejection(&parsed.correlation, "not-compositor-owner");
                 return Ok(finish(
                     guard,
                     "rejected",
                     None,
-                    Some("not-kwin-owner"),
+                    Some("not-compositor-owner"),
                     reply,
                 ));
             }
@@ -724,13 +724,13 @@ impl PlannerEndpoint {
             .await
         {
             Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = intent_rejection(&parsed.correlation, "not-kwin-owner");
+            Err("not-compositor-owner") => {
+                let reply = intent_rejection(&parsed.correlation, "not-compositor-owner");
                 return Ok(finish(
                     guard,
                     "rejected",
                     None,
-                    Some("not-kwin-owner"),
+                    Some("not-compositor-owner"),
                     reply,
                 ));
             }
@@ -840,13 +840,13 @@ impl PlannerEndpoint {
             .await
         {
             Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = preimage_rejection(&parsed.correlation, "not-kwin-owner");
+            Err("not-compositor-owner") => {
+                let reply = preimage_rejection(&parsed.correlation, "not-compositor-owner");
                 return Ok(finish(
                     guard,
                     "rejected",
                     None,
-                    Some("not-kwin-owner"),
+                    Some("not-compositor-owner"),
                     reply,
                 ));
             }
@@ -955,13 +955,13 @@ impl PlannerEndpoint {
             .await
         {
             Ok(namespace) => namespace,
-            Err("not-kwin-owner") => {
-                let reply = preimage_rejection(&parsed.correlation, "not-kwin-owner");
+            Err("not-compositor-owner") => {
+                let reply = preimage_rejection(&parsed.correlation, "not-compositor-owner");
                 return Ok(finish(
                     guard,
                     "rejected",
                     None,
-                    Some("not-kwin-owner"),
+                    Some("not-compositor-owner"),
                     reply,
                 ));
             }

@@ -286,7 +286,7 @@ describe("world native preimage (recovery transport prerequisite)", () => {
             const read = f.lastCall("ReadNativePreimage");
             read.callback(JSON.stringify({
                 v: 1, correlation_id: requestCorrelation(read),
-                outcome: "rejected", records: [], reason: "not-kwin-owner",
+                outcome: "rejected", records: [], reason: "not-compositor-owner",
             }));
             assert.equal(store.isHydrated("gen-1"), true);
             assert.equal(store.isAvailable("gen-1"), false);

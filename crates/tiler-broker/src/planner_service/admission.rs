@@ -192,7 +192,7 @@ async fn authorize_intent_sender(
         return Err("namespace-unavailable");
     };
     if !namespace.authorizes_sender(sender) {
-        return Err("not-kwin-owner");
+        return Err("not-compositor-owner");
     }
     Ok(namespace)
 }
@@ -278,15 +278,15 @@ impl PlannerEndpoint {
             return authorize_intent_sender(connection, sender, self.world.host()).await;
         };
         let Some(target) = auth.claim_request(header) else {
-            return Err("not-kwin-owner");
+            return Err("not-compositor-owner");
         };
         if !auth.wait_for_processed(target).await {
-            return Err("not-kwin-owner");
+            return Err("not-compositor-owner");
         }
         // A request queued before acquisition must not authorize merely
         // because its barrier later polls after the boundary was processed.
         if !auth.planner_name_acquired_for(target) {
-            return Err("not-kwin-owner");
+            return Err("not-compositor-owner");
         }
         let namespace = resolve_armed_namespace(auth, connection, target)
             .await
@@ -295,10 +295,10 @@ impl PlannerEndpoint {
         // owner read itself also fails closed when terminal loss was observed,
         // and this final check covers a loss racing the return.
         if auth.is_closed() {
-            return Err("not-kwin-owner");
+            return Err("not-compositor-owner");
         }
         if !namespace.authorizes_sender(sender) {
-            return Err("not-kwin-owner");
+            return Err("not-compositor-owner");
         }
         Ok(namespace)
     }

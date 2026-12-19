@@ -2484,8 +2484,8 @@ v2 presentation relay are unchanged.
   these five keys. They carry no capture source, watermark, clock or
   gesture associations. Transport failures without an in-band reply are
   unchanged.
-  Authorization failures retain their transport reasons (`unauthorized`,
-  `namespace-unavailable`, `not-kwin-owner`).
+  Authorization failures use the transport reasons `unauthorized`,
+  `namespace-unavailable`, and `not-compositor-owner`.
   A `generation-mismatch` settings rejection causes KDE to start a fresh
   handshake and then send settings for the newly granted generation, not
   retry the rejected generation's settings. Capture-path rejections keep

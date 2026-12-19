@@ -7746,7 +7746,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             return true;
         }
         if (!bound) {
-            const authDefinitive = rejection.kind === "unauthorized" || rejection.kind === "not-kwin-owner" ||
+            const authDefinitive = rejection.kind === "unauthorized" || rejection.kind === "not-compositor-owner" ||
                 rejection.kind === "namespace-unavailable";
             if (batch !== undefined && !authDefinitive) {
                 // An unbound/mismatched refusal proves nothing about inline
@@ -7848,7 +7848,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (retryDefinitive(flight, batch, headOp)) return true;
             return true;
         }
-        if (rejection.kind === "unauthorized" || rejection.kind === "not-kwin-owner" ||
+        if (rejection.kind === "unauthorized" || rejection.kind === "not-compositor-owner" ||
             rejection.kind === "namespace-unavailable") {
             flightBatches.delete(flight.source);
             state.releaseFlight(flight.source);

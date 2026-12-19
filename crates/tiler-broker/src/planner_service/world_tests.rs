@@ -72,7 +72,7 @@ fn private_bus_world_broker_splits_capture_and_query_roles() {
     ))
     .expect("rejection is JSON");
     assert_eq!(denied["outcome"], "rejected");
-    assert_eq!(denied["kind"], "not-kwin-owner");
+    assert_eq!(denied["kind"], "not-compositor-owner");
     let denied: serde_json::Value = serde_json::from_str(&call_intent(
         &outsider_proxy,
         DISCOVERY_METHOD,
@@ -80,7 +80,7 @@ fn private_bus_world_broker_splits_capture_and_query_roles() {
     ))
     .expect("rejection is JSON");
     assert_eq!(denied["outcome"], "rejected");
-    assert_eq!(denied["kind"], "not-kwin-owner");
+    assert_eq!(denied["kind"], "not-compositor-owner");
     // The independent query/command role needs no KWin ownership:
     // reads report not-ready, queues file.
     let not_ready: serde_json::Value = serde_json::from_str(&call_intent(
@@ -191,7 +191,7 @@ fn private_bus_wait_wake_end_to_end_does_not_block_queue() {
     ))
     .expect("rejection is JSON");
     assert_eq!(rejected["outcome"], "rejected");
-    assert_eq!(rejected["kind"], "not-kwin-owner");
+    assert_eq!(rejected["kind"], "not-compositor-owner");
     // Queue from the independent command role while the wait is parked:
     // the parked call must complete on the wake event, never by sleeping
     // out the production lease.

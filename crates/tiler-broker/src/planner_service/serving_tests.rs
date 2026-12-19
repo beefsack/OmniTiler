@@ -903,7 +903,7 @@ fn private_bus_auth_cache_owner_transfer_and_loss_decisions() {
 
     discovery_accepted(&proxy_a, "auth-cache", 0);
     // The future owner is same-UID but not the selected compositor yet.
-    discovery_rejected(&proxy_b, "auth-cache", 1, "not-kwin-owner");
+    discovery_rejected(&proxy_b, "auth-cache", 1, "not-compositor-owner");
     let warmup = monitor.segment(&server, 2);
     assert_eq!(
         daemon_call_count(&warmup, "GetConnectionUnixUser"),
@@ -922,7 +922,7 @@ fn private_bus_auth_cache_owner_transfer_and_loss_decisions() {
     owner_b
         .request_name(kwin_service())
         .expect("new owner claims KWin name");
-    discovery_rejected(&proxy_a, "auth-cache", 3, "not-kwin-owner");
+    discovery_rejected(&proxy_a, "auth-cache", 3, "not-compositor-owner");
     // The new owner authorizes only after its claim became visible.
     discovery_accepted(&proxy_b, "auth-cache", 4);
     // Final loss with no successor keeps every caller unauthorized.
@@ -1029,7 +1029,7 @@ fn private_bus_auth_cache_unarmed_path_keeps_live_queries() {
         "{first_owner:?}"
     );
 
-    discovery_rejected(&outsider_proxy, "auth-cache", 1, "not-kwin-owner");
+    discovery_rejected(&outsider_proxy, "auth-cache", 1, "not-compositor-owner");
     let outsider_calls = monitor.segment(&server, 3);
     assert_eq!(
         daemon_call_count(&outsider_calls, "GetConnectionUnixUser"),

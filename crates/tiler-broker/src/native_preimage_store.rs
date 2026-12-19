@@ -55,12 +55,12 @@
 //! `ReadNativePreimage({"v":1,"correlation_id":..})` returns `ok` with
 //! `records`/`stored`/`returned`, or `degraded` empty with
 //! `namespace-unavailable|unreadable|corrupt`, or
-//! `rejected` with `unauthorized|not-kwin-owner`.
+//! `rejected` with `unauthorized|not-compositor-owner`.
 //! `WriteNativePreimage({"v":1,"correlation_id":..,"records":[<record in
 //! the selected host's shape>..]})` persists the full
 //! preimage snapshot (empty `records` clears; a record in the other
 //! host's shape rejects without touching disk) and returns `stored`, or
-//! `rejected` (`unauthorized|not-kwin-owner|invalid-request|
+//! `rejected` (`unauthorized|not-compositor-owner|invalid-request|
 //! invalid-members`), or `unavailable` (`namespace-unavailable|
 //! store-unavailable`). Oversize wire requests fail as `Unavailable`; an
 //! oversized serialized snapshot rejects before replacing the file.

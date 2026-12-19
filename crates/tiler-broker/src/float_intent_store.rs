@@ -42,10 +42,10 @@
 //! `ReadFloatIntent({"v":2,"correlation_id":..})` returns `ok` with
 //! `records`/`stored`/`returned`, or `degraded` empty with
 //! `namespace-unavailable|unreadable|corrupt|namespace-mismatch`, or
-//! `rejected` with `unauthorized|not-kwin-owner`.
+//! `rejected` with `unauthorized|not-compositor-owner`.
 //! `WriteFloatIntent({"v":2,"correlation_id":..,"records":[{win,data}..]})`
 //! persists the full opaque snapshot (empty `records` clears) and returns
-//! `stored`, or `rejected` (`unauthorized|not-kwin-owner|invalid-request|
+//! `stored`, or `rejected` (`unauthorized|not-compositor-owner|invalid-request|
 //! invalid-members`), or `unavailable` (`namespace-unavailable|
 //! store-unavailable`). Oversize bodies fail closed as `Unavailable` errors.
 //! Logs carry only the validated correlation (or `-`), op, outcome, record

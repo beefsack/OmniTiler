@@ -755,7 +755,7 @@ fn private_bus_inline_untrusted_same_uid_cannot_send() {
     );
     let denied = call_world(&outsider_proxy, &denied_capture);
     assert_eq!(denied["outcome"], "rejected", "{denied}");
-    assert_eq!(denied["kind"], "not-kwin-owner", "{denied}");
+    assert_eq!(denied["kind"], "not-compositor-owner", "{denied}");
 
     // The refused call did not advance the source floor, rotate, or
     // execute anything: the owner's same-sequence capture is admitted and
@@ -959,7 +959,7 @@ fn private_bus_b6_strict_ingress_precedence_and_no_state_effects() {
     );
     assert_eq!(
         call_rejected_kind(&outsider_proxy, WAIT_METHOD, &dup_wait),
-        "not-kwin-owner"
+        "not-compositor-owner"
     );
 
     // Authorized top-level duplicates on all four endpoints -> malformed.

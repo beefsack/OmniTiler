@@ -105,7 +105,7 @@ fn private_bus_kwin_owner_roundtrip_persists_opaque_snapshot() {
     ))
     .expect("rejection is JSON");
     assert_eq!(rejected["outcome"], "rejected");
-    assert_eq!(rejected["reason"], "not-kwin-owner");
+    assert_eq!(rejected["reason"], "not-compositor-owner");
     // Settled opaque records persist the full snapshot through the wire.
     let stored: serde_json::Value = serde_json::from_str(&call_intent(
             &proxy,
@@ -243,7 +243,7 @@ fn private_bus_gnome_selected_owner_authorizes_and_fails_closed() {
     ))
     .expect("rejection is JSON");
     assert_eq!(rejected["outcome"], "rejected");
-    assert_eq!(rejected["reason"], "not-kwin-owner");
+    assert_eq!(rejected["reason"], "not-compositor-owner");
     let stored: serde_json::Value = serde_json::from_str(&call_intent(
         &owner_proxy,
         WRITE,
