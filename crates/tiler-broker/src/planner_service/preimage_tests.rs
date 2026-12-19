@@ -153,6 +153,11 @@ fn private_bus_kwin_owner_preimage_coupled_roundtrip() {
     assert_eq!(read["records"].as_array().expect("array").len(), 2);
     assert_eq!(read["records"][0]["win"], "win-a");
     assert_eq!(read["records"][0]["maximize_mode"], 3);
+    // KDE replies keep the exact five-key v1 shape.
+    assert_eq!(
+        read["records"][0].as_object().expect("record object").len(),
+        5
+    );
     assert_eq!(read["records"][0]["fullscreen"], true);
     assert_eq!(
         read["records"][0]["desktops"],
@@ -289,6 +294,24 @@ fn private_bus_kwin_owner_preimage_coupled_roundtrip() {
     .expect("read reply is JSON");
     assert_eq!(reread["stored"], 2);
     assert_eq!(reread["records"][0]["win"], "win-a");
+    // A GNOME-shaped record refuses under the KDE host without touching
+    // the stored snapshot.
+    let wrong_host: serde_json::Value = serde_json::from_str(&call_intent(
+            &proxy,
+            WRITE,
+            r#"{"v":1,"correlation_id":"preimage-rt-xhost","records":[{"win":"42","maximize_mode":2,"fullscreen":false,"sticky":true,"workspaces":["ws-1"]}]}"#,
+        ))
+        .expect("rejection is JSON");
+    assert_eq!(wrong_host["outcome"], "rejected");
+    assert_eq!(wrong_host["reason"], "invalid-request");
+    assert_eq!(wrong_host["v"], 1);
+    let kept: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-rt-xhost-r"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(kept["stored"], 2);
     // Explicit replacement swaps the full snapshot; empty clears.
     let replaced: serde_json::Value = serde_json::from_str(&call_intent(
         &proxy,
@@ -421,5 +444,294 @@ fn private_bus_preimage_symlinked_slot_fails_closed() {
     assert_eq!(write["outcome"], "unavailable");
     assert_eq!(write["reason"], "store-unavailable");
     assert_eq!(std::fs::read(&foreign).expect("foreign"), sentinel);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Claim any trusted well-known name on the private bus, waiting for a
+/// prior owner's disconnect to release it (mirrors `claim_kwin_name`).
+fn claim_trusted_name(connection: &Connection, well_known: &str) {
+    connection
+        .request_name(well_known)
+        .expect("request name on private bus");
+    let proxy = zbus::blocking::fdo::DBusProxy::new(connection).expect("bus proxy");
+    let service: zbus::names::BusName<'_> = well_known.try_into().expect("service name");
+    let ours = connection.unique_name().map(|name| name.to_string());
+    let start = std::time::Instant::now();
+    loop {
+        match proxy.get_name_owner(service.clone()) {
+            Ok(owner) if Some(owner.to_string()) == ours => return,
+            _ if start.elapsed() < std::time::Duration::from_secs(5) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => panic!("could not claim {well_known} on private bus"),
+        }
+    }
+}
+
+/// Wait until the planner service name has no owner (the prior serving
+/// connection was dropped), so the next serving connection can claim it.
+fn wait_planner_name_free(observer: &Connection) {
+    let proxy = zbus::blocking::fdo::DBusProxy::new(observer).expect("bus proxy");
+    let service: zbus::names::BusName<'_> = SERVICE.try_into().expect("service name");
+    let start = std::time::Instant::now();
+    loop {
+        match proxy.get_name_owner(service.clone()) {
+            Err(_) => return,
+            Ok(_) if start.elapsed() < std::time::Duration::from_secs(5) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(owner) => panic!("planner name still owned by {owner}"),
+        }
+    }
+}
+
+#[test]
+fn private_bus_gnome_selected_owner_preimage_roundtrip_and_restart() {
+    use crate::native_preimage_store::READ_METHOD as READ;
+    use crate::native_preimage_store::WRITE_METHOD as WRITE;
+    let bus = PrivateBus::start();
+    let server = bus.session();
+    let root = fresh_intent_root()
+        .unwrap_or_else(|err| panic!("temp dir unavailable for hermetic preimage test: {err}"));
+    serve_intent_endpoint(
+        &server,
+        PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone()),
+    );
+    // Nobody owns org.gnome.Shell yet: the selected-owner namespace is
+    // unresolvable even for a peer owning the KDE name, and nothing
+    // is persisted.
+    let kde_peer = bus.session();
+    claim_trusted_name(&kde_peer, Host::Kde.trusted_owner_name());
+    let kde_proxy = intent_proxy(&kde_peer);
+    let degraded: serde_json::Value = serde_json::from_str(&call_intent(
+        &kde_proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-gnome-neg-1"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(degraded["outcome"], "degraded");
+    assert_eq!(degraded["reason"], "namespace-unavailable");
+    let unavailable: serde_json::Value = serde_json::from_str(&call_intent(
+        &kde_proxy,
+        WRITE,
+        r#"{"v":1,"correlation_id":"preimage-gnome-neg-2","records":[{"win":"42","maximize_mode":2,"fullscreen":false,"sticky":true,"workspaces":["ws-1"]}]}"#,
+    ))
+    .expect("write reply is JSON");
+    assert_eq!(unavailable["outcome"], "unavailable");
+    assert_eq!(unavailable["reason"], "namespace-unavailable");
+    assert!(
+        !root.join("omnitiler").exists(),
+        "refused writes persist nothing"
+    );
+    // The selected GNOME owner authorizes; the KDE-name peer is the
+    // wrong selected owner and rejects in-band on both routes.
+    let owner = bus.session();
+    claim_trusted_name(&owner, Host::Gnome.trusted_owner_name());
+    for method in [READ, WRITE] {
+        let body = if method == WRITE {
+            r#"{"v":1,"correlation_id":"preimage-gnome-out-1","records":[{"win":"42","maximize_mode":2,"fullscreen":false,"sticky":true,"workspaces":["ws-1"]}]}"#.to_owned()
+        } else {
+            r#"{"v":1,"correlation_id":"preimage-gnome-out-1"}"#.to_owned()
+        };
+        let rejected: serde_json::Value =
+            serde_json::from_str(&call_intent(&kde_proxy, method, &body))
+                .expect("rejection is JSON");
+        assert_eq!(rejected["outcome"], "rejected", "{method}");
+        assert_eq!(rejected["reason"], "not-kwin-owner", "{method}");
+        assert_eq!(rejected["v"], 1, "{method}");
+    }
+    let proxy = intent_proxy(&owner);
+    let stored: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        WRITE,
+        r#"{"v":1,"correlation_id":"preimage-gnome-rt-1","records":[{"win":"42","maximize_mode":2,"fullscreen":false,"sticky":true,"workspaces":["ws-1"]},{"win":"43","maximize_mode":null,"fullscreen":true,"sticky":null,"workspaces":null},{"win":"44","maximize_mode":null,"fullscreen":null,"sticky":true,"workspaces":null}]}"#,
+    ))
+    .expect("write reply is JSON");
+    assert_eq!(stored["outcome"], "stored");
+    assert_eq!(stored["stored"], 3);
+    assert_eq!(stored["v"], 1);
+    // The envelope binds the selected GNOME host beside bus and owner,
+    // and the records carry the GNOME shape only: sticky is stored
+    // independently of the known workspace membership on win 42.
+    let raw = std::fs::read_to_string(root.join("omnitiler").join("native-preimage.json"))
+        .expect("stored file");
+    assert!(raw.contains("\"host\":\"gnome\""), "{raw}");
+    assert!(raw.contains("\"sticky\":true"), "{raw}");
+    assert!(raw.contains("\"workspaces\":[\"ws-1\"]"), "{raw}");
+    assert!(!raw.contains("\"desktops\""), "{raw}");
+    assert!(!raw.contains("\"stacking\""), "{raw}");
+    let read: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-gnome-rt-2"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(read["outcome"], "ok");
+    assert_eq!(read["stored"], 3);
+    assert_eq!(read["returned"], 3);
+    assert_eq!(read["records"][0]["win"], "42");
+    assert_eq!(read["records"][0]["maximize_mode"], 2);
+    assert_eq!(read["records"][0]["fullscreen"], false);
+    assert_eq!(read["records"][0]["sticky"], true);
+    assert_eq!(
+        read["records"][0]["workspaces"],
+        serde_json::json!(["ws-1"])
+    );
+    assert!(read["records"][0].get("desktops").is_none());
+    assert!(read["records"][0].get("stacking").is_none());
+    // Untouched GNOME slots stay null, independently of each other.
+    assert_eq!(read["records"][1]["maximize_mode"], serde_json::Value::Null);
+    assert_eq!(read["records"][1]["fullscreen"], true);
+    assert_eq!(read["records"][1]["sticky"], serde_json::Value::Null);
+    assert_eq!(read["records"][1]["workspaces"], serde_json::Value::Null);
+    assert_eq!(read["records"][2]["sticky"], true);
+    assert_eq!(read["records"][2]["workspaces"], serde_json::Value::Null);
+    // A KDE-shaped record refuses under the GNOME host, a structurally
+    // incomplete GNOME record refuses as invalid-request, and neither
+    // touches the stored snapshot.
+    let wrong_host: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        WRITE,
+        &format!(
+            "{{\"v\":1,\"correlation_id\":\"preimage-gnome-xhost\",\"records\":[{}]}}",
+            preimage_record_body("win-kde"),
+        ),
+    ))
+    .expect("rejection is JSON");
+    assert_eq!(wrong_host["outcome"], "rejected");
+    assert_eq!(wrong_host["reason"], "invalid-request");
+    assert_eq!(wrong_host["v"], 1);
+    let incomplete: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        WRITE,
+        r#"{"v":1,"correlation_id":"preimage-gnome-incomplete","records":[{"win":"42","maximize_mode":null,"fullscreen":null,"workspaces":null}]}"#,
+    ))
+    .expect("rejection is JSON");
+    assert_eq!(incomplete["outcome"], "rejected");
+    assert_eq!(incomplete["reason"], "invalid-request");
+    let kept: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-gnome-kept"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(kept["stored"], 3);
+    assert_eq!(kept["records"][0]["win"], "42");
+    // A GNOME owner restart invalidates the namespace: usable empty,
+    // and the next persist under the new owner replaces the stale file.
+    drop(proxy);
+    drop(owner);
+    let second = bus.session();
+    claim_trusted_name(&second, Host::Gnome.trusted_owner_name());
+    let second_proxy = intent_proxy(&second);
+    let restarted: serde_json::Value = serde_json::from_str(&call_intent(
+        &second_proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-gnome-rt-3"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(restarted["outcome"], "ok");
+    assert_eq!(restarted["stored"], 0);
+    assert_eq!(restarted["returned"], 0);
+    assert_eq!(restarted["records"].as_array().expect("array").len(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn private_bus_preimage_no_cross_host_restoration_for_same_owner() {
+    use crate::native_preimage_store::READ_METHOD as READ;
+    use crate::native_preimage_store::WRITE_METHOD as WRITE;
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root()
+        .unwrap_or_else(|err| panic!("temp dir unavailable for hermetic preimage test: {err}"));
+    // One connection owns both well-known names, so bus id and owner
+    // unique name stay identical across the host switch below: only
+    // the selected-host binding can (and must) keep each host's
+    // records from restoring under the other selection.
+    let owner = bus.session();
+    claim_trusted_name(&owner, Host::Kde.trusted_owner_name());
+    claim_trusted_name(&owner, Host::Gnome.trusted_owner_name());
+    let proxy = intent_proxy(&owner);
+    let server = bus.session();
+    serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
+    let stored: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        WRITE,
+        &format!(
+            "{{\"v\":1,\"correlation_id\":\"preimage-xhost-1\",\"records\":[{}]}}",
+            preimage_record_body("win-kde"),
+        ),
+    ))
+    .expect("write reply is JSON");
+    assert_eq!(stored["outcome"], "stored");
+    assert_eq!(stored["stored"], 1);
+    drop(server);
+    wait_planner_name_free(&owner);
+    // Same bus, same owner connection, GNOME selection: the KDE file
+    // reads usable empty instead of restoring KDE-encoded records.
+    let server = bus.session();
+    serve_intent_endpoint(
+        &server,
+        PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone()),
+    );
+    let cross: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-xhost-2"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(cross["outcome"], "ok");
+    assert_eq!(cross["stored"], 0);
+    assert_eq!(cross["records"].as_array().expect("array").len(), 0);
+    // A KDE-shaped write refuses under the GNOME selection too.
+    let wrong_host: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        WRITE,
+        &format!(
+            "{{\"v\":1,\"correlation_id\":\"preimage-xhost-2b\",\"records\":[{}]}}",
+            preimage_record_body("win-kde"),
+        ),
+    ))
+    .expect("rejection is JSON");
+    assert_eq!(wrong_host["outcome"], "rejected");
+    assert_eq!(wrong_host["reason"], "invalid-request");
+    assert_eq!(wrong_host["v"], 1);
+    let stored: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        WRITE,
+        r#"{"v":1,"correlation_id":"preimage-xhost-3","records":[{"win":"42","maximize_mode":3,"fullscreen":true,"sticky":true,"workspaces":["ws-1"]}]}"#,
+    ))
+    .expect("write reply is JSON");
+    assert_eq!(stored["outcome"], "stored");
+    assert_eq!(stored["stored"], 1);
+    let reread: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-xhost-4"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(reread["outcome"], "ok");
+    assert_eq!(reread["stored"], 1);
+    assert_eq!(reread["records"][0]["win"], "42");
+    assert_eq!(reread["records"][0]["sticky"], true);
+    assert_eq!(
+        reread["records"][0]["workspaces"],
+        serde_json::json!(["ws-1"])
+    );
+    assert!(reread["records"][0].get("desktops").is_none());
+    drop(server);
+    wait_planner_name_free(&owner);
+    // Back under KDE selection the GNOME file likewise restores nothing.
+    let server = bus.session();
+    serve_intent_endpoint(&server, PlannerEndpoint::with_intent_root(root.clone()));
+    let cross: serde_json::Value = serde_json::from_str(&call_intent(
+        &proxy,
+        READ,
+        r#"{"v":1,"correlation_id":"preimage-xhost-5"}"#,
+    ))
+    .expect("read reply is JSON");
+    assert_eq!(cross["outcome"], "ok");
+    assert_eq!(cross["stored"], 0);
+    assert_eq!(cross["records"].as_array().expect("array").len(), 0);
     let _ = std::fs::remove_dir_all(&root);
 }

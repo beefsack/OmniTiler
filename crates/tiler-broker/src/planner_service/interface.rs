@@ -892,7 +892,7 @@ impl PlannerEndpoint {
         #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
     ) -> Result<String, PlannerError> {
         use crate::native_preimage_store::{
-            parse_write_preimage_request, preimage_failed_reply, preimage_rejection,
+            parse_write_preimage_request_for_host, preimage_failed_reply, preimage_rejection,
             preimage_stored_reply,
         };
         let (guard, sender) = match admit_intent_call(
@@ -922,7 +922,7 @@ impl PlannerEndpoint {
             log.persistence_outcome("preimage", "write", outcome, stored, reason);
             reply
         };
-        let parsed = match parse_write_preimage_request(&request) {
+        let parsed = match parse_write_preimage_request_for_host(&request, self.world.host()) {
             Ok(parsed) => parsed,
             Err(error) => {
                 let reply = if error.reason == "invalid-members" {

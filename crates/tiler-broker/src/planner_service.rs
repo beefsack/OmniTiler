@@ -163,7 +163,7 @@ impl PlannerEndpoint {
         Self::with_stores(
             host,
             FloatIntentStore::from_runtime_dir(),
-            NativePreimageStore::from_runtime_dir(),
+            NativePreimageStore::from_runtime_dir_for_host(host),
         )
     }
 
@@ -215,7 +215,7 @@ impl PlannerEndpoint {
         Self::with_stores(
             host,
             Some(FloatIntentStore::with_root(root.clone())),
-            Some(NativePreimageStore::with_root(root)),
+            Some(NativePreimageStore::with_root_and_host(root, host)),
         )
     }
 
