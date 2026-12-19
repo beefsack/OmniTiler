@@ -1098,7 +1098,7 @@ export class GnomeShortcutBinder {
         }
         try {
             const scope = globalThis as { console?: { warn?: (message: string) => void } };
-            scope.console?.warn?.(`[omnitiler] shortcut probe release unknown actionId=${actionId} accelerator=${accelerator}`);
+            scope.console?.warn?.(`[omnitiler] shortcut probe release unknown actionId=${actionId}`);
         } catch (error) {
             void error;
         }

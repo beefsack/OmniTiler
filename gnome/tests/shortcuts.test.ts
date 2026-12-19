@@ -870,7 +870,8 @@ describe("probe release failure and duplicate recovery", () => {
             fixture.display.throwOnUngrabAlways("<Super>h");
             fixture.binder.bindAll();
             assert.equal(lines.length, 1);
-            assert.match(lines[0] ?? "", /accelerator=<Super>h/);
+            assert.match(lines[0] ?? "", /actionId=\d+/);
+            assert.equal((lines[0] ?? "").includes("<Super>h"), false, "default warning must not log the chord");
             fixture.binder.setCapturePaused(true);
             assert.equal(lines.length, 1, "pause retry does not warn again");
             fixture.display.clearUngrabThrows();

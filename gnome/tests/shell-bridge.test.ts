@@ -278,6 +278,11 @@ class FakeDisplay implements DisplayLike {
     // call order; ids start at 101, conflicts return 0 (NONE).
     acceleratorChords: string[] = [];
     acceleratorConflicts = new Set<string>();
+    // "nonboolean" makes ungrab_accelerator return an unreadable
+    // value the extension adapter must throw on (never coerce);
+    // every attempt is recorded so binder retries are observable.
+    ungrabMode: "true" | "nonboolean" = "true";
+    ungrabAttempts: number[] = [];
     private nextAcceleratorId = 100;
     grab_accelerator(chord: string, _flags?: number): number {
         this.acceleratorChords.push(chord);
@@ -287,7 +292,13 @@ class FakeDisplay implements DisplayLike {
         this.nextAcceleratorId += 1;
         return this.nextAcceleratorId;
     }
-    ungrab_accelerator(_id: number): boolean { return true; }
+    ungrab_accelerator(_id: number): boolean {
+        this.ungrabAttempts.push(_id);
+        if (this.ungrabMode === "nonboolean") {
+            return undefined as unknown as boolean;
+        }
+        return true;
+    }
     readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
     disconnectCount = 0;
     private nextHandlerId = 1;
@@ -2174,6 +2185,118 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(gjsFake.wmBindings.has("focus-left"), false);
             assert.equal(gjsFake.wmRemoveLog.includes("focus-left"), true);
         } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("adapter converts unreadable ungrab outcomes to binder-retained unknowns, never coercing them", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        // One configured action only, so probe ids and attempts are exact.
+        const onlyFocusLeft: Record<string, string[]> = {};
+        for (const entry of GNOME_SHORTCUT_CATALOG) {
+            onlyFocusLeft[entry.token] = [];
+        }
+        onlyFocusLeft["focus-left"] = ["<Super>h"];
+        gjsFake.settings = shortcutSettings(onlyFocusLeft);
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(94, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const lines: string[] = [];
+        const originalLog = console.log;
+        console.log = (...args: unknown[]): void => {
+            lines.push(args.map((arg) => String(arg)).join(" "));
+        };
+        const ungrabFailedLines = (): string[] =>
+            lines.filter((line) => line.includes("shortcut ungrab failed"));
+        const attemptsFor = (id: number): number =>
+            display.ungrabAttempts.filter((attempt) => attempt === id).length;
+        const resumeAndFlush = async (): Promise<void> => {
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+        };
+        try {
+            await bootParked(ext);
+            __flushGlue();
+            await flushMicrotasks();
+
+            // Missing release surface: the adapter refuses before
+            // grabbing, so no probe is acquired and nothing binds.
+            Object.defineProperty(display, "ungrab_accelerator", {
+                value: undefined,
+                configurable: true,
+                writable: true,
+            });
+            await resumeAndFlush();
+            assert.deepEqual(display.acceleratorChords, [], "no grab is acquired without a release surface");
+            assert.equal(gjsFake.wmAddLog.includes("focus-left"), false);
+            assert.equal(display.ungrabAttempts.length, 0);
+            assert.equal(
+                lines.some((line) => line.includes("shortcut refused token=focus-left status=refused-none")),
+                true,
+            );
+            assert.deepEqual(ungrabFailedLines(), []);
+
+            // Non-boolean result: the adapter throws and the binder
+            // collector retains the exact probe id as unknown. A
+            // coerced true/false would resolve in one attempt with
+            // no warning and no retention blocking the next claim.
+            Reflect.deleteProperty(display, "ungrab_accelerator");
+            display.ungrabMode = "nonboolean";
+            __fireCapturePause(true);
+            await resumeAndFlush();
+            assert.deepEqual(display.acceleratorChords, ["<Super>h"]);
+            assert.equal(
+                gjsFake.wmAddLog.filter((name) => name === "focus-left").length,
+                1,
+                "winner binds before its probe release is attempted",
+            );
+            const probeId = display.ungrabAttempts[0];
+            assert.ok(probeId !== undefined, "release was attempted through the adapter");
+            assert.equal(attemptsFor(probeId), 3, "unreadable result stays unknown through bounded retries");
+            assert.deepEqual(ungrabFailedLines(), [
+                `[omnitiler] warn: shortcut ungrab failed actionId=${probeId}`,
+            ]);
+            assert.equal(lines.some((line) => line.includes("<Super>h")), false, "ungrab warning logs no chord");
+
+            // Retention blocks a fresh claim on the chord while the
+            // release stays unknown; retries warn only once per id.
+            __fireCapturePause(true);
+            assert.equal(attemptsFor(probeId), 6, "pause retries the retained id");
+            assert.equal(ungrabFailedLines().length, 1, "warned once per id");
+            await resumeAndFlush();
+            assert.equal(attemptsFor(probeId), 9, "bind retries the retained id before probing");
+            assert.deepEqual(display.acceleratorChords, ["<Super>h"], "no fresh grab on the retained chord");
+            assert.equal(gjsFake.wmAddLog.filter((name) => name === "focus-left").length, 1);
+            assert.equal(
+                lines.some((line) => line.includes("shortcut refused token=focus-left status=refused-conflict")),
+                true,
+            );
+
+            // Recovery: a proved release resolves the retention and
+            // the chord binds again, also clearing the module
+            // registry for later tests in this file.
+            display.ungrabMode = "true";
+            __fireCapturePause(true);
+            assert.equal(attemptsFor(probeId), 10, "proved release resolves on the pause retry");
+            await resumeAndFlush();
+            assert.deepEqual(display.acceleratorChords, ["<Super>h", "<Super>h"]);
+            assert.equal(gjsFake.wmAddLog.filter((name) => name === "focus-left").length, 2);
+            assert.equal(attemptsFor(probeId + 1), 1, "proved release resolves on the first attempt");
+            assert.equal(ungrabFailedLines().length, 1);
+            __fireCapturePause(true);
+            assert.equal(gjsFake.wmBindings.has("focus-left"), false);
+        } finally {
+            // Restore a proved surface before disable so its final
+            // retry resolves any id still retained on failure paths.
+            display.ungrabMode = "true";
+            Reflect.deleteProperty(display, "ungrab_accelerator");
+            console.log = originalLog;
             ext.disable();
             cleanGlobal(scope);
         }
