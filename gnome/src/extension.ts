@@ -1,22 +1,29 @@
 // GNOME Shell extension entry (GNOME 48-51, Wayland only):
 // enable/disable lifecycle, the observe -> capture -> apply loop over
-// the shared v4 client, DisplayConfig output identity, and fail-open
-// teardown. No layout policy lives here: the broker/core owns every
-// decision; this module only moves native facts up and core targets
-// down, and every failure path hides nothing and closes nothing
-// (windows stay visible and usable when disabled). Recovery is owned
-// here (event-driven bindAndPump); the client stays primitive-only.
+// the shared v4 client, DisplayConfig output identity, native drag /
+// focus-follows-cursor ingress, broker-gated shortcut binding, and
+// fail-open teardown. No layout policy lives here: the broker/core
+// owns every decision; this module only moves native facts up and
+// core targets down, and every failure path hides nothing and closes
+// nothing (windows stay visible and usable when disabled). Recovery
+// is owned here (event-driven bindAndPump); the client stays
+// primitive-only.
 
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import Meta from "gi://Meta";
+import Clutter from "gi://Clutter";
+import Shell from "gi://Shell";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import Extension from "resource:///org/gnome/shell/extensions/extension.js";
-import type { WindowLike, WorkspaceLike } from "gi://Meta";
+import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
+import type { StageLike } from "gi://Clutter";
 import type {
     ApplicationIdentity,
     HostCapabilities,
+    WorldCommand,
     WorldFrameAttempt,
+    WorldGestureIngress,
     WorldMemberAttempt,
     WorldFocusFeedback,
     WorldStateAttempt,
@@ -25,19 +32,28 @@ import type {
     WorldReportV4Input,
     WorldReply,
 } from "../../ts/world-client/src/index";
-import { buildWorldReportV4InnerJson } from "../../ts/world-client/src/index";
+import { buildWorldReportV4InnerJson, MAX_INLINE_COMMANDS } from "../../ts/world-client/src/index";
+import type { WorldCreationAttempt } from "../../ts/world-client/src/index";
 import { GnomeWorldClient } from "./world-client";
-import { createGioDbusTransport } from "./dbus-client";
-import { applyWorldReply, type ApplyHost } from "./apply";
-import { compatIsWaylandCompositor, readFrameRect, readMaximized } from "./compat";
+import { createGioDbusTransport, type GnomeDbusTransport } from "./dbus-client";
+import { GnomeInputTracker, type NativeActorLike, type PendingGestureIngress } from "./input";
+import {
+    GnomeShortcutBinder,
+    type GnomeShortcutBinderOptions,
+    type GnomeShortcutConstants,
+} from "./shortcuts";
+import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
+import { compatAppendWorkspace, compatIsWaylandCompositor, compatRemoveWorkspace, readFrameRect, readMaximized } from "./compat";
 import {
     appIdFor,
     captureObservation,
+    nativeStickyOf,
     normalizeScopeClassList,
     outputIdForConnector,
     readBakedScopeClass,
     stableSequenceId,
     windowLivenessOk,
+    windowMatchesScope,
     workspaceLivenessOk,
     WorkspaceLifetimeIds,
     type DisplayConfigState,
@@ -49,9 +65,11 @@ import {
 import { createOmnitilerLogger, silentLogger, type OmnitilerLogger } from "./log";
 
 declare const global: {
-    display: import("gi://Meta").DisplayLike;
-    backend: import("gi://Meta").BackendLike;
-    workspace_manager: import("gi://Meta").WorkspaceManagerLike;
+    display: DisplayLike;
+    backend: BackendLike;
+    workspace_manager: WorkspaceManagerLike;
+    stage: StageLike | null;
+    get_pointer(): [number, number];
 };
 
 const MUTTER_SCHEMA = "org.gnome.mutter";
@@ -62,6 +80,7 @@ const DISPLAY_CONFIG_TIMEOUT_MS = 2000; // Local compositor query; fall back to 
 const MAX_BIND_ATTEMPTS = 3; // Bound startup/owner races without polling a missing planner.
 const MAX_CAPTURE_ROUNDS = 32; // Bound nonconverging observe/apply feedback from a single event.
 const MAX_RETAINED_PER_LANE = 1024; // Bound unacknowledged native feedback during transport failure.
+const MUTTER_PREFS_IDLE_PRIORITY = 210; // G_PRIORITY_DEFAULT_IDLE (200) + 10: after Mutter's queued prefs reload.
 
 export const GNOME_UNAVAILABLE_FACTS: ReadonlyArray<string> = [
     "privileged",
@@ -102,9 +121,25 @@ export function gnomeIdentity(): ApplicationIdentity {
 
 interface RuntimeState {
     client: GnomeWorldClient | null;
+    transport: GnomeDbusTransport | null;
     log: OmnitilerLogger;
     debugSettings: import("gi://Gio").SettingsLike | null;
+    // The extension's own settings (same object as debugSettings):
+    // shortcut strvs and the focus-follows-cursor gate read here,
+    // never from foreign schemas.
+    extensionSettings: import("gi://Gio").SettingsLike | null;
     mutterSettings: import("gi://Gio").SettingsLike | null;
+    workspaceGates: readonly [primaryOnly: boolean, dynamic: boolean] | null;
+    focusFollowsCursor: boolean;
+    focusFollowsCursorAccepted: boolean | null;
+    inputTracker: GnomeInputTracker | null;
+    shortcutBinder: GnomeShortcutBinder | null;
+    unwatchCapturePause: (() => void) | null;
+    commandQueue: WorldCommand[];
+    clutterFilterId: number | null;
+    captureWakeId: number | null;
+    grabWindow: WindowLike | null;
+    grabUnmanaging: boolean;
     scope: readonly string[];
     displayConfig: DisplayConfigState;
     displayConfigEpoch: number;
@@ -118,8 +153,11 @@ interface RuntimeState {
         members: WorldMemberAttempt[];
         views: WorldViewAttempt[];
         states: WorldStateAttempt[];
+        creations: WorldCreationAttempt[];
         focus: WorldFocusFeedback[];
     };
+    creationSpent: Set<string>;
+    pendingCreations: DeferredCreationAttempt[];
     workspaceIds: WorkspaceLifetimeIds;
     liveIndex: Map<string, WindowLike>;
     liveSet: Set<WindowLike>;
@@ -143,9 +181,22 @@ interface RuntimeState {
 function createState(): RuntimeState {
     return {
         client: null,
+        transport: null,
         log: silentLogger,
         debugSettings: null,
+        extensionSettings: null,
         mutterSettings: null,
+        workspaceGates: null,
+        focusFollowsCursor: false,
+        focusFollowsCursorAccepted: null,
+        inputTracker: null,
+        shortcutBinder: null,
+        unwatchCapturePause: null,
+        commandQueue: [],
+        clutterFilterId: null,
+        captureWakeId: null,
+        grabWindow: null,
+        grabUnmanaging: false,
         scope: [],
         displayConfig: { kind: "pending" },
         displayConfigEpoch: 0,
@@ -154,7 +205,9 @@ function createState(): RuntimeState {
         invalidCounter: 0,
         frameAttemptCounter: 0,
         adapterCounter: 0,
-        retained: { frames: [], members: [], views: [], states: [], focus: [] },
+        retained: { frames: [], members: [], views: [], states: [], creations: [], focus: [] },
+        creationSpent: new Set<string>(),
+        pendingCreations: [],
         workspaceIds: new WorkspaceLifetimeIds(),
         liveIndex: new Map<string, WindowLike>(),
         liveSet: new Set<WindowLike>(),
@@ -177,7 +230,12 @@ function createState(): RuntimeState {
 }
 
 function clearRetained(state: RuntimeState): void {
-    state.retained = { frames: [], members: [], views: [], states: [], focus: [] };
+    state.retained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
+    state.creationSpent.clear();
+    state.pendingCreations = [];
+    // Queued explicit commands belong to the dead generation: they
+    // must never ride a later bind as if freshly pressed.
+    state.commandQueue = [];
 }
 
 function advanceCounter(state: RuntimeState, kind: "invalid" | "frame"): string {
@@ -189,17 +247,379 @@ function advanceCounter(state: RuntimeState, kind: "invalid" | "frame"): string 
     return String(state.frameAttemptCounter);
 }
 
-function readMutterBool(state: RuntimeState, key: string): boolean {
+// Tri-state Mutter bool read: null means the settings object is
+// absent or the read failed/threw. Declaration sites refuse to bind
+// on null (withhold workspace authority entirely rather than guess
+// a capability from an unreadable gate); actuation gate reads fall
+// back to the restrictive reading (primary-only true, dynamic
+// true) so an unreadable gate can never permit a static-roster
+// append against a live dynamic roster.
+function readMutterBoolTri(state: RuntimeState, key: string): boolean | null {
     const settings = state.mutterSettings;
     if (settings === null) {
-        return false;
+        return null;
     }
     try {
-        return settings.get_boolean(key) === true;
+        const value = settings.get_boolean(key);
+        return value === true ? true : value === false ? false : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function readMutterBool(state: RuntimeState, key: string): boolean {
+    return readMutterBoolTri(state, key) ?? true;
+}
+
+// M1: both workspace-authority gates must be readable before any
+// capability is declared or any bind is accepted. Unreadable (null
+// settings object, throwing read, non-boolean) withholds authority:
+// enable refuses outright and a later unreadable change invalidates
+// the current generation without rebinding guessed capabilities.
+function readWorkspaceGates(state: RuntimeState): RuntimeState["workspaceGates"] {
+    const primaryOnly = readMutterBoolTri(state, "workspaces-only-on-primary");
+    const dynamic = readMutterBoolTri(state, "dynamic-workspaces");
+    return primaryOnly === null || dynamic === null ? null : [primaryOnly, dynamic];
+}
+
+function readExtensionBool(state: RuntimeState, key: string): boolean {
+    try {
+        return state.extensionSettings?.get_boolean(key) === true;
     } catch (error) {
         void error;
         return false;
     }
+}
+
+// Display time for the static-roster actuation calls (Meta GIR
+// requires a timestamp argument): the display's current-time
+// stamp, zero when unproved (Mutter treats 0 as no specific event).
+function displayTimeNow(): number {
+    try {
+        const time = global.display.get_current_time();
+        return Number.isSafeInteger(time) && time >= 0 ? time : 0;
+    } catch (error) {
+        void error;
+        return 0;
+    }
+}
+
+function constNumber(value: unknown, fallback: number): number {
+    return typeof value === "number" && Number.isSafeInteger(value) ? value : fallback;
+}
+
+// The native foreground owns the pointer in fullscreen, including
+// windows outside the tiler's scope. An unreadable read stays quiet.
+function updateFullscreenSuspension(state: RuntimeState): void {
+    const tracker = state.inputTracker;
+    if (tracker === null || !state.focusFollowsCursor) {
+        return;
+    }
+    let suspended = true;
+    try {
+        const focus = global.display.get_focus_window();
+        suspended = focus !== null && focus?.is_fullscreen() !== false;
+    } catch (error) {
+        void error;
+    }
+    tracker.setFullscreenSuspended(suspended);
+}
+
+// The single capture-wake path shared by tracker wakes (gesture
+// rows, FFC crossings) and explicit command submission: one
+// coalesced GLib idle (priority DEFAULT, one-shot, return false).
+// No timeout source exists anywhere in this lane, so idle hosts
+// perform zero stage motion and zero writes.
+function scheduleCaptureWake(state: RuntimeState): void {
+    if (state.disposed || state.captureWakeId !== null) {
+        return;
+    }
+    try {
+        const priority = constNumber(GLib.PRIORITY_DEFAULT, 0);
+        const id = GLib.idle_add(priority, (): boolean => {
+            state.captureWakeId = null;
+            if (!state.disposed) {
+                void runCapture(state);
+            }
+            return false;
+        });
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+            state.captureWakeId = id;
+            return;
+        }
+    } catch (error) {
+        void error;
+    }
+    void runCapture(state);
+}
+
+function cancelCaptureWake(state: RuntimeState): void {
+    if (state.captureWakeId === null) {
+        return;
+    }
+    const id = state.captureWakeId;
+    state.captureWakeId = null;
+    try {
+        GLib.source_remove(id);
+    } catch (error) {
+        void error;
+    }
+}
+
+// Explicit shortcut submission: FIFO into the bounded inline
+// queue, woken onto the next capture in press order. Refusal
+// (disposed, queue at the shared inline cap) is reported to the
+// binder, which fails the press closed through onFailed.
+function submitInlineCommand(state: RuntimeState, command: WorldCommand, token: string): boolean {
+    if (state.disposed || state.commandQueue.length >= MAX_INLINE_COMMANDS) {
+        state.log.warn(`shortcut submission refused token=${token}`);
+        return false;
+    }
+    state.commandQueue.push(command);
+    scheduleCaptureWake(state);
+    return true;
+}
+
+function setCapturePausedLane(state: RuntimeState, paused: boolean): void {
+    try {
+        state.shortcutBinder?.setCapturePaused(paused);
+    } catch (error) {
+        void error;
+    }
+}
+
+function installClutterFilter(state: RuntimeState): void {
+    const tracker = state.inputTracker;
+    if (tracker === null || state.clutterFilterId !== null) {
+        return;
+    }
+    const stage = global.stage;
+    if (stage === null || stage === undefined || typeof stage.get_actor_at_pos !== "function") {
+        return;
+    }
+    try {
+        const id = Clutter.Event.add_filter(stage, (event, actor) =>
+            tracker.filterEvent(
+                event as unknown as Parameters<GnomeInputTracker["filterEvent"]>[0],
+                actor as unknown as Parameters<GnomeInputTracker["filterEvent"]>[1],
+            ));
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+            state.clutterFilterId = id;
+        }
+    } catch (error) {
+        void error;
+    }
+}
+
+function removeClutterFilter(state: RuntimeState): void {
+    if (state.clutterFilterId === null) {
+        return;
+    }
+    const id = state.clutterFilterId;
+    state.clutterFilterId = null;
+    try {
+        Clutter.Event.remove_filter(id);
+    } catch (error) {
+        void error;
+    }
+}
+
+function createInputTracker(state: RuntimeState): GnomeInputTracker {
+    return new GnomeInputTracker({
+        resolveWindow: (nativeWindow: unknown): string | null => {
+            if (nativeWindow === null || nativeWindow === undefined || typeof nativeWindow !== "object") {
+                return null;
+            }
+            const win = nativeWindow as WindowLike;
+            const id = stableSequenceId(win);
+            if (id === null || !state.liveSet.has(win)) {
+                return null;
+            }
+            if (state.scope.length > 0 && !windowMatchesScope(win, state.scope)) {
+                return null;
+            }
+            return id;
+        },
+        samplePointer: (): readonly [number, number] | null => {
+            try {
+                if (typeof global.get_pointer !== "function") {
+                    return null;
+                }
+                const point = global.get_pointer();
+                if (!Array.isArray(point)) {
+                    return null;
+                }
+                const x = point[0];
+                const y = point[1];
+                return typeof x === "number" && typeof y === "number"
+                    && Number.isFinite(x) && Number.isFinite(y)
+                    ? [x, y]
+                    : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        pickActorAt: (x: number, y: number): NativeActorLike | null => {
+            try {
+                const stage = global.stage;
+                if (stage === null || stage === undefined || typeof stage.get_actor_at_pos !== "function") {
+                    return null;
+                }
+                const mode = constNumber(Clutter.PickMode.REACTIVE, 1);
+                return stage.get_actor_at_pos(mode, x, y) as unknown as NativeActorLike | null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        isReleaseButton: (button: number): boolean => {
+            if (button === 1) {
+                return true;
+            }
+            try {
+                return typeof Meta.prefs_get_mouse_button_resize === "function"
+                    && button === Meta.prefs_get_mouse_button_resize();
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
+        onFilterWanted: (wanted: boolean): void => {
+            if (wanted) {
+                installClutterFilter(state);
+            } else {
+                removeClutterFilter(state);
+            }
+        },
+        onWake: (): void => {
+            scheduleCaptureWake(state);
+        },
+    });
+}
+
+function shortcutConstants(): GnomeShortcutConstants {
+    const flags = Meta.KeyBindingFlags as { NONE?: unknown; IGNORE_AUTOREPEAT?: unknown } | undefined;
+    const actions = Meta.KeyBindingAction as { NONE?: unknown } | undefined;
+    const modes = Shell.ActionMode as { NORMAL?: unknown } | undefined;
+    return {
+        keyBindingFlagsNone: constNumber(flags?.NONE, 0),
+        keyBindingIgnoreAutorepeat: constNumber(flags?.IGNORE_AUTOREPEAT, 16),
+        actionModeNormal: constNumber(modes?.NORMAL, 1),
+        keyBindingActionNone: constNumber(actions?.NONE, 0),
+    };
+}
+
+function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder | null {
+    const wm = Main.wm as Partial<GnomeShortcutBinderOptions["wm"]> | undefined;
+    if (wm === undefined || typeof wm.addKeybinding !== "function" || typeof wm.removeKeybinding !== "function") {
+        state.log.warn("Main.wm keybinding surface unavailable; shortcuts unbound");
+        return null;
+    }
+    const realWm = wm as GnomeShortcutBinderOptions["wm"];
+    const settings = state.extensionSettings;
+    if (settings === null) {
+        state.log.warn("extension settings unavailable; shortcuts unbound");
+        return null;
+    }
+    const binder = new GnomeShortcutBinder({
+        wm: realWm,
+        settings,
+        display: {
+            grabAccelerator: (accelerator: string, flags: number): number => {
+                const display = global.display as { grab_accelerator?: unknown };
+                if (typeof display.grab_accelerator !== "function") {
+                    throw new Error("grab_accelerator unavailable");
+                }
+                const grab = display.grab_accelerator as (a: string, f: number) => unknown;
+                const id = grab.call(global.display, accelerator, flags);
+                return typeof id === "number" && Number.isSafeInteger(id) && id >= 0 ? id : 0;
+            },
+            ungrabAccelerator: (actionId: number): boolean => {
+                try {
+                    const display = global.display as { ungrab_accelerator?: unknown };
+                    if (typeof display.ungrab_accelerator !== "function") {
+                        return false;
+                    }
+                    const ungrab = display.ungrab_accelerator as (a: number) => unknown;
+                    return ungrab.call(global.display, actionId) === true;
+                } catch (error) {
+                    void error;
+                    return false;
+                }
+            },
+        },
+        constants: shortcutConstants(),
+        submitCommand: (command: WorldCommand, token: string): boolean =>
+            submitInlineCommand(state, command, token),
+        onFailed: (token: string): void => {
+            state.log.warn(`shortcut press failed token=${token}`);
+        },
+        onRefused: (status): void => {
+            state.log.warn(`shortcut refused token=${status.token} status=${status.status}`);
+        },
+        env: {
+            toggleWorkspaceTilingTarget: () => {
+                try {
+                    const focus = global.display.get_focus_window();
+                    if (focus === null || focus === undefined || !windowLivenessOk(focus)) {
+                        return null;
+                    }
+                    if (state.scope.length > 0 && !windowMatchesScope(focus, state.scope)) {
+                        return null;
+                    }
+                    const membership = applyHost(state).readLiveMembership(focus);
+                    return membership === null ? null : { out: membership.out, scope: membership.ws };
+                } catch (error) {
+                    void error;
+                    return null;
+                }
+            },
+            readResizeSignature: (): string | null => {
+                const snapshot = state.lastObserved;
+                if (snapshot === null) {
+                    return null;
+                }
+                const rows = snapshot.windows
+                    .map((w) => `${w.win}@${w.out}/${w.nativeWs ?? "-"}`)
+                    .join(",");
+                return `${snapshot.focusedGlobal}|${rows}`;
+            },
+        },
+        scheduleAfterNativeUpdate: (callback: () => void): (() => void) => {
+            let id: number | null = null;
+            try {
+                const scheduled = GLib.idle_add(MUTTER_PREFS_IDLE_PRIORITY, (): boolean => {
+                    id = null;
+                    callback();
+                    return false;
+                });
+                if (typeof scheduled === "number" && Number.isSafeInteger(scheduled)) {
+                    id = scheduled;
+                }
+            } catch (error) {
+                void error;
+            }
+            if (id === null) {
+                callback();
+                return (): void => undefined;
+            }
+            const scheduledId = id;
+            return (): void => {
+                try {
+                    GLib.source_remove(scheduledId);
+                } catch (error) {
+                    void error;
+                }
+            };
+        },
+    });
+    // The binder starts unpaused internally; sync it to the
+    // fail-closed lease lane until the broker bootstrap or a lease
+    // transition proves the actual pause state.
+    binder.setCapturePaused(true);
+    return binder;
 }
 
 interface MonitorManagerProbe {
@@ -276,6 +696,7 @@ function shellHost(state: RuntimeState): ShellHost {
         monitorForConnector: (connector: string): number => monitorIndexForConnector(connector),
         currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => enumeratedWorkspaces(),
         workspaceIdOf: (ws: WorkspaceLike): string => state.workspaceIds.idFor(ws),
+        workspacesOnlyOnPrimary: readMutterBool(state, "workspaces-only-on-primary"),
         log: state.log,
     };
 }
@@ -357,6 +778,7 @@ function connectSafe(
 }
 
 const WINDOW_SIGNALS: ReadonlyArray<string> = [
+    "unmanaging",
     "unmanaged",
     "position-changed",
     "size-changed",
@@ -393,12 +815,23 @@ function wireWindow(state: RuntimeState, win: WindowLike): void {
             if (state.disposed) {
                 return;
             }
+            if (signal === "unmanaging") {
+                if (state.grabWindow === win) {
+                    state.grabUnmanaging = true;
+                }
+                return;
+            }
             if (signal === "unmanaged") {
                 const goneId = stableSequenceId(win);
                 if (goneId !== null) {
                     state.unmanagedIds.add(goneId);
                 }
                 unwireWindow(state, win);
+            }
+            if (signal === "position-changed" || signal === "size-changed") {
+                // Grab evidence only: the tracker itself fences to
+                // the grabbed window and coalesces the row.
+                state.inputTracker?.noteWindowMoved(win);
             }
             noteInvalid(state);
         }, disconnects);
@@ -444,7 +877,8 @@ function applyHost(state: RuntimeState): ApplyHost {
         },
         readLiveFullscreen: (win: WindowLike): boolean | null => {
             try {
-                return win.is_fullscreen() === true;
+                const value = win.is_fullscreen();
+                return value === true ? true : value === false ? false : null;
             } catch (error) {
                 void error;
                 return null;
@@ -453,7 +887,104 @@ function applyHost(state: RuntimeState): ApplyHost {
         readLiveMaximized: (win: WindowLike): boolean | null => readMaximized(win),
         readLiveSticky: (win: WindowLike): boolean | null => {
             try {
-                return win.is_always_on_all_workspaces() === true;
+                const primaryOnly = readMutterBoolTri(state, "workspaces-only-on-primary");
+                if (primaryOnly === null) {
+                    return null;
+                }
+                if (!primaryOnly) {
+                    return nativeStickyOf(win, false, false);
+                }
+                const monitor = win.get_monitor();
+                const primary = global.display.get_primary_monitor();
+                if (!Number.isSafeInteger(monitor) || monitor < 0 || !Number.isSafeInteger(primary) || primary < 0) {
+                    return null;
+                }
+                return nativeStickyOf(win, true, monitor === primary);
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null => {
+            try {
+                for (const ws of enumeratedWorkspaces()) {
+                    if (state.workspaceIds.idFor(ws) === nativeId) {
+                        return ws;
+                    }
+                }
+                return null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        readLiveView: (): { out: string; ws: string } | null => {
+            try {
+                const manager = global.display.get_workspace_manager();
+                const active = manager.get_active_workspace();
+                if (active === null || active === undefined) {
+                    return null;
+                }
+                if (!workspaceLivenessOk(active, enumeratedWorkspaces())) {
+                    return null;
+                }
+                const idx = global.display.get_primary_monitor();
+                const out = primaryOutputId(state.outputs, idx);
+                if (out === undefined) {
+                    return null;
+                }
+                return { out, ws: state.workspaceIds.idFor(active) };
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        primaryOutputId: (): string | null => {
+            try {
+                return primaryOutputId(state.outputs, global.display.get_primary_monitor()) ?? null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        workspacesOnlyOnPrimary: (): boolean => readMutterBool(state, "workspaces-only-on-primary"),
+        monitorIndexOfOut: (out: string): number | null => state.outputs.find((o) => o.out === out)?.monitorIndex ?? null,
+        nativeDynamicRoster: (): boolean => readMutterBool(state, "dynamic-workspaces"),
+        inventoryComplete: (): boolean => state.lastObserved?.complete === true,
+        creationSpent: (op: string): boolean => state.creationSpent.has(op),
+        rosterNativeIds: (): string[] | null => {
+            // M3: read the manager roster directly - the enumerated
+            // helper masks failures as [], which would fabricate an
+            // empty `before` roster instead of vetoing the creation.
+            try {
+                const workspaces = global.display.get_workspace_manager().get_workspaces();
+                if (!Array.isArray(workspaces)) {
+                    return null;
+                }
+                return workspaces.map((ws) => state.workspaceIds.idFor(ws));
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        createNativeWorkspace: (): WorkspaceLike | null => {
+            const manager = global.display.get_workspace_manager();
+            if (manager === null || manager === undefined) {
+                return null;
+            }
+            return compatAppendWorkspace(manager, displayTimeNow());
+        },
+        removeNativeWorkspace: (ws: WorkspaceLike): boolean => {
+            const manager = global.display.get_workspace_manager();
+            if (manager === null || manager === undefined) {
+                return false;
+            }
+            return compatRemoveWorkspace(manager, ws, displayTimeNow());
+        },
+        workspaceWindowCount: (ws: WorkspaceLike): number | null => {
+            try {
+                const listed = ws.list_windows();
+                return Array.isArray(listed) ? listed.length : null;
             } catch (error) {
                 void error;
                 return null;
@@ -538,12 +1069,45 @@ export function primaryOutputId(
     return outputs.find((row) => row.monitorIndex === primaryIndex)?.out;
 }
 
+export interface BuildReportExtras {
+    // Normalized gesture ingress row for this capture (the tracker
+    // FIFO head, admitted by the caller only on a ready reply), or
+    // absent for an observation-only report.
+    readonly gestureIngress?: WorldGestureIngress;
+    // Gesture barrier: true while a started/updated grab row rides.
+    readonly gestureBarrier?: boolean;
+    readonly cursor?: { readonly x: number; readonly y: number } | null;
+    readonly cursorHit?: string | null;
+}
+
 export function buildReport(
     snapshot: ObserveSnapshot,
     closed: readonly string[],
     retained: RetainedAttempts,
     primaryIndex: unknown,
+    extras?: BuildReportExtras,
 ): string | null {
+    // M2 primary-authority guard (M1 note 5, widened): under the
+    // primary-only selector, a report that cannot designate the
+    // host primary AND rides fewer than two encodable screens
+    // refuses, whatever the reason the index is unproved (held row,
+    // throwing/unknown get_primary_monitor): with exactly one valid
+    // screen core's lone-valid fallback would promote a secondary
+    // to primary authority while the adapter gates fail closed.
+    // Two valid screens are safe undesignated (authority resolves
+    // None, every output static). The guard scopes to primary-only
+    // reports: all-outputs authority does not hinge on designation.
+    // Zero encodable screens refuse in every mode: an empty report
+    // would only churn staged rings for no telemetry.
+    const encodableScreens = snapshot.outputs.filter((r) => r.scale !== null).length;
+    if (encodableScreens === 0) {
+        return null;
+    }
+    if (snapshot.primaryOnly
+        && primaryOutputId(snapshot.outputs, primaryIndex) === undefined
+        && encodableScreens < 2) {
+        return null;
+    }
     // Screens ride the fresh snapshot rows only: geometry/scale are
     // measured this capture, never carried over from an older config.
     // A null scale fails closed (the screen fact requires a number).
@@ -581,8 +1145,9 @@ export function buildReport(
         focusedGlobal: focused,
         foregroundKnown: snapshot.foregroundKnown,
         complete: snapshot.complete,
-        gesture: false,
-        cursor: null,
+        gesture: extras?.gestureBarrier === true,
+        cursor: extras?.cursor ?? null,
+        ...(extras?.gestureIngress !== undefined ? { gestureIngress: extras.gestureIngress } : {}),
         actionForeground: focused === "" ? null : focused,
         actionCached: null,
         actionOutputs: snapshot.outputs.map((r) => r.out),
@@ -595,7 +1160,7 @@ export function buildReport(
             pagerFrames: snapshot.windows.map((w) => ({ win: w.win, live: { x: w.rect.x, y: w.rect.y, w: w.rect.w, h: w.rect.h } })),
         },
         witness: null,
-        creationAttempts: [],
+        creationAttempts: retained.creations,
         frameAttempts: retained.frames,
         memberAttempts: retained.members,
         viewAttempts: retained.views,
@@ -603,7 +1168,7 @@ export function buildReport(
         focusFeedbacks: retained.focus,
         intentRecords: [],
         focusChanges: null,
-        cursorHit: null,
+        cursorHit: extras?.cursorHit ?? null,
         ...(primary !== undefined ? { primary } : {}),
     };
     return buildWorldReportV4InnerJson(input);
@@ -617,8 +1182,78 @@ function snapshotRetained(state: RuntimeState): RetainedAttempts {
         members: [...state.retained.members],
         views: [...state.retained.views],
         states: [...state.retained.states],
+        creations: [...state.retained.creations],
         focus: [...state.retained.focus],
     };
+}
+
+// Structural creation-lane state (RuntimeState satisfies it):
+// exported so lane eviction (L2) is directly testable offline.
+export interface CreationLaneState {
+    retained: { creations: WorldCreationAttempt[] };
+    creationSpent: Set<string>;
+}
+
+export function mergeCreationAttempt(state: CreationLaneState, row: WorldCreationAttempt): void {
+    state.retained.creations = state.retained.creations.filter((r) => r.op !== row.op);
+    state.retained.creations.push(row);
+    state.creationSpent.add(row.op);
+    while (state.retained.creations.length > MAX_RETAINED_PER_LANE) {
+        const evicted = state.retained.creations.shift();
+        if (evicted !== undefined) {
+            // L2: an evicted receipt retires its spent-op fence with
+            // it, never wedging the op until the next clearRetained.
+            state.creationSpent.delete(evicted.op);
+        }
+    }
+}
+
+// Complete creations whose same-turn post-call roster readback was
+// unavailable against this capture's full roster (the primary row
+// under primary-only, any row under the shared roster). Causality
+// is lost across the turn, so the delta stays uncorrelated unless
+// exactly one fresh id appears. L3: a fresh id claimed by more
+// than one pending op attributes to none of them (fail closed, no
+// fabricated causality); a single pending op keeps its receipt.
+export interface PendingCreationState extends CreationLaneState {
+    pendingCreations: DeferredCreationAttempt[];
+}
+
+export function completePendingCreations(state: PendingCreationState, snapshot: ObserveSnapshot, primaryIndex: unknown): void {
+    if (state.pendingCreations.length === 0) {
+        return;
+    }
+    const primaryOut = primaryOutputId(snapshot.outputs, primaryIndex);
+    const row = snapshot.primaryOnly
+        ? (primaryOut === undefined ? undefined : snapshot.native.find((n) => n.out === primaryOut))
+        : snapshot.native[0];
+    if (row === undefined) {
+        return;
+    }
+    const after = [...row.order];
+    const pending = state.pendingCreations;
+    state.pendingCreations = [];
+    const freshByOp = pending.map((deferred) => after.filter((id) => !deferred.before.includes(id)));
+    const claims = new Map<string, number>();
+    for (const fresh of freshByOp) {
+        for (const id of fresh) {
+            claims.set(id, (claims.get(id) ?? 0) + 1);
+        }
+    }
+    for (let index = 0; index < pending.length; index += 1) {
+        const deferred = pending[index] as DeferredCreationAttempt;
+        const fresh = freshByOp[index] as string[];
+        mergeCreationAttempt(state, {
+            op: deferred.op,
+            ws: deferred.ws,
+            out: deferred.out,
+            setter: deferred.setter,
+            before: deferred.before,
+            after,
+            created: fresh.length === 1 && claims.get(fresh[0] as string) === 1 ? (fresh[0] as string) : null,
+            attemptMs: deferred.attemptMs,
+        });
+    }
 }
 
 // A bound ready reply proves the broker incorporated the delivered
@@ -631,6 +1266,10 @@ function retireDelivered(state: RuntimeState, delivered: RetainedAttempts): void
     state.retained.members = state.retained.members.filter((row) => !delivered.members.includes(row));
     state.retained.views = state.retained.views.filter((row) => !delivered.views.includes(row));
     state.retained.states = state.retained.states.filter((row) => !delivered.states.includes(row));
+    state.retained.creations = state.retained.creations.filter((row) => !delivered.creations.includes(row));
+    for (const row of delivered.creations) {
+        state.creationSpent.delete(row.op);
+    }
     state.retained.focus = state.retained.focus.filter((row) => !delivered.focus.includes(row));
 }
 
@@ -655,6 +1294,14 @@ function mergeRetained(state: RuntimeState, outcome: ReturnType<typeof applyWorl
         const feedback = outcome.focusFeedback;
         state.retained.focus = state.retained.focus.filter((r) => r.id !== feedback.id);
         state.retained.focus.push(feedback);
+    }
+    for (const row of outcome.creations) {
+        mergeCreationAttempt(state, row);
+    }
+    for (const deferred of outcome.deferredCreations) {
+        state.pendingCreations = state.pendingCreations.filter((r) => r.op !== deferred.op);
+        state.pendingCreations.push(deferred);
+        state.creationSpent.add(deferred.op);
     }
     const lanes: Array<Array<unknown>> = [state.retained.frames, state.retained.members, state.retained.views, state.retained.states, state.retained.focus];
     for (const lane of lanes) {
@@ -699,27 +1346,34 @@ async function parkWaitWake(state: RuntimeState): Promise<void> {
     }
 }
 
-async function bindClient(state: RuntimeState): Promise<boolean> {
-    const client = state.client;
-    if (client === null || state.disposed) {
+async function publishFocusFollowsCursor(
+    state: RuntimeState, client: GnomeWorldClient, generation: number,
+): Promise<boolean> {
+    const enabled = state.focusFollowsCursor;
+    const outcome = await client.settings([["focusFollowsCursor", enabled]]);
+    if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
         return false;
     }
+    if (outcome.status !== "ok" || outcome.value.status !== "accepted"
+        || outcome.value.diagnostics.some(({ key }) => key === "focusFollowsCursor")) {
+        state.log.warn("focus-follows-cursor settings refused");
+        return false;
+    }
+    state.focusFollowsCursorAccepted = enabled;
+    state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursor);
+    return true;
+}
+
+async function bindClient(state: RuntimeState, client: GnomeWorldClient, generation: number): Promise<boolean> {
     const hs = await client.handshake();
-    if (state.disposed) {
+    if (state.disposed || generation !== state.settingsGeneration) {
         return false;
     }
     if (hs.status !== "ok" || hs.value.gen === null) {
         state.log.warn(`handshake refused kind=${hs.status === "rejected" ? hs.kind : "transport"}`);
         return false;
     }
-    // No settings values are invented here: GNOME M1 has no grounded
-    // source for mode/gaps/etc, so the broker keeps its defaults.
-    const settingsOutcome = await client.settings([]);
-    if (state.disposed) {
-        return false;
-    }
-    if (settingsOutcome.status !== "ok") {
-        state.log.warn("settings refused");
+    if (!(await publishFocusFollowsCursor(state, client, generation))) {
         return false;
     }
     state.log.info(`bound gen=${hs.value.gen}`);
@@ -760,9 +1414,22 @@ function requestBind(state: RuntimeState): void {
 // next native event (noteInvalid) or a real planner appearance
 // re-arms exactly one more bounded sequence through requestBind.
 async function bindAndPump(state: RuntimeState): Promise<void> {
+    const client = state.client;
+    if (client === null) {
+        return;
+    }
     for (let attempt = 0; attempt < MAX_BIND_ATTEMPTS && !state.disposed; attempt += 1) {
+        const gates = readWorkspaceGates(state);
+        if (gates === null) {
+            return;
+        }
+        const previous = state.workspaceGates;
+        if (previous === null || gates[0] !== previous[0] || gates[1] !== previous[1]) {
+            client.rebindCapabilities(gnomeIdentity(), gnomeCapabilities(...gates));
+            state.workspaceGates = gates;
+        }
         const generation = state.settingsGeneration;
-        if (await bindClient(state)) {
+        if (await bindClient(state, client, generation)) {
             if (state.disposed) {
                 return;
             }
@@ -829,6 +1496,14 @@ async function runCapture(state: RuntimeState): Promise<void> {
     state.captureInFlight = true;
     try {
         for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration; round += 1) {
+            if (state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
+                if (!(await publishFocusFollowsCursor(state, client, generation))) {
+                    break;
+                }
+                if (state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
+                    continue;
+                }
+            }
             // An enumeration error fails closed: the emptied index
             // must never be read as a positive "all closed" claim.
             if (!buildLiveIndex(state)) {
@@ -858,19 +1533,44 @@ async function runCapture(state: RuntimeState): Promise<void> {
                     }
                 }
             };
-            const delivered = snapshotRetained(state);
             let primaryIndex: unknown = null;
             try {
                 primaryIndex = global.display.get_primary_monitor();
             } catch (error) {
                 void error;
             }
-            const inner = buildReport(snapshot, closed, delivered, primaryIndex);
+            completePendingCreations(state, snapshot, primaryIndex);
+            const delivered = snapshotRetained(state);
+            // Gesture lane: the tracker FIFO head rides this capture
+            // and is acked only on a ready reply (below); cursor
+            // facts are sampled fresh at capture time, never cached
+            // from motion events.
+            const tracker = state.inputTracker;
+            const pendingGesture: PendingGestureIngress | null = tracker?.pendingIngress() ?? null;
+            let gestureExtras: BuildReportExtras | undefined;
+            if (tracker !== null) {
+                const facts = tracker.captureCursorFacts();
+                gestureExtras = {
+                    ...(pendingGesture !== null ? { gestureIngress: pendingGesture.row } : {}),
+                    gestureBarrier: pendingGesture?.row.phase === "started"
+                        || pendingGesture?.row.phase === "updated"
+                        || tracker.isGrabActive(),
+                    cursor: facts.cursor === null ? null : { x: facts.cursor[0], y: facts.cursor[1] },
+                    cursorHit: facts.cursorHit !== "" ? facts.cursorHit : null,
+                };
+            }
+            const inner = buildReport(snapshot, closed, delivered, primaryIndex, gestureExtras);
             if (inner === null) {
                 state.log.warn("report encode refused");
                 break;
             }
-            let outcome = await client.capture(inner, { nativeInvalid: String(state.invalidCounter) });
+            // A pre-ready reply has not run the batch. A failed or
+            // unproved result cannot be retried under a fresh source.
+            const inlineBatch = state.commandQueue.slice(0, MAX_INLINE_COMMANDS);
+            let outcome = await client.capture(inner, {
+                nativeInvalid: String(state.invalidCounter),
+                ...(inlineBatch.length > 0 ? { inlineCommands: inlineBatch } : {}),
+            });
             if (state.disposed || generation !== state.settingsGeneration) {
                 break;
             }
@@ -880,12 +1580,35 @@ async function runCapture(state: RuntimeState): Promise<void> {
                     break;
                 }
             }
-            if (outcome.status !== "ok" || !outcome.value.reply.ready) {
+            if (outcome.status !== "ok") {
+                if (inlineBatch.length > 0) {
+                    state.commandQueue.splice(0, inlineBatch.length);
+                    state.log.warn(`inline batch failed n=${inlineBatch.length} kind=${outcome.kind}`);
+                }
+                break;
+            }
+            if (!outcome.value.reply.ready) {
                 break;
             }
             const value = outcome.value;
             retireDelivered(state, delivered);
             acceptReport();
+            if (pendingGesture !== null) {
+                tracker?.acknowledgePending(pendingGesture);
+            }
+            if (inlineBatch.length > 0) {
+                state.commandQueue.splice(0, inlineBatch.length);
+                const results = value.reply.inlineResults ?? [];
+                let failed = 0;
+                for (const result of results) {
+                    if (result.outcome === "failed") {
+                        failed += 1;
+                    }
+                }
+                if (failed > 0) {
+                    state.log.warn(`inline commands failed n=${failed}/${inlineBatch.length}`);
+                }
+            }
             if (value.staleReply) {
                 state.log.debug("capture stale; re-observe fresh");
                 continue;
@@ -931,7 +1654,10 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0 || outcome.focusFeedback !== null) {
             return "apply";
         }
-        return outcome.members.length > 0 ? "member-only" : null;
+        // L1: creation receipts (refused/threw appends emit no native
+        // event) get the same immediate follow-up as member receipts
+        // instead of stalling until an unrelated native event.
+        return outcome.members.length > 0 || outcome.creations.length > 0 ? "member-only" : null;
     } catch (error) {
         void error;
         state.log.warn("apply failed");
@@ -943,6 +1669,7 @@ function noteInvalid(state: RuntimeState): void {
     if (state.disposed) {
         return;
     }
+    updateFullscreenSuspension(state);
     const client = state.client;
     const watermark = advanceCounter(state, "invalid");
     client?.noteNativeInvalid(watermark);
@@ -1133,6 +1860,16 @@ export default class OmnitilerExtension extends Extension {
             void error;
             state.mutterSettings = null;
         }
+        // M1: unreadable workspace gates withhold authority - refuse
+        // to enable (connecting nothing) rather than declaring a
+        // guessed static/dynamic or primary-only capability.
+        const gates = readWorkspaceGates(state);
+        if (gates === null) {
+            state.log.warn("mutter workspace settings unreadable; refusing to enable");
+            state.disposed = true;
+            this._state = null;
+            return;
+        }
         const baked = readBakedScopeClass() ?? "";
         const normalized = normalizeScopeClassList(baked);
         if (normalized === null) {
@@ -1142,10 +1879,17 @@ export default class OmnitilerExtension extends Extension {
             return;
         }
         state.scope = normalized;
+        // The extension's own settings object serves shortcut strvs
+        // and the focus-follows-cursor gate; no foreign settings
+        // object is ever written or read for shortcuts.
+        state.extensionSettings = state.debugSettings;
         const identity = gnomeIdentity();
-        const capabilities = gnomeCapabilities(readMutterBool(state, "workspaces-only-on-primary"), readMutterBool(state, "dynamic-workspaces"));
+        const capabilities = gnomeCapabilities(...gates);
+        state.workspaceGates = gates;
+        state.focusFollowsCursor = readExtensionBool(state, "focus-follows-cursor");
         try {
             const transport = createGioDbusTransport({ gio: Gio, glib: GLib });
+            state.transport = transport;
             state.client = new GnomeWorldClient({
                 transport,
                 identity,
@@ -1170,11 +1914,21 @@ export default class OmnitilerExtension extends Extension {
                     state.waitParked = false;
                     state.log.warn("session lost");
                     clearRetained(state);
+                    state.focusFollowsCursorAccepted = null;
+                    state.inputTracker?.setFocusFollowsCursor(false);
+                    // Losing the owner loses lease proof: bindings
+                    // come down until the next owner's bootstrap
+                    // unicast re-proves the pause state.
+                    setCapturePausedLane(state, true);
                 },
                 onPlannerAppeared: (): void => {
                     // Owner change invalidates any in-flight/current
                     // settings acceptance; the serialized binder
-                    // rebinds under the new generation.
+                    // rebinds under the new generation. Queued
+                    // commands and lease proof belong to the old
+                    // owner and never carry over.
+                    state.commandQueue = [];
+                    setCapturePausedLane(state, true);
                     state.settingsGeneration += 1;
                     requestBind(state);
                 },
@@ -1183,6 +1937,27 @@ export default class OmnitilerExtension extends Extension {
             void error;
             state.log.warn("planner client unavailable; extension inert");
             state.client = null;
+        }
+        state.inputTracker = createInputTracker(state);
+        updateFullscreenSuspension(state);
+        state.shortcutBinder = createShortcutBinder(state);
+        if (state.transport !== null) {
+            // Subscribe before the first handshake completes so the
+            // broker's joining unicast (sent before the handshake
+            // reply) is never missed; until it lands the lane stays
+            // fail-closed paused.
+            try {
+                state.unwatchCapturePause = state.transport.watchCapturePause((paused: boolean): void => {
+                    if (state.disposed) {
+                        return;
+                    }
+                    state.log.debug(`capture pause=${paused}`);
+                    setCapturePausedLane(state, paused);
+                });
+            } catch (error) {
+                void error;
+                state.unwatchCapturePause = null;
+            }
         }
         this.wireSignals(state);
         buildLiveIndex(state);
@@ -1212,6 +1987,51 @@ export default class OmnitilerExtension extends Extension {
         connectSafe(display, "window-left-monitor", wireFromSignal, bag);
         connectSafe(display, "notify::focus-window", onIdle, bag);
         connectSafe(display, "workareas-changed", onIdle, bag);
+        connectSafe(display, "grab-op-begin", (...args: unknown[]): void => {
+            if (state.disposed) {
+                return;
+            }
+            const win = args[1];
+            if (win === undefined || win === null || typeof win !== "object") {
+                return;
+            }
+            wireWindow(state, win as WindowLike);
+            const begun = state.inputTracker?.grabBegin(win, Number(args[2])) === true;
+            if (begun) {
+                state.grabWindow = win as WindowLike;
+                state.grabUnmanaging = false;
+            }
+        }, bag);
+        connectSafe(display, "grab-op-end", (...args: unknown[]): void => {
+            if (state.disposed) {
+                return;
+            }
+            const win = args[1];
+            if (win === undefined || win === null || typeof win !== "object") {
+                return;
+            }
+            // Mutter emits grab-op-end synchronously inside the
+            // dispatch that ends the grab, so the currently
+            // dispatched event is the terminal witness (null when
+            // none is dispatching -> tracker cancels fail-closed).
+            let currentEvent: unknown = null;
+            try {
+                currentEvent = !state.grabUnmanaging && typeof Clutter.get_current_event === "function"
+                    ? Clutter.get_current_event()
+                    : null;
+            } catch (error) {
+                void error;
+                currentEvent = null;
+            }
+            state.inputTracker?.grabEnd(
+                win,
+                currentEvent as Parameters<GnomeInputTracker["grabEnd"]>[1],
+            );
+            if (state.grabWindow === (win as WindowLike)) {
+                state.grabWindow = null;
+                state.grabUnmanaging = false;
+            }
+        }, bag);
         try {
             const manager = global.display.get_workspace_manager() as SignalTarget;
             for (const signal of ["active-workspace-changed", "workspaces-reordered", "workspace-added", "workspace-removed", "notify::n-workspaces"]) {
@@ -1245,14 +2065,30 @@ export default class OmnitilerExtension extends Extension {
                     if (state.disposed) {
                         return;
                     }
-                    const identity = gnomeIdentity();
-                    const capabilities = gnomeCapabilities(readMutterBool(state, "workspaces-only-on-primary"), readMutterBool(state, "dynamic-workspaces"));
                     clearRetained(state);
-                    state.client?.rebindCapabilities(identity, capabilities);
                     state.settingsGeneration += 1;
+                    state.client?.reset("workspace-settings-changed");
+                    if (readWorkspaceGates(state) === null) {
+                        state.log.warn("mutter workspace settings unreadable; withholding rebind");
+                        return;
+                    }
                     requestBind(state);
                 }, bag);
             }
+        }
+        const extSettings = state.extensionSettings;
+        if (extSettings !== null) {
+            connectSafe(extSettings as SignalTarget, "changed::focus-follows-cursor", (): void => {
+                if (state.disposed) {
+                    return;
+                }
+                const enabled = readExtensionBool(state, "focus-follows-cursor");
+                if (enabled !== state.focusFollowsCursor) {
+                    state.focusFollowsCursor = enabled;
+                    state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursorAccepted === true);
+                    noteInvalid(state);
+                }
+            }, bag);
         }
     }
 
@@ -1271,6 +2107,54 @@ export default class OmnitilerExtension extends Extension {
         state.signalIds = [];
         for (const win of [...state.windowWiring.keys()]) {
             unwireWindow(state, win);
+        }
+        cancelCaptureWake(state);
+        try {
+            state.shortcutBinder?.dispose();
+        } catch (error) {
+            void error;
+        }
+        state.shortcutBinder = null;
+        try {
+            state.inputTracker?.dispose();
+        } catch (error) {
+            void error;
+        }
+        state.inputTracker = null;
+        removeClutterFilter(state);
+        try {
+            state.unwatchCapturePause?.();
+        } catch (error) {
+            void error;
+        }
+        state.unwatchCapturePause = null;
+        state.grabWindow = null;
+        state.grabUnmanaging = false;
+        // Non-lock disable asks the broker to restore recorded
+        // shortcut preimages (GN2): fire-and-forget only, because
+        // Shell disable() is synchronous; the transport directs it
+        // at the watcher-pinned owner with NO_AUTO_START and issues
+        // no call at all without one. A locked session keeps its
+        // bindings untouched. Requested before client dispose,
+        // which disposes the transport underneath it.
+        let locked = false;
+        try {
+            locked = Main.sessionMode?.isLocked === true;
+        } catch (error) {
+            void error;
+            locked = false;
+        }
+        if (!locked && state.transport !== null) {
+            try {
+                void state.transport.restoreShortcutPreimage().then(
+                    (): void => undefined,
+                    (): void => {
+                        state.log.debug("shortcut preimage restore refused");
+                    },
+                );
+            } catch (error) {
+                void error;
+            }
         }
         try {
             state.client?.dispose();

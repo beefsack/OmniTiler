@@ -21,6 +21,7 @@ import {
     isOpaqueId,
     isWorldRejection,
     isWorldWaitReply,
+    MAX_INLINE_COMMANDS,
     parseHandshakeReply,
     parseSettingsReply,
     parseSetupError,
@@ -57,7 +58,9 @@ export type GnomeClientTransportKind =
     | "oversized"
     | "malformed"
     | "not-bound"
-    | "superseded";
+    | "superseded"
+    | "unauthorized"
+    | "unsupported";
 
 export type GnomeClientOutcome<T> =
     | { readonly status: "ok"; readonly value: T }
@@ -211,6 +214,9 @@ export class GnomeWorldClient {
     private captureFlightToken: object | null = null;
     private lastCaptureBytes: string | null = null;
     private lastCaptureSource: string | null = null;
+    // Inline batch size the retained capture was sent with (0 when
+    // commandless). Replay fences its reply against this count.
+    private lastCaptureInlineCount = 0;
     // The watermark the retained capture was sent under. Replay
     // staleness compares the current floor against THIS watermark,
     // never against the floor at replay time.
@@ -408,6 +414,19 @@ export class GnomeWorldClient {
         this.lastCaptureBytes = null;
         this.lastCaptureSource = null;
         this.lastCaptureWatermark = null;
+        this.lastCaptureInlineCount = 0;
+    }
+
+    // Positional inline fence: a capture that carried a nonempty
+    // bounded inline batch must be answered with exactly one
+    // positional result per command, in order; a commandless
+    // capture must carry no inline lane at all. Anything else is a
+    // correlation failure and refuses before clock/floor advance.
+    private inlineFenceFailure(sentInlineCount: number, reply: WorldReply): boolean {
+        if (sentInlineCount === 0) {
+            return reply.inlineResults !== undefined;
+        }
+        return reply.inlineResults === undefined || reply.inlineResults.length !== sentInlineCount;
     }
 
     private beginFlight(): object {
@@ -562,6 +581,12 @@ export class GnomeWorldClient {
         if (commands === undefined || commands.length === 0) {
             return undefined;
         }
+        // Ordered bounded batch: the shared v4 cap is a local refuse,
+        // never a truncation (dropping commands would silently
+        // renumber the positional results the caller depends on).
+        if (commands.length > MAX_INLINE_COMMANDS) {
+            return null;
+        }
         // Serialized by the caller-shaped shared command rows. The raw
         // JSON spellings are the shared WorldCommand objects; JSON is
         // spelled here once (commands carry no nested free text beyond
@@ -606,6 +631,7 @@ export class GnomeWorldClient {
         if (inline === null) {
             return localTransport("malformed", "inline commands refused");
         }
+        const sentInlineCount = inline === undefined ? 0 : (opts?.inlineCommands?.length ?? 0);
         const seq = incrementU64(this.sourceSeq);
         if (seq === null) {
             return localTransport("malformed", "capture sequence exhausted");
@@ -627,6 +653,7 @@ export class GnomeWorldClient {
         this.lastCaptureBytes = envelope;
         this.lastCaptureSource = source;
         this.lastCaptureWatermark = watermark as string;
+        this.lastCaptureInlineCount = sentInlineCount;
         const flightToken = this.beginFlight();
         const epoch = this.epoch;
         let text: string;
@@ -686,6 +713,9 @@ export class GnomeWorldClient {
         if (reply.nativeInvalid !== (watermark as string)) {
             return localTransport("malformed", "capture reply watermark mismatch");
         }
+        if (this.inlineFenceFailure(sentInlineCount, reply)) {
+            return localTransport("malformed", "capture reply inline correlation mismatch");
+        }
         const staleAtReceive = compareU64(this.floor, watermark as string) > 0;
         // Consume the broker position even for a stale reply: the
         // source was admitted, so a fresh capture must acknowledge it
@@ -715,6 +745,7 @@ export class GnomeWorldClient {
         const bytes = this.lastCaptureBytes;
         const source = this.lastCaptureSource;
         const watermark = this.lastCaptureWatermark;
+        const sentInlineCount = this.lastCaptureInlineCount;
         if (gen === null) {
             return localTransport("not-bound", "no bound generation");
         }
@@ -779,6 +810,9 @@ export class GnomeWorldClient {
         }
         if (reply.nativeInvalid !== watermark) {
             return localTransport("malformed", "capture reply watermark mismatch");
+        }
+        if (this.inlineFenceFailure(sentInlineCount, reply)) {
+            return localTransport("malformed", "capture reply inline correlation mismatch");
         }
         // Staleness is judged against the ORIGINAL sent watermark:
         // native input noted between the original timeout and this

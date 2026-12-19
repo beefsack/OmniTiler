@@ -1,15 +1,18 @@
 // Latest-state actuation of a core WorldReply: mechanical execution only.
 // Every setter is fenced by liveness, scope, authority, outcome, and
-// fresh pre-call rechecks. Native workspace writes are M2 and never
-// happen here: member transfers settle only as already-at-target or
-// refused-before-call on an exact live read, and view changes hold
+// fresh pre-call rechecks. Native workspace writes (M2): member
+// transfers call move/change-workspace only when the target workspace
+// object and monitor are roster-proved, settling already-at-target or
+// refused-before-call on an exact live read otherwise; view changes
+// activate only on the authoritative output (in primary-only mode the
+// proved primary, never a static secondary) and otherwise hold
 // silently. Frame/state wire rows exist only for actual calls (no
 // fabricated no-call evidence); vetoes hold silently there. A spent
 // state write voids that window's frame permission for this reply --
 // the next capture re-permits from fresh facts. Overview visibility
 // defers every write and requests a fresh capture instead of polling.
 
-import type { WindowLike } from "gi://Meta";
+import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import type {
     FocusCalledReason,
     FocusNoCallReason,
@@ -22,8 +25,9 @@ import type {
     WorldReply,
     WorldStateAttempt,
     WorldViewAttempt,
+    WorldCreationAttempt,
 } from "../../ts/world-client/src/index";
-import { compatMaximize, compatUnmaximize, readFrameRect } from "./compat";
+import { compatActivateWorkspace, compatMaximize, compatMoveWindowToWorkspace, compatUnmaximize, readFrameRect } from "./compat";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { windowLivenessOk, type ObservedWindowFact } from "./observe";
 
@@ -36,6 +40,26 @@ export interface ApplyHost {
     readonly readLiveFullscreen: (win: WindowLike) => boolean | null;
     readonly readLiveMaximized: (win: WindowLike) => boolean | null;
     readonly readLiveSticky: (win: WindowLike) => boolean | null;
+    // Fresh-roster resolution by lifetime native id: the only license
+    // to touch a workspace object is membership in the roster
+    // enumerated for this apply; unresolved ids return null.
+    readonly resolveWorkspaceByNativeId: (nativeId: string) => WorkspaceLike | null;
+    readonly readLiveView: () => { out: string; ws: string } | null;
+    readonly primaryOutputId: () => string | null;
+    readonly workspacesOnlyOnPrimary: () => boolean;
+    readonly monitorIndexOfOut: (out: string) => number | null;
+    readonly nativeDynamicRoster: () => boolean;
+    readonly inventoryComplete: () => boolean;
+    readonly creationSpent: (op: string) => boolean;
+    // Fresh roster ids (lifetime namespace) or null when unreadable.
+    readonly rosterNativeIds: () => string[] | null;
+    // Static-roster actuation: null/false when the setter is absent;
+    // a throwing setter propagates to the caller.
+    readonly createNativeWorkspace: () => WorkspaceLike | null;
+    readonly removeNativeWorkspace: (ws: WorkspaceLike) => boolean;
+    // Fresh occupant count on that workspace across every output,
+    // or null when unreadable (unknown occupancy keeps).
+    readonly workspaceWindowCount: (ws: WorkspaceLike) => number | null;
     readonly resolveWindow: (winId: string) => WindowLike | null;
     readonly focusedWinId: () => string | null;
     readonly inScope: (winId: string) => boolean;
@@ -54,6 +78,20 @@ export interface ApplyOutcome {
     members: WorldMemberAttempt[];
     views: WorldViewAttempt[];
     states: WorldStateAttempt[];
+    creations: WorldCreationAttempt[];
+    deferredCreations: DeferredCreationAttempt[];
+}
+
+// A creation whose same-turn post-call roster readback was
+// unavailable: preserved locally and completed once against the
+// first later full roster readback (uncorrelated), never fabricated.
+export interface DeferredCreationAttempt {
+    readonly op: string;
+    readonly ws: string;
+    readonly out: string;
+    readonly setter: FrameSetter;
+    readonly before: string[];
+    readonly attemptMs: string;
 }
 
 function setterOf(ok: boolean, threw: boolean): FrameSetter {
@@ -76,7 +114,7 @@ export function applyWorldReply(
     scopeActive: boolean,
 ): ApplyOutcome {
     const log: OmnitilerLogger = host.log ?? silentLogger;
-    const out: ApplyOutcome = { deferredOverview: false, stopped: false, focusFeedback: null, frames: [], members: [], views: [], states: [] };
+    const out: ApplyOutcome = { deferredOverview: false, stopped: false, focusFeedback: null, frames: [], members: [], views: [], states: [], creations: [], deferredCreations: [] };
 
     try {
         if (host.overviewVisible()) {
@@ -156,7 +194,21 @@ export function applyWorldReply(
             if (focusRequest.afterShown !== null) {
                 noCallReason = "focus-show-blocked";
             }
-            if (noCallReason === null && fullscreen === true) {
+            // Gaming fence: automatic focus never targets a live or
+            // previously observed fullscreen window, nor an unknown
+            // fullscreen read. A currently known fullscreen target may
+            // be focused only on an explicit command (arrival/scope
+            // gates above still apply); unknown stays vetoed for
+            // every cause.
+            const explicitCommand = focusRequest.cause === "explicit-command";
+            const observedFullscreen = observedByWin.get(targetId)?.fullScreen === true;
+            if (noCallReason === null && fullscreen === null) {
+                noCallReason = "focus-fullscreen";
+            }
+            if (noCallReason === null && fullscreen === true && !explicitCommand) {
+                noCallReason = "focus-fullscreen";
+            }
+            if (noCallReason === null && !explicitCommand && observedFullscreen) {
                 noCallReason = "focus-fullscreen";
             }
             if (noCallReason === null && minimized === true) {
@@ -235,6 +287,24 @@ export function applyWorldReply(
             if (stateTarget.property === "above") {
                 continue;
             }
+            // Gaming fence: non-fullscreen setters never touch a
+            // live/observed fullscreen window, nor one whose fresh
+            // fullscreen read is unknown. Re-read per target: a
+            // fullscreen make earlier in this same row must fence a
+            // later maximized/sticky target. The core-authorised
+            // fullscreen toggle/clear itself remains possible.
+            if (stateTarget.property !== "fullscreen") {
+                let freshFullscreen: boolean | null = null;
+                try {
+                    freshFullscreen = host.readLiveFullscreen(win);
+                } catch (error) {
+                    void error;
+                    freshFullscreen = null;
+                }
+                if (freshFullscreen !== false || observed.fullScreen) {
+                    continue;
+                }
+            }
             let liveNow: boolean | null = null;
             try {
                 if (stateTarget.property === "fullscreen") {
@@ -242,7 +312,21 @@ export function applyWorldReply(
                 } else if (stateTarget.property === "maximized") {
                     liveNow = host.readLiveMaximized(win);
                 } else if (stateTarget.property === "sticky") {
+                    // A null observed sticky is unknown provenance
+                    // (ambiguous secondary): never compare against
+                    // it - the setter would no-op and the receipt
+                    // would prove nothing. Hold silently instead.
+                    if (observed.alwaysOnAllWorkspaces === null) {
+                        continue;
+                    }
                     liveNow = host.readLiveSticky(win);
+                    // A fresh null sticky is unknown provenance
+                    // (drifted onto an ambiguous secondary after
+                    // capture): hold silently like the observed-null
+                    // fence - no setter, no receipt.
+                    if (liveNow === null) {
+                        continue;
+                    }
                 }
             } catch (error) {
                 void error;
@@ -316,7 +400,10 @@ export function applyWorldReply(
                     void error;
                     fs = null;
                 }
-                if (fs === true || observed.fullScreen) {
+                // Gaming fence: a frame write requires a fresh
+                // is_fullscreen() === false; null (unreadable) is
+                // not false and vetoes like a known fullscreen.
+                if (fs !== false || observed.fullScreen) {
                     veto = true;
                 }
                 if (win.minimized === true || observed.minimized) {
@@ -375,11 +462,189 @@ export function applyWorldReply(
         }
     }
 
-    // Member transfers: native workspace writes are M2, so no setter
-    // is ever called here. Feedback exists only on an exact live read:
-    // already-at-target when the live membership equals the target,
-    // else refused-before-call with only the exact live post read.
-    // Without an exact read the transfer holds silently (no row).
+    // Native creation (static roster only): explicit core desires
+    // only, each executed at most once per stable op. Every veto
+    // holds silently with no native call and no receipt (the desire
+    // is retained core-side): dynamic roster (GN4: Mutter owns the
+    // roster and must never be created/deleted against), incomplete
+    // inventory, spent op, stale/no-live-backing desire (missing
+    // row, already bound, or sized for removal), a static secondary
+    // target, or an unreadable fresh roster. The receipt rides
+    // retained feedback; an unreadable same-turn post-call roster
+    // defers completion to a later capture, uncorrelated.
+    const creationSpentThisReply = new Set<string>();
+    for (const desire of reply.nativeCreations) {
+        if (desire.op === "" || desire.ws === "" || desire.out === "") {
+            continue;
+        }
+        if (creationSpentThisReply.has(desire.op)) {
+            continue;
+        }
+        let dynamic = false;
+        let inventoryOk = false;
+        let spent = false;
+        try {
+            dynamic = host.nativeDynamicRoster() === true;
+            inventoryOk = host.inventoryComplete() === true;
+            spent = host.creationSpent(desire.op);
+        } catch (error) {
+            void error;
+            continue;
+        }
+        if (dynamic || !inventoryOk || spent) {
+            continue;
+        }
+        const backing = reply.workspaces.find((w) => w.id === desire.ws && w.out === desire.out);
+        if (backing === undefined || backing.bind !== "" || !backing.exist) {
+            continue;
+        }
+        let staticTarget = false;
+        try {
+            if (host.workspacesOnlyOnPrimary()) {
+                const primaryOut = host.primaryOutputId();
+                staticTarget = primaryOut === null || desire.out !== primaryOut;
+            }
+            if (host.monitorIndexOfOut(desire.out) === null) {
+                staticTarget = true;
+            }
+        } catch (error) {
+            void error;
+            continue;
+        }
+        if (staticTarget) {
+            continue;
+        }
+        let before: string[] | null = null;
+        try {
+            before = host.rosterNativeIds();
+        } catch (error) {
+            void error;
+            before = null;
+        }
+        if (before === null) {
+            continue;
+        }
+        creationSpentThisReply.add(desire.op);
+        let setter: FrameSetter = "refused";
+        try {
+            setter = host.createNativeWorkspace() !== null ? "accepted" : "refused";
+        } catch (error) {
+            void error;
+            setter = "threw";
+        }
+        let after: string[] | null = null;
+        try {
+            after = host.rosterNativeIds();
+        } catch (error) {
+            void error;
+            after = null;
+        }
+        const attemptMs = host.nowMs();
+        if (after === null) {
+            out.deferredCreations.push({ op: desire.op, ws: desire.ws, out: desire.out, setter, before, attemptMs });
+            continue;
+        }
+        const fresh = after.filter((id) => !before.includes(id));
+        out.creations.push({
+            op: desire.op,
+            ws: desire.ws,
+            out: desire.out,
+            setter,
+            before,
+            after,
+            created: fresh.length === 1 ? (fresh[0] as string) : null,
+            attemptMs,
+        });
+    }
+
+    // Native removal (static roster only): exist:false rows are
+    // eligibility only, one decision per unique bind. Fresh gates:
+    // not dynamic, inventory complete, unreferenced by this reply's
+    // transfers/window rows, fresh occupancy exactly zero on every
+    // output, not the active workspace, still roster-present, and
+    // never the last workspace. Any failure keeps silently; there
+    // is no removal attempt lane, so the next capture roster is
+    // the evidence.
+    const removalSeen = new Set<string>();
+    for (const ws of reply.workspaces) {
+        if (ws.exist || ws.bind === "" || ws.hold !== "") {
+            continue;
+        }
+        if (removalSeen.has(ws.bind)) {
+            continue;
+        }
+        removalSeen.add(ws.bind);
+        let dynamic = false;
+        let inventoryOk = false;
+        try {
+            dynamic = host.nativeDynamicRoster() === true;
+            inventoryOk = host.inventoryComplete() === true;
+        } catch (error) {
+            void error;
+            continue;
+        }
+        if (dynamic || !inventoryOk) {
+            continue;
+        }
+        const referenced = reply.transfers.some((t) => t.out === ws.out && t.ws === ws.id)
+            || reply.windows.some((w) => w.out === ws.out && w.ws === ws.id);
+        if (referenced) {
+            continue;
+        }
+        let targetWs: WorkspaceLike | null = null;
+        try {
+            targetWs = host.resolveWorkspaceByNativeId(ws.bind);
+        } catch (error) {
+            void error;
+            targetWs = null;
+        }
+        if (targetWs === null) {
+            continue;
+        }
+        let count: number | null = null;
+        try {
+            count = host.workspaceWindowCount(targetWs);
+        } catch (error) {
+            void error;
+            count = null;
+        }
+        if (count !== 0) {
+            continue;
+        }
+        let view: { out: string; ws: string } | null = null;
+        try {
+            view = host.readLiveView();
+        } catch (error) {
+            void error;
+            view = null;
+        }
+        if (view === null || view.ws === ws.bind) {
+            continue;
+        }
+        let roster: string[] | null = null;
+        try {
+            roster = host.rosterNativeIds();
+        } catch (error) {
+            void error;
+            roster = null;
+        }
+        if (roster === null || !roster.includes(ws.bind) || roster.length <= 1) {
+            continue;
+        }
+        try {
+            host.removeNativeWorkspace(targetWs);
+        } catch (error) {
+            void error;
+        }
+    }
+
+    // Member transfers: feedback exists only on an exact live read.
+    // Already-at-target spends without a call; otherwise the target
+    // workspace object and monitor must roster-resolve before any
+    // setter runs (called rows carry exact pre/post live refs, post
+    // null when unreadable). An unresolvable target refuses before
+    // the call with only the exact live post read. Without an exact
+    // live read the transfer holds silently (no row).
     for (const transfer of reply.transfers) {
         if (transfer.kind !== "window") {
             continue;
@@ -399,19 +664,168 @@ export function applyWorldReply(
         }
         const ref = memberRef(live.out, live.ws);
         const atTarget = live.out === transfer.out && live.ws === targetNative;
+        if (atTarget) {
+            out.members.push({
+                op: transfer.op,
+                win: transfer.win,
+                out: transfer.out,
+                ws: transfer.ws,
+                disposition: { kind: "already-at-target" },
+                pre: ref,
+                post: ref,
+                attemptMs: host.nowMs(),
+            });
+            continue;
+        }
+        // Gaming fence: never move a window that newly entered
+        // fullscreen after the report, nor one whose fresh fullscreen
+        // read is unreadable. An unchanged known
+        // fullscreen-to-fullscreen carry the core issued (live and
+        // observed both true) proceeds to the call below.
+        let memberFullscreen: boolean | null = null;
+        try {
+            memberFullscreen = host.readLiveFullscreen(win);
+        } catch (error) {
+            void error;
+            memberFullscreen = null;
+        }
+        const memberObservedFullscreen = observedByWin.get(transfer.win)?.fullScreen === true;
+        if (memberFullscreen === null || (memberFullscreen === true && !memberObservedFullscreen)) {
+            out.members.push({
+                op: transfer.op,
+                win: transfer.win,
+                out: transfer.out,
+                ws: transfer.ws,
+                disposition: { kind: "refused-before-call" },
+                pre: null,
+                post: ref,
+                attemptMs: host.nowMs(),
+            });
+            continue;
+        }
+        let targetWs: WorkspaceLike | null = null;
+        let targetMonitor: number | null = null;
+        try {
+            targetWs = host.resolveWorkspaceByNativeId(targetNative);
+            targetMonitor = host.monitorIndexOfOut(transfer.out);
+        } catch (error) {
+            void error;
+            targetWs = null;
+            targetMonitor = null;
+        }
+        if (targetWs === null || targetMonitor === null) {
+            out.members.push({
+                op: transfer.op,
+                win: transfer.win,
+                out: transfer.out,
+                ws: transfer.ws,
+                disposition: { kind: "refused-before-call" },
+                pre: null,
+                post: ref,
+                attemptMs: host.nowMs(),
+            });
+            continue;
+        }
+        let ok = false;
+        let threw = false;
+        try {
+            ok = compatMoveWindowToWorkspace(win, targetWs, targetMonitor);
+        } catch (error) {
+            void error;
+            threw = true;
+        }
+        let post: WorldMemberRef | null = null;
+        try {
+            const after = host.readLiveMembership(win);
+            post = after === null ? null : memberRef(after.out, after.ws);
+        } catch (error) {
+            void error;
+            post = null;
+        }
         out.members.push({
             op: transfer.op,
             win: transfer.win,
             out: transfer.out,
             ws: transfer.ws,
-            disposition: atTarget ? { kind: "already-at-target" } : { kind: "refused-before-call" },
-            pre: atTarget ? ref : null,
-            post: ref,
+            disposition: { kind: "called", setter: setterOf(ok, threw) },
+            pre: ref,
+            post,
             attemptMs: host.nowMs(),
         });
     }
-    // View changes (workspace activation) are likewise M2: no setter,
-    // and the view lane carries only actual calls, so it stays empty.
+
+    // View changes: the view lane carries only actual activations, so
+    // every fence failure holds silently (no row). Under
+    // workspaces-only-on-primary only the proved primary output may
+    // activate; a static secondary (or an unproved primary) never
+    // switches the view. Overview visibility already deferred the
+    // whole apply above.
+    for (const transfer of reply.transfers) {
+        if (transfer.kind !== "view") {
+            continue;
+        }
+        let primaryOnly = false;
+        let primaryOut: string | null = null;
+        try {
+            primaryOnly = host.workspacesOnlyOnPrimary() === true;
+            primaryOut = host.primaryOutputId();
+        } catch (error) {
+            void error;
+            continue;
+        }
+        if (primaryOnly && (primaryOut === null || transfer.out !== primaryOut)) {
+            continue;
+        }
+        const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
+        const targetNative = targetRow?.bind ?? "";
+        if (targetNative === "") {
+            continue;
+        }
+        let targetWs: WorkspaceLike | null = null;
+        try {
+            targetWs = host.resolveWorkspaceByNativeId(targetNative);
+        } catch (error) {
+            void error;
+            targetWs = null;
+        }
+        if (targetWs === null) {
+            continue;
+        }
+        let pre: { out: string; ws: string } | null = null;
+        try {
+            pre = host.readLiveView();
+        } catch (error) {
+            void error;
+            pre = null;
+        }
+        const preRef = pre === null ? null : { kind: "native" as const, out: pre.out, ws: pre.ws };
+        let ok = false;
+        let threw = false;
+        try {
+            ok = compatActivateWorkspace(targetWs, host.displayLastUserTime());
+        } catch (error) {
+            void error;
+            threw = true;
+        }
+        let postRef: { kind: "native"; out: string; ws: string } | null = null;
+        try {
+            const after = host.readLiveView();
+            postRef = after === null ? null : { kind: "native" as const, out: after.out, ws: after.ws };
+        } catch (error) {
+            void error;
+            postRef = null;
+        }
+        out.views.push({
+            op: transfer.op,
+            out: transfer.out,
+            ws: transfer.ws,
+            disposition: { kind: "called", setter: setterOf(ok, threw) },
+            pre: preRef,
+            post: postRef,
+            base: preRef,
+            attemptMs: host.nowMs(),
+        });
+    }
 
     return out;
 }

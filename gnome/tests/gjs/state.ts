@@ -5,8 +5,36 @@
 export interface FakeSettings {
     get_boolean(key: string): boolean;
     get_string(key: string): string;
+    get_strv(key: string): string[];
     connect(signal: string, callback: (...args: never[]) => void): number;
     disconnect(id: number): void;
+}
+
+export interface RecordedGlue {
+    id: number;
+    kind: "idle" | "timeout";
+    priority: number;
+    interval: number;
+    callback: () => boolean;
+}
+
+export interface RecordedPauseSub {
+    id: number;
+    sender: string;
+    callback: (
+        connection: unknown,
+        senderName: string,
+        objectPath: string,
+        interfaceName: string,
+        memberName: string,
+        parameters: unknown,
+    ) => void;
+}
+
+export interface RecordedWmBinding {
+    flags: number;
+    modes: number;
+    handler: (...args: readonly unknown[]) => void;
 }
 
 export interface RecordedWatch {
@@ -39,6 +67,9 @@ export const gjsFake = {
     settings: null as FakeSettings | null,
     mutterSchemaIds: [] as string[],
     mutterBooleans: new Map<string, boolean>(),
+    // When true, Mutter-schema boolean reads throw (unreadable
+    // settings): the M1 withhold-authority path.
+    mutterBooleansThrow: false,
     dbusCalls: [] as RecordedDbusCall[],
     watches: [] as RecordedWatch[],
     watchCounter: 0,
@@ -48,6 +79,22 @@ export const gjsFake = {
     plannerOwner: null as string | null,
     cancellables: [] as Array<{ cancelled: boolean }>,
     uuidCounter: 0,
+    // Clutter fake: the event get_current_event() returns and the
+    // installed Event filters (id -> callback).
+    currentEvent: null as unknown,
+    clutterFilters: new Map<number, (event: unknown, actor: unknown) => number>(),
+    clutterFilterCounter: 0,
+    clutterRemovedFilters: [] as number[],
+    // GLib fake: queued one-shot idle/timeout sources.
+    glueQueue: [] as RecordedGlue[],
+    glueCounter: 0,
+    // Main.wm fake recordings.
+    wmBindings: new Map<string, RecordedWmBinding>(),
+    wmAddLog: [] as string[],
+    wmRemoveLog: [] as string[],
+    wmNoneTokens: new Set<string>(),
+    // Meta fake: prefs_get_mouse_button_resize() answer.
+    mouseButtonResize: 2,
     reset(): void {
         this.wayland = true;
         this.waylandPresent = true;
@@ -57,6 +104,7 @@ export const gjsFake = {
             ["workspaces-only-on-primary", false],
             ["dynamic-workspaces", true],
         ]);
+        this.mutterBooleansThrow = false;
         this.dbusCalls = [];
         this.watches = [];
         this.watchCounter = 0;
@@ -66,5 +114,16 @@ export const gjsFake = {
         this.plannerOwner = null;
         this.cancellables = [];
         this.uuidCounter = 0;
+        this.currentEvent = null;
+        this.clutterFilters = new Map();
+        this.clutterFilterCounter = 0;
+        this.clutterRemovedFilters = [];
+        this.glueQueue = [];
+        this.glueCounter = 0;
+        this.wmBindings = new Map();
+        this.wmAddLog = [];
+        this.wmRemoveLog = [];
+        this.wmNoneTokens = new Set();
+        this.mouseButtonResize = 2;
     },
 };

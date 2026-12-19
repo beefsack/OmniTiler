@@ -71,7 +71,7 @@ export interface WorldWindowFact {
     readonly hidden: boolean;
     readonly fullScreen: boolean;
     readonly maximizeMode: number;
-    readonly onAllDesktops: boolean;
+    readonly onAllDesktops: boolean | null;
     readonly managed: boolean;
     readonly wantsInput: boolean;
     readonly transient: boolean;
@@ -172,7 +172,7 @@ function encodeV4WindowRow(w: WorldWindowFact, hostOwned: boolean, shown: boolea
     const maximized = w.maximizeMode !== 0;
     let row = `{"win":${esc(w.win)},"out":${esc(w.out)},"rect":${rect},` +
         `"fullscreen":${encodeV4Bool(w.fullScreen)},"maximized":${encodeV4Bool(maximized)},` +
-        `"sticky":${encodeV4Bool(w.onAllDesktops)},"minimized":${encodeV4Bool(w.minimized)},` +
+        `"sticky":${encodeV4NullableBool(w.onAllDesktops)},"minimized":${encodeV4Bool(w.minimized)},` +
         `"hints":${hints},`;
     if (hostOwned && w.nativeWsV4 !== null) {
         if (!isOpaqueId(w.nativeWsV4)) {

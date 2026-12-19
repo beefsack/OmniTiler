@@ -26,11 +26,26 @@ import {
     type ShellHost,
 } from "../src/observe";
 import { readMaximized, compatUnmaximize, readFrameRect } from "../src/compat";
-import OmnitilerExtension, { gnomeCapabilities, gnomeIdentity, nextEmittedTracking, parseDisplayConfigMonitors, primaryOutputId } from "../src/extension";
+import OmnitilerExtension, {
+    buildReport,
+    completePendingCreations,
+    gnomeCapabilities,
+    gnomeIdentity,
+    mergeCreationAttempt,
+    nextEmittedTracking,
+    parseDisplayConfigMonitors,
+    primaryOutputId,
+    type CreationLaneState,
+    type PendingCreationState,
+} from "../src/extension";
+import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
+import type { ObserveSnapshot, OutputIdentityRow } from "../src/observe";
 import { parseWorldReply, type WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
-import { __appearPlanner, __completeNextPlannerCall } from "./gjs/Gio";
-import { __resetMain, layoutManager } from "./gjs/main";
+import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged } from "./gjs/Gio";
+import { __flushGlue, __pendingGlue } from "./gjs/GLib";
+import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
+import { __pressWmAction, __resetMain, __setSessionLocked, layoutManager } from "./gjs/main";
 
 class FakeWindow implements WindowLike {
     stableSequence: number;
@@ -47,6 +62,10 @@ class FakeWindow implements WindowLike {
     moveCalls: Array<[boolean, number, number, number, number]> = [];
     unmaximizeFlags: number | null = null;
     stickCalls = 0;
+    alwaysOnAll = false;
+    onAllWorkspaces = false;
+    workspaceCalls: WorkspaceLike[] = [];
+    monitorCalls: number[] = [];
     workspace: WorkspaceLike | null;
     manager: WorkspaceManagerLike | null = null;
     monitor = 0;
@@ -89,8 +108,10 @@ class FakeWindow implements WindowLike {
     get above(): boolean { return this._above; }
     set above(v: boolean) { this._above = v; }
     get_transient_for(): WindowLike | null { return this.transientForWin; }
-    is_on_all_workspaces(): boolean { return false; }
-    is_always_on_all_workspaces(): boolean { return false; }
+    is_on_all_workspaces(): boolean { return this.onAllWorkspaces; }
+    is_always_on_all_workspaces(): boolean { return this.alwaysOnAll; }
+    change_workspace(ws: WorkspaceLike): void { this.workspace = ws; this.workspaceCalls.push(ws); }
+    move_to_monitor(monitor: number): void { this.monitor = monitor; this.monitorCalls.push(monitor); }
     is_above(): boolean { return this._above; }
     get_layer(): import("gi://Meta").StackLayer { return 2 as import("gi://Meta").StackLayer; }
     get_pid(): number { return 0; }
@@ -133,12 +154,19 @@ class FakeWindow implements WindowLike {
         }
         return total;
     }
+    fire(signal: string, ...args: never[]): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb(...args);
+        }
+    }
 }
 
 class FakeWorkspace implements WorkspaceLike {
     idx: number;
+    activatedAt: number | null = null;
     manager: FakeManager | null = null;
     windows: WindowLike[] = [];
+    activate(time: number): void { this.activatedAt = time; }
     constructor(idx: number) { this.idx = idx; }
     index(): number { return this.idx; }
     get_work_area_for_monitor(_m: number): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
@@ -159,9 +187,54 @@ class FakeManager implements WorkspaceManagerLike {
     }
     get_n_workspaces(): number { return this.workspaces.length; }
     get_workspace_by_index(index: number): WorkspaceLike | null { return this.workspaces[index] ?? null; }
-    get_workspaces(): WorkspaceLike[] { return this.workspaces; }
+    // M3: when true the roster read throws (unreadable roster must
+    // veto creation, never fabricate an empty before-roster).
+    throwOnGetWorkspaces = false;
+    get_workspaces(): WorkspaceLike[] {
+        if (this.throwOnGetWorkspaces) {
+            throw new Error("fake roster unreadable");
+        }
+        return this.workspaces;
+    }
     get_active_workspace(): WorkspaceLike | null { return this.workspaces[0] ?? null; }
     get_active_workspace_index(): number { return 0; }
+    appendedWorkspaces: FakeWorkspace[] = [];
+    removedWorkspaces: WorkspaceLike[] = [];
+    // H1: GIR arity recordings pin append(activate, timestamp) and
+    // remove(ws, timestamp) - a missing/shifted argument fails here.
+    appendCalls: Array<{ via: string; activate: boolean; timestamp: number }> = [];
+    removeCalls: Array<{ workspace: WorkspaceLike; timestamp: number }> = [];
+    throwOnAppend = false;
+    append_workspace(activate: boolean, timestamp: number): WorkspaceLike {
+        this.appendCalls.push({ via: "append_workspace", activate, timestamp });
+        if (this.throwOnAppend) {
+            throw new Error("fake append refused");
+        }
+        const ws = new FakeWorkspace(this.workspaces.length);
+        ws.manager = this;
+        this.workspaces.push(ws);
+        this.appendedWorkspaces.push(ws);
+        return ws;
+    }
+    append_new_workspace(activate: boolean, timestamp: number): WorkspaceLike {
+        this.appendCalls.push({ via: "append_new_workspace", activate, timestamp });
+        if (this.throwOnAppend) {
+            throw new Error("fake append refused");
+        }
+        const ws = new FakeWorkspace(this.workspaces.length);
+        ws.manager = this;
+        this.workspaces.push(ws);
+        this.appendedWorkspaces.push(ws);
+        return ws;
+    }
+    remove_workspace(workspace: WorkspaceLike, timestamp: number): void {
+        this.removeCalls.push({ workspace, timestamp });
+        const index = this.workspaces.indexOf(workspace as FakeWorkspace);
+        if (index >= 0) {
+            this.workspaces.splice(index, 1);
+        }
+        this.removedWorkspaces.push(workspace);
+    }
     readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
     disconnectCount = 0;
     private nextHandlerId = 1;
@@ -201,6 +274,20 @@ class FakeDisplay implements DisplayLike {
     get_current_monitor(): number { return 0; }
     get_current_time(): number { return 42; }
     get_monitor_in_fullscreen(_m: number): boolean { return false; }
+    // Shortcut conflict probe recordings: every probed chord in
+    // call order; ids start at 101, conflicts return 0 (NONE).
+    acceleratorChords: string[] = [];
+    acceleratorConflicts = new Set<string>();
+    private nextAcceleratorId = 100;
+    grab_accelerator(chord: string, _flags?: number): number {
+        this.acceleratorChords.push(chord);
+        if (this.acceleratorConflicts.has(chord)) {
+            return 0;
+        }
+        this.nextAcceleratorId += 1;
+        return this.nextAcceleratorId;
+    }
+    ungrab_accelerator(_id: number): boolean { return true; }
     readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
     disconnectCount = 0;
     private nextHandlerId = 1;
@@ -250,6 +337,7 @@ function shellHost(display: DisplayLike, ids: WorkspaceLifetimeIds = new Workspa
         monitorForConnector: (): number => 0,
         currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => display.get_workspace_manager().get_workspaces(),
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
+        workspacesOnlyOnPrimary: false,
     };
 }
 
@@ -302,6 +390,20 @@ function applyHost(opts: {
     overview?: boolean;
     scope: readonly string[];
     workspaceIds?: WorkspaceLifetimeIds;
+    workspaceObjects?: Record<string, WorkspaceLike>;
+    liveView?: { out: string; ws: string } | null;
+    primaryOut?: string | null;
+    primaryOnly?: boolean;
+    monitorIndexByOut?: Record<string, number>;
+    dynamic?: boolean;
+    complete?: boolean;
+    spentCreationOps?: readonly string[];
+    liveFullscreen?: (win: WindowLike) => boolean | null;
+    liveSticky?: (win: WindowLike) => boolean | null;
+    rosterNativeIds?: () => string[] | null;
+    createWorkspace?: () => WorkspaceLike | null;
+    removeWorkspace?: (ws: WorkspaceLike) => boolean;
+    windowCount?: (ws: WorkspaceLike) => number | null;
 }): ApplyHost {
     let frameSeq = 0;
     const ids = opts.workspaceIds ?? new WorkspaceLifetimeIds();
@@ -314,9 +416,31 @@ function applyHost(opts: {
             const ws = win.get_workspace();
             return ws === null ? null : { out: "o0", ws: ids.idFor(ws) };
         },
-        readLiveFullscreen: (win: WindowLike): boolean | null => win.is_fullscreen(),
+        readLiveFullscreen: (win: WindowLike): boolean | null => opts.liveFullscreen ? opts.liveFullscreen(win) : win.is_fullscreen(),
         readLiveMaximized: (win: WindowLike): boolean | null => readMaximized(win),
-        readLiveSticky: (win: WindowLike): boolean | null => win.is_always_on_all_workspaces(),
+        readLiveSticky: (win: WindowLike): boolean | null => opts.liveSticky ? opts.liveSticky(win) : win.is_always_on_all_workspaces(),
+        resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null => opts.workspaceObjects?.[nativeId] ?? null,
+        readLiveView: (): { out: string; ws: string } | null => opts.liveView ?? null,
+        primaryOutputId: (): string | null => opts.primaryOut ?? null,
+        workspacesOnlyOnPrimary: (): boolean => opts.primaryOnly === true,
+        monitorIndexOfOut: (out: string): number | null => opts.monitorIndexByOut?.[out] ?? (out === "o0" ? 0 : null),
+        nativeDynamicRoster: (): boolean => opts.dynamic === true,
+        inventoryComplete: (): boolean => opts.complete !== false,
+        creationSpent: (op: string): boolean => opts.spentCreationOps?.includes(op) === true,
+        rosterNativeIds: (): string[] | null => opts.rosterNativeIds ? opts.rosterNativeIds() : null,
+        createNativeWorkspace: (): WorkspaceLike | null => opts.createWorkspace ? opts.createWorkspace() : null,
+        removeNativeWorkspace: (ws: WorkspaceLike): boolean => opts.removeWorkspace ? opts.removeWorkspace(ws) : false,
+        workspaceWindowCount: (ws: WorkspaceLike): number | null => {
+            if (opts.windowCount) {
+                return opts.windowCount(ws);
+            }
+            try {
+                return ws.list_windows().length;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
         resolveWindow: (winId: string): WindowLike | null => opts.windows.get(winId) ?? null,
         focusedWinId: (): string | null => opts.focused,
         inScope: (winId: string): boolean => {
@@ -331,10 +455,10 @@ function applyHost(opts: {
     };
 }
 
-function observedFact(win: string, rect: { x: number; y: number; w: number; h: number }): import("../src/observe").ObservedWindowFact {
+function observedFact(win: string, rect: { x: number; y: number; w: number; h: number }, fullScreen = false): import("../src/observe").ObservedWindowFact {
     return {
         win, out: "o0", rect, nativeWs: "w0",
-        minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
+        minimized: false, hidden: false, fullScreen, maximized: false, maximizeFlags: 0,
         alwaysOnAllWorkspaces: false, above: false, below: null,
         modal: false, transient: false, transientFor: null, resizable: null,
         hints: { minW: null, minH: null, maxW: null, maxH: null },
@@ -572,6 +696,425 @@ describe("apply fences", () => {
         }
     });
 
+    it("member called moves the window to the resolved target workspace", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const win = new FakeWindow(36, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["36", win]]);
+        const reply = replyShell([], {
+            transfers: [{ op: "op-2", kind: "window", win: "36", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows, focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+        }), reply, new Map([["36", observedFact("36", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(outcome.members.length, 1);
+        const member = outcome.members[0];
+        assert.deepEqual(member?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(member?.pre, { kind: "native", out: "o0", ws: "w0" });
+        assert.deepEqual(member?.post, { kind: "native", out: "o0", ws: "w1" });
+        assert.equal(win.workspace, ws1);
+        assert.deepEqual(win.monitorCalls, []);
+        assert.deepEqual(win.workspaceCalls, [ws1]);
+    });
+
+    it("member called crosses to the target monitor before homing", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const win = new FakeWindow(36, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["36", win]]);
+        const reply = replyShell([], {
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o1", bind: "w1", scope: { kind: "output", out: "o1" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-3", kind: "window", win: "36", out: "o1", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows, focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+            monitorIndexByOut: { o1: 1 },
+        }), reply, new Map([["36", observedFact("36", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(win.monitorCalls, [1]);
+        assert.deepEqual(win.workspaceCalls, [ws1]);
+    });
+
+    it("view activates the resolved workspace and records pre/post/base", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const reply = replyShell([], {
+            transfers: [{ op: "op-v1", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows: new Map(), focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+        }), reply, new Map(), false);
+        assert.equal(outcome.views.length, 1);
+        const view = outcome.views[0];
+        assert.equal(view?.op, "op-v1");
+        assert.deepEqual(view?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(view?.pre, { kind: "native", out: "o0", ws: "w0" });
+        assert.deepEqual(view?.base, { kind: "native", out: "o0", ws: "w0" });
+        assert.equal(ws1.activatedAt, 42);
+    });
+
+    it("view holds silently on a static secondary under primary-only", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const reply = replyShell([], {
+            transfers: [{ op: "op-v2", kind: "view", win: "", out: "o1", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows: new Map(), focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+            primaryOnly: true, primaryOut: "o0",
+        }), reply, new Map(), false);
+        assert.equal(outcome.views.length, 0);
+        assert.equal(ws1.activatedAt, null);
+    });
+
+    it("view holds when the primary output is unproved under primary-only", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const reply = replyShell([], {
+            transfers: [{ op: "op-v3", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows: new Map(), focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+            primaryOnly: true, primaryOut: null,
+        }), reply, new Map(), false);
+        assert.equal(outcome.views.length, 0);
+        assert.equal(ws1.activatedAt, null);
+    });
+
+    it("view defers under overview like every other write", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const reply = replyShell([], {
+            transfers: [{ op: "op-v4", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows: new Map(), focused: null, scope: [], overview: true,
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+        }), reply, new Map(), false);
+        assert.equal(outcome.deferredOverview, true);
+        assert.equal(outcome.views.length, 0);
+        assert.equal(ws1.activatedAt, null);
+    });
+
+    it("gaming fence: frame write vetoes on unreadable live fullscreen", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(41, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["41", win]]);
+        const reply = replyShell([{
+            win: "41", out: "o0", ws: "ws-a", alloc: null, frame: [10, 10, 200, 200],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        const outcome = applyWorldReply(applyHost({
+            windows, focused: null, scope: [], liveFullscreen: () => null,
+        }), reply, new Map([["41", observedFact("41", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(outcome.frames.length, 0);
+        assert.equal(win.moveCalls.length, 0);
+    });
+
+    it("gaming fence: maximized setter never touches a live fullscreen window", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        const reply = replyShell([{
+            win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            state: [{ property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: null }],
+        }]);
+        const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(outcome.states.length, 0);
+        assert.equal(win.maximizedH, false);
+    });
+
+    it("gaming fence: maximized setter vetoed on observed fullscreen though live exited", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        const reply = replyShell([{
+            win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            state: [{ property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: null }],
+        }]);
+        const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 }, true)]]), false);
+        assert.equal(outcome.states.length, 0);
+        assert.equal(win.maximizedH, false);
+    });
+
+    it("sticky setter holds on a fresh null read after observed-known (drift)", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        for (const value of [true, false]) {
+            const reply = replyShell([{
+                win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+                frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                visibility: null, visibility_auth: "untouched", visibility_hold: "",
+                state: [{ property: "sticky", value, auth: "controlled", reason: "", cmdSeq: null }],
+            }]);
+            // Observed sticky is known (false); the fresh read now
+            // returns null (nativesticky ambiguity after drift), so
+            // neither stick nor unstick may run and no receipt rows.
+            const outcome = applyWorldReply(applyHost({
+                windows, focused: null, scope: [], liveSticky: () => null,
+            }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+            assert.equal(outcome.states.length, 0);
+            assert.equal(win.stickCalls, 0);
+        }
+    });
+
+    it("gaming fence: core-authorised fullscreen clear remains possible", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        const reply = replyShell([{
+            win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            state: [{ property: "fullscreen", value: false, auth: "controlled", reason: "", cmdSeq: null }],
+        }]);
+        const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 }, true)]]), false);
+        assert.equal(outcome.states.length, 1);
+        assert.equal(win.fullscreen, false);
+    });
+
+    it("gaming fence: automatic focus vetoed on known fullscreen, explicit command allowed", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(43, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const windows = new Map<string, WindowLike>([["43", win]]);
+        const row: WorldReply["windows"][number] = {
+            win: "43", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+        const observed = new Map([["43", observedFact("43", { x: 0, y: 0, w: 100, h: 100 }, true)]]);
+        const auto = replyShell([row], {
+            focusRequest: { id: "fx-g1", target: "43", rev: "1", cause: "automatic-admission", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
+        });
+        const autoOutcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), auto, observed, false);
+        assert.deepEqual(autoOutcome.focusFeedback?.disposition, { kind: "not-called", reason: "focus-fullscreen" });
+        assert.equal(win.activated, false);
+        const explicit = replyShell([row], {
+            focusRequest: { id: "fx-g2", target: "43", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1", afterShown: null },
+        });
+        const explicitOutcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), explicit, observed, false);
+        assert.equal(explicitOutcome.focusFeedback?.disposition.kind, "called");
+        assert.equal(win.activated, true);
+    });
+
+    it("gaming fence: focus vetoed on unknown fullscreen for every cause", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(43, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["43", win]]);
+        const row: WorldReply["windows"][number] = {
+            win: "43", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+        const observed = new Map([["43", observedFact("43", { x: 0, y: 0, w: 100, h: 100 })]]);
+        for (const cause of ["automatic-admission", "explicit-command"] as const) {
+            win.activated = false;
+            const reply = replyShell([row], {
+                focusRequest: { id: "fx-g3", target: "43", rev: "1", cause, out: "o0", ws: "ws-a", cmdSeq: cause === "explicit-command" ? "1" : null, afterShown: null },
+            });
+            const outcome = applyWorldReply(applyHost({
+                windows, focused: null, scope: [], liveFullscreen: () => null,
+            }), reply, observed, false);
+            assert.deepEqual(outcome.focusFeedback?.disposition, { kind: "not-called", reason: "focus-fullscreen" }, cause);
+            assert.equal(win.activated, false, cause);
+        }
+    });
+
+    it("gaming carry: member rejects unreadable fullscreen after the report", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const win = new FakeWindow(44, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["44", win]]);
+        const reply = replyShell([], {
+            transfers: [{ op: "op-g1", kind: "window", win: "44", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows, focused: null, scope: [],
+            workspaceObjects: { w1: ws1 }, liveFullscreen: () => null,
+        }), reply, new Map([["44", observedFact("44", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.deepEqual(win.workspaceCalls, []);
+    });
+
+    it("gaming carry: member rejects a new fullscreen transition", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const win = new FakeWindow(44, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const windows = new Map<string, WindowLike>([["44", win]]);
+        const reply = replyShell([], {
+            transfers: [{ op: "op-g2", kind: "window", win: "44", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows, focused: null, scope: [], workspaceObjects: { w1: ws1 },
+        }), reply, new Map([["44", observedFact("44", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.deepEqual(win.workspaceCalls, []);
+    });
+
+    it("gaming carry: unchanged known fullscreen-to-fullscreen carry proceeds", () => {
+        const manager = new FakeManager(2);
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const win = new FakeWindow(44, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const windows = new Map<string, WindowLike>([["44", win]]);
+        const reply = replyShell([], {
+            transfers: [{ op: "op-g3", kind: "window", win: "44", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows, focused: null, scope: [], workspaceObjects: { w1: ws1 },
+        }), reply, new Map([["44", observedFact("44", { x: 0, y: 0, w: 100, h: 100 }, true)]]), false);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(win.workspaceCalls, [ws1]);
+    });
+
+    it("creation: positive append records the causal receipt", () => {
+        let roster = ["w0"];
+        const ws1 = new FakeWorkspace(1);
+        let calls = 0;
+        const reply = replyShell([], {
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-c", out: "o0", bind: "", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            nativeCreations: [{ op: "op-c1", ws: "ws-c", out: "o0" }],
+        });
+        const outcome = applyWorldReply(applyHost({
+            windows: new Map(), focused: null, scope: [],
+            rosterNativeIds: (): string[] | null => roster,
+            createWorkspace: (): WorkspaceLike | null => {
+                calls += 1;
+                roster = ["w0", "w1"];
+                return ws1;
+            },
+        }), reply, new Map(), false);
+        assert.equal(calls, 1);
+        assert.deepEqual(outcome.creations, [{
+            op: "op-c1", ws: "ws-c", out: "o0", setter: "accepted",
+            before: ["w0"], after: ["w0", "w1"], created: "w1", attemptMs: "100",
+        }]);
+    });
+
+    it("creation vetoes: dynamic roster, incomplete inventory, spent op, stale backing", () => {
+        const wsRow = (bind: string, exist = true): WorldReply["workspaces"][number] => ({
+            id: "ws-c", out: "o0", bind, scope: { kind: "output", out: "o0" } as const,
+            order: 1, mode: "tiled" as const, exist, hold: "", trailing: false,
+        });
+        const cases: Array<{ name: string; bind: string; exist?: boolean; host: Partial<Parameters<typeof applyHost>[0]> }> = [
+            { name: "dynamic", bind: "", host: { dynamic: true } },
+            { name: "incomplete", bind: "", host: { complete: false } },
+            { name: "spent", bind: "", host: { spentCreationOps: ["op-c1"] } },
+            { name: "backed", bind: "w1", host: {} },
+            { name: "removal-row", bind: "", exist: false, host: {} },
+        ];
+        for (const c of cases) {
+            let calls = 0;
+            const reply = replyShell([], {
+                workspaces: [wsRow(c.bind, c.exist)],
+                nativeCreations: [{ op: "op-c1", ws: "ws-c", out: "o0" }],
+            });
+            const outcome = applyWorldReply(applyHost({
+                windows: new Map(), focused: null, scope: [],
+                rosterNativeIds: (): string[] | null => ["w0"],
+                createWorkspace: (): WorkspaceLike | null => {
+                    calls += 1;
+                    return new FakeWorkspace(1);
+                },
+                ...c.host,
+            }), reply, new Map(), false);
+            assert.equal(calls, 0, c.name);
+            assert.deepEqual(outcome.creations, [], c.name);
+            assert.deepEqual(outcome.deferredCreations, [], c.name);
+        }
+    });
+
+    it("removal: positive retire of an unoccupied exist:false workspace", () => {
+        const ws1 = new FakeWorkspace(1);
+        const removed: WorkspaceLike[] = [];
+        const reply = replyShell([], {
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+            ],
+        });
+        applyWorldReply(applyHost({
+            windows: new Map(), focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+            rosterNativeIds: (): string[] | null => ["w0", "w1"],
+            removeWorkspace: (ws: WorkspaceLike): boolean => {
+                removed.push(ws);
+                return true;
+            },
+        }), reply, new Map(), false);
+        assert.deepEqual(removed, [ws1]);
+    });
+
+    it("removal vetoes: occupied, dynamic, active, held", () => {
+        const mkReply = (hold: WorldReply["workspaces"][number]["hold"]) => replyShell([], {
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: false, hold, trailing: false },
+            ],
+        });
+        const cases: Array<{ name: string; hold: WorldReply["workspaces"][number]["hold"]; occupied: boolean; host: Partial<Parameters<typeof applyHost>[0]> }> = [
+            { name: "occupied", hold: "", occupied: true, host: {} },
+            { name: "dynamic", hold: "", occupied: false, host: { dynamic: true } },
+            { name: "active", hold: "", occupied: false, host: { liveView: { out: "o0", ws: "w1" } } },
+            { name: "held-row", hold: "occupied-removal", occupied: false, host: {} },
+            { name: "incomplete", hold: "", occupied: false, host: { complete: false } },
+        ];
+        for (const c of cases) {
+            const ws1 = new FakeWorkspace(1);
+            if (c.occupied) {
+                ws1.windows = [new FakeWindow(90, "App", { x: 0, y: 0, width: 10, height: 10 }, ws1)];
+            }
+            const removed: WorkspaceLike[] = [];
+            applyWorldReply(applyHost({
+                windows: new Map(), focused: null, scope: [],
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+                rosterNativeIds: (): string[] | null => ["w0", "w1"],
+                removeWorkspace: (ws: WorkspaceLike): boolean => {
+                    removed.push(ws);
+                    return true;
+                },
+                ...c.host,
+            }), mkReply(c.hold), new Map(), false);
+            assert.deepEqual(removed, [], c.name);
+        }
+    });
+
     it("skips a frame write already at target with no attempt row", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(37, "App", { x: 50, y: 50, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
@@ -770,9 +1313,65 @@ describe("extension enable/disable sequencing", () => {
         return {
             get_boolean: (k: string): boolean => k === "debug-logging",
             get_string: (): string => "",
+            get_strv: (): string[] => [],
             connect: (): number => 1,
             disconnect: (): void => undefined,
         };
+    }
+
+    // Extension settings carrying the binder catalog defaults (an
+    // empty strv means unbound-empty in the binder, never a default
+    // chord), with per-test overrides.
+    function shortcutSettings(
+        overrides: Record<string, string[]> = {},
+        booleans: Record<string, boolean> = {},
+    ): import("gi://Gio").SettingsLike {
+        const values = new Map<string, string[]>();
+        for (const entry of GNOME_SHORTCUT_CATALOG) {
+            values.set(entry.token, [...entry.defaultAccelerators]);
+        }
+        for (const [key, chords] of Object.entries(overrides)) {
+            values.set(key, chords);
+        }
+        return {
+            get_boolean: (k: string): boolean => booleans[k] ?? (k === "debug-logging"),
+            get_string: (): string => "",
+            get_strv: (k: string): string[] => values.get(k) ?? [],
+            connect: (): number => 1,
+            disconnect: (): void => undefined,
+        };
+    }
+
+    async function bootParked(ext: OmnitilerExtension): Promise<void> {
+        __appearPlanner(":1.42");
+        ext.enable();
+        await acceptPlannerBind();
+        await acceptCapture();
+        pendingPlannerBody("WaitWorldWake");
+    }
+
+    function creationReply(): Partial<WorldReply> {
+        const base = replyShell([]);
+        return {
+            workspaces: [
+                ...base.workspaces,
+                { id: "ws-c", out: "o-HDMI-1", bind: "", scope: { kind: "output", out: "o-HDMI-1" }, order: 2, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: base.outputs,
+            nativeCreations: [{ op: "op-c1", ws: "ws-c", out: "o-HDMI-1" }],
+        };
+    }
+
+    async function bootToCreation(ext: OmnitilerExtension): Promise<void> {
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        layoutManager.monitors = [{}];
+        __appearPlanner(":1.42");
+        ext.enable();
+        const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+        assert.ok(config?.callback);
+        config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+        await flushMicrotasks();
+        await acceptPlannerBind();
     }
 
     it("non-Wayland enable connects nothing and calls no D-Bus", () => {
@@ -895,9 +1494,16 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(__completeNextPlannerCall(JSON.stringify({
             type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
         }), "DiscoverWorld"), true);
+        await acceptPlannerSettings();
+    }
+
+    async function acceptPlannerSettings(expected?: boolean): Promise<void> {
         await flushMicrotasks();
         const settings = pendingPlannerBody("DiscoverWorld");
         assert.equal(settings.type, "settings");
+        if (expected !== undefined) {
+            assert.deepEqual(settings.values, { focusFollowsCursor: expected });
+        }
         assert.equal(__completeNextPlannerCall(JSON.stringify({
             type: "settings-reply", v: 4, adapter: settings.adapter, gen: settings.gen, req: settings.req,
             rev: settings.rev, status: "accepted", diagnostics: [],
@@ -959,7 +1565,7 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("delivers a member no-call once immediately and stands down when the transfer reappears", async () => {
+    it("delivers a member call once immediately and stands down when the transfer reappears", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -985,11 +1591,98 @@ describe("extension enable/disable sequencing", () => {
             const next = pendingPlannerBody("DescribeWorld");
             const report = next.report as { propertyAttempts: Array<Record<string, unknown>> };
             assert.deepEqual(report.propertyAttempts.map(({ op, disposition, pre, post }) => ({ op, disposition, pre, post })), [{
-                op: "op-held", disposition: { kind: "refused-before-call" }, pre: null,
-                post: { kind: "native", out: "o0", ws: "w0" },
+                op: "op-held", disposition: { kind: "called", setter: "accepted" },
+                pre: { kind: "native", out: "o0", ws: "w0" },
+                post: { kind: "native", out: "o0", ws: "w1" },
             }]);
+            assert.deepEqual(win.workspaceCalls, [manager.workspaces[1]]);
             await acceptCapture(transferReply);
             assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length, 2);
+            pendingPlannerBody("WaitWorldWake");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("creates a native workspace from a core desire and reports the receipt", async () => {
+        gjsFake.reset();
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(72, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+            assert.ok(config?.callback);
+            config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            const base = replyShell([]);
+            await acceptCapture({
+                workspaces: [
+                    ...base.workspaces,
+                    { id: "ws-c", out: "o-HDMI-1", bind: "", scope: { kind: "output", out: "o-HDMI-1" }, order: 2, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: base.outputs,
+                nativeCreations: [{ op: "op-c1", ws: "ws-c", out: "o-HDMI-1" }],
+            });
+            assert.equal(manager.appendedWorkspaces.length, 1);
+            // H1: append carries (activate=false, timestamp=42) -
+            // the Meta 51 GIR arity, never a bare call.
+            assert.deepEqual(manager.appendCalls, [{ via: "append_new_workspace", activate: false, timestamp: 42 }]);
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const next = pendingPlannerBody("DescribeWorld");
+            const report = next.report as { creationAttempts?: Array<Record<string, unknown>> };
+            const creation = report.creationAttempts?.find((row) => row.op === "op-c1");
+            assert.ok(creation !== undefined, JSON.stringify(report.creationAttempts));
+            assert.equal(creation.setter, "accepted");
+            assert.equal(creation.created, "w1");
+            assert.deepEqual(creation.before, ["w0"]);
+            assert.deepEqual(creation.after, ["w0", "w1"]);
+            pendingPlannerBody("WaitWorldWake");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("retires an unoccupied exist:false workspace through the production path", async () => {
+        gjsFake.reset();
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const manager = new FakeManager(2);
+        const retiring = manager.workspaces[1] as WorkspaceLike;
+        const win = new FakeWindow(73, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+            assert.ok(config?.callback);
+            config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            const base = replyShell([]);
+            await acceptCapture({
+                workspaces: [
+                    base.workspaces[0] as WorldReply["workspaces"][number],
+                    { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+                ],
+                outputs: base.outputs,
+            });
+            assert.deepEqual(manager.removedWorkspaces, [retiring]);
+            // H1: removal carries (workspace, timestamp=42).
+            assert.deepEqual(manager.removeCalls, [{ workspace: retiring, timestamp: 42 }]);
             pendingPlannerBody("WaitWorldWake");
         } finally {
             ext.disable();
@@ -1040,5 +1733,465 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             cleanGlobal(scope);
         }
+    });
+
+    it("M1: unreadable mutter gates refuse enable and connect nothing", () => {
+        gjsFake.reset();
+        __resetMain();
+        gjsFake.mutterBooleansThrow = true;
+        gjsFake.wayland = true;
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(80, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const ext = new OmnitilerExtension();
+            ext.enable();
+            assert.equal(display.handlers.size, 0);
+            assert.equal(win.handlerTotal(), 0);
+            assert.equal(gjsFake.plannerCalls.length, 0);
+            assert.equal(gjsFake.dbusCalls.length, 0);
+            ext.disable();
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("unreadable Mutter gates withhold native-event rebind until the gates recover", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(81, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const callsBefore = gjsFake.plannerCalls.length;
+            gjsFake.mutterBooleansThrow = true;
+            __fireMutterChanged("changed::dynamic-workspaces");
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsBefore);
+
+            gjsFake.mutterBooleansThrow = false;
+            gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+            __fireMutterChanged("changed::dynamic-workspaces");
+            await flushMicrotasks();
+            const { capabilities } = pendingPlannerBody("DiscoverWorld");
+            assert.ok(capabilities && typeof capabilities === "object" && "nativeDynamicRoster" in capabilities);
+            assert.equal(capabilities.nativeDynamicRoster, false);
+            await acceptPlannerBind();
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3: a throwing roster read vetoes workspace creation", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(82, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootToCreation(ext);
+            manager.throwOnGetWorkspaces = true;
+            try {
+                await acceptCapture(creationReply());
+            } finally {
+                manager.throwOnGetWorkspaces = false;
+            }
+            assert.deepEqual(manager.appendCalls, []);
+            assert.equal(manager.appendedWorkspaces.length, 0);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("L1: a refused creation receipt rides the immediate next capture", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(83, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            manager.throwOnAppend = true;
+            await bootToCreation(ext);
+            await acceptCapture(creationReply());
+            assert.deepEqual(manager.appendCalls, [{ via: "append_new_workspace", activate: false, timestamp: 42 }]);
+            // No synthetic native event fired: the followup capture
+            // exists immediately and carries the refused receipt.
+            const next = pendingPlannerBody("DescribeWorld");
+            const report = next.report as { creationAttempts?: Array<Record<string, unknown>> };
+            const creation = report.creationAttempts?.find((row) => row.op === "op-c1");
+            assert.ok(creation !== undefined, JSON.stringify(report.creationAttempts));
+            assert.equal(creation.created, null);
+            assert.notEqual(creation.setter, "accepted");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    function grabEvent(typeValue: number, button: number, keySymbol: number): Record<string, unknown> {
+        return {
+            type: (): number => typeValue,
+            get_button: (): number => button,
+            get_key_symbol: (): number => keySymbol,
+            get_flags: (): number => 0,
+        };
+    }
+
+    it("grab lifecycle rides started then released gesture rows", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            win.fire("position-changed", win as never);
+            await flushMicrotasks();
+            const startedBody = pendingPlannerBody("DescribeWorld");
+            const startedReport = startedBody.report as { gestureIngress?: Record<string, unknown>; gesture?: boolean };
+            assert.equal(startedReport.gesture, true);
+            // The position-changed evidence coalesced the started
+            // row into its latest-wins updated form before this
+            // first capture could ride it.
+            assert.equal(startedReport.gestureIngress?.phase, "updated");
+            assert.equal(startedReport.gestureIngress?.win, "71");
+            await acceptCapture();
+            // Terminal witness: BUTTON_RELEASE button 1 is the
+            // currently dispatched event at grab-op-end.
+            gjsFake.currentEvent = grabEvent(7, 1, 0);
+            display.fire("grab-op-end", display as never, win as never, 1 as never);
+            gjsFake.currentEvent = null;
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const releasedBody = pendingPlannerBody("DescribeWorld");
+            const releasedReport = releasedBody.report as { gestureIngress?: Record<string, unknown>; gesture?: boolean };
+            assert.equal(releasedReport.gesture, false);
+            assert.equal(releasedReport.gestureIngress?.phase, "released");
+            assert.equal(releasedReport.gestureIngress?.win, "71");
+            assert.equal(releasedReport.gestureIngress?.esc, false);
+            await acceptCapture();
+            // Escape path: KEY_PRESS Escape at grab end cancels.
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            win.fire("position-changed", win as never);
+            await flushMicrotasks();
+            pendingPlannerBody("DescribeWorld");
+            await acceptCapture();
+            gjsFake.currentEvent = grabEvent(1, 0, 0xff1b);
+            display.fire("grab-op-end", display as never, win as never, 1 as never);
+            gjsFake.currentEvent = null;
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const cancelledBody = pendingPlannerBody("DescribeWorld");
+            const cancelledReport = cancelledBody.report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(cancelledReport.gestureIngress?.phase, "cancelled");
+            assert.equal(cancelledReport.gestureIngress?.esc, true);
+            await acceptCapture();
+            // Unmanaging arrives before Mutter ends its drag, potentially
+            // while a pointer release is still the current event.
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            win.fire("unmanaging", win as never);
+            gjsFake.currentEvent = grabEvent(7, 1, 0);
+            display.fire("grab-op-end", display as never, win as never, 1 as never);
+            gjsFake.currentEvent = null;
+            __flushGlue();
+            await flushMicrotasks();
+            const closedReport = pendingPlannerBody("DescribeWorld").report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(closedReport.gestureIngress?.phase, "cancelled");
+            assert.equal(closedReport.gestureIngress?.esc, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("publishes focus-follows-cursor before capture and stops motion wakes on a live disable", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": true };
+        const changeHandlers: Array<() => void> = [];
+        gjsFake.settings = {
+            ...shortcutSettings({}, booleans),
+            connect: (signal, handler) => {
+                if (signal === "changed::focus-follows-cursor") {
+                    changeHandlers.push(() => { handler(); });
+                }
+                return 1;
+            },
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        let pointer: [number, number] = [10, 10];
+        scope.get_pointer = (): [number, number] => pointer;
+        scope.stage = { get_actor_at_pos: (): null => null };
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const initialSettings = gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld")[1];
+            assert.deepEqual(JSON.parse(initialSettings?.body ?? "{}").values, { focusFollowsCursor: true });
+            assert.equal(__clutterFilterCount(), 1);
+            __flushGlue();
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            win.fullscreen = true;
+            win.fire("notify::fullscreen", win as never);
+            assert.equal(__clutterFilterCount(), 0);
+            await acceptCapture();
+            win.fullscreen = false;
+            win.fire("notify::fullscreen", win as never);
+            assert.equal(__clutterFilterCount(), 1);
+            await acceptCapture();
+
+            pointer = [400, 300];
+            const winActor = {
+                get_meta_window: (): FakeWindow => win,
+                get_parent: (): null => null,
+            };
+            __fireClutterFilter(grabEvent(3, 0, 0), winActor);
+            assert.equal(__pendingGlue() >= 1, true);
+            assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const report = body.report as { cursor?: readonly [number, number] | null };
+            assert.deepEqual(report.cursor, [400, 300]);
+            assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
+            booleans["focus-follows-cursor"] = false;
+            assert.equal(changeHandlers.length, 1);
+            changeHandlers[0]?.();
+            assert.equal(__clutterFilterCount(), 0);
+            await acceptCapture();
+            const update = pendingPlannerBody("DiscoverWorld");
+            assert.equal(update.adapter, body.adapter);
+            assert.equal(update.rev, "2");
+            await acceptPlannerSettings(false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("lease gates shortcut binding; presses ride inline in order; failures retire", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        // Super+L proves the protected-chord refusal end to end:
+        // the token is never probed and never added.
+        gjsFake.settings = shortcutSettings({ "toggle-workspace-tiling": ["<Super>l"] });
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(85, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __flushGlue();
+            await flushMicrotasks();
+            // Fail-closed: no bootstrap lease proof yet, no binds.
+            assert.equal(gjsFake.wmAddLog.length, 0);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmAddLog.includes("focus-left"), true);
+            assert.equal(gjsFake.wmAddLog.includes("toggle-workspace-tiling"), false);
+            assert.equal(display.acceleratorChords.length > 0, true);
+            assert.equal(__pressWmAction("focus-left"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const first = pendingPlannerBody("DescribeWorld");
+            const inline1 = first.inlineCommands as Array<Record<string, unknown>>;
+            assert.equal(inline1.length, 1);
+            assert.equal(inline1[0]?.op, "focus-directional");
+            assert.deepEqual(inline1[0]?.win, { currentFocus: true });
+            // Second press while the first capture is in flight
+            // coalesces behind it, preserving press order.
+            assert.equal(__pressWmAction("move-right"), true);
+            __flushGlue();
+            await acceptCapture({
+                inlineResults: [{ outcome: "failed", kind: "test", message: "boom" }],
+            });
+            const second = pendingPlannerBody("DescribeWorld");
+            const inline2 = second.inlineCommands as Array<Record<string, unknown>>;
+            assert.equal(inline2.length, 1);
+            assert.equal(inline2[0]?.op, "move-directional");
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+
+            assert.equal(__pressWmAction("focus-left"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const timedOut = pendingPlannerBody("DescribeWorld");
+            assert.equal(__completeNextPlannerCall(new Error("Timeout was reached"), "DescribeWorld"), true);
+            await flushMicrotasks();
+            assert.deepEqual(pendingPlannerBody("DescribeWorld"), timedOut);
+            assert.equal(__completeNextPlannerCall("not-a-reply", "DescribeWorld"), true);
+            await flushMicrotasks();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(pendingPlannerBody("DescribeWorld").inlineCommands, undefined);
+            await acceptCapture();
+
+            // Lease loss unbinds synchronously.
+            __fireCapturePause(true);
+            assert.equal(gjsFake.wmBindings.has("focus-left"), false);
+            assert.equal(gjsFake.wmRemoveLog.includes("focus-left"), true);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("non-lock disable requests shortcut preimage restore", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setSessionLocked(false);
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const display = new FakeDisplay(manager, [], null);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            ext.disable();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.some((call) => call.method === "RestoreShortcutPreimage"), true);
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("locked disable does not request shortcut preimage restore", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const display = new FakeDisplay(manager, [], null);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __setSessionLocked(true);
+            ext.disable();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.some((call) => call.method === "RestoreShortcutPreimage"), false);
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    function outputRow(out: string, monitorIndex: number | null, scale: number | null = 1): OutputIdentityRow {
+        return {
+            out,
+            connector: "HDMI-1",
+            manufacturer: "ACME",
+            model: "Mon",
+            serial: "S1",
+            full: { x: 0, y: 0, w: 1920, h: 1080 },
+            work: { x: 0, y: 0, w: 1920, h: 1040 },
+            scale,
+            monitorIndex,
+        };
+    }
+
+    function snapshotWith(outputs: OutputIdentityRow[], primaryOnly: boolean, order: string[] = ["w0"]): ObserveSnapshot {
+        return {
+            windows: [],
+            native: [{ out: "o0", order, current: order[0] ?? "", occupancy: [] }],
+            focusedGlobal: "",
+            foregroundKnown: false,
+            complete: true,
+            workspaceCount: order.length,
+            primaryOnly,
+            displayConfig: { kind: "unavailable" },
+            outputs,
+        };
+    }
+
+    const emptyRetained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
+
+    it("M2: buildReport refuses primary-only single-screen reports without a proved primary", () => {
+        const one = [outputRow("o0", 0)];
+        assert.equal(buildReport(snapshotWith(one, true), [], emptyRetained, null), null);
+        assert.equal(buildReport(snapshotWith(one, true), [], emptyRetained, -1), null);
+        assert.equal(buildReport(snapshotWith(one, true), [], emptyRetained, undefined), null);
+        assert.notEqual(buildReport(snapshotWith(one, true), [], emptyRetained, 0), null);
+    });
+
+    it("M2: two encodable screens are safe undesignated; zero screens refuse everywhere", () => {
+        const two = [outputRow("o0", 0), outputRow("o1", 1)];
+        assert.notEqual(buildReport(snapshotWith(two, true), [], emptyRetained, null), null);
+        const none = [outputRow("o0", 0, null)];
+        assert.equal(buildReport(snapshotWith(none, true), [], emptyRetained, 0), null);
+        assert.equal(buildReport(snapshotWith(none, false), [], emptyRetained, 0), null);
+        assert.equal(buildReport(snapshotWith([], false), [], emptyRetained, 0), null);
+    });
+
+    it("L2: creation lane eviction retires the spent-op fence", () => {
+        const lane: CreationLaneState = { retained: { creations: [] }, creationSpent: new Set<string>() };
+        for (let i = 0; i < 1030; i += 1) {
+            mergeCreationAttempt(lane, {
+                op: `op-${i}`, ws: "ws", out: "o0", setter: "accepted",
+                before: [], after: [], created: null, attemptMs: "1",
+            });
+        }
+        assert.equal(lane.retained.creations.length, 1024);
+        assert.equal(lane.creationSpent.size, 1024);
+        assert.equal(lane.creationSpent.has("op-0"), false);
+        assert.equal(lane.retained.creations[0]?.op, "op-6");
+    });
+
+    it("L3: a fresh workspace claimed by two pending creations attributes to neither", () => {
+        const single: PendingCreationState = {
+            retained: { creations: [] },
+            creationSpent: new Set<string>(),
+            pendingCreations: [{ op: "op-1", ws: "ws-c", out: "o0", setter: "accepted", before: ["w0"], attemptMs: "1" }],
+        };
+        completePendingCreations(single, snapshotWith([outputRow("o0", 0)], false, ["w0", "w1"]), 0);
+        assert.equal(single.retained.creations[0]?.created, "w1");
+
+        const shared: PendingCreationState = {
+            retained: { creations: [] },
+            creationSpent: new Set<string>(),
+            pendingCreations: [
+                { op: "op-1", ws: "ws-c", out: "o0", setter: "accepted", before: ["w0"], attemptMs: "1" },
+                { op: "op-2", ws: "ws-d", out: "o0", setter: "accepted", before: ["w0"], attemptMs: "1" },
+            ],
+        };
+        completePendingCreations(shared, snapshotWith([outputRow("o0", 0)], false, ["w0", "w1"]), 0);
+        assert.equal(shared.retained.creations.length, 2);
+        assert.equal(shared.retained.creations[0]?.created, null);
+        assert.equal(shared.retained.creations[1]?.created, null);
     });
 });

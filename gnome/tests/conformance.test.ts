@@ -87,6 +87,14 @@ class BrokerEvalTransport implements GnomeDbusTransport {
         return this.dead === null ? ":1.eval" : null;
     }
 
+    watchCapturePause(): () => void {
+        return () => undefined;
+    }
+
+    restoreShortcutPreimage(): Promise<void> {
+        return Promise.reject(new Error("conformance stub: restore unsupported"));
+    }
+
     cancelInFlight(): void {
         // No in-flight Gio calls exist on this seam.
     }
@@ -411,6 +419,66 @@ function fixtureReportInput(closedWinB: boolean): WorldReportV4Input {
     };
 }
 
+// Primary-only two-output report with an ambiguous-sticky secondary
+// window: the secondary row rides with sticky null beside a sticky
+// primary window. Inventory stays complete (identity/home/roster
+// proved), so readiness must latch at the real broker evaluator while
+// the secondary row holds narrowly (no frame/state write) and the
+// primary window still tiles. If the validator required dropping the
+// nullable row, the capture would refuse instead of tiling primary.
+function ambiguousStickyReportInput(): WorldReportV4Input {
+    const base = reportInput();
+    const primaryWin = base.windows[0] as WorldReportV4Input["windows"][number];
+    return {
+        ...base,
+        screens: [
+            ...base.screens,
+            {
+                out: "out-b",
+                full: { x: 1920, y: 0, w: 1920, h: 1080 },
+                work: { x: 1920, y: 0, w: 1920, h: 1040 },
+                complete: true,
+                scale: 1,
+                manufacturer: null,
+                model: null,
+                serial: null,
+                connector: null,
+            },
+        ],
+        windows: [
+            { ...primaryWin, onAllDesktops: true },
+            {
+                ...primaryWin,
+                win: "win-b",
+                out: "out-b",
+                nativeWsV4: "native-b",
+                onAllDesktops: null,
+                title: "Secondary",
+            },
+        ],
+        native: [
+            ...base.native,
+            {
+                out: "out-b",
+                order: ["native-b"],
+                current: "native-b",
+                occupancy: [{ native: "native-b", count: 1 }],
+            },
+        ],
+        primary: "out-a",
+        actionOutputs: ["out-a", "out-b"],
+        presentation: {
+            ...base.presentation,
+            pagerOrder: ["win-a", "win-b"],
+            pagerFrames: [
+                { win: "win-a", live: { x: 0, y: 0, w: 800, h: 600 } },
+                { win: "win-b", live: { x: 1920, y: 0, w: 800, h: 600 } },
+            ],
+        },
+        complete: true,
+    };
+}
+
 describe("gnome v4 conformance (broker_world_eval)", () => {
     it("pins the ProcessId declaration fence locally without sending", () => {
         assert.equal(checkGnomeProcessIdDeclarations(IDENTITY, capabilities()), true);
@@ -580,6 +648,75 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 const winA = cap.value.reply.windows.find((w) => w.win === "win-a");
                 assert.ok(winA !== undefined && winA.alloc !== null, "clean producer report tiles");
             }
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("requests hover focus only after the GNOME setting is accepted", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only" }));
+            const hs = await client.handshake();
+            assert.equal(hs.status, "ok", JSON.stringify(hs));
+            const settings = await client.settings([["focusFollowsCursor", false]]);
+            assert.ok(settings.status === "ok", JSON.stringify(settings));
+            assert.equal(settings.value.status, "accepted");
+            assert.equal(settings.value.diagnostics.some(({ key }) => key === "focusFollowsCursor"), false);
+
+            const capture = async (x: number, cursorHit: string) => {
+                const input = fixtureReportInput(false);
+                const inner = buildWorldReportV4InnerJson({ ...input, rawLanes: undefined, cursor: { x, y: 20 }, cursorHit });
+                assert.ok(inner !== null);
+                const result = await client.capture(inner);
+                assert.ok(result.status === "ok", JSON.stringify(result));
+                assert.equal(result.value.reply.ready, true);
+                return result.value.reply.focusRequest;
+            };
+
+            await capture(20, "win-a");
+            assert.equal(await capture(840, "win-b"), null);
+            const enabled = await client.settings([["focusFollowsCursor", true]]);
+            assert.ok(enabled.status === "ok", JSON.stringify(enabled));
+            assert.equal(enabled.value.status, "accepted");
+            assert.equal(enabled.value.diagnostics.some(({ key }) => key === "focusFollowsCursor"), false);
+            await capture(20, "win-a");
+            const hover = await capture(840, "win-b");
+            assert.equal(hover?.target, "win-b");
+            assert.equal(hover?.cause, "focus-follows-cursor");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("latches readiness with a null-sticky secondary held, primary still tiles", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only" }));
+            const hs = await client.handshake();
+            assert.equal(hs.status, "ok", JSON.stringify(hs));
+            const st = await client.settings([["mode", "per-output-local"], ["focusFollowsCursor", false]]);
+            assert.equal(st.status, "ok", JSON.stringify(st));
+
+            const inner = buildWorldReportV4InnerJson(ambiguousStickyReportInput());
+            assert.ok(inner !== null);
+            assert.ok(inner.includes('"win":"win-b"'), "null-sticky row rides, never dropped");
+            assert.ok(inner.includes('"sticky":null'), "ambiguous sticky encodes null");
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+            if (cap.status !== "ok") {
+                return;
+            }
+            assert.equal(cap.value.reply.ready, true, "readiness latches on complete inventory");
+            const primary = cap.value.reply.windows.find((w) => w.win === "win-a");
+            assert.ok(primary !== undefined && primary.frame_auth === "controlled" && primary.frame_hold === "", "primary window tiles");
+            assert.ok(primary !== undefined && primary.frame !== null);
+            const secondary = cap.value.reply.windows.find((w) => w.win === "win-b");
+            // No native write targets the held secondary: no
+            // controlled frame and no sticky state target.
+            assert.ok(secondary === undefined || secondary.frame_auth !== "controlled" || secondary.frame_hold !== "", "secondary holds narrowly");
+            assert.equal(cap.value.reply.transfers.some((t) => t.kind === "window" && t.win === "win-b"), false, "no transfer write for held secondary");
+            assert.equal((secondary?.state ?? []).some((s) => s.property === "sticky"), false, "no sticky write for ambiguous row");
         } finally {
             await transport.close();
         }

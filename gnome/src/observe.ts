@@ -110,6 +110,10 @@ export interface ShellHost {
     // license to touch a workspace object this capture.
     readonly currentWorkspaces: () => ReadonlyArray<WorkspaceLike>;
     readonly workspaceIdOf: (ws: WorkspaceLike) => string;
+    // Live Mutter `workspaces-only-on-primary` read (extension feeds
+    // the same setting read that drives capabilities): selects the
+    // primary-only native projection in captureObservation.
+    readonly workspacesOnlyOnPrimary: boolean;
     readonly log?: OmnitilerLogger;
 }
 
@@ -125,7 +129,10 @@ export interface ObservedWindowFact {
     readonly fullScreen: boolean;
     readonly maximized: boolean | null;
     readonly maximizeFlags: number;
-    readonly alwaysOnAllWorkspaces: boolean;
+    // Effective on-all-workspaces (see effectiveStickyOf): the
+    // truthful Mutter fact where provenance is clear, and null only
+    // for the ambiguous primary-only secondary (pin vs policy).
+    readonly alwaysOnAllWorkspaces: boolean | null;
     readonly above: boolean;
     readonly below: boolean | null;
     readonly modal: boolean;
@@ -153,6 +160,7 @@ export interface ObserveSnapshot {
     readonly foregroundKnown: boolean;
     readonly complete: boolean;
     readonly workspaceCount: number;
+    readonly primaryOnly: boolean;
     readonly displayConfig: DisplayConfigState;
     readonly outputs: ReadonlyArray<OutputIdentityRow>;
 }
@@ -249,14 +257,52 @@ export function outputIdForConnector(connector: string | null, fallbackIndex: nu
     return `o${fallbackIndex}`;
 }
 
+// Effective sticky, verified against Mutter 48 source
+// (src/core/window.c): is_always_on_all_workspaces() returns only
+// the always_sticky flag, which Mutter sets solely for
+// desktop/dock/override-redirect surfaces. The user pin (stick())
+// sets on_all_workspaces_requested, visible only folded into the
+// effective is_on_all_workspaces() (always_sticky OR requested OR
+// override-redirect OR the workspaces-only-on-primary secondary
+// policy). No getter separates a genuine pin from that policy on a
+// secondary. Where provenance is clear (all-outputs anywhere, or
+// the primary monitor under primary-only) the effective on-all is
+// the truthful sticky fact. On a primary-only secondary an
+// effective-true non-always_sticky window is ambiguous: sticky is
+// null (never coerced false - that would erase a genuine pin). The
+// identifiable row still rides in an otherwise complete capture,
+// and core holds it narrowly.
+export function effectiveStickyOf(win: WindowLike): boolean {
+    return win.is_on_all_workspaces() === true || win.is_always_on_all_workspaces() === true;
+}
+
+// Provenance-cleared sticky: false on a primary-only secondary is
+// clear provenance (the policy only ever forces on-all true, so a
+// false effective read means no pin and no policy imposition);
+// true there is ambiguous unless the surface is always_sticky
+// (desktop/dock/override-redirect), which reads true outright.
+export function nativeStickyOf(
+    win: WindowLike,
+    primaryOnly: boolean,
+    onPrimary: boolean,
+): boolean | null {
+    const effective = effectiveStickyOf(win);
+    if (!primaryOnly || onPrimary || !effective) {
+        return effective;
+    }
+    return win.is_always_on_all_workspaces() === true ? true : null;
+}
+
 // MetaWindowType (Meta 51 GIR; no ATTACHED member - attachment is a
 // FrameType): wire types mirror KWin's projection (toolbar->utility,
 // desktop/dock/menu/tooltip/notification keep their own names so the
 // core classifier sees the real kind). wantsInput is false only for
-// the pre-existing nonfocus surfaces (desktop/dock/menu family);
-// tooltip/notification carry no focusability evidence, so they ride
-// their real kind with wantsInput null and the row holds narrowly.
-// COMBO/DND/OVERRIDE_OTHER and unknown values hold the same way.
+// the pre-existing nonfocus surfaces (desktop/dock/menu family).
+// Tooltip/notification carry no proven focusability evidence (no
+// native discriminator; Wayland includes XWayland clients), so they
+// ride their real kind with wantsInput null and the row holds
+// narrowly - wire eligibility never proves the fact. COMBO/DND/
+// OVERRIDE_OTHER and unknown values hold the same way.
 export function windowTypeFor(win: WindowLike): { readonly type: string; readonly wantsInput: boolean | null; readonly modal: boolean } {
     try {
         if (typeof win.get_window_type === "function") {
@@ -428,6 +474,17 @@ export function buildOutputRows(
 
 export function captureObservation(host: ShellHost, scope: readonly string[], displayConfig: DisplayConfigState): ObserveSnapshot | null {
     const display = host.display;
+    const primaryOnly = host.workspacesOnlyOnPrimary === true;
+    let primaryMonitorIndex = -1;
+    if (primaryOnly) {
+        try {
+            const p = display.get_primary_monitor();
+            primaryMonitorIndex = typeof p === "number" && Number.isSafeInteger(p) && p >= 0 ? p : -1;
+        } catch (error) {
+            void error;
+            primaryMonitorIndex = -1;
+        }
+    }
     let manager: WorkspaceManagerLike | null = null;
     try {
         manager = display.get_workspace_manager();
@@ -580,12 +637,12 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         }
         let minimized = false;
         let fullScreen = false;
-        let alwaysOnAll = false;
+        let alwaysOnAll: boolean | null = false;
         let above = false;
         try {
             minimized = win.minimized === true;
             fullScreen = win.is_fullscreen() === true;
-            alwaysOnAll = win.is_always_on_all_workspaces() === true;
+            alwaysOnAll = nativeStickyOf(win, primaryOnly, monitorIndex === primaryMonitorIndex);
             above = win.is_above() === true;
         } catch (error) {
             void error;
@@ -648,6 +705,12 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             complete = false;
             continue;
         }
+        // Ambiguous sticky rides as an explicit null (never coerced
+        // false). Completeness is inventory completeness (identity,
+        // home, roster all proved by the row above), so a null
+        // classification does not force complete=false; inventory
+        // guards still circuit on real home/roster/scope gaps, and
+        // the apply sticky fence holds null-observed rows silently.
         windows.push({
             win: id,
             out,
@@ -710,6 +773,43 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
 
     const currentNative = activeNative;
     for (const row of outputs) {
+        if (primaryOnly && row.monitorIndex !== primaryMonitorIndex) {
+            // Static secondary projection: Mutter has no per-secondary
+            // roster or current under workspaces-only-on-primary, so
+            // the only proved native surface is the set of roster-
+            // proven homes actually observed on this output. A
+            // complete unscoped singleton binds the core's one logical
+            // workspace; anything else stays unbound (never the
+            // global roster repeated, which the core would adopt as
+            // outside desktops on a non-authoritative output, and
+            // never a singleton guessed from a partial capture).
+            const distinct: string[] = [];
+            for (const w of windows) {
+                if (w.out === row.out && w.nativeWs !== null && !distinct.includes(w.nativeWs)) {
+                    distinct.push(w.nativeWs);
+                }
+            }
+            const occupancy = distinct.map((native) => {
+                let count: number | null = null;
+                if (!scoped) {
+                    count = 0;
+                    for (const w of windows) {
+                        if (w.nativeWs === native && w.out === row.out) {
+                            count += 1;
+                        }
+                    }
+                }
+                return { native, count };
+            });
+            const singleton = complete && !scoped && distinct.length === 1 ? distinct[0] as string : "";
+            nativeFacts.push({
+                out: row.out,
+                order: distinct,
+                current: singleton,
+                occupancy,
+            });
+            continue;
+        }
         const occupancy = orderedNativeIds.map((native) => {
             let count: number | null = 0;
             if (!scoped) {
@@ -739,6 +839,7 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         foregroundKnown,
         complete,
         workspaceCount,
+        primaryOnly,
         displayConfig,
         outputs,
     };

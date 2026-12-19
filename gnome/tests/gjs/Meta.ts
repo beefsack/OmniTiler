@@ -37,6 +37,22 @@ const MetaDefault = {
         ATTACHED: 6,
         LAST: 7,
     },
+    // Meta 51 GIR bitfield values (none=0 ... ignore_autorepeat=16).
+    KeyBindingFlags: {
+        NONE: 0,
+        PER_WINDOW: 1,
+        BUILTIN: 2,
+        IS_REVERSED: 4,
+        NON_MASKABLE: 8,
+        IGNORE_AUTOREPEAT: 16,
+        NO_AUTO_GRAB: 32,
+        CUSTOM_TRIGGER: 64,
+        TRIGGER_RELEASE: 128,
+    },
+    KeyBindingAction: { NONE: 0 },
+    prefs_get_mouse_button_resize(): number {
+        return gjsFake.mouseButtonResize;
+    },
 };
 
 export default MetaDefault;

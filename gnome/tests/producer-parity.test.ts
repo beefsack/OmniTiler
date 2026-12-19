@@ -9,11 +9,13 @@ import assert from "node:assert/strict";
 
 import Meta from "gi://Meta";
 import type { DisplayLike, FrameType, Rectangle, StackLayer, WindowActorLike, WindowType, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
-import { captureObservation, outputIdForConnector, windowTypeFor, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../src/observe";
-import { readWindowHints } from "../src/compat";
+import { captureObservation, nativeStickyOf, outputIdForConnector, windowTypeFor, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../src/observe";
+import { applyWorldReply, type ApplyHost } from "../src/apply";
+import { compatAppendWorkspace, compatRemoveWorkspace, readWindowHints } from "../src/compat";
 import { buildReport } from "../src/extension";
+import type { WorldReply } from "../../ts/world-client/src/index";
 
-const EMPTY_RETAINED = { frames: [], members: [], views: [], states: [], focus: [] };
+const EMPTY_RETAINED = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
 
 class FakeWindow implements WindowLike {
     stableSequence: number;
@@ -25,6 +27,8 @@ class FakeWindow implements WindowLike {
     maxSize: [number, number] | null = null;
     minSizeThrows = false;
     destroyed = false;
+    alwaysOnAll = false;
+    onAllWorkspaces = false;
     // Frame conversion model: client_rect_to_frame_rect adds the
     // frame extents per axis (Mutter constraints.c semantics).
     framePadW = 0;
@@ -61,8 +65,8 @@ class FakeWindow implements WindowLike {
     above = false;
     skip_taskbar?: boolean;
     get_transient_for(): WindowLike | null { return null; }
-    is_on_all_workspaces(): boolean { return false; }
-    is_always_on_all_workspaces(): boolean { return false; }
+    is_on_all_workspaces(): boolean { return this.onAllWorkspaces; }
+    is_always_on_all_workspaces(): boolean { return this.alwaysOnAll; }
     is_above(): boolean { return false; }
     is_below(): boolean { return false; }
     get_layer(): StackLayer { return 2 as StackLayer; }
@@ -128,11 +132,13 @@ class LegacyFakeWindow extends FakeWindow {
 // GJS boxed-helper shapes: get_frame_rect() already reads a returned
 // Rectangle while get_min_size reports [ok, w, h] through out-params.
 class FakeWorkspace implements WorkspaceLike {
+    activatedAt: number | null = null;
     constructor(readonly idx: number) { /* fake */ }
     index(): number { return this.idx; }
     get_work_area_for_monitor(_m: number): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
     get_work_area_all_monitors(): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
     list_windows(): WindowLike[] { return []; }
+    activate(time: number): void { this.activatedAt = time; }
     connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
     disconnect(_id: number): void { /* fake */ }
 }
@@ -148,9 +154,22 @@ class FakeManager implements WorkspaceManagerLike {
     disconnect(_id: number): void { /* fake */ }
 }
 
+class MultiManager implements WorkspaceManagerLike {
+    readonly workspaces = [new FakeWorkspace(0), new FakeWorkspace(1)];
+    active = 1;
+    get_n_workspaces(): number { return this.workspaces.length; }
+    get_workspace_by_index(i: number): WorkspaceLike | null { return this.workspaces[i] ?? null; }
+    get_workspaces(): WorkspaceLike[] { return [...this.workspaces]; }
+    get_active_workspace(): WorkspaceLike | null { return this.workspaces[this.active] ?? null; }
+    get_active_workspace_index(): number { return this.active; }
+    connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
+    disconnect(_id: number): void { /* fake */ }
+}
+
 class FakeDisplay implements DisplayLike {
+    primaryMonitor = 0;
     constructor(
-        readonly manager: FakeManager,
+        readonly manager: WorkspaceManagerLike,
         readonly windows: WindowLike[],
         readonly monitors: number,
         readonly focus: WindowLike | null,
@@ -162,7 +181,7 @@ class FakeDisplay implements DisplayLike {
     get_n_monitors(): number { return this.monitors; }
     get_monitor_geometry(m: number): Rectangle { return { x: m * 1920, y: 0, width: 1920, height: 1080 }; }
     get_monitor_scale(_m: number): number { return 1; }
-    get_primary_monitor(): number { return 0; }
+    get_primary_monitor(): number { return this.primaryMonitor; }
     get_current_monitor(): number { return 0; }
     get_current_time(): number { return 42; }
     get_monitor_in_fullscreen(_m: number): boolean { return false; }
@@ -170,15 +189,16 @@ class FakeDisplay implements DisplayLike {
     disconnect(_id: number): void { /* fake */ }
 }
 
-function makeHost(display: FakeDisplay): ShellHost {
+function makeHost(display: FakeDisplay, primaryOnly = false): ShellHost {
     const ids = new WorkspaceLifetimeIds();
     return {
         display,
         layoutMonitors: Array.from({ length: display.monitors }, () => ({})),
         getOverviewVisible: (): boolean => false,
         monitorForConnector: (): number => -1,
-        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => [display.manager.workspace],
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => display.manager.get_workspaces(),
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
+        workspacesOnlyOnPrimary: primaryOnly,
     };
 }
 
@@ -197,6 +217,12 @@ function readyConfig(connectors: Array<string | null>): DisplayConfigState {
             monitorIndex: i,
         })),
     };
+}
+
+// Test-only view flip: buildReport reads primaryOnly off the snapshot;
+// the collision test reuses one capture for both selector modes.
+function snapHackAllOutputs(snap: { primaryOnly: boolean }): void {
+    Object.assign(snap, { primaryOnly: false });
 }
 
 function windowsOf(json: string | null): Array<Record<string, unknown>> {
@@ -220,8 +246,9 @@ describe("producer parity: every MetaWindowType encodes", () => {
         const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
         assert.ok(snap !== null);
         // TOOLTIP/NOTIFICATION (111/112) hold via wantsInput null (no
-        // focusability evidence), as do COMBO/DND/OVERRIDE_OTHER
-        // (113-115) and the unrecognized 99 (116); eleven encode.
+        // proven native focusability discriminator), as do
+        // COMBO/DND/OVERRIDE_OTHER (113-115) and the unrecognized
+        // 99 (116); eleven encode.
         assert.equal(snap.windows.length, 11);
         assert.equal(snap.complete, false);
         const byWin = new Map(snap.windows.map((w) => [w.win, w]));
@@ -380,7 +407,7 @@ describe("producer parity: connector collision", () => {
         const c = new FakeWindow(403, 0, manager.workspace);
         c.monitor = 2;
         const display = new FakeDisplay(manager, [a, b, c], 3, c);
-        const snap = captureObservation(makeHost(display), [], readyConfig(["DP 1", "DP-1", "HDMI-1"]));
+        const snap = captureObservation(makeHost(display, true), [], readyConfig(["DP 1", "DP-1", "HDMI-1"]));
         assert.ok(snap !== null);
         assert.equal(snap.complete, false);
         // Neither colliding monitor keeps the shared token.
@@ -388,7 +415,16 @@ describe("producer parity: connector collision", () => {
         assert.equal(snap.outputs[0]?.out, "o-HDMI-1");
         assert.deepEqual(snap.windows.map((w) => w.win), ["403"]);
         assert.equal(snap.windows[0]?.out, "o-HDMI-1");
-        const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
+        // A proved primary index (0) whose row collided away refuses
+        // the whole report (note 5). With no proved primary, the
+        // lone surviving screen would be promoted by core's
+        // lone-valid fallback, so the same refusal applies whatever
+        // the reason the index is unproved (M2 guard widened);
+        // in all-outputs mode the lone screen still encodes.
+        assert.equal(buildReport(snap, [], { ...EMPTY_RETAINED }, 0), null);
+        assert.equal(buildReport(snap, [], { ...EMPTY_RETAINED }, -1), null);
+        snapHackAllOutputs(snap);
+        const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, -1));
         assert.equal(rows.length, 1);
         assert.equal(rows[0]?.win, "403");
         assert.equal(rows[0]?.out, "o-HDMI-1");
@@ -451,5 +487,287 @@ describe("size hints via compat probe (N1)", () => {
         assert.ok(snap !== null);
         const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
         assert.deepEqual(rows[0]?.hints, { minW: 104, minH: 60, maxW: 404, maxH: 310 });
+    });
+});
+
+describe("primary-only producer (M2)", () => {
+    function nativeOf(json: string | null): Array<Record<string, unknown>> {
+        assert.notEqual(json, null, "producer must not refuse the whole report");
+        const parsed = JSON.parse(json as string) as Record<string, unknown>;
+        const native = parsed.native;
+        assert.ok(Array.isArray(native), "report carries a native array");
+        return native as Array<Record<string, unknown>>;
+    }
+
+    it("projects the global roster on the primary and a static secondary", () => {
+        const manager = new MultiManager();
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const ws1 = manager.workspaces[1] as WorkspaceLike;
+        const a = new FakeWindow(601, 0, ws1);
+        a.monitor = 0;
+        const stuck = new FakeWindow(602, 0, ws1);
+        stuck.monitor = 0;
+        stuck.onAllWorkspaces = true;
+        const sec = new FakeWindow(603, 0, ws0);
+        sec.monitor = 1;
+        sec.onAllWorkspaces = true;
+        const display = new FakeDisplay(manager, [a, stuck, sec], 2, a);
+        const snap = captureObservation(makeHost(display, true), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.primaryOnly, true);
+        // The secondary window's sticky is ambiguous (pin vs policy):
+        // it rides as an explicit null. Completeness is inventory
+        // completeness (identity/home/roster all proved), so the
+        // capture stays complete; readiness is pinned end-to-end in
+        // conformance against the real broker evaluator.
+        assert.equal(snap.complete, true);
+        const byWin = new Map(snap.windows.map((w) => [w.win, w]));
+        assert.equal(byWin.get("602")?.alwaysOnAllWorkspaces, true);
+        assert.equal(byWin.get("603")?.alwaysOnAllWorkspaces, null);
+        const primary = snap.native.find((n) => n.out === "o-DP-1");
+        assert.deepEqual(primary?.order, ["w0", "w1"]);
+        assert.equal(primary?.current, "w1");
+        assert.deepEqual(primary?.occupancy, [
+            { native: "w0", count: 0 },
+            { native: "w1", count: 2 },
+        ]);
+        // Complete singleton secondary binds its one logical
+        // workspace (inventory complete; sticky null is only a
+        // classification hold on that row).
+        const secondary = snap.native.find((n) => n.out === "o-HDMI-1");
+        assert.deepEqual(secondary?.order, ["w0"]);
+        assert.equal(secondary?.current, "w0");
+        assert.deepEqual(secondary?.occupancy, [{ native: "w0", count: 1 }]);
+        const json = buildReport(snap, [], { ...EMPTY_RETAINED }, 0);
+        const parsed = JSON.parse(json as string) as Record<string, unknown>;
+        assert.equal(parsed.primary, "o-DP-1");
+        const secondaryRow = nativeOf(json).find((n) => n.out === "o-HDMI-1");
+        assert.deepEqual(secondaryRow?.order, ["w0"]);
+        const rows = windowsOf(json);
+        assert.equal(rows.find((r) => r.win === "603")?.sticky, null);
+        assert.equal(rows.find((r) => r.win === "602")?.sticky, true);
+    });
+
+    it("keeps the shared global roster on every output in all-outputs mode", () => {
+        const manager = new MultiManager();
+        const ws1 = manager.workspaces[1] as WorkspaceLike;
+        const a = new FakeWindow(601, 0, ws1);
+        a.monitor = 0;
+        const display = new FakeDisplay(manager, [a], 2, a);
+        const snap = captureObservation(makeHost(display, false), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.primaryOnly, false);
+        const first = snap.native.find((n) => n.out === "o-DP-1");
+        const second = snap.native.find((n) => n.out === "o-HDMI-1");
+        assert.deepEqual(first?.order, ["w0", "w1"]);
+        assert.deepEqual(second?.order, ["w0", "w1"]);
+        assert.equal(second?.current, "w1");
+    });
+
+    it("pins effective sticky where provenance is clear and encodes ambiguous secondaries null", () => {
+        const manager = new MultiManager();
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const ws1 = manager.workspaces[1] as WorkspaceLike;
+        const sec = new FakeWindow(603, 0, ws0);
+        sec.monitor = 1;
+        sec.onAllWorkspaces = true;
+        const pri = new FakeWindow(604, 0, ws1);
+        pri.monitor = 0;
+        pri.onAllWorkspaces = true;
+        const display = new FakeDisplay(manager, [sec, pri], 2, pri);
+        // All-outputs: provenance clear everywhere, effective true.
+        const all = captureObservation(makeHost(display, false), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(all !== null);
+        assert.equal(all.windows.find((w) => w.win === "603")?.alwaysOnAllWorkspaces, true);
+        assert.equal(all.windows.find((w) => w.win === "604")?.alwaysOnAllWorkspaces, true);
+        // Primary-only: primary pins effective true; the ambiguous
+        // secondary rides with sticky null, never coerced false, and
+        // inventory completeness is unaffected (classification hold).
+        const only = captureObservation(makeHost(display, true), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(only !== null);
+        assert.equal(only.complete, true);
+        assert.equal(only.windows.find((w) => w.win === "604")?.alwaysOnAllWorkspaces, true);
+        assert.equal(only.windows.find((w) => w.win === "603")?.alwaysOnAllWorkspaces, null);
+        const rows = windowsOf(buildReport(only, [], { ...EMPTY_RETAINED }, 0));
+        assert.equal(rows.length, 2);
+        assert.equal(rows.find((r) => r.win === "603")?.sticky, null);
+        assert.equal(rows.find((r) => r.win === "604")?.sticky, true);
+        // Always-sticky surfaces (desktop/dock/override-redirect)
+        // read true outright on a secondary; a false effective read
+        // there is clear provenance too (policy only forces true).
+        const always = new FakeWindow(605, 0, ws0);
+        always.monitor = 1;
+        always.onAllWorkspaces = true;
+        always.alwaysOnAll = true;
+        assert.equal(nativeStickyOf(always, true, false), true);
+        assert.equal(nativeStickyOf(sec, true, false), null);
+        assert.equal(nativeStickyOf(pri, true, true), true);
+        assert.equal(nativeStickyOf(sec, false, false), true);
+        const unpinned = new FakeWindow(606, 0, ws0);
+        unpinned.monitor = 1;
+        assert.equal(nativeStickyOf(unpinned, true, false), false);
+    });
+
+    it("binds a complete singleton secondary and never one from a partial capture", () => {
+        const manager = new MultiManager();
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const only = new FakeWindow(631, 0, ws0);
+        only.monitor = 1;
+        const display = new FakeDisplay(manager, [only], 2, only);
+        const snap = captureObservation(makeHost(display, true), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.complete, true);
+        const secondary = snap.native.find((n) => n.out === "o-HDMI-1");
+        assert.deepEqual(secondary?.order, ["w0"]);
+        assert.equal(secondary?.current, "w0");
+        // Incomplete (focused window held): no singleton guess.
+        const lost = new FakeWindow(632, 0, null);
+        lost.monitor = 1;
+        const display2 = new FakeDisplay(manager, [only, lost], 2, only);
+        const snap2 = captureObservation(makeHost(display2, true), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap2 !== null);
+        assert.equal(snap2.complete, false);
+        assert.equal(snap2.native.find((n) => n.out === "o-HDMI-1")?.current, "");
+    });
+
+    it("leaves a multi-home secondary unbound instead of guessing a singleton", () => {
+        const manager = new MultiManager();
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const ws1 = manager.workspaces[1] as WorkspaceLike;
+        const s1 = new FakeWindow(611, 0, ws0);
+        s1.monitor = 1;
+        const s2 = new FakeWindow(612, 0, ws1);
+        s2.monitor = 1;
+        const display = new FakeDisplay(manager, [s1, s2], 2, s1);
+        const snap = captureObservation(makeHost(display, true), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        const secondary = snap.native.find((n) => n.out === "o-HDMI-1");
+        assert.deepEqual(secondary?.order, ["w0", "w1"]);
+        assert.equal(secondary?.current, "");
+    });
+
+    it("refuses the whole report when the proved primary output is held (note 5)", () => {
+        const manager = new FakeManager();
+        const c = new FakeWindow(403, 0, manager.workspace);
+        c.monitor = 2;
+        const display = new FakeDisplay(manager, [c], 3, c);
+        const snap = captureObservation(makeHost(display, true), [], readyConfig(["DP 1", "DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        // Monitors 0/1 collide and drop; the proved primary (0) is gone.
+        assert.equal(snap.outputs.some((r) => r.monitorIndex === 0), false);
+        assert.equal(buildReport(snap, [], { ...EMPTY_RETAINED }, 0), null);
+    });
+
+    it("calls static setters with GIR arity and evidence-fenced timestamps", () => {
+        const created = new FakeWorkspace(9);
+        const appendCalls: Array<readonly [boolean, number]> = [];
+        const appendMgr = {
+            append_new_workspace: (activate: boolean, timestamp: number): WorkspaceLike => {
+                appendCalls.push([activate, timestamp] as const);
+                return created;
+            },
+        } as unknown as WorkspaceManagerLike;
+        assert.equal(compatAppendWorkspace(appendMgr, 4242), created);
+        assert.deepEqual(appendCalls, [[false, 4242]]);
+        const bareMgr = {} as WorkspaceManagerLike;
+        assert.equal(compatAppendWorkspace(bareMgr, 1), null);
+        const removed: Array<readonly [WorkspaceLike, number]> = [];
+        const removeMgr = {
+            remove_workspace: (workspace: WorkspaceLike, timestamp: number): void => {
+                removed.push([workspace, timestamp] as const);
+            },
+        } as unknown as WorkspaceManagerLike;
+        assert.equal(compatRemoveWorkspace(removeMgr, created, 777), true);
+        assert.deepEqual(removed, [[created, 777]]);
+        assert.equal(compatRemoveWorkspace(bareMgr, created, 1), false);
+    });
+
+    it("refuses member/view/creation/removal setters without fresh roster evidence", () => {
+        const manager = new MultiManager();
+        const target = manager.workspaces[0] as WorkspaceLike;
+        const calls: string[] = [];
+        const win = new FakeWindow(641, 0, manager.workspaces[1] as WorkspaceLike);
+        const host: ApplyHost = {
+            displayLastUserTime: (): number => 42,
+            isStillListed: (w: WindowLike): boolean => w === win,
+            overviewVisible: (): boolean => false,
+            readLiveFrame: (w: WindowLike): { x: number; y: number; w: number; h: number } => {
+                const r = w.get_frame_rect();
+                return { x: r.x, y: r.y, w: r.width, h: r.height };
+            },
+            readLiveMembership: (): { out: string; ws: string } => ({ out: "o-DP-1", ws: "w1" }),
+            readLiveFullscreen: (): boolean => false,
+            readLiveMaximized: (): boolean => false,
+            readLiveSticky: (): boolean => false,
+            resolveWorkspaceByNativeId: (): WorkspaceLike | null => null,
+            readLiveView: (): { out: string; ws: string } => ({ out: "o-DP-1", ws: "w1" }),
+            primaryOutputId: (): string | null => "o-DP-1",
+            workspacesOnlyOnPrimary: (): boolean => true,
+            monitorIndexOfOut: (out: string): number | null => (out === "o-DP-1" ? 0 : out === "o-HDMI-1" ? 1 : null),
+            nativeDynamicRoster: (): boolean => false,
+            inventoryComplete: (): boolean => true,
+            creationSpent: (): boolean => false,
+            rosterNativeIds: (): string[] | null => null,
+            createNativeWorkspace: (): WorkspaceLike | null => { calls.push("append"); return target; },
+            removeNativeWorkspace: (): boolean => { calls.push("remove"); return true; },
+            workspaceWindowCount: (): number => 0,
+            resolveWindow: (winId: string): WindowLike | null => (winId === "641" ? win : null),
+            focusedWinId: (): string | null => null,
+            inScope: (): boolean => true,
+            nowMs: (): string => "100",
+            nextFrameAttemptId: (): string => "1",
+        };
+        const base = {
+            adapter: "a", gen: "1", req: "1", obs: "1", rev: "1", ready: true, consumed: true,
+            scopes: [], outputs: [], focusRequest: null, dragPreview: null,
+            gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null,
+            operationSettled: [], switchSettled: [], diagnostics: [], nativeCreations: [],
+            windows: [], transfers: [], workspaces: [],
+        } as unknown as WorldReply;
+        const fact = {
+            win: "641", out: "o-DP-1", rect: { x: 0, y: 0, w: 800, h: 600 }, nativeWs: "w1",
+            minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
+            alwaysOnAllWorkspaces: false, above: false, below: null, modal: false,
+            transient: false, transientFor: null, resizable: null,
+            hints: { minW: null, minH: null, maxW: null, maxH: null },
+            title: "t", appId: "App", windowType: "normal", wantsInput: true,
+        };
+        const reply = {
+            ...base,
+            workspaces: [
+                { id: "L0", out: "o-DP-1", bind: "w0", scope: "controlled", order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "L1", out: "o-DP-1", bind: "w1", scope: "controlled", order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+                { id: "L2", out: "o-DP-1", bind: "", scope: "controlled", order: 2, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [
+                { kind: "window", op: "op-m", win: "641", out: "o-DP-1", ws: "L0" },
+                { kind: "view", op: "op-v", win: "", out: "o-DP-1", ws: "L0" },
+            ],
+            nativeCreations: [{ op: "op-c", ws: "L2", out: "o-DP-1" }],
+            windows: [],
+        } as unknown as WorldReply;
+        const outcome = applyWorldReply(host, reply, new Map([["641", fact]]), false);
+        assert.deepEqual(calls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.views.length, 0);
+        assert.equal(outcome.creations.length, 0);
+    });
+
+    it("holds a null-workspace window homeless in both modes (null guard)", () => {
+        for (const primaryOnly of [false, true]) {
+            const manager = new FakeManager();
+            const lost = new FakeWindow(701, 0, null);
+            lost.monitor = 0;
+            const display = new FakeDisplay(manager, [lost], 1, lost);
+            const snap = captureObservation(makeHost(display, primaryOnly), [], readyConfig(["DP-1"]));
+            assert.ok(snap !== null);
+            assert.equal(snap.complete, false);
+            assert.equal(snap.windows.length, 1);
+            assert.equal(snap.windows[0]?.nativeWs, null);
+            const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
+            assert.equal(rows.length, 1);
+            assert.equal("nativeWs" in (rows[0] as Record<string, unknown>), false);
+        }
     });
 });

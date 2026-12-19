@@ -4,7 +4,7 @@
 // host objects; this module holds no Shell state of its own.
 
 import Mtk from "gi://Mtk";
-import type { WindowLike } from "gi://Meta";
+import type { WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 
 export type MaximizeFlagsValue = 0 | 1 | 2 | 3;
 
@@ -203,4 +203,58 @@ export function readFrameRect(win: WindowLike): { x: number; y: number; w: numbe
         void error;
         return null;
     }
+}
+
+// Native workspace actuation (Meta 51, probed): view activation and
+// member homing. Absent setters refuse (return false) instead of
+// throwing; a throwing setter propagates so the caller can record
+// the honest `threw` disposition. Callers resolve and roster-prove
+// every object before calling; these helpers never resolve ids.
+export function compatActivateWorkspace(ws: WorkspaceLike, time: number): boolean {
+    if (typeof ws.activate !== "function") {
+        return false;
+    }
+    ws.activate(time);
+    return true;
+}
+
+// Static-roster creation/removal (Meta 51 GIR): append takes
+// (activate, timestamp) and remove takes (workspace, timestamp) -
+// GJS GI marshaling throws on missing required args, so both ride
+// the display time the caller passes. An absent setter refuses
+// (null/false) instead of throwing; a throwing setter propagates
+// so the caller records the honest `threw` disposition.
+export function compatAppendWorkspace(manager: WorkspaceManagerLike, timestamp: number): WorkspaceLike | null {
+    if (typeof manager.append_new_workspace !== "function") {
+        return null;
+    }
+    return manager.append_new_workspace(false, timestamp);
+}
+
+export function compatRemoveWorkspace(manager: WorkspaceManagerLike, ws: WorkspaceLike, timestamp: number): boolean {
+    if (typeof manager.remove_workspace !== "function") {
+        return false;
+    }
+    manager.remove_workspace(ws, timestamp);
+    return true;
+}
+
+export function compatMoveWindowToWorkspace(win: WindowLike, ws: WorkspaceLike, monitorIndex: number | null): boolean {
+    if (typeof win.change_workspace !== "function") {
+        return false;
+    }
+    if (monitorIndex !== null && Number.isSafeInteger(monitorIndex) && monitorIndex >= 0) {
+        let current: number | null = null;
+        try {
+            current = win.get_monitor();
+        } catch (error) {
+            void error;
+            current = null;
+        }
+        if (current !== monitorIndex && typeof win.move_to_monitor === "function") {
+            win.move_to_monitor(monitorIndex);
+        }
+    }
+    win.change_workspace(ws);
+    return true;
 }

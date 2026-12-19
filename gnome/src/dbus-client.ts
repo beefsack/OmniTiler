@@ -52,6 +52,13 @@ export const PLANNER_INTERFACE = "com.omnitiler.Planner1";
 export const PLANNER_DISCOVER_METHOD = "DiscoverWorld";
 export const PLANNER_DESCRIBE_METHOD = "DescribeWorld";
 export const PLANNER_WAIT_METHOD = "WaitWorldWake";
+export const PLANNER_RESTORE_METHOD = "RestoreShortcutPreimage";
+// GNOME adapter signal (broker `capture_pause_changed`): emitted on
+// lease transitions to every listener, and unicast once to a newly
+// joined selected GNOME unique owner before its accepted handshake
+// reply. The payload is one boolean (`(b)`): true while a capture
+// lease pauses shortcut grabbing.
+export const PLANNER_CAPTURE_PAUSE_SIGNAL = "CapturePauseChanged";
 export const PLANNER_TRUSTED_OWNER = "org.gnome.Shell";
 
 // Short calls bound at the KWin-proven 2 s shape; the parked wait is a
@@ -94,6 +101,29 @@ export interface GioDbusConnectionLike {
         callback: (connection: unknown, result: unknown) => void,
     ): void;
     call_finish(result: unknown): unknown;
+    // Real Gio.DBusConnection signal subscription (optional here so
+    // fakes without signal support stay structurally valid; the
+    // transport feature-checks before subscribing and never
+    // fabricates pause state without it). Callback shape matches
+    // GJS: (connection, senderName, objectPath, interfaceName,
+    // memberName, parameters).
+    signal_subscribe?(
+        sender: string,
+        interfaceName: string,
+        memberName: string,
+        objectPath: string,
+        arg0: string | null,
+        flags: number,
+        callback: (
+            connection: unknown,
+            senderName: string,
+            objectPath: string,
+            interfaceName: string,
+            memberName: string,
+            parameters: unknown,
+        ) => void,
+    ): number;
+    signal_unsubscribe?(subscriptionId: number): void;
 }
 
 export interface GioModuleLike {
@@ -121,7 +151,9 @@ export type GnomeTransportErrorKind =
     | "cancelled"
     | "oversized"
     | "malformed"
-    | "not-ready";
+    | "not-ready"
+    | "unauthorized"
+    | "unsupported";
 
 export class GnomeTransportError extends Error {
     readonly kind: GnomeTransportErrorKind;
@@ -135,6 +167,27 @@ export class GnomeTransportError extends Error {
 
 export interface GnomeDbusTransport {
     call(method: string, payload: string, opts?: GnomeTransportCallOptions): Promise<string>;
+    // GNOME-only void route (`RestoreShortcutPreimage`, broker
+    // `shortcut_preimage.rs`): async, directed at the watcher-pinned
+    // unique planner owner with NO_AUTO_START and a null (never
+    // self-cancelled) cancellable. Resolves only on a real reply;
+    // broker refusals (unauthorized when the caller is not the
+    // current selected Shell owner, unsupported off GNOME,
+    // unavailable when the ledger cannot be restored) reject with
+    // the classified kind. No owner means no call is issued at all:
+    // the broker is never auto-started for a restore.
+    restoreShortcutPreimage(): Promise<void>;
+    // Exact-owner `CapturePauseChanged(bool)` subscription. The
+    // signal filter pins the watcher-vouched unique planner owner
+    // (never the well-known name), is (re)installed synchronously
+    // whenever that owner or its connection changes, and deliveries
+    // from any other sender are dropped. Listeners registered
+    // before the owner appears subscribe the moment it does, so a
+    // caller that subscribes before its handshake still receives
+    // the broker's joining unicast. Returns an idempotent
+    // unsubscribe. Without connection signal support no delivery
+    // ever happens (pause state is never fabricated).
+    watchCapturePause(onChanged: (paused: boolean) => void): () => void;
     watchName(name: string, onAppeared: (owner: string) => void, onVanished: () => void): () => void;
     // Unique planner owner the watcher currently vouches for; null
     // when the name is unowned (or the transport is disposed). Calls
@@ -174,6 +227,16 @@ export function classifyGioError(error: unknown): GnomeTransportError {
     }
     if (lower.includes("busy")) {
         return new GnomeTransportError("busy", "planner is busy");
+    }
+    // Planner1 route errors carry their kind in the D-Bus error name
+    // (e.g. `com.omnitiler.Planner1.Unauthorized`); keep the restore
+    // route's refusal reasons distinct instead of collapsing them
+    // into unavailable. Fixed messages only, never payload echoes.
+    if (lower.includes("unauthorized")) {
+        return new GnomeTransportError("unauthorized", "caller unauthorized");
+    }
+    if (lower.includes("unsupportedoperation") || lower.includes("unsupported operation")) {
+        return new GnomeTransportError("unsupported", "operation unsupported");
     }
     if (lower.includes("exceeds size bound")) {
         return new GnomeTransportError("oversized", "request exceeds size bound");
@@ -233,6 +296,39 @@ function unpackStringResult(result: unknown): string {
     return stringFromUnpacked(variantUnpacked(variant));
 }
 
+// The capture-pause reply payload is a "(b)" GLib.Variant:
+// deep_unpack() yields [boolean] directly; shallower surfaces yield
+// child variants. Unwrap a bounded number of levels through the
+// checked accessors only, and refuse anything that is not exactly
+// one boolean (a malformed delivery must never move pause state).
+function boolFromResult(result: unknown): boolean {
+    if (result === null || typeof result !== "object") {
+        throw new GnomeTransportError("malformed", "signal payload is not a D-Bus result");
+    }
+    let current: unknown = variantUnpacked(result as GlibVariantLike);
+    for (let depth = 0; depth < 4; depth += 1) {
+        if (typeof current === "boolean") {
+            return current;
+        }
+        if (Array.isArray(current)) {
+            if (current.length !== 1) {
+                break;
+            }
+            current = current[0];
+            continue;
+        }
+        if (current !== null && typeof current === "object") {
+            const variant = current as GlibVariantLike;
+            if (typeof variant.unpack === "function" || typeof variant.deep_unpack === "function") {
+                current = variantUnpacked(variant);
+                continue;
+            }
+        }
+        break;
+    }
+    throw new GnomeTransportError("malformed", "signal payload is not a boolean");
+}
+
 function safeIsCancelled(cancellable: GioCancellableLike): boolean {
     try {
         return cancellable.is_cancelled() === true;
@@ -287,6 +383,97 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
 
     const watchers = new Map<string, NameWatcher>();
     const inFlight = new Set<GioCancellableLike>();
+
+    // Exact-owner capture-pause interest. The signal filter pins the
+    // watcher-vouched unique planner owner at subscribe time and is
+    // synchronously reinstalled whenever owner/connection changes,
+    // so the broker's joining unicast (sent before the handshake
+    // reply) reaches a pre-handshake subscriber and no impostor
+    // sender is ever listened to.
+    const capturePauseListeners = new Set<(paused: boolean) => void>();
+    let capturePauseSub: {
+        readonly id: number;
+        readonly owner: string;
+        readonly connection: GioDbusConnectionLike;
+    } | null = null;
+
+    const dropCapturePauseSubscription = (): void => {
+        const sub = capturePauseSub;
+        capturePauseSub = null;
+        if (sub !== null) {
+            try {
+                sub.connection.signal_unsubscribe?.(sub.id);
+            } catch (error) {
+                void error;
+            }
+        }
+    };
+
+    const syncCapturePauseSubscription = (): void => {
+        if (disposed || capturePauseListeners.size === 0) {
+            dropCapturePauseSubscription();
+            return;
+        }
+        const watcher = watchers.get(service);
+        const owner = watcher?.owner ?? null;
+        const conn = watcher?.connection ?? null;
+        if (
+            capturePauseSub !== null &&
+            (capturePauseSub.owner !== owner || capturePauseSub.connection !== conn)
+        ) {
+            dropCapturePauseSubscription();
+        }
+        if (owner === null || conn === null || typeof conn.signal_subscribe !== "function") {
+            return;
+        }
+        if (
+            capturePauseSub !== null &&
+            capturePauseSub.owner === owner &&
+            capturePauseSub.connection === conn
+        ) {
+            return;
+        }
+        let id: number;
+        try {
+            id = conn.signal_subscribe(
+                owner,
+                interfaceName,
+                PLANNER_CAPTURE_PAUSE_SIGNAL,
+                objectPath,
+                null,
+                0,
+                (_connection, senderName, _path, iface, member, parameters) => {
+                    if (disposed || senderName !== owner) {
+                        return;
+                    }
+                    if (iface !== interfaceName || member !== PLANNER_CAPTURE_PAUSE_SIGNAL) {
+                        return;
+                    }
+                    if (watchers.get(service)?.owner !== owner) {
+                        return;
+                    }
+                    let paused: boolean;
+                    try {
+                        paused = boolFromResult(parameters);
+                    } catch (error) {
+                        void error;
+                        return;
+                    }
+                    for (const listener of [...capturePauseListeners]) {
+                        try {
+                            listener(paused);
+                        } catch (error) {
+                            void error;
+                        }
+                    }
+                },
+            );
+        } catch (error) {
+            void error;
+            return;
+        }
+        capturePauseSub = { id, owner, connection: conn };
+    };
 
     const resolveModules = (): Modules | null => {
         if (gio !== null && glib !== null) {
@@ -345,6 +532,11 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
                     const changed = watcher.owner !== null && watcher.owner !== owner;
                     watcher.connection = connectionShape as GioDbusConnectionLike;
                     watcher.owner = owner;
+                    // Install the exact-owner pause filter BEFORE any
+                    // appeared subscriber can start a handshake.
+                    if (name === service) {
+                        syncCapturePauseSubscription();
+                    }
                     if (changed && name === service) {
                         cancelInFlight();
                     }
@@ -360,6 +552,9 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
                     const watcher = watchers.get(name);
                     if (watcher === undefined || disposed) {
                         return;
+                    }
+                    if (name === service) {
+                        dropCapturePauseSubscription();
                     }
                     watcher.connection = null;
                     watcher.owner = null;
@@ -478,6 +673,92 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
             }
             return promise;
         },
+        restoreShortcutPreimage(): Promise<void> {
+            const { promise, resolve, reject } = promiseResolvers<void>();
+            if (disposed) {
+                reject(new GnomeTransportError("unavailable", "service unavailable"));
+                return promise;
+            }
+            const watcher = ensureWatcher(service);
+            const mods = resolveModules();
+            const owner = watcher?.owner ?? null;
+            const conn = watcher?.connection ?? null;
+            if (mods === null || owner === null || conn === null) {
+                // Never auto-start the broker for a restore: without
+                // a watcher-vouched owner there is nobody trusted to
+                // ask, and no call is issued.
+                reject(new GnomeTransportError("unavailable", "service unavailable"));
+                return promise;
+            }
+            let settled = false;
+            const finish = (): void => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                resolve();
+            };
+            const fail = (error: GnomeTransportError): void => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                reject(error);
+            };
+            try {
+                const parameters = new mods.glib.Variant("()", []);
+                // Null cancellable by design: fire-and-forget async
+                // with NO_AUTO_START, never a self-cancelled handle
+                // (the GN5 lifecycle-hint shape). The call cannot be
+                // cancelled in flight; it settles on reply/error or
+                // the single Gio timeout.
+                conn.call(
+                    owner,
+                    objectPath,
+                    interfaceName,
+                    PLANNER_RESTORE_METHOD,
+                    parameters,
+                    null,
+                    mods.gio.DBusCallFlags.NO_AUTO_START,
+                    PLANNER_CALL_TIMEOUT_MS,
+                    null,
+                    (_connection: unknown, result: unknown) => {
+                        if (settled) {
+                            return;
+                        }
+                        try {
+                            conn.call_finish(result);
+                            finish();
+                        } catch (error) {
+                            if (error instanceof GnomeTransportError) {
+                                fail(error);
+                            } else {
+                                fail(classifyGioError(error));
+                            }
+                        }
+                    },
+                );
+            } catch (error) {
+                fail(classifyGioError(error));
+            }
+            return promise;
+        },
+        watchCapturePause(onChanged: (paused: boolean) => void): () => void {
+            if (disposed) {
+                return () => undefined;
+            }
+            capturePauseListeners.add(onChanged);
+            syncCapturePauseSubscription();
+            let live = true;
+            return () => {
+                if (!live) {
+                    return;
+                }
+                live = false;
+                capturePauseListeners.delete(onChanged);
+                syncCapturePauseSubscription();
+            };
+        },
         watchName(name: string, onAppeared: (owner: string) => void, onVanished: () => void): () => void {
             if (disposed) {
                 return () => undefined;
@@ -514,6 +795,8 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
             }
             disposed = true;
             cancelInFlight();
+            dropCapturePauseSubscription();
+            capturePauseListeners.clear();
             const mods = resolveModules();
             for (const watcher of watchers.values()) {
                 watcher.subscribers.clear();

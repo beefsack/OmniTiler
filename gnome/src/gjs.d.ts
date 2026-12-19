@@ -19,6 +19,33 @@ declare module "gi://Meta" {
         BOTH: number;
     };
 
+    // Meta 51 GIR bitfield (meta-enums.h): none=0, per_window=1,
+    // builtin=2, is_reversed=4, non_maskable=8,
+    // ignore_autorepeat=16 (1<<4), no_auto_grab=32,
+    // custom_trigger=64, trigger_release=128.
+    export const KeyBindingFlags: {
+        NONE: number;
+        PER_WINDOW: number;
+        BUILTIN: number;
+        IS_REVERSED: number;
+        NON_MASKABLE: number;
+        IGNORE_AUTOREPEAT: number;
+        NO_AUTO_GRAB: number;
+        CUSTOM_TRIGGER: number;
+        TRIGGER_RELEASE: number;
+    };
+
+    // Meta.KeyBindingAction (51 GIR): NONE=0 is the refusal id both
+    // grab_accelerator and add_keybinding return.
+    export const KeyBindingAction: {
+        NONE: number;
+    };
+
+    // meta_prefs_get_mouse_button_resize (51 GIR, prefs.h): the
+    // configured mouse-button-resize button (2 or 3); button 1 is
+    // always a release button beside it.
+    export function prefs_get_mouse_button_resize(): number;
+
     // Meta 51 GIR FrameType enumeration (LAST=7 is a sentinel, not a
     // window kind, so it is not declared).
     export enum FrameType {
@@ -59,6 +86,9 @@ declare module "gi://Meta" {
         is_wayland_compositor: typeof is_wayland_compositor;
         WindowType: typeof WindowType;
         FrameType: typeof FrameType;
+        KeyBindingFlags: typeof KeyBindingFlags;
+        KeyBindingAction: typeof KeyBindingAction;
+        prefs_get_mouse_button_resize: typeof prefs_get_mouse_button_resize;
     };
     export default MetaDefault;
 
@@ -80,6 +110,9 @@ declare module "gi://Meta" {
         get_work_area_for_monitor(which_monitor: number): Rectangle;
         get_work_area_all_monitors(): Rectangle;
         list_windows(): WindowLike[];
+        // Meta 51: activate with the display's current-time stamp
+        // switches the view to this workspace.
+        activate(time: number): void;
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
@@ -90,6 +123,15 @@ declare module "gi://Meta" {
         get_workspaces(): WorkspaceLike[];
         get_active_workspace(): WorkspaceLike | null;
         get_active_workspace_index(): number;
+        // Meta 51 static-roster actuation: append_new_workspace
+        // (activate, timestamp) appends a new workspace at the end;
+        // remove_workspace (workspace, timestamp) drops the given
+        // workspace. Both arguments are required by GI marshaling
+        // (verified against shipped extensions on 48-51). Callers
+        // probe with typeof (compat.ts); under dynamic-workspaces
+        // Mutter owns the roster and the adapter never calls either.
+        append_new_workspace?(activate: boolean, timestamp: number): WorkspaceLike | null;
+        remove_workspace?(workspace: WorkspaceLike, timestamp: number): void;
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
@@ -123,6 +165,13 @@ declare module "gi://Meta" {
         list_all_windows(): WindowLike[];
         get_tab_list(flags: number, workspace: WorkspaceLike | null): WindowLike[];
         get_focus_window(): WindowLike | null;
+        // Meta 51 GIR: grab_accelerator(accelerator, flags) returns
+        // the action id (NONE=0 on parse failure/conflict);
+        // ungrab_accelerator(action_id) returns gboolean. Optional
+        // here: the entry adapter probes with typeof so older shells
+        // degrade to refused-before-call instead of throwing.
+        grab_accelerator?(accelerator: string, flags: number): number;
+        ungrab_accelerator?(action: number): boolean;
         get_n_monitors(): number;
         get_monitor_geometry(monitor: number): Rectangle;
         get_monitor_scale(monitor: number): number;
@@ -162,6 +211,13 @@ declare module "gi://Meta" {
         get_sandboxed_app_id(): string | null;
         get_workspace(): WorkspaceLike | null;
         get_monitor(): number;
+        // Meta 51 member/view actuation: change_workspace homes the
+        // window on the given workspace object; move_to_monitor
+        // re-homes it across outputs first. Callers probe with
+        // typeof before use (compat.ts) so older shells degrade to
+        // refused-before-call instead of throwing at the call site.
+        change_workspace?(workspace: WorkspaceLike): void;
+        move_to_monitor?(monitor: number): void;
         is_fullscreen(): boolean;
         get_maximize_flags?(): number;
         get_maximized?(): number;
@@ -219,6 +275,8 @@ declare module "gi://Clutter" {
         get_position(): [number, number];
         get_size(): [number, number];
         get_parent(): ActorLike | null;
+        // MetaWindowActor only; the input tracker probes with typeof.
+        get_meta_window?(): unknown;
     }
 
     export interface SeatLike {
@@ -231,12 +289,83 @@ declare module "gi://Clutter" {
     }
 
     export function get_default_backend(): BackendLike;
+
+    // Clutter-51 GIR: PickMode none=0, reactive=1, all=2.
+    export const PickMode: {
+        NONE: number;
+        REACTIVE: number;
+        ALL: number;
+    };
+
+    // ClutterEvent accessor surface (methods in GJS).
+    export interface ClutterEventLike {
+        type(): number;
+        get_key_symbol(): number;
+        get_button(): number;
+        get_flags(): number;
+    }
+
+    // clutter_get_current_event (clutter-event.c): the event
+    // currently being dispatched, or null. GNOME 48 Shell dnd.js
+    // reads it inside grab-end dispatch; the entry samples it
+    // synchronously in the grab-op-end handler.
+    export function get_current_event(): ClutterEventLike | null;
+
+    // clutter_event_add_filter / remove_filter (clutter-event.h):
+    // one dynamic filter id; the callback returns
+    // CLUTTER_EVENT_PROPAGATE (0) to let dispatch continue.
+    export const Event: {
+        add_filter(
+            stage: StageLike | null,
+            func: (event: ClutterEventLike, actor: ActorLike | null) => number,
+        ): number;
+        remove_filter(id: number): void;
+    };
+
+    // clutter_stage_get_actor_at_pos(pick_mode, x, y).
+    export interface StageLike {
+        get_actor_at_pos(mode: number, x: number, y: number): ActorLike | null;
+    }
+
+    const ClutterDefault: {
+        PickMode: typeof PickMode;
+        Event: typeof Event;
+        get_current_event: typeof get_current_event;
+        get_default_backend: typeof get_default_backend;
+    };
+    export default ClutterDefault;
+}
+
+declare module "gi://Shell" {
+    // ShellActionMode (gnome-shell src/shell-action-modes.h):
+    // NONE=0, NORMAL=1<<0, OVERVIEW=1<<1, LOCK_SCREEN=1<<2,
+    // UNLOCK_SCREEN=1<<3, LOGIN_SCREEN=1<<4, SYSTEM_MODAL=1<<5,
+    // LOOKING_GLASS=1<<6, POPUP=1<<7, ALL=~0. Main.wm.addKeybinding
+    // takes this mode; NORMAL is the user-session mode.
+    export const ActionMode: {
+        NONE: number;
+        NORMAL: number;
+        OVERVIEW: number;
+        LOCK_SCREEN: number;
+        UNLOCK_SCREEN: number;
+        LOGIN_SCREEN: number;
+        SYSTEM_MODAL: number;
+        LOOKING_GLASS: number;
+        POPUP: number;
+        ALL: number;
+    };
+
+    const ShellDefault: {
+        ActionMode: typeof ActionMode;
+    };
+    export default ShellDefault;
 }
 
 declare module "gi://Gio" {
     export interface SettingsLike {
         get_boolean(key: string): boolean;
         get_string(key: string): string;
+        get_strv(key: string): string[];
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
@@ -333,6 +462,13 @@ declare module "gi://Gio" {
 declare module "gi://GLib" {
     export function source_remove(id: number): void;
     export function uuid_string_random(): string;
+    // G_PRIORITY_DEFAULT=0, G_PRIORITY_DEFAULT_IDLE=200. Mutter's
+    // prefs reload queues at DEFAULT_IDLE+10, so rebind idles run
+    // at 210 (after that reload).
+    export const PRIORITY_DEFAULT: number;
+    export const PRIORITY_DEFAULT_IDLE: number;
+    export function timeout_add(priority: number, interval: number, callback: () => boolean): number;
+    export function idle_add(priority: number, callback: () => boolean): number;
     export const VariantType: {
         new (type_string: string): unknown;
     };
@@ -348,6 +484,10 @@ declare module "gi://GLib" {
         Variant: typeof Variant;
         uuid_string_random: typeof uuid_string_random;
         source_remove: typeof source_remove;
+        PRIORITY_DEFAULT: typeof PRIORITY_DEFAULT;
+        PRIORITY_DEFAULT_IDLE: typeof PRIORITY_DEFAULT_IDLE;
+        timeout_add: typeof timeout_add;
+        idle_add: typeof idle_add;
     };
     export default GlibDefault;
 }
@@ -376,6 +516,30 @@ declare module "resource:///org/gnome/shell/ui/main.js" {
         primaryMonitor?: unknown;
     };
     export function get_window_actors(): Array<{ get_meta_window(): WindowLike }>;
+    // Main.wm (windowManager.js): addKeybinding delegates to
+    // Meta.Display.add_keybinding and returns its action id
+    // (Meta.KeyBindingAction.NONE on refusal); the action mode is
+    // Shell.ActionMode. removeKeybinding drops the name.
+    export const wm: {
+        addKeybinding(
+            name: string,
+            settings: unknown,
+            flags: number,
+            actionMode: number,
+            handler: (...args: readonly unknown[]) => void,
+        ): number;
+        removeKeybinding(name: string): void;
+    };
+    // sessionMode.js: the live mode object (isLocked false in the
+    // 'user' mode, true in 'unlock-dialog'; isGreeter in 'gdm').
+    // Null only before Shell init completes.
+    export interface SessionModeLike {
+        isLocked: boolean;
+        isGreeter: boolean;
+        currentMode: string;
+        hasOverview: boolean;
+    }
+    export const sessionMode: SessionModeLike | null;
 }
 
 declare module "resource:///org/gnome/shell/extensions/extension.js" {

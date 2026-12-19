@@ -138,6 +138,150 @@ A disable/enable cycle is not proof new code loaded.
 4. Follow [Recovery and Teardown](#recovery-and-teardown). Disable the
    extension before stopping the owned broker; leave unrelated state intact.
 
+## Real-Session M2 Acceptance
+
+Extend the [M1 leg](#real-session-m1-acceptance) with the same fixture-only
+build, owned broker and read-only Mutter readbacks. Use a real GNOME 48+
+Wayland session with two existing outputs; do not reconfigure them. Use a
+disposable session with no unrelated user windows before testing a global
+workspace switch or either Mutter setting. Capture the two nullable user
+values and restore them as in [Recovery](#recovery-and-teardown). Record the
+Mutter version for each run; repeat the roster and native maximize checks on
+the 48 floor and the 51 series rather than treating one as proof of both.
+Physical input, setting changes and the relogin are user-owned.
+
+1. **Workspace authority.** After M1 reflow succeeds, spawn a second owned
+   fixture with a fresh ID, then place one on each output using native
+   controls. Use read-only Mutter
+   observations of the physical workspace order, current index, each
+   fixture's monitor and workspace (including `null`), and both
+   `is_always_on_all_workspaces()` and `is_on_all_workspaces()`. Repeat with
+   `workspaces-only-on-primary` false and true, toggling while the extension
+   is enabled. Verify a fresh broker binding on each toggle. Select another
+   backed workspace using a registered OmniTiler shortcut: in all-output
+   mode both output views follow the native selector; in primary-only mode
+   only the primary changes and the secondary fixture remains visible.
+   Across both modes test a user-sticky fixture and an otherwise ordinary
+   fixture crossing the output boundary. On the primary and in all-output mode
+   check that readable user sticky is preserved. Mutter's secondary policy can
+   mask user sticky. Verify an ambiguous secondary fixture is left alone, while
+   a readable primary fixture tiles after the rebind. This verifies a hold, not
+   secondary tiling or user-sticky parity.
+   Do not force a `null` workspace; if observed, retain it as such and verify
+   ordinary operation recovers on the next readable event.
+   To record the joined workspace facts, substitute the exact titles from the
+   owned fixture responses in this read-only Looking Glass expression:
+   ```js
+   (() => {
+     const titles = new Set(['<owned title 1>', '<owned title 2>']);
+     const m = global.workspace_manager;
+     const roster = Array.from({length: m.get_n_workspaces()}, (_, i) => m.get_workspace_by_index(i));
+     const windows = global.get_window_actors()
+       .filter(a => !a.is_destroyed())
+       .map(a => a.get_meta_window())
+       .filter(w => w?.get_wm_class() === 'OmniTilerTestWindow' && titles.has(w.get_title()))
+       .map(w => {
+         const ws = w.get_workspace();
+         return {title: w.get_title(), monitor: w.get_monitor(),
+           workspace: ws === null ? null : roster.indexOf(ws),
+           always: w.is_always_on_all_workspaces(), all: w.is_on_all_workspaces(),
+           fullscreen: w.is_fullscreen()};
+       });
+     return JSON.stringify({count: roster.length, current: m.get_active_workspace_index(),
+       primary: global.display.get_primary_monitor(), windows});
+   })()
+   ```
+   A workspace index of `-1` is an unjoined observation, not a workspace.
+   If the reported primary cannot be joined and only one secondary output
+   survives observation under primary-only, verify it isn't promoted to
+   primary authority and that the next readable event recovers. Do not force
+   a monitor failure; report this case as unverified if it doesn't occur.
+2. **Roster ownership.** In each selector mode, repeat with
+   `dynamic-workspaces` true and false; verify a fresh binding when toggled.
+   With dynamic on, start on an occupied workspace with an observed spare.
+   Select or send to that spare, then use or close owned fixtures to make a
+   non-current native workspace empty. Compare native order before and
+   after Mutter's prune; surviving fixtures must not move to a newly
+   inherited ordinal. Do not credit a disappearance to OmniTiler. With
+   dynamic off, verify an explicit operation that needs a new native
+   workspace and later retirement of an empty inactive workspace, where
+   no other output or window is using its backing. On both Mutter versions,
+   also toggle maximize for an owned fixture and verify its native state and
+   restored frame, not just that the extension stayed loaded.
+3. **Shortcuts and capture pause.** Focus a fixture and press successive
+   known workspace/focus chords (no synthetic keys). Check arrival in
+   press order, including a shifted numbered send on an AZERTY layout if
+   available. A native conflict is a refusal, not a successful binding.
+   Record the refused action token and status from the journal (not the
+   raw chord). For the pause diagnostics, enable `debug-logging` on the staged
+   extension schema after saving its nullable preimage. Never reassign
+   `Super+L` to test it. Use a supported
+   capture-pause recording client in the same session to hold a lease,
+   first with the extension enabled and then before enabling it. In the
+   second case check that binding remains gated across the broker's joining
+   `CapturePauseChanged(true)` seed. The recorder
+   must keep the same D-Bus connection open through the keypress; a one-shot
+   bus call releases the lease on disconnect. Keep the
+   recorder focused while testing; the chord should reach the recorder
+   during the lease and not change a fixture's workspace. End the lease,
+   return focus to the fixture and check the chord works again. Repeat
+   once with the recording peer disconnected rather than ending the
+   lease. With no active recording, stop only the owned broker and check
+   bindings come down until a fresh handshake proves the new owner's pause
+   state. If no recording client is available, mark the lease legs unverified.
+   Disable the extension while unlocked and keep the owned broker running
+   for the shortcut restore request. The current broker can acknowledge
+   an empty ledger only; do not treat that acknowledgement as restoration.
+   Once the GNOME shortcut host backend lands, separately authorise a
+   conflict-recovery leg in a disposable login. Compare the targeted
+   foreign keys with their recorded preimages, check a later independent
+   edit is preserved, then re-enable and check only owned conflicts are
+   re-applied. Test orphan recovery in a fresh login with the extension
+   disabled, not by killing the user's Shell. Do not manually remove
+   foreign chords in the fixture leg.
+4. **Drag.** Put two owned fixtures in adjacent tiles. Drag one across the
+   other and release, then repeat between outputs with a fixture at the
+   destination. Record the settled native frames, output and membership of
+   both fixtures, not just the dragged window's pointer position. Repeat
+   the same drag, press Escape before releasing, and record whether
+   Mutter delivered a cancellation the extension could observe; there
+   must be no OmniTiler drop plan. Also check that closing only the owned
+   dragged fixture cancels the drop without rearranging a destination tile.
+   For keyboard move/resize, test Return separately from Escape and report
+   any terminal path whose current-event witness is missing. Try a separate
+   shared-edge resize and
+   compare the settled sizes of both neighbours. Treat a native snapback
+   followed by a tiler rearrangement as a failure, not as cancellation.
+5. **Pointer and fullscreen.** With default FFC off, cross fixture frames
+   without clicking, and check focus does not follow the pointer. In the
+   disposable session, the user can enable `focus-follows-cursor` on the
+   staged extension schema (`gsettings --schemadir <installed-schemas>
+   set org.gnome.shell.extensions.omnitiler focus-follows-cursor true`).
+   Record and restore that key's nullable user value as for the Mutter keys.
+   Check focus follows entry between fixtures and an explicit focus change
+   is not undone while the pointer stays still. GNOME does not
+   currently advertise cursor warp; don't count its absence as evidence of
+   warp-loop suppression. Once a hardware-motion witness is proved, also
+   check that one command-induced warp causes no extra focus change and the
+   next physical crossing still works. For example, send the following to
+   the owned fixture server (replace `a` if using a different fixture ID):
+   ```json
+   {"v":1,"request_id":"m2-fullscreen","op":"set","ids":["a"],"patch":{"mode":"borderless_fullscreen"}}
+   ```
+   Verify `fullscreen:true` in the native readback on one output.
+   Use idle and pointer sweeps (and an ordinary fixture change on the
+   other output) to check no unasked geometry, state, membership or focus
+   write to the fullscreen fixture. Record an explicit workspace chord
+   still reaching core. Send another `set` with a fresh request ID and
+   `patch: {"mode":"windowed"}`; verify ordinary operation resumes. Fixture
+   fullscreen is not exclusive fullscreen, direct scanout or gaming
+   performance proof; those remain separate
+   [G1-G4 legs](changes/gaming-verification-protocol.md).
+
+Follow [Recovery and Teardown](#recovery-and-teardown) and retain a separate
+pass, failure or unverified result for each leg. Do not infer compositor
+event ordering, cancellation, or input latency from Node tests.
+
 ## Diagnostics And Journal
 
 - Use the user journal filtered to the exact Shell unit: discover it per
@@ -176,9 +320,12 @@ A disable/enable cycle is not proof new code loaded.
 
 ## Recovery And Teardown
 
-Targeted settings are only `org.gnome.mutter dynamic-workspaces` and
-`org.gnome.mutter workspaces-only-on-primary`. Before any edit, capture each
-key's user value with `Gio.Settings.get_user_value(key)`, which is nullable:
+Targeted settings are `org.gnome.mutter dynamic-workspaces` and
+`org.gnome.mutter workspaces-only-on-primary`, and, when used for M2,
+`org.gnome.shell.extensions.omnitiler focus-follows-cursor` and
+`org.gnome.shell.extensions.omnitiler debug-logging` with the staged schema.
+Before any edit, capture each key's user value with
+`Gio.Settings.get_user_value(key)`, which is nullable:
 `null` means no user override, a variant means that exact user value (see the
 [`get_user_value` reference](https://docs.gtk.org/gio/method.Settings.get_user_value.html)).
 In GJS: `new Gio.Settings({schema: 'org.gnome.mutter'}).get_user_value('dynamic-workspaces')`;

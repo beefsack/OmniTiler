@@ -11,10 +11,14 @@ import assert from "node:assert/strict";
 
 import {
     buildWorldReportV4InnerJson,
+    cmdToggleMaximize,
     type ApplicationIdentity,
     type HostCapabilities,
+    type WorldCommand,
 } from "../../ts/world-client/src/index";
 import {
+    PLANNER_CAPTURE_PAUSE_SIGNAL,
+    PLANNER_RESTORE_METHOD,
     PLANNER_SERVICE,
     GnomeTransportError,
     classifyGioError,
@@ -82,6 +86,15 @@ interface PendingCall {
     readonly callback: (connection: unknown, result: unknown) => void;
 }
 
+type SignalCallback = (
+    connection: unknown,
+    senderName: string,
+    objectPath: string,
+    interfaceName: string,
+    memberName: string,
+    parameters: unknown,
+) => void;
+
 class FakeConnection implements GioDbusConnectionLike {
     handler: ((method: string, payload: string) => string) | null = null;
     // Test-only accessor (named boundary, not an inline cast): tests
@@ -95,6 +108,47 @@ class FakeConnection implements GioDbusConnectionLike {
     lastCancellable: GioCancellableLike | null = null;
     lastTimeout = -1;
     lastFlags = -1;
+    lastMethod = "";
+    lastParametersFormat = "";
+    // When set, the next RestoreShortcutPreimage call replies with
+    // this D-Bus error text instead of invoking the handler.
+    restoreError: string | null = null;
+    readonly signalSubs = new Map<number, { sender: string; iface: string; member: string; path: string; cb: SignalCallback }>();
+    readonly unsubscribed: number[] = [];
+    private signalSeq = 0;
+
+    signal_subscribe(
+        sender: string,
+        interfaceName: string,
+        memberName: string,
+        objectPath: string,
+        _arg0: string | null,
+        _flags: number,
+        callback: SignalCallback,
+    ): number {
+        this.signalSeq += 1;
+        const id = this.signalSeq;
+        this.signalSubs.set(id, { sender, iface: interfaceName, member: memberName, path: objectPath, cb: callback });
+        return id;
+    }
+
+    signal_unsubscribe(subscriptionId: number): void {
+        this.unsubscribed.push(subscriptionId);
+        this.signalSubs.delete(subscriptionId);
+    }
+
+    // Deliver a capture-pause shaped "(b)" signal to every live
+    // subscription, claiming `sender` as the origin (the transport
+    // under test must filter by exact owner itself).
+    emitCapturePause(sender: string, paused: boolean): void {
+        this.emitSignal(sender, new FakeVariant("(b)", [paused]));
+    }
+
+    emitSignal(sender: string, parameters: unknown): void {
+        for (const sub of this.signalSubs.values()) {
+            sub.cb(this, sender, sub.path, sub.iface, sub.member, parameters);
+        }
+    }
 
     call(
         busName: string,
@@ -112,8 +166,12 @@ class FakeConnection implements GioDbusConnectionLike {
         this.lastFlags = flags;
         this.lastTimeout = timeoutMsec;
         this.lastCancellable = cancellable as GioCancellableLike;
-        const unpacked = (parameters as FakeVariant).deep_unpack() as [string];
-        const body = unpacked[0] as string;
+        this.lastMethod = methodName;
+        const variant = parameters as FakeVariant;
+        this.lastParametersFormat = variant.format;
+        const body = variant.format === "()"
+            ? ""
+            : (variant.deep_unpack() as [string])[0] as string;
         if (this.delayReply) {
             this.pending = { method: methodName, body, callback };
             const fake = cancellable as FakeCancellable;
@@ -123,6 +181,14 @@ class FakeConnection implements GioDbusConnectionLike {
                     callback(this, { error: "The operation was cancelled" });
                 }
             };
+            return;
+        }
+        if (methodName === PLANNER_RESTORE_METHOD) {
+            if (this.restoreError !== null) {
+                callback(this, { error: this.restoreError });
+            } else {
+                callback(this, { variant: new FakeVariant("()", []) });
+            }
             return;
         }
         const reply = this.handler ? this.handler(methodName, body) : "";
@@ -343,7 +409,7 @@ function boundRejection(kind: string, message: string): string {
     });
 }
 
-function fakeBroker(): { gio: FakeGio; transport: GnomeDbusTransport } {
+function fakeBroker(opts?: { readonly inlineMode?: "match" | "short" | "absent" | "spurious" }): { gio: FakeGio; transport: GnomeDbusTransport } {
     const connection = new FakeConnection();
     const gio = new FakeGio(connection);
     let gen = "w-test-1";
@@ -381,7 +447,7 @@ function fakeBroker(): { gio: FakeGio; transport: GnomeDbusTransport } {
         }
         if (method === "DescribeWorld") {
             counter += 1;
-            return JSON.stringify({
+            const reply: Record<string, unknown> = {
                 v: 4,
                 adapter: body["adapter"],
                 gen: body["gen"],
@@ -424,7 +490,17 @@ function fakeBroker(): { gio: FakeGio; transport: GnomeDbusTransport } {
                 source: body["source"],
                 nativeInvalid: body["nativeInvalid"],
                 clock: String(counter),
-            });
+            };
+            const sentInline = Array.isArray(body["inlineCommands"]) ? (body["inlineCommands"] as unknown[]).length : 0;
+            const inlineMode = opts?.inlineMode ?? "match";
+            if (sentInline > 0 && inlineMode === "match") {
+                reply["inlineResults"] = Array.from({ length: sentInline }, () => ({ outcome: "ready", result: null }));
+            } else if (sentInline > 0 && inlineMode === "short") {
+                reply["inlineResults"] = Array.from({ length: Math.max(1, sentInline - 1) }, () => ({ outcome: "not-run" }));
+            } else if (sentInline === 0 && inlineMode === "spurious") {
+                reply["inlineResults"] = [{ outcome: "not-run" }];
+            }
+            return JSON.stringify(reply);
         }
         if (method === "WaitWorldWake") {
             return JSON.stringify({ v: 4, outcome: "wake", gen: body["gen"], cursor: "7" });
@@ -490,6 +566,14 @@ class StubTransport implements GnomeDbusTransport {
 
     watchName(): () => void {
         return () => undefined;
+    }
+
+    watchCapturePause(): () => void {
+        return () => undefined;
+    }
+
+    restoreShortcutPreimage(): Promise<void> {
+        return Promise.reject(new GnomeTransportError("unavailable", "service unavailable"));
     }
 
     cancelInFlight(): void {}
@@ -559,6 +643,14 @@ describe("gio transport classification", () => {
         assert.equal(classifyGioError(new Error("Gio.DBusError: timed out")).kind, "timeout");
         assert.equal(classifyGioError(new Error("operation cancelled")).kind, "cancelled");
         assert.equal(classifyGioError(new Error("request exceeds size bound")).kind, "oversized");
+        assert.equal(
+            classifyGioError(new Error("GDBus.Error:com.omnitiler.Planner1.Unauthorized: ")).kind,
+            "unauthorized",
+        );
+        assert.equal(
+            classifyGioError(new Error("GDBus.Error:com.omnitiler.Planner1.UnsupportedOperation: ")).kind,
+            "unsupported",
+        );
         const secret = classifyGioError(new Error("leak SECRET-PAYLOAD"));
         assert.equal(secret.message.includes("SECRET"), false);
     });
@@ -1016,6 +1108,185 @@ describe("thin client over fake gio", () => {
         if (hs.status === "transport") {
             assert.equal(hs.kind, "malformed");
         }
+        client.dispose();
+    });
+});
+
+describe("capture pause subscription and shortcut restore transport", () => {
+    it("installs the exact-owner filter before appeared subscribers run", () => {
+        const connection = new FakeConnection();
+        connection.handler = () => "{}";
+        const gio = new FakeGio(connection);
+        const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+        const seen: boolean[] = [];
+        let subsAtAppear = -1;
+        transport.watchCapturePause((paused) => {
+            seen.push(paused);
+        });
+        transport.watchName(PLANNER_SERVICE, () => {
+            subsAtAppear = connection.signalSubs.size;
+        }, () => undefined);
+        assert.equal(connection.signalSubs.size, 0, "no owner, no subscription yet");
+        gio.appear(PLANNER_SERVICE, ":1.42");
+        assert.equal(subsAtAppear, 1, "filter installed before appeared subscribers");
+        const subs = [...connection.signalSubs.values()];
+        assert.equal(subs[0]?.sender, ":1.42");
+        assert.equal(subs[0]?.member, PLANNER_CAPTURE_PAUSE_SIGNAL);
+        assert.equal(subs[0]?.iface, "com.omnitiler.Planner1");
+        connection.emitCapturePause(":1.42", true);
+        connection.emitCapturePause(":1.impostor", false);
+        assert.deepEqual(seen, [true], "only the pinned owner moves pause state");
+        connection.emitSignal(":1.42", new FakeVariant("(s)", ["true"]));
+        assert.deepEqual(seen, [true], "malformed payloads never fabricate state");
+        transport.dispose();
+    });
+
+    it("reinstalls on owner replacement and drops on vanish", () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        const seen: boolean[] = [];
+        transport.watchCapturePause((paused) => {
+            seen.push(paused);
+        });
+        assert.equal([...connection.signalSubs.values()][0]?.sender, ":1.42");
+        gio.appear(PLANNER_SERVICE, ":1.77");
+        assert.equal(connection.unsubscribed.length, 1, "stale-owner subscription dropped");
+        assert.equal([...connection.signalSubs.values()][0]?.sender, ":1.77");
+        connection.emitCapturePause(":1.42", true);
+        connection.emitCapturePause(":1.77", false);
+        assert.deepEqual(seen, [false]);
+        gio.vanish(PLANNER_SERVICE);
+        assert.equal(connection.signalSubs.size, 0);
+        assert.equal(connection.unsubscribed.length, 2);
+        connection.emitCapturePause(":1.77", true);
+        assert.deepEqual(seen, [false], "no deliveries after vanish");
+        transport.dispose();
+    });
+
+    it("restore issues one NO_AUTO_START void call with no cancellable", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        await transport.restoreShortcutPreimage();
+        assert.equal(connection.lastMethod, PLANNER_RESTORE_METHOD);
+        assert.equal(connection.lastBusName, ":1.42");
+        assert.equal(connection.lastFlags, 1, "NO_AUTO_START");
+        assert.equal(connection.lastParametersFormat, "()");
+        assert.equal(connection.lastCancellable as unknown, null, "no self-cancelled cancellable");
+        transport.dispose();
+    });
+
+    it("restore surfaces unauthorized and unsupported refusals distinctly", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        connection.restoreError = "GDBus.Error:com.omnitiler.Planner1.Unauthorized: ";
+        await assert.rejects(transport.restoreShortcutPreimage(), (error: unknown) => {
+            return error instanceof GnomeTransportError && error.kind === "unauthorized";
+        });
+        connection.restoreError = "GDBus.Error:com.omnitiler.Planner1.UnsupportedOperation: ";
+        await assert.rejects(transport.restoreShortcutPreimage(), (error: unknown) => {
+            return error instanceof GnomeTransportError && error.kind === "unsupported";
+        });
+        transport.dispose();
+    });
+
+    it("restore refuses without an owner and sends nothing", async () => {
+        const connection = new FakeConnection();
+        connection.handler = () => "{}";
+        const gio = new FakeGio(connection);
+        const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+        await assert.rejects(transport.restoreShortcutPreimage(), (error: unknown) => {
+            return error instanceof GnomeTransportError && error.kind === "unavailable";
+        });
+        assert.equal(connection.lastMethod, "", "never auto-starts for a restore");
+        transport.dispose();
+    });
+});
+
+describe("inline batch capture fencing", () => {
+    async function boundInlineClient(inlineMode?: "match" | "short" | "absent" | "spurious"): Promise<{
+        gio: FakeGio;
+        client: GnomeWorldClient;
+    }> {
+        const { gio, transport } = fakeBroker(inlineMode === undefined ? undefined : { inlineMode });
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        return { gio, client };
+    }
+
+    function inlineCommands(count: number): WorldCommand[] {
+        const commands: WorldCommand[] = [];
+        for (let i = 0; i < count; i += 1) {
+            const cmd = cmdToggleMaximize("win-a");
+            assert.ok(cmd !== null);
+            commands.push(cmd);
+        }
+        return commands;
+    }
+
+    it("omits the inline lane byte-exactly on commandless captures", async () => {
+        const { client } = await boundInlineClient();
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "ok", JSON.stringify(cap));
+        if (cap.status === "ok") {
+            assert.equal(cap.value.exactBytes.includes("inlineCommands"), false);
+            assert.equal(cap.value.reply.inlineResults, undefined);
+        }
+        client.dispose();
+    });
+
+    it("carries a matching positional batch in one round trip", async () => {
+        const { client } = await boundInlineClient("match");
+        const cap = await client.capture(innerReport(), { inlineCommands: inlineCommands(2) });
+        assert.equal(cap.status, "ok", JSON.stringify(cap));
+        if (cap.status === "ok") {
+            assert.ok(cap.value.exactBytes.includes(',"inlineCommands":['));
+            assert.equal(cap.value.reply.inlineResults?.length, 2);
+            assert.deepEqual(
+                cap.value.reply.inlineResults?.map((row) => row.outcome),
+                ["ready", "ready"],
+            );
+        }
+        client.dispose();
+    });
+
+    it("refuses short, absent, and spurious inline result lanes", async () => {
+        for (const mode of ["short", "absent"] as const) {
+            const { client } = await boundInlineClient(mode);
+            const cap = await client.capture(innerReport(), { inlineCommands: inlineCommands(2) });
+            assert.equal(cap.status, "transport", mode);
+            if (cap.status === "transport") {
+                assert.equal(cap.kind, "malformed", mode);
+            }
+            client.dispose();
+        }
+        const { client } = await boundInlineClient("spurious");
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "transport");
+        if (cap.status === "transport") {
+            assert.equal(cap.kind, "malformed");
+        }
+        client.dispose();
+    });
+
+    it("refuses over-cap inline batches locally without sending", async () => {
+        const { gio, client } = await boundInlineClient("match");
+        const describesBefore = gio.calls.filter((call) => call.method === "DescribeWorld").length;
+        const cap = await client.capture(innerReport(), { inlineCommands: inlineCommands(129) });
+        assert.equal(cap.status, "transport");
+        if (cap.status === "transport") {
+            assert.equal(cap.kind, "malformed");
+        }
+        assert.equal(
+            gio.calls.filter((call) => call.method === "DescribeWorld").length,
+            describesBefore,
+            "nothing was sent for the refused batch",
+        );
         client.dispose();
     });
 });

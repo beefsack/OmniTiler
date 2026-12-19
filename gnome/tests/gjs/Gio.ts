@@ -1,5 +1,28 @@
-import { PLANNER_SERVICE } from "../../src/dbus-client";
-import { gjsFake, type FakeSettings } from "./state";
+import {
+    PLANNER_CAPTURE_PAUSE_SIGNAL,
+    PLANNER_INTERFACE,
+    PLANNER_OBJECT,
+    PLANNER_SERVICE,
+} from "../../src/dbus-client";
+import { gjsFake, type FakeSettings, type RecordedPauseSub } from "./state";
+
+const pauseSubs: RecordedPauseSub[] = [];
+
+export function __fireCapturePause(paused: boolean): void {
+    for (const sub of [...pauseSubs]) {
+        if (sub.sender !== gjsFake.plannerOwner) {
+            continue;
+        }
+        sub.callback(
+            fakePlannerConnection,
+            sub.sender,
+            PLANNER_OBJECT,
+            PLANNER_INTERFACE,
+            PLANNER_CAPTURE_PAUSE_SIGNAL,
+            new FakeVariant("(b)", [paused]),
+        );
+    }
+}
 
 class FakeCancellable {
     cancelled = false;
@@ -17,14 +40,33 @@ class FakeCancellable {
     }
 }
 
+// Mutter-settings changed handlers recorded by signal, so tests
+// can fire changed::dynamic-workspaces etc. A freshly constructed
+// Mutter settings object replaces the previous instance's handlers.
+const mutterHandlers = new Map<string, Array<(...args: never[]) => void>>();
+
+export function __fireMutterChanged(signal: string): void {
+    for (const cb of [...(mutterHandlers.get(signal) ?? [])]) {
+        cb();
+    }
+}
+
 class FakeSettingsImpl implements FakeSettings {
     private nextHandlerId = 1;
+    private readonly schemaId: string;
 
     constructor(params: { schema_id: string }) {
+        this.schemaId = params.schema_id;
         gjsFake.mutterSchemaIds.push(params.schema_id);
+        if (params.schema_id === "org.gnome.mutter") {
+            mutterHandlers.clear();
+        }
     }
 
     get_boolean(key: string): boolean {
+        if (this.schemaId === "org.gnome.mutter" && gjsFake.mutterBooleansThrow) {
+            throw new Error("fake mutter settings unreadable");
+        }
         return gjsFake.mutterBooleans.get(key) === true;
     }
 
@@ -32,9 +74,18 @@ class FakeSettingsImpl implements FakeSettings {
         return "";
     }
 
-    connect(_signal: string, _callback: (...args: never[]) => void): number {
+    get_strv(_key: string): string[] {
+        return [];
+    }
+
+    connect(signal: string, callback: (...args: never[]) => void): number {
         const id = this.nextHandlerId;
         this.nextHandlerId += 1;
+        if (this.schemaId === "org.gnome.mutter") {
+            const list = mutterHandlers.get(signal) ?? [];
+            list.push(callback);
+            mutterHandlers.set(signal, list);
+        }
         return id;
     }
 
@@ -70,6 +121,25 @@ const fakePlannerConnection = {
             throw res;
         }
         return res;
+    },
+    signal_subscribe(
+        sender: string,
+        _interfaceName: string,
+        _memberName: string,
+        _objectPath: string,
+        _arg0: string | null,
+        _flags: number,
+        callback: RecordedPauseSub["callback"],
+    ): number {
+        const id = pauseSubs.length + 1;
+        pauseSubs.push({ id, sender, callback });
+        return id;
+    },
+    signal_unsubscribe(id: number): void {
+        const at = pauseSubs.findIndex((sub) => sub.id === id);
+        if (at >= 0) {
+            pauseSubs.splice(at, 1);
+        }
     },
 };
 
