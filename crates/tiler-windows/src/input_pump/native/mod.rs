@@ -332,6 +332,27 @@ impl InputHandle {
         })
     }
 
+    /// Test-only fake handle: caller-scripted thread (or none), fresh
+    /// lifecycle, no worker spawned and no hooks installed. Stop-seam
+    /// tests start/stop it; owner-route tests only hold it in a fake
+    /// bridge.
+    #[cfg(test)]
+    pub(crate) fn test_fake_handle(
+        thread: Option<std::thread::JoinHandle<StopReport>>,
+        keyboard_config: KeyboardConfig,
+    ) -> Self {
+        let (fail_tx, fail_rx) = sync_channel(16);
+        Self {
+            channels: Arc::new(InputChannels::new()),
+            signals: Arc::new(PumpSignals::new(fail_tx)),
+            failures: fail_rx,
+            lifecycle: PumpLifecycle::new(),
+            thread,
+            stop_report: None,
+            keyboard_config,
+        }
+    }
+
     /// Shared channels for owner publish/drain.
     #[must_use]
     pub fn channels(&self) -> &Arc<InputChannels> {

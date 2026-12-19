@@ -201,6 +201,15 @@ pub fn take_esc_edge() -> bool {
     })
 }
 
+/// Non-consuming peek at this thread's Esc-cancel edge: true when a
+/// physical Esc down edge arrived since the last take, without
+/// clearing it. The legacy same-thread pre-idle gate promotes a
+/// quiet turn on this read alone; the sequence-aware take remains
+/// the only consumer.
+pub fn peek_esc_edge() -> bool {
+    SNAP.with(|s| s.borrow().as_ref().is_some_and(|st| st.esc_edge))
+}
+
 /// Drop a stale Esc edge without acting (suspend/teardown path only):
 /// an edge that never latched onto a gesture must not leak into the next
 /// one. Gesture START never calls this; it snapshots [`esc_seq`] instead

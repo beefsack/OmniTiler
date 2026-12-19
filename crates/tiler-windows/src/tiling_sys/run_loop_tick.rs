@@ -468,6 +468,24 @@ pub(super) fn run_active_tick(
     if drag_pending && drag_wake_counts(state, armed_gid) {
         woke = true;
     }
+    // Esc-cancel wake: a physical Esc queues no batch on either path,
+    // so the pump wake that delivered it promotes nothing above and
+    // the drain below (sequence-aware latch, END precedence preserved)
+    // would never run. Promote a quiet turn on a pending unconsumed
+    // edge only while a managed gesture is open: a bare Esc with no
+    // gesture stays idle and unconsumed behind the START sequence
+    // fence. Peek only here (Acquire load on the bridge path,
+    // thread-local peek on the legacy path); the drain consumes.
+    if !woke && state.active.iter().any(|hwnd| state.managed.contains(hwnd)) {
+        let esc_pending = if state.input_bridge.is_some() {
+            crate::input_handoff::global_esc_edge().load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            crate::snapkey::sys::peek_esc_edge()
+        };
+        if esc_pending {
+            woke = true;
+        }
+    }
     // Drag disarm gate for this turn, disarm-only and purely tabular.
     // When the cheap candidate no longer matches the armed identity
     // (END drained, cancellation, scope loss, multi-mover, or no live

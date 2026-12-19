@@ -1990,6 +1990,7 @@ fn stage_open_gesture_via_start(
     dir: &std::path::Path,
     store: &crate::storage::LedgerStore,
     fulls: &[Rect],
+    esc_seq: u64,
 ) -> (u64, super::observe::TestObservedProcess) {
     let key = crate::native_guards::WindowKey {
         hwnd: 101,
@@ -2055,7 +2056,7 @@ fn stage_open_gesture_via_start(
         let queue_arc = super::observe::hook_queue();
         let mut queue = queue_arc.lock().expect("hook queue");
         queue.clear();
-        queue.push(super::observe::HookEvent::MoveSizeStart(101, 7));
+        queue.push(super::observe::HookEvent::MoveSizeStart(101, esc_seq));
     }
     let log = crate::owner_log::OwnerLog::disabled();
     super::run_loop_wait::drain_hook_edges(state, me, &log);
@@ -2087,7 +2088,7 @@ fn drag_pending_drains_and_demand_retained_on_paused_refresh() {
     state.ensure_device("DEV1");
     let (dir, store, areas, fulls) = route_dirs("drag-wake-refresh");
     let me = route_me();
-    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls, 7);
     assert!(
         super::run_loop_wait::gesture_sampling_open(&state),
         "precondition: the gesture is open"
@@ -2125,7 +2126,7 @@ fn drag_demand_retires_on_suspend_entry_same_turn() {
     state.ensure_device("DEV1");
     let (dir, store, areas, fulls) = route_dirs("drag-suspend-retire");
     let me = route_me();
-    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls, 7);
     state.settings_live = Some(crate::settings::LiveSettings::fresh(
         crate::settings::Settings::default(),
         None,
@@ -2201,7 +2202,7 @@ fn ended_gesture_configure_disarms_drag_demand() {
     state.ensure_device("DEV1");
     let (dir, store, areas, fulls) = route_dirs("drag-wake-ended");
     let me = route_me();
-    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    let (gid, _live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls, 7);
     {
         let queue_arc = super::observe::hook_queue();
         let mut queue = queue_arc.lock().expect("hook queue");
@@ -2245,6 +2246,7 @@ fn ended_gesture_configure_disarms_drag_demand() {
 #[allow(clippy::type_complexity)]
 fn armed_open_gesture(
     name: &str,
+    esc_seq: u64,
 ) -> (
     super::TileLoop,
     crate::model::ProcessIdentity,
@@ -2258,7 +2260,7 @@ fn armed_open_gesture(
     state.ensure_device("DEV1");
     let (dir, store, areas, fulls) = route_dirs(name);
     let me = route_me();
-    let (gid, live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls);
+    let (gid, live) = stage_open_gesture_via_start(&mut state, &me, &dir, &store, &fulls, esc_seq);
     state.settings_live = Some(crate::settings::LiveSettings::fresh(
         crate::settings::Settings::default(),
         None,
@@ -2297,7 +2299,8 @@ fn armed_open_gesture_arms_no_wait_deadline() {
     // location, Raw Input and END edges pinned below instead. An
     // ordinary run-end deadline still forwards through the same
     // mapping and bounds the wait.
-    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("no-gesture-deadline");
+    let (mut state, me, dir, store, areas, _gid, _live) =
+        armed_open_gesture("no-gesture-deadline", 7);
     assert!(
         super::run_loop_wait::gesture_sampling_open(&state),
         "precondition: the proved START gesture is open"
@@ -2345,7 +2348,7 @@ fn location_edge_alone_reaches_preview_refresh() {
     // Ordinary drag: the mover's own location edge enters through the
     // dedicated location sink, promotes at the drain boundary, and wakes
     // the turn.
-    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-location");
+    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-location", 7);
     let wake =
         std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("location wake created"));
     let sink = super::observe::LocationEventSink::new(std::sync::Arc::clone(&wake), false);
@@ -2378,7 +2381,7 @@ fn raw_input_drag_wake_alone_reaches_preview_refresh() {
     // Outline drag: no location edge. Demand is
     // armed through the refresh's own setter for the proved identity;
     // the side thread then claims on motion, and only that claim wakes.
-    let (mut state, me, dir, store, areas, gid, _live) = armed_open_gesture("promo-raw-input");
+    let (mut state, me, dir, store, areas, gid, _live) = armed_open_gesture("promo-raw-input", 7);
     state.cursor_wake.set_drag(gid, std::time::Instant::now());
     assert!(
         state.cursor_wake.test_claim_drag_notify(),
@@ -2404,7 +2407,7 @@ fn raw_input_drag_wake_alone_reaches_preview_refresh() {
 fn end_edge_alone_reaches_gesture_finish() {
     // Release: the drained END wakes the settle (the closed gesture no
     // longer holds sampling open either).
-    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-end");
+    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-end", 7);
     {
         let queue_arc = super::observe::hook_queue();
         let mut queue = queue_arc.lock().expect("hook queue");
@@ -2432,6 +2435,257 @@ fn end_edge_alone_reaches_gesture_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Offline product bridge: fake handle (no thread, no hooks) over
+/// fresh channels, so `input_bridge: Some` route tests drive the
+/// real branch checks with zero native effects.
+fn install_test_input_bridge(state: &mut super::TileLoop) {
+    let handle = crate::input_pump::InputHandle::test_fake_handle(
+        None,
+        crate::snapkey::KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        },
+    );
+    let channels = handle.channels().clone();
+    state.input_bridge = Some(super::InputBridge {
+        channels: std::sync::Arc::clone(&channels),
+        sender: crate::input_pump::InboxSender::new(std::sync::Arc::clone(&channels.inbox)),
+        handle,
+        last_snapshot: None,
+        retry_gen: None,
+        published_gen: crate::input_handoff::fence_base_generation(),
+        applied_gen: 0,
+        last_faults: 0,
+        last_deduped: 0,
+        pending_ack: None,
+        last_ack_logged: 0,
+    });
+}
+
+#[test]
+fn esc_edge_alone_latches_cancel_and_retires_drag_demand() {
+    // Esc cancel wake, both routes: a physical Esc queues no batch,
+    // so a quiet turn (`woke = false`) must promote on the pending
+    // Esc edge alone (managed gesture open) and reach the real
+    // latch, preview hide, and drag-demand retirement through the
+    // paused refresh. Legacy reads the thread-local edge/sequence;
+    // product (`input_bridge: Some`) reads the process-global edge
+    // (Acquire) and hook clock. START snapshots the real pre-Esc
+    // sequence for the route, so the callback bump after START
+    // always orders newer. Serial guard: the callback bumps the
+    // process-global Esc clock/edge shared with sibling Esc tests
+    // (existing `fence_test_serial` seam). Clock assertions are
+    // inequality only: non-fence tests also bump the shared clock.
+    use std::sync::atomic::Ordering;
+    let _guard = crate::input_handoff::fence_test_serial();
+    for bridge in [false, true] {
+        let route = if bridge { "bridge" } else { "legacy" };
+        crate::input_handoff::global_esc_edge().store(false, Ordering::SeqCst);
+        // Fresh hook state first so the legacy START sequence is the
+        // real thread-local snapshot the Esc drive then advances.
+        crate::snapkey::sys::test_ensure_state(crate::snapkey::KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        });
+        let start_seq = if bridge {
+            crate::snapkey::sys::shared_esc_seq()
+        } else {
+            crate::snapkey::sys::esc_seq()
+        };
+        let (mut state, me, dir, store, areas, gid, _live) =
+            armed_open_gesture(&format!("promo-esc-cancel-{route}"), start_seq);
+        if bridge {
+            install_test_input_bridge(&mut state);
+        }
+        // Bind the preview (and arm drag demand) through a real
+        // location refresh first, so the Esc turn hides a bound
+        // preview.
+        {
+            use crate::ffi::WinEventSink as _;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW,
+            };
+            let wake = std::sync::Arc::new(
+                crate::ffi::create_auto_reset_event().expect("location wake created"),
+            );
+            let sink = super::observe::LocationEventSink::new(std::sync::Arc::clone(&wake), false);
+            sink.on_win_event(crate::ffi::WinEvent {
+                event: EVENT_OBJECT_LOCATIONCHANGE,
+                hwnd: 101,
+                id_object: OBJID_WINDOW,
+                thread: 11,
+                time: 12,
+            });
+            assert!(
+                crate::ffi::event_signaled(&wake),
+                "location edge signals the owner"
+            );
+            assert_eq!(sink.promote_inbox(), 1);
+            let drain = super::run_loop_wait::drain_hook_edges(
+                &mut state,
+                &me,
+                &crate::owner_log::OwnerLog::disabled(),
+            );
+            assert!(drain.woke, "the promoted location edge wakes the drain");
+            let flow = drive_turn(&mut state, &me, &dir, &store, &areas, drain.woke);
+            assert_preview_refreshed(&state, flow, "location edge");
+        }
+        assert_eq!(
+            state.cursor_wake.armed_drag_gid(),
+            gid,
+            "precondition: drag demand armed by the refresh"
+        );
+        assert!(
+            state.preview_bound.contains_key(&101),
+            "precondition: preview bound by the refresh"
+        );
+        if bridge {
+            assert!(
+                !crate::input_handoff::global_esc_edge().load(Ordering::Acquire),
+                "precondition: global Esc edge still clear after the refresh turn"
+            );
+        }
+        inject_pending_suspend(Some(false));
+        inject_pending_elevated(Some(false));
+        inject_pending_observe(Vec::new(), Vec::new(), false);
+        // Physical Esc down edge (flags 0: no injected input, no
+        // hooks installed, no live effects): sets the thread-local
+        // Esc flag/sequence plus the process-global clock and edge,
+        // exactly as the production callback does.
+        let clock_before = crate::input_handoff::global_esc_clock().load();
+        crate::snapkey::sys::test_drive_llproc(crate::snapkey::VK_ESCAPE, 1, 0, 0);
+        if bridge {
+            assert!(
+                crate::input_handoff::global_esc_edge().load(Ordering::Acquire),
+                "precondition: global Esc edge latched for the owner"
+            );
+            assert_ne!(
+                crate::input_handoff::global_esc_clock().load(),
+                clock_before,
+                "the Esc callback advances the hook clock"
+            );
+            assert_ne!(
+                crate::input_handoff::global_esc_clock().load(),
+                start_seq,
+                "the post-START hook clock orders newer than START"
+            );
+        } else {
+            assert!(
+                crate::snapkey::sys::peek_esc_edge(),
+                "precondition: thread-local Esc edge latched for the owner"
+            );
+            assert_ne!(
+                crate::snapkey::sys::esc_seq(),
+                start_seq,
+                "the post-START thread-local sequence orders newer than START"
+            );
+        }
+        let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+        assert!(
+            matches!(flow, TickFlow::Paused),
+            "{route}: the Esc edge alone must wake the open-gesture turn"
+        );
+        assert!(
+            state.esc_latched.contains(&101),
+            "{route}: the Esc edge latches the open gesture"
+        );
+        assert!(
+            !state.preview_bound.contains_key(&101),
+            "{route}: the latch hides the bound preview"
+        );
+        assert!(
+            !state.gesture_preview_start.contains_key(&101),
+            "{route}: the latch tears down the preview binding"
+        );
+        assert_eq!(
+            state.cursor_wake.armed_drag_gid(),
+            0,
+            "{route}: the Esc turn retires drag demand"
+        );
+        if bridge {
+            assert!(
+                !crate::input_handoff::global_esc_edge().load(Ordering::Acquire),
+                "bridge: the drain consumes the global Esc edge"
+            );
+        } else {
+            assert!(
+                !crate::snapkey::sys::peek_esc_edge(),
+                "legacy: the drain consumes the thread-local Esc edge"
+            );
+        }
+        crate::snapkey::sys::test_clear_state();
+        clear_pending_seams();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn esc_edge_without_gesture_stays_idle() {
+    // Bare Esc, both routes: no managed gesture is open, so a
+    // pending Esc edge never promotes a quiet turn and stays
+    // unconsumed behind the START sequence fence. Serial guard and
+    // inequality-only clock assertions as above.
+    use std::sync::atomic::Ordering;
+    let _guard = crate::input_handoff::fence_test_serial();
+    for bridge in [false, true] {
+        let route = if bridge { "bridge" } else { "legacy" };
+        crate::input_handoff::global_esc_edge().store(false, Ordering::SeqCst);
+        let mut state = test_state();
+        state.ensure_device("DEV1");
+        if bridge {
+            install_test_input_bridge(&mut state);
+        }
+        let (dir, store, areas, _) = route_dirs(&format!("esc-bare-idle-{route}"));
+        let me = route_me();
+        crate::snapkey::sys::test_ensure_state(crate::snapkey::KeyboardConfig {
+            takeover: true,
+            allow_win_l: false,
+        });
+        let clock_before = crate::input_handoff::global_esc_clock().load();
+        crate::snapkey::sys::test_drive_llproc(crate::snapkey::VK_ESCAPE, 1, 0, 0);
+        if bridge {
+            assert!(
+                crate::input_handoff::global_esc_edge().load(Ordering::Acquire),
+                "precondition: global Esc edge latched for the owner"
+            );
+            assert_ne!(
+                crate::input_handoff::global_esc_clock().load(),
+                clock_before,
+                "the Esc callback advances the hook clock"
+            );
+        } else {
+            assert!(
+                crate::snapkey::sys::peek_esc_edge(),
+                "precondition: thread-local Esc edge latched for the owner"
+            );
+        }
+        let flow = drive_turn(&mut state, &me, &dir, &store, &areas, false);
+        assert!(
+            matches!(flow, TickFlow::Idle),
+            "{route}: bare Esc with no gesture stays idle"
+        );
+        assert!(
+            state.esc_latched.is_empty(),
+            "{route}: nothing latches without a gesture"
+        );
+        if bridge {
+            assert!(
+                crate::input_handoff::global_esc_edge().load(Ordering::Acquire),
+                "bridge: the bare global edge stays unconsumed"
+            );
+        } else {
+            assert!(
+                crate::snapkey::sys::peek_esc_edge(),
+                "legacy: the bare thread-local edge stays unconsumed"
+            );
+        }
+        crate::input_handoff::global_esc_edge().store(false, Ordering::SeqCst);
+        crate::snapkey::sys::test_clear_state();
+        clear_pending_seams();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn pager_sync_only_staged_turn_does_not_promote_sampling() {
     // Feedback shape: a previous refresh's reply advanced the presentation
@@ -2439,7 +2693,7 @@ fn pager_sync_only_staged_turn_does_not_promote_sampling() {
     // That collect returns WAIT_TIMEOUT with no edge; it must not promote
     // the held-gesture sample (the refresh would advance the revision
     // again and re-stage).
-    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-pager-sync");
+    let (mut state, me, dir, store, areas, _gid, _live) = armed_open_gesture("promo-pager-sync", 7);
     state.pager_native_dirty = false;
     state.pager_gate_dirty = false;
     state.pager_present_dirty = false;

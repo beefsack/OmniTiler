@@ -1319,19 +1319,13 @@ fn stop_unhook_failure_retries_bounded_then_reports_unclean() {
 /// (or blocks/panics as scripted), so stop-seam behavior is
 /// exercised with zero native effects.
 fn test_handle(thread: Option<std::thread::JoinHandle<StopReport>>) -> InputHandle {
-    let (fail_tx, fail_rx) = sync_channel(16);
-    let mut handle = InputHandle {
-        channels: Arc::new(InputChannels::new()),
-        signals: Arc::new(PumpSignals::new(fail_tx)),
-        failures: fail_rx,
-        lifecycle: PumpLifecycle::new(),
+    let mut handle = InputHandle::test_fake_handle(
         thread,
-        stop_report: None,
-        keyboard_config: KeyboardConfig {
+        KeyboardConfig {
             takeover: true,
             allow_win_l: false,
         },
-    };
+    );
     handle.lifecycle.start().expect("fresh handle starts");
     handle.request_stop().expect("stop requested");
     handle

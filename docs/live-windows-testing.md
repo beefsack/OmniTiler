@@ -530,8 +530,8 @@ passed on a physical Windows host with guarded injected mouse input,
 fixture-only management, FFC and cursor warp off. The release trace owner
 was built from `b8cd4fe3` (SHA-256 prefix `aa418b040ac2e3d0`), with only the
 armed gesture deadline omitted locally. Raw Input demand and the
-expiry-driven sampling predicate were unchanged. The product timer is
-still in place.
+expiry-driven sampling predicate were unchanged. The product timer was
+still enabled when this gate was run.
 
 | Drag | Distinct native previews / joined paint ACKs before release | Pointer / native frame displacement between held aims, px | Committed END / native swap / preview clear | Owner wake rows/s, first / second hold |
 | --- | --- | --- | --- | ---: |
@@ -572,6 +572,13 @@ posts to renderer generations.
 All trials stopped cleanly and restored the captured settings, Mouse
 Snap, show-contents and taskbar state. User-operated drag feel remains
 part of the separate physical 0.1 battery.
+
+The product timer was removed in `95468311`. An ordinary guarded drag
+on that release build (SHA-256 prefix `4f47a83ba1214562`) matched the
+trial: both pre-release zones were visible and had joined paint ACKs,
+END committed and swapped the tiles, and the preview cleared. The two
+holds recorded 0.5 and 2 owner wake rows/s. Cleanup restored the
+captured settings.
 
 ### Fixture settlement stalls (2026-12-18)
 

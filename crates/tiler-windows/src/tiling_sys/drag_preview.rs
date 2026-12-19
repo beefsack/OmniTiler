@@ -265,9 +265,6 @@ pub(super) fn refresh_drag_preview_with_cursor(
         state.cursor_wake.set_drag(0, std::time::Instant::now());
         return;
     }
-    // Raw Input already coalesces on the latest pointer; every
-    // reaching sample re-resolves so fresh size-hint changes update the
-    // preview even while the pointer is static.
     state
         .preview_bound
         .entry(hwnd)
