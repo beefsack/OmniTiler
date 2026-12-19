@@ -312,12 +312,12 @@ fn capture_pause_ttl_expires_and_renew_extends_without_resurrecting() {
     // wakes at the original deadline, sees the extended one, and
     // does not release.
     assert_eq!(
-        capture_pause_begin(&proxy, pid, 21, 250).expect("short begin"),
+        capture_pause_begin(&proxy, pid, 21, 800).expect("short begin"),
         "direct"
     );
     assert!(listener.next("short begin pauses"));
     assert!(capture_pause_renew(&proxy, 21, 10_000).is_ok());
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(Duration::from_millis(1000));
     listener.assert_none("renewed lease must survive its first deadline");
     assert!(capture.is_paused());
     assert!(capture_pause_end(&proxy, 21).is_ok());

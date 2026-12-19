@@ -3,9 +3,10 @@
 //! The eight logical operations mirror the Linux `com.omnitiler.Planner1`
 //! methods and are carried on Windows/macOS as one UTF-8 JSON object per
 //! LF-terminated line ([`MAX_CONTROL_LINE_BYTES`] payload bytes at most,
-//! excluding LF). See `docs/porting/settings-control-plane.md`. There are no
-//! native clients or D-Bus bindings here: transport adapters own peer
-//! identity, connection handling, and routing replies/errors/events.
+//! excluding LF). See `docs/porting/settings-control-plane.md`. On Linux
+//! the `dbus_client` module provides the session-bus D-Bus client for
+//! the same operations; elsewhere transport adapters own peer identity,
+//! connection handling, and routing replies/errors/events.
 //!
 //! Wire parsing is one strict, internally tagged `serde` enum per frame
 //! kind, with `deny_unknown_fields`; there is no `serde_json::Value`

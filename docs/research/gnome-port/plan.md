@@ -69,8 +69,8 @@ Evidence labels used below:
 | --- | --- |
 | `crates/tiler-core/` | `NativeSelectorScope::PrimaryOnly` (all rules a-i + tests), `HostCapabilities.non_overlay_pager`, `FactName::ProcessId` unavailable / `pid-absent` vs `null`, `tiler-core::shortcuts` catalog. |
 | `crates/tiler-protocol/` | v4 codecs and fixtures for `nativeSelectorScope: "primary-only"`, `nonOverlayPager`, `unavailableFacts: ["processId"]`, `window.processId` (`null`/`"pid-absent"`/opaque). |
-| `crates/tiler-broker/` | `Host::Gnome` (`org.gnome.Shell`), `--host auto|kde|gnome` (`XDG_CURRENT_DESKTOP` detection), inert `GestureLane` for GNOME, cached `NameOwnerChanged` same-UID auth, `DescribeWorld.inlineCommands` + `inlineResults`, same-UID `SetLogLevel` & `GetSanitizedWorldSummary`, `broker_world_eval` stdin/stdout test binary. |
-| `crates/tiler-settings/` | `HostPlatform::Gnome` labels/defaults/conflict rules, `SettingsHostBackend` / `ShortcutHostBackend` / `CapturePauseClient` traits, `Platform::LinuxGnome` diagnostics filtering (`[omnitiler]` token). |
+| `crates/tiler-broker/` | `Host::Gnome` (`org.gnome.Shell`), `--host auto|kde|gnome` (`XDG_CURRENT_DESKTOP` detection), inert `GestureLane` for GNOME, cached `NameOwnerChanged` same-UID auth, `DescribeWorld.inlineCommands` + `inlineResults`, same-UID `SetLogLevel` & `GetSanitizedWorldSummary`, `broker_world_eval` stdin/stdout test binary. Host-neutral `not-compositor-owner` refusal (`2d4ba3ad`), `--host=<val>` form (`d7c78c77`), `CapturePauseChanged` lease signal with 10 s TTL cap and disconnect release (`021d54e9`), host-separated GNOME native preimage records (`31f209f5`), `GetHealthSnapshot` Shell-version reporting and `RestoreShortcutPreimage` route (`3db3a040`). |
+| `crates/tiler-settings/` | `HostPlatform::Gnome` labels/defaults/conflict rules, `SettingsHostBackend` / `ShortcutHostBackend` / `CapturePauseClient` traits, `Platform::LinuxGnome` diagnostics filtering (`[omnitiler]` token); Linux session-bus `DaemonControlClient` D-Bus client (`3db3a040`). |
 | `crates/omnitiler/` | `planner-service` delegates to `tiler-broker`; `diagnostics` detects GNOME and reads `org.gnome.Shell@wayland.service` filtered to `[omnitiler]`. |
 | `crates/tiler-live-fixture/` | Wayland `app_id = "OmniTilerTestWindow"`, sentinel titles, borderless fullscreen support (`--scope-class OmniTilerTestWindow`). |
 | `scripts/check-anti-cheat.mjs` | Registers `gnome/src` as production TS/JS root; bans Linux input-injection tokens and `disable_unredirect_for_display` / `disable_unredirect`. |
@@ -80,10 +80,6 @@ Evidence labels used below:
 
 | Gap | Needed By | Notes |
 | --- | --- | --- |
-| Broker `"not-kwin-owner"` wire reason & `--host=<val>` CLI form (`engine.md` Wave 3 revisit) | M1 | `crates/tiler-broker/src/planner_service/{admission,interface}.rs` still emit `"not-kwin-owner"` under `--host gnome`; `host/mod.rs` rejects `--host=<val>`. |
-| Per-window R12 native preimage generalization vs shortcut conflict preimage | M2 | `crates/tiler-broker/src/native_preimage_store.rs` is strictly KWin-typed (`maximize_mode: 0..3`, `desktops`, `stacking`, `deny_unknown_fields`) in `$XDG_RUNTIME_DIR`. GNOME needs distinct handling for per-window state recovery vs persistent `$XDG_CONFIG_HOME/omnitiler/gnome-shortcut-preimage.json` (see Decision GN2). |
-| `CapturePauseChanged(bool)` broker D-Bus signal + 10 s TTL + disconnect release | M2 / Track 2A | Required by `omnitiler-settings-architecture.md` so key recording temporarily removes OmniTiler keybindings without Wayland inhibit modals; not yet in `tiler-broker`. |
-| Broker / handshake Shell-version reporting for Settings System Health | M4 / Track 2A | Settings health check requires verifying GNOME 48+ floor via broker Shell version; not yet exposed on `com.omnitiler.Planner1` or `GetSanitizedWorldSummary`. |
 | Lock-screen resume contract + broker owner-loss reset | M0 / M4 | `world-contract.md` still requires fresh reset on every handshake; resume identity (`gen`, workspace roster, correlation retirement) or intent-store alternative must be settled before M1 (see Decision GN5). |
 | GNOME `SettingsHostBackend` + `ShortcutHostBackend` (`linux_gnome.rs`) | M4 / Track 2A | Must resolve `--schemadir` via `GetExtensionInfo(uuid).path`, `$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, and dev override (see Decision GN3). |
 | `docs/live-gnome-testing.md`, `just dev-gnome`, `gnome/` scaffold, CI `gnome` job | M1 / M4 | `just/linux.just` `dev-gnome` is currently a fail-closed stub; `.github/workflows/ci.yml` has no GNOME job; `devenv.nix` lacks `gjs` (and nested GNOME dev tooling if used locally). |
@@ -299,8 +295,8 @@ Key architectural invariants (enforced by `omnitiler-review`):
   `nativeGesture`/`cursorWindow` are not sent on `Host::Gnome` and expose real
   `scale`, `connector`, `primary`, `gestureIngress`, `pointerActivity`,
   `warpSpent`).
-- Host-neutralize `"not-kwin-owner"` and add `--host=<val>` support in
-  `crates/tiler-broker/` (updating affected tests/docs).
+- Landed: host-neutral `not-compositor-owner` refusal (`2d4ba3ad`) and
+  `--host=<val>` support (`d7c78c77`) in `crates/tiler-broker/`.
 - Add `CapturePauseChanged(bool)` (10 s TTL + disconnect release),
   `RestoreShortcutPreimage` RPC (backed by shared `ShortcutPreimageLedger` in
   `crates/tiler-settings/`, `GN2`), and connected compositor version reporting

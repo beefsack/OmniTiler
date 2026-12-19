@@ -63,7 +63,7 @@
 - Rejected: keeping `crates/omnitiler/` KDE-coupled, writing a second broker for GNOME, probing bus names (races compositor registration), or requiring `--host` (breaks existing KDE launch units).
 - Assumes / revisit if: KDE and GNOME use the user session D-Bus. Revisit transport if a future desktop requires a non-D-Bus transport; revisit `--host=<val>` and the `"not-kwin-owner"` wire reason in Wave 3 GNOME.
   Wave 3 resolution (User 2026-12-19): accept `--host=<val>` alongside `--host <val>` and use `not-compositor-owner` for refusal when the caller does not own the selected compositor name. The former wire token is not accepted.
-- Status: active, User 2026-12-02; host selection approved 2026-12-04 (D5.1).
+- Status: active, User 2026-12-02; host selection approved 2026-12-04 (D5.1); amended User 2026-12-19.
 
 ### KWin-to-Rust migration routes
 - Decision: Post-0.1 Push code down in stages: extend out-of-process Planner first (route A), beginning with bounded admission (born-maximized preparation, then D06 output selection), then move decisions before lifecycles; move Settings KCM catalog/conflict logic to Rust (route F), reconciled with KDE catalog migration; measure interaction before native replacement; route C native KWin plugin only for measured latency need. Effect-linked Rust (route B) was initially optional acceleration; the 2026-10-31 native-effect reopening and R21 are scoped to that effect work and do not supersede these route A/F/C steps.
