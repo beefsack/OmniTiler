@@ -14,15 +14,22 @@ use crate::directional::WindowSubject;
 use crate::directional::{OutputId, WindowId};
 use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, CommandRejectKind, FocusRequestCause, NativeObservation,
-    NativeOccupancy, NativeWorkspaceFact, SendSource, TransferKind, WindowFact, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    BatchDisposition, CommandDisposition, CommandRejectKind, FocusRequestCause, HeldWindowRow,
+    NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, SendSource,
+    TransferKind, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
     accepted, accepted_with_settlements, fact, report_full, screen,
 };
 
 fn gn4_engine(scope: NativeSelectorScope) -> WorldEngine {
+    // AllOutputs coerces to Shared workspace mode in settings apply, so
+    // the explicit shared token keeps the helper honest; PrimaryOnly
+    // keeps its per-output-local mode.
+    let mode = match scope {
+        NativeSelectorScope::AllOutputs => "shared",
+        NativeSelectorScope::PerOutput | NativeSelectorScope::PrimaryOnly => "per-output-local",
+    };
     WorldEngine::new_test_bound_with_initial_settings(
         "gen-1",
         "adapter-1",
@@ -35,10 +42,7 @@ fn gn4_engine(scope: NativeSelectorScope) -> WorldEngine {
             maximize: true,
             ..HostCapabilities::default()
         },
-        vec![(
-            "mode".to_owned(),
-            RawSettingValue::String("per-output-local".to_owned()),
-        )],
+        vec![("mode".to_owned(), RawSettingValue::String(mode.to_owned()))],
     )
     .expect("generation")
 }
@@ -157,6 +161,32 @@ fn view(reply: &WorldReplyV4, output: &str) -> Option<String> {
         .iter()
         .find(|row| row.output.0 == output)
         .and_then(|row| row.logical_view.clone())
+}
+
+fn window_workspace(reply: &WorldReplyV4, window: &str) -> Option<String> {
+    reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .map(|row| row.workspace.clone())
+}
+
+fn member_home(engine: &WorldEngine, window: &str) -> Option<(String, String)> {
+    engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId(window.to_owned()))
+        .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone()))
+}
+
+fn staged_home(engine: &WorldEngine, window: &str) -> Option<(String, String)> {
+    engine
+        .world
+        .staged
+        .homing
+        .get(&WindowId(window.to_owned()))
+        .map(|key| (key.output.0.clone(), key.workspace.0.clone()))
 }
 
 #[test]
@@ -857,30 +887,32 @@ fn gn4_pending_explicit_focus_retires_on_vanish() {
     let boot_reply = accepted(&mut engine, &base);
     let ring = ring_ids(&boot_reply, "out-a");
     assert_eq!(ring.len(), 2);
-    // Arm a real pending explicit focus on win-b (homed on the
-    // native-2 row; the cursor sits on win-a so a request is owed),
-    // exactly as the run's winner drain would seat it.
-    engine.tx(|tx| {
-        tx.note_focus_decision(
-            &WindowId("win-b".to_owned()),
-            FocusRequestCause::ExplicitCommand,
-            Some(2),
-            2,
-        );
-    });
+    // Arm a real pending explicit focus through a production Focus
+    // command on win-b (homed on the native-2 row): the run's winner
+    // drain seats the pending row from the command effect, and the
+    // cursor sits on win-a so a request is owed in the reply.
+    let focus = command_at(
+        &base,
+        2,
+        WorldCommand::Focus {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &focus);
+    assert_eq!(refusal(&settlements, 2), None);
     // The armed pending focus publishes against ring[1] pre-vanish.
-    let mut armed = report_at(&base, 2);
-    armed.native = vec![obs("out-a", &["native-1", "native-2"], "native-1")];
-    let reply = accepted(&mut engine, &armed);
+    let request = reply
+        .focus_request
+        .as_ref()
+        .expect("armed explicit pending focus publishes pre-vanish");
     assert_eq!(
-        reply
-            .focus_request
-            .as_ref()
-            .map(|focus| focus.workspace.as_str()),
-        Some(ring[1].as_str()),
-        "armed explicit pending focus publishes pre-vanish: {:?}",
+        request.workspace.as_str(),
+        ring[1].as_str(),
+        "pending focus scopes to win-b's home row: {:?}",
         reply.focus_request
     );
+    assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
+    assert_eq!(request.target, WindowId("win-b".to_owned()));
 
     // Complete vanish of native-2 (win-b rehoused on native-1): the
     // pending focus scoped to the pruned pair retires with cursor
@@ -1093,6 +1125,1143 @@ fn gn4_shared_subset_readback_keeps_union_ring_then_aligned_prunes() {
     let reply = accepted(&mut engine, &gone);
     assert_eq!(ring_ids(&reply, "out-a"), vec![ring_a[0].clone()]);
     assert_eq!(ring_ids(&reply, "out-b"), vec![ring_a[0].clone()]);
+}
+
+#[test]
+fn gn4_shared_subset_readback_keeps_armed_view_and_selection() {
+    let mut engine = gn4_shared_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-1", "native-2"], "native-1"),
+        obs("out-b", &["native-1", "native-2"], "native-1"),
+    ];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring_a.len(), 2, "aligned bootstrap adopts both natives");
+    assert_eq!(ring_ids(&boot_reply, "out-b"), ring_a);
+
+    // Arm a shared View flight to the non-current row targeted at
+    // out-b, the output whose later subset readback omits native-2.
+    let report = command_at(
+        &base,
+        2,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(ring_a[1].clone()),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 2), None);
+    assert!(
+        has_transfer(&reply, &ring_a[1], &TransferKind::View),
+        "armed shared view flight publishes pre-subset: {:?}",
+        reply.transfers
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.target_output.0 == "out-b"
+                && retained.target.target_workspace == ring_a[1]
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "view flight retained on out-b pre-subset"
+    );
+    assert!(
+        !engine.world.settlement.retained_selection.is_empty(),
+        "selection binding retained pre-subset"
+    );
+
+    // Non-reversing subset: out-a still carries native-2, out-b omits
+    // it. The settled union binding keeps every row, and the prune
+    // fences mean the armed flight, its selection, and pending focus
+    // work survive: nothing was actually pruned.
+    let mut subset = report_at(&base, 3);
+    subset.native = vec![
+        obs("out-a", &["native-1", "native-2"], "native-1"),
+        obs("out-b", &["native-1"], "native-1"),
+    ];
+    let reply = accepted(&mut engine, &subset);
+    assert_eq!(ring_ids(&reply, "out-a"), ring_a);
+    assert_eq!(
+        ring_ids(&reply, "out-b"),
+        ring_a,
+        "subset readback keeps the union row on out-b"
+    );
+    assert!(
+        has_transfer(&reply, &ring_a[1], &TransferKind::View),
+        "subset readback never retires the armed view flight: {:?}",
+        reply.transfers
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.target_output.0 == "out-b"
+                && retained.target.target_workspace == ring_a[1]
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "view flight still retained on out-b after subset"
+    );
+    assert!(
+        !engine.world.settlement.retained_selection.is_empty(),
+        "selection binding survives the subset readback"
+    );
+
+    // Aligned genuine vanish: both orders drop native-2, the row
+    // actually prunes, and retirement owns the flight now.
+    let mut gone = report_at(&base, 4);
+    gone.native = vec![
+        obs("out-a", &["native-1"], "native-1"),
+        obs("out-b", &["native-1"], "native-1"),
+    ];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(ring_ids(&reply, "out-a"), vec![ring_a[0].clone()]);
+    assert_eq!(ring_ids(&reply, "out-b"), vec![ring_a[0].clone()]);
+    assert!(
+        !has_transfer(&reply, &ring_a[1], &TransferKind::View),
+        "genuine aligned vanish still retires the flight"
+    );
+    assert!(
+        !engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.target_workspace == ring_a[1]
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "genuine vanish drops the retained flight at source"
+    );
+}
+
+/// Shared aligned vanish where only the fenced output's sticky
+/// member holds the second row, with a View flight armed to the
+/// other output. The canonical tail copies the sorted-first
+/// output's ring everywhere after retirement, so the fence must
+/// hold the logical id on every output or the copy either
+/// resurrects a pruned row whose flight retired, or erases the
+/// fenced row under its member.
+fn gn4_shared_member_fence_scenario(fenced_output: &str, other_output: &str) {
+    let fenced_x = if fenced_output == "out-a" { 60 } else { 1980 };
+    let mut engine = gn4_shared_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", fenced_output, "native-2", fenced_x),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-1", "native-2"], "native-1"),
+        obs("out-b", &["native-1", "native-2"], "native-1"),
+    ];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 2, "aligned bootstrap adopts both natives");
+    assert_eq!(ring_ids(&boot_reply, "out-b"), ring);
+    assert_eq!(
+        member_home(&engine, "win-c"),
+        Some((fenced_output.to_owned(), ring[1].clone())),
+        "win-c homed on native-2's row at bootstrap"
+    );
+
+    // Arm a shared View flight to the non-current row on the other
+    // output (the output whose pair the aligned vanish would prune).
+    let report = command_at(
+        &base,
+        2,
+        WorldCommand::SelectWorkspace {
+            output: OutputId(other_output.to_owned()),
+            workspace: crate::directional::WorkspaceId(ring[1].clone()),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 2), None);
+    assert!(
+        has_transfer(&reply, &ring[1], &TransferKind::View),
+        "armed shared view flight publishes pre-vanish (fenced={fenced_output}): {:?}",
+        reply.transfers
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.target_output.0 == other_output
+                && retained.target.target_workspace == ring[1]
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "view flight retained on {other_output} pre-vanish"
+    );
+    assert!(
+        !engine.world.settlement.retained_selection.is_empty(),
+        "selection binding retained pre-vanish"
+    );
+
+    // Aligned vanish of native-2 on both outputs; win-c remains as a
+    // sticky fact on native-2 at the fenced output only.
+    let mut gone = report_at(&base, 3);
+    gone.native = vec![
+        obs("out-a", &["native-1"], "native-1"),
+        obs("out-b", &["native-1"], "native-1"),
+    ];
+    let mut sticky = host_fact("win-c", fenced_output, "native-2", fenced_x);
+    sticky.sticky = Some(true);
+    gone.windows = vec![
+        host_fact("win-a", "out-a", "native-1", 8),
+        host_fact("win-b", "out-b", "native-1", 1928),
+        sticky,
+    ];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        ring,
+        "fenced logical held on out-a (fenced={fenced_output})"
+    );
+    assert_eq!(
+        ring_ids(&reply, "out-b"),
+        ring,
+        "fenced logical held on out-b (fenced={fenced_output})"
+    );
+    assert!(
+        has_transfer(&reply, &ring[1], &TransferKind::View),
+        "fenced vanish never retires the armed flight (fenced={fenced_output}): {:?}",
+        reply.transfers
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.target_output.0 == other_output
+                && retained.target.target_workspace == ring[1]
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "view flight still retained on {other_output} after fenced vanish"
+    );
+    assert!(
+        !engine.world.settlement.retained_selection.is_empty(),
+        "selection binding survives the fenced vanish"
+    );
+    assert_eq!(
+        member_home(&engine, "win-c"),
+        Some((fenced_output.to_owned(), ring[1].clone())),
+        "fenced member home preserved"
+    );
+    assert_eq!(
+        staged_home(&engine, "win-c"),
+        Some((fenced_output.to_owned(), ring[1].clone())),
+        "fenced member staged membership preserved"
+    );
+    assert_eq!(
+        window_workspace(&reply, "win-c").as_deref(),
+        Some(ring[1].as_str()),
+        "fenced member publishes in its held workspace"
+    );
+
+    // Fence clears: win-c rehoused on native-1 with a plain fact, so
+    // the row actually prunes everywhere and retirement owns it.
+    let mut cleared = report_at(&base, 4);
+    cleared.native = vec![
+        obs("out-a", &["native-1"], "native-1"),
+        obs("out-b", &["native-1"], "native-1"),
+    ];
+    cleared.windows = vec![
+        host_fact("win-a", "out-a", "native-1", 8),
+        host_fact("win-b", "out-b", "native-1", 1928),
+        host_fact("win-c", fenced_output, "native-1", fenced_x),
+    ];
+    let reply = accepted(&mut engine, &cleared);
+    assert_eq!(ring_ids(&reply, "out-a"), vec![ring[0].clone()]);
+    assert_eq!(ring_ids(&reply, "out-b"), vec![ring[0].clone()]);
+    assert!(
+        !has_transfer(&reply, &ring[1], &TransferKind::View),
+        "cleared fence lets genuine vanish retire the flight"
+    );
+    assert!(
+        !engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.target_workspace == ring[1]
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "cleared fence drops the retained flight at source"
+    );
+    assert_eq!(
+        member_home(&engine, "win-c"),
+        Some((fenced_output.to_owned(), ring[0].clone())),
+        "member home follows the surviving binding after fence clears"
+    );
+    assert_eq!(
+        window_workspace(&reply, "win-c").as_deref(),
+        Some(ring[0].as_str()),
+        "member publishes in the surviving workspace after fence clears"
+    );
+}
+
+#[test]
+fn gn4_shared_first_output_member_fence_keeps_armed_view_on_sibling() {
+    gn4_shared_member_fence_scenario("out-a", "out-b");
+}
+
+#[test]
+fn gn4_shared_sibling_member_fence_keeps_armed_view_on_first() {
+    gn4_shared_member_fence_scenario("out-b", "out-a");
+}
+
+#[test]
+fn gn4_held_window_fenced_vanish_keeps_armed_view() {
+    let mut engine = gn4_engine(NativeSelectorScope::AllOutputs);
+    let base = occupied_boot();
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 2);
+    let report = select_at(&base, 2, &ring[1]);
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 2), None);
+    assert!(
+        has_transfer(&reply, &ring[1], &TransferKind::View),
+        "armed view flight publishes pre-vanish: {:?}",
+        reply.transfers
+    );
+
+    // Vanish native-2 on complete evidence, but win-b (homed on its
+    // row) arrives as a narrowly held row: live presence with no
+    // usable fact fences the row, so the armed flight survives.
+    let mut held = report_at(&base, 3);
+    held.native = vec![obs("out-a", &["native-1"], "native-1")];
+    held.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    held.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-b".to_owned()),
+        ordinal: 1,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    let reply = accepted(&mut engine, &held);
+    assert!(
+        engine
+            .world
+            .staged
+            .held_windows
+            .iter()
+            .any(|row| row.window.0 == "win-b"),
+        "held win-b row staged for the vanish report"
+    );
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        ring,
+        "held home fences the vanished row"
+    );
+    assert!(
+        has_transfer(&reply, &ring[1], &TransferKind::View),
+        "held-fenced vanish never retires the armed flight: {:?}",
+        reply.transfers
+    );
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "held member keeps its home"
+    );
+
+    // Coherent vanish with the held row released (win-b rehoused on
+    // native-1): the row actually prunes and retirement owns it.
+    let mut gone = report_at(&base, 4);
+    gone.native = vec![obs("out-a", &["native-1"], "native-1")];
+    gone.windows = vec![
+        host_fact("win-a", "out-a", "native-1", 8),
+        host_fact("win-b", "out-a", "native-1", 60),
+    ];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(ring_ids(&reply, "out-a"), vec![ring[0].clone()]);
+    assert!(
+        !has_transfer(&reply, &ring[1], &TransferKind::View),
+        "released held fence lets genuine vanish retire the flight"
+    );
+}
+
+/// Boot with win-a homed on the second row (native-2 of [native-1,
+/// native-2]); each member-fence variant then vanishes native-2.
+fn gn4_member_home_boot() -> (WorldEngine, WorldReportV4, Vec<String>) {
+    let mut engine = gn4_engine(NativeSelectorScope::AllOutputs);
+    let base = boot();
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 2, "both natives adopted at bootstrap");
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "win-a homed on native-2's row at bootstrap"
+    );
+    (engine, base, ring)
+}
+
+#[test]
+fn gn4_sticky_member_home_fences_vanished_native() {
+    let (mut engine, base, ring) = gn4_member_home_boot();
+    // win-a stays on the vanishing native-2 as a sticky fact: sticky
+    // membership keeps its retained home, so the row fences instead
+    // of pruning out from under the lifetime.
+    let mut gone = report_at(&base, 2);
+    gone.native = vec![obs("out-a", &["native-1"], "native-1")];
+    let mut sticky = host_fact("win-a", "out-a", "native-2", 8);
+    sticky.sticky = Some(true);
+    gone.windows = vec![sticky];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        ring,
+        "sticky member's home row survives the vanish"
+    );
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "sticky member home preserved"
+    );
+    assert_eq!(
+        staged_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "sticky member staged membership preserved"
+    );
+    assert_eq!(
+        window_workspace(&reply, "win-a").as_deref(),
+        Some(ring[1].as_str()),
+        "sticky window publishes in its fenced home workspace"
+    );
+}
+
+#[test]
+fn gn4_unknown_native_member_home_fences_vanished_native() {
+    let (mut engine, base, ring) = gn4_member_home_boot();
+    // Unknown native membership (`Null`): core cannot guess the new
+    // workspace, so the retained home fences fail-closed.
+    let mut gone = report_at(&base, 2);
+    gone.native = vec![obs("out-a", &["native-1"], "native-1")];
+    let mut unknown = host_fact("win-a", "out-a", "native-2", 8);
+    unknown.native_workspace = NativeWorkspaceFact::Null;
+    gone.windows = vec![unknown];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        ring,
+        "unknown-native member's home row survives the vanish"
+    );
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "unknown-native member home preserved"
+    );
+    assert_eq!(
+        staged_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "unknown-native member staged membership preserved"
+    );
+    assert_eq!(
+        window_workspace(&reply, "win-a").as_deref(),
+        Some(ring[1].as_str()),
+        "unknown-native window publishes in its fenced home workspace"
+    );
+}
+
+#[test]
+fn gn4_unknown_output_member_home_fences_vanished_native() {
+    let (mut engine, base, ring) = gn4_member_home_boot();
+    // Unknown output: only one coordinate is known, so the retained
+    // home fences fail-closed exactly like unknown native membership.
+    let mut gone = report_at(&base, 2);
+    gone.native = vec![obs("out-a", &["native-1"], "native-1")];
+    let mut unknown = host_fact("win-a", "out-a", "native-1", 8);
+    unknown.output = None;
+    gone.windows = vec![unknown];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        ring,
+        "unknown-output member's home row survives the vanish"
+    );
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "unknown-output member home preserved"
+    );
+    assert_eq!(
+        staged_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "unknown-output member staged membership preserved"
+    );
+}
+
+#[test]
+fn gn4_known_rehomed_member_allows_home_prune() {
+    let (mut engine, base, ring) = gn4_member_home_boot();
+    // Known surviving rehome: a non-sticky fact on native-1 resolves
+    // to the surviving native-1 binding, so the old home loses its
+    // fence and prunes while the window stages onto the survivor.
+    let mut gone = report_at(&base, 2);
+    gone.native = vec![obs("out-a", &["native-1"], "native-1")];
+    gone.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        vec![ring[0].clone()],
+        "known rehome lets the vanished home row prune"
+    );
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[0].clone())),
+        "rehomed member home follows the surviving binding"
+    );
+    assert_eq!(
+        staged_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[0].clone())),
+        "rehomed member staged membership follows the survivor"
+    );
+    assert_eq!(
+        window_workspace(&reply, "win-a").as_deref(),
+        Some(ring[0].as_str()),
+        "rehomed window publishes in the surviving workspace"
+    );
+}
+
+#[test]
+fn gn4_primary_only_history_baseline_primes_after_bootstrap_and_prune() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let base = boot();
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 2, "both natives adopted at bootstrap");
+    // The canonical tail primes the observed baseline for the adopted
+    // current (`native-1`): no previous yet, baseline names the boot view.
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-a").as_deref(),
+        Some(ring[0].as_str()),
+        "bootstrap observation primes the baseline"
+    );
+
+    // An observed native switch to `native-2` records it as previous.
+    let mut switched = report_at(&base, 2);
+    switched.native = vec![obs("out-a", &["native-1", "native-2"], "native-2")];
+    accepted(&mut engine, &switched);
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a").as_deref(),
+        Some(ring[0].as_str()),
+        "first observed switch records the boot view as previous"
+    );
+
+    // The recorded previous drives a real `SelectPrevious` command: the
+    // settlement accepts, the published view moves to the boot row, and a
+    // view flight targets it.
+    let previous_cmd = command_at(
+        &switched,
+        3,
+        WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &previous_cmd);
+    assert_eq!(
+        refusal(&settlements, 3),
+        None,
+        "SelectPrevious after bootstrap switch accepted"
+    );
+    assert_eq!(view(&reply, "out-a").as_deref(), Some(ring[0].as_str()));
+    assert!(
+        has_transfer(&reply, &ring[0], &TransferKind::View),
+        "SelectPrevious flies the view to the recorded previous row"
+    );
+
+    // The host echo of that flight records the other row as previous.
+    let mut back = report_at(&base, 4);
+    back.native = vec![obs("out-a", &["native-1", "native-2"], "native-1")];
+    accepted(&mut engine, &back);
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a").as_deref(),
+        Some(ring[1].as_str())
+    );
+
+    // Toggle back onto `native-2` by command and let the echo record the
+    // boot row as previous again, so the viewed row is `native-2` when it
+    // vanishes below.
+    let previous_cmd = command_at(
+        &back,
+        5,
+        WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &previous_cmd);
+    assert_eq!(refusal(&settlements, 5), None);
+    assert_eq!(view(&reply, "out-a").as_deref(), Some(ring[1].as_str()));
+    assert!(has_transfer(&reply, &ring[1], &TransferKind::View));
+
+    let mut switched_back = report_at(&base, 6);
+    switched_back.native = vec![obs("out-a", &["native-1", "native-2"], "native-2")];
+    accepted(&mut engine, &switched_back);
+
+    // Vanish native-2 while it is viewed: the prune drops the row, the
+    // host readback (`native-1` current) falls the published view back
+    // to the survivor, and history naming the vanished row clears.
+    let mut gone = report_at(&base, 7);
+    gone.native = vec![obs("out-a", &["native-1"], "native-1")];
+    gone.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    let gone_reply = accepted(&mut engine, &gone);
+    assert_eq!(ring_ids(&gone_reply, "out-a"), vec![ring[0].clone()]);
+    assert_eq!(
+        view(&gone_reply, "out-a").as_deref(),
+        Some(ring[0].as_str()),
+        "published view falls back to the survivor when the viewed row vanishes"
+    );
+    assert!(
+        engine.world.workspace.history.previous("out-a").is_none(),
+        "previous naming the vanished row clears on prune"
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-a").as_deref(),
+        Some(ring[0].as_str()),
+        "baseline tracks the surviving current"
+    );
+
+    // `SelectPrevious` after the prune is a production no-op, not a
+    // refusal and never a flight to the vanished row: the fallback view
+    // already sits on the only surviving previous candidate.
+    let previous_cmd = command_at(
+        &gone,
+        8,
+        WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-a".to_owned())),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &previous_cmd);
+    assert_eq!(
+        refusal(&settlements, 8),
+        None,
+        "SelectPrevious after prune fallback accepted as no-op"
+    );
+    assert_eq!(view(&reply, "out-a").as_deref(), Some(ring[0].as_str()));
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|t| t.target_workspace == ring[0]),
+        "no flight targets the vanished row after prune fallback"
+    );
+    assert_eq!(ring_ids(&reply, "out-a"), vec![ring[0].clone()]);
+}
+
+#[test]
+fn gn4_shared_view_fallback_mirrors_across_outputs() {
+    let mut engine = gn4_shared_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-1", "native-2"], "native-1"),
+        obs("out-b", &["native-1", "native-2"], "native-1"),
+    ];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring_a.len(), 2);
+    assert_eq!(ring_ids(&boot_reply, "out-b"), ring_a);
+    assert_eq!(
+        view(&boot_reply, "out-a").as_deref(),
+        Some(ring_a[0].as_str())
+    );
+    assert_eq!(
+        view(&boot_reply, "out-b").as_deref(),
+        Some(ring_a[0].as_str())
+    );
+
+    // Commandless external native switches: the tail's shared
+    // observation records the departing view, so SelectPrevious has a
+    // shared history to resolve after the switch back.
+    let mut switched = report_at(&base, 2);
+    switched.native = vec![
+        obs("out-a", &["native-1", "native-2"], "native-2"),
+        obs("out-b", &["native-1", "native-2"], "native-2"),
+    ];
+    accepted(&mut engine, &switched);
+    let mut back = report_at(&base, 3);
+    back.native = vec![
+        obs("out-a", &["native-1", "native-2"], "native-1"),
+        obs("out-b", &["native-1", "native-2"], "native-1"),
+    ];
+    accepted(&mut engine, &back);
+    assert_eq!(
+        engine.world.workspace.history.shared_previous().as_deref(),
+        Some(ring_a[1].as_str()),
+        "shared observation records the external switch"
+    );
+    assert!(
+        matches!(
+            engine.preview_selection(&WorldCommand::SelectPrevious {
+                output: Some(OutputId("out-a".to_owned())),
+            }),
+            SelectionResolution::Existing { ref workspace, .. } if workspace == &ring_a[1]
+        ),
+        "SelectPrevious resolves the recorded shared history"
+    );
+
+    // Arm a non-current shared view, then vanish its native on aligned
+    // complete evidence on both outputs. The fallback survivor mirrors
+    // to every live output in the same report.
+    let report = select_at(&base, 4, &ring_a[1]);
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 4), None);
+    assert!(has_transfer(&reply, &ring_a[1], &TransferKind::View));
+
+    let mut gone = report_at(&base, 5);
+    gone.native = vec![
+        obs("out-a", &["native-1"], "native-1"),
+        obs("out-b", &["native-1"], "native-1"),
+    ];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(ring_ids(&reply, "out-a"), vec![ring_a[0].clone()]);
+    assert_eq!(ring_ids(&reply, "out-b"), vec![ring_a[0].clone()]);
+    assert_eq!(
+        view(&reply, "out-a").as_deref(),
+        Some(ring_a[0].as_str()),
+        "out-a falls back to the survivor"
+    );
+    assert_eq!(
+        view(&reply, "out-b").as_deref(),
+        Some(ring_a[0].as_str()),
+        "out-b mirrors the same fallback in the same report"
+    );
+    assert!(
+        !engine
+            .world
+            .layout
+            .domain_keys()
+            .iter()
+            .any(|key| key.workspace.0 == ring_a[1]),
+        "tail cleanup drops the vanished row's layout domain"
+    );
+}
+
+#[test]
+fn gn4_primary_only_incomplete_readback_unbacked_trailing_refuses() {
+    // Incomplete initial readback (no complete native order): the
+    // non-shared bootstrap still mints its fallback singleton so the
+    // reply publishes a row and a view, but that row carries no native
+    // backing. GN4 trailing `Reuse` must not treat it as an observed
+    // spare: preview and dispatch refuse `selection-unknown` without
+    // minting, flying, or desiring native creation.
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut incomplete = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        vec![],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    incomplete.primary_output = Some(OutputId("out-a".to_owned()));
+    let boot_reply = accepted(&mut engine, &incomplete);
+    let fallback = ring_ids(&boot_reply, "out-a");
+    assert_eq!(
+        fallback.len(),
+        1,
+        "incomplete bootstrap mints the unbacked fallback singleton"
+    );
+    assert!(
+        engine.world.settlement.native_map.is_empty(),
+        "fallback row has no native backing before the first complete readback"
+    );
+    assert_eq!(
+        view(&boot_reply, "out-a").as_deref(),
+        Some(fallback[0].as_str())
+    );
+    assert!(boot_reply.native_creations.is_empty());
+
+    let preview = engine.preview_selection(&WorldCommand::SelectTrailing {
+        output: Some(OutputId("out-a".to_owned())),
+    });
+    assert!(
+        matches!(preview, SelectionResolution::Unknown { .. }),
+        "preview treats the unbacked fallback as unknown, got {preview:?}"
+    );
+
+    let report = command_at(
+        &incomplete,
+        2,
+        WorldCommand::SelectTrailing {
+            output: Some(OutputId("out-a".to_owned())),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(
+        refusal(&settlements, 2),
+        Some(CommandRejectKind::SelectionUnknown),
+        "unbacked fallback trailing select refuses selection-unknown"
+    );
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        fallback,
+        "refusal mints no row and retains no command"
+    );
+    assert!(reply.transfers.is_empty(), "no flight retained");
+    assert!(reply.native_creations.is_empty());
+
+    // The first complete readback adopts two backed natives; the backed
+    // empty trailing spare then reuses for both select and send exactly
+    // as before the guard.
+    let mut complete = report_at(&incomplete, 3);
+    complete.inventory_complete = true;
+    complete.native = vec![obs("out-a", &["native-1", "native-2"], "native-1")];
+    complete.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    complete.focused_global = "win-a".to_owned();
+    complete.foreground_known = true;
+    let adopted = accepted(&mut engine, &complete);
+    let ring = ring_ids(&adopted, "out-a");
+    assert_eq!(ring.len(), 2, "complete readback adopts both natives");
+    assert!(
+        engine
+            .world
+            .settlement
+            .native_map
+            .range(
+                ("out-a".to_owned(), String::new())..=("out-a".to_owned(), "native-2".to_owned())
+            )
+            .count()
+            >= 1,
+        "adopted trailing spare is native-backed on out-a"
+    );
+
+    let report = command_at(
+        &complete,
+        4,
+        WorldCommand::SelectTrailing {
+            output: Some(OutputId("out-a".to_owned())),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(
+        refusal(&settlements, 4),
+        None,
+        "backed trailing select accepted"
+    );
+    assert_eq!(view(&reply, "out-a").as_deref(), Some(ring[1].as_str()));
+    assert_eq!(ring_ids(&reply, "out-a"), ring, "backed reuse mints no row");
+
+    let send = WorldCommand::SendNumbered {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+        source: SendSource::Explicit(OutputId("out-a".to_owned())),
+        index: 0,
+        follow: false,
+    };
+    let report = command_at(&complete, 5, send);
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(
+        refusal(&settlements, 5),
+        None,
+        "backed trailing send accepted"
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .any(|t| t.target_workspace == ring[1] && matches!(t.kind, TransferKind::Window(_))),
+        "backed send targets the adopted spare"
+    );
+    assert_eq!(ring_ids(&reply, "out-a"), ring);
+}
+
+/// First complete non-empty readback after an unbacked-singleton boot:
+/// both natives adopt, the singleton is backed or removed, and no
+/// transfer survives (a select flight launched pre-readback retires
+/// here; refused commands retained none). No native creation desire.
+fn assert_singleton_adopted(
+    engine: &mut WorldEngine,
+    base: &WorldReportV4,
+    singleton: &str,
+    seq: u64,
+) {
+    let mut complete = report_at(base, seq);
+    complete.native = vec![obs("out-a", &["native-1", "native-2"], "native-1")];
+    complete.windows = vec![
+        host_fact("win-a", "out-a", "native-1", 8),
+        host_fact("win-b", "out-a", "native-1", 60),
+    ];
+    let adopted = accepted(engine, &complete);
+    let ring = ring_ids(&adopted, "out-a");
+    assert_eq!(ring.len(), 2, "first complete readback adopts both natives");
+    assert!(
+        !ring.iter().any(|id| id == singleton)
+            || engine
+                .world
+                .settlement
+                .native_map
+                .values()
+                .any(|id| id == singleton),
+        "bootstrap singleton backed or removed by adoption"
+    );
+    assert!(
+        adopted.transfers.is_empty(),
+        "no flight survives adoption: {:?}",
+        adopted.transfers
+    );
+    assert!(adopted.native_creations.is_empty());
+    assert_eq!(view(&adopted, "out-a").as_deref(), Some(ring[0].as_str()));
+    assert_eq!(
+        window_workspace(&adopted, "win-a").as_deref(),
+        Some(ring[0].as_str()),
+        "homed window lands on the adopted current row"
+    );
+}
+
+#[test]
+fn gn4_primary_only_unbacked_singleton_non_trailing_commands_and_adoption() {
+    // Finding 4: before the first complete non-empty readback the
+    // PrimaryOnly bootstrap singleton (unbacked, current view) can be
+    // addressed by every non-trailing positional/explicit selection
+    // and send variant plus `Focus`. Each runs on a fresh engine so a
+    // retained flight cannot contaminate the next variant's outcome,
+    // and each engine then proves the first complete readback adopts
+    // real natives with the singleton backed or removed.
+    //
+    // Pre-binding windows carry no engine carrier (their native facts
+    // are unmapped), so send/focus variants refuse window-unknown at
+    // source resolution and never reach the singleton; selections
+    // resolve to the singleton itself: explicit/numbered/relative
+    // retain a view flight to it (accepted, no native creation), and
+    // previous is a no-history no-op retaining nothing. Adoption
+    // retires the select flights (asserted in the helper).
+    let boot_singleton = || {
+        let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+        let mut base = report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![
+                host_fact("win-a", "out-a", "native-1", 8),
+                host_fact("win-b", "out-a", "native-1", 60),
+            ],
+            vec![],
+            "win-a",
+            None,
+            None,
+        );
+        base.primary_output = Some(OutputId("out-a".to_owned()));
+        let boot_reply = accepted(&mut engine, &base);
+        let ring = ring_ids(&boot_reply, "out-a");
+        assert_eq!(ring.len(), 1, "empty initial readback mints one singleton");
+        assert!(
+            engine.world.settlement.native_map.is_empty(),
+            "singleton is unbacked before the first complete readback"
+        );
+        assert!(boot_reply.native_creations.is_empty());
+        assert!(boot_reply.transfers.is_empty());
+        (engine, base, ring[0].clone())
+    };
+    let out = || Some(OutputId("out-a".to_owned()));
+    let win_a = || WindowSubject::Window(WindowId("win-a".to_owned()));
+
+    // Selection variants addressing the singleton by identity,
+    // position, and wrap-around, plus previous-toggle without history.
+    let select_labels = [
+        "SelectWorkspace(singleton)",
+        "SelectNumbered(1)",
+        "SelectRelative(+1)",
+        "SelectRelative(-1)",
+        "SelectPrevious",
+    ];
+    for (kind, label) in select_labels.iter().enumerate() {
+        let (mut engine, base, singleton) = boot_singleton();
+        let command = match kind {
+            0 => WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(singleton.clone()),
+            },
+            1 => WorldCommand::SelectNumbered {
+                output: out(),
+                index: 1,
+            },
+            2 => WorldCommand::SelectRelative {
+                output: out(),
+                delta: 1,
+            },
+            3 => WorldCommand::SelectRelative {
+                output: out(),
+                delta: -1,
+            },
+            _ => WorldCommand::SelectPrevious { output: out() },
+        };
+        let report = command_at(&base, 2, command);
+        let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+        assert_eq!(
+            refusal(&settlements, 2),
+            None,
+            "{label} accepted against the singleton"
+        );
+        if kind == select_labels.len() - 1 {
+            assert!(
+                reply.transfers.is_empty(),
+                "{label} without history retains no flight"
+            );
+        } else {
+            assert!(
+                reply.transfers.iter().any(
+                    |t| t.target_workspace == singleton && matches!(t.kind, TransferKind::View)
+                ),
+                "{label} retains only a view flight to the singleton: {:?}",
+                reply.transfers
+            );
+        }
+        assert!(
+            reply.native_creations.is_empty(),
+            "{label} launches no native creation"
+        );
+        assert!(
+            reply.workspaces.iter().all(|row| row.existence),
+            "{label} publishes no removal desire"
+        );
+        assert_eq!(ring_ids(&reply, "out-a"), vec![singleton.clone()]);
+        assert_eq!(view(&reply, "out-a").as_deref(), Some(singleton.as_str()));
+        assert_singleton_adopted(&mut engine, &base, &singleton, 3);
+    }
+
+    // Send/focus variants naming a singleton-homed window or the
+    // singleton itself: all refuse at window resolution pre-binding,
+    // retaining no flight and desiring no creation.
+    let send_labels = [
+        "Send(singleton)",
+        "SendNumbered(1)",
+        "SendRelative(+1)",
+        "SendRelative(-1,follow)",
+        "SendDirectional(Right)",
+        "Focus(win-b)",
+    ];
+    for (kind, label) in send_labels.iter().enumerate() {
+        let (mut engine, base, singleton) = boot_singleton();
+        let command = match kind {
+            0 => WorldCommand::Send {
+                window: win_a(),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(singleton.clone()),
+                follow: false,
+            },
+            1 => WorldCommand::SendNumbered {
+                window: win_a(),
+                source: SendSource::Explicit(OutputId("out-a".to_owned())),
+                index: 1,
+                follow: false,
+            },
+            2 => WorldCommand::SendRelative {
+                window: win_a(),
+                source: SendSource::Explicit(OutputId("out-a".to_owned())),
+                delta: 1,
+                follow: false,
+            },
+            3 => WorldCommand::SendRelative {
+                window: win_a(),
+                source: SendSource::Explicit(OutputId("out-a".to_owned())),
+                delta: -1,
+                follow: true,
+            },
+            4 => WorldCommand::SendDirectional {
+                window: win_a(),
+                direction: crate::directional::Direction::Right,
+                follow: false,
+            },
+            _ => WorldCommand::Focus {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            },
+        };
+        let expected = if kind == send_labels.len() - 1 {
+            CommandRejectKind::FocusUnknown
+        } else {
+            CommandRejectKind::SendWindowUnknown
+        };
+        let report = command_at(&base, 2, command);
+        let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+        assert_eq!(
+            refusal(&settlements, 2),
+            Some(expected),
+            "{label} refuses before addressing the singleton"
+        );
+        assert!(
+            reply.transfers.is_empty(),
+            "{label} retains no flight: {:?}",
+            reply.transfers
+        );
+        assert!(
+            reply.native_creations.is_empty(),
+            "{label} launches no native creation"
+        );
+        assert_eq!(ring_ids(&reply, "out-a"), vec![singleton.clone()]);
+        assert_eq!(view(&reply, "out-a").as_deref(), Some(singleton.as_str()));
+        assert_singleton_adopted(&mut engine, &base, &singleton, 3);
+    }
+}
+
+#[test]
+fn gn4_tail_discards_history_for_disconnected_output() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![
+            host_fact("win-a", "out-a", "native-a1", 8),
+            host_fact("win-b", "out-b", "native-b1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-a1", "native-a2"], "native-a1"),
+        obs("out-b", &["native-b1", "native-b2"], "native-b1"),
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    let boot_reply = accepted(&mut engine, &base);
+    assert_eq!(ring_ids(&boot_reply, "out-a").len(), 2);
+    assert_eq!(ring_ids(&boot_reply, "out-b").len(), 1);
+    assert!(
+        engine.world.workspace.history.baseline("out-a").is_some(),
+        "out-a history primed at bootstrap"
+    );
+
+    // out-a disconnects: the tail discards its history and stale domains.
+    // (Ring displacement itself is pre-convergence behaviour, outside
+    // this tail's scope; only the history discard is asserted here.)
+    let mut gone_output = report_at(&base, 2);
+    gone_output.screens = vec![screen("out-b", 1920)];
+    gone_output.windows = vec![host_fact("win-b", "out-b", "native-b1", 1928)];
+    gone_output.native = vec![obs("out-b", &["native-b1"], "native-b1")];
+    accepted(&mut engine, &gone_output);
+    assert!(
+        engine.world.workspace.history.baseline("out-a").is_none(),
+        "disconnected output history discarded"
+    );
+    assert!(
+        !engine
+            .world
+            .workspace
+            .history
+            .history_outputs()
+            .iter()
+            .any(|output| output == "out-a"),
+        "out-a no longer carries any history entry"
+    );
 }
 
 #[test]

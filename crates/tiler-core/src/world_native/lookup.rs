@@ -810,16 +810,18 @@ impl WorldTransaction<'_> {
         })
     }
 
-    /// GN4: whether the trailing path on `output` would mint a fresh
-    /// logical row for backing the host never observed. True only under
-    /// a native dynamic roster when the resolved trailing selection is
+    /// GN4: whether the trailing path on `output` needs backing the host
+    /// never observed. True only under a native dynamic roster when the
+    /// resolved trailing selection is
     /// [`crate::workspace_scope::TrailingSelection::Create`] (the ring's
-    /// last row is occupied or the ring is empty). A reusable observed
-    /// spare (bound or not) never qualifies, and a static primary-only
-    /// secondary never qualifies: its view-output-unknown / send-target
-    /// refusal keeps precedence at the call site. Shared with trailing
-    /// selection resolution, dispatch, and numbered sends so preview
-    /// and execution cannot disagree.
+    /// last row is occupied or the ring is empty: minting would invent a
+    /// row) or a `Reuse` whose target has no native binding on this
+    /// output (the non-shared bootstrap fallback singleton minted on an
+    /// incomplete/empty initial report is reusable-shaped but unbacked).
+    /// A static primary-only secondary never qualifies: its
+    /// view-output-unknown / send-target refusal keeps precedence at the
+    /// call site. Shared with trailing selection resolution, dispatch,
+    /// and numbered sends so preview and execution cannot disagree.
     pub(crate) fn native_dynamic_trailing_unbacked(
         &self,
         ring: &[String],
@@ -829,10 +831,12 @@ impl WorldTransaction<'_> {
         if !self.connection.native_dynamic_roster() || self.primary_only_static_output(output) {
             return false;
         }
-        matches!(
-            crate::workspace_scope::resolve_trailing(ring, occupied),
-            crate::workspace_scope::TrailingSelection::Create
-        )
+        match crate::workspace_scope::resolve_trailing(ring, occupied) {
+            crate::workspace_scope::TrailingSelection::Create => true,
+            crate::workspace_scope::TrailingSelection::Reuse(workspace) => {
+                self.native_binding_for(output, &workspace).is_none()
+            }
+        }
     }
 
     /// Shared roster divergent: active but without one identical native

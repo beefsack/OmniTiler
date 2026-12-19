@@ -26,6 +26,7 @@ use crate::world_attempts::{
 use crate::world_report::{TransferTarget, WorkspaceRef};
 
 mod float_settlement;
+mod logical_lifecycle;
 mod membership_settlement;
 mod migration_settlement;
 mod roster_retirement;

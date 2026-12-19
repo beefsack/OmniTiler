@@ -37,19 +37,15 @@ pub(crate) struct TransactionScratch {
     pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,
     pub(crate) release_unrelated_roster_frames: bool,
     pub(crate) primary_only_role_changed: bool,
-    /// GN4: `(output, logical)` pairs whose native backing vanished on
-    /// complete nonempty evidence this capture, captured before any
-    /// binding/ring prune destroys the evidence. Consumed by retained
-    /// transfer retirement in settlement; empty on every other route.
-    pub(crate) gn4_vanished: std::collections::BTreeSet<(String, String)>,
     /// GN4: `(output, logical)` pairs a non-sticky fact places a
-    /// window on, captured pre-prune alongside `gn4_vanished` so the
-    /// occupancy fence survives binding deletion. Incoherent pairs
-    /// (fact native absent from the order) hold prune and retirement.
+    /// window on, captured pre-prune so the occupancy fence
+    /// survives binding deletion. Incoherent pairs (fact native
+    /// absent from the order) hold the prune.
     pub(crate) gn4_occupied: std::collections::BTreeSet<(String, String)>,
     /// GN4: `(output, logical)` pairs the dynamic-roster prune
-    /// actually removed this capture. Pending-focus retirement keys
-    /// off this set so a focus naming a pruned row never publishes.
+    /// actually removed this capture. Transfer, selection, and
+    /// pending-focus retirement key off this set so work naming a
+    /// pruned row never publishes.
     pub(crate) gn4_pruned: std::collections::BTreeSet<(String, String)>,
 }
 

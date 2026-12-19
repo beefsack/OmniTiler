@@ -1108,7 +1108,18 @@ impl WorldTransaction<'_> {
             let occupied = self.ring_occupied(output);
             let selection = resolve_trailing(&ring, &occupied);
             match selection {
-                TrailingSelection::Reuse(target) => target,
+                TrailingSelection::Reuse(target) => {
+                    // GN4: reuse needs observed backing on this output;
+                    // the unbacked bootstrap fallback refuses like the
+                    // create shape below, before any flight mutation.
+                    if self.native_dynamic_trailing_unbacked(&ring, &occupied, &output.0) {
+                        return CommandApplied::Rejected {
+                            kind: KIND_SEND_TARGET,
+                            message: MSG_SEND_TARGET,
+                        };
+                    }
+                    target
+                }
                 TrailingSelection::Create => {
                     // A static primary-only secondary keeps one stable
                     // workspace: an occupied-triggered trailing append is

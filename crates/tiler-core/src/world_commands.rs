@@ -1855,9 +1855,11 @@ impl WorldTransaction<'_> {
                 let ring = self.selection_ring(&ctx, &resolved);
                 let occupied = self.ring_occupied(&resolved);
                 // GN4: a native dynamic roster never mints an unbacked
-                // trailing row; preview and dispatch both refuse the
-                // create shape as unknown (a static secondary keeps its
-                // view-output refusal downstream).
+                // trailing row and never reuses one (the bootstrap
+                // fallback on an incomplete initial report); preview
+                // and dispatch both refuse those shapes as unknown (a
+                // static secondary keeps its view-output refusal
+                // downstream).
                 if self.native_dynamic_trailing_unbacked(&ring, &occupied, &resolved.0) {
                     return SelectionTarget::Unknown {
                         output: Some(resolved),

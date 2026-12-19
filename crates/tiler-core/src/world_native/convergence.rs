@@ -1,5 +1,5 @@
 use crate::world_transaction::WorldTransaction;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::directional::OutputId;
 
@@ -62,46 +62,13 @@ impl WorldTransaction<'_> {
         })
     }
 
-    /// GN4: capture `(output, logical)` pairs whose native backing
-    /// vanished from a complete non-empty order, before any prune
-    /// deletes the binding evidence. Runs once at the top of native
-    /// convergence; settlement retirement consumes the set.
-    pub(crate) fn capture_gn4_vanished(&mut self) {
+    /// GN4: capture `(output, logical)` pairs a non-sticky fact
+    /// places a window on, before any prune deletes the binding
+    /// evidence. Runs once at the top of native convergence; the
+    /// dynamic-roster prune consumes the set as an occupancy fence.
+    pub(crate) fn capture_gn4_occupied(&mut self) {
         if !self.gn4_complete_nonempty() {
             return;
-        }
-        let live: BTreeSet<String> = self
-            .world
-            .staged
-            .screens
-            .iter()
-            .map(|screen| screen.output.0.clone())
-            .collect();
-        let orders: BTreeMap<String, BTreeSet<String>> = self
-            .world
-            .staged
-            .observation
-            .native
-            .iter()
-            .map(|entry| {
-                (
-                    entry.output.0.clone(),
-                    entry.native_order.iter().cloned().collect(),
-                )
-            })
-            .collect();
-        for ((output, native), logical) in &self.world.settlement.native_map {
-            if !live.contains(output) || self.primary_only_static_output(output) {
-                continue;
-            }
-            let vanished = orders
-                .get(output)
-                .is_none_or(|order| !order.contains(native));
-            if vanished {
-                self.scratch
-                    .gn4_vanished
-                    .insert((output.clone(), logical.clone()));
-            }
         }
         // Occupied pairs captured pre-prune: a non-sticky fact naming
         // a bound native fences its logical even when the binding
@@ -133,9 +100,9 @@ impl WorldTransaction<'_> {
         if !self.connection.host_owned_workspace_domains() {
             return;
         }
-        // Capture vanished backing before any prune below destroys
-        // the binding evidence retirement needs.
-        self.capture_gn4_vanished();
+        // Capture occupied pairs before any prune below destroys
+        // the binding evidence the occupancy fence needs.
+        self.capture_gn4_occupied();
         let shared = self.connection.workspace_mode_setting() == WorkspaceMode::Shared;
         let slots = self.connection.shared_roster_slots();
         if slots {
@@ -258,15 +225,13 @@ impl WorldTransaction<'_> {
     /// fallback (one unbound row left by a held conflicted capture)
     /// prunes on the first aligned complete readback.
     /// Static primary-only outputs never prune. Views naming a pruned
-    /// row fall back in `gn4_live_view_sanity` via
-    /// [`Self::preferred_view_fallback`]; no tombstone is recorded
-    /// and no native removal is authorized.
+    /// row fall back to an eligible surviving row in the canonical
+    /// post-lifecycle tail ([`Self::preferred_view_fallback`]); no
+    /// tombstone is recorded and no native removal is authorized.
     pub(crate) fn prune_dynamic_roster_unbound(&mut self) {
         if !self.gn4_complete_nonempty() {
             return;
         }
-        let shared = self.connection.workspace_mode_setting()
-            == crate::workspace_scope::WorkspaceMode::Shared;
         let live: BTreeSet<String> = self
             .world
             .staged
@@ -279,50 +244,70 @@ impl WorldTransaction<'_> {
         // staged homing still holds the previous report at this
         // phase, and the binding prune has already deleted vanished
         // bindings, so neither sees the incoherent-but-occupied case.
-        // Held homes, members with no fact this report,
-        // creation/release/displaced logicals, and refill targets
-        // fence as before.
-        let mut fenced_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut fenced_ids: BTreeSet<String> = BTreeSet::new();
-        for (output, logical) in &self.scratch.gn4_occupied {
-            fenced_pairs.insert((output.clone(), logical.clone()));
-            fenced_ids.insert(logical.clone());
-        }
+        // Held homes, retained members without a proven surviving
+        // rehome, creation/release/displaced logicals, and refill
+        // targets fence as before.
+        let mut fenced_ids: BTreeSet<String> = self
+            .scratch
+            .gn4_occupied
+            .iter()
+            .map(|(_, logical)| logical.clone())
+            .collect();
         for held in &self.world.staged.held_windows {
             if let Some(key) = self.core_homing(&held.window) {
-                fenced_pairs.insert((key.output.0.clone(), key.workspace.0.clone()));
                 fenced_ids.insert(key.workspace.0.clone());
             }
         }
         for (window, state) in &self.world.workspace.members {
-            if self.world.staged.facts.contains_key(window) {
+            // A retained member fences its old home unless its live
+            // fact proves a surviving rehome: non-sticky, both
+            // coordinates known, and the (output, native) pair still
+            // bound to a native in that output's staged order.
+            // Sticky, unknown-coordinate, absent, and unresolved
+            // facts fence fail-closed: core cannot guess the new
+            // workspace, and pruning the home would orphan the
+            // lifetime from every staged domain.
+            let rehoused = self.world.staged.facts.get(window).is_some_and(|fact| {
+                if fact.sticky == Some(true) {
+                    return false;
+                }
+                let (Some(output), Some(native)) = (&fact.output, fact.native_workspace.as_deref())
+                else {
+                    return false;
+                };
+                // Bounded scan of the live staged order (orders are
+                // capped per output): no cloned sets per prune.
+                live.contains(&output.0)
+                    && self
+                        .world
+                        .staged
+                        .observation
+                        .native
+                        .iter()
+                        .find(|entry| entry.output.0 == output.0)
+                        .is_some_and(|entry| entry.native_order.iter().any(|n| n == native))
+                    && self
+                        .world
+                        .settlement
+                        .native_map
+                        .contains_key(&(output.0.clone(), native.to_owned()))
+            });
+            if rehoused {
                 continue;
             }
-            fenced_pairs.insert((state.home.output.0.clone(), state.home.workspace.0.clone()));
             fenced_ids.insert(state.home.workspace.0.clone());
         }
         for retained in &self.world.settlement.retained_creations {
-            fenced_pairs.insert((
-                retained.target_output.0.clone(),
-                retained.logical_workspace.clone(),
-            ));
             fenced_ids.insert(retained.logical_workspace.clone());
         }
-        for (output, workspace) in &self.world.settlement.pending_source_releases {
-            fenced_pairs.insert((output.clone(), workspace.clone()));
+        for (_, workspace) in &self.world.settlement.pending_source_releases {
             fenced_ids.insert(workspace.clone());
         }
-        for (origin, entry) in &self.world.workspace.displaced {
-            for id in &entry.workspaces {
-                fenced_pairs.insert((origin.clone(), id.clone()));
-                fenced_ids.insert(id.clone());
-            }
+        for entry in self.world.workspace.displaced.values() {
+            fenced_ids.extend(entry.workspaces.iter().cloned());
         }
         for retained in &self.world.settlement.retained {
             if let Some(refill) = &retained.migration_refill {
-                // Refill ownership is the source pair: settlement
-                // expects the source view to land on this logical.
-                fenced_pairs.insert((retained.source_output.0.clone(), refill.clone()));
                 fenced_ids.insert(refill.clone());
             }
         }
@@ -335,9 +320,9 @@ impl WorldTransaction<'_> {
                 continue;
             };
             // Bound on this output (live native still observed) keeps
-            // the row; bound elsewhere keeps local identity. Rows in
-            // the captured vanished set prune below (their binding
-            // was already deleted by the vanished prune).
+            // the row; bound elsewhere keeps local identity. Unbound
+            // rows prune below (their binding was already deleted by
+            // the vanished prune).
             let mut bound_here: BTreeSet<String> = BTreeSet::new();
             for ((out, _), logical) in &self.world.settlement.native_map {
                 if out == output {
@@ -347,24 +332,28 @@ impl WorldTransaction<'_> {
             // Pass 1: decide keep/prune per row without mutating.
             // Note: the effective view deliberately does not fence
             // here. A viewed row whose backing vanished prunes this
-            // report; `gn4_live_view_sanity` later in the same run
-            // falls the view back to a survivor and retirement drops
-            // the flight. A shown *bound* row is kept regardless.
+            // report; the canonical post-lifecycle tail later in the
+            // same run falls the view back to a survivor and
+            // retirement drops the flight. A shown *bound* row is
+            // kept regardless.
             let mut keep_row: Vec<bool> = Vec::with_capacity(ring.len());
             for id in &ring {
-                let pair = (output.clone(), id.clone());
-                // Bound wins over a locally captured vanish: in
+                // Bound wins over a locally missing native: in
                 // shared mode a non-reversing subset readback (one
                 // output omitting a native the union still carries)
-                // captures the local pair vanished, but the settled
-                // union binding keeps the row in every shared ring.
+                // deletes the local binding, but the settled union
+                // binding keeps the row in every shared ring.
                 // Prune only unbound rows; a truly vanished row lost
                 // its binding on the binding prune above, so it is
                 // unbound here and still prunes.
                 let bound = self.is_native_bound(id) || bound_here.contains(id.as_str());
-                let fenced =
-                    fenced_pairs.contains(&pair) || (!shared && fenced_ids.contains(id.as_str()));
-                keep_row.push(bound || fenced);
+                // Fences are id-wide, matching the union binding:
+                // the canonical tail copies the sorted-first
+                // output's ring everywhere after retirement, so a
+                // per-pair fence would let that copy resurrect a
+                // row whose flight retired or erase a fenced row
+                // under its member on the sibling output.
+                keep_row.push(bound || fenced_ids.contains(id.as_str()));
             }
             // A live output never loses its last row: when every row
             // would prune, the first row survives (sole-ring case
@@ -372,9 +361,9 @@ impl WorldTransaction<'_> {
             if !ring.is_empty() && keep_row.iter().all(|keep| !keep) {
                 keep_row[0] = true;
             }
-            // Pass 2: apply. Pruned pairs join the captured vanished
-            // set (bound vanishes were captured pre-prune) and the
-            // actually-pruned set retirement keys pending focus off.
+            // Pass 2: apply. Pruned pairs join the actually-pruned
+            // set retirement keys transfers, selections, and
+            // pending focus off.
             let mut kept: Vec<String> = Vec::with_capacity(ring.len());
             for (id, keep) in ring.iter().zip(&keep_row) {
                 if *keep {
@@ -382,7 +371,6 @@ impl WorldTransaction<'_> {
                     continue;
                 }
                 let pair = (output.clone(), id.clone());
-                self.scratch.gn4_vanished.insert(pair.clone());
                 self.scratch.gn4_pruned.insert(pair);
                 let key = crate::session::DomainKey {
                     output: OutputId(output.clone()),

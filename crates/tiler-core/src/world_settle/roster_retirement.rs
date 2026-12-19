@@ -1,11 +1,12 @@
 //! GN4 dynamic-roster transfer retirement: a retained flight whose
-//! *target* logical lost native backing on complete non-empty
-//! evidence retires without settlement proof, together with its
-//! dependent retained selection/focus bindings. Runs before view
-//! settlement so a retired flight never republishes; incomplete
-//! evidence never retires anything (fail closed). Migration flights
-//! retire only on a vanished target; a vanished migration source
-//! never retires the flight.
+//! *target* pair the dynamic-roster prune actually removed on
+//! complete non-empty evidence retires without settlement proof,
+//! together with its dependent retained selection/focus bindings.
+//! Runs before view settlement so a retired flight never
+//! republishes; incomplete evidence and prune-fenced pairs never
+//! retire anything (fail closed). Migration flights retire only on
+//! a vanished target; a vanished migration source never retires
+//! the flight.
 
 use crate::world_transaction::WorldTransaction;
 use std::collections::BTreeSet;
@@ -13,45 +14,46 @@ use std::collections::BTreeSet;
 use crate::directional::OutputId;
 
 impl WorldTransaction<'_> {
-    /// Retire retained flights whose target `(output, logical)` is in
-    /// the pre-prune captured vanished set, plus dependent retained
+    /// Retire retained flights whose target `(output, logical)` was
+    /// actually pruned this report, plus dependent retained
     /// selections, scopes, targets, and view predecessors naming a
-    /// retired pair. Fence is the same complete-non-empty predicate
-    /// convergence used to capture and prune; the scratch set is
-    /// empty whenever that fence failed, so retirement is a no-op
-    /// on partial evidence.
+    /// retired pair. Pairs kept by the prune fences (still bound
+    /// in the shared union, held, occupied, or otherwise fenced)
+    /// never retire anything here. Fence is the same
+    /// complete-non-empty predicate convergence used to prune; the
+    /// scratch set is empty whenever that fence failed, so
+    /// retirement is a no-op on partial evidence.
     pub(crate) fn retire_dynamic_roster_transfers(&mut self) {
-        if !self.connection.native_dynamic_roster() || self.scratch.gn4_vanished.is_empty() {
+        if !self.connection.native_dynamic_roster() || self.scratch.gn4_pruned.is_empty() {
             return;
         }
         if !self.gn4_complete_nonempty() {
             return;
         }
-        let mut gone: BTreeSet<(String, String)> = std::mem::take(&mut self.scratch.gn4_vanished);
+        // Only pairs the prune actually removed after every fence
+        // retire work: a locally vanished pair kept by a surviving
+        // union binding or a hold fence stays live with its
+        // flights. Occupied pairs never reach this set (the prune
+        // fences them), so no occupancy filter is needed here.
         let pruned: BTreeSet<(String, String)> = std::mem::take(&mut self.scratch.gn4_pruned);
-        // Incoherent-but-occupied pairs hold: a fact still places a
-        // window on the vanished native, so its row and flights
-        // survive this report (prune already fenced the row).
-        let occupied: BTreeSet<(String, String)> = std::mem::take(&mut self.scratch.gn4_occupied);
-        gone.retain(|pair| !occupied.contains(pair));
         let mut retired_pairs: BTreeSet<(String, String)> = BTreeSet::new();
         self.world.settlement.retained.retain(|retained| {
             let pair = (
                 retained.target.target_output.0.clone(),
                 retained.target.target_workspace.clone(),
             );
-            if gone.contains(&pair) {
+            if pruned.contains(&pair) {
                 retired_pairs.insert(pair);
                 return false;
             }
             true
         });
-        // Pending focus scoped to a retired target pair (or to any
-        // row the prune actually removed) retires like normal
-        // validation loss: clear it and restore the logical cursor
-        // from observed focus. Explicit-cause pendings otherwise
-        // survive validation by design and would publish a focus
-        // naming the pruned workspace.
+        // Pending focus scoped to any row the prune actually removed
+        // retires like normal validation loss: clear it and restore
+        // the logical cursor from observed focus. Explicit-cause
+        // pendings otherwise survive validation by design and would
+        // publish a focus naming the pruned workspace. A fenced or
+        // still-bound row never prunes, so its pending focus holds.
         let pending_retires = self
             .world
             .focus
@@ -59,7 +61,7 @@ impl WorldTransaction<'_> {
             .as_ref()
             .is_some_and(|pending| {
                 let pair = (pending.output.0.clone(), pending.workspace.clone());
-                retired_pairs.contains(&pair) || pruned.contains(&pair)
+                pruned.contains(&pair)
             });
         if pending_retires {
             self.world.focus.pending_focus = None;
