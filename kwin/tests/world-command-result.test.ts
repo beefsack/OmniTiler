@@ -14,7 +14,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
-import { isCoreWorldReply, parseWorldReply, type WorldRosterPlan } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply, type WorldRosterPlan } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 interface FakeDesktop {

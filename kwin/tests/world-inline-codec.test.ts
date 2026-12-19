@@ -15,8 +15,8 @@ import {
     isWorldPresentationReply,
     parseDiscoveryReply,
     parseWorldReply,
-} from "../src/world-report";
-import type { WorldInlineResult, WorldReply } from "../src/world-report";
+} from "../../ts/world-client/src/index";
+import type { WorldInlineResult, WorldReply } from "../../ts/world-client/src/index";
 
 // Honest v4 disabled presentation (mirrors the strict core presentation
 // shape): hidden border/underlay, empty pager, canonical revision.

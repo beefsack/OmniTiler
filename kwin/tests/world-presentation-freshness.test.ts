@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createWorldPresentationSubscriber, formatPresentationPayload } from "../src/world-presentation";
-import { isWorldPresentationReply, parseWorldReply } from "../src/world-report";
+import { isWorldPresentationReply, parseWorldReply } from "../../ts/world-client/src/index";
 
 const GEN = "gen-1";
 

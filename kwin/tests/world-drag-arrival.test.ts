@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { applyWorldReply } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
-import type { WorldReply } from "../src/world-report";
+import type { WorldReply } from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
 
 function arrivalReply(): WorldReply {

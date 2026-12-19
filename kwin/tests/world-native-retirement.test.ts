@@ -9,17 +9,19 @@ import { captureWorldObservation, type WorldObservation } from "../src/world-obs
 import {
     buildHandshakeRequest,
     buildSettingsRequest,
+} from "../../ts/world-client/src/index";
+import {
     defaultKwinCapabilities,
     ownApplicationIdentity,
 } from "../src/world-connection";
 import { createWorldSettingsLive } from "../src/world-settings-live";
 import {
-    buildWorldReportV4InnerJson,
     isCoreWorldReply,
     parseWorldReply,
     type WorldRosterFeedback,
     type WorldRosterPlan,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
+import { buildWorldReportV4InnerJson } from "../src/world-report";
 import { createMiniBroker, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 import { createWorldApplyHost } from "../src/world-native";
 import { applyWorldRoster, createWorldRosterSpendState } from "../src/world-roster";

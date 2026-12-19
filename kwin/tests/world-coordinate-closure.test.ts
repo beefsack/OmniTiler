@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { describe, it } from "node:test";
 
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import {
     answerEffectFacts,
     appliedMatchesReply,

@@ -10,7 +10,7 @@
 // list decoding can converge.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseWorldReply, isWorldRejection, isCoreWorldReply } from "../src/world-report";
+import { parseWorldReply, isWorldRejection, isCoreWorldReply } from "../../ts/world-client/src/index";
 import { applyWorldReply } from "../src/world-apply";
 import type { WorldObservation } from "../src/world-observe";
 import { WorldAdapterState } from "../src/world-state";

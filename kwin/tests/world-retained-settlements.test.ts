@@ -6,11 +6,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { parseConnectionError } from "../src/world-connection";
+import { parseConnectionError } from "../../ts/world-client/src/index";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { parseNativeGesture } from "../src/world-gesture";
-import { isCoreWorldReply, isWorldRejection, parseWorldReply } from "../src/world-report";
-import { compareU64 } from "../src/world-seq";
+import { isCoreWorldReply, isWorldRejection, parseWorldReply } from "../../ts/world-client/src/index";
+import { compareU64 } from "../../ts/world-client/src/index";
 import { WorldBridge } from "./world-producer-harness";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 

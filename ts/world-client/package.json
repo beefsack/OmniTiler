@@ -1,0 +1,7 @@
+{
+  "name": "@omnitiler/world-client",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Host-neutral World v4 report/reply protocol client shared by the KWin and GNOME adapters",
+  "types": "./src/index.ts"
+}

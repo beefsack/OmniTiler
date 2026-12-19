@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { applyWorldReply, type ApplyEnv } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 type Obs = ApplyEnv["observation"];

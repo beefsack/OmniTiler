@@ -42,11 +42,11 @@ import { WorldAdapterState } from "../src/world-state";
 import { captureWorldObservation } from "../src/world-observe";
 import {
     buildCaptureEnvelope,
-    buildWorldReportV4InnerJson,
     isCoreWorldReply,
     parseWorldReply,
     type WorldRosterFeedback,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
+import { buildWorldReportV4InnerJson } from "../src/world-report";
 import { applyWorldRoster, createWorldRosterSpendState } from "../src/world-roster";
 import {
     deskById,

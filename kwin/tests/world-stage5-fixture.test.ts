@@ -68,8 +68,8 @@ import {
     type Stage5V4ChainResult,
 } from "./world-stage5-v4-record";
 import { createWorldPresentationSubscriber } from "../src/world-presentation";
-import { parseWorldReply } from "../src/world-report";
-import { isCanonicalU64 } from "../src/world-seq";
+import { parseWorldReply } from "../../ts/world-client/src/index";
+import { isCanonicalU64 } from "../../ts/world-client/src/index";
 
 type ChainName = "full" | "s2";
 

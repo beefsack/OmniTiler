@@ -32,9 +32,9 @@
 // reasons: never ids, owners, bus ids, paths, or payloads. No native writes
 // run here (prerequisite only).
 
-import { isCorrelationId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "./world-seq";
+import { isCorrelationId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "../../ts/world-client/src/index";
 import { normalizeNativeId } from "./native-id";
-import type { WorldStateProperty } from "./world-report";
+import type { WorldStateProperty } from "../../ts/world-client/src/index";
 
 export const NATIVE_PREIMAGE_VERSION = 1;
 export const NATIVE_PREIMAGE_READ_METHOD = "ReadNativePreimage";

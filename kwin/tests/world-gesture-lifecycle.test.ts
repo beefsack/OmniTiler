@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { parseNativeGesture, rawNativeGestureJson } from "../src/world-gesture";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 function gestureSnapshot(over: Record<string, unknown> = {}): string {

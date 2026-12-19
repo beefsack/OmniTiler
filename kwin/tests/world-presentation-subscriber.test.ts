@@ -10,7 +10,7 @@ import {
     createWorldPresentationSubscriber,
     PRESENTATION_READ_METHOD,
 } from "../src/world-presentation";
-import { isWorldPresentationReply, isWorldRejection, parseWorldReply } from "../src/world-report";
+import { isWorldPresentationReply, isWorldRejection, parseWorldReply } from "../../ts/world-client/src/index";
 
 const GEN = "gen-1";
 

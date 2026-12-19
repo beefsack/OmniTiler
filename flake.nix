@@ -23,6 +23,7 @@
           ./kwin/src
           ./kwin/contents/config/main.xml
           ./kwin/contents/ui/config.ui
+          ./ts/world-client
         ];
       };
 

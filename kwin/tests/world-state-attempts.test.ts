@@ -17,22 +17,24 @@ import { dirname, join, resolve } from "node:path";
 import { captureWorldObservation } from "../src/world-observe";
 import {
     buildCaptureEnvelope,
-    buildWorldReportV4InnerJson,
     encodeV4StateAttempt,
     type WorldStateAttempt,
     type WorldStateProperty,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
+import { buildWorldReportV4InnerJson } from "../src/world-report";
 import { WorldAdapterState } from "../src/world-state";
 import {
     buildHandshakeRequest,
     buildSettingsRequest,
-    defaultKwinCapabilities,
-    ownApplicationIdentity,
     parseHandshakeReply,
     parseSettingsReply,
+} from "../../ts/world-client/src/index";
+import {
+    defaultKwinCapabilities,
+    ownApplicationIdentity,
 } from "../src/world-connection";
 import { createWorldSettingsLive } from "../src/world-settings-live";
-import { isCanonicalU64 } from "../src/world-seq";
+import { isCanonicalU64 } from "../../ts/world-client/src/index";
 import { createMiniBroker } from "./world-wire-harness";
 
 // Proven minimal producer fakes (same shape as the v4 report producer

@@ -34,7 +34,7 @@
 // * Seed failure or a missing store blocks lanes with usable tiling; no
 //   retries. Bounded per-(win,slot) startup state; no history or counters.
 
-import { compareU64, isCanonicalU64 } from "./world-seq";
+import { compareU64, isCanonicalU64 } from "../../ts/world-client/src/index";
 import { normalizeNativeId } from "./native-id";
 import type {
     NativePreimageProperty,

@@ -7,8 +7,8 @@
 // observations and transport results.
 
 import { type ClosedEvidenceToken } from "./world-close-tracker";
-import { FocusChangesTracker, type FocusChangesCut } from "./world-focus-changes";
-import { compareU64, incrementU64, isCanonicalU64, isOpaqueId } from "./world-seq";
+import { FocusChangesTracker, type FocusChangesCut } from "../../ts/world-client/src/index";
+import { compareU64, incrementU64, isCanonicalU64, isOpaqueId } from "../../ts/world-client/src/index";
 import {
     encodeV4FocusFeedback,
     encodeV4FrameAttempt,
@@ -27,7 +27,7 @@ import {
     type WorldReply,
     type WorldStateAttempt,
     type WorldViewAttempt,
-} from "./world-report";
+} from "../../ts/world-client/src/index";
 
 // One bounded retained focus-request record: the exact latest envelope
 // tuple plus frozen dependencies and its spend bit. At most one lives

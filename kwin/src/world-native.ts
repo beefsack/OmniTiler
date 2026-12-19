@@ -14,10 +14,10 @@
 // setter boolean, never a same-stack readback). No workspace policy: core
 // converges the tiling consequences from the next full report.
 
-import type { WorldCommand } from "./world-report";
+import type { WorldCommand } from "../../ts/world-client/src/index";
 import type { ApplyEnv } from "./world-apply";
 import { readDesktopForOutput, writeDesktopForOutput } from "./workspace-native";
-import { isOpaqueId } from "./world-seq";
+import { isOpaqueId } from "../../ts/world-client/src/index";
 import { decodeList } from "./qml-list";
 import { normalizeNativeId } from "./native-id";
 import { readNativeAlias } from "./native-alias";

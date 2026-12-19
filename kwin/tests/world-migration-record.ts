@@ -25,7 +25,7 @@ import { createInterface } from "node:readline";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { startWorldAdapterEntry, WORLD_DEBOUNCE_MS } from "../src/world-entry";
-import { parseWorldReply, isCoreWorldReply } from "../src/world-report";
+import { parseWorldReply, isCoreWorldReply } from "../../ts/world-client/src/index";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());

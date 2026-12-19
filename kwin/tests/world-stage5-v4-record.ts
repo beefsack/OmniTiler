@@ -29,13 +29,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
 import { createWorldPresentationSubscriber } from "../src/world-presentation";
-import { isCanonicalU64 } from "../src/world-seq";
+import { isCanonicalU64 } from "../../ts/world-client/src/index";
 import {
     isCoreWorldReply,
     isWorldPresentationReply,
     isWorldRejection,
     parseWorldReply,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 
 export const STAGE5_V4_B_INSTANCE = "9d4e6a2c-1b3f-4d8e-9f0a-2c5e7a1b3d4f";
 export const STAGE5_V4_GESTURE_A = "gesture-1";

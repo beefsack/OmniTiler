@@ -19,8 +19,8 @@ import { createNativeRecoveryCoordinator, type NativeRecoveryHost } from "./worl
 import { createNativeStateExecutor, createNativeStateHost } from "./world-native-state";
 import { createWorldApplyHost, createWorldNativeToggles } from "./world-native";
 import { applyWorldRoster, createWorldRosterSpendState } from "./world-roster";
-import type { WorldRosterFeedback } from "./world-report";
-import type { FocusChangesCut, FrozenFocusPrefix } from "./world-focus-changes";
+import type { WorldRosterFeedback } from "../../ts/world-client/src/index";
+import type { FocusChangesCut, FrozenFocusPrefix } from "../../ts/world-client/src/index";
 import {
     createWorldPresentationSubscriber,
     PRESENTATION_EFFECT_CLEAR_METHOD,
@@ -206,12 +206,11 @@ import {
     isCanonicalU64,
     isOpaqueId,
     utf8ByteLength,
-} from "./world-seq";
+} from "../../ts/world-client/src/index";
 import {
     MAX_INLINE_COMMANDS,
     buildCaptureEnvelope,
     buildWaitRequest,
-    freezeWorldReportV4InnerJson,
     incorporatedReportRows,
     subtractIncorporatedAttempts,
     type FrozenWorldReport,
@@ -245,7 +244,8 @@ import {
     type WorldVisibilitySample,
     type WorldReplyResult,
     type WorldWaitReply,
-} from "./world-report";
+} from "../../ts/world-client/src/index";
+import { freezeWorldReportV4InnerJson } from "./world-report";
 import { captureWorldObservation, type PresentationSnapshot, type WorldObservation } from "./world-observe";
 import {
     GESTURE_ACK_METHOD,
@@ -277,13 +277,12 @@ import {
 import {
     buildHandshakeRequest,
     buildSettingsRequest,
-    defaultKwinCapabilities,
-    ownApplicationIdentity,
     parseConnectionError,
     parseHandshakeReply,
     parseSettingsReply,
     parseSetupError,
-} from "./world-connection";
+} from "../../ts/world-client/src/index";
+import { defaultKwinCapabilities, ownApplicationIdentity } from "./world-connection";
 import { normalizeScopeClassList, readBakedScopeClass, windowMatchesScopeClass } from "./scope-class";
 
 export const WORLD_DBUS_SERVICE = "com.omnitiler.Planner";
@@ -3993,7 +3992,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // Latest accepted reply for executor authority rechecks: the exact
     // current Controlled property lane plus lifetime/current reply plus
     // recovery/store gates. Set on every accepted capture before run.
-    let lastAcceptedReply: import("./world-report").WorldReply | null = null;
+    let lastAcceptedReply: WorldReply | null = null;
     const statePropertyToRecoverySlot = (property: string): string => {
         if (
             property === "maximized" || property === "fullscreen" ||
@@ -4063,7 +4062,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (gesture) {
                     return false;
                 }
-                let row: import("./world-report").WorldReply["windows"][number] | null = null;
+                let row: WorldReply["windows"][number] | null = null;
                 for (const r of reply.windows) {
                     if (r.win === win) {
                         row = r;

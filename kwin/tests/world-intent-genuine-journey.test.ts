@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { createWorldIntentStore } from "../src/world-intent-store";
 
 function repoRoot(): string {

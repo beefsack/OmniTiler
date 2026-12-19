@@ -51,7 +51,7 @@
 import { decodeList } from "./qml-list";
 import { normalizeNativeId } from "./native-id";
 import { readNativeAlias } from "./native-alias";
-import { isCanonicalU64, isOpaqueId } from "./world-seq";
+import { isCanonicalU64, isOpaqueId } from "../../ts/world-client/src/index";
 import {
     mapWorldStatePropertyToPreimage,
     type NativePreimageStore,
@@ -61,7 +61,7 @@ import type {
     FrameSetter,
     WorldReply,
     WorldStateProperty,
-} from "./world-report";
+} from "../../ts/world-client/src/index";
 
 const MAX_ROSTER_WINDOWS = 10000;
 const MAX_WINDOW_DESKTOPS = 4096;

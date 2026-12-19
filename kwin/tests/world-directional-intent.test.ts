@@ -13,7 +13,7 @@ import {
     explicitSource,
     implicitSource,
     type WorldCommand,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 import { registerWorldShortcuts, type WorldShortcutsEnv } from "../src/world-shortcuts";
 
 describe("direction-only world intents (no adapter endpoint)", () => {

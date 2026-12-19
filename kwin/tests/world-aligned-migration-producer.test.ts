@@ -32,7 +32,7 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import { parseWorldReply, type WorldReply, type WorldRosterPlan, type WorldRosterSlot } from "../src/world-report";
+import { parseWorldReply, type WorldReply, type WorldRosterPlan, type WorldRosterSlot } from "../../ts/world-client/src/index";
 import {
     inlineCommandRecords,
     inlineOutcomesAt,

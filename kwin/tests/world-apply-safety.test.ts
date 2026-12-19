@@ -19,7 +19,7 @@ import { captureWorldObservation } from "../src/world-observe";
 import { applyWorldReply } from "../src/world-apply";
 import { createWorldApplyHost } from "../src/world-native";
 import { WorldAdapterState } from "../src/world-state";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 interface Call {

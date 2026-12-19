@@ -29,7 +29,7 @@ import {
     cmdToggleOrientation,
     cmdToggleWorkspaceTiling,
     implicitSource,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());

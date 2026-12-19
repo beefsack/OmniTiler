@@ -21,7 +21,7 @@ import {
     cmdToggleWorkspaceTiling,
     implicitSource,
     type WorldCommand,
-} from "./world-report";
+} from "../../ts/world-client/src/index";
 import { workspaceShortcutCatalog } from "./workspace-native";
 
 export type WorldShortcutRegisterFn =

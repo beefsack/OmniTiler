@@ -23,7 +23,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { isWorldPresentationReply, parseWorldReply } from "../src/world-report";
+import { isWorldPresentationReply, parseWorldReply } from "../../ts/world-client/src/index";
 import {
     answerEffectFacts,
     appliedMatchesReply,

@@ -18,11 +18,11 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { applyWorldReply } from "../src/world-apply";
-import { incrementU64 } from "../src/world-seq";
+import { incrementU64 } from "../../ts/world-client/src/index";
 import { WorldAdapterState } from "../src/world-state";
-import { isCoreWorldReply, parseWorldReply, isWorldRejection, type WorldReply, type WorldRosterPlan } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply, isWorldRejection, type WorldReply, type WorldRosterPlan } from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
-import type { WorldReplyResult } from "../src/world-report";
+import type { WorldReplyResult } from "../../ts/world-client/src/index";
 import { applyWorldRoster, createWorldRosterSpendState, type WorldRosterHost } from "../src/world-roster";
 import {
     awaitDispatch,

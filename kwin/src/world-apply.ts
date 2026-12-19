@@ -21,8 +21,8 @@
 // from the fresh native facts.
 
 import type { ObservedWindow, WorldObservation } from "./world-observe";
-import { type WorldReply, type WorldReplyTransfer, type WorldReplyWindow, type WorldReplyResult, type FrameSetter, type WorldMemberRef, type WorldViewRef, type FocusCalledReason, type FocusNoCallReason, type WorldAfterShown, type WorldArrivalBracket, type WorldVisibilitySample, type WorldFocusRequest } from "./world-report";
-import { compareU64, isCanonicalU64, isOpaqueId } from "./world-seq";
+import { type WorldReply, type WorldReplyTransfer, type WorldReplyWindow, type WorldReplyResult, type FrameSetter, type WorldMemberRef, type WorldViewRef, type FocusCalledReason, type FocusNoCallReason, type WorldAfterShown, type WorldArrivalBracket, type WorldVisibilitySample, type WorldFocusRequest } from "../../ts/world-client/src/index";
+import { compareU64, isCanonicalU64, isOpaqueId } from "../../ts/world-client/src/index";
 import { WorldAdapterState, type FocusRequestRecord } from "./world-state";
 
 declare const __OMNITILER_TRACE__: string | undefined;

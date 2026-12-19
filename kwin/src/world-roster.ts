@@ -2,8 +2,8 @@ import {
     worldRosterAppendedNative, MAX_ROSTER_NATIVE, type WorldFocusRequest, type WorldRosterFeedback,
     type WorldRosterHome, type WorldRosterPlan, type WorldRosterReadback, type WorldRosterSlot,
     type WorldRosterStepFeedback,
-} from "./world-report";
-import { compareU64, isOpaqueId } from "./world-seq";
+} from "../../ts/world-client/src/index";
+import { compareU64, isOpaqueId } from "../../ts/world-client/src/index";
 
 export interface WorldRosterWitness {
     order: readonly string[];

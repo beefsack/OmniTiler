@@ -18,7 +18,7 @@ import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { parseWorldReply, isCoreWorldReply } from "../src/world-report";
+import { parseWorldReply, isCoreWorldReply } from "../../ts/world-client/src/index";
 import { createMiniBroker, parseRawEvalWithSettlements } from "./world-wire-harness";
 
 const FIXTURE_DIR = join("..", "test-fixtures", "kde-v4-active", "bytes");

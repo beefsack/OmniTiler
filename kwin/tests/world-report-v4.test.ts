@@ -13,9 +13,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { captureWorldObservation } from "../src/world-observe";
-import { FocusChangesTracker, MAX_FOCUS_CHANGES, type FocusChanges } from "../src/world-focus-changes";
-import { buildWorldReportV4InnerJson, deriveLocalFrameWitness, encodeV4String } from "../src/world-report";
-import { ABSENT_PROCESS_ID_TOKEN, mapNativePid } from "../src/world-connection";
+import { FocusChangesTracker, MAX_FOCUS_CHANGES, type FocusChanges } from "../../ts/world-client/src/index";
+import { encodeV4String } from "../../ts/world-client/src/index";
+import { buildWorldReportV4InnerJson, deriveLocalFrameWitness } from "../src/world-report";
+import { ABSENT_PROCESS_ID_TOKEN } from "../../ts/world-client/src/index";
+import { mapNativePid } from "../src/world-connection";
 
 function makeDesk(id: string) {
     return { id };

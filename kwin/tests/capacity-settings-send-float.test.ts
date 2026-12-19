@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { createWorldSettingsLive } from "../src/world-settings-live";
-import { buildSettingsRequest, parseSettingsReply } from "../src/world-connection";
+import { buildSettingsRequest, parseSettingsReply } from "../../ts/world-client/src/index";
 import { buildWorldReportV4InnerJson } from "../src/world-report";
 import { captureWorldObservation } from "../src/world-observe";
 

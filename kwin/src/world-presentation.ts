@@ -50,8 +50,8 @@ import {
     isWorldRejection,
     parseWorldReply,
     type WorldPresentationReply,
-} from "./world-report";
-import { isCanonicalU64, isOpaqueId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "./world-seq";
+} from "../../ts/world-client/src/index";
+import { isCanonicalU64, isOpaqueId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "../../ts/world-client/src/index";
 
 export const PRESENTATION_SERVICE = "com.omnitiler.Planner";
 export const PRESENTATION_OBJECT = "/com/omnitiler/Planner";

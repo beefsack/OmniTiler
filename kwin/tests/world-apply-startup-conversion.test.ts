@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { applyWorldReply } from "../src/world-apply";
 import { createWorldApplyHost } from "../src/world-native";
 import { WorldAdapterState } from "../src/world-state";
-import type { WorldReply } from "../src/world-report";
+import type { WorldReply } from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
 
 const OUT_1 = "out-1";

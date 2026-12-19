@@ -5,7 +5,7 @@ import { applyWorldRoster, createWorldRosterSpendState, type WorldRosterHost } f
 import {
     encodeV4RosterFeedback, isCoreWorldReply, parseWorldReply,
     type WorldRosterFeedback, type WorldRosterHome, type WorldRosterPlan,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 
 function setup(grow = false) {
     const target = grow ? { kind: "append" as const, step: "append-c" } : { kind: "existing" as const, native: "n-b" };

@@ -10,10 +10,10 @@ import assert from "node:assert/strict";
 import { captureWorldObservation, type WorldObservation } from "../src/world-observe";
 import {
     buildPresentationReadRequest,
-    buildWorldReportV4InnerJson,
     parseWorldReply,
-} from "../src/world-report";
-import { WORLD_CONTRACT_VERSION } from "../src/world-seq";
+    WORLD_CONTRACT_VERSION,
+} from "../../ts/world-client/src/index";
+import { buildWorldReportV4InnerJson } from "../src/world-report";
 
 interface FakeWin {
     id: string;

@@ -15,7 +15,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { applyWorldReply } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
-import { parseWorldReply, isWorldRejection, isCoreWorldReply, type WorldReply } from "../src/world-report";
+import { parseWorldReply, isWorldRejection, isCoreWorldReply, type WorldReply } from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
 // Stable core property operation identity for the retained float token
 // (the explicit frame_op the core would publish for this placement).

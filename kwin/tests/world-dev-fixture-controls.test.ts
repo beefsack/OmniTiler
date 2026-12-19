@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { parseWorldReply } from "../src/world-report";
+import { parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 interface CapturedCall {

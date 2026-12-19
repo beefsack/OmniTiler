@@ -13,7 +13,7 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import { parseWorldReply, isCoreWorldReply } from "../src/world-report";
+import { parseWorldReply, isCoreWorldReply } from "../../ts/world-client/src/index";
 
 const WS = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const WIN_A = "11111111-1111-1111-1111-111111111111";

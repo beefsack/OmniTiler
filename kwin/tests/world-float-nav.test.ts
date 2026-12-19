@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION, inlineCommandsOf } from "./world-wire-harness";
 
 // Opaque v2 intent record bytes: the exact core-minted schema1 float bytes

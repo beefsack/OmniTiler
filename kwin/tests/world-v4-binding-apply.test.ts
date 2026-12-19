@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyWorldReply } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
-import { isCoreWorldReply, parseWorldReply, type WorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply, type WorldReply } from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
 
 const DIR = join("..", "test-fixtures", "world-wire", "v4-active", "messages");

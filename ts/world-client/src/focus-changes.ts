@@ -1,4 +1,11 @@
-import type { WorldObservation } from "./world-observe";
+// Host-neutral focus/view change tracking: the tracker consumes only the
+// foreground provenance bit, the focused lifetime, and the per-output
+// native selector currents a snapshot needs, never a host observation type.
+export interface FocusSnapshotFacts {
+    readonly foregroundKnown: boolean;
+    readonly focusedGlobal: string;
+    readonly topology: ReadonlyArray<{ readonly out: string; readonly current: string }>;
+}
 
 export const MAX_FOCUS_CHANGES = 64;
 
@@ -112,7 +119,7 @@ export class FocusChangesTracker {
         return false;
     }
 
-    snapshot(observation: WorldObservation, start: number): FrozenFocusPrefix {
+    snapshot(observation: FocusSnapshotFacts, start: number): FrozenFocusPrefix {
         const foreground = observation.foregroundKnown ? observation.focusedGlobal : null;
         let gap = this.serial !== start ||
             (this.foreground !== undefined && this.foreground !== foreground);
@@ -147,7 +154,7 @@ export class FocusChangesTracker {
         };
     }
 
-    freeze(observation: WorldObservation, start: number): FocusChangesCut {
+    freeze(observation: FocusSnapshotFacts, start: number): FocusChangesCut {
         return this.cut(this.snapshot(observation, start));
     }
 

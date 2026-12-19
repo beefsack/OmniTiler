@@ -18,7 +18,7 @@ import {
     type WorldRejectKind,
     type WorldReply,
     type WorldTakeReply,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 
 function baseTake(result: string): string {
     return `{"v":4,"outcome":"ready","gen":"gen-1","globalCmd":"9",${result}}`;

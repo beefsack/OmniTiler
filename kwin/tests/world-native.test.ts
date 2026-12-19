@@ -9,7 +9,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createWorldApplyHost, createWorldNativeToggles, type WorldNativeEnv } from "../src/world-native";
-import type { WorldCommand } from "../src/world-report";
+import type { WorldCommand } from "../../ts/world-client/src/index";
 
 interface FakeWin {
     managed: boolean;

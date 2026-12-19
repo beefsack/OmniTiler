@@ -56,7 +56,7 @@ import {
     resolveEffectiveWorkspaceMode,
     type WorkspaceMode,
 } from "./workspace-native";
-import { isCarriedPoint, isCarriedRect, isOpaqueId, utf8ByteLength } from "./world-seq";
+import { isCarriedPoint, isCarriedRect, isOpaqueId, utf8ByteLength } from "../../ts/world-client/src/index";
 import { mapNativePid } from "./world-connection";
 
 // Documented core bounds (tiler-core world_report): outputs 16, total

@@ -18,7 +18,7 @@ import {
     isOpaqueId,
     utf8ByteLength,
     WORLD_U64_MAX,
-} from "../src/world-seq";
+} from "../../ts/world-client/src/index";
 import {
     buildCaptureEnvelope,
     buildDiscoveryRequest,
@@ -34,7 +34,7 @@ import {
     isWorldQueueReply,
     isWorldRejection,
     parseWorldReply,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 import { WorldAdapterState } from "../src/world-state";
 import { createWorldCloseTracker } from "../src/world-close-tracker";
 

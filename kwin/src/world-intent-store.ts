@@ -30,9 +30,9 @@
 // records.length, stored requires stored === sent rows; anything else
 // settles degraded (seed) or false (write), never synthesized success.
 
-import { isCorrelationId, isOpaqueId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "./world-seq";
+import { isCorrelationId, isOpaqueId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "../../ts/world-client/src/index";
 import { normalizeNativeId } from "./native-id";
-import type { WorldIntentDesire } from "./world-report";
+import type { WorldIntentDesire } from "../../ts/world-client/src/index";
 
 export const INTENT_STORE_VERSION = 2;
 export const INTENT_READ_METHOD = "ReadFloatIntent";

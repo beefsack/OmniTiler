@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { NATIVE_PREIMAGE_VERSION } from "../src/world-native-preimage";
 
 const WS = "ws1";

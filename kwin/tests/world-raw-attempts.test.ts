@@ -19,11 +19,11 @@ import { applyWorldReply } from "../src/world-apply";
 import {
     encodeV4FrameAttempt, encodeV4MemberAttempt, encodeV4StateAttempt, encodeV4ViewAttempt,
     isCoreWorldReply, parseWorldReply,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 import type {
     WorldFrameAttempt, WorldMemberAttempt, WorldReply, WorldReplyScope, WorldRosterPlan,
     WorldStateAttempt, WorldViewAttempt,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 

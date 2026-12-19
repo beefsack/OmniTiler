@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { isCoreWorldReply, parseDiscoveryReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseDiscoveryReply, parseWorldReply } from "../../ts/world-client/src/index";
 
 const DIR = join("..", "test-fixtures", "world-wire", "v4-active", "messages");
 const FROZEN_DIR = join("..", "test-fixtures", "world-wire", "v4", "messages");

@@ -9,20 +9,22 @@ import assert from "node:assert/strict";
 
 import { startWorldAdapterEntry, WAIT_HOST_DEADLINE_MS } from "../src/world-entry";
 import { WorldBridge } from "./world-producer-harness";
-import { isOpaqueId } from "../src/world-seq";
+import { isOpaqueId } from "../../ts/world-client/src/index";
 import {
     ABSENT_PROCESS_ID_TOKEN,
-    KWIN_UNAVAILABLE_FACTS,
-    OWN_PROCESS_ID_TOKEN,
     buildHandshakeRequest,
     buildSettingsRequest,
-    defaultKwinCapabilities,
-    mapNativePid,
-    ownApplicationIdentity,
     parseConnectionError,
     parseHandshakeReply,
     parseSettingsReply,
     parseSetupError,
+} from "../../ts/world-client/src/index";
+import {
+    KWIN_UNAVAILABLE_FACTS,
+    OWN_PROCESS_ID_TOKEN,
+    defaultKwinCapabilities,
+    mapNativePid,
+    ownApplicationIdentity,
 } from "../src/world-connection";
 
 const GEN = "gen-1";

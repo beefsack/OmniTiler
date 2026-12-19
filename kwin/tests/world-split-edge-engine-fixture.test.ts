@@ -25,7 +25,7 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import { WORLD_DEBOUNCE_MS, startWorldAdapterEntry } from "../src/world-entry";
-import type { WorldRosterPlan } from "../src/world-report";
+import type { WorldRosterPlan } from "../../ts/world-client/src/index";
 import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 
 function repoRoot(): string {

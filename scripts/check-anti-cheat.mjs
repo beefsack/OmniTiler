@@ -44,7 +44,8 @@
 //   Fixture and release-tool members, directories Cargo does not list as
 //   workspace members, and absent source directories are skipped. Metadata
 //   failure aborts the scan instead of guessing roots.
-// - C++/TS/JS: fixed protocol roots kwin/native-effect, kwin/src, gnome/src.
+// - C++/TS/JS: fixed protocol roots kwin/native-effect, kwin/src, gnome/src,
+//   and ts/world-client/src.
 // Rust test-only files (`*_tests.rs`, `#[cfg(test)]` items, modules declared
 // by `#[cfg(test)] mod name;` including `#[path]` modules) and the submodule
 // directories they own are excluded. C++/TS test files are still
@@ -81,6 +82,7 @@ const STATIC_TREES = [
   { root: "kwin/native-effect", family: "cpp" },
   { root: "kwin/src", family: "tsjs" },
   { root: "gnome/src", family: "tsjs" },
+  { root: "ts/world-client/src", family: "tsjs" },
 ];
 
 const WINDOWS_ROOT = ["crates/tiler-windows/src"];

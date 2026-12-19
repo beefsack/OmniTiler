@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 interface Call {

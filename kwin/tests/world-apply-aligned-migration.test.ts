@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { applyWorldReply } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
-import { parseWorldReply, isWorldRejection, isCoreWorldReply, type WorldReply, type WorldReplyResult, type WorldAuthorityScope, type WorldHoldReason } from "../src/world-report";
+import { parseWorldReply, isWorldRejection, isCoreWorldReply, type WorldReply, type WorldReplyResult, type WorldAuthorityScope, type WorldHoldReason } from "../../ts/world-client/src/index";
 import type { WorldObservation } from "../src/world-observe";
 
 const FIXTURE = path.resolve("..", "test-fixtures", "kde-v4-active", "migration", "MIGRATE_DRAIN.reply.json");

@@ -11,8 +11,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { startWorldAdapterEntry, type WorldEntryHandle } from "../src/world-entry";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import { isCanonicalU64 } from "../src/world-seq";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
+import { isCanonicalU64 } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 interface CapturedCall {

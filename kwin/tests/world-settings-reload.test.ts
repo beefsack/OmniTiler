@@ -14,8 +14,8 @@ import {
     createResizePressCounter,
     RESIZE_PRESS_MAX,
 } from "../src/world-shortcuts";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
-import { parseSettingsReply } from "../src/world-connection";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
+import { parseSettingsReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 import {

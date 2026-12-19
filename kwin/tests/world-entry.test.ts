@@ -15,8 +15,8 @@ import { startWorldAdapterEntry, mintAdapterIncarnation } from "../src/world-ent
 import { captureWorldObservation } from "../src/world-observe";
 import { isSeparateWorkspaceMode } from "../src/workspace-native";
 import { createMiniBroker, DISABLED_PRESENTATION, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
-import { isOpaqueId } from "../src/world-seq";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isOpaqueId } from "../../ts/world-client/src/index";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 
 interface FakeDesktop {
     id: string;

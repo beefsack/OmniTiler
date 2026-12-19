@@ -23,6 +23,7 @@ devenv.local.yaml
 /kwin/node_modules
 /kwin/contents/code/main.js
 /kwin/dist
+/ts/world-client/dist
 
 # Local live-validation evidence
 

@@ -25,8 +25,9 @@ import {
     isWorldQueueReply,
     isWorldRejection,
     parseWorldReply,
-} from "../src/world-report";
-import { buildHandshakeRequest, defaultKwinCapabilities, ownApplicationIdentity } from "../src/world-connection";
+} from "../../ts/world-client/src/index";
+import { buildHandshakeRequest } from "../../ts/world-client/src/index";
+import { defaultKwinCapabilities, ownApplicationIdentity } from "../src/world-connection";
 import { createMiniBroker, inlineCommandsOf, parseRawEvalWithSettlements } from "./world-wire-harness";
 
 interface FakeDesktop {

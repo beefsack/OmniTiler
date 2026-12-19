@@ -32,7 +32,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry } from "../src/world-entry";
-import { isCoreWorldReply, isWorldPresentationReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, isWorldPresentationReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 interface Render { method: string; args: ReadonlyArray<unknown> }

@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { EFFECT_FACTS_LEASE_MS, WORLD_DEBOUNCE_MS } from "../src/world-entry";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { makeSignal } from "./world-producer-harness";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 

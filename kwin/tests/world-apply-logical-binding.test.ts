@@ -13,7 +13,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { applyWorldReply, type ApplyEnv } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
-import { parseWorldReply, isCoreWorldReply } from "../src/world-report";
+import { parseWorldReply, isCoreWorldReply } from "../../ts/world-client/src/index";
 
 const NATIVE_A = "550e8400-e29b-41d4-a716-446655440001";
 const NATIVE_B = "550e8400-e29b-41d4-a716-446655440002";

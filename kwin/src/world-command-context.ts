@@ -7,8 +7,8 @@
 // seams.
 
 import { createResizePressCounter } from "./world-shortcuts";
-import { isOpaqueId } from "./world-seq";
-import type { WorldCommand } from "./world-report";
+import { isOpaqueId } from "../../ts/world-client/src/index";
+import type { WorldCommand } from "../../ts/world-client/src/index";
 
 export interface WorldCommandContextDeps {
     readonly observe: () => import("./world-observe").WorldObservation | null;

@@ -32,7 +32,7 @@ import { WorldAdapterState } from "../src/world-state";
 import type {
     WorldReply,
     WorldStateProperty,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 
 // ---------------------------------------------------------------- fakes
 

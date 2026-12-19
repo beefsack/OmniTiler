@@ -176,8 +176,12 @@ test("windows, linux and gnome rule scopes stay on their declared roots", () => 
 
   result = auditFixture({
     "kwin/src/a.ts": 'const path = "/dev/uinput";\n',
+    "ts/world-client/src/a.ts": 'const path = "/dev/uinput";\n',
   });
-  assert.equal(result.violations[0].rule, "linux-injection");
+  assert.deepEqual(result.violations.map(({ rule, file }) => [rule, file]).sort(), [
+    ["linux-injection", "kwin/src/a.ts"],
+    ["linux-injection", "ts/world-client/src/a.ts"],
+  ]);
 
   result = auditFixture({
     "crates/tiler-windows/src/a.rs": 'pub fn f() { let _ = "/dev/uinput"; }\n',

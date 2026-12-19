@@ -6,7 +6,7 @@
 // plus raw same-capture script cursor/windowAt facts; the broker normalizes
 // them into the core GestureIngress lane before stamping.
 
-import { isCarriedCoord, isCarriedRect, isCanonicalU64, isOpaqueId } from "./world-seq";
+import { isCarriedCoord, isCarriedRect, isCanonicalU64, isOpaqueId } from "../../ts/world-client/src/index";
 
 export const GESTURE_SERVICE = "com.omnitiler.Gesture";
 export const GESTURE_OBJECT = "/com/omnitiler/Gesture";

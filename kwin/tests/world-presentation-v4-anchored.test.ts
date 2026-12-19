@@ -15,7 +15,7 @@ import {
     isWorldPresentationReply,
     parseWorldReply,
     type WorldPresentationReply,
-} from "../src/world-report";
+} from "../../ts/world-client/src/index";
 
 const GEN = "gen-1";
 

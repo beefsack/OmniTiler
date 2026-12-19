@@ -17,7 +17,7 @@ import { applyWorldReply } from "../src/world-apply";
 import { WorldAdapterState } from "../src/world-state";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import type { WorldObservation } from "../src/world-observe";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
 
 // ---------------------------------------------------------------------------

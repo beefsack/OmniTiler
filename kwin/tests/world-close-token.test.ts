@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 
 import { createWorldCloseTracker } from "../src/world-close-tracker";
 import { captureWorldObservation } from "../src/world-observe";
-import { isCoreWorldReply, parseWorldReply } from "../src/world-report";
+import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
 import { WorldAdapterState } from "../src/world-state";
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { DISABLED_PRESENTATION } from "./world-wire-harness";
