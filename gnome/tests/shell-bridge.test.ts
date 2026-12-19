@@ -26,26 +26,203 @@ import {
     type ShellHost,
 } from "../src/observe";
 import { readMaximized, compatUnmaximize, readFrameRect } from "../src/compat";
+import { buildReport, primaryOutputId } from "../src/report";
 import OmnitilerExtension, {
-    buildReport,
     completePendingCreations,
     gnomeCapabilities,
     gnomeIdentity,
     mergeCreationAttempt,
     nextEmittedTracking,
     parseDisplayConfigMonitors,
-    primaryOutputId,
     type CreationLaneState,
     type PendingCreationState,
 } from "../src/extension";
 import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
+import {
+    GnomePresentationAdapter,
+    cssPxFromActorUnits,
+    deriveHiddenWorkspace,
+    deriveMoveWindow,
+    derivePagerFrames,
+    derivePagerOrder,
+    themeScaleFactor,
+    type OverlayRendererLike,
+    type PresentationAdapterPort,
+} from "../src/presentation";
+import type { ActiveGrabFacts } from "../src/input";
+import type {
+    GnomeOverlayAcceptInput,
+    GnomeOverlayAcceptResult,
+    LiveWindowJoin,
+} from "../src/overlays";
+import type { GnomeTopBarPager } from "../src/pager";
+import { Widget as FakeStWidget } from "./gjs/St";
 import type { ObserveSnapshot, OutputIdentityRow } from "../src/observe";
 import { parseWorldReply, type WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
-import { __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
+import { __fireOverview, __pressWmAction, __resetMain, __setPagerSurfacePresent, __setSessionLocked, __setSessionLockUnreadable, layoutManager, overview, panel } from "./gjs/main";
+
+// MetaWindowActor fake mirroring the renderer joins: cached per
+// window (exact-identity joins), parent-group membership, signal
+// connect/disconnect, identity transform and frame-tracking
+// allocation, plus get_meta_window for wire-token walks.
+class FakeWindowActor {
+    parent: unknown = null;
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    disconnectCount = 0;
+    private nextHandlerId = 1;
+
+    constructor(readonly window: FakeWindow) {}
+
+    is_destroyed(): boolean {
+        return this.window.destroyed;
+    }
+
+    get_meta_window(): FakeWindow {
+        return this.window;
+    }
+
+    get_parent(): unknown {
+        return this.parent;
+    }
+
+    get_translation(): readonly [number, number] {
+        return [0, 0];
+    }
+
+    get_scale(): readonly [number, number] {
+        return [1, 1];
+    }
+
+    get_pivot_point(): readonly [number, number] {
+        return [0, 0];
+    }
+
+    get_position(): readonly [number, number] {
+        return [this.window.rect.x, this.window.rect.y];
+    }
+
+    get_size(): readonly [number, number] {
+        return [this.window.rect.width, this.window.rect.height];
+    }
+
+    get_visible(): boolean {
+        return !this.window.destroyed;
+    }
+
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+
+    fire(signal: string): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb();
+        }
+    }
+
+    handlerCount(): number {
+        let total = 0;
+        for (const list of this.handlers.values()) {
+            total += list.length;
+        }
+        return total;
+    }
+}
+
+// Clutter window-group fake: one-parent child order with the
+// insert/remove surface the overlay renderer pins through.
+class FakeWindowGroup {
+    readonly childrenArr: unknown[] = [];
+    private nextHandlerId = 1;
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+
+    get_children(): readonly unknown[] {
+        return [...this.childrenArr];
+    }
+
+    get_parent(): unknown {
+        return null;
+    }
+
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+
+    disconnect(id: number): void {
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+
+    private detach(child: unknown): void {
+        const index = this.childrenArr.indexOf(child);
+        if (index >= 0) {
+            this.childrenArr.splice(index, 1);
+        }
+        if (child !== null && typeof child === "object" && "parent" in child) {
+            (child as { parent: unknown }).parent = null;
+        }
+    }
+
+    private attach(child: unknown, index: number): void {
+        this.detach(child);
+        const at = Math.max(0, Math.min(index, this.childrenArr.length));
+        this.childrenArr.splice(at, 0, child);
+        if (child !== null && typeof child === "object" && "parent" in child) {
+            (child as { parent: unknown }).parent = this;
+        }
+    }
+
+    insert_child_above(child: unknown, sibling: unknown): void {
+        if (sibling === null || sibling === undefined) {
+            this.attach(child, this.childrenArr.length);
+            return;
+        }
+        const index = this.childrenArr.indexOf(sibling);
+        this.attach(child, index < 0 ? this.childrenArr.length : index + 1);
+    }
+
+    insert_child_below(child: unknown, sibling: unknown): void {
+        if (sibling === null || sibling === undefined) {
+            this.attach(child, 0);
+            return;
+        }
+        const index = this.childrenArr.indexOf(sibling);
+        this.attach(child, index < 0 ? 0 : index);
+    }
+
+    set_child_above_sibling(child: unknown, sibling: unknown): void {
+        this.insert_child_above(child, sibling);
+    }
+
+    set_child_below_sibling(child: unknown, sibling: unknown): void {
+        this.insert_child_below(child, sibling);
+    }
+
+    remove_child(child: unknown): void {
+        this.detach(child);
+    }
+}
 
 class FakeWindow implements WindowLike {
     stableSequence: number;
@@ -115,12 +292,16 @@ class FakeWindow implements WindowLike {
     is_above(): boolean { return this._above; }
     get_layer(): import("gi://Meta").StackLayer { return 2 as import("gi://Meta").StackLayer; }
     get_pid(): number { return 0; }
+    actor: FakeWindowActor | null = null;
+
     get_compositor_private(): import("gi://Meta").WindowActorLike | null {
         if (this.destroyed) {
             return null;
         }
-        const self = this;
-        return { is_destroyed: (): boolean => self.destroyed } as import("gi://Meta").WindowActorLike;
+        if (this.actor === null) {
+            this.actor = new FakeWindowActor(this);
+        }
+        return this.actor as unknown as import("gi://Meta").WindowActorLike;
     }
     maximize(_flags?: number): void { this.maximizedH = true; this.maximizedV = true; }
     unmaximize(flags?: number): void { this.unmaximizeFlags = flags ?? 0; this.maximizedH = false; this.maximizedV = false; }
@@ -273,7 +454,8 @@ class FakeDisplay implements DisplayLike {
     get_primary_monitor(): number { return 0; }
     get_current_monitor(): number { return 0; }
     get_current_time(): number { return 42; }
-    get_monitor_in_fullscreen(_m: number): boolean { return false; }
+    monitorFullscreen = false;
+    get_monitor_in_fullscreen(_m: number): boolean { void _m; return this.monitorFullscreen; }
     // Shortcut conflict probe recordings: every probed chord in
     // call order; ids start at 101, conflicts return 0 (NONE).
     acceleratorChords: string[] = [];
@@ -2817,5 +2999,846 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(shared.retained.creations.length, 2);
         assert.equal(shared.retained.creations[0]?.created, null);
         assert.equal(shared.retained.creations[1]?.created, null);
+    });
+
+    // --- M3 presentation adapter (unit) ---
+
+    class FakeOverlayRenderer implements OverlayRendererLike {
+        readonly accepts: GnomeOverlayAcceptInput[] = [];
+        result: GnomeOverlayAcceptResult = {
+            borderShown: false,
+            underlayShown: false,
+            previewShown: false,
+            underlay: { status: "hidden", reason: "idle", baseRev: null },
+            underlayStackingFailed: false,
+        };
+        invalidateCount = 0;
+        destroyed = false;
+
+        accept(input: GnomeOverlayAcceptInput): GnomeOverlayAcceptResult {
+            this.accepts.push(input);
+            return this.result;
+        }
+
+        restackCount = 0;
+
+        restack(): GnomeOverlayAcceptResult {
+            this.restackCount += 1;
+            return this.result;
+        }
+
+        invalidate(): void {
+            this.invalidateCount += 1;
+        }
+
+        destroy(): void {
+            this.destroyed = true;
+        }
+    }
+
+    interface AdapterHarnessState {
+        watermark: string;
+        structural: string;
+        grab: ActiveGrabFacts | null;
+        focused: string | null;
+        home: { out: string; ws: string } | null;
+        paintable: ((out: string) => boolean) | null;
+        joins: Map<string, LiveWindowJoin>;
+        tokens: Map<unknown, string>;
+        group: unknown;
+        warns: string[];
+    }
+
+    function makeAdapterHarness(): {
+        adapter: GnomePresentationAdapter;
+        renderer: FakeOverlayRenderer;
+        state: AdapterHarnessState;
+        pagerState: { updates: unknown[]; clears: number; disposed: boolean };
+    } {
+        const renderer = new FakeOverlayRenderer();
+        const pagerState = { updates: [] as unknown[], clears: 0, disposed: false };
+        const pager = {
+            ready: true,
+            updatePresentation: (p: unknown): void => { pagerState.updates.push(p); },
+            clear: (): void => { pagerState.clears += 1; },
+            dispose: (): void => { pagerState.disposed = true; },
+        } as unknown as GnomeTopBarPager;
+        const state: AdapterHarnessState = {
+            watermark: "1",
+            structural: "0",
+            grab: null,
+            focused: "71",
+            home: { out: "o-HDMI-1", ws: "w0" },
+            paintable: null,
+            joins: new Map(),
+            tokens: new Map(),
+            group: null,
+            warns: [],
+        };
+        const logger = {
+            debug: (): void => undefined,
+            info: (): void => undefined,
+            warn: (m: string): void => { state.warns.push(m); },
+            error: (): void => undefined,
+        } as unknown as ReturnType<typeof createOmnitilerLogger>;
+        const port: PresentationAdapterPort = {
+            windowGroup: (): unknown => state.group,
+            current: (win: string): LiveWindowJoin | null => state.joins.get(win) ?? null,
+            liveHome: (): { out: string; ws: string } | null => state.home,
+            outputPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
+            activeGrab: (): ActiveGrabFacts | null => state.grab,
+            focusedWindow: (): string | null => state.focused,
+            invalidWatermark: (): string => state.watermark,
+            structuralWatermark: (): string => state.structural,
+            tokenOfActor: (actor: unknown): string | null => state.tokens.get(actor) ?? null,
+            stage: (): unknown => null,
+            log: logger,
+        };
+        const adapter = new GnomePresentationAdapter(port, pager, {
+            createRenderer: (): OverlayRendererLike => renderer,
+        });
+        return { adapter, renderer, state, pagerState };
+    }
+
+    function adapterSnapshot(windows: FakeWindow[], focus: FakeWindow | null, manager: FakeManager): ObserveSnapshot {
+        const display = new FakeDisplay(manager, windows, focus);
+        const snap = captureObservation(shellHost(display), [], readyConfig());
+        assert.ok(snap !== null);
+        return snap;
+    }
+
+    function grabFacts(kind: "move" | "resize", token: string | null, stale = false, id = "g1"): ActiveGrabFacts {
+        return { id, token, kind, keyboard: false, stale };
+    }
+
+    function visibleBorderPresentation(witness: { win: string; obs: string; frame: readonly [number, number, number, number]; foreground: string }): WorldReply["presentation"] {
+        const base = replyShell([]).presentation;
+        return {
+            ...base,
+            foreground: "71",
+            border: {
+                visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6,
+                witness: {
+                    win: witness.win, obs: witness.obs, foreground: witness.foreground,
+                    frame: [witness.frame[0], witness.frame[1], witness.frame[2], witness.frame[3]],
+                },
+            },
+            pager: [{
+                out: "o-HDMI-1",
+                workspaces: [{
+                    id: "ws-a", ordinal: 0, label: "1", current: true, occupied: true,
+                    containsFocused: true, trailing: false,
+                    windows: [{ win: "71", frame: [10, 20, 200, 150] }],
+                }],
+            }],
+        };
+    }
+
+    it("M3: witness mints only on a stable complete foreground join", () => {
+        const { adapter, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null);
+        assert.deepEqual(material.witness, { win: "71", obs: "1", frame: [10, 20, 200, 150], foreground: "71" });
+        assert.equal(material.fact.hiddenWorkspace, false);
+        // Fence break suppresses only the witness.
+        const fence = adapter.beginFence();
+        state.watermark = "2";
+        assert.equal(adapter.deriveIngress(snap, [], fence)?.witness ?? null, null);
+        // Closed foreground suppresses.
+        assert.equal(adapter.deriveIngress(snap, ["71"], adapter.beginFence())?.witness ?? null, null);
+        // Incomplete inventory suppresses.
+        assert.equal(adapter.deriveIngress({ ...snap, complete: false }, [], adapter.beginFence())?.witness ?? null, null);
+        // Minimized foreground suppresses.
+        win.minimized = true;
+        const minimizedSnap = adapterSnapshot([win], win, manager);
+        assert.equal(adapter.deriveIngress(minimizedSnap, [], adapter.beginFence())?.witness ?? null, null);
+    });
+
+    it("M3: hiddenWorkspace and moveWindow derivations fence correctly", () => {
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(72, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[1] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        assert.equal(deriveHiddenWorkspace(snap), true);
+        win.alwaysOnAll = true;
+        assert.equal(deriveHiddenWorkspace(adapterSnapshot([win], win, manager)), false);
+        assert.equal(deriveMoveWindow(snap, grabFacts("move", "72")), "72");
+        assert.equal(deriveMoveWindow(snap, grabFacts("resize", "72")), "");
+        assert.equal(deriveMoveWindow(snap, grabFacts("move", "72", true)), "");
+        assert.equal(deriveMoveWindow(snap, grabFacts("move", "99")), "");
+        assert.equal(deriveMoveWindow(snap, null), "");
+    });
+
+    it("M3: pager frames null minimized live; order joins emitted top-first", () => {
+        const { adapter, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(81, "App", { x: 1, y: 2, width: 30, height: 40 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(82, "App", { x: 5, y: 6, width: 70, height: 80 }, manager.workspaces[0] as WorkspaceLike);
+        winB.minimized = true;
+        const snap = adapterSnapshot([winA, winB], winA, manager);
+        const frames = derivePagerFrames(snap);
+        assert.deepEqual(frames.find((f) => f.win === "82")?.live, null);
+        assert.deepEqual(frames.find((f) => f.win === "81")?.live, { x: 1, y: 2, w: 30, h: 40 });
+        const group = new FakeWindowGroup();
+        const actorA = winA.get_compositor_private() as unknown as FakeWindowActor;
+        const actorB = winB.get_compositor_private() as unknown as FakeWindowActor;
+        group.insert_child_above(actorA, null);
+        group.insert_child_above({}, null);
+        group.insert_child_above(actorB, null);
+        state.group = group;
+        state.tokens.set(actorA, "81");
+        state.tokens.set(actorB, "82");
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null);
+        assert.deepEqual(material.fact.pagerOrder, ["82", "81"]);
+        assert.deepEqual(derivePagerOrder(["82", "82", "81", "99"], ["81", "82"]), ["82", "81"]);
+        assert.deepEqual(derivePagerOrder(null, ["81"]), []);
+        state.group = {
+            get_children: (): never => { throw new Error("unreadable"); },
+        };
+        assert.deepEqual(adapter.deriveIngress(snap, [], adapter.beginFence())?.fact.pagerOrder, []);
+    });
+
+    it("M3: border receipt mismatch hides border while pager projects verbatim", () => {
+        const { adapter, renderer, pagerState } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const presentation = visibleBorderPresentation(material.witness);
+        adapter.acceptReply(replyShell([], { presentation }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
+        assert.equal(pagerState.updates.length, 1);
+        const bad = visibleBorderPresentation({ ...material.witness, obs: "999" });
+        adapter.acceptReply(replyShell([], { presentation: bad }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
+        // The pager consumes the core presentation untouched.
+        assert.equal(pagerState.updates.length, 2);
+        assert.equal((pagerState.updates[1] as WorldReply["presentation"]).border.visible, true);
+    });
+
+    it("M3: preview joins drag facts and fences every mismatch", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        adapter.deriveIngress(snap, [], adapter.beginFence());
+        const row = snap.windows.find((w) => w.win === "71");
+        assert.ok(row !== undefined && row.nativeWs !== null);
+        state.home = { out: row.out, ws: row.nativeWs };
+        state.grab = grabFacts("move", "71");
+        const preview = {
+            id: "g1", rev: "1", domainOut: row.out, domainWs: snap.native[0]?.current ?? "",
+            sourceOut: row.out, sourceWs: row.nativeWs, rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: null, win: "71",
+        };
+        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, preview);
+        state.grab = grabFacts("move", "71", true);
+        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.grab = grabFacts("resize", "71");
+        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.grab = grabFacts("move", "99");
+        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.grab = grabFacts("move", "71");
+        state.home = { out: row.out, ws: "elsewhere" };
+        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.home = { out: row.out, ws: row.nativeWs };
+        adapter.acceptReply(replyShell([], { dragPreview: { ...preview, domainWs: "missing-ws" } }));
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        // Domain output not paintable fences even with a clean join.
+        state.paintable = (out: string): boolean => out !== preview.domainOut;
+        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+    });
+
+    it("M3: fullscreen change hides on loss only, never rearms on exit", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: "o-HDMI-1",
+        });
+        renderer.result = { ...renderer.result, borderShown: true };
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        const acceptsAfterShow = renderer.accepts.length;
+        // Exit-side signal (still paintable): no re-accept, no rearm.
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsAfterShow);
+        // Loss-side signal: hide-only re-accept runs.
+        state.paintable = (out: string): boolean => out !== "o-HDMI-1";
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsAfterShow + 1);
+        // A shape the renderer had not shown stays stripped on loss.
+        const second = makeAdapterHarness();
+        const material2 = second.adapter.deriveIngress(snap, [], second.adapter.beginFence());
+        assert.ok(material2 !== null && material2.witness !== null);
+        second.state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: "o-HDMI-1",
+        });
+        second.adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material2.witness) }));
+        second.state.paintable = (): boolean => false;
+        second.adapter.handleFullscreenChanged();
+        assert.equal(second.renderer.accepts.at(-1)?.presentation.border.visible, false);
+    });
+
+    it("M3: focus change before restack invalidates; delayed overview reply reveals nothing", () => {
+        const { adapter, renderer, state, pagerState } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        renderer.result = { ...renderer.result, borderShown: true, previewShown: true, underlayShown: true };
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
+        assert.equal(pagerState.updates.length, 1);
+        // Focus moved without any signal reaching the adapter:
+        // restack re-reads live foreground and fences instead.
+        state.focused = "99";
+        const restacksBefore = renderer.restackCount;
+        const invalidBefore = renderer.invalidateCount;
+        adapter.restack();
+        assert.equal(renderer.restackCount, restacksBefore);
+        assert.equal(renderer.invalidateCount, invalidBefore + 1);
+        // Delayed overview capture: derivation, then overview
+        // structural fence + invalidate, then the late reply.
+        state.focused = "71";
+        const late = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(late !== null && late.witness !== null);
+        state.structural = "1";
+        adapter.invalidate();
+        const updatesBefore = pagerState.updates.length;
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(late.witness) }));
+        const last = renderer.accepts.at(-1);
+        assert.equal(last?.presentation.border.visible, false);
+        assert.equal(last?.presentation.underlay.status, "hidden");
+        assert.equal(last?.preview, null);
+        assert.equal(pagerState.updates.length, updatesBefore);
+    });
+
+    it("M3: structural change after derivation fences the border witness", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const presentation = visibleBorderPresentation(material.witness);
+        // Ordinary geometry (structural watermark unchanged) still arms.
+        adapter.acceptReply(replyShell([], { presentation }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
+        // Structural change between derivation and reply: no rearm.
+        const again = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(again !== null && again.witness !== null);
+        state.structural = "1";
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(again.witness) }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
+    });
+
+    it("M3: fullscreen loss retires affected shapes; exit and restack never resurrect", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const row = snap.windows.find((w) => w.win === "71");
+        assert.ok(row !== undefined && row.nativeWs !== null);
+        state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: row.out,
+        });
+        state.home = { out: "o-SRC", ws: row.nativeWs };
+        state.grab = grabFacts("move", "71");
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const preview = {
+            id: "g1", rev: "1", domainOut: row.out, domainWs: snap.native[0]?.current ?? "",
+            sourceOut: "o-SRC", sourceWs: row.nativeWs, rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: null, win: "71",
+        };
+        renderer.result = { ...renderer.result, borderShown: true, previewShown: true };
+        adapter.acceptReply(replyShell([], {
+            presentation: visibleBorderPresentation(material.witness),
+            dragPreview: preview,
+        }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
+        // Source-only fullscreen loss retires border + preview.
+        state.paintable = (out: string): boolean => out !== "o-SRC" && out !== row.out;
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        const acceptsAfterLoss = renderer.accepts.length;
+        // Native exit: no rearm from the fullscreen path or restack.
+        state.paintable = null;
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsAfterLoss);
+        // Restack re-pins via renderer.restack (no accept); the
+        // retired shapes stay hidden because lastPresentation was
+        // rewritten - proven by the hidden descriptor passed last.
+        const restacksBefore = renderer.restackCount;
+        adapter.restack();
+        assert.equal(renderer.restackCount, restacksBefore + 1);
+        assert.equal(renderer.accepts.length, acceptsAfterLoss);
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
+    });
+
+    it("M3: unrepresentable underlay diagnoses once per episode, transients stay quiet", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const base = replyShell([]).presentation;
+        const found: WorldReply["presentation"]["underlay"] = {
+            status: "found", reason: "", baseRev: "r1", homeOut: "o-HDMI-1", homeWs: "w0",
+            group: "g", leaf: "l", win: "71", union: [0, 0, 10, 10], outer: [0, 0, 10, 10], members: [],
+        };
+        const acceptFound = (underlay: WorldReply["presentation"]["underlay"]): void => {
+            adapter.deriveIngress(snap, [], adapter.beginFence());
+            adapter.acceptReply(replyShell([], { presentation: { ...base, underlay } }));
+        };
+        renderer.result = {
+            borderShown: false, underlayShown: false, previewShown: false,
+            underlay: { status: "hidden", reason: "unrepresentable", baseRev: null }, underlayStackingFailed: true,
+        };
+        acceptFound(found);
+        acceptFound(found);
+        assert.equal(state.warns.filter((w) => w.includes("unrepresentable")).length, 1);
+        // A shown found resets the episode; the next failure diagnoses again.
+        renderer.result = { ...renderer.result, underlayShown: true };
+        acceptFound(found);
+        renderer.result = {
+            borderShown: false, underlayShown: false, previewShown: false,
+            underlay: { status: "hidden", reason: "unrepresentable", baseRev: null }, underlayStackingFailed: false,
+        };
+        acceptFound(found);
+        assert.equal(state.warns.filter((w) => w.includes("unrepresentable")).length, 2);
+        // Transient suspended descriptor: no diagnostic.
+        renderer.result = {
+            borderShown: false, underlayShown: false, previewShown: false,
+            underlay: { status: "hidden", reason: "suspended", baseRev: null }, underlayStackingFailed: false,
+        };
+        acceptFound(found);
+        assert.equal(state.warns.filter((w) => w.includes("unrepresentable")).length, 2);
+    });
+
+    it("M3: restack re-pins via renderer; gesture terminal and generation fences fire", () => {
+        const { adapter, renderer, pagerState } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
+        // Restack re-pins through the renderer; it does not re-accept.
+        const acceptsBeforeRestack = renderer.accepts.length;
+        adapter.restack();
+        assert.equal(renderer.restackCount, 1);
+        assert.equal(renderer.accepts.length, acceptsBeforeRestack);
+        // Gesture terminal invalidates retained shapes regardless of
+        // which surface was shown (move end hides underlay+preview).
+        const invalidBefore = renderer.invalidateCount;
+        adapter.noteGestureTerminal();
+        assert.equal(renderer.invalidateCount, invalidBefore + 1);
+        renderer.result = { ...renderer.result, previewShown: true };
+        adapter.acceptReply(replyShell([]));
+        adapter.noteGestureTerminal();
+        assert.equal(renderer.invalidateCount, invalidBefore + 2);
+        // Retained shapes are gone after invalidation.
+        const restacksBefore = renderer.restackCount;
+        const acceptsBefore = renderer.accepts.length;
+        adapter.restack();
+        assert.equal(renderer.restackCount, restacksBefore);
+        assert.equal(renderer.accepts.length, acceptsBefore);
+        adapter.dropGeneration();
+        assert.equal(pagerState.clears, 1);
+        assert.equal(renderer.invalidateCount, invalidBefore + 3);
+    });
+
+    it("M3: actor-unit border values convert to CSS px by stage scale, capability defaults off", () => {
+        assert.equal(cssPxFromActorUnits(2, 2), "1px");
+        assert.equal(cssPxFromActorUnits(3, 1.5), "2px");
+        assert.equal(cssPxFromActorUnits(0, 4), "0px");
+        assert.equal(cssPxFromActorUnits(1, 1), "1px");
+        // The offline St fake has no ThemeContext surface: factor 1.
+        assert.equal(themeScaleFactor(null), 1);
+        assert.equal(gnomeCapabilities(false, false, true).nonOverlayPager, true);
+        assert.equal(gnomeCapabilities(false, false).nonOverlayPager, false);
+    });
+
+    // --- M3 lifecycle through enable() ---
+
+    function m3Setup(winSeq = 71): {
+        manager: FakeManager;
+        win: FakeWindow;
+        display: FakeDisplay;
+        scope: Record<string, unknown>;
+        group: FakeWindowGroup;
+        ext: OmnitilerExtension;
+        widgetsBefore: number;
+    } {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(winSeq, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const group = new FakeWindowGroup();
+        const actor = win.get_compositor_private() as unknown as FakeWindowActor;
+        group.insert_child_above(actor, null);
+        scope.window_group = group;
+        const widgetsBefore = FakeStWidget.instances.length;
+        return { manager, win, display, scope, group, ext: new OmnitilerExtension(), widgetsBefore };
+    }
+
+    function m3BorderWidget(widgetsBefore: number): FakeStWidget | undefined {
+        return FakeStWidget.instances.slice(widgetsBefore).find(
+            (w) => typeof w.style === "string" && w.style.includes("-st-accent-color"),
+        );
+    }
+
+    function m3PreviewWidget(widgetsBefore: number): FakeStWidget | undefined {
+        return FakeStWidget.instances.slice(widgetsBefore).find(
+            (w) => typeof w.style === "string" && w.style.includes("0.30"),
+        );
+    }
+
+    function m3ReportWitness(body: Record<string, unknown>): { win: string; obs: string; frame: [number, number, number, number]; foreground: string } {
+        const report = body.report as { presentation?: { witness?: unknown } };
+        const witness = report.presentation?.witness as { win: string; obs: string; frame: [number, number, number, number]; foreground: string } | null | undefined;
+        assert.ok(witness !== null && witness !== undefined, `report witness present: ${JSON.stringify(report.presentation)}`);
+        return witness;
+    }
+
+    async function m3WakeAndCapture(ext: OmnitilerExtension): Promise<Record<string, unknown>> {
+        void ext;
+        await flushMicrotasks();
+        await flushMicrotasks();
+        return pendingPlannerBody("DescribeWorld");
+    }
+
+    it("M3 lifecycle: border paints on matching witness, hides on overview/fullscreen/restack, dies on disable", async () => {
+        const { win, display, scope, ext, widgetsBefore } = m3Setup();
+        let disabled = false;
+        try {
+            await bootParked(ext);
+            assert.ok(display.handlers.has("restacked"));
+            assert.ok(display.handlers.has("in-fullscreen-changed"));
+            // Complete the recorded GetCurrentState call so captures
+            // are complete and the witness can mint.
+            const configCall = gjsFake.dbusCalls.find((c) => c.methodName === "GetCurrentState");
+            assert.ok(configCall !== undefined && configCall.callback !== null, "display config call recorded");
+            configCall.callback(null, {
+                deep_unpack: (): unknown => [[], [[["HDMI-1", "ACME", "Mon", "ser"]]]],
+            });
+            const body = await m3WakeAndCapture(ext);
+            const witness = m3ReportWitness(body);
+            const base = replyShell([]).presentation;
+            await acceptCapture({
+                presentation: {
+                    ...base, foreground: "71",
+                    border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness },
+                },
+            });
+            await flushMicrotasks();
+            const border = m3BorderWidget(widgetsBefore);
+            assert.ok(border !== undefined, "border widget created");
+            assert.equal(border.visible, true);
+            assert.equal(border.positionX, 10);
+            assert.equal(border.positionY, 20);
+            assert.equal(border.widthValue, 200);
+            assert.equal(border.heightValue, 150);
+            // Overview showing hides strictly; hidden re-captures fresh.
+            __fireOverview("showing");
+            assert.equal(border.visible, false);
+            __fireOverview("hidden");
+            const body2 = await m3WakeAndCapture(ext);
+            await acceptCapture({
+                presentation: {
+                    ...base, foreground: "71",
+                    border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness: m3ReportWitness(body2) },
+                },
+            });
+            await flushMicrotasks();
+            assert.equal(border.visible, true);
+            // Fullscreen on the output hides via the live gate; exit
+            // never rearms without a fresh covering reply.
+            display.monitorFullscreen = true;
+            display.fire("in-fullscreen-changed", display as never);
+            assert.equal(border.visible, false);
+            // The loss signal also schedules a capture; settle it
+            // before the exit signal so no stale reply intervenes.
+            await m3WakeAndCapture(ext);
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(border.visible, false);
+            display.monitorFullscreen = false;
+            display.fire("in-fullscreen-changed", display as never);
+            assert.equal(border.visible, false);
+            const bodyFs = await m3WakeAndCapture(ext);
+            await acceptCapture({
+                presentation: {
+                    ...base, foreground: "71",
+                    border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness: m3ReportWitness(bodyFs) },
+                },
+            });
+            await flushMicrotasks();
+            assert.equal(border.visible, true);
+            // Restacked re-pins the retained border through the renderer.
+            display.fire("restacked");
+            assert.equal(border.visible, true);
+            await m3WakeAndCapture(ext);
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(border.visible, false);
+            // Structural focus change hides synchronously; the fresh
+            // covering capture re-arms with a fresh witness.
+            const focusBody = (): Promise<Record<string, unknown>> => m3WakeAndCapture(ext);
+            const wakeBorder = async (): Promise<{ win: string; obs: string; frame: [number, number, number, number]; foreground: string }> => {
+                const w = m3ReportWitness(await focusBody());
+                await acceptCapture({
+                    presentation: {
+                        ...base, foreground: "71",
+                        border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness: w },
+                    },
+                });
+                await flushMicrotasks();
+                return w;
+            };
+            display.fire("notify::focus-window");
+            assert.equal(border.visible, false);
+            await wakeBorder();
+            assert.equal(border.visible, true);
+            // Minimize toggle is structural too.
+            win.fire("notify::minimized", win as never);
+            assert.equal(border.visible, false);
+            await wakeBorder();
+            assert.equal(border.visible, true);
+            // Unmanaging fences the join: even a fresh witness cannot paint.
+            win.fire("unmanaging", win as never);
+            assert.equal(border.visible, false);
+            // Unmanaging schedules no capture of its own; the
+            // focus wake drives the covering capture whose fresh
+            // witness still cannot paint the marked join.
+            display.fire("notify::focus-window");
+            await wakeBorder();
+            assert.equal(border.visible, false);
+            ext.disable();
+            disabled = true;
+            assert.equal(border.destroyed, true);
+            assert.equal(win.destroyed, false);
+        } finally {
+            if (!disabled) {
+                ext.disable();
+            }
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3 lifecycle: unreadable Overview fails the M3 paint gate closed", async () => {
+        const { display, scope, ext, widgetsBefore } = m3Setup();
+        let disabled = false;
+        const restoreOverview = (): void => {
+            Object.defineProperty(overview, "visible", {
+                value: false, writable: true, configurable: true, enumerable: true,
+            });
+        };
+        try {
+            await bootParked(ext);
+            const configCall = gjsFake.dbusCalls.find((c) => c.methodName === "GetCurrentState");
+            assert.ok(configCall !== undefined && configCall.callback !== null, "display config call recorded");
+            configCall.callback(null, {
+                deep_unpack: (): unknown => [[], [[["HDMI-1", "ACME", "Mon", "ser"]]]],
+            });
+            const base = replyShell([]).presentation;
+            const acceptBorder = async (): Promise<void> => {
+                const body = await m3WakeAndCapture(ext);
+                const witness = m3ReportWitness(body);
+                await acceptCapture({
+                    presentation: {
+                        ...base, foreground: "71",
+                        border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness },
+                    },
+                });
+                await flushMicrotasks();
+            };
+            await acceptBorder();
+            const border = m3BorderWidget(widgetsBefore);
+            assert.ok(border !== undefined, "border widget created");
+            assert.equal(border.visible, true);
+
+            // Throwing accessor: the M2 read stays fail-open (capture
+            // still mints a witness), but the M3 port must prove
+            // `visible === false` and therefore hide the border.
+            Object.defineProperty(overview, "visible", {
+                configurable: true,
+                enumerable: true,
+                get(): boolean {
+                    throw new Error("fake overview unreadable");
+                },
+            });
+            display.fire("notify::focus-window");
+            await acceptBorder();
+            assert.equal(border.visible, false);
+
+            // Unknown (non-boolean) value fails closed the same way.
+            Object.defineProperty(overview, "visible", {
+                value: undefined, writable: true, configurable: true, enumerable: true,
+            });
+            display.fire("notify::focus-window");
+            await acceptBorder();
+            assert.equal(border.visible, false);
+
+            // A readable false repaints on the next covering reply.
+            restoreOverview();
+            display.fire("notify::focus-window");
+            await acceptBorder();
+            assert.equal(border.visible, true);
+            ext.disable();
+            disabled = true;
+            assert.equal(border.destroyed, true);
+        } finally {
+            restoreOverview();
+            if (!disabled) {
+                ext.disable();
+            }
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3 lifecycle: grab preview paints joined and hides at the terminal signal", async () => {
+        const { win, display, scope, ext, widgetsBefore } = m3Setup();
+        const grabEventLocal = (typeValue: number, button: number, keySymbol: number): Record<string, unknown> => ({
+            type: (): number => typeValue,
+            get_button: (): number => button,
+            get_key_symbol: (): number => keySymbol,
+            get_flags: (): number => 0,
+        });
+        try {
+            await bootParked(ext);
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            win.fire("position-changed", win as never);
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            const started = pendingPlannerBody("DescribeWorld");
+            const sReport = started.report as {
+                gestureIngress?: { id?: string; win?: string };
+                native?: Array<{ out: string; current: string }>;
+            };
+            const native0 = sReport.native?.[0];
+            assert.ok(native0 !== undefined, "native lane present");
+            const grabId = typeof sReport.gestureIngress?.id === "string" ? sReport.gestureIngress.id : "1";
+            await acceptCapture({
+                dragPreview: {
+                    id: grabId, rev: "1", domainOut: native0.out, domainWs: native0.current,
+                    sourceOut: native0.out, sourceWs: native0.current,
+                    rect: [300, 300, 200, 200], hover: null, win: "71",
+                },
+            });
+            await flushMicrotasks();
+            const preview = m3PreviewWidget(widgetsBefore);
+            assert.ok(preview !== undefined, "preview widget created");
+            assert.equal("style" in preview.params, false);
+            assert.equal(preview.visible, true);
+            assert.equal(preview.positionX, 300);
+            assert.equal(preview.positionY, 300);
+            assert.equal(preview.widthValue, 200);
+            assert.equal(preview.heightValue, 200);
+            // Terminal grab signal hides the preview before any capture settles.
+            gjsFake.currentEvent = grabEventLocal(7, 1, 0);
+            display.fire("grab-op-end", display as never, win as never, 1 as never);
+            gjsFake.currentEvent = null;
+            assert.equal(preview.visible, false);
+            await m3WakeAndCapture(ext);
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(preview.visible, false);
+        } finally {
+            ext.disable();
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3 lifecycle: pager surface declares capability, projects rows, clears on session loss", async () => {
+        const { display, scope, ext } = m3Setup();
+        void display;
+        try {
+            __setPagerSurfacePresent(true);
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            const hs = pendingPlannerBody("DiscoverWorld");
+            const caps = hs.capabilities as { nonOverlayPager?: boolean };
+            assert.equal(caps.nonOverlayPager, true);
+            await acceptPlannerBind();
+            const pagerRows: WorldReply["presentation"]["pager"] = [{
+                out: "o0",
+                workspaces: [{
+                    id: "ws-a", ordinal: 0, label: "1", current: true, occupied: true,
+                    containsFocused: true, trailing: false,
+                    windows: [{ win: "71", frame: [10, 20, 200, 150] }],
+                }],
+            }];
+            // Wire format omits trailing when false (parser rejects
+            // an explicit false); drop it before the fake reply.
+            delete (pagerRows[0]?.workspaces[0] as unknown as Record<string, unknown>)["trailing"];
+            await acceptCapture({
+                workspaces: replyShell([]).workspaces,
+                outputs: replyShell([]).outputs,
+                windows: [{
+                    win: "71", out: "o0", ws: "ws-a", alloc: null, frame: [10, 20, 200, 150],
+                    frame_auth: "untouched", frame_hold: "", member_auth: "untouched", member_hold: "",
+                    frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                    visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+                }],
+                presentation: {
+                    ...replyShell([]).presentation,
+                    foreground: "71",
+                    pager: pagerRows,
+                },
+            });
+            await flushMicrotasks();
+            assert.equal(gjsFake.pagerButtonsCreated, 1);
+            assert.equal(gjsFake.pagerPanelAdds.length, 1);
+            const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }> } } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            assert.ok(entry.menu.items.length > 0, "pager menu projected");
+            __vanishPlanner();
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            // Session loss clears projected rows; the settings entry
+            // legitimately remains.
+            const labels = entry.menu.items.map((i) => i.label?.text ?? i.text ?? "");
+            assert.ok(!labels.includes("o0"), `pager header cleared: ${JSON.stringify(labels)}`);
+            assert.ok(!labels.includes("1"), `pager workspace cleared: ${JSON.stringify(labels)}`);
+            assert.ok(labels.some((l) => l.includes("Settings")), `settings entry remains: ${JSON.stringify(labels)}`);
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
     });
 });

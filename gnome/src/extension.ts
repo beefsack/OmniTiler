@@ -22,27 +22,26 @@ import type {
     ApplicationIdentity,
     HostCapabilities,
     WorldCommand,
-    WorldFrameAttempt,
-    WorldGestureIngress,
-    WorldMemberAttempt,
-    WorldFocusFeedback,
-    WorldStateAttempt,
-    WorldViewAttempt,
-    WorldWindowFact,
-    WorldReportV4Input,
     WorldReply,
 } from "../../ts/world-client/src/index";
-import { buildWorldReportV4InnerJson, MAX_INLINE_COMMANDS } from "../../ts/world-client/src/index";
+import { MAX_INLINE_COMMANDS } from "../../ts/world-client/src/index";
+import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
 import type { WorldCreationAttempt } from "../../ts/world-client/src/index";
 import { GnomeWorldClient } from "./world-client";
 import { createGioDbusTransport, type GnomeDbusTransport } from "./dbus-client";
-import { GnomeInputTracker, type NativeActorLike, type PendingGestureIngress } from "./input";
+import { GnomeInputTracker, type ActiveGrabFacts, type NativeActorLike, type PendingGestureIngress } from "./input";
 import {
     GnomeShortcutBinder,
     type GnomeShortcutBinderOptions,
     type GnomeShortcutConstants,
 } from "./shortcuts";
 import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
+import { GnomeTopBarPager } from "./pager";
+import {
+    GnomePresentationAdapter,
+    createNativePresentationPort,
+    type PresentationAdapterPort,
+} from "./presentation";
 import { compatAppendWorkspace, compatIsWaylandCompositor, compatRemoveWorkspace, readFrameRect, readMaximized } from "./compat";
 import {
     appIdFor,
@@ -60,7 +59,6 @@ import {
     type ObserveSnapshot,
     type OutputIdentityRow,
     type ShellHost,
-    type ObservedWindowFact,
 } from "./observe";
 import { createOmnitilerLogger, silentLogger, type OmnitilerLogger } from "./log";
 
@@ -69,6 +67,7 @@ declare const global: {
     backend: BackendLike;
     workspace_manager: WorkspaceManagerLike;
     stage: StageLike | null;
+    window_group: unknown;
     get_pointer(): [number, number];
 };
 
@@ -94,7 +93,11 @@ export const GNOME_UNAVAILABLE_FACTS: ReadonlyArray<string> = [
     "shellSurface",
 ];
 
-export function gnomeCapabilities(workspacesOnlyOnPrimary: boolean, dynamicWorkspaces: boolean): HostCapabilities {
+export function gnomeCapabilities(
+    workspacesOnlyOnPrimary: boolean,
+    dynamicWorkspaces: boolean,
+    nonOverlayPager = false,
+): HostCapabilities {
     return {
         hostOwned: true,
         equalCount: false,
@@ -109,7 +112,7 @@ export function gnomeCapabilities(workspacesOnlyOnPrimary: boolean, dynamicWorks
         warp: false,
         tiledFloatTransfer: false,
         detachedFullscreenView: false,
-        nonOverlayPager: false,
+        nonOverlayPager,
         nativeDynamicRoster: dynamicWorkspaces === true,
         unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
     };
@@ -141,6 +144,11 @@ interface RuntimeState {
     // rows fail-closed when its bounded inbox saturates).
     gestureOverflowLogged: boolean;
     inputTracker: GnomeInputTracker | null;
+    presentation: GnomePresentationAdapter | null;
+    // Probed at enable before the client is constructed: the
+    // declared nonOverlayPager capability rides this exact value
+    // (and every later rebind) for the whole enable.
+    pagerReady: boolean;
     shortcutBinder: GnomeShortcutBinder | null;
     unwatchCapturePause: (() => void) | null;
     commandQueue: WorldCommand[];
@@ -154,16 +162,16 @@ interface RuntimeState {
     displayConfigCancellable: { cancel(): void } | null;
     outputs: OutputIdentityRow[];
     invalidCounter: number;
+    // Structural-change watermark: focus/view/eligibility/membership
+    // changes hide retained presentation synchronously and fence
+    // any in-flight capture witness (ordinary geometry does not).
+    structuralCounter: number;
+    // Windows the shell has begun unmanaging: renderer joins refuse
+    // them in O(1) without rescanning the display roster.
+    unmanagedWindows: WeakSet<WindowLike>;
     frameAttemptCounter: number;
     adapterCounter: number;
-    retained: {
-        frames: WorldFrameAttempt[];
-        members: WorldMemberAttempt[];
-        views: WorldViewAttempt[];
-        states: WorldStateAttempt[];
-        creations: WorldCreationAttempt[];
-        focus: WorldFocusFeedback[];
-    };
+    retained: RetainedAttempts;
     creationSpent: Set<string>;
     pendingCreations: DeferredCreationAttempt[];
     workspaceIds: WorkspaceLifetimeIds;
@@ -200,6 +208,8 @@ function createState(): RuntimeState {
         focusFollowsCursorAttemptedAtBind: false,
         gestureOverflowLogged: false,
         inputTracker: null,
+        presentation: null,
+        pagerReady: false,
         shortcutBinder: null,
         unwatchCapturePause: null,
         commandQueue: [],
@@ -213,6 +223,8 @@ function createState(): RuntimeState {
         displayConfigCancellable: null,
         outputs: [],
         invalidCounter: 0,
+        structuralCounter: 0,
+        unmanagedWindows: new WeakSet<WindowLike>(),
         frameAttemptCounter: 0,
         adapterCounter: 0,
         retained: { frames: [], members: [], views: [], states: [], creations: [], focus: [] },
@@ -254,6 +266,9 @@ function clearRetained(state: RuntimeState): void {
     state.inputTracker?.reset();
     state.gestureOverflowLogged = false;
     state.focusFollowsCursorAttemptedAtBind = false;
+    // Generation loss: overlays strict-hide and the pager
+    // projection clears with the retained lanes above.
+    state.presentation?.dropGeneration();
 }
 
 function advanceCounter(state: RuntimeState, kind: "invalid" | "frame"): string {
@@ -814,6 +829,20 @@ function connectSafe(
     }
 }
 
+// Window signals that change focus/view/eligibility/scope under
+// retained presentation: hide synchronously. Position/size are
+// ordinary geometry (live anchor follows; no structural fence).
+const STRUCTURAL_WINDOW_SIGNALS: Record<string, true> = {
+    "workspace-changed": true,
+    "notify::minimized": true,
+    "notify::fullscreen": true,
+    "notify::maximized-horizontally": true,
+    "notify::maximized-vertically": true,
+    "notify::above": true,
+    "notify::modal": true,
+    "notify::wm-class": true,
+};
+
 const WINDOW_SIGNALS: ReadonlyArray<string> = [
     "unmanaging",
     "unmanaged",
@@ -853,22 +882,43 @@ function wireWindow(state: RuntimeState, win: WindowLike): void {
                 return;
             }
             if (signal === "unmanaging") {
+                // Mark-only and no capture here: the tracker still
+                // owns the in-flight grab row built from this
+                // signal, and grabbing the pending capture before
+                // grab-op-end would ride the wrong row. Presentation
+                // hides and fences structurally; joins refuse the
+                // marked window from this instant. The terminal
+                // grab-op-end / focus wake carries the capture.
+                state.unmanagedWindows.add(win);
                 if (state.grabWindow === win) {
                     state.grabUnmanaging = true;
                 }
+                try {
+                    state.presentation?.invalidate();
+                } catch (error) {
+                    void error;
+                }
+                state.structuralCounter += 1;
                 return;
             }
             if (signal === "unmanaged") {
+                state.unmanagedWindows.add(win);
                 const goneId = stableSequenceId(win);
                 if (goneId !== null) {
                     state.unmanagedIds.add(goneId);
                 }
                 unwireWindow(state, win);
+                structuralInvalid(state);
+                return;
             }
             if (signal === "position-changed" || signal === "size-changed") {
                 // Grab evidence only: the tracker itself fences to
                 // the grabbed window and coalesces the row.
                 state.inputTracker?.noteWindowMoved(win);
+            }
+            if (signal in STRUCTURAL_WINDOW_SIGNALS) {
+                structuralInvalid(state);
+                return;
             }
             noteInvalid(state);
         }, disconnects);
@@ -1068,156 +1118,60 @@ function applyHost(state: RuntimeState): ApplyHost {
     };
 }
 
-function windowFactOf(row: ObservedWindowFact): WorldWindowFact {
-    return {
-        win: row.win,
-        out: row.out,
-        rectV4: { x: row.rect.x, y: row.rect.y, w: row.rect.w, h: row.rect.h },
-        hintsV4: { minW: row.hints.minW, minH: row.hints.minH, maxW: row.hints.maxW, maxH: row.hints.maxH },
-        nativeWsV4: row.nativeWs,
-        resizable: row.resizable,
-        above: row.above,
-        below: row.below,
-        fullScreenable: null,
-        minimized: row.minimized,
-        hidden: row.hidden,
-        fullScreen: row.fullScreen,
-        maximizeMode: row.maximizeFlags,
-        onAllDesktops: row.alwaysOnAllWorkspaces,
-        managed: true,
-        wantsInput: row.wantsInput,
-        transient: row.transient,
-        modal: row.modal,
-        transientFor: row.transientFor,
-        role: null,
-        appId: row.appId,
-        processId: null,
-        class: row.appId,
-        title: row.title,
-        windowType: row.windowType,
-    };
-}
-
-// The host-designated primary output rides only when the display's
-// raw primary index is a valid safe integer that joins a reported
-// output row by its proved monitorIndex. No fallback to zero: an
-// unjoined primary is omitted, never guessed.
-export function primaryOutputId(
-    outputs: ReadonlyArray<{ readonly out: string; readonly monitorIndex: number | null }>,
-    primaryIndex: unknown,
-): string | undefined {
-    if (!Number.isSafeInteger(primaryIndex) || (primaryIndex as number) < 0) {
-        return undefined;
-    }
-    return outputs.find((row) => row.monitorIndex === primaryIndex)?.out;
-}
-
-export interface BuildReportExtras {
-    // Normalized gesture ingress row for this capture (the tracker
-    // FIFO head, admitted by the caller only on a ready reply), or
-    // absent for an observation-only report.
-    readonly gestureIngress?: WorldGestureIngress;
-    // Gesture barrier: true while a started/updated grab row rides.
-    readonly gestureBarrier?: boolean;
-    readonly cursor?: { readonly x: number; readonly y: number } | null;
-    readonly cursorHit?: string | null;
-}
-
-export function buildReport(
-    snapshot: ObserveSnapshot,
-    closed: readonly string[],
-    retained: RetainedAttempts,
-    primaryIndex: unknown,
-    extras?: BuildReportExtras,
-): string | null {
-    // M2 primary-authority guard (M1 note 5, widened): under the
-    // primary-only selector, a report that cannot designate the
-    // host primary AND rides fewer than two encodable screens
-    // refuses, whatever the reason the index is unproved (held row,
-    // throwing/unknown get_primary_monitor): with exactly one valid
-    // screen core's lone-valid fallback would promote a secondary
-    // to primary authority while the adapter gates fail closed.
-    // Two valid screens are safe undesignated (authority resolves
-    // None, every output static). The guard scopes to primary-only
-    // reports: all-outputs authority does not hinge on designation.
-    // Zero encodable screens refuse in every mode: an empty report
-    // would only churn staged rings for no telemetry.
-    const encodableScreens = snapshot.outputs.filter((r) => r.scale !== null).length;
-    if (encodableScreens === 0) {
-        return null;
-    }
-    if (snapshot.primaryOnly
-        && primaryOutputId(snapshot.outputs, primaryIndex) === undefined
-        && encodableScreens < 2) {
-        return null;
-    }
-    // Screens ride the fresh snapshot rows only: geometry/scale are
-    // measured this capture, never carried over from an older config.
-    // A null scale fails closed (the screen fact requires a number).
-    const screens = [];
-    for (const row of snapshot.outputs) {
-        if (row.scale === null) {
-            return null;
-        }
-        screens.push({
-            out: row.out,
-            full: row.full,
-            work: row.work,
-            complete: row.full !== null && row.work !== null,
-            scale: row.scale,
-            manufacturer: row.manufacturer,
-            model: row.model,
-            serial: row.serial,
-            connector: row.connector,
-        });
-    }
-    const windows = snapshot.windows.map(windowFactOf);
-    const focused = snapshot.focusedGlobal;
-    const primary = primaryOutputId(snapshot.outputs, primaryIndex);
-    const input: WorldReportV4Input = {
-        screens,
-        windows,
-        closed: [...closed],
-        native: snapshot.native.map((n) => ({
-            out: n.out,
-            order: n.order,
-            current: n.current,
-            occupancy: n.occupancy,
-        })),
-        hostOwned: true,
-        focusedGlobal: focused,
-        foregroundKnown: snapshot.foregroundKnown,
-        complete: snapshot.complete,
-        gesture: extras?.gestureBarrier === true,
-        cursor: extras?.cursor ?? null,
-        ...(extras?.gestureIngress !== undefined ? { gestureIngress: extras.gestureIngress } : {}),
-        actionForeground: focused === "" ? null : focused,
-        actionCached: null,
-        actionOutputs: snapshot.outputs.map((r) => r.out),
-        presentation: {
-            foreground: focused,
-            moveWindow: "",
-            hiddenWorkspace: false,
-            chordHeld: false,
-            pagerOrder: snapshot.windows.map((w) => w.win),
-            pagerFrames: snapshot.windows.map((w) => ({ win: w.win, live: { x: w.rect.x, y: w.rect.y, w: w.rect.w, h: w.rect.h } })),
+// Presentation adapter host ports: thin closures over live Shell
+// state read at call time (live index, held outputs, display
+// facts); the native probes and fences live in presentation.ts.
+function createPresentationPort(state: RuntimeState): PresentationAdapterPort {
+    return createNativePresentationPort({
+        windowGroup: (): unknown => global.window_group,
+        stage: (): unknown => global.stage,
+        resolveWindow: (winId: string): unknown => resolveWindowLive(state, winId),
+        isUnmanaged: (win: unknown): boolean => state.unmanagedWindows.has(win as WindowLike),
+        inScope: (win: unknown): boolean =>
+            state.scope.length === 0 || windowMatchesScope(win as WindowLike, state.scope),
+        liveHome: (winId: string): { out: string; ws: string } | null => {
+            const win = resolveWindowLive(state, winId);
+            return win === null ? null : applyHost(state).readLiveMembership(win);
         },
-        witness: null,
-        creationAttempts: retained.creations,
-        frameAttempts: retained.frames,
-        memberAttempts: retained.members,
-        viewAttempts: retained.views,
-        stateAttempts: retained.states,
-        focusFeedbacks: retained.focus,
-        intentRecords: [],
-        focusChanges: null,
-        cursorHit: extras?.cursorHit ?? null,
-        ...(primary !== undefined ? { primary } : {}),
-    };
-    return buildWorldReportV4InnerJson(input);
+        outputs: (): readonly OutputIdentityRow[] => state.outputs,
+        // M3-only tri-state proof read, deliberately not the M2
+        // `shellHost` boolean (which collapses unknown/throwing
+        // reads to false): only `visible === false` proves the
+        // Overview hidden, and this direct read also keeps the
+        // frame-callback paint gate off `shellHost` reconstruction
+        // (and its layout-monitor read) on every frame.
+        overviewVisible: (): boolean | null => {
+            try {
+                const visible: unknown = Main.overview.visible;
+                return visible === true ? true : visible === false ? false : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        monitorFullscreen: (monitorIndex: number): boolean | null => {
+            try {
+                const value: unknown = global.display.get_monitor_in_fullscreen(monitorIndex);
+                return typeof value === "boolean" ? value : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        activeGrab: (): ActiveGrabFacts | null => state.inputTracker?.activeGrabFacts() ?? null,
+        focusedWindowObject: (): unknown => {
+            try {
+                return global.display.get_focus_window();
+            } catch (error) {
+                void error;
+                return undefined;
+            }
+        },
+        invalidWatermark: (): string => String(state.invalidCounter),
+        structuralWatermark: (): string => String(state.structuralCounter),
+        log: state.log,
+    });
 }
-
-type RetainedAttempts = RuntimeState["retained"];
 
 function snapshotRetained(state: RuntimeState): RetainedAttempts {
     return {
@@ -1508,7 +1462,7 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
         }
         const previous = state.workspaceGates;
         if (previous === null || gates[0] !== previous[0] || gates[1] !== previous[1]) {
-            client.rebindCapabilities(gnomeIdentity(), gnomeCapabilities(...gates));
+            client.rebindCapabilities(gnomeIdentity(), gnomeCapabilities(gates[0], gates[1], state.pagerReady));
             state.workspaceGates = gates;
         }
         const generation = state.settingsGeneration;
@@ -1628,6 +1582,7 @@ async function runCapture(state: RuntimeState): Promise<void> {
                 state.log.debug("window enumeration unreadable; capture held");
                 break;
             }
+            const presentationFence = state.presentation?.beginFence() ?? null;
             const snapshot = captureObservation(shellHost(state), state.scope, state.displayConfig);
             if (snapshot === null) {
                 state.log.debug("observe unreadable");
@@ -1685,9 +1640,16 @@ async function runCapture(state: RuntimeState): Promise<void> {
                     cursorHit: facts.cursorHit !== "" ? facts.cursorHit : null,
                 };
             }
+            const presentationMaterial = state.presentation !== null && presentationFence !== null
+                ? state.presentation.deriveIngress(snapshot, closed, presentationFence)
+                : null;
+            if (presentationMaterial !== null) {
+                gestureExtras = { ...(gestureExtras ?? {}), presentation: presentationMaterial };
+            }
             const inner = buildReport(snapshot, closed, delivered, primaryIndex, gestureExtras);
             if (inner === null) {
                 state.log.warn("report encode refused");
+                state.presentation?.invalidate();
                 break;
             }
             // A pre-ready reply has not run the batch. A failed or
@@ -1707,6 +1669,7 @@ async function runCapture(state: RuntimeState): Promise<void> {
                 }
             }
             if (outcome.status !== "ok") {
+                state.presentation?.invalidate();
                 if (inlineBatch.length > 0) {
                     state.commandQueue.splice(0, inlineBatch.length);
                     state.log.warn(`inline batch failed n=${inlineBatch.length} kind=${outcome.kind}`);
@@ -1714,6 +1677,7 @@ async function runCapture(state: RuntimeState): Promise<void> {
                 break;
             }
             if (!outcome.value.reply.ready) {
+                state.presentation?.invalidate();
                 break;
             }
             const value = outcome.value;
@@ -1742,9 +1706,13 @@ async function runCapture(state: RuntimeState): Promise<void> {
             }
             if (value.staleReply) {
                 state.log.debug("capture stale; re-observe fresh");
+                // No stale replay: the already-painted preview
+                // stays until a fresh covering reply re-presents
+                // it; writes and fences stay exactly as they were.
                 continue;
             }
             const followup = applyOutcome(state, value.reply, snapshot);
+            state.presentation?.acceptReply(value.reply);
             if (followup === "apply") {
                 continue;
             }
@@ -1794,6 +1762,22 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         state.log.warn("apply failed");
         return null;
     }
+}
+
+// Synchronous structural fence: retained presentation hides now
+// (focus/view/eligibility/membership changed under it) and the
+// paired invalidation schedules the fresh covering capture.
+function structuralInvalid(state: RuntimeState): void {
+    if (state.disposed) {
+        return;
+    }
+    state.structuralCounter += 1;
+    try {
+        state.presentation?.invalidate();
+    } catch (error) {
+        void error;
+    }
+    noteInvalid(state);
 }
 
 function noteInvalid(state: RuntimeState): void {
@@ -2014,8 +1998,33 @@ export default class OmnitilerExtension extends Extension {
         // and the focus-follows-cursor gate; no foreign settings
         // object is ever written or read for shortcuts.
         state.extensionSettings = state.debugSettings;
+        // Probe + attach the read-only top-bar pager BEFORE the
+        // client is constructed: the declared nonOverlayPager
+        // capability is this attach verdict for the whole enable.
+        const topBarPager = new GnomeTopBarPager({ logger: state.log });
+        let pagerReady = false;
+        try {
+            topBarPager.attach();
+            pagerReady = topBarPager.ready;
+        } catch (error) {
+            void error;
+            pagerReady = false;
+        }
+        try {
+            state.presentation = new GnomePresentationAdapter(createPresentationPort(state), topBarPager);
+        } catch (error) {
+            void error;
+            state.presentation = null;
+            try {
+                topBarPager.dispose();
+            } catch (disposeError) {
+                void disposeError;
+            }
+            pagerReady = false;
+        }
+        state.pagerReady = pagerReady;
         const identity = gnomeIdentity();
-        const capabilities = gnomeCapabilities(...gates);
+        const capabilities = gnomeCapabilities(gates[0], gates[1], pagerReady);
         state.workspaceGates = gates;
         state.focusFollowsCursor = readExtensionBool(state, "focus-follows-cursor");
         try {
@@ -2099,7 +2108,9 @@ export default class OmnitilerExtension extends Extension {
 
     private wireSignals(state: RuntimeState): void {
         const bag = state.signalIds;
-        const onIdle = (): void => noteInvalid(state);
+        // Focus/view/eligibility/membership changes hide retained
+        // presentation synchronously, then schedule fresh capture.
+        const onStructural = (): void => structuralInvalid(state);
         const display = global.display as SignalTarget;
         // GJS signal callbacks are emitter-first: the display is
         // args[0] and the subject window (when present) is args[1].
@@ -2111,13 +2122,32 @@ export default class OmnitilerExtension extends Extension {
             if (win !== undefined && win !== null && typeof win === "object") {
                 wireWindow(state, win);
             }
-            onIdle();
+            onStructural();
         };
         connectSafe(display, "window-created", wireFromSignal, bag);
         connectSafe(display, "window-entered-monitor", wireFromSignal, bag);
         connectSafe(display, "window-left-monitor", wireFromSignal, bag);
-        connectSafe(display, "notify::focus-window", onIdle, bag);
-        connectSafe(display, "workareas-changed", onIdle, bag);
+        connectSafe(display, "notify::focus-window", onStructural, bag);
+        connectSafe(display, "workareas-changed", onStructural, bag);
+        connectSafe(display, "restacked", (): void => {
+            if (state.disposed) {
+                return;
+            }
+            state.presentation?.restack();
+            noteInvalid(state);
+        }, bag);
+        connectSafe(display, "in-fullscreen-changed", (): void => {
+            if (state.disposed) {
+                return;
+            }
+            // No monitor argument on this signal: fence in-flight
+            // witnesses structurally, hide-only retire the covered
+            // output's shapes, then refresh core's suspension
+            // verdict. Unaffected outputs keep their paint.
+            state.structuralCounter += 1;
+            state.presentation?.handleFullscreenChanged();
+            noteInvalid(state);
+        }, bag);
         connectSafe(display, "grab-op-begin", (...args: unknown[]): void => {
             if (state.disposed) {
                 return;
@@ -2162,11 +2192,12 @@ export default class OmnitilerExtension extends Extension {
                 state.grabWindow = null;
                 state.grabUnmanaging = false;
             }
+            state.presentation?.noteGestureTerminal();
         }, bag);
         try {
             const manager = global.display.get_workspace_manager() as SignalTarget;
             for (const signal of ["active-workspace-changed", "workspaces-reordered", "workspace-added", "workspace-removed", "notify::n-workspaces"]) {
-                connectSafe(manager, signal, onIdle, bag);
+                connectSafe(manager, signal, onStructural, bag);
             }
         } catch (error) {
             void error;
@@ -2178,11 +2209,18 @@ export default class OmnitilerExtension extends Extension {
                     return;
                 }
                 fetchDisplayConfig(state);
-                onIdle();
+                onStructural();
             }, bag);
         }
         connectSafe(Main.overview as SignalTarget, "showing", (): void => {
             state.log.debug("overview showing; deferring writes");
+            // Strict immediate hide + structural fence: a capture
+            // derived before the overview must not re-arm shapes
+            // when its reply lands during/after it. The pager is a
+            // panel surface and keeps its projection. "hidden"
+            // re-captures below.
+            state.structuralCounter += 1;
+            state.presentation?.invalidate();
         }, bag);
         connectSafe(Main.overview as SignalTarget, "hidden", (): void => {
             if (!state.disposed) {
@@ -2252,6 +2290,12 @@ export default class OmnitilerExtension extends Extension {
             void error;
         }
         state.inputTracker = null;
+        try {
+            state.presentation?.dispose();
+        } catch (error) {
+            void error;
+        }
+        state.presentation = null;
         removeClutterFilter(state);
         try {
             state.unwatchCapturePause?.();

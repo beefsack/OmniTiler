@@ -12,7 +12,7 @@ import type { DisplayLike, FrameType, Rectangle, StackLayer, WindowActorLike, Wi
 import { captureObservation, nativeStickyOf, outputIdForConnector, windowTypeFor, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../src/observe";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
 import { compatAppendWorkspace, compatRemoveWorkspace, readWindowHints } from "../src/compat";
-import { buildReport } from "../src/extension";
+import { buildReport } from "../src/report";
 import type { WorldReply } from "../../ts/world-client/src/index";
 
 const EMPTY_RETAINED = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
@@ -541,6 +541,9 @@ describe("primary-only producer (M2)", () => {
         const json = buildReport(snap, [], { ...EMPTY_RETAINED }, 0);
         const parsed = JSON.parse(json as string) as Record<string, unknown>;
         assert.equal(parsed.primary, "o-DP-1");
+        const paint = parsed.presentation as Record<string, unknown>;
+        assert.deepEqual(paint.pagerOrder, []);
+        assert.deepEqual(paint.pagerFrames, []);
         const secondaryRow = nativeOf(json).find((n) => n.out === "o-HDMI-1");
         assert.deepEqual(secondaryRow?.order, ["w0"]);
         const rows = windowsOf(json);

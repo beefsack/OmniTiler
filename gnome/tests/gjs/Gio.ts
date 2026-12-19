@@ -216,6 +216,25 @@ const fakeSession = {
     },
 };
 
+class FakeDesktopAppInfo {
+    constructor(private readonly id: string) {}
+
+    launch(uris: string[], _context: unknown): boolean {
+        gjsFake.pagerSettingsLaunches.push({ id: this.id, uris: [...uris] });
+        return true;
+    }
+}
+
+function fakeDesktopAppInfoNew(id: string): FakeDesktopAppInfo | null {
+    return gjsFake.pagerSettingsDesktop === id ? new FakeDesktopAppInfo(id) : null;
+}
+
+function fakeDesktopAppInfoNewFromFilename(filename: string): FakeDesktopAppInfo | null {
+    return gjsFake.pagerSettingsDesktop === filename ? new FakeDesktopAppInfo(filename) : null;
+}
+
+class FakeAppLaunchContext {}
+
 class FakeVariant {
     constructor(
         readonly type: string,
@@ -246,6 +265,11 @@ const GioDefault = {
     },
     Cancellable: FakeCancellable,
     Settings: FakeSettingsImpl,
+    DesktopAppInfo: Object.assign(fakeDesktopAppInfoNew, {
+        new: fakeDesktopAppInfoNew,
+        new_from_filename: fakeDesktopAppInfoNewFromFilename,
+    }),
+    AppLaunchContext: FakeAppLaunchContext,
     Variant: FakeVariant,
     bus_watch_name(
         _busType: number,

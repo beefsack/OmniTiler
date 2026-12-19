@@ -134,6 +134,19 @@ export interface PendingGestureIngress {
     readonly seq: number;
 }
 
+// Exact facts of the grab currently in flight (null between grabs
+// and after the terminal): the adapter joins core preview rows and
+// the underlay move trigger against this snapshot only. A stale
+// barrier grab retained across a generation reset reports its ids
+// with stale=true so no row from the new generation can reuse it.
+export interface ActiveGrabFacts {
+    readonly id: string;
+    readonly token: string | null;
+    readonly kind: "move" | "resize";
+    readonly keyboard: boolean;
+    readonly stale: boolean;
+}
+
 // Clutter.EventType values (clutter-enums.h, stable 48-51).
 export const CLUTTER_EVENT_TYPE_KEY_PRESS = 1;
 export const CLUTTER_EVENT_TYPE_MOTION = 3;
@@ -267,6 +280,20 @@ export class GnomeInputTracker {
 
     isGrabActive(): boolean {
         return this.activeGrab !== null;
+    }
+
+    activeGrabFacts(): ActiveGrabFacts | null {
+        const active = this.activeGrab;
+        if (active === null) {
+            return null;
+        }
+        return Object.freeze({
+            id: active.id,
+            token: active.token,
+            kind: active.kind,
+            keyboard: active.keyboard,
+            stale: active.stale,
+        });
     }
 
     setFocusFollowsCursor(enabled: boolean): void {

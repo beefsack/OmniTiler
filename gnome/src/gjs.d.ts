@@ -432,6 +432,19 @@ declare module "gi://Gio" {
     export const Settings: {
         new (params: { schema_id: string }): SettingsLike;
     };
+    // --- pager additions (delimited) ---
+    export interface AppInfoLike {
+        launch(uris: string[], context: unknown): boolean;
+    }
+
+    export interface DesktopAppInfoLike {
+        new: (id: string) => AppInfoLike | null;
+    }
+
+    export const DesktopAppInfo: DesktopAppInfoLike;
+
+    export class AppLaunchContext {}
+    // --- end pager additions ---
 
     export class Cancellable {
         cancel(): void;
@@ -453,6 +466,8 @@ declare module "gi://Gio" {
         DBus: typeof DBus;
         Cancellable: typeof Cancellable;
         Settings: typeof Settings;
+        DesktopAppInfo: DesktopAppInfoLike;
+        AppLaunchContext: typeof AppLaunchContext;
         bus_watch_name: typeof bus_watch_name;
         bus_unwatch_name: typeof bus_unwatch_name;
     };
@@ -515,6 +530,13 @@ declare module "resource:///org/gnome/shell/ui/main.js" {
         monitors: ReadonlyArray<unknown>;
         primaryMonitor?: unknown;
     };
+    // --- pager additions (delimited) ---
+    export interface PanelLike {
+        addToStatusArea(role: string, indicator: unknown, position?: number, box?: string): unknown;
+        statusArea: Record<string, unknown>;
+    }
+    export const panel: PanelLike;
+    // --- end pager additions ---
     export function get_window_actors(): Array<{ get_meta_window(): WindowLike }>;
     // Main.wm (windowManager.js): addKeybinding delegates to
     // Meta.Display.add_keybinding and returns its action id
@@ -553,3 +575,104 @@ declare module "resource:///org/gnome/shell/extensions/extension.js" {
 
     export default Extension;
 }
+
+// --- pager additions (delimited): St widget surface ---
+declare module "gi://St" {
+    export interface StWidgetLike {
+        add_child(child: unknown): void;
+        destroy(): void;
+    }
+
+    export interface StBoxLayoutLike extends StWidgetLike {}
+
+    export interface StIconLike {
+        destroy(): void;
+    }
+
+    export interface StLabelLike {
+        text: string;
+        set_style(style: string | null): void;
+        destroy(): void;
+    }
+
+    export const BoxLayout: {
+        new (params?: Record<string, unknown>): StBoxLayoutLike;
+    };
+    export const Icon: {
+        new (params?: Record<string, unknown>): StIconLike;
+    };
+    export const Label: {
+        new (params?: Record<string, unknown>): StLabelLike;
+    };
+    export const Widget: {
+        new (params?: Record<string, unknown>): StWidgetLike;
+    };
+
+    const StDefault: {
+        BoxLayout: typeof BoxLayout;
+        Icon: typeof Icon;
+        Label: typeof Label;
+        Widget: typeof Widget;
+    };
+    export default StDefault;
+}
+
+declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
+    import type { StLabelLike } from "gi://St";
+
+    export interface PopupMenuItemLabelActorLike {
+        set_style?(style: string | null): void;
+    }
+
+    export interface PopupMenuItemLike {
+        label: StLabelLike | null;
+        label_actor: PopupMenuItemLabelActorLike | null;
+        setOrnament(ornament: number): void;
+        connect(signal: string, callback: (...args: never[]) => void): number;
+        disconnect(id: number): void;
+        destroy(): void;
+    }
+
+    export interface PopupSeparatorMenuItemLike {
+        destroy(): void;
+    }
+
+    export interface PopupMenuLike {
+        addMenuItem(item: PopupMenuItemLike | PopupSeparatorMenuItemLike, position?: number): void;
+        removeAll(): void;
+        destroy(): void;
+    }
+
+    export const PopupMenuItem: {
+        new (text: string, params?: Record<string, unknown>): PopupMenuItemLike;
+    };
+    export const PopupSeparatorMenuItem: {
+        new (text?: string): PopupSeparatorMenuItemLike;
+    };
+    // popupMenu.js Ornament values (NONE=0, DOT=1, CHECK=2, HIDDEN=3, NO_DOT=4).
+    export const Ornament: {
+        NONE: number;
+        DOT: number;
+        CHECK: number;
+        HIDDEN: number;
+        NO_DOT: number;
+    };
+}
+
+declare module "resource:///org/gnome/shell/ui/panelMenu.js" {
+    import type { PopupMenuLike } from "resource:///org/gnome/shell/ui/popupMenu.js";
+
+    export interface PanelButtonLike {
+        menu: PopupMenuLike | null;
+        add_child(child: unknown): void;
+        destroy(): void;
+        get_parent(): { remove_child(child: unknown): void } | null;
+        connect(signal: string, callback: (...args: never[]) => void): number;
+        disconnect(id: number): void;
+    }
+
+    export const Button: {
+        new (menuAlignment: number, nameText: string): PanelButtonLike;
+    };
+}
+// --- end pager additions ---

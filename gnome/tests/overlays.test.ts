@@ -1,0 +1,1294 @@
+// Offline behaviour of the structural GNOME overlay renderer against
+// fakes mirroring the real GJS shapes: Meta.Window get_frame_rect()
+// boxed rects, WindowActor transform out-param getters returning
+// arrays (Clutter normalized pivot), ClutterActor child-order group
+// methods, and St widget actors defaulting visible+reactive. The
+// window actor allocation deliberately differs from the Meta frame
+// (CSD shadow extents) so geometry-from-frame vs allocation is proven.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+    GnomeOverlayRenderer,
+    type GnomeOverlayAcceptInput,
+    type GnomeOverlayHost,
+    type GnomeOverlayKind,
+    type LiveWindowJoin,
+    type NativeActorLike,
+    type NativeOverlayActorLike,
+    type NativeRectLike,
+    type NativeWindowActorLike,
+    type NativeWindowGroupLike,
+    type NativeWindowLike,
+} from "../src/overlays";
+import type {
+    WorldDragPreview,
+    WorldPresentationBorder,
+    WorldPresentationProjection,
+    WorldPresentationUnderlay,
+} from "../../ts/world-client/src/index";
+
+class FakeSignalTarget {
+    private nextId = 1;
+    private readonly handlers = new Map<number, { readonly signal: string; readonly callback: () => void }>();
+    connectCalls = 0;
+    disconnectCalls = 0;
+
+    connect(signal: string, callback: (...args: never[]) => void): number {
+        this.connectCalls += 1;
+        const id = this.nextId;
+        this.nextId += 1;
+        this.handlers.set(id, { signal, callback: callback as () => void });
+        return id;
+    }
+
+    disconnect(id: number): void {
+        this.disconnectCalls += 1;
+        this.handlers.delete(id);
+    }
+
+    emit(signal: string): void {
+        for (const handler of [...this.handlers.values()]) {
+            if (handler.signal === signal) {
+                handler.callback();
+            }
+        }
+    }
+
+    handlerCount(): number {
+        return this.handlers.size;
+    }
+}
+
+class FakeGroup extends FakeSignalTarget implements NativeWindowGroupLike {
+    readonly childrenArr: NativeActorLike[] = [];
+    getChildrenThrows = false;
+    failBelowPin = false;
+    pinCalls = 0;
+    getChildrenCalls = 0;
+
+    get_children(): readonly NativeActorLike[] {
+        this.getChildrenCalls += 1;
+        if (this.getChildrenThrows) {
+            throw new Error("group unreadable");
+        }
+        return [...this.childrenArr];
+    }
+
+    get_parent(): NativeActorLike | null {
+        return null;
+    }
+
+    detach(child: NativeActorLike): void {
+        const index = this.childrenArr.indexOf(child);
+        if (index >= 0) {
+            this.childrenArr.splice(index, 1);
+        }
+        if (child instanceof FakeActorBase && child.parent === this) {
+            child.parent = null;
+        }
+    }
+
+    attachAt(child: NativeActorLike, index: number): void {
+        // Real Clutter: an actor has one parent; detach from wherever
+        // it currently lives before inserting at the clamped index.
+        if (child instanceof FakeActorBase && child.parent instanceof FakeGroup) {
+            child.parent.detach(child);
+        } else {
+            this.detach(child);
+        }
+        const at = Math.max(0, Math.min(index, this.childrenArr.length));
+        this.childrenArr.splice(at, 0, child);
+        if (child instanceof FakeActorBase) {
+            child.parent = this;
+        }
+    }
+
+    moveToTop(child: NativeActorLike): void {
+        this.attachAt(child, this.childrenArr.length);
+    }
+
+    insert_child_above(child: NativeActorLike, sibling: NativeActorLike | null): void {
+        this.pinCalls += 1;
+        if (child instanceof FakeActorBase && child.parent instanceof FakeGroup) {
+            child.parent.detach(child);
+        } else {
+            this.detach(child);
+        }
+        if (sibling === null) {
+            this.childrenArr.push(child);
+        } else {
+            const index = this.childrenArr.indexOf(sibling);
+            this.childrenArr.splice(index < 0 ? this.childrenArr.length : index + 1, 0, child);
+        }
+        if (child instanceof FakeActorBase) {
+            child.parent = this;
+        }
+    }
+
+    insert_child_below(child: NativeActorLike, sibling: NativeActorLike | null): void {
+        this.pinCalls += 1;
+        if (this.failBelowPin) {
+            return;
+        }
+        if (child instanceof FakeActorBase && child.parent instanceof FakeGroup) {
+            child.parent.detach(child);
+        } else {
+            this.detach(child);
+        }
+        if (sibling === null) {
+            this.childrenArr.unshift(child);
+        } else {
+            const index = this.childrenArr.indexOf(sibling);
+            this.childrenArr.splice(index < 0 ? 0 : index, 0, child);
+        }
+        if (child instanceof FakeActorBase) {
+            child.parent = this;
+        }
+    }
+
+    set_child_above_sibling(child: NativeActorLike, sibling: NativeActorLike | null): void {
+        this.insert_child_above(child, sibling);
+    }
+
+    set_child_below_sibling(child: NativeActorLike, sibling: NativeActorLike | null): void {
+        this.insert_child_below(child, sibling);
+    }
+
+    remove_child(child: NativeActorLike): void {
+        this.detach(child);
+    }
+}
+
+abstract class FakeActorBase extends FakeSignalTarget implements NativeActorLike {
+    parent: NativeActorLike | null = null;
+
+    get_parent(): NativeActorLike | null {
+        return this.parent;
+    }
+
+    detachFromParent(): void {
+        const parent = this.parent;
+        if (parent instanceof FakeGroup) {
+            parent.detach(this);
+        } else {
+            this.parent = null;
+        }
+    }
+}
+
+class FakeWindowActor extends FakeActorBase implements NativeWindowActorLike {
+    // MetaWindowActor-specific (meta-window-actor.h); plain Clutter
+    // actors such as FakeOverlayActor deliberately lack this method.
+    destroyedFlag = false;
+    translation: readonly [number, number] = [0, 0];
+    scale: readonly [number, number] = [1, 1];
+    pivotNorm: readonly [number, number] = [0, 0];
+    pivotKnown = true;
+    translationThrows = false;
+    scaleThrows = false;
+    allocationKnown = true;
+    allocPos: readonly [number, number] = [0, 0];
+    allocSize: readonly [number, number] = [0, 0];
+    visibleFlag = true;
+    positionReads = 0;
+    sizeReads = 0;
+
+    get_translation(): readonly number[] {
+        if (this.translationThrows) {
+            throw new Error("translation unreadable");
+        }
+        return [...this.translation];
+    }
+
+    get_scale(): readonly number[] {
+        if (this.scaleThrows) {
+            throw new Error("scale unreadable");
+        }
+        return [...this.scale];
+    }
+
+    get_pivot_point(): readonly number[] {
+        if (!this.pivotKnown) {
+            throw new Error("pivot unreadable");
+        }
+        return [...this.pivotNorm];
+    }
+
+    get_position(): readonly number[] {
+        this.positionReads += 1;
+        if (!this.allocationKnown) {
+            throw new Error("allocation unreadable");
+        }
+        return [...this.allocPos];
+    }
+
+    get_size(): readonly number[] {
+        this.sizeReads += 1;
+        if (!this.allocationKnown) {
+            throw new Error("allocation unreadable");
+        }
+        return [...this.allocSize];
+    }
+
+    get_visible(): boolean {
+        return this.visibleFlag;
+    }
+
+    is_destroyed(): boolean {
+        return this.destroyedFlag;
+    }
+
+    destroyWindowActor(): void {
+        if (this.destroyedFlag) {
+            return;
+        }
+        this.destroyedFlag = true;
+        this.emit("destroy");
+        this.detachFromParent();
+    }
+}
+
+class FakeWindow extends FakeSignalTarget implements NativeWindowLike {
+    destroyedFlag = false;
+    fullscreenFlag = false;
+
+    constructor(
+        public frame: NativeRectLike | null,
+        public readonly actor: FakeWindowActor,
+    ) {
+        super();
+    }
+
+    get_frame_rect(): NativeRectLike | null {
+        if (this.destroyedFlag) {
+            throw new Error("disposed window");
+        }
+        return this.frame === null ? null : { ...this.frame };
+    }
+
+    get_compositor_private(): NativeWindowActorLike | null {
+        return this.actor;
+    }
+
+    is_fullscreen(): boolean {
+        return this.fullscreenFlag;
+    }
+}
+
+class FakeOverlayActor extends FakeActorBase implements NativeOverlayActorLike {
+    destroyedFlag = false;
+    readonly events: string[] = [];
+    visibleFlag = true;
+    reactive = true;
+    opacity = 255;
+    pos: readonly [number, number] = [0, 0];
+    size: readonly [number, number] = [0, 0];
+    trans: readonly [number, number, number] = [0, 0, 0];
+    scaleV: readonly [number, number] = [1, 1];
+    pivotV: readonly [number, number] = [0, 0];
+    hideCalls = 0;
+    showCalls = 0;
+    destroyCalls = 0;
+
+    hide(): void {
+        this.hideCalls += 1;
+        this.visibleFlag = false;
+        this.events.push("hide");
+    }
+
+    show(): void {
+        this.showCalls += 1;
+        this.visibleFlag = true;
+        this.events.push("show");
+    }
+
+    destroy(): void {
+        this.destroyCalls += 1;
+        this.destroyedFlag = true;
+        this.visibleFlag = false;
+        this.events.push("destroy");
+        this.emit("destroy");
+        this.detachFromParent();
+    }
+
+    set_position(x: number, y: number): void {
+        this.pos = [x, y];
+    }
+
+    set_size(width: number, height: number): void {
+        this.size = [width, height];
+    }
+
+    set_reactive(reactive: boolean): void {
+        this.reactive = reactive;
+    }
+
+    set_translation(x: number, y: number, z: number): void {
+        this.trans = [x, y, z];
+    }
+
+    set_scale(x: number, y: number): void {
+        this.scaleV = [x, y];
+    }
+
+    set_pivot_point(x: number, y: number): void {
+        this.pivotV = [x, y];
+    }
+}
+
+interface WindowEntry {
+    readonly window: FakeWindow;
+    readonly actor: FakeWindowActor;
+    readonly out: string;
+}
+
+interface HarnessOptions {
+    readonly underlayMode?: "omit" | "flag" | "fn";
+}
+
+interface Harness {
+    readonly renderer: GnomeOverlayRenderer;
+    readonly group: FakeGroup;
+    readonly otherGroup: FakeGroup;
+    readonly tokens: Map<string, WindowEntry>;
+    readonly created: Record<GnomeOverlayKind, FakeOverlayActor[]>;
+    readonly borderStyles: Array<{ width: number | null; radius: number | null }>;
+    overview: boolean;
+    underlayAccepted: boolean;
+    currentHook: ((win: string) => LiveWindowJoin | null | undefined) | null;
+    addWindow(
+        token: string,
+        out: string,
+        frame: NativeRectLike,
+        options?: { allocPos?: readonly [number, number]; allocSize?: readonly [number, number]; index?: number },
+    ): WindowEntry;
+    overlay(kind: GnomeOverlayKind): FakeOverlayActor;
+    canPaint(out: string): void;
+    setCanPaint(out: string, value: boolean): void;
+}
+
+function makeHarness(options: HarnessOptions = {}): Harness {
+    const group = new FakeGroup();
+    const otherGroup = new FakeGroup();
+    const tokens = new Map<string, WindowEntry>();
+    const created: Record<GnomeOverlayKind, FakeOverlayActor[]> = { border: [], underlay: [], preview: [] };
+    const paintGate = new Map<string, boolean>();
+    const borderStyles: Array<{ width: number | null; radius: number | null }> = [];
+    const state = {
+        overview: false,
+        underlayAccepted: false,
+        currentHook: null as Harness["currentHook"],
+    };
+    const mode = options.underlayMode ?? "flag";
+    const host: GnomeOverlayHost = {
+        windowGroup: group,
+        createWidget: (_kind: GnomeOverlayKind): NativeOverlayActorLike => {
+            const actor = new FakeOverlayActor();
+            created[_kind].push(actor);
+            return actor;
+        },
+        current: (win: string): LiveWindowJoin | null => {
+            if (state.currentHook !== null) {
+                const hooked = state.currentHook(win);
+                if (hooked !== undefined) {
+                    return hooked;
+                }
+            }
+            const entry = tokens.get(win);
+            return entry === undefined ? null : entry;
+        },
+        canPaint: (out: string): boolean => {
+            if (state.overview) {
+                return false;
+            }
+            return paintGate.get(out) !== false;
+        },
+        ...(mode === "omit"
+            ? {}
+            : mode === "fn"
+              ? {
+                    acceptUnderlay: (): boolean => state.underlayAccepted,
+                }
+              : {
+                    // Boolean read live through a getter-backed host in
+                    // tests below via setUnderlayAccepted on the harness.
+                    acceptUnderlay: true,
+                }),
+        applyBorderStyle: (_actor: NativeOverlayActorLike, border: WorldPresentationBorder): void => {
+            borderStyles.push({ width: border.width, radius: border.radius });
+        },
+    };
+    const harness: Harness = {
+        renderer: new GnomeOverlayRenderer(host),
+        group,
+        otherGroup,
+        tokens,
+        created,
+        borderStyles,
+        get overview(): boolean {
+            return state.overview;
+        },
+        set overview(value: boolean) {
+            state.overview = value;
+        },
+        get underlayAccepted(): boolean {
+            return state.underlayAccepted;
+        },
+        set underlayAccepted(value: boolean) {
+            state.underlayAccepted = value;
+            if (mode === "flag") {
+                Object.defineProperty(host, "acceptUnderlay", { value, configurable: true });
+            }
+        },
+        get currentHook(): Harness["currentHook"] {
+            return state.currentHook;
+        },
+        set currentHook(value: Harness["currentHook"]) {
+            state.currentHook = value;
+        },
+        addWindow(token, out, frame, opts = {}) {
+            const actor = new FakeWindowActor();
+            actor.allocPos = opts.allocPos ?? [frame.x - 20, frame.y - 20];
+            actor.allocSize = opts.allocSize ?? [frame.width + 40, frame.height + 40];
+            const window = new FakeWindow({ ...frame }, actor);
+            const entry: WindowEntry = { window, actor, out };
+            tokens.set(token, entry);
+            const index = opts.index ?? group.childrenArr.length;
+            group.attachAt(actor, index);
+            return entry;
+        },
+        overlay(kind: GnomeOverlayKind): FakeOverlayActor {
+            const actor = created[kind].at(-1);
+            assert.ok(actor !== undefined, `expected a ${kind} overlay actor`);
+            return actor;
+        },
+        canPaint(out: string): void {
+            paintGate.set(out, true);
+            void out;
+        },
+        setCanPaint(out: string, value: boolean): void {
+            paintGate.set(out, value);
+        },
+    };
+    void harness.canPaint;
+    return harness;
+}
+
+function borderDescriptor(overrides: Partial<WorldPresentationBorder> = {}): WorldPresentationBorder {
+    return {
+        visible: true,
+        reason: "",
+        subject: "win-a",
+        outsets: [6, 6, 6, 6],
+        width: 6,
+        radius: 4,
+        witness: { win: "win-a", obs: "1", frame: [999, 999, 10, 10], foreground: "win-a" },
+        ...overrides,
+    };
+}
+
+function hiddenBorder(): WorldPresentationBorder {
+    return { visible: false, reason: "disabled", subject: null, outsets: null, width: null, radius: null, witness: null };
+}
+
+function projection(input: {
+    foreground?: string;
+    border?: WorldPresentationBorder;
+    underlay?: WorldPresentationUnderlay;
+}): WorldPresentationProjection {
+    return {
+        foreground: input.foreground ?? "win-a",
+        border: input.border ?? borderDescriptor(),
+        underlay: input.underlay ?? { status: "hidden", reason: "idle", baseRev: null },
+    };
+}
+
+function foundUnderlay(members: readonly string[], outer: readonly [number, number, number, number]): WorldPresentationUnderlay {
+    return {
+        status: "found",
+        reason: "",
+        baseRev: "7",
+        homeOut: "out-1",
+        homeWs: "ws-1",
+        group: "grp-1",
+        leaf: "leaf-win-a",
+        win: "win-a",
+        union: [100, 100, 800, 600],
+        outer: [...outer] as [number, number, number, number],
+        members: members.map((win) => ({ leaf: `leaf-${win}`, win, rect: [100, 100, 800, 600] as [number, number, number, number] })),
+    };
+}
+
+function acceptInput(
+    presentation: WorldPresentationProjection,
+    preview: WorldDragPreview | null = null,
+    suspendedOutput: string | null = null,
+): GnomeOverlayAcceptInput {
+    return { presentation, preview, suspendedOutput };
+}
+
+function validPreview(overrides: Partial<WorldDragPreview> = {}): WorldDragPreview {
+    return {
+        id: "9",
+        rev: "4",
+        domainOut: "out-1",
+        domainWs: "ws-1",
+        sourceOut: "out-1",
+        sourceWs: "ws-1",
+        rect: [120, 130, 400, 300],
+        hover: null,
+        win: "win-b",
+        ...overrides,
+    };
+}
+
+const FRAME_A: NativeRectLike = { x: 100, y: 100, width: 800, height: 600 };
+
+describe("GnomeOverlayRenderer border", () => {
+    it("allocates lazily, strict-hides before show, and stays non-reactive without touching opacity", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        const hidden = harness.renderer.accept(acceptInput(projection({ border: hiddenBorder() })));
+        assert.deepEqual(
+            [hidden.borderShown, hidden.underlayShown, hidden.previewShown],
+            [false, false, false],
+        );
+        assert.equal(harness.created.border.length, 0);
+        assert.equal(harness.created.underlay.length, 0);
+        assert.equal(harness.created.preview.length, 0);
+
+        const shown = harness.renderer.accept(acceptInput(projection({})));
+        const border = harness.overlay("border");
+        assert.equal(shown.borderShown, true);
+        assert.equal(harness.created.border.length, 1);
+        assert.equal(harness.created.underlay.length, 0);
+        assert.equal(border.reactive, false);
+        assert.equal(border.opacity, 255);
+        // Plain St.Widget shape: no is_destroyed expando required.
+        assert.equal("is_destroyed" in border, false);
+        assert.ok(border.events.indexOf("hide") >= 0 && border.events.indexOf("hide") < border.events.indexOf("show"));
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4 }]);
+    });
+
+    it("sizes from the live Meta frame (never actor shadow bounds) and follows movement signals", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A, { allocPos: [80, 70], allocSize: [840, 660] });
+        const result = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(result.borderShown, true);
+        const border = harness.overlay("border");
+        assert.deepEqual(border.pos, [94, 94]);
+        assert.deepEqual(border.size, [812, 612]);
+        assert.equal(border.get_parent(), harness.group);
+        assert.ok(harness.group.childrenArr.indexOf(border) > harness.group.childrenArr.indexOf(entry.actor));
+        assert.equal(entry.actor.positionReads, 0);
+        assert.equal(entry.actor.sizeReads, 0);
+
+        entry.window.frame = { x: 150, y: 120, width: 700, height: 500 };
+        entry.window.emit("position-changed");
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.deepEqual(border.size, [712, 512]);
+        assert.equal(border.visibleFlag, true);
+        assert.equal(entry.actor.positionReads, 0);
+    });
+
+    it("mirrors unit-scale translation with zero pivot and never reads actor allocation", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.translation = [10, -5];
+        entry.actor.pivotNorm = [0.5, 0.5];
+        harness.renderer.accept(acceptInput(projection({})));
+        const border = harness.overlay("border");
+        assert.deepEqual(border.trans, [10, -5, 0]);
+        assert.deepEqual(border.scaleV, [1, 1]);
+        assert.deepEqual(border.pivotV, [0, 0]);
+        assert.equal(entry.actor.positionReads, 0);
+        assert.equal(entry.actor.sizeReads, 0);
+
+        entry.actor.translation = [20, 3];
+        entry.actor.emit("notify::translation-y");
+        assert.deepEqual(border.trans, [20, 3, 0]);
+    });
+
+    it("builds the same-parent affine for nonzero scales with a shadow-offset allocation", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A, { allocPos: [80, 70], allocSize: [840, 660] });
+        entry.actor.translation = [10, -5];
+        entry.actor.scale = [2, 0.5];
+        entry.actor.pivotNorm = [0.5, 0.5];
+        const result = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(result.borderShown, true);
+        const border = harness.overlay("border");
+        // Untransformed geometry still comes from the Meta frame.
+        assert.deepEqual(border.pos, [94, 94]);
+        assert.deepEqual(border.size, [812, 612]);
+        assert.deepEqual(border.pivotV, [0, 0]);
+        assert.deepEqual(border.scaleV, [2, 0.5]);
+        // P_parent=(80+.5*840, 70+.5*660)=(500,400); B=(94,94)
+        // Tx=10+(1-2)*(500-94)=-396; Ty=-5+(1-.5)*(400-94)=148.
+        assert.deepEqual(border.trans, [-396, 148, 0]);
+        assert.ok(entry.actor.positionReads > 0 && entry.actor.sizeReads > 0);
+        // Painted correspondence for a frame corner under both affines.
+        const sourcePainted: readonly [number, number] = [
+            500 + 10 + 2 * (100 - 500),
+            400 - -5 * 0 + -5 + 0.5 * (100 - 400),
+        ];
+        const borderPainted: readonly [number, number] = [94 + border.trans[0]! + 2 * (100 - 94), 94 + border.trans[1]! + 0.5 * (100 - 94)];
+        assert.deepEqual(borderPainted, sourcePainted);
+    });
+
+    it("drops border paint under unknown non-unit transform, then recovers on restack", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [2, 1];
+        entry.actor.allocationKnown = false;
+        const failed = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(failed.borderShown, false);
+        const border = harness.overlay("border");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(border.showCalls, 0);
+
+        entry.actor.allocationKnown = true;
+        const recovered = harness.renderer.restack();
+        assert.equal(recovered.borderShown, true);
+        assert.equal(border.visibleFlag, true);
+    });
+
+    it("fails closed when a present transform getter throws or is nonfinite without property proof", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+
+        entry.actor.translationThrows = true;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        assert.equal(harness.overlay("border").visibleFlag, false);
+
+        entry.actor.translationThrows = false;
+        entry.actor.scale = [Number.NaN, 1];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        assert.equal(harness.overlay("border").visibleFlag, false);
+
+        entry.actor.scale = [1, 1];
+        entry.actor.scaleThrows = true;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+
+        entry.actor.scaleThrows = false;
+        entry.actor.pivotKnown = false;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+
+        // A throwing property read is no proof either, and must not escape.
+        entry.actor.pivotKnown = true;
+        entry.actor.translationThrows = true;
+        const throwingProps = entry.actor as unknown as Record<string, number | undefined>;
+        throwingProps["translation_y"] = 3;
+        Object.defineProperty(entry.actor, "translation_x", {
+            configurable: true,
+            get(): number {
+                throw new Error("translation_x unreadable");
+            },
+        });
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        Object.defineProperty(entry.actor, "translation_x", {
+            configurable: true, writable: true, enumerable: true, value: undefined,
+        });
+        entry.actor.translationThrows = false;
+        throwingProps["translation_y"] = undefined;
+
+        const recovered = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(recovered.borderShown, true);
+        assert.equal(harness.overlay("border").visibleFlag, true);
+    });
+
+    it("uses valid native properties when a present getter throws and retains frame-only identity without any surface", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+
+        const props = entry.actor as unknown as Record<string, number | undefined>;
+        entry.actor.translationThrows = true;
+        props["translation_x"] = 7;
+        props["translation_y"] = -3;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        const border = harness.overlay("border");
+        assert.deepEqual(border.trans, [7, -3, 0]);
+        assert.deepEqual(border.scaleV, [1, 1]);
+
+        // A valid getter result wins over stale properties (no read on the hot path).
+        entry.actor.translationThrows = false;
+        entry.actor.translation = [4, 5];
+        entry.actor.scaleThrows = true;
+        props["scale_x"] = 1;
+        props["scale_y"] = 1;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        assert.deepEqual(border.trans, [4, 5, 0]);
+        assert.deepEqual(border.scaleV, [1, 1]);
+
+        entry.actor.scaleThrows = false;
+        entry.actor.pivotKnown = false;
+        props["pivot_point_x"] = 0;
+        props["pivot_point_y"] = 0;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+
+        // No usable surface for any component: frame-only identity fallback.
+        const actorRecord = entry.actor as unknown as Record<string, unknown>;
+        actorRecord["get_translation"] = undefined;
+        actorRecord["get_scale"] = undefined;
+        actorRecord["get_pivot_point"] = undefined;
+        props["translation_x"] = undefined;
+        props["translation_y"] = undefined;
+        props["scale_x"] = undefined;
+        props["scale_y"] = undefined;
+        props["pivot_point_x"] = undefined;
+        props["pivot_point_y"] = undefined;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        assert.deepEqual(border.pos, [94, 94]);
+        assert.deepEqual(border.size, [812, 612]);
+        assert.deepEqual(border.trans, [0, 0, 0]);
+        assert.deepEqual(border.scaleV, [1, 1]);
+        assert.equal(entry.actor.positionReads, 0);
+        assert.equal(entry.actor.sizeReads, 0);
+    });
+
+    it("enforces exact foreground joins and safety gates, recovering transiently without latching", () => {
+        const harness = makeHarness();
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A);
+        const entryX = harness.addWindow("win-x", "out-1", { x: 0, y: 0, width: 100, height: 100 });
+
+        const badWitness = harness.renderer.accept(
+            acceptInput(projection({ border: borderDescriptor({ witness: { win: "win-a", obs: "1", frame: [0, 0, 1, 1], foreground: "win-x" } }) })),
+        );
+        assert.equal(badWitness.borderShown, false);
+
+        const badSubject = harness.renderer.accept(
+            acceptInput(projection({ border: borderDescriptor({ subject: "win-x" }) })),
+        );
+        assert.equal(badSubject.borderShown, false);
+
+        // Foreground and subject resolutions for the same token
+        // must agree on the exact window/actor objects within one
+        // accept: a join that flips between calls fails closed
+        // instead of painting above the wrong window.
+        let calls = 0;
+        harness.currentHook = (win: string): LiveWindowJoin | null | undefined => {
+            if (win !== "win-a") {
+                return undefined;
+            }
+            calls += 1;
+            return calls === 1 ? entryX : undefined;
+        };
+        const mismatched = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(mismatched.borderShown, false);
+        harness.currentHook = null;
+
+        harness.tokens.delete("win-a");
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        harness.tokens.set("win-a", entryA);
+
+        entryA.window.fullscreenFlag = true;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        entryA.window.fullscreenFlag = false;
+
+        harness.overview = true;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        harness.overview = false;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+    });
+
+    it("disconnects the old anchor on re-anchor and ignores its later movement", () => {
+        const harness = makeHarness();
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A);
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+        harness.renderer.accept(acceptInput(projection({})));
+        const border = harness.overlay("border");
+        assert.ok(entryA.window.handlerCount() > 0);
+
+        const reanchored = harness.renderer.accept(
+            acceptInput(
+                projection({
+                    foreground: "win-b",
+                    border: borderDescriptor({
+                        subject: "win-b",
+                        witness: { win: "win-b", obs: "2", frame: [0, 0, 1, 1], foreground: "win-b" },
+                    }),
+                }),
+            ),
+        );
+        assert.equal(reanchored.borderShown, true);
+        assert.equal(entryA.window.handlerCount(), 0);
+        assert.equal(entryA.actor.handlerCount(), 0);
+        assert.ok(entryB.window.handlerCount() > 0);
+        assert.deepEqual(border.pos, [294, 294]);
+
+        entryA.window.frame = { x: 0, y: 0, width: 50, height: 50 };
+        entryA.window.emit("position-changed");
+        assert.deepEqual(border.pos, [294, 294]);
+    });
+});
+
+describe("GnomeOverlayRenderer underlay", () => {
+    function underlayHarness(mode: "omit" | "flag" | "fn" = "flag"): Harness {
+        const harness = makeHarness({ underlayMode: mode });
+        harness.addWindow("win-x", "out-1", { x: 0, y: 0, width: 900, height: 700 }, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 110, y: 110, width: 500, height: 400 }, { index: 1 });
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 2 });
+        harness.addWindow("win-c", "out-1", { x: 200, y: 200, width: 300, height: 300 }, { index: 3 });
+        return harness;
+    }
+
+    it("pins below the lowest visible member with the core outer rect verbatim", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b", "win-c"], [90, 90, 900, 700]);
+        const result = harness.renderer.accept(acceptInput(projection({ underlay: found })));
+        assert.equal(result.underlayShown, true);
+        assert.equal(result.underlayStackingFailed, false);
+        assert.deepEqual(result.underlay, found);
+        const actor = harness.overlay("underlay");
+        assert.deepEqual(actor.pos, [90, 90]);
+        assert.deepEqual(actor.size, [900, 700]);
+        assert.equal(actor.get_parent(), harness.group);
+        const underlayIndex = harness.group.childrenArr.indexOf(actor);
+        for (const token of ["win-a", "win-b", "win-c"]) {
+            const member = harness.tokens.get(token);
+            assert.ok(member !== undefined);
+            assert.ok(underlayIndex < harness.group.childrenArr.indexOf(member.actor), `${token} above underlay`);
+        }
+        // Member frames moved: restack still paints the accepted outer verbatim.
+        const entryB = harness.tokens.get("win-b");
+        assert.ok(entryB !== undefined);
+        entryB.window.frame = { x: 500, y: 500, width: 10, height: 10 };
+        const restacked = harness.renderer.restack();
+        assert.equal(restacked.underlayShown, true);
+        assert.deepEqual(actor.pos, [90, 90]);
+        assert.deepEqual(actor.size, [900, 700]);
+    });
+
+    it("degrades to unrepresentable under the explicit failed-live-proof host gate, without latching", () => {
+        const omitted = underlayHarness("omit");
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        const gated = omitted.renderer.accept(acceptInput(projection({ underlay: found })));
+        assert.equal(gated.underlayShown, false);
+        assert.equal(gated.borderShown, true);
+        assert.equal(gated.underlayStackingFailed, false);
+        assert.deepEqual(gated.underlay, { status: "hidden", reason: "unrepresentable", baseRev: "7" });
+        assert.equal(omitted.created.underlay.length, 0);
+
+        const flagged = underlayHarness("fn");
+        assert.equal(flagged.renderer.accept(acceptInput(projection({ underlay: found }))).underlayShown, false);
+        flagged.underlayAccepted = true;
+        const proven = flagged.renderer.accept(acceptInput(projection({ underlay: found })));
+        assert.equal(proven.underlayShown, true);
+        assert.deepEqual(proven.underlay, found);
+    });
+
+    it("reports actual stacking failure separately and recovers per-capture on restack", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        assert.equal(harness.renderer.accept(acceptInput(projection({ underlay: found }))).underlayShown, true);
+
+        harness.group.moveToTop(harness.overlay("underlay"));
+        harness.group.failBelowPin = true;
+        const failed = harness.renderer.restack();
+        assert.equal(failed.underlayShown, false);
+        assert.equal(failed.underlayStackingFailed, true);
+        assert.deepEqual(failed.underlay, { status: "hidden", reason: "unrepresentable", baseRev: "7" });
+        assert.equal(harness.overlay("underlay").visibleFlag, false);
+
+        harness.group.failBelowPin = false;
+        const recovered = harness.renderer.restack();
+        assert.equal(recovered.underlayShown, true);
+        assert.equal(recovered.underlayStackingFailed, false);
+    });
+
+    it("keeps Overview and stale-member hides transient (suspended/pending), never stacking failures", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        assert.equal(harness.renderer.accept(acceptInput(projection({ underlay: found }))).underlayShown, true);
+
+        harness.overview = true;
+        const overviewHidden = harness.renderer.restack();
+        assert.equal(overviewHidden.underlayShown, false);
+        assert.equal(overviewHidden.underlayStackingFailed, false);
+        assert.deepEqual(overviewHidden.underlay, { status: "hidden", reason: "suspended", baseRev: "7" });
+        harness.overview = false;
+        assert.equal(harness.renderer.restack().underlayShown, true);
+
+        const entryA = harness.tokens.get("win-a");
+        assert.ok(entryA !== undefined);
+        harness.tokens.delete("win-a");
+        const stale = harness.renderer.restack();
+        assert.equal(stale.underlayShown, false);
+        assert.equal(stale.underlayStackingFailed, false);
+        assert.deepEqual(stale.underlay, { status: "hidden", reason: "pending", baseRev: "7" });
+        harness.tokens.set("win-a", entryA);
+        assert.equal(harness.renderer.restack().underlayShown, true);
+    });
+
+    it("treats a reparented focused actor as stacking failure, then recovers when restored", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        harness.renderer.accept(acceptInput(projection({ underlay: found })));
+        const entryA = harness.tokens.get("win-a");
+        assert.ok(entryA !== undefined);
+
+        harness.otherGroup.attachAt(entryA.actor, 0);
+        const displaced = harness.renderer.restack();
+        assert.equal(displaced.borderShown, false);
+        assert.equal(displaced.underlayShown, false);
+        assert.equal(displaced.underlayStackingFailed, true);
+        assert.deepEqual(displaced.underlay, { status: "hidden", reason: "unrepresentable", baseRev: "7" });
+
+        harness.group.attachAt(entryA.actor, 2);
+        const restored = harness.renderer.restack();
+        assert.equal(restored.underlayShown, true);
+        assert.equal(restored.borderShown, true);
+    });
+
+    it("fails closed on a visible non-focused member reparented out of the group, then recovers", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        assert.equal(harness.renderer.accept(acceptInput(projection({ underlay: found }))).underlayShown, true);
+        const entryB = harness.tokens.get("win-b");
+        assert.ok(entryB !== undefined);
+
+        harness.otherGroup.attachAt(entryB.actor, 0);
+        const displaced = harness.renderer.restack();
+        assert.equal(displaced.underlayShown, false);
+        assert.equal(displaced.underlayStackingFailed, true);
+        assert.deepEqual(displaced.underlay, { status: "hidden", reason: "unrepresentable", baseRev: "7" });
+        assert.equal(harness.overlay("underlay").visibleFlag, false);
+        assert.equal(displaced.borderShown, true);
+
+        harness.group.attachAt(entryB.actor, 1);
+        assert.equal(harness.renderer.restack().underlayShown, true);
+    });
+
+    it("fails closed as pending (never falsely proven) when a non-focused member join is unreadable", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        assert.equal(harness.renderer.accept(acceptInput(projection({ underlay: found }))).underlayShown, true);
+        const entryB = harness.tokens.get("win-b");
+        assert.ok(entryB !== undefined);
+        harness.tokens.delete("win-b");
+
+        const stale = harness.renderer.restack();
+        assert.equal(stale.underlayShown, false);
+        assert.equal(stale.underlayStackingFailed, false);
+        assert.deepEqual(stale.underlay, { status: "hidden", reason: "pending", baseRev: "7" });
+
+        harness.tokens.set("win-b", entryB);
+        assert.equal(harness.renderer.restack().underlayShown, true);
+    });
+
+    it("skips only positively invisible members, even when reparented out of the group", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        assert.equal(harness.renderer.accept(acceptInput(projection({ underlay: found }))).underlayShown, true);
+        const entryA = harness.tokens.get("win-a");
+        const entryB = harness.tokens.get("win-b");
+        assert.ok(entryA !== undefined && entryB !== undefined);
+
+        entryB.actor.visibleFlag = false;
+        harness.otherGroup.attachAt(entryB.actor, 0);
+        const result = harness.renderer.restack();
+        assert.equal(result.underlayShown, true);
+        assert.equal(result.underlayStackingFailed, false);
+        assert.ok(harness.group.childrenArr.indexOf(harness.overlay("underlay")) < harness.group.childrenArr.indexOf(entryA.actor));
+    });
+
+    it("reads window-group children once per underlay pass (plus one post-pin snapshot)", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 200, y: 200, width: 300, height: 300 }, { index: 1 });
+        harness.addWindow("win-c", "out-1", { x: 300, y: 300, width: 200, height: 200 }, { index: 2 });
+        const found = foundUnderlay(["win-a", "win-b", "win-c"], [90, 90, 900, 700]);
+        const input = acceptInput(projection({ border: hiddenBorder(), underlay: found }));
+
+        harness.group.getChildrenCalls = 0;
+        assert.equal(harness.renderer.accept(input).underlayShown, true);
+        assert.equal(harness.group.getChildrenCalls, 2);
+
+        harness.group.getChildrenCalls = 0;
+        assert.equal(harness.renderer.restack().underlayShown, true);
+        assert.equal(harness.group.getChildrenCalls, 1);
+    });
+});
+
+describe("GnomeOverlayRenderer preview and restack", () => {
+    it("renders the validated preview verbatim above the foreground, hiding unproven or gated previews only", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        const withPreview = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(withPreview.previewShown, true);
+        const preview = harness.overlay("preview");
+        assert.deepEqual(preview.pos, [120, 130]);
+        assert.deepEqual(preview.size, [400, 300]);
+        const entryA = harness.tokens.get("win-a");
+        assert.ok(entryA !== undefined);
+        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryA.actor));
+
+        const unproven = harness.renderer.accept(
+            acceptInput(projection({}), validPreview({ id: "" })),
+        );
+        assert.equal(unproven.previewShown, false);
+        assert.equal(unproven.borderShown, true);
+        assert.equal(preview.visibleFlag, false);
+
+        harness.setCanPaint("out-2", false);
+        const gated = harness.renderer.accept(
+            acceptInput(projection({}), validPreview({ sourceOut: "out-2", rect: [1, 2, 30, 40] })),
+        );
+        assert.equal(gated.previewShown, false);
+        assert.equal(gated.borderShown, true);
+
+        harness.setCanPaint("out-2", true);
+        const crossOutput = acceptInput(projection({}), validPreview({ domainOut: "out-2" }));
+        assert.equal(harness.renderer.accept(crossOutput).previewShown, true);
+        harness.setCanPaint("out-2", false);
+        assert.equal(harness.renderer.restack().previewShown, false);
+        assert.equal(preview.visibleFlag, false);
+    });
+
+    it("pins the preview above preview.win when the foreground join is unavailable", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        harness.tokens.delete("win-a");
+        const result = harness.renderer.accept(acceptInput(projection({}), validPreview({ rect: [10, 20, 300, 200] })));
+        assert.equal(result.previewShown, true);
+        assert.equal(result.borderShown, false);
+        assert.deepEqual(harness.overlay("preview").pos, [10, 20]);
+        assert.deepEqual(harness.overlay("preview").size, [300, 200]);
+        assert.ok(harness.group.childrenArr.indexOf(harness.overlay("preview")) > harness.group.childrenArr.indexOf(entryB.actor));
+    });
+
+    it("restack verifies placement without stack setters or hide/show when order already satisfies", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 200, y: 200, width: 300, height: 300 }, { index: 1 });
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        const actors = [harness.overlay("border"), harness.overlay("underlay"), harness.overlay("preview")];
+        const pins = harness.group.pinCalls;
+        const hideShows = actors.map((actor) => [actor.hideCalls, actor.showCalls]);
+        const handlerCounts = [entryA.window.handlerCount(), entryA.actor.handlerCount()];
+
+        const settled = harness.renderer.restack();
+        assert.deepEqual([settled.borderShown, settled.underlayShown, settled.previewShown], [true, true, true]);
+        assert.equal(harness.group.pinCalls, pins);
+        assert.deepEqual(actors.map((actor) => [actor.hideCalls, actor.showCalls]), hideShows);
+        assert.deepEqual([entryA.window.handlerCount(), entryA.actor.handlerCount()], handlerCounts);
+
+        // Live frame refresh still happens in place, without churn.
+        entryA.window.frame = { x: 400, y: 80, width: 200, height: 200 };
+        const moved = harness.renderer.restack();
+        assert.equal(moved.borderShown, true);
+        assert.deepEqual(harness.overlay("border").pos, [394, 74]);
+        assert.equal(harness.group.pinCalls, pins);
+        assert.deepEqual(actors.map((actor) => [actor.hideCalls, actor.showCalls]), hideShows);
+    });
+
+    it("re-pins displaced border and underlay actors on restack", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 200, y: 200, width: 300, height: 300 }, { index: 1 });
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        const border = harness.overlay("border");
+        const underlay = harness.overlay("underlay");
+
+        harness.group.moveToTop(underlay);
+        harness.group.attachAt(border, 0);
+        const restacked = harness.renderer.restack();
+        assert.equal(restacked.borderShown, true);
+        assert.equal(restacked.underlayShown, true);
+        assert.ok(harness.group.childrenArr.indexOf(border) > harness.group.childrenArr.indexOf(entryA.actor));
+        assert.ok(harness.group.childrenArr.indexOf(underlay) < harness.group.childrenArr.indexOf(entryA.actor));
+    });
+
+    it("hides on suspended output and a destroyed group without throwing", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
+        const suspended = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview(), "out-1"));
+        assert.deepEqual([suspended.borderShown, suspended.underlayShown, suspended.previewShown], [false, false, false]);
+        assert.equal(suspended.underlayStackingFailed, false);
+
+        const unsuspended = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        assert.equal(unsuspended.underlayShown, true);
+        harness.group.getChildrenThrows = true;
+        const deadGroupRestack = harness.renderer.restack();
+        assert.equal(deadGroupRestack.borderShown, false);
+        assert.equal(deadGroupRestack.underlayStackingFailed, true);
+    });
+
+    it("keeps the same connections, actors, and stacking across an unchanged covering accept", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 200, y: 200, width: 300, height: 300 }, { index: 1 });
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        const input = acceptInput(projection({ underlay: found }), validPreview());
+        const first = harness.renderer.accept(input);
+        assert.deepEqual([first.borderShown, first.underlayShown, first.previewShown], [true, true, true]);
+        const actors = [harness.overlay("border"), harness.overlay("underlay"), harness.overlay("preview")];
+        const pins = harness.group.pinCalls;
+        const hideShows = actors.map((actor) => [actor.hideCalls, actor.showCalls]);
+        const windowHandlers = [entryA.window.handlerCount(), entryA.window.connectCalls, entryA.window.disconnectCalls];
+        const actorHandlers = [entryA.actor.handlerCount(), entryA.actor.connectCalls, entryA.actor.disconnectCalls];
+        const styles = harness.borderStyles.length;
+        const created = [harness.created.border.length, harness.created.underlay.length, harness.created.preview.length];
+
+        const second = harness.renderer.accept(input);
+        assert.deepEqual([second.borderShown, second.underlayShown, second.previewShown], [true, true, true]);
+        assert.equal(harness.group.pinCalls, pins);
+        assert.deepEqual(actors.map((actor) => [actor.hideCalls, actor.showCalls]), hideShows);
+        assert.deepEqual([entryA.window.handlerCount(), entryA.window.connectCalls, entryA.window.disconnectCalls], windowHandlers);
+        assert.deepEqual([entryA.actor.handlerCount(), entryA.actor.connectCalls, entryA.actor.disconnectCalls], actorHandlers);
+        assert.equal(harness.borderStyles.length, styles);
+        assert.deepEqual([harness.created.border.length, harness.created.underlay.length, harness.created.preview.length], created);
+    });
+
+    it("fences the border anchor on terminal signals so restack cannot rearm before lifecycle markers update", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const input = acceptInput(projection({}));
+        assert.equal(harness.renderer.accept(input).borderShown, true);
+        const border = harness.overlay("border");
+
+        entry.window.emit("unmanaging");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+
+        // The join still resolves (native markers lag the terminal
+        // signal): restack must not resurrect the fenced anchor.
+        const fenced = harness.renderer.restack();
+        assert.equal(fenced.borderShown, false);
+        assert.equal(border.visibleFlag, false);
+
+        const fresh = harness.renderer.accept(input);
+        assert.equal(fresh.borderShown, true);
+        assert.equal(entry.window.handlerCount(), 3);
+        assert.equal(entry.actor.handlerCount(), 8);
+    });
+
+    it("hides promptly on subject visibility and parent changes without fencing restack", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        const border = harness.overlay("border");
+
+        entry.actor.visibleFlag = false;
+        entry.actor.emit("notify::visible");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(harness.renderer.restack().borderShown, false);
+        assert.equal(border.visibleFlag, false);
+
+        entry.actor.visibleFlag = true;
+        assert.equal(harness.renderer.restack().borderShown, true);
+
+        harness.otherGroup.attachAt(entry.actor, 0);
+        entry.actor.emit("parent-set");
+        assert.equal(border.visibleFlag, false);
+
+        harness.group.attachAt(entry.actor, 0);
+        assert.equal(harness.renderer.restack().borderShown, true);
+        assert.ok(harness.group.childrenArr.indexOf(border) > harness.group.childrenArr.indexOf(entry.actor));
+    });
+});
+
+describe("GnomeOverlayRenderer lifecycle", () => {
+    it("strict-hides and fences on invalidate; restack cannot resurrect, fresh accept can", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
+        harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        const border = harness.overlay("border");
+        const underlay = harness.overlay("underlay");
+        const preview = harness.overlay("preview");
+        const showsBefore = border.showCalls + underlay.showCalls + preview.showCalls;
+
+        harness.renderer.invalidate();
+        for (const actor of [border, underlay, preview]) {
+            assert.equal(actor.visibleFlag, false);
+            assert.equal(actor.opacity, 255);
+            assert.ok(actor.hideCalls > 0);
+        }
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+        assert.deepEqual(harness.renderer.restack().underlay, { status: "hidden", reason: "suspended", baseRev: "7" });
+
+        entry.window.frame = { x: 0, y: 0, width: 10, height: 10 };
+        entry.window.emit("position-changed");
+        const fenced = harness.renderer.restack();
+        assert.deepEqual([fenced.borderShown, fenced.underlayShown, fenced.previewShown], [false, false, false]);
+        assert.equal(border.showCalls + underlay.showCalls + preview.showCalls, showsBefore);
+
+        const fresh = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        assert.equal(fresh.borderShown, true);
+        assert.equal(harness.created.border.length, 1);
+    });
+
+    it("reallocates after external actor destruction and handles parent destruction on signals", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.renderer.accept(acceptInput(projection({})));
+        const first = harness.overlay("border");
+        first.destroy();
+        entry.window.emit("position-changed");
+        assert.equal(first.visibleFlag, false);
+
+        const restacked = harness.renderer.restack();
+        assert.equal(restacked.borderShown, true);
+        assert.equal(harness.created.border.length, 2);
+        assert.notEqual(harness.overlay("border"), first);
+
+        entry.actor.destroyWindowActor();
+        // The WindowActor destroy signal itself strict-hides.
+        assert.equal(harness.overlay("border").visibleFlag, false);
+        entry.window.emit("position-changed");
+        assert.equal(entry.window.handlerCount(), 0);
+    });
+
+    it("tears down every connection and actor on destroy and stays inert afterwards", () => {
+        const harness = makeHarness();
+        harness.underlayAccepted = true;
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
+        harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        const actors = [harness.overlay("border"), harness.overlay("underlay"), harness.overlay("preview")];
+
+        harness.renderer.destroy();
+        harness.renderer.destroy();
+        for (const actor of actors) {
+            assert.equal(actor.destroyedFlag, true);
+            assert.equal(actor.visibleFlag, false);
+            assert.equal(actor.get_parent(), null);
+            assert.equal(actor.opacity, 255);
+        }
+        assert.equal(harness.group.childrenArr.includes(actors[0] as FakeOverlayActor), false);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+
+        const showCounts = actors.map((actor) => actor.showCalls);
+        entry.window.emit("position-changed");
+        entry.actor.emit("notify::translation-x");
+        const after = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        assert.deepEqual([after.borderShown, after.underlayShown, after.previewShown], [false, false, false]);
+        assert.deepEqual(actors.map((actor) => actor.showCalls), showCounts);
+        assert.equal(harness.created.border.length, 1);
+    });
+});

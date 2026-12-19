@@ -32,6 +32,56 @@ export const overview = {
 export const layoutManager = {
     monitors: [] as ReadonlyArray<unknown>,
 };
+// Panel fake for the top-bar pager: addToStatusArea records the
+// role/position/box and binds the button's parent so dispose can
+// remove it; destroying the button clears the status area entry,
+// mirroring panel.js _addToPanelBox cleanup.
+function pagerAddToStatusArea(role: string, indicator: { parent: { remove_child(child: unknown): void } | null }, position?: number, box?: string): unknown {
+    gjsFake.pagerPanelAdds.push({ role, position, box });
+    const parent = {
+        remove_child(child: unknown): void {
+            gjsFake.pagerPanelRemoves.push(role);
+            void child;
+        },
+    };
+    indicator.parent = parent;
+    panel.statusArea[role] = indicator;
+    const destroyable = indicator as unknown as { destroy?: () => void };
+    const originalDestroy = destroyable.destroy;
+    if (typeof originalDestroy === "function") {
+        destroyable.destroy = (): void => {
+            delete panel.statusArea[role];
+            originalDestroy.call(indicator);
+        };
+    }
+    return indicator;
+}
+
+// Readiness gate: the production probe requires
+// Main.panel.addToStatusArea to be a function, so an absent
+// surface is modelled by the getter returning undefined until a
+// test enables it (see __setPagerSurfacePresent).
+export const panel = {
+    statusArea: {} as Record<string, unknown>,
+    get addToStatusArea(): typeof pagerAddToStatusArea | undefined {
+        return gjsFake.pagerSurfacePresent ? pagerAddToStatusArea : undefined;
+    },
+};
+
+export function __setPagerSurfacePresent(present: boolean): void {
+    gjsFake.pagerSurfacePresent = present;
+    if (!present) {
+        panel.statusArea = {};
+    }
+}
+
+export function __fireOverview(signal: string): void {
+    for (const handler of [...handlers]) {
+        if (handler.signal === signal) {
+            handler.callback();
+        }
+    }
+}
 
 export function __handlerCount(): number {
     return handlers.length;
@@ -41,6 +91,8 @@ export function __resetMain(): void {
     handlers.length = 0;
     overview.visible = false;
     layoutManager.monitors = [];
+    panel.statusArea = {};
+    gjsFake.pagerSurfacePresent = false;
     Object.defineProperty(sessionMode, "isLocked", {
         value: false,
         writable: true,

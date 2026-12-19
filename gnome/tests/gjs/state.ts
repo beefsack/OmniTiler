@@ -95,6 +95,14 @@ export const gjsFake = {
     wmNoneTokens: new Set<string>(),
     // Meta fake: prefs_get_mouse_button_resize() answer.
     mouseButtonResize: 2,
+    // Pager fake (panelMenu/popupMenu/St shims): surface visibility
+    // plus recorded panel/menu interactions for the pager tests.
+    pagerSurfacePresent: false,
+    pagerPanelAdds: [] as Array<{ role: string; position: number | undefined; box: string | undefined }>,
+    pagerPanelRemoves: [] as string[],
+    pagerButtonsCreated: 0,
+    pagerSettingsDesktop: null as string | null,
+    pagerSettingsLaunches: [] as Array<{ id: string; uris: string[] }>,
     reset(): void {
         this.wayland = true;
         this.waylandPresent = true;
@@ -125,5 +133,11 @@ export const gjsFake = {
         this.wmRemoveLog = [];
         this.wmNoneTokens = new Set();
         this.mouseButtonResize = 2;
+        this.pagerSurfacePresent = false;
+        this.pagerPanelAdds = [];
+        this.pagerPanelRemoves = [];
+        this.pagerButtonsCreated = 0;
+        this.pagerSettingsDesktop = null;
+        this.pagerSettingsLaunches = [];
     },
 };

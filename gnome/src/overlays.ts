@@ -1,0 +1,1494 @@
+// Live-anchored native overlay renderer: active border, group underlay,
+// and gesture (drop) preview as sibling St actors inside the Shell
+// window group. Pure structural port: no gi:// imports and no Shell
+// state of its own. Production integration supplies the window group,
+// the St widget factory, exact live window/actor joins, the per-output
+// paint safety gate, and the underlay live-proof verdict; this module
+// owns only rendering of already-accepted core shapes.
+//
+// Geometry rules (GNOME plan M3, corrected for CSD shadows):
+// - Border size/position come only from Meta.Window.get_frame_rect()
+//   expanded by the core border outsets, re-read on position/size
+//   signals. The witness frame is a causal join proof, never geometry.
+//   WindowActor bounds (which include invisible shadow extents) are
+//   never read for geometry.
+// - WindowActor is bound only for compositor transform properties
+//   (translation-x/y, scale-x/y, pivot-point): the overlay keeps a
+//   zero pivot and mirrors the source scale, with translation built
+//   from the same-parent affine (source translation plus
+//   (1 - scale) * (source pivot in parent coords - border origin)).
+//   The actor allocation (position/size x normalized pivot) is read
+//   only to derive that animation origin when scale is non-unit;
+//   it never sizes or places the untransformed border. Unknown
+//   non-unit transforms drop paint instead of guessing alignment.
+// - Underlay `outer` and preview `rect` are core absolutes used
+//   verbatim; group/layout/preview geometry is never derived here.
+//
+// Stacking rules: border pinned above the focused actor, underlay
+// below the lowest visible member actor, preview above the foreground
+// actor (else its insertion-neighbor actor), all inside the supplied
+// window group and proved from live child order + parent identity
+// before any show(). Failed proofs strict-hide the affected overlay;
+// a core-found underlay degrades locally (no wire change, baseRev
+// preserved) to hidden/unrepresentable only for the explicit host
+// live-proof gate, an invalid core rect, or actual stacking failure
+// (reported separately per-capture as underlayStackingFailed).
+// Transient safety/stale hides (Overview, fullscreen, suspended,
+// missing actors) stay suspended/pending per-capture: no stacking
+// verdict, no enable-wide latch, next accept/restack re-proves.
+//
+// Safety: overlays are non-reactive, hidden with strict hide() (never
+// opacity=0, never synthetic input), allocated lazily on the first
+// paintable accept per kind, and driven by zero timers/polling/motion
+// subscriptions. Frame/transform/visibility/parent signal
+// connections are owned here and disconnected on re-anchor,
+// invalidate/clear, and destroy. A terminal signal (unmanaging or
+// actor destroy) fences the anchor: restack() cannot rearm it
+// while native lifecycle markers still resolve the old join; the
+// next accept() clears the fence. Covering accepts on the same
+// exact join keep the live connections and actors (no churn).
+
+import type {
+    WorldDragPreview,
+    WorldPresentationBorder,
+    WorldPresentationProjection,
+    WorldPresentationUnderlay,
+} from "../../ts/world-client/src/index";
+
+export type GnomeOverlayKind = "border" | "underlay" | "preview";
+
+export type FoundUnderlay = Extract<WorldPresentationUnderlay, { status: "found" }>;
+export type HiddenUnderlay = Extract<WorldPresentationUnderlay, { status: "hidden" }>;
+
+// Local degrade for a core-found underlay whose live proof failed:
+// same baseRev provenance, reason unrepresentable (local only).
+export function unrepresentableUnderlay(found: FoundUnderlay): HiddenUnderlay {
+    return { status: "hidden", reason: "unrepresentable", baseRev: found.baseRev };
+}
+
+export interface NativeRectLike {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+export interface NativeActorLike {
+    get_parent(): NativeActorLike | null;
+}
+
+// Meta.WindowActor as GJS exposes it (ClutterActor transform surface).
+// is_destroyed() is MetaWindowActor-specific (meta-window-actor.h):
+// plain Clutter actors (St widgets, the window group) have no such
+// method and must never be required to implement it. Out-param
+// getters return arrays in GJS; property reads are the fallback
+// spelling for adapters that expose them instead.
+export interface NativeWindowActorLike extends NativeActorLike {
+    is_destroyed(): boolean;
+    connect(signal: string, callback: (...args: never[]) => void): number;
+    disconnect(id: number): void;
+    get_translation?(): readonly number[];
+    get_scale?(): readonly number[];
+    get_pivot_point?(): readonly number[];
+    translation_x?: number;
+    translation_y?: number;
+    scale_x?: number;
+    scale_y?: number;
+    pivot_point?: readonly number[] | { readonly x: number; readonly y: number };
+    pivot_point_x?: number;
+    pivot_point_y?: number;
+    // Animation-origin derivation ONLY, read when scale is non-unit
+    // (GJS returns [x, y] / [width, height]). Never border geometry.
+    get_position?(): readonly number[];
+    get_size?(): readonly number[];
+    get_visible?(): boolean;
+    visible?: boolean;
+}
+
+// Meta.Window structurally. get_frame_rect() may only be called on a
+// live window (disposed objects segfault libmutter); every call here
+// is preceded by the independent liveness + exact-join checks.
+export interface NativeWindowLike {
+    get_frame_rect(): NativeRectLike | null;
+    get_compositor_private?(): NativeWindowActorLike | null;
+    is_fullscreen?(): boolean;
+    connect(signal: string, callback: (...args: never[]) => void): number;
+    disconnect(id: number): void;
+}
+
+// An overlay St widget (ClutterActor surface the renderer drives).
+// No is_destroyed(): liveness is the renderer's owned "destroy"
+// signal watch plus ownership/parent checks. connect/disconnect are
+// optional members used only for that destroy watch when present.
+export interface NativeOverlayActorLike extends NativeActorLike {
+    hide(): void;
+    show(): void;
+    destroy(): void;
+    set_position(x: number, y: number): void;
+    set_size(width: number, height: number): void;
+    set_reactive?(reactive: boolean): void;
+    reactive?: boolean;
+    set_translation?(x: number, y: number, z: number): void;
+    set_scale?(x: number, y: number): void;
+    set_pivot_point?(x: number, y: number): void;
+    connect?(signal: string, callback: (...args: never[]) => void): number;
+    disconnect?(id: number): void;
+}
+
+// global.window_group structurally (ClutterActor container surface).
+// Children are heterogeneous Clutter actors, not all WindowActors.
+export interface NativeWindowGroupLike extends NativeActorLike {
+    get_children(): readonly NativeActorLike[];
+    insert_child_above(child: NativeActorLike, sibling: NativeActorLike | null): void;
+    insert_child_below(child: NativeActorLike, sibling: NativeActorLike | null): void;
+    set_child_above_sibling(child: NativeActorLike, sibling: NativeActorLike | null): void;
+    set_child_below_sibling(child: NativeActorLike, sibling: NativeActorLike | null): void;
+    remove_child?(child: NativeActorLike): void;
+}
+
+// Exact live join for one window token: the Meta object and its live
+// compositor actor, plus the wire output id the safety gate keys on.
+export interface LiveWindowJoin {
+    readonly window: NativeWindowLike;
+    readonly actor: NativeWindowActorLike;
+    readonly out: string;
+}
+
+export interface GnomeOverlayHost {
+    readonly windowGroup: NativeWindowGroupLike;
+    readonly createWidget: (kind: GnomeOverlayKind) => NativeOverlayActorLike;
+    readonly current: (win: string) => LiveWindowJoin | null;
+    readonly canPaint: (out: string) => boolean;
+    // Underlay live-proof verdict (Overview/scanout proof owned by
+    // integration). Omitted means unproven: fail closed.
+    readonly acceptUnderlay?: boolean | ((underlay: FoundUnderlay) => boolean);
+    readonly applyBorderStyle?: (actor: NativeOverlayActorLike, border: WorldPresentationBorder) => void;
+}
+
+export interface GnomeOverlayAcceptInput {
+    readonly presentation: WorldPresentationProjection & { readonly suspendedOutput?: string | null };
+    readonly preview: WorldDragPreview | null;
+    readonly suspendedOutput?: string | null;
+}
+
+export interface GnomeOverlayAcceptResult {
+    readonly borderShown: boolean;
+    readonly underlayShown: boolean;
+    readonly previewShown: boolean;
+    readonly underlay: WorldPresentationUnderlay;
+    // Per-capture evidence only: true solely when actual native
+    // stacking failed (pin/prove/parent/order in the window group).
+    // Transient safety/stale hides (Overview, fullscreen, suspended,
+    // temporarily missing actors) and the host live-proof gate leave
+    // this false. Never an enable-wide latch: the next accept/restack
+    // re-proves from fresh joins.
+    readonly underlayStackingFailed: boolean;
+}
+
+const WINDOW_FRAME_SIGNALS: ReadonlyArray<string> = ["position-changed", "size-changed"];
+const WINDOW_TERMINAL_SIGNALS: ReadonlyArray<string> = ["unmanaging"];
+const ACTOR_FRAME_SIGNALS: ReadonlyArray<string> = [
+    "notify::translation-x",
+    "notify::translation-y",
+    "notify::scale-x",
+    "notify::scale-y",
+    "notify::pivot-point",
+    // Prompt hide when the subject actor is hidden or reparented
+    // out of the window group (e.g. Overview); revalidation in the
+    // frame handler re-proves joins/order and fails closed.
+    "notify::visible",
+    "parent-set",
+];
+const ACTOR_TERMINAL_SIGNALS: ReadonlyArray<string> = ["destroy"];
+const OVERLAY_KINDS: ReadonlyArray<GnomeOverlayKind> = ["border", "underlay", "preview"];
+
+interface BorderAnchor {
+    readonly token: string;
+    readonly window: NativeWindowLike;
+    readonly actor: NativeWindowActorLike;
+    windowIds: number[];
+    actorIds: number[];
+}
+
+interface AcceptedInput {
+    readonly presentation: WorldPresentationProjection;
+    readonly preview: WorldDragPreview | null;
+    readonly suspendedOutput: string | null;
+}
+
+interface SourceTransform {
+    readonly tx: number;
+    readonly ty: number;
+    readonly sx: number;
+    readonly sy: number;
+    readonly pivotNx: number;
+    readonly pivotNy: number;
+    readonly pivotKnown: boolean;
+}
+
+interface ActorAllocation {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+}
+
+function finiteNumber(value: unknown): number | null {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function validRectTuple(value: unknown): value is readonly [number, number, number, number] {
+    if (!Array.isArray(value) || value.length !== 4) {
+        return false;
+    }
+    return value.every((entry) => finiteNumber(entry) !== null);
+}
+
+function pairOf(value: unknown): readonly [number, number] | null {
+    if (!Array.isArray(value) || value.length < 2) {
+        return null;
+    }
+    const first = finiteNumber(value[0]);
+    const second = finiteNumber(value[1]);
+    if (first === null || second === null) {
+        return null;
+    }
+    return [first, second];
+}
+
+function propPair(
+    actor: NativeWindowActorLike,
+    xName: "translation_x" | "scale_x" | "pivot_point_x",
+    yName: "translation_y" | "scale_y" | "pivot_point_y",
+): readonly [number, number] | null {
+    // A throwing property read proves nothing; it must not escape
+    // into the frame path.
+    let x: number | null;
+    let y: number | null;
+    try {
+        x = finiteNumber(actor[xName]);
+        y = finiteNumber(actor[yName]);
+    } catch (error) {
+        void error;
+        return null;
+    }
+    if (x === null || y === null) {
+        return null;
+    }
+    return [x, y];
+}
+
+function readSourceTransform(actor: NativeWindowActorLike): SourceTransform | null {
+    // Per component: a present getter that throws or yields a
+    // nonfinite/invalid pair fails closed unless valid native
+    // properties prove that component. The frame-only identity
+    // fallback applies only when no usable surface for the
+    // component exists (getter absent and no valid properties).
+    // A valid getter result short-circuits the property reads, so
+    // the idle/frame hot path gains no reads on success.
+    let translationGetterPresent = false;
+    let translation: readonly [number, number] | null = null;
+    if (typeof actor.get_translation === "function") {
+        translationGetterPresent = true;
+        try {
+            translation = pairOf(actor.get_translation());
+        } catch (error) {
+            void error;
+            translation = null;
+        }
+    }
+    if (translation === null) {
+        translation = propPair(actor, "translation_x", "translation_y");
+        if (translation === null) {
+            if (translationGetterPresent) {
+                return null;
+            }
+            translation = [0, 0];
+        }
+    }
+    let scaleGetterPresent = false;
+    let scale: readonly [number, number] | null = null;
+    if (typeof actor.get_scale === "function") {
+        scaleGetterPresent = true;
+        try {
+            scale = pairOf(actor.get_scale());
+        } catch (error) {
+            void error;
+            scale = null;
+        }
+    }
+    if (scale === null) {
+        scale = propPair(actor, "scale_x", "scale_y");
+        if (scale === null) {
+            if (scaleGetterPresent) {
+                return null;
+            }
+            scale = [1, 1];
+        }
+    }
+    if (scale[0] <= 0 || scale[1] <= 0) {
+        return null;
+    }
+    let pivotGetterPresent = false;
+    let pivot: readonly [number, number] | null = null;
+    if (typeof actor.get_pivot_point === "function") {
+        pivotGetterPresent = true;
+        try {
+            pivot = pairOf(actor.get_pivot_point());
+        } catch (error) {
+            void error;
+            pivot = null;
+        }
+    }
+    if (pivot === null) {
+        try {
+            if (actor.pivot_point !== undefined) {
+                const raw: unknown = actor.pivot_point;
+                if (Array.isArray(raw)) {
+                    pivot = pairOf(raw);
+                } else if (raw !== null && typeof raw === "object" && "x" in raw && "y" in raw) {
+                    const px = finiteNumber(raw.x);
+                    const py = finiteNumber(raw.y);
+                    pivot = px !== null && py !== null ? [px, py] : null;
+                }
+            }
+        } catch (error) {
+            void error;
+            pivot = null;
+        }
+    }
+    if (pivot === null) {
+        pivot = propPair(actor, "pivot_point_x", "pivot_point_y");
+    }
+    const pivotKnown = pivot !== null;
+    if (pivot === null) {
+        if (pivotGetterPresent) {
+            return null;
+        }
+        pivot = [0, 0];
+    }
+    return {
+        tx: translation[0],
+        ty: translation[1],
+        sx: scale[0],
+        sy: scale[1],
+        pivotNx: pivot[0],
+        pivotNy: pivot[1],
+        pivotKnown,
+    };
+}
+
+function readActorAllocation(actor: NativeWindowActorLike): ActorAllocation | null {
+    if (typeof actor.get_position !== "function" || typeof actor.get_size !== "function") {
+        return null;
+    }
+    let position: readonly [number, number] | null;
+    let size: readonly [number, number] | null;
+    try {
+        position = pairOf(actor.get_position());
+        size = pairOf(actor.get_size());
+    } catch (error) {
+        void error;
+        return null;
+    }
+    if (position === null || size === null || size[0] <= 0 || size[1] <= 0) {
+        return null;
+    }
+    return { x: position[0], y: position[1], width: size[0], height: size[1] };
+}
+
+function previewProducerProven(preview: WorldDragPreview): boolean {
+    return preview.id.length > 0 && preview.rev.length > 0;
+}
+
+function indexMapOf(children: readonly NativeActorLike[]): Map<NativeActorLike, number> {
+    const indices = new Map<NativeActorLike, number>();
+    for (let index = 0; index < children.length; index += 1) {
+        const child = children[index] as NativeActorLike;
+        if (!indices.has(child)) {
+            indices.set(child, index);
+        }
+    }
+    return indices;
+}
+
+function suspendedOutputOf(presentation: GnomeOverlayAcceptInput["presentation"]): string | null {
+    const raw = presentation.suspendedOutput;
+    return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+export class GnomeOverlayRenderer {
+    private readonly host: GnomeOverlayHost;
+    private readonly actors: Record<GnomeOverlayKind, NativeOverlayActorLike | null> = {
+        border: null,
+        underlay: null,
+        preview: null,
+    };
+    private borderShownState = false;
+    private underlayShownState = false;
+    private previewShownState = false;
+    private underlayStackingFailedState = false;
+    private readonly overlayWatchIds: Record<GnomeOverlayKind, number[]> = { border: [], underlay: [], preview: [] };
+    private readonly appliedRects: Record<GnomeOverlayKind, readonly [number, number, number, number] | null> = {
+        border: null,
+        underlay: null,
+        preview: null,
+    };
+    // Set by the border terminal callback (unmanaging/destroy).
+    // While fenced, restack() strict-hides and cannot rearm even if
+    // native lifecycle markers still resolve the old join; the next
+    // accept() clears it. Frame-signal failures do not fence.
+    private borderTerminalFence = false;
+    private appliedBorderStyleKey: string | null = null;
+    private destroyedState = false;
+    private lastInput: AcceptedInput | null = null;
+    private anchor: BorderAnchor | null = null;
+    private effectiveUnderlay: WorldPresentationUnderlay = { status: "hidden", reason: "idle", baseRev: null };
+
+    constructor(host: GnomeOverlayHost) {
+        this.host = host;
+    }
+
+    accept(input: GnomeOverlayAcceptInput): GnomeOverlayAcceptResult {
+        if (this.destroyedState) {
+            return this.result();
+        }
+        this.borderTerminalFence = false;
+        const suspended = input.suspendedOutput ?? suspendedOutputOf(input.presentation);
+        this.lastInput = { presentation: input.presentation, preview: input.preview, suspendedOutput: suspended };
+        return this.evaluateAll("accept");
+    }
+
+    restack(): GnomeOverlayAcceptResult {
+        if (this.destroyedState || this.lastInput === null) {
+            this.hideAll();
+            return this.result();
+        }
+        // Mutter syncs its stack before restacked fires: when the
+        // current order already satisfies placement, restack only
+        // verifies parent/order (and refreshes border geometry from
+        // the live frame in place) - no stack setter, no hide/show,
+        // no signal re-connect. Anchor callbacks key on anchor
+        // identity, so they stay valid across covering accepts on
+        // the same exact join.
+        return this.evaluateAll("restack");
+    }
+
+    invalidate(): void {
+        if (this.destroyedState) {
+            return;
+        }
+        this.disconnectAnchor();
+        this.hideAll();
+        this.underlayStackingFailedState = false;
+        this.fenceUnderlayDescriptor();
+        this.lastInput = null;
+    }
+
+    clear(): void {
+        this.invalidate();
+    }
+
+    // Structural invalidation is a transient fence, not a stacking
+    // verdict: a previously found/shown underlay becomes locally
+    // suspended-hidden (baseRev preserved) so restack cannot
+    // resurrect it, while a prior unrepresentable verdict stands
+    // as last-capture evidence until the next accept.
+    private fenceUnderlayDescriptor(): void {
+        const lastFound = this.lastInput?.presentation.underlay.status === "found" ? this.lastInput.presentation.underlay : null;
+        if (this.effectiveUnderlay.status === "hidden" && this.effectiveUnderlay.reason === "unrepresentable") {
+            return;
+        }
+        const effectiveFound = this.effectiveUnderlay.status === "found" ? this.effectiveUnderlay : null;
+        const found = lastFound ?? effectiveFound;
+        if (found !== null) {
+            this.effectiveUnderlay = { status: "hidden", reason: "suspended", baseRev: found.baseRev };
+        }
+    }
+
+    destroy(): void {
+        if (this.destroyedState) {
+            return;
+        }
+        this.disconnectAnchor();
+        this.hideAll();
+        this.underlayStackingFailedState = false;
+        this.fenceUnderlayDescriptor();
+        this.lastInput = null;
+        this.borderTerminalFence = false;
+        this.appliedBorderStyleKey = null;
+        for (const kind of OVERLAY_KINDS) {
+            this.appliedRects[kind] = null;
+            const actor = this.actors[kind];
+            this.actors[kind] = null;
+            if (actor === null) {
+                continue;
+            }
+            this.disconnectOverlayWatch(kind, actor);
+            try {
+                if (actor.get_parent() === this.host.windowGroup && typeof this.host.windowGroup.remove_child === "function") {
+                    this.host.windowGroup.remove_child(actor);
+                }
+            } catch (error) {
+                void error;
+            }
+            try {
+                actor.destroy();
+            } catch (error) {
+                void error;
+            }
+        }
+        this.destroyedState = true;
+    }
+
+    private result(): GnomeOverlayAcceptResult {
+        return {
+            borderShown: this.borderShownState,
+            underlayShown: this.underlayShownState,
+            previewShown: this.previewShownState,
+            underlay: this.effectiveUnderlay,
+            underlayStackingFailed: this.underlayStackingFailedState,
+        };
+    }
+
+    private evaluateAll(mode: "accept" | "restack" = "accept"): GnomeOverlayAcceptResult {
+        const input = this.lastInput;
+        if (input === null) {
+            this.hideAll();
+            return this.result();
+        }
+        this.evaluateUnderlay(input);
+        this.evaluateBorder(input, mode);
+        this.evaluatePreview(input);
+        return this.result();
+    }
+
+    // --- liveness / join helpers -----------------------------------
+
+    // MetaWindowActor-only liveness (plain Clutter actors have no
+    // is_destroyed). Owned St widgets use ownership + destroy watch.
+    private windowActorAlive(actor: NativeWindowActorLike): boolean {
+        try {
+            return actor.is_destroyed() === false;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    }
+
+    private overlayAlive(actor: NativeOverlayActorLike): boolean {
+        return OVERLAY_KINDS.some((kind) => this.actors[kind] === actor);
+    }
+
+    private clearShown(kind: GnomeOverlayKind): void {
+        if (kind === "border") {
+            this.borderShownState = false;
+        } else if (kind === "underlay") {
+            this.underlayShownState = false;
+        } else {
+            this.previewShownState = false;
+        }
+    }
+
+    private disconnectOverlayWatch(kind: GnomeOverlayKind, actor: NativeOverlayActorLike | null): void {
+        const ids = this.overlayWatchIds[kind];
+        this.overlayWatchIds[kind] = [];
+        if (actor === null || typeof actor.disconnect !== "function") {
+            return;
+        }
+        for (const id of [...ids].reverse()) {
+            try {
+                actor.disconnect(id);
+            } catch (error) {
+                void error;
+            }
+        }
+    }
+
+    private watchOverlayDestroy(kind: GnomeOverlayKind, actor: NativeOverlayActorLike): void {
+        if (typeof actor.connect !== "function") {
+            return;
+        }
+        let id: number;
+        try {
+            id = actor.connect("destroy", (() => {
+                if (this.actors[kind] === actor) {
+                    this.actors[kind] = null;
+                }
+                this.appliedRects[kind] = null;
+                this.clearShown(kind);
+                this.disconnectOverlayWatch(kind, actor);
+            }) as (...args: never[]) => void);
+        } catch (error) {
+            void error;
+            return;
+        }
+        if (typeof id === "number" && Number.isFinite(id)) {
+            this.overlayWatchIds[kind].push(id);
+        }
+    }
+
+    private joinAlive(join: LiveWindowJoin | null): join is LiveWindowJoin {
+        if (join === null || typeof join !== "object") {
+            return false;
+        }
+        if (join.window === null || join.window === undefined || join.actor === null || join.actor === undefined) {
+            return false;
+        }
+        if (!this.windowActorAlive(join.actor)) {
+            return false;
+        }
+        if (typeof join.window.get_compositor_private === "function") {
+            let compositor: NativeWindowActorLike | null;
+            try {
+                compositor = join.window.get_compositor_private();
+            } catch (error) {
+                void error;
+                return false;
+            }
+            if (compositor !== join.actor) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private currentJoin(token: string): LiveWindowJoin | null {
+        if (token.length === 0) {
+            return null;
+        }
+        let join: LiveWindowJoin | null;
+        try {
+            join = this.host.current(token);
+        } catch (error) {
+            void error;
+            return null;
+        }
+        return this.joinAlive(join) ? join : null;
+    }
+
+    private canPaint(out: string): boolean {
+        if (out.length === 0) {
+            return false;
+        }
+        try {
+            return this.host.canPaint(out) === true;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    }
+
+    private readFrame(win: NativeWindowLike): NativeRectLike | null {
+        let rect: NativeRectLike | null;
+        try {
+            rect = win.get_frame_rect();
+        } catch (error) {
+            void error;
+            return null;
+        }
+        if (rect === null || typeof rect !== "object") {
+            return null;
+        }
+        const x = finiteNumber(rect.x);
+        const y = finiteNumber(rect.y);
+        const width = finiteNumber(rect.width);
+        const height = finiteNumber(rect.height);
+        if (x === null || y === null || width === null || height === null || width <= 0 || height <= 0) {
+            return null;
+        }
+        return { x, y, width, height };
+    }
+
+    private windowFullscreen(win: NativeWindowLike): boolean {
+        if (typeof win.is_fullscreen !== "function") {
+            return false;
+        }
+        try {
+            return win.is_fullscreen() === true;
+        } catch (error) {
+            void error;
+            return true;
+        }
+    }
+
+    // Three-state visibility: only a positive "invisible" read may
+    // skip a member or drop the border; unknown (no getter, throwing
+    // getter, non-boolean) counts as visible and must be verified.
+    private actorVisibilityState(actor: NativeWindowActorLike): "visible" | "invisible" | "unknown" {
+        try {
+            if (typeof actor.get_visible === "function") {
+                const visible: unknown = actor.get_visible();
+                return visible === true ? "visible" : visible === false ? "invisible" : "unknown";
+            }
+        } catch (error) {
+            void error;
+            return "unknown";
+        }
+        if ("visible" in actor && actor.visible !== undefined) {
+            return actor.visible === true ? "visible" : actor.visible === false ? "invisible" : "unknown";
+        }
+        return "unknown";
+    }
+
+    // --- group / stacking helpers ----------------------------------
+
+    private groupAlive(): boolean {
+        const group = this.host.windowGroup;
+        return group !== null && group !== undefined;
+    }
+
+    private groupChildren(): readonly NativeActorLike[] | null {
+        if (!this.groupAlive() || typeof this.host.windowGroup.get_children !== "function") {
+            return null;
+        }
+        let children: readonly NativeActorLike[];
+        try {
+            children = this.host.windowGroup.get_children();
+        } catch (error) {
+            void error;
+            return null;
+        }
+        return Array.isArray(children) ? children : null;
+    }
+
+    private pinAbove(actor: NativeOverlayActorLike, sibling: NativeActorLike): boolean {
+        const group = this.host.windowGroup;
+        const children = this.groupChildren();
+        if (children === null || typeof group.set_child_above_sibling !== "function" || typeof group.insert_child_above !== "function") {
+            return false;
+        }
+        const alreadyChild = this.isGroupChild(actor, children);
+        try {
+            if (alreadyChild) {
+                group.set_child_above_sibling(actor, sibling);
+            } else {
+                group.insert_child_above(actor, sibling);
+            }
+        } catch (error) {
+            void error;
+            return false;
+        }
+        return true;
+    }
+
+    private pinBelow(actor: NativeOverlayActorLike, sibling: NativeActorLike, alreadyChild?: boolean): boolean {
+        const group = this.host.windowGroup;
+        if (typeof group.set_child_below_sibling !== "function" || typeof group.insert_child_below !== "function") {
+            return false;
+        }
+        let knownChild = alreadyChild;
+        if (knownChild === undefined) {
+            const children = this.groupChildren();
+            if (children === null) {
+                return false;
+            }
+            knownChild = this.isGroupChild(actor, children);
+        }
+        try {
+            if (knownChild) {
+                group.set_child_below_sibling(actor, sibling);
+            } else {
+                group.insert_child_below(actor, sibling);
+            }
+        } catch (error) {
+            void error;
+            return false;
+        }
+        return true;
+    }
+
+    private isGroupChild(actor: NativeActorLike, children: readonly NativeActorLike[]): boolean {
+        if (!children.includes(actor)) {
+            return false;
+        }
+        try {
+            return actor.get_parent() === this.host.windowGroup;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    }
+
+    private indexInGroup(actor: NativeActorLike): number {
+        const children = this.groupChildren();
+        if (children === null) {
+            return -1;
+        }
+        return children.indexOf(actor);
+    }
+
+    private proveAbove(actor: NativeOverlayActorLike, sibling: NativeActorLike): boolean {
+        if (!this.overlayAlive(actor)) {
+            return false;
+        }
+        const children = this.groupChildren();
+        if (children === null || !this.isGroupChild(actor, children)) {
+            return false;
+        }
+        const childIndex = children.indexOf(actor);
+        const siblingIndex = children.indexOf(sibling);
+        return childIndex >= 0 && siblingIndex >= 0 && childIndex > siblingIndex;
+    }
+
+    // Order proof against an existing child-order snapshot: no
+    // native get_children() read. The underlay verifies every member
+    // against one snapshot/index pass, plus one post-pin snapshot.
+    private proveBelowIn(
+        actor: NativeOverlayActorLike,
+        sibling: NativeActorLike,
+        children: readonly NativeActorLike[],
+        indices: Map<NativeActorLike, number>,
+    ): boolean {
+        if (!this.overlayAlive(actor) || !this.isGroupChild(actor, children)) {
+            return false;
+        }
+        const childIndex = indices.get(actor);
+        const siblingIndex = indices.get(sibling);
+        return childIndex !== undefined && siblingIndex !== undefined && childIndex < siblingIndex;
+    }
+
+    // --- actor allocation / visibility -----------------------------
+
+    private setShown(kind: GnomeOverlayKind): void {
+        if (kind === "border") {
+            this.borderShownState = true;
+        } else if (kind === "underlay") {
+            this.underlayShownState = true;
+        } else {
+            this.previewShownState = true;
+        }
+    }
+
+    private hideKind(kind: GnomeOverlayKind): void {
+        this.clearShown(kind);
+        const actor = this.actors[kind];
+        if (actor === null) {
+            return;
+        }
+        try {
+            actor.hide();
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private hideAll(): void {
+        for (const kind of OVERLAY_KINDS) {
+            this.hideKind(kind);
+        }
+    }
+
+    private ensureActor(kind: GnomeOverlayKind): NativeOverlayActorLike | null {
+        const existing = this.actors[kind];
+        if (existing !== null) {
+            if (this.overlayAlive(existing)) {
+                return existing;
+            }
+            this.disconnectOverlayWatch(kind, existing);
+            this.actors[kind] = null;
+        }
+        let created: NativeOverlayActorLike;
+        try {
+            created = this.host.createWidget(kind);
+        } catch (error) {
+            void error;
+            return null;
+        }
+        if (created === null || created === undefined) {
+            return null;
+        }
+        // Strict hide + non-reactive before any display, always. The
+        // parent probe proves a live Clutter actor (no is_destroyed
+        // exists on St widgets); the destroy watch tracks later death.
+        try {
+            created.hide();
+            if (typeof created.set_reactive === "function") {
+                created.set_reactive(false);
+            } else {
+                created.reactive = false;
+            }
+            created.get_parent();
+        } catch (error) {
+            void error;
+            try {
+                created.destroy();
+            } catch (destroyError) {
+                void destroyError;
+            }
+            return null;
+        }
+        this.actors[kind] = created;
+        this.appliedRects[kind] = null;
+        this.watchOverlayDestroy(kind, created);
+        return created;
+    }
+
+    private showKind(kind: GnomeOverlayKind, actor: NativeOverlayActorLike): boolean {
+        try {
+            actor.show();
+        } catch (error) {
+            void error;
+            this.hideKind(kind);
+            return false;
+        }
+        if (!this.overlayAlive(actor)) {
+            this.hideKind(kind);
+            return false;
+        }
+        this.setShown(kind);
+        return true;
+    }
+
+    // Rect placement skipped when the applied tuple is unchanged:
+    // stable across covering accepts/restacks on the same join.
+    private applyRect(kind: GnomeOverlayKind, actor: NativeOverlayActorLike, rect: readonly [number, number, number, number]): boolean {
+        const applied = this.appliedRects[kind];
+        if (applied !== null && applied[0] === rect[0] && applied[1] === rect[1] && applied[2] === rect[2] && applied[3] === rect[3]) {
+            return true;
+        }
+        if (!this.placeRectValues(actor, rect)) {
+            return false;
+        }
+        this.appliedRects[kind] = [rect[0], rect[1], rect[2], rect[3]];
+        return true;
+    }
+
+    private placeRectValues(actor: NativeOverlayActorLike, rect: readonly [number, number, number, number]): boolean {
+        const [x, y, width, height] = rect;
+        try {
+            actor.set_position(x, y);
+            actor.set_size(width, height);
+        } catch (error) {
+            void error;
+            return false;
+        }
+        return true;
+    }
+
+    // --- border ------------------------------------------------------
+
+    private applyBorderGeometry(
+        actor: NativeOverlayActorLike,
+        frame: NativeRectLike,
+        outsets: readonly [number, number, number, number],
+        sourceActor: NativeWindowActorLike,
+    ): boolean {
+        const [outL, outT, outR, outB] = outsets;
+        const width = frame.width + outL + outR;
+        const height = frame.height + outT + outB;
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        try {
+            actor.set_position(frame.x - outL, frame.y - outT);
+            actor.set_size(width, height);
+        } catch (error) {
+            void error;
+            return false;
+        }
+        const transform = readSourceTransform(sourceActor);
+        if (transform === null) {
+            return false;
+        }
+        let borderTx = transform.tx;
+        let borderTy = transform.ty;
+        if (transform.sx !== 1 || transform.sy !== 1) {
+            // Same-parent affine with border pivot held at zero (its
+            // origin): T_border = T_source + (1 - S) * (P_parent - B),
+            // per axis, P_parent from allocation x normalized pivot.
+            // Unknown origin under non-unit scale drops paint.
+            if (!transform.pivotKnown) {
+                return false;
+            }
+            const allocation = readActorAllocation(sourceActor);
+            if (allocation === null) {
+                return false;
+            }
+            const pivotParentX = allocation.x + transform.pivotNx * allocation.width;
+            const pivotParentY = allocation.y + transform.pivotNy * allocation.height;
+            borderTx = transform.tx + (1 - transform.sx) * (pivotParentX - (frame.x - outL));
+            borderTy = transform.ty + (1 - transform.sy) * (pivotParentY - (frame.y - outT));
+        }
+        try {
+            actor.set_pivot_point?.(0, 0);
+            actor.set_scale?.(transform.sx, transform.sy);
+            actor.set_translation?.(borderTx, borderTy, 0);
+        } catch (error) {
+            void error;
+            return false;
+        }
+        return true;
+    }
+
+    private disconnectAnchor(): void {
+        const anchor = this.anchor;
+        if (anchor === null) {
+            return;
+        }
+        this.anchor = null;
+        for (const id of [...anchor.windowIds].reverse()) {
+            try {
+                anchor.window.disconnect(id);
+            } catch (error) {
+                void error;
+            }
+        }
+        for (const id of [...anchor.actorIds].reverse()) {
+            try {
+                anchor.actor.disconnect(id);
+            } catch (error) {
+                void error;
+            }
+        }
+    }
+
+    private connectOne(
+        target: { connect(signal: string, callback: (...args: never[]) => void): number },
+        signal: string,
+        callback: () => void,
+        bag: number[],
+    ): boolean {
+        let id: number;
+        try {
+            id = target.connect(signal, callback as (...args: never[]) => void);
+        } catch (error) {
+            void error;
+            return false;
+        }
+        if (typeof id !== "number" || !Number.isFinite(id)) {
+            return false;
+        }
+        bag.push(id);
+        return true;
+    }
+
+    private connectAnchor(join: LiveWindowJoin, token: string): boolean {
+        const anchor: BorderAnchor = {
+            token,
+            window: join.window,
+            actor: join.actor,
+            windowIds: [],
+            actorIds: [],
+        };
+        // Callbacks key on anchor identity, never a generation
+        // counter: covering accepts on the same exact join keep
+        // these connections live (no stale-generation teardown).
+        const onFrame = (): void => {
+            this.onBorderFrameSignal(anchor);
+        };
+        const onTerminal = (): void => {
+            if (this.destroyedState || this.anchor !== anchor) {
+                return;
+            }
+            // Terminal fence: unmanaging/destroy means this anchor
+            // must never rearm via restack(), even while native
+            // lifecycle markers still resolve the old join. The
+            // next accept() clears the fence.
+            this.borderTerminalFence = true;
+            this.disconnectAnchor();
+            this.hideKind("border");
+        };
+        for (const signal of WINDOW_FRAME_SIGNALS) {
+            if (!this.connectOne(join.window, signal, onFrame, anchor.windowIds)) {
+                this.anchor = anchor;
+                this.disconnectAnchor();
+                return false;
+            }
+        }
+        for (const signal of WINDOW_TERMINAL_SIGNALS) {
+            if (!this.connectOne(join.window, signal, onTerminal, anchor.windowIds)) {
+                this.anchor = anchor;
+                this.disconnectAnchor();
+                return false;
+            }
+        }
+        for (const signal of ACTOR_FRAME_SIGNALS) {
+            if (!this.connectOne(join.actor, signal, onFrame, anchor.actorIds)) {
+                this.anchor = anchor;
+                this.disconnectAnchor();
+                return false;
+            }
+        }
+        for (const signal of ACTOR_TERMINAL_SIGNALS) {
+            if (!this.connectOne(join.actor, signal, onTerminal, anchor.actorIds)) {
+                this.anchor = anchor;
+                this.disconnectAnchor();
+                return false;
+            }
+        }
+        this.anchor = anchor;
+        return true;
+    }
+
+    private onBorderFrameSignal(anchor: BorderAnchor): void {
+        if (this.destroyedState || this.anchor !== anchor) {
+            return;
+        }
+        const input = this.lastInput;
+        const actor = this.actors.border;
+        if (input === null || actor === null || !this.borderShownState) {
+            this.disconnectAnchor();
+            this.hideKind("border");
+            return;
+        }
+        const border = input.presentation.border;
+        const fail = (): void => {
+            this.disconnectAnchor();
+            this.hideKind("border");
+        };
+        if (!border.visible || border.subject === null || border.outsets === null) {
+            fail();
+            return;
+        }
+        const subjectJoin = this.currentJoin(border.subject);
+        if (
+            border.subject !== input.presentation.foreground ||
+            subjectJoin === null ||
+            subjectJoin.window !== anchor.window ||
+            subjectJoin.actor !== anchor.actor ||
+            this.windowFullscreen(subjectJoin.window) ||
+            input.suspendedOutput === subjectJoin.out ||
+            this.actorVisibilityState(subjectJoin.actor) === "invisible" ||
+            !this.canPaint(subjectJoin.out)
+        ) {
+            fail();
+            return;
+        }
+        const frame = this.readFrame(subjectJoin.window);
+        if (frame === null || !this.overlayAlive(actor)) {
+            fail();
+            return;
+        }
+        if (!this.proveAbove(actor, subjectJoin.actor)) {
+            fail();
+            return;
+        }
+        if (!this.applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor)) {
+            fail();
+        }
+    }
+
+    private evaluateBorder(input: AcceptedInput, mode: "accept" | "restack"): boolean {
+        const fail = (): boolean => {
+            this.disconnectAnchor();
+            this.hideKind("border");
+            return false;
+        };
+        if (mode === "restack" && this.borderTerminalFence) {
+            return fail();
+        }
+        const presentation = input.presentation;
+        const border = presentation.border;
+        if (
+            !border.visible ||
+            border.reason !== "" ||
+            border.subject === null ||
+            border.subject.length === 0 ||
+            border.outsets === null ||
+            border.width === null ||
+            border.radius === null ||
+            border.witness === null
+        ) {
+            return fail();
+        }
+        if (!validRectTuple(border.outsets) || !validRectTuple(border.witness.frame)) {
+            return fail();
+        }
+        if (finiteNumber(border.width) === null || border.width < 0 || finiteNumber(border.radius) === null || border.radius < 0) {
+            return fail();
+        }
+        // Exact foreground guard: subject, witness, and presentation
+        // foreground must name the same live window object + actor.
+        if (presentation.foreground.length === 0 || border.subject !== presentation.foreground) {
+            return fail();
+        }
+        if (border.witness.win !== border.subject || border.witness.foreground !== presentation.foreground) {
+            return fail();
+        }
+        // The foreground and subject resolutions for this token
+        // must agree on the exact window/actor objects: a join
+        // that flips between the two calls fails closed instead
+        // of painting above the wrong window. The invisible check
+        // keeps hidden subjects from painting or rearming via
+        // restack, and the fullscreen/suspended/paint gates stay
+        // fail-closed on every accept and restack.
+        const foregroundJoin = this.currentJoin(presentation.foreground);
+        const subjectJoin = this.currentJoin(border.subject);
+        if (foregroundJoin === null
+            || subjectJoin === null
+            || foregroundJoin.window !== subjectJoin.window
+            || foregroundJoin.actor !== subjectJoin.actor
+            || this.actorVisibilityState(subjectJoin.actor) === "invisible"
+            || this.windowFullscreen(subjectJoin.window)
+            || input.suspendedOutput === subjectJoin.out
+            || !this.canPaint(subjectJoin.out)) {
+            return fail();
+        }
+        const frame = this.readFrame(subjectJoin.window);
+        if (frame === null) {
+            return fail();
+        }
+        const styleKey = `${border.subject}|${border.width}|${border.radius}|${border.outsets.join(",")}`;
+        // Stable fast path (accept or restack): same exact join,
+        // order already proves - keep the live anchor connections
+        // and actor, refresh geometry in place, no stack setter,
+        // no hide/show, no disconnect/reconnect.
+        if (
+            this.borderShownState &&
+            this.anchor !== null &&
+            this.anchor.token === border.subject &&
+            this.anchor.window === subjectJoin.window &&
+            this.anchor.actor === subjectJoin.actor
+        ) {
+            const existing = this.actors.border;
+            if (
+                existing !== null &&
+                this.overlayAlive(existing) &&
+                this.proveAbove(existing, subjectJoin.actor) &&
+                this.applyBorderGeometry(existing, frame, border.outsets, subjectJoin.actor)
+            ) {
+                if (this.appliedBorderStyleKey !== styleKey) {
+                    try {
+                        this.host.applyBorderStyle?.(existing, border);
+                    } catch (error) {
+                        void error;
+                        return fail();
+                    }
+                    this.appliedBorderStyleKey = styleKey;
+                }
+                return true;
+            }
+            // Placement no longer satisfies (or geometry unproven):
+            // fall through to the full hide/pin/show path below.
+        }
+        this.disconnectAnchor();
+        this.hideKind("border");
+        const actor = this.ensureActor("border");
+        if (actor === null) {
+            return fail();
+        }
+        if (!this.applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor)) {
+            return fail();
+        }
+        try {
+            this.host.applyBorderStyle?.(actor, border);
+        } catch (error) {
+            void error;
+            return fail();
+        }
+        this.appliedBorderStyleKey = styleKey;
+        if (!this.pinAbove(actor, subjectJoin.actor) || !this.proveAbove(actor, subjectJoin.actor)) {
+            return fail();
+        }
+        if (!this.connectAnchor(subjectJoin, border.subject)) {
+            return fail();
+        }
+        return this.showKind("border", actor);
+    }
+
+    // --- underlay ----------------------------------------------------
+
+    private underlayAccepted(found: FoundUnderlay): boolean {
+        const verdict = this.host.acceptUnderlay;
+        if (typeof verdict === "boolean") {
+            return verdict;
+        }
+        if (typeof verdict === "function") {
+            try {
+                return verdict(found) === true;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private evaluateUnderlay(input: AcceptedInput): boolean {
+        this.underlayStackingFailedState = false;
+        const underlay = input.presentation.underlay;
+        if (underlay.status === "hidden") {
+            this.effectiveUnderlay = underlay;
+            this.hideKind("underlay");
+            return false;
+        }
+        // Unrepresentable is reserved for the explicit host
+        // live-proof gate, an invalid core rect, and actual native
+        // stacking failure (flagged separately). Transient safety
+        // and stale hides stay suspended/pending below: per-capture
+        // only, never a stacking verdict and never a latch.
+        const degrade = (stackingFailed: boolean): boolean => {
+            this.effectiveUnderlay = unrepresentableUnderlay(underlay);
+            this.underlayStackingFailedState = stackingFailed;
+            this.hideKind("underlay");
+            return false;
+        };
+        const transient = (reason: "suspended" | "pending"): boolean => {
+            this.effectiveUnderlay = { status: "hidden", reason, baseRev: underlay.baseRev };
+            this.hideKind("underlay");
+            return false;
+        };
+        if (!this.underlayAccepted(underlay)) {
+            return degrade(false);
+        }
+        if (input.suspendedOutput === underlay.homeOut || !this.canPaint(underlay.homeOut)) {
+            return transient("suspended");
+        }
+        if (!validRectTuple(underlay.outer) || underlay.outer[2] <= 0 || underlay.outer[3] <= 0) {
+            return degrade(false);
+        }
+        // One child-order snapshot + one index pass for the whole
+        // member set (plus one post-pin snapshot on the full path).
+        // Every member needs a readable join; only positively
+        // invisible members are skipped. A visible (or
+        // visibility-unknown) member whose actor is not a verified
+        // window-group child fails closed: skipping it could falsely
+        // prove paint over the true lowest stack member.
+        const children = this.groupChildren();
+        if (children === null) {
+            return degrade(true);
+        }
+        const indices = indexMapOf(children);
+        interface VisibleMember {
+            readonly win: string;
+            readonly actor: NativeWindowActorLike;
+            readonly index: number;
+        }
+        const visible: VisibleMember[] = [];
+        let focusedInvisible = false;
+        for (const member of underlay.members) {
+            const join = this.currentJoin(member.win);
+            if (join === null) {
+                return transient("pending");
+            }
+            if (this.actorVisibilityState(join.actor) === "invisible") {
+                if (member.win === underlay.win) {
+                    focusedInvisible = true;
+                }
+                continue;
+            }
+            const index = indices.get(join.actor);
+            if (index === undefined || !this.isGroupChild(join.actor, children)) {
+                return degrade(true);
+            }
+            visible.push({ win: member.win, actor: join.actor, index });
+        }
+        const focused = visible.find((member) => member.win === underlay.win);
+        if (focused === undefined) {
+            if (focusedInvisible) {
+                return transient("pending");
+            }
+            return degrade(false);
+        }
+        let lowest = visible[0] as VisibleMember;
+        for (const member of visible) {
+            if (member.index < lowest.index) {
+                lowest = member;
+            }
+        }
+        // Stable fast path (accept or restack): the snapshot already
+        // proves order under every member and the rect is unchanged
+        // - no pin setter, no hide/show, no rect mutator.
+        if (this.underlayShownState) {
+            const existing = this.actors.underlay;
+            const existingIndex = existing !== null ? indices.get(existing) : undefined;
+            if (
+                existing !== null &&
+                existingIndex !== undefined &&
+                this.proveBelowIn(existing, lowest.actor, children, indices) &&
+                visible.every((member) => existingIndex < member.index) &&
+                this.applyRect("underlay", existing, underlay.outer)
+            ) {
+                this.effectiveUnderlay = underlay;
+                return true;
+            }
+            // Displaced/failed verify: full path below re-pins.
+        }
+        this.hideKind("underlay");
+        const actor = this.ensureActor("underlay");
+        if (actor === null) {
+            return degrade(false);
+        }
+        if (!this.applyRect("underlay", actor, underlay.outer)) {
+            return degrade(false);
+        }
+        const alreadyChild = indices.get(actor) !== undefined && this.isGroupChild(actor, children);
+        if (!this.pinBelow(actor, lowest.actor, alreadyChild)) {
+            return degrade(true);
+        }
+        const postChildren = this.groupChildren();
+        if (postChildren === null) {
+            return degrade(true);
+        }
+        const postIndices = indexMapOf(postChildren);
+        if (!this.proveBelowIn(actor, lowest.actor, postChildren, postIndices)) {
+            return degrade(true);
+        }
+        const actorIndex = postIndices.get(actor) as number;
+        for (const member of visible) {
+            const memberIndex = postIndices.get(member.actor);
+            if (memberIndex === undefined || !(actorIndex < memberIndex)) {
+                return degrade(true);
+            }
+        }
+        this.effectiveUnderlay = underlay;
+        return this.showKind("underlay", actor);
+    }
+
+    // --- preview -----------------------------------------------------
+
+    private evaluatePreview(input: AcceptedInput): boolean {
+        const preview = input.preview;
+        if (preview === null || !previewProducerProven(preview)) {
+            this.hideKind("preview");
+            return false;
+        }
+        if (!validRectTuple(preview.rect) || preview.rect[2] <= 0 || preview.rect[3] <= 0) {
+            this.hideKind("preview");
+            return false;
+        }
+        if (input.suspendedOutput === preview.sourceOut || !this.canPaint(preview.sourceOut)
+            || (preview.domainOut !== preview.sourceOut
+                && (input.suspendedOutput === preview.domainOut || !this.canPaint(preview.domainOut)))) {
+            this.hideKind("preview");
+            return false;
+        }
+        let anchorJoin = this.currentJoin(input.presentation.foreground);
+        if (anchorJoin === null || this.indexInGroup(anchorJoin.actor) < 0) {
+            anchorJoin = this.currentJoin(preview.win);
+        }
+        if (anchorJoin === null || this.indexInGroup(anchorJoin.actor) < 0) {
+            this.hideKind("preview");
+            return false;
+        }
+        // Stable fast path (accept or restack): order already proves
+        // and the rect is unchanged - no pin setter/hide/show.
+        if (this.previewShownState) {
+            const existing = this.actors.preview;
+            if (
+                existing !== null &&
+                this.overlayAlive(existing) &&
+                this.proveAbove(existing, anchorJoin.actor) &&
+                this.applyRect("preview", existing, preview.rect)
+            ) {
+                return true;
+            }
+            // Displaced: full path below re-pins.
+        }
+        this.hideKind("preview");
+        const actor = this.ensureActor("preview");
+        if (actor === null) {
+            return false;
+        }
+        if (!this.applyRect("preview", actor, preview.rect)) {
+            this.hideKind("preview");
+            return false;
+        }
+        if (!this.pinAbove(actor, anchorJoin.actor) || !this.proveAbove(actor, anchorJoin.actor)) {
+            this.hideKind("preview");
+            return false;
+        }
+        return this.showKind("preview", actor);
+    }
+}

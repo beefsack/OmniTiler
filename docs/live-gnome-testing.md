@@ -282,6 +282,80 @@ Follow [Recovery and Teardown](#recovery-and-teardown) and retain a separate
 pass, failure or unverified result for each leg. Do not infer compositor
 event ordering, cancellation, or input latency from Node tests.
 
+## Real-Session M3 Acceptance
+
+Use the [M1 leg](#real-session-m1-acceptance) for the fixture-only install,
+relogin, broker, identities and teardown. Reuse the [M2 drag and fullscreen
+legs](#real-session-m2-acceptance) for setup and terminal evidence. Use a
+disposable real GNOME 48+ Wayland session with no unrelated windows. The
+following steps, physical interactions and visual observations are user-owned.
+
+1. **Border and stacking.** Put two owned fixtures in adjoining tiles. In
+   ordinary view, focus each in turn and check that only its native frame
+   is outlined, not any client-side shadow. Move and resize while
+   watching the outline, including a native window animation; record
+   detachment, lag or an orphaned outline as failures. Close the focused
+   fixture and check that its outline disappears and never reattaches to
+   the dead actor. Read native frames using the join in M1.
+2. **Underlay and Overview.** With an owned tiled group and its member
+   focused, begin a native title-bar move. Require a visible underlay
+   extending around the group and occluded by every visible member. Repeat
+   after raising each fixture in turn; check the relationship while the
+   underlay is visible, not after ending the grab. The read-only Looking
+   Glass Actors tree is supplementary: only count its order if the
+   overlay is still active and joins to the owned actors. If inspection
+   ends the grab, record order readback as unverified. Use the normal
+   Overview control while overlays are visible where Mutter permits it;
+   also run a separate Overview entry/exit with a focused border. Confirm
+   no window-group overlay leaks into Overview or its animations, and
+   none paints after leaving until the live anchors are current. Don't
+   infer mid-grab coverage if Mutter ended the grab before Overview.
+3. **Drop preview and pager.** While moving a fixture, pause over opposing
+   sides of another tile and then release over a different side. Check
+   the preview changes with the core target, disappears immediately on
+   release, and settled placement follows the actual release, not the
+   previous preview. Repeat with Escape and with the dragged fixture
+   closed; no preview or commit survives either cancellation. Switch
+   workspaces with a native control and check the top-bar menu's current
+   marker against the native active workspace on each switch. The
+   workspace rows are read-only; don't treat them as a selection route.
+   When Shell reveals its top bar over a focused fullscreen fixture, the
+   fullscreen output's logical workspace rows should remain visible
+   without any window-group overlay. The GNOME pager is a list, so this
+   is not a test of miniature suppression. If the Settings desktop entry
+   is installed, open it using the menu and verify it starts the Settings
+   app; otherwise verify the menu indicates it is unavailable.
+4. **Direct-scanout smoke.** Use a separate physical Wayland login with
+   `MUTTER_DEBUG=kms` set before Shell starts, as in [Lock Screen And
+   Direct Scanout](#lock-screen-and-direct-scanout). Reuse the exact same
+   fixture surface, output and fullscreen mode for disabled, enabled,
+   then disabled observations. With the extension enabled, first exercise
+   the border, underlay and preview in windowed mode. In each arm use the
+   M2 `borderless_fullscreen` fixture request, confirm native fullscreen and
+   focus, then close Overview, the pager, Looking Glass, and any other
+   visible chrome. Keep three separate 10-second, hands-off journal intervals
+   and the raw scanout assignment or rejection lines joined to the fixture
+   and output; the Shell journal filter must not be restricted to
+   `[omnitiler]` here. Return the fixture to `windowed` between arms. Require
+   positive assignments in the enabled interval if both controls positively
+   assign scanout.
+   If the fixture never achieves scanout with the extension disabled,
+   the fixture smoke is unverified, not proof of a regression or a pass.
+   Do not substitute an unrelated application under this authorisation.
+   This is not exclusive fullscreen or the Wave 4 physical gaming leg.
+
+If the underlay cannot stay below the members, leaks into Overview, or
+breaks otherwise proven direct scanout, capture the smallest joined evidence.
+Disable the extension for teardown. For a follow-up fixture build, set
+`UNDERLAY_LIVE_TRIAL_ENABLED` to `false` in `gnome/src/presentation.ts`,
+rebuild and load it on a fresh login. Repeat the failing leg and verify the
+underlay stays hidden as `unrepresentable` even when core requests it; the
+border, preview and pager remain independent. Keep the underlay off on the
+affected build unless the stacking, Overview and scanout proof is restored.
+After the final disable, check that the pager and all owned overlay actors
+are gone, then use [Recovery and Teardown](#recovery-and-teardown). Record
+separate pass, failure or unverified results for each step.
+
 ## Diagnostics And Journal
 
 - Use the user journal filtered to the exact Shell unit: discover it per
