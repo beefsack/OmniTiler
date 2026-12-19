@@ -1983,6 +1983,91 @@ fn gn4_primary_only_incomplete_readback_unbacked_trailing_refuses() {
     assert_eq!(ring_ids(&reply, "out-a"), ring);
 }
 
+#[test]
+fn gn4_numbered_send_refuses_unbacked_trailing_reuse() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        vec![host_fact("win-a", "out-a", "native-1", 8)],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![obs("out-a", &["native-1", "native-2"], "native-1")];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 2, "both observed natives adopted at boot");
+
+    // The real bootstrap fallback has no homed mover before a complete
+    // native readback. Stage a sendable mover first, then unback the empty
+    // trailing row after convergence so dispatch can reach the Reuse arm.
+    let staged_report = report_at(&base, 2);
+    let observation = WorldEngine::capture_observation_v4(&staged_report);
+    engine.tx(|tx| tx.ingest_staged_intent(&observation));
+    engine.tx(|tx| tx.stage_facts_v4(&staged_report));
+    engine.tx(|tx| tx.converge_logical_pre());
+    engine.tx(|tx| tx.build_staged_domains());
+    engine
+        .world
+        .settlement
+        .native_map
+        .retain(|_, logical| logical != &ring[1]);
+
+    // Without the guard, following the sole mover to its adjacent spare
+    // returns NoEffect before any downstream missing-binding refusal.
+    let send = WorldCommand::SendNumbered {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+        source: SendSource::Explicit(OutputId("out-a".to_owned())),
+        index: 0,
+        follow: true,
+    };
+    let issue = crate::world_engine::EventIssue {
+        owner: crate::ids::OwnerId::parse("adapter-1").expect("owner"),
+        correlation: crate::ids::CorrelationId::parse(&staged_report.request_id)
+            .expect("correlation"),
+    };
+    let applied = engine.tx(|tx| {
+        tx.execute_command(
+            &issue,
+            2,
+            &send,
+            &std::collections::BTreeSet::new(),
+            None,
+            None,
+        )
+    });
+    assert!(
+        matches!(
+            applied,
+            crate::world_commands::CommandApplied::Rejected { kind, .. }
+                if kind == crate::world_engine::KIND_SEND_TARGET
+        ),
+        "unbacked trailing Reuse refuses send-target"
+    );
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "no flight retained"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .mapping
+            .get("out-a")
+            .map(Vec::as_slice),
+        Some(ring.as_slice()),
+        "refusal mints no row"
+    );
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), ring[0].clone())),
+        "mover never left its source row"
+    );
+}
+
 /// First complete non-empty readback after an unbacked-singleton boot:
 /// both natives adopt, the singleton is backed or removed, and no
 /// transfer survives (a select flight launched pre-readback retires

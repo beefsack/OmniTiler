@@ -837,10 +837,10 @@ impl WorldEngine {
         if !self.retention.enabled {
             return;
         }
-        let Some(caps) = self.connection.capabilities.clone() else {
+        let Some(caps) = self.connection.capabilities.as_ref() else {
             return;
         };
-        if let Some(snapshot) = capture_snapshot(report, &self.world, &caps) {
+        if let Some(snapshot) = capture_snapshot(report, &self.world, caps) {
             self.retention.verified = Some(snapshot);
         }
     }

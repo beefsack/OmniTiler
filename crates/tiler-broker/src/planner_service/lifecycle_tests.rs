@@ -851,52 +851,6 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
     );
     assert_eq!(accepted["ready"], true, "{accepted}");
 
-    // Missed-hint fallback ordering: a delayed suspend received
-    // before a newer resume attempt is fenced when that attempt has
-    // already committed its (refused) receipt.
-    let (entered_rx, release_lock) =
-        lcgn_install_discovery_gate(&discovery_gate, "susp-delayed");
-    let held_release = release_lock.lock_blocking();
-    let delayed_rx = lcgn_spawn_discover(
-        owner.clone(),
-        lcgn_suspend_hint("adapter-2", "susp-delayed", &gen2),
-    );
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("delayed suspend reached commit barrier");
-    let missed = lcgn_discover(&proxy, &lcgn_resume_request("adapter-3", "resume-o2", 2, false));
-    assert_eq!(missed["kind"], "resume-unavailable", "{missed}");
-    drop(held_release);
-    let delayed: serde_json::Value = serde_json::from_str(
-        &delayed_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("delayed suspend completes"),
-    )
-    .expect("delayed reply is JSON");
-    assert_eq!(delayed["kind"], "request-superseded", "{delayed}");
-    assert_eq!(delayed["gen"], gen2.as_str(), "{delayed}");
-    let accepted = lcgn_capture(
-        &proxy,
-        &lcgn_envelope("adapter-2", &gen2, "src-o4", 4, &[("win-a", "native-1")]),
-    );
-    assert_eq!(accepted["ready"], true, "{accepted}");
-
-    // The fenced old suspend cannot resurrect retained state on a
-    // later retry: the session is still the live resumed binding.
-    let retry_suspend =
-        lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-2", "susp-o2", &gen2));
-    assert_eq!(retry_suspend["type"], "lifecycle-reply", "{retry_suspend}");
-    let retry_resume = lcgn_discover(&proxy, &lcgn_resume_request("adapter-3", "resume-o3", 2, false));
-    assert_eq!(retry_resume["type"], "resume-reply", "{retry_resume}");
-    let gen3 = retry_resume["gen"].as_str().expect("retry gen").to_owned();
-    let settings = lcgn_discover(&proxy, &lcgn_settings("adapter-3", &gen3, "settings-o2", 3));
-    assert_eq!(settings["status"], "accepted", "{settings}");
-    let proof = lcgn_capture(
-        &proxy,
-        &lcgn_envelope("adapter-3", &gen3, "src-o5", 5, &[("win-a", "native-1")]),
-    );
-    assert_eq!(proof["ready"], true, "{proof}");
-
     // A malformed newer operation never supersedes: an older valid
     // handshake parked across it still commits.
     let (entered_rx, release_lock) = lcgn_install_discovery_gate(&discovery_gate, "hs-old2");
@@ -907,17 +861,17 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
         .expect("older handshake reached commit barrier");
     let malformed = lcgn_discover(
         &proxy,
-        "{\"type\":\"resume\",\"v\":4,\"adapter\":\"adapter-3\",\"req\":\"bad-1\"}",
+        "{\"type\":\"resume\",\"v\":4,\"adapter\":\"adapter-2\",\"req\":\"bad-1\"}",
     );
     assert_eq!(malformed["outcome"], "rejected", "{malformed}");
     assert_eq!(malformed["kind"], "malformed", "{malformed}");
     // Wrong-generation and wrong-adapter newer operations cannot
     // poison the scope either: they must run while the older
     // handshake is still parked before its commit.
-    let wrong_gen = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-3", "susp-o4", "gen-9"));
+    let wrong_gen = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-2", "susp-o4", "gen-9"));
     assert_eq!(wrong_gen["kind"], "generation-mismatch", "{wrong_gen}");
     let wrong_adapter =
-        lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-x", "susp-o5", &gen3));
+        lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-x", "susp-o5", &gen2));
     assert_eq!(wrong_adapter["kind"], "unknown-adapter", "{wrong_adapter}");
     drop(held_release);
     let delayed: serde_json::Value = serde_json::from_str(
@@ -928,7 +882,7 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
     .expect("delayed reply is JSON");
     assert_eq!(delayed["type"], "handshake-reply", "{delayed}");
     let gen9 = delayed["gen"].as_str().expect("old handshake gen").to_owned();
-    assert_ne!(gen9, gen3);
+    assert_ne!(gen9, gen2);
 
     // The older broad handshake cannot reset a newer grant either:
     // park a handshake received before a resume and release it
@@ -958,6 +912,82 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
     )
     .expect("delayed reply is JSON");
     assert_eq!(delayed["kind"], "request-superseded", "{delayed}");
+
+    drop(proxy);
+    drop(owner);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn gnome_lifecycle_refused_newer_resume_does_not_supersede_older_suspend() {
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, _world, _queue_gate, discovery_gate) = lcgn_serve_gnome(&bus);
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy = intent_proxy(&owner);
+
+    let gen1 = lcgn_boot(&proxy, "adapter-1", "hs-refused-1");
+    let accepted = lcgn_capture(
+        &proxy,
+        &lcgn_envelope("adapter-1", &gen1, "src-refused-1", 1, &[("win-a", "native-1")]),
+    );
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    // An older valid suspend is parked after receipt authorization
+    // and before its backend commit. A newer resume then commits
+    // first but refuses in-band (`resume-unavailable` on the active
+    // session): decodable, yet not an accepted binding change, so
+    // it must not record a supersession horizon over the suspend.
+    let (entered_rx, release_lock) =
+        lcgn_install_discovery_gate(&discovery_gate, "susp-refused-old");
+    let held_release = release_lock.lock_blocking();
+    let delayed_rx = lcgn_spawn_discover(
+        owner.clone(),
+        lcgn_suspend_hint("adapter-1", "susp-refused-old", &gen1),
+    );
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("older suspend reached commit barrier");
+    let refused = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-refused-new", 2, false),
+    );
+    assert_eq!(refused["outcome"], "rejected", "{refused}");
+    assert_eq!(refused["kind"], "resume-unavailable", "{refused}");
+
+    drop(held_release);
+    let delayed: serde_json::Value = serde_json::from_str(
+        &delayed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("older suspend completes"),
+    )
+    .expect("delayed reply is JSON");
+    assert_eq!(delayed["type"], "lifecycle-reply", "{delayed}");
+    assert_eq!(delayed["gen"], gen1.as_str(), "{delayed}");
+
+    // The landed suspend retained the session, so the same resume
+    // now grants under a fresh generation and proves active again.
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-refused-grant", 2, false),
+    );
+    assert_eq!(grant["type"], "resume-reply", "{grant}");
+    let gen2 = grant["gen"].as_str().expect("grant gen").to_owned();
+    assert_ne!(gen2, gen1);
+    let settings = lcgn_discover(
+        &proxy,
+        &lcgn_settings("adapter-2", &gen2, "settings-refused-1", 2),
+    );
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    let proof = lcgn_capture(
+        &proxy,
+        &lcgn_envelope("adapter-2", &gen2, "src-refused-2", 2, &[("win-a", "native-1")]),
+    );
+    assert_eq!(proof["ready"], true, "{proof}");
 
     drop(proxy);
     drop(owner);

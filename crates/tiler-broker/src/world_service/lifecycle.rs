@@ -30,13 +30,15 @@ impl WorldService {
     /// lock. Only an armed commit on the selected GNOME host may
     /// enter the lifecycle arms; unarmed entry (including direct
     /// calls) refuses them in-band. `order` carries the armed
-    /// receipt's receive position: on the GNOME armed path only, a
-    /// strictly-validated binding-changing operation records its
-    /// position under the backend lock at commit, and an older valid
+    /// receipt's receive position: on the GNOME armed path only, an
+    /// accepted, strictly-validated binding-changing operation
+    /// (`Handshake`/`Lifecycle` outcomes only) records its position
+    /// under the backend lock at commit, and an older valid
     /// operation arriving after a newer commit is fenced as
-    /// `request-superseded` before the broker runs. Malformed operations
-    /// and stale hints never supersede, settings and KDE are
-    /// unordered, and unarmed entry carries no position.
+    /// `request-superseded` before the broker runs. Malformed
+    /// operations, stale hints, and in-band refusals of decodable
+    /// operations never supersede, settings and KDE are unordered,
+    /// and unarmed entry carries no position.
     pub(crate) fn discover_call_fenced_armed(
         &self,
         request: &str,
@@ -85,9 +87,18 @@ impl WorldService {
             self.invalidate_in_flight_queue();
         }
         // Record only after the broker outcome is committed in this
-        // critical section and only for strictly-validated operations:
-        // malformed or binding-stale operations never supersede.
-        if eligible && outcome.is_ok() {
+        // critical section and only for accepted binding-changing
+        // outcomes: malformed, binding-stale, and in-band-refused
+        // decodable operations never supersede an earlier receipt.
+        let accepted_binding_change = matches!(
+            &outcome,
+            Ok(call)
+                if matches!(
+                    call.summary.outcome,
+                    BrokerOutcome::Handshake | BrokerOutcome::Lifecycle
+                )
+        );
+        if eligible && accepted_binding_change {
             backend.discovery_horizon =
                 Some(DiscoveryOrder::new(Arc::clone(&order.auth), order.position));
         }
