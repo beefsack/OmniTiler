@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.omnitiler" path="/org/gnome/shell/extensions/omnitiler/">
+    <key name="debug-logging" type="b">
+      <default>false</default>
+      <summary>Enable diagnostic logging</summary>
+    </key>
+  </schema>
+</schemalist>

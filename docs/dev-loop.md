@@ -3,9 +3,10 @@
 Cross-platform entry point: the root `justfile` requires just >= 1.56 and
 conditionally imports `just/linux.just`, `just/windows.just`, and
 `just/macos.just`; only the current OS recipes load.
-`just dev [verbose|trace]` is the foreground entry point on each desktop. Linux
-dispatches on `XDG_CURRENT_DESKTOP`: KDE runs `dev-kde`, GNOME reports
-unsupported, anything else fails with the detected value. Windows runs the
+`just dev [verbose|trace]` is the foreground entry point on KDE, Windows and
+macOS. Linux dispatches on `XDG_CURRENT_DESKTOP`: KDE runs `dev-kde`, GNOME
+stages a live extension with `dev-gnome` (without `verbose` or `trace`), and
+anything else fails with the detected value. Windows runs the
 native dev session (`just stop` recovers via the current payload pointer;
 `just lifecycle-smoke [trace]` is the previous non-tiling loop; `just tile`
 still requires explicit `--user-start`). macOS builds the signed development
@@ -13,9 +14,10 @@ bundle and launches its existing preview via `scripts/macos-dev.sh`;
 `just dev-stop` uses its exact-owner stop path.
 
 Current-source status: shared core, KDE, Windows, and macOS all run on the
-normative [v4 world contract](porting/world-contract.md); GNOME 48+ Wayland
-(`just dev-gnome`) is planned for Wave 3 ([backlog](backlog.md)). Live
-acceptance remains tracked per platform in [backlog](backlog.md).
+normative [v4 world contract](porting/world-contract.md). The first GNOME 48+
+Wayland tiling loop also uses v4. See the [live GNOME guide](live-gnome-testing.md)
+for `just dev-gnome`, nested iteration and the live acceptance procedure.
+Live acceptance remains tracked per platform in [backlog](backlog.md).
 
 ## macOS
 

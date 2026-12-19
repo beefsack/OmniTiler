@@ -1355,8 +1355,8 @@ assert_calls_missing "cargo " "dev scope backtick no cargo"
 assert_calls_missing "dogfood" "dev scope backtick no dogfood"
 
 # dev dispatcher: colon-separated XDG_CURRENT_DESKTOP is matched
-# case-insensitively with KDE winning over GNOME; GNOME hits the dev-gnome
-# stub; anything else fails closed before any mutation.
+# case-insensitively with KDE winning over GNOME; GNOME forwards arguments
+# to dev-gnome; anything else fails closed before any mutation.
 reset_state
 touch "$WORK/state/loaded-malformed"
 export XDG_CURRENT_DESKTOP="gnome:KDE"
@@ -1370,14 +1370,37 @@ export XDG_CURRENT_DESKTOP=KDE
 
 reset_state
 export XDG_CURRENT_DESKTOP="ubuntu:GNOME"
-run_just dev
-check_exit 1 "dev dispatch gnome exit"
+run_just dev verbose
+check_exit 1 "dev dispatch gnome incompatible mode exit"
 assert_contains "dispatching to dev-gnome" "dev dispatch gnome route"
-assert_contains "GNOME is not supported yet" "dev dispatch gnome stub"
+assert_contains "unknown argument 'verbose'" "dev dispatch gnome forwards argument"
 assert_calls_missing "cargo " "dev dispatch gnome no cargo"
 assert_calls_missing "start-test start" "dev dispatch gnome no start"
 assert_calls_missing "setsid" "dev dispatch gnome no launch"
 export XDG_CURRENT_DESKTOP=KDE
+
+# The GNOME installer must not even invoke the build if the UUID directory
+# already exists, including a dangling symlink.
+mkdir -p "$WORK/gnome-data/gnome-shell/extensions"
+ln -s "$WORK/missing-extension" "$WORK/gnome-data/gnome-shell/extensions/omnitiler@omnitiler.com"
+cat > "$FAKE_BIN/bin/gnome-shell" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "--version" ]] && printf 'GNOME Shell 51.1\n'
+EOF
+cat > "$FAKE_BIN/bin/gnome-extensions" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$FAKE_BIN/bin/gnome-shell" "$FAKE_BIN/bin/gnome-extensions"
+XDG_DATA_HOME="$WORK/gnome-data" XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland \
+  run_just dev-gnome --live --scope-class OmniTilerTestWindow
+check_exit 1 "dev-gnome refuses an existing UUID symlink"
+assert_contains "an extension install already exists" "dev-gnome checks before Shell or npm"
+[[ -L "$WORK/gnome-data/gnome-shell/extensions/omnitiler@omnitiler.com" ]] || {
+  echo "FAIL [dev-gnome replaced an existing UUID symlink]" >&2
+  FAIL=$((FAIL + 1))
+}
+rm -- "$FAKE_BIN/bin/gnome-shell" "$FAKE_BIN/bin/gnome-extensions"
 
 reset_state
 export XDG_CURRENT_DESKTOP=""

@@ -1,0 +1,695 @@
+// Native observation: one fresh, coherent Shell snapshot per capture.
+// Identity is the Mutter-stable sequence; every window/workspace read is
+// liveness-guarded because calling methods on disposed objects segfaults
+// libmutter. Output identity joins DisplayConfig connector tuples to
+// layout-manager indices asynchronously, never blocking the Shell loop.
+// The build-baked scope fence (dev only) admits exact app IDs only and
+// omits foreign facts entirely; unscoped observation is whole-world.
+
+import Meta from "gi://Meta";
+import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
+import { isOpaqueId } from "../../ts/world-client/src/index";
+import { readFrameRect, readMaximized, readMaximizedFlags, rectOf } from "./compat";
+import type { OmnitilerLogger } from "./log";
+
+// Compile-time scope baked by the dev launcher build (esbuild define
+// `__OMNITILER_SCOPE_CLASS__`). Ordinary builds bake "" (unscoped).
+declare const __OMNITILER_SCOPE_CLASS__: string | undefined;
+
+const SCOPE_CLASS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export const MAX_SCREENS = 16;
+export const MAX_WORKSPACES_TOTAL = 4096;
+export const MAX_WORKSPACES_PER_OUTPUT = 256;
+export const MAX_WINDOWS = 10000;
+
+// Normalized scope allowlist: missing/empty disables the filter. Any
+// malformed entry fails closed (null) so launchers refuse to start.
+export function normalizeScopeClassList(value: unknown): readonly string[] | null {
+    if (value === undefined || value === null) {
+        return [];
+    }
+    const parts: string[] = [];
+    if (typeof value === "string") {
+        if (value === "") {
+            return [];
+        }
+        for (const part of value.split(",")) {
+            if (!SCOPE_CLASS_PATTERN.test(part)) {
+                return null;
+            }
+            parts.push(part);
+        }
+    } else if (Array.isArray(value)) {
+        if (value.length === 0) {
+            return [];
+        }
+        for (const entry of value) {
+            if (typeof entry !== "string" || !SCOPE_CLASS_PATTERN.test(entry)) {
+                return null;
+            }
+            parts.push(entry);
+        }
+    } else {
+        return null;
+    }
+    return [...new Set(parts)];
+}
+
+export function readBakedScopeClass(): string | undefined {
+    return typeof __OMNITILER_SCOPE_CLASS__ === "string" ? __OMNITILER_SCOPE_CLASS__ : undefined;
+}
+
+export interface OutputIdentityRow {
+    readonly out: string;
+    readonly connector: string | null;
+    readonly manufacturer: string | null;
+    readonly model: string | null;
+    readonly serial: string | null;
+    readonly full: { x: number; y: number; w: number; h: number } | null;
+    readonly work: { x: number; y: number; w: number; h: number } | null;
+    readonly scale: number | null;
+    // Layout-monitor index proved by the backend monitor manager for
+    // this connector, or null when unproven. Rows join by this field,
+    // never by their position in a config array (no ordinal guess).
+    readonly monitorIndex: number | null;
+}
+
+// Per-enable workspace lifetime ids: first sighting of each live
+// MetaWorkspace object mints the next id, keyed by object identity in
+// a WeakMap, so roster changes never rename a surviving workspace
+// (ordinal index ids would). One instance per enable; discarded with
+// the enable state.
+export class WorkspaceLifetimeIds {
+    private readonly ids = new WeakMap<object, string>();
+    private counter = -1;
+
+    idFor(ws: WorkspaceLike): string {
+        const existing = this.ids.get(ws);
+        if (existing !== undefined) {
+            return existing;
+        }
+        this.counter += 1;
+        const id = `w${this.counter}`;
+        this.ids.set(ws, id);
+        return id;
+    }
+}
+
+export type DisplayConfigState =
+    | { readonly kind: "ready"; readonly rows: ReadonlyArray<OutputIdentityRow> }
+    | { readonly kind: "pending" }
+    | { readonly kind: "unavailable" };
+
+export interface ShellHost {
+    readonly display: DisplayLike;
+    readonly layoutMonitors: ReadonlyArray<unknown>;
+    readonly getOverviewVisible: () => boolean;
+    readonly monitorForConnector: (connector: string) => number;
+    // Fresh roster enumeration: called before any workspace object
+    // method is invoked, and membership in its result is the only
+    // license to touch a workspace object this capture.
+    readonly currentWorkspaces: () => ReadonlyArray<WorkspaceLike>;
+    readonly workspaceIdOf: (ws: WorkspaceLike) => string;
+    readonly log?: OmnitilerLogger;
+}
+
+export interface ObservedWindowFact {
+    readonly win: string;
+    readonly out: string;
+    readonly rect: { x: number; y: number; w: number; h: number };
+    readonly nativeWs: string | null;
+    readonly minimized: boolean;
+    // Required v4 facts: rows are held (never patched with guesses)
+    // when these reads fail, so emitted facts are always boolean.
+    readonly hidden: boolean;
+    readonly fullScreen: boolean;
+    readonly maximized: boolean | null;
+    readonly maximizeFlags: number;
+    readonly onAllWorkspaces: boolean;
+    readonly alwaysOnAllWorkspaces: boolean;
+    readonly above: boolean;
+    readonly below: boolean | null;
+    readonly modal: boolean;
+    readonly transient: boolean;
+    readonly transientFor: string | null;
+    readonly resizable: boolean | null;
+    readonly hints: { minW: number | null; minH: number | null; maxW: number | null; maxH: number | null };
+    readonly title: string | null;
+    readonly appId: string | null;
+    readonly windowType: string;
+    readonly wantsInput: boolean;
+}
+
+export interface NativeWorkspaceFact {
+    readonly out: string;
+    readonly order: readonly string[];
+    readonly current: string;
+    readonly occupancy: ReadonlyArray<{ native: string; count: number | null }>;
+}
+
+export interface ObserveSnapshot {
+    readonly windows: ReadonlyArray<ObservedWindowFact>;
+    readonly native: ReadonlyArray<NativeWorkspaceFact>;
+    readonly focusedGlobal: string;
+    readonly foregroundKnown: boolean;
+    readonly complete: boolean;
+    readonly workspaceCount: number;
+    readonly displayConfig: DisplayConfigState;
+    readonly outputs: ReadonlyArray<OutputIdentityRow>;
+}
+
+function safeText(value: unknown): string | null {
+    return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function boundedIdentityText(value: string | null): string | null {
+    if (value === null || value === "") {
+        return null;
+    }
+    // Overbound metadata is unreadable row evidence, never truncated
+    // identity; the caller holds the screen row. Byte length counts
+    // UTF-8 continuation bytes without allocating an encoder.
+    let bytes = 0;
+    for (const ch of value) {
+        const cp = ch.codePointAt(0) ?? 0;
+        bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (bytes > 256) {
+            return null;
+        }
+    }
+    return value;
+}
+
+// Canonical decimal window id: the exact stable sequence as its decimal
+// spelling, no prefix. Anything not exactly representable (non-integer,
+// negative, beyond Number.MAX_SAFE_INTEGER, or a non-canonical
+// spelling) is unreadable identity, never a rounded substitute.
+export function stableSequenceId(win: WindowLike): string | null {
+    try {
+        const seq = win.get_stable_sequence();
+        if (!Number.isSafeInteger(seq) || seq < 0) {
+            return null;
+        }
+        const id = String(seq);
+        if (Number(id) !== seq || !isOpaqueId(id)) {
+            return null;
+        }
+        return id;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export function windowLivenessOk(win: WindowLike | null | undefined): boolean {
+    if (win === null || win === undefined) {
+        return false;
+    }
+    try {
+        const actor = win.get_compositor_private() as WindowActorLike | null;
+        if (actor === null || actor === undefined) {
+            return false;
+        }
+        if (typeof actor.is_destroyed === "function" && actor.is_destroyed()) {
+            return false;
+        }
+        return true;
+    } catch (error) {
+        void error;
+        return false;
+    }
+}
+
+// Membership in a freshly enumerated roster is the whole proof: no
+// method is ever called on a workspace object before this passes, so
+// a stale cached object can neither be touched nor renamed.
+export function workspaceLivenessOk(
+    ws: WorkspaceLike | null | undefined,
+    enumerated: ReadonlyArray<WorkspaceLike>,
+): boolean {
+    return ws !== null && ws !== undefined && enumerated.includes(ws);
+}
+
+// Output identity token: the wire `out` must be an opaque Id and the
+// connector join must refute ordinals. A proven connector mints the
+// token; without one the stable position token is the fallback and the
+// row still carries null connector (never a substituted ordinal identity).
+export function outputIdForConnector(connector: string | null, fallbackIndex: number): string {
+    if (connector !== null && connector.length > 0) {
+        const sanitized = connector.replace(/[^A-Za-z0-9._-]/g, "-");
+        const candidate = `o-${sanitized}`;
+        if (isOpaqueId(candidate)) {
+            return candidate;
+        }
+    }
+    return `o${fallbackIndex}`;
+}
+
+// MetaWindowType numeric values (verified Meta 51): NORMAL=0, DESKTOP=1,
+// DOCK=2, DIALOG=3, MODAL_DIALOG=4, TOOLBAR=5, MENU=6, UTILITY=7,
+// SPLASH=8, ATTACHED=9. Legacy MetaFrameType (only where
+// get_window_type is absent): NORMAL=0, DIALOG=1, MODAL_DIALOG=2,
+// UTILITY=3, MENU=4, BORDER=5, ATTACHED=6. wantsInput derives from the
+// type alone because Meta exposes no can-focus surface: desktop/dock/
+// menu surfaces do not take window input focus.
+export function windowTypeFor(win: WindowLike): { readonly type: string; readonly wantsInput: boolean | null; readonly modal: boolean } {
+    try {
+        if (typeof win.get_window_type === "function") {
+            switch (win.get_window_type()) {
+                case Meta.WindowType.NORMAL: return { type: "normal", wantsInput: true, modal: false };
+                case Meta.WindowType.DIALOG: return { type: "dialog", wantsInput: true, modal: false };
+                case Meta.WindowType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true };
+                case Meta.WindowType.TOOLBAR: return { type: "toolbar", wantsInput: true, modal: false };
+                case Meta.WindowType.UTILITY: return { type: "utility", wantsInput: true, modal: false };
+                case Meta.WindowType.SPLASH: return { type: "splash", wantsInput: true, modal: false };
+                case Meta.WindowType.ATTACHED: return { type: "attached", wantsInput: true, modal: false };
+                case Meta.WindowType.DESKTOP:
+                case Meta.WindowType.DOCK:
+                case Meta.WindowType.MENU: return { type: "other", wantsInput: false, modal: false };
+                default: return { type: "other", wantsInput: null, modal: false };
+            }
+        }
+    } catch (error) {
+        void error;
+        return { type: "other", wantsInput: null, modal: false };
+    }
+    return { type: "other", wantsInput: null, modal: false };
+}
+
+export function hintsFor(win: WindowLike): { minW: number | null; minH: number | null; maxW: number | null; maxH: number | null } {
+    void win;
+    // Mutter exposes no script-readable size-hint surface on this path;
+    // unknown hints ride null (the core sanitizer treats null as absent),
+    // never invented zeroes.
+    return { minW: null, minH: null, maxW: null, maxH: null };
+}
+
+export function appIdFor(win: WindowLike): string | null {
+    try {
+        const sandboxed = win.get_sandboxed_app_id();
+        if (typeof sandboxed === "string" && sandboxed.length > 0) {
+            return sandboxed;
+        }
+    } catch (error) {
+        void error;
+    }
+    try {
+        return win.get_wm_class();
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export function windowMatchesScope(win: WindowLike, scope: readonly string[]): boolean {
+    if (scope.length === 0) {
+        return true;
+    }
+    const appId = appIdFor(win);
+    return appId !== null && scope.includes(appId);
+}
+
+function readWorkArea(ws: WorkspaceLike | null, monitor: number): { x: number; y: number; w: number; h: number } | null {
+    try {
+        if (ws === null || typeof ws.get_work_area_for_monitor !== "function") {
+            return null;
+        }
+        return rectOf(ws.get_work_area_for_monitor(monitor));
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function readGeometry(display: DisplayLike, monitor: number): { x: number; y: number; w: number; h: number } | null {
+    try {
+        return rectOf(display.get_monitor_geometry(monitor));
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export interface OutputRowsResult {
+    readonly rows: OutputIdentityRow[];
+    readonly complete: boolean;
+}
+
+export function buildOutputRows(
+    host: ShellHost,
+    displayConfig: DisplayConfigState,
+    activeWorkspace: WorkspaceLike | null,
+): OutputRowsResult {
+    const rows: OutputIdentityRow[] = [];
+    let complete = true;
+    const monitorCount = host.layoutMonitors.length;
+    if (monitorCount === 0 || monitorCount > MAX_SCREENS) {
+        return { rows: [], complete: false };
+    }
+    const configRows = displayConfig.kind === "ready" ? displayConfig.rows : [];
+    // Join by the proved monitorIndex only: a config row whose index is
+    // null (connector not found in the monitor manager) never guesses
+    // a position, and array order in the config reply is irrelevant.
+    for (let index = 0; index < monitorCount; index += 1) {
+        const configRow = configRows.find((r) => r.monitorIndex === index);
+        const connector = configRow?.connector ?? null;
+        const out = outputIdForConnector(connector, index);
+        let work: { x: number; y: number; w: number; h: number } | null = null;
+        if (activeWorkspace !== null) {
+            work = readWorkArea(activeWorkspace, index);
+        }
+        const full = readGeometry(host.display, index);
+        let scale: number | null = null;
+        try {
+            const s = host.display.get_monitor_scale(index);
+            scale = typeof s === "number" && Number.isFinite(s) && s > 0 ? s : null;
+        } catch (error) {
+            void error;
+            scale = null;
+        }
+        if (full === null || work === null || scale === null) {
+            complete = false;
+        }
+        const row: OutputIdentityRow = {
+            out,
+            connector: boundedIdentityText(connector),
+            manufacturer: boundedIdentityText(configRow?.manufacturer ?? null),
+            model: boundedIdentityText(configRow?.model ?? null),
+            serial: boundedIdentityText(configRow?.serial ?? null),
+            full,
+            work,
+            scale,
+            monitorIndex: index,
+        };
+        rows.push(row);
+    }
+    return { rows, complete };
+}
+
+export function captureObservation(host: ShellHost, scope: readonly string[], displayConfig: DisplayConfigState): ObserveSnapshot | null {
+    const display = host.display;
+    let manager: WorkspaceManagerLike | null = null;
+    try {
+        manager = display.get_workspace_manager();
+    } catch (error) {
+        void error;
+        return null;
+    }
+    if (manager === null || manager === undefined) {
+        return null;
+    }
+    // Enumerate the current roster first: membership in this fresh
+    // list is the only license to call any workspace method below, and
+    // lifetime ids are minted for exactly these objects.
+    let enumerated: ReadonlyArray<WorkspaceLike>;
+    try {
+        enumerated = host.currentWorkspaces();
+    } catch (error) {
+        void error;
+        return null;
+    }
+    if (!Array.isArray(enumerated)) {
+        return null;
+    }
+    const workspaceCount = enumerated.length;
+    const orderedNativeIds: string[] = [];
+    for (const ws of enumerated) {
+        if (orderedNativeIds.length >= MAX_WORKSPACES_PER_OUTPUT) {
+            break;
+        }
+        orderedNativeIds.push(host.workspaceIdOf(ws));
+    }
+    let activeWorkspace: WorkspaceLike | null = null;
+    try {
+        activeWorkspace = manager.get_active_workspace();
+    } catch (error) {
+        void error;
+        activeWorkspace = null;
+    }
+    // Only a roster-proven active workspace may be read for work
+    // areas; an unproven one fails closed to a null work area.
+    const provenActive = workspaceLivenessOk(activeWorkspace, enumerated) ? activeWorkspace : null;
+    const activeNative = provenActive !== null ? host.workspaceIdOf(provenActive) : "";
+
+    // Native rosters per output: live order + active current + occupancy.
+    const nativeFacts: NativeWorkspaceFact[] = [];
+    const outputRowsResult = buildOutputRows(host, displayConfig, provenActive);
+    const outputs = outputRowsResult.rows;
+    let complete = outputRowsResult.complete && displayConfig.kind === "ready";
+    if (orderedNativeIds.length !== workspaceCount) {
+        complete = false;
+    }
+    if (orderedNativeIds.length === 0 && workspaceCount > 0) {
+        complete = false;
+    }
+    if (activeNative === "" && workspaceCount > 0) {
+        complete = false;
+    }
+
+    let allWindows: WindowLike[] = [];
+    try {
+        allWindows = display.list_all_windows();
+    } catch (error) {
+        void error;
+        return null;
+    }
+    if (!Array.isArray(allWindows)) {
+        return null;
+    }
+
+    const scoped = scope.length > 0;
+    const windows: ObservedWindowFact[] = [];
+    let focusedGlobal = "";
+    let foregroundKnown = false;
+    if (!scoped) {
+        try {
+            const focusWin = display.get_focus_window();
+            if (focusWin !== null && focusWin !== undefined && windowLivenessOk(focusWin)) {
+                const id = stableSequenceId(focusWin);
+                if (id !== null) {
+                    focusedGlobal = id;
+                    foregroundKnown = true;
+                }
+            } else if (focusWin === null || focusWin === undefined) {
+                focusedGlobal = "";
+                foregroundKnown = true;
+            }
+        } catch (error) {
+            void error;
+            focusedGlobal = "";
+            foregroundKnown = false;
+        }
+    }
+
+    let truncated = false;
+    for (const win of allWindows) {
+        if (windows.length >= MAX_WINDOWS) {
+            truncated = true;
+            break;
+        }
+        if (!windowLivenessOk(win)) {
+            complete = false;
+            continue;
+        }
+        if (scoped && !windowMatchesScope(win, scope)) {
+            continue;
+        }
+        const id = stableSequenceId(win);
+        if (id === null) {
+            complete = false;
+            continue;
+        }
+        const rect = readFrameRect(win);
+        if (rect === null) {
+            complete = false;
+            continue;
+        }
+        let monitorIndex: number | null = null;
+        try {
+            monitorIndex = win.get_monitor();
+        } catch (error) {
+            void error;
+            monitorIndex = null;
+        }
+        const outputRow = monitorIndex !== null && monitorIndex >= 0 && monitorIndex < outputs.length ? outputs[monitorIndex] : undefined;
+        const out = outputRow?.out ?? "";
+        let ws: WorkspaceLike | null = null;
+        try {
+            ws = win.get_workspace();
+        } catch (error) {
+            void error;
+            ws = null;
+        }
+        const nativeWs = workspaceLivenessOk(ws, enumerated) && ws !== null ? host.workspaceIdOf(ws) : null;
+        if (nativeWs === null) {
+            complete = false;
+        }
+        let minimized = false;
+        let fullScreen = false;
+        let onAll = false;
+        let alwaysOnAll = false;
+        let above = false;
+        try {
+            minimized = win.minimized === true;
+            fullScreen = win.is_fullscreen() === true;
+            onAll = win.is_on_all_workspaces() === true;
+            alwaysOnAll = win.is_always_on_all_workspaces() === true;
+            above = win.is_above() === true;
+        } catch (error) {
+            void error;
+            complete = false;
+            continue;
+        }
+        let transient = false;
+        let transientFor: string | null = null;
+        try {
+            const owner = win.get_transient_for();
+            transient = owner !== null && owner !== undefined;
+            if (transient && owner !== null) {
+                transientFor = stableSequenceId(owner);
+            }
+        } catch (error) {
+            void error;
+            transient = false;
+        }
+        let below: boolean | null = null;
+        try {
+            if (typeof win.is_below === "function") {
+                below = win.is_below() === true;
+            }
+        } catch (error) {
+            void error;
+            below = null;
+        }
+        let title: string | null = null;
+        try {
+            title = safeText(win.get_title());
+        } catch (error) {
+            void error;
+            title = null;
+        }
+        // Required v4 booleans ride real reads only: hidden from
+        // is_hidden(), resizable from allows_resize(), wantsInput from
+        // the window type. An unreadable required fact holds the row
+        // (complete=false) instead of inventing a value.
+        let hidden: boolean | null = null;
+        try {
+            hidden = typeof win.is_hidden === "function" ? win.is_hidden() === true : null;
+        } catch (error) {
+            void error;
+            hidden = null;
+        }
+        let resizable: boolean | null = null;
+        try {
+            resizable = typeof win.allows_resize === "function" ? win.allows_resize() === true : null;
+        } catch (error) {
+            void error;
+            resizable = null;
+        }
+        const kind = windowTypeFor(win);
+        const maximized = readMaximized(win);
+        let maximizeFlags = readMaximizedFlags(win);
+        if (maximizeFlags === null && maximized === false) {
+            maximizeFlags = 0;
+        }
+        if (hidden === null || kind.wantsInput === null || maximizeFlags === null) {
+            complete = false;
+            continue;
+        }
+        windows.push({
+            win: id,
+            out,
+            rect,
+            nativeWs,
+            minimized,
+            hidden,
+            fullScreen,
+            maximized,
+            maximizeFlags,
+            onAllWorkspaces: onAll,
+            alwaysOnAllWorkspaces: alwaysOnAll,
+            above,
+            below,
+            modal: kind.modal,
+            transient,
+            transientFor,
+            resizable,
+            hints: hintsFor(win),
+            title,
+            appId: appIdFor(win),
+            windowType: kind.type,
+            wantsInput: kind.wantsInput,
+        });
+    }
+    if (truncated) {
+        complete = false;
+    }
+
+    // Focused lifetime must resolve inside the emitted set. Under
+    // scope an in-scope focus is known truthfully (id + known), a
+    // foreign focus discloses nothing ("" + unknown), and no focus at
+    // all is known-none only when the focus read itself succeeded.
+    if (scoped) {
+        let inScopeFocus: string | null = null;
+        let knownNone = false;
+        try {
+            const focusWin = display.get_focus_window();
+            if (focusWin === null || focusWin === undefined) {
+                knownNone = true;
+            } else if (windowLivenessOk(focusWin) && windowMatchesScope(focusWin, scope)) {
+                inScopeFocus = stableSequenceId(focusWin);
+            }
+        } catch (error) {
+            void error;
+        }
+        if (inScopeFocus !== null && windows.some((w) => w.win === inScopeFocus)) {
+            focusedGlobal = inScopeFocus;
+            foregroundKnown = true;
+        } else if (knownNone) {
+            focusedGlobal = "";
+            foregroundKnown = true;
+        } else {
+            focusedGlobal = "";
+            foregroundKnown = false;
+        }
+    } else if (focusedGlobal !== "" && !windows.some((w) => w.win === focusedGlobal)) {
+        focusedGlobal = "";
+        foregroundKnown = false;
+    }
+
+    const currentNative = activeNative;
+    for (const row of outputs) {
+        const occupancy = orderedNativeIds.map((native) => {
+            let count: number | null = 0;
+            if (!scoped) {
+                count = 0;
+                for (const w of windows) {
+                    if (w.nativeWs === native && w.out === row.out) {
+                        count += 1;
+                    }
+                }
+            } else {
+                count = null;
+            }
+            return { native, count };
+        });
+        nativeFacts.push({
+            out: row.out,
+            order: [...orderedNativeIds],
+            current: currentNative,
+            occupancy,
+        });
+    }
+
+    return {
+        windows,
+        native: nativeFacts,
+        focusedGlobal,
+        foregroundKnown,
+        complete,
+        workspaceCount,
+        displayConfig,
+        outputs,
+    };
+}

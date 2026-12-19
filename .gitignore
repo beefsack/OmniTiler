@@ -17,13 +17,15 @@ devenv.local.yaml
 # CMake/CTest build artifacts
 /CMakeFiles/
 
-# Added by the kwin TypeScript package
+# TypeScript build artifacts
 
 /dist
 /kwin/node_modules
 /kwin/contents/code/main.js
 /kwin/dist
 /ts/world-client/dist
+/gnome/node_modules
+/gnome/dist
 
 # Local live-validation evidence
 

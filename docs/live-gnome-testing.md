@@ -15,15 +15,13 @@ fixture protocol and limits are in the
 | Piece | State |
 | --- | --- |
 | `omnitiler planner-service --host gnome` (`--host auto\|kde\|gnome`, `--host=<v>`, `--debug`); trusted name `org.gnome.Shell` | Landed (`crates/tiler-broker/src/host/mod.rs`) |
-| Broker D-Bus interface `com.omnitiler.Planner1` | Landed (shared Linux broker); the GNOME extension is its future client |
-| Diagnostics journal scrub for `[omnitiler]` on the exact Shell unit | Landed in the scrubber/exporters; M1 must emit the marker |
+| Broker D-Bus interface `com.omnitiler.Planner1` | Shared Linux broker; the extension connects asynchronously and watches for owner changes |
+| Diagnostics journal scrub for `[omnitiler]` on the exact Shell unit | The extension emits the marker; verbose extension diagnostics use its `debug-logging` schema key |
 | Fixture Wayland `app_id` `OmniTilerTestWindow` | Landed; see [Fixture-First](#fixture-first-live-tests) |
-| `gnome/` extension, uuid `omnitiler@omnitiler.com` | Planned for M1 (compat shim, async D-Bus client, observe/apply); no scaffold exists yet |
-| `just dev-gnome` | Fail-closed stub; M1 replaces it |
-
-Do not present a planned command as working. Until M1 lands, live GNOME work
-is read-only host queries and fixture-only checks needing no extension;
-re-verify this guide against the landed scaffold before the first mutating leg.
+| `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; native workspace commands, keybindings, overlays and lock lifecycle are later milestones |
+| `just dev-gnome` | Build and stage a user-local install or start a separate devkit/nested instance |
+| Nested fixture iteration | Not verified: a GNOME 51.1 devkit preflight aborted in Mutter compositor startup before Shell owned its bus name or loaded an extension |
+| Real GNOME 48+ Wayland tiling, close and reflow | Pending the [real-session leg](#real-session-m1-acceptance) |
 
 ## Safety And Hygiene
 
@@ -79,37 +77,66 @@ and its [honest host limitations](../crates/tiler-live-fixture/README.md#honest-
 
 ## Extension Lifecycle And Nested Iteration
 
-Planned M1 procedure; verify against the landed scaffold.
+Install dependencies with `npm ci --prefix gnome`. Use `gnome-shell --help`
+to pick a mode the host provides:
 
-- Install user-locally only, into
-  `$XDG_DATA_HOME/gnome-shell/extensions/omnitiler@omnitiler.com/` by copy,
-  symlink, or `gnome-extensions install <bundle>`, and only when no install
-  already exists there. Compile the schema in place with
-  `glib-compile-schemas` for dev installs (the EGO zip excludes
-  `gschemas.compiled`). Toggle with `gnome-extensions enable|disable|info
-  omnitiler@omnitiler.com`, probing `gnome-extensions help <command>` for
-  local syntax; confirm through `info` and the journal, not exit status.
-- Code edits need a new Shell process: loaded JavaScript cannot unload, and
-  Wayland cannot restart Shell in-session, so real-session legs pick up
-  changes after a user log out/in. A disable/enable cycle is not proof new
-  code loaded.
-- Iterate nested/devkit instead (commands verified in the
-  [GJS debugging guide](https://gjs.guide/extensions/development/debugging.html)
-  and [Mutter's building docs](https://github.com/GNOME/mutter/blob/main/doc/building-and-running.md)):
+```sh
+just dev-gnome --devkit --scope-class OmniTilerTestWindow
+just dev-gnome --nested --scope-class OmniTilerTestWindow
+```
 
-  ```sh
-  dbus-run-session gnome-shell --devkit --wayland   # GNOME 49+
-  dbus-run-session gnome-shell --nested --wayland   # GNOME 48
-  ```
+The launcher builds the extension, compiles its schema and starts a fresh
+Shell and planner service on a private session bus. It uses run-private XDG
+data, config, state and cache directories; the nested Shell still displays
+through the parent Wayland compositor. Use the printed
+`DBUS_SESSION_BUS_ADDRESS` and `WAYLAND_DISPLAY` only on commands for the
+nested leg, not the whole terminal session. Verify that the named nested
+socket exists and that `gnome-extensions info omnitiler@omnitiler.com` on the
+printed bus shows the extension active before spawning fixtures. End the
+fixture server before closing the nested Shell. Nested runs do not prove
+physical chords, performance or real-session acceptance. The fixture-only
+bundle omits foreign window observations and is not a gaming test venue.
 
-  Pick by `gnome-shell --version`/`--help`, not assumption. The nested Shell
-  displays its window through the parent display, so parent-display access is
-  expected; isolation comes from the separate `dbus-run-session` bus and from
-  run-private `XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME` where
-  supported, so its installs and settings never touch the host session's.
-  Nested instances are still not fully isolated, and shortcuts may not reach
-  a nested compositor, so nested runs prove neither physical chords nor
-  acceptance or performance.
+## Real-Session M1 Acceptance
+
+Loaded JavaScript cannot unload, and Wayland cannot restart Shell in-session.
+A disable/enable cycle is not proof new code loaded.
+
+1. Record the preimages listed under [Safety](#safety-and-hygiene). Refuse a
+   pre-existing OmniTiler install or setup; this leg does not need to change
+   either Mutter setting. Run:
+   ```sh
+   npm ci --prefix gnome
+   just dev-gnome --live --scope-class OmniTilerTestWindow
+   ```
+   This stages the compiled extension and schema in the user extension
+   directory; it does not enable the extension or start the broker.
+2. Log out and back into GNOME Wayland. Confirm Shell sees the new
+   UUID with `gnome-extensions info omnitiler@omnitiler.com`. Record the
+   journal cursor, then start the owned broker in a separate terminal:
+   ```sh
+   cargo run --locked -p omnitiler -- planner-service --host gnome --debug
+   ```
+   Enable with `gnome-extensions enable omnitiler@omnitiler.com`. Verify it's
+   active and check the Shell journal and broker output for the fresh binding.
+3. Start the private fixture server and send:
+   ```json
+   {"v":1,"request_id":"spawn","op":"spawn","windows":[{"id":"a"},{"id":"b"}]}
+   {"v":1,"request_id":"close","op":"close","ids":["b"]}
+   ```
+   Capture evidence between requests: join each fixture by caller ID, title
+   and app ID to its native frame, verify the two non-overlapping tiled frames,
+   then close `b` and verify `a` reflows into the recovered space. Use the
+   fixture `get` response for client size. It cannot report outer/global
+   Wayland positions. For native frames, the user can open Looking Glass and
+   enter this read-only expression before and after the close:
+   ```js
+   JSON.stringify(global.get_window_actors().filter(a => !a.is_destroyed()).map(a => a.get_meta_window()).filter(w => w?.get_wm_class() === 'OmniTilerTestWindow').map(w => [w.get_title(), w.get_frame_rect()]).map(([title, {x, y, width, height}]) => ({title, frame: [x, y, width, height]})))
+   ```
+   Close Looking Glass after each readback. Do not use unrelated windows as
+   test subjects.
+4. Follow [Recovery and Teardown](#recovery-and-teardown). Disable the
+   extension before stopping the owned broker; leave unrelated state intact.
 
 ## Diagnostics And Journal
 
@@ -117,11 +144,10 @@ Planned M1 procedure; verify against the landed scaffold.
   session (`systemctl --user list-units 'org.gnome.Shell@*'`; upstream
   Wayland units are commonly `org.gnome.Shell@wayland.service`). Where
   `/usr/bin/gnome-shell` exists, `journalctl --user /usr/bin/gnome-shell` is
-  a fallback executable filter. Filter also on the planned `[omnitiler]`
-  marker, for example `--grep '\[omnitiler\]'`; keep a pre-start cursor so a
-  leg's records stay bounded, and read unfiltered Shell records when chasing
-  load errors or JavaScript exceptions. Until M1 emits the marker, broker
-  evidence comes from the broker's own log output.
+  a fallback executable filter. Filter also on `[omnitiler]`, for example
+  `--grep '\[omnitiler\]'`; keep a pre-start cursor so a leg's records stay
+  bounded, and read unfiltered Shell records when chasing load errors or
+  JavaScript exceptions. Read broker evidence from its own log output.
 - Diagnostics export limitation: the exporter (`crates/tiler-log/src/scrub.rs`,
   `GNOME_SHELL_UNIT`) exports only records from
   `org.gnome.Shell@wayland.service` carrying `[omnitiler]`; records under any

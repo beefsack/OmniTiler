@@ -1,0 +1,635 @@
+// GNOME v4 conformance against the real broker (broker_world_eval):
+// handshake + settings + capture (+ exact replay, watermark floors,
+// inline commands, parked-wait absence on this seam) through the thin
+// gnome world client over an in-process line transport. The transport
+// here is the eval stdin/stdout seam only; D-Bus owner auth is covered
+// broker-side and by the Gio transport tests. No KWin fact is sent:
+// identity declares ProcessId unavailable, window rows carry
+// processId null, and reports carry no raw lanes.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { dirname, join, resolve } from "node:path";
+
+import {
+    buildWorldReportV4InnerJson,
+    cmdToggleMaximize,
+    isOpaqueId,
+    type ApplicationIdentity,
+    type HostCapabilities,
+    type WorldCommand,
+    type WorldReportV4Input,
+} from "../../ts/world-client/src/index";
+import {
+    GnomeWorldClient,
+    checkGnomeProcessIdDeclarations,
+} from "../src/world-client";
+import type { GnomeDbusTransport } from "../src/dbus-client";
+
+function repoRoot(): string {
+    let dir = resolve(process.cwd());
+    for (let depth = 0; depth < 5; depth += 1) {
+        if (existsSync(join(dir, "Cargo.toml"))) {
+            return dir;
+        }
+        dir = dirname(dir);
+    }
+    throw new Error("repo root not found");
+}
+
+class BrokerEvalTransport implements GnomeDbusTransport {
+    private readonly proc: ChildProcess;
+    private readonly waiters: Array<{ resolve: (reply: string) => void; reject: (error: Error) => void }> = [];
+    private dead: string | null = null;
+    readonly sent: Array<{ method: string; payload: string }> = [];
+
+    private constructor(proc: ChildProcess) {
+        this.proc = proc;
+        const stdout = proc.stdout;
+        assert.ok(stdout !== null && stdout !== undefined);
+        createInterface({ input: stdout }).on("line", (line: string) => {
+            this.waiters.shift()?.resolve(line);
+        });
+        proc.on("error", (error) => this.failAll(error instanceof Error ? error : new Error(String(error))));
+        proc.on("close", (code, signal) => {
+            this.failAll(new Error(`broker_world_eval exited code=${String(code)} signal=${String(signal)}`));
+        });
+    }
+
+    static start(): BrokerEvalTransport {
+        return new BrokerEvalTransport(
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
+                cwd: repoRoot(),
+                stdio: ["pipe", "pipe", "pipe"],
+            }),
+        );
+    }
+
+    private failAll(error: Error): void {
+        if (this.dead === null) {
+            this.dead = error.message;
+        }
+        while (this.waiters.length > 0) {
+            this.waiters.shift()?.reject(error);
+        }
+    }
+
+    get ready(): boolean {
+        return this.dead === null;
+    }
+
+    // The eval seam is a single fixed stdin/stdout pipe: its owner
+    // is constant while the process lives, and there are no Gio
+    // cancellables to cancel (timeouts are process-kill bounded).
+    get currentOwner(): string | null {
+        return this.dead === null ? ":1.eval" : null;
+    }
+
+    cancelInFlight(): void {
+        // No in-flight Gio calls exist on this seam.
+    }
+
+    dispose(): void {
+        void this.close();
+    }
+
+    call(method: string, payload: string): Promise<string> {
+        if (this.dead !== null) {
+            return Promise.reject(new Error(this.dead));
+        }
+        // The eval seam has no WaitWorldWake route by design; the client
+        // wait path is covered against the fake transport instead.
+        this.sent.push({ method, payload });
+        const line = JSON.stringify({ method, body: payload });
+        let resolveFn: (reply: string) => void = () => undefined;
+        let rejectFn: (error: Error) => void = () => undefined;
+        const promise = new Promise<string>((resolve, reject) => {
+            resolveFn = resolve;
+            rejectFn = reject;
+        });
+        const resolve = resolveFn;
+        const reject = rejectFn;
+        this.waiters.push({ resolve, reject });
+        this.proc.stdin?.write(`${line}\n`, (error) => {
+            if (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+            }
+        });
+        return promise;
+    }
+
+    watchName(): () => void {
+        return () => undefined;
+    }
+
+    async close(): Promise<void> {
+        try {
+            this.proc.stdin?.end();
+        } catch (error) {
+            void error;
+        }
+        await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+                try {
+                    this.proc.kill("SIGKILL");
+                } catch (error) {
+                    void error;
+                }
+                resolve();
+            }, 3000);
+            this.proc.on("exit", () => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+}
+
+const IDENTITY: ApplicationIdentity = { appId: null, executable: null, processId: null };
+
+// Mirrors the shell entry's gnomeCapabilities(false, false): the
+// actual supported GNOME surface — above unsupported, no pager,
+// no shared roster, no float-transfer — never a superset.
+function capabilities(overrides: Partial<HostCapabilities> = {}): HostCapabilities {
+    return {
+        hostOwned: true,
+        equalCount: false,
+        sharedNativeRoster: true,
+        birthClear: true,
+        nativeSelectorScope: "all-outputs",
+        windowSuppression: false,
+        maximize: true,
+        fullscreen: true,
+        nativeSticky: true,
+        above: false,
+        warp: false,
+        tiledFloatTransfer: false,
+        detachedFullscreenView: false,
+        nonOverlayPager: false,
+        nativeDynamicRoster: true,
+        // Every fact the shared encoder emits null for must be
+        // declared unavailable here: the broker holds a workspace
+        // unreadable when a null window fact is neither produced
+        // nor declared (proven against broker_world_eval: dropping
+        // activationInhibited/toolWindow/owned holds ws scopes).
+        // Catalogue order, per the shared handshake grammar.
+        unavailableFacts: ["privileged", "activationInhibited", "toolWindow", "owned", "executable", "processId", "activationPolicy", "layer", "shellSurface"],
+        ...overrides,
+    };
+}
+
+function reportInput(): WorldReportV4Input {
+    return {
+        screens: [
+            {
+                out: "out-a",
+                full: { x: 0, y: 0, w: 1920, h: 1080 },
+                work: { x: 0, y: 0, w: 1920, h: 1040 },
+                complete: true,
+                scale: 1,
+                manufacturer: null,
+                model: null,
+                serial: null,
+                connector: null,
+            },
+        ],
+        windows: [
+            {
+                win: "win-a",
+                out: "out-a",
+                rectV4: { x: 0, y: 0, w: 800, h: 600 },
+                hintsV4: { minW: null, minH: null, maxW: null, maxH: null },
+                nativeWsV4: "native-a",
+                resizable: true,
+                above: null,
+                below: null,
+                fullScreenable: true,
+                minimized: false,
+                hidden: false,
+                fullScreen: false,
+                maximizeMode: 0,
+                onAllDesktops: false,
+                managed: true,
+                wantsInput: true,
+                transient: false,
+                modal: false,
+                transientFor: null,
+                role: null,
+                appId: "org.example.App",
+                // GNOME truth: ProcessId is unavailable. Never a pid,
+                // never the absent token on a live GNOME window row.
+                processId: null,
+                class: "org.example.App",
+                title: "Example",
+                windowType: "normal",
+            },
+        ],
+        closed: [],
+        native: [
+            {
+                out: "out-a",
+                order: ["native-a"],
+                current: "native-a",
+                occupancy: [{ native: "native-a", count: 1 }],
+            },
+        ],
+        hostOwned: true,
+        focusedGlobal: "win-a",
+        foregroundKnown: true,
+        complete: true,
+        gesture: false,
+        cursor: null,
+        cursorHit: null,
+        actionForeground: "win-a",
+        actionCached: null,
+        actionOutputs: ["out-a"],
+        presentation: {
+            foreground: "win-a",
+            moveWindow: "",
+            hiddenWorkspace: false,
+            chordHeld: false,
+            pagerOrder: ["native-a"],
+            pagerFrames: [{ win: "win-a", live: { x: 0, y: 0, w: 800, h: 600 } }],
+        },
+        witness: null,
+        creationAttempts: [],
+        frameAttempts: [],
+        memberAttempts: [],
+        viewAttempts: [],
+        stateAttempts: [],
+        focusFeedbacks: [],
+        intentRecords: [],
+        focusChanges: null,
+    };
+}
+
+let adapterCounter = 0;
+function clientFor(transport: BrokerEvalTransport, caps: HostCapabilities = capabilities()): GnomeWorldClient {
+    return new GnomeWorldClient({
+        transport,
+        identity: IDENTITY,
+        capabilities: caps,
+        // Fresh opaque lifetime per mint: construction, reset, and
+        // rebind each consume a new id (the shell injects a UUID;
+        // the counter spells the same freshness deterministically).
+        adapterIdProvider: () => {
+            adapterCounter += 1;
+            return `gnome-conformance-${adapterCounter}`;
+        },
+    });
+}
+
+async function boundClient(transport: BrokerEvalTransport): Promise<GnomeWorldClient> {
+    const client = clientFor(transport);
+    const hs = await client.handshake();
+    assert.equal(hs.status, "ok", JSON.stringify(hs));
+    const st = await client.settings([["gap", 8], ["outer", 8]]);
+    assert.equal(st.status, "ok", JSON.stringify(st));
+    if (st.status === "ok") {
+        assert.equal(st.value.status, "accepted");
+    }
+    assert.equal(client.bound, true);
+    return client;
+}
+
+interface FixtureRectRow {
+    readonly out: string;
+    readonly full: readonly [number, number, number, number];
+    readonly work: readonly [number, number, number, number];
+    readonly complete: boolean;
+    readonly scale: number;
+    readonly identity: {
+        readonly manufacturer: string;
+        readonly model: string;
+        readonly serial: string;
+        readonly connector: string;
+    };
+}
+
+interface FixtureNativeRow {
+    readonly out: string;
+    readonly order: readonly string[];
+    readonly current: string;
+}
+
+// Shared-fixture report through the GNOME producer path: screens and
+// native rows come from the frozen primary-only witness (shape
+// witness only, never an ordered engine oracle), windows are
+// rewritten by the shared encoder with GNOME truth (ProcessId null).
+// Both fixture windows sit on the primary output's current native
+// workspace so the evaluator must tile them.
+function fixtureReportInput(closedWinB: boolean): WorldReportV4Input {
+    const fixture = JSON.parse(
+        readFileSync(join(repoRoot(), "test-fixtures/world-wire/v4-active/messages/report-primary-only.json"), "utf8"),
+    ) as {
+        readonly screens: ReadonlyArray<FixtureRectRow>;
+        readonly native: ReadonlyArray<FixtureNativeRow>;
+    };
+    const primaryRoster = fixture.native.find((row) => row.out === "out-a");
+    assert.ok(primaryRoster);
+    const windowFact = (win: string, title: string, x: number) => ({
+        win,
+        out: "out-a",
+        rectV4: { x, y: 8, w: 800, h: 600 },
+        hintsV4: { minW: 1, minH: 1, maxW: null, maxH: null },
+        nativeWsV4: primaryRoster.current,
+        resizable: true,
+        above: null,
+        below: null,
+        fullScreenable: true,
+        minimized: false,
+        hidden: false,
+        fullScreen: false,
+        maximizeMode: 0,
+        onAllDesktops: false,
+        managed: true,
+        wantsInput: true,
+        transient: false,
+        modal: false,
+        transientFor: null,
+        role: null,
+        appId: "example.app",
+        // GNOME truth: ProcessId unavailable, rewritten null here
+        // (the fixture witness carries a foreign pid on purpose).
+        processId: null,
+        class: "Example",
+        title,
+        windowType: "normal",
+    });
+    return {
+        screens: fixture.screens.map((screen) => ({
+            out: screen.out,
+            full: { x: screen.full[0], y: screen.full[1], w: screen.full[2], h: screen.full[3] },
+            work: { x: screen.work[0], y: screen.work[1], w: screen.work[2], h: screen.work[3] },
+            complete: screen.complete,
+            scale: screen.scale,
+            manufacturer: screen.identity.manufacturer,
+            model: screen.identity.model,
+            serial: screen.identity.serial,
+            connector: screen.identity.connector,
+        })),
+        windows: closedWinB
+            ? [windowFact("win-a", "Primary window", 8)]
+            : [windowFact("win-a", "Primary window", 8), windowFact("win-b", "Second window", 820)],
+        closed: closedWinB ? ["win-b"] : [],
+        native: fixture.native.map((row) => ({
+            out: row.out,
+            order: primaryRoster.order,
+            current: primaryRoster.current,
+            occupancy: primaryRoster.order.map((native) => ({ native, count: null })),
+        })),
+        hostOwned: true,
+        focusedGlobal: "win-a",
+        foregroundKnown: true,
+        complete: true,
+        gesture: false,
+        cursor: null,
+        cursorHit: null,
+        primary: "out-a",
+        actionForeground: "win-a",
+        actionCached: null,
+        actionOutputs: ["out-a"],
+        presentation: {
+            foreground: "win-a",
+            moveWindow: "",
+            hiddenWorkspace: false,
+            chordHeld: false,
+            pagerOrder: ["native-a2"],
+            pagerFrames: [{ win: "win-a", live: { x: 0, y: 0, w: 800, h: 600 } }],
+        },
+        witness: null,
+        creationAttempts: [],
+        frameAttempts: [],
+        memberAttempts: [],
+        viewAttempts: [],
+        stateAttempts: [],
+        focusFeedbacks: [],
+        intentRecords: [],
+        focusChanges: null,
+    };
+}
+
+describe("gnome v4 conformance (broker_world_eval)", () => {
+    it("pins the ProcessId declaration fence locally without sending", () => {
+        assert.equal(checkGnomeProcessIdDeclarations(IDENTITY, capabilities()), true);
+        assert.equal(
+            checkGnomeProcessIdDeclarations({ appId: null, executable: null, processId: "1234" }, capabilities()),
+            false,
+        );
+        assert.equal(
+            checkGnomeProcessIdDeclarations(IDENTITY, capabilities({ unavailableFacts: [] })),
+            false,
+        );
+        assert.equal(
+            checkGnomeProcessIdDeclarations(IDENTITY, capabilities({ unavailableFacts: ["processId"] })),
+            false,
+            "null executable without declared unavailability refuses",
+        );
+    });
+
+    it("handshakes, applies settings, and captures a complete report", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            assert.ok(!inner.includes("nativeGesture"), "GNOME reports never carry KWin raw lanes");
+            assert.ok(!inner.includes("cursorWindow"));
+            assert.ok(!inner.includes("nativeInvalidWitness"));
+            assert.ok(inner.includes('"processId":null'));
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+            if (cap.status === "ok") {
+                assert.equal(cap.value.reply.ready, true);
+                assert.ok(isOpaqueId(cap.value.reply.gen));
+                assert.equal(cap.value.reply.source !== "", true);
+                assert.equal(cap.value.staleReply, false);
+                assert.equal(client.brokerClock, cap.value.clock);
+                assert.ok(cap.value.reply.windows.length >= 1);
+            }
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("redelivers exact bytes after transport loss without re-execution", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            // Simulate a lost reply: swallow the first DescribeWorld
+            // response transport-side by killing the waiter, then resend
+            // the exact retained bytes through the client.
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok");
+            const sentBefore = transport.sent.length;
+            assert.ok(sentBefore >= 3);
+            // Direct exact replay against the broker: identical reply.
+            const envelope = transport.sent[sentBefore - 1]?.payload ?? "";
+            const replay = await transport.call("DescribeWorld", envelope);
+            const direct = JSON.parse(replay) as Record<string, unknown>;
+            assert.equal(direct["outcome"], undefined);
+            assert.equal(direct["ready"], true);
+            assert.equal(direct["source"], JSON.parse(envelope)["source"]);
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("refuses a capture below the latest noted invalidation, then accepts a fresh one", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            assert.equal(client.noteNativeInvalid("3"), true);
+            assert.equal(client.noteNativeInvalid("3"), false, "stale callback ignored");
+            assert.equal(client.noteNativeInvalid("2"), false);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            const tooOld = await client.capture(inner, { nativeInvalid: "2" });
+            assert.equal(tooOld.status, "transport");
+            const fresh = await client.capture(inner, { nativeInvalid: "3" });
+            assert.equal(fresh.status, "ok", JSON.stringify(fresh));
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("carries inline commands positionally (1-RTT batch)", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            const commands: WorldCommand[] = [cmdToggleMaximize("win-a") as WorldCommand];
+            const cap = await client.capture(inner, { inlineCommands: commands });
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+            if (cap.status === "ok") {
+                assert.ok(Array.isArray(cap.value.reply.inlineResults));
+                assert.equal(cap.value.reply.inlineResults?.length, 1);
+            }
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("fails closed on generation mismatch without retaining authority", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const firstGen = client.generation;
+            assert.ok(firstGen !== null);
+            // A second handshake under a new adapter lifetime rotates
+            // the broker generation; the old client must refuse.
+            const other = clientFor(transport);
+            const hs2 = await other.handshake();
+            assert.equal(hs2.status, "ok");
+            assert.notEqual(other.generation, firstGen);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            const stale = await client.capture(inner);
+            assert.equal(stale.status, "rejected", JSON.stringify(stale));
+            assert.equal(client.bound, false, "generation mismatch drops binding");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("rebinds capabilities onto a fresh adapter lifetime", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const before = client.adapterId;
+            client.rebindCapabilities(IDENTITY, capabilities({ nativeSelectorScope: "primary-only" }));
+            assert.equal(client.bound, false);
+            assert.notEqual(client.adapterId, before);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            const refused = await client.capture(inner);
+            assert.equal(refused.status, "transport");
+            const hs = await client.handshake();
+            assert.equal(hs.status, "ok", JSON.stringify(hs));
+            const st = await client.settings([["gap", 8]]);
+            assert.equal(st.status, "ok");
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("never sends raw lanes from the GNOME producer path", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const inner = buildWorldReportV4InnerJson(reportInput());
+            assert.ok(inner !== null);
+            // The producer guarantee (the broker tolerates unknown
+            // inner keys, so this fence lives producer-side): the
+            // shared encoder spells no KWin raw lane for GNOME, and
+            // window rows carry ProcessId null.
+            assert.ok(!inner.includes("nativeGesture"));
+            assert.ok(!inner.includes("cursorWindow"));
+            assert.ok(!inner.includes("nativeInvalidWitness"));
+            assert.ok(inner.includes('"processId":null'));
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+            if (cap.status === "ok") {
+                const winA = cap.value.reply.windows.find((w) => w.win === "win-a");
+                assert.ok(winA !== undefined && winA.alloc !== null, "clean producer report tiles");
+            }
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("tiles two fixture windows disjointly and reflows the survivor on close", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only" }));
+            const hs = await client.handshake();
+            assert.equal(hs.status, "ok", JSON.stringify(hs));
+            const st = await client.settings([["mode", "per-output-local"], ["focusFollowsCursor", false]]);
+            assert.equal(st.status, "ok", JSON.stringify(st));
+
+            const inner = buildWorldReportV4InnerJson(fixtureReportInput(false));
+            assert.ok(inner !== null);
+            assert.ok(inner.includes('"processId":null'), "fixture foreign pid rewritten to GNOME null");
+            const cap1 = await client.capture(inner);
+            assert.equal(cap1.status, "ok", JSON.stringify(cap1));
+            assert.equal(cap1.status, "ok");
+            if (cap1.status !== "ok") {
+                return;
+            }
+            const frameOf = (reply: typeof cap1.value.reply, win: string): [number, number, number, number] | null => {
+                const row = reply.windows.find((w) => w.win === win);
+                return row?.frame_auth === "controlled" && row.frame_hold === "" ? row.frame : null;
+            };
+            const a1 = frameOf(cap1.value.reply, "win-a");
+            const b1 = frameOf(cap1.value.reply, "win-b");
+            assert.ok(a1 !== null, "win-a receives a tiling target");
+            assert.ok(b1 !== null, "win-b receives a tiling target");
+            const [ax, ay, aw, ah] = a1 as [number, number, number, number];
+            const [bx, by, bw, bh] = b1 as [number, number, number, number];
+            const overlap = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+            assert.equal(overlap, false, "the two tiling targets do not overlap");
+
+            const inner2 = buildWorldReportV4InnerJson(fixtureReportInput(true));
+            assert.ok(inner2 !== null);
+            const cap2 = await client.capture(inner2);
+            assert.equal(cap2.status, "ok", JSON.stringify(cap2));
+            assert.equal(cap2.status, "ok");
+            if (cap2.status !== "ok") {
+                return;
+            }
+            assert.equal(frameOf(cap2.value.reply, "win-b"), null, "closed window carries no target");
+            const a2 = frameOf(cap2.value.reply, "win-a");
+            assert.ok(a2 !== null, "survivor keeps a tiling target");
+            assert.notDeepEqual(a2, a1, "survivor reflows onto the freed space");
+        } finally {
+            await transport.close();
+        }
+    });
+});

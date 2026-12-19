@@ -1,0 +1,42 @@
+// Test bundler: production GJS specifiers (gi://*, resource://*)
+// alias to the Node shims under tests/gjs so the real extension
+// entrypoint can load offline. The production bundle tooling
+// (package.json "build") keeps them external.
+import { build } from "esbuild";
+import { readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const alias = new Map([
+    ["gi://Gio", join(here, "gjs/Gio.ts")],
+    ["gi://GLib", join(here, "gjs/GLib.ts")],
+    ["gi://Meta", join(here, "gjs/Meta.ts")],
+    ["gi://Clutter", join(here, "gjs/Clutter.ts")],
+    ["resource:///org/gnome/shell/ui/main.js", join(here, "gjs/main.ts")],
+    ["resource:///org/gnome/shell/extensions/extension.js", join(here, "gjs/extension.ts")],
+]);
+
+const gjsShim = {
+    name: "gjs-shim",
+    setup(b) {
+        b.onResolve({ filter: /^(gi|resource):\/\// }, (args) => {
+            const path = alias.get(args.path);
+            return path === undefined ? undefined : { path };
+        });
+    },
+};
+
+const entryPoints = readdirSync(here)
+    .filter((name) => name.endsWith(".test.ts"))
+    .map((name) => join(here, name));
+
+await build({
+    entryPoints,
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "es2022",
+    outdir: join(here, "../dist/tests"),
+    plugins: [gjsShim],
+});

@@ -891,8 +891,8 @@ dev-status:
       echo "dev mode: SPLIT (planner $PLANNER_FACT${PLANNER_DETAIL:+, $PLANNER_DETAIL}, controller $CTRL_FACT)"
     fi
 
-# Desktop dispatcher for `just dev`: KDE runs dev-kde, GNOME hits the
-# dev-gnome stub, anything else fails closed. XDG_CURRENT_DESKTOP is read
+# Desktop dispatcher for `just dev`: KDE runs dev-kde, GNOME stages dev-gnome,
+# anything else fails closed. XDG_CURRENT_DESKTOP is read
 # once; KDE wins when both KDE and GNOME are listed. Arguments are an
 # optional mode (`verbose`|`trace`) plus a repeatable admission scope
 # (`--scope-class NAME`, each flag one comma-joined allowlist fragment,
@@ -1003,20 +1003,20 @@ dev *args:
         ;;
       *:gnome:*)
         echo "just dev: dispatching to dev-gnome"
-        exec just --justfile "$JUSTFILE" dev-gnome
+        exec just --justfile "$JUSTFILE" dev-gnome "${DEV_FWD[@]}"
         ;;
       *)
-        echo "error: just dev: unsupported XDG_CURRENT_DESKTOP '$DESKTOP' (expected KDE; GNOME is not supported yet)" >&2
+        echo "error: just dev: unsupported XDG_CURRENT_DESKTOP '$DESKTOP' (expected KDE or GNOME)" >&2
         exit 1
         ;;
     esac
 
-# GNOME dev session: not supported yet, fails closed.
-dev-gnome:
+# Stage a live GNOME install or start isolated nested Shell iteration.
+[positional-arguments]
+dev-gnome *args:
     #!/usr/bin/env bash
-    set -euo pipefail
-    echo "error: just dev-gnome: GNOME is not supported yet (XDG_CURRENT_DESKTOP='${XDG_CURRENT_DESKTOP:-}'); KDE Plasma is required" >&2
-    exit 1
+    REPO_ROOT="{{ justfile_directory() }}"
+    exec bash "$REPO_ROOT/scripts/dev-gnome.sh" "$@"
 
 # `just dev verbose` keeps bounded lifecycle and failure diagnostics. `just dev trace`
 # additionally enables bounded structural Planner request/reply, KWin per-window writes, and hook detail.

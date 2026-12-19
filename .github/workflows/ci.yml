@@ -22,7 +22,9 @@ jobs:
         run: nix profile add github:cachix/devenv/v2.4.0
       - name: Install KWin dependencies
         run: devenv shell --impure -- npm ci --prefix kwin
-      - name: Build Rust world fixtures for KWin tests
+      - name: Install GNOME dependencies
+        run: devenv shell --impure -- npm ci --prefix gnome
+      - name: Build Rust world fixtures for Linux host tests
         run: |
           # The Node suites spawn both Rust examples; broker_world_eval is
           # launched with `cargo run --offline`, so its dependency sources must
@@ -33,6 +35,12 @@ jobs:
         run: devenv shell --impure -- npm test --prefix kwin
       - name: KWin typecheck
         run: devenv shell --impure -- npm run typecheck --prefix kwin
+      - name: GNOME tests
+        run: devenv shell --impure -- npm test --prefix gnome
+      - name: GNOME typecheck
+        run: devenv shell --impure -- npm run typecheck --prefix gnome
+      - name: GNOME schema validation
+        run: devenv shell --impure -- glib-compile-schemas --strict --dry-run gnome/schemas
 
   rust:
     runs-on: ubuntu-latest

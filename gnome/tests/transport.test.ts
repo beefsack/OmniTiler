@@ -1,0 +1,863 @@
+// Gio.DBus transport + thin client behavior against fakes that
+// mirror the real GJS surface: GLib.Variant construction with
+// nested unpack()/deep_unpack(), Gio.Cancellable.is_cancelled() as
+// a method, bus_watch_name supplying the connection and unique
+// owner, and callback results completed through call_finish. No
+// real timers: delayed replies are flushed by hand, Gio deadlines
+// arrive as D-Bus errors, and cancellation fires callbacks the way
+// libdbus does.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+    buildWorldReportV4InnerJson,
+    type ApplicationIdentity,
+    type HostCapabilities,
+} from "../../ts/world-client/src/index";
+import {
+    PLANNER_SERVICE,
+    GnomeTransportError,
+    classifyGioError,
+    createGioDbusTransport,
+    type GioCancellableLike,
+    type GioDbusConnectionLike,
+    type GioModuleLike,
+    type GlibModuleLike,
+    type GlibVariantLike,
+    type GnomeDbusTransport,
+} from "../src/dbus-client";
+import { GnomeWorldClient } from "../src/world-client";
+
+// Real GLib.Variant surface for the "(s)" tuple the transport
+// builds: unpack() yields child variants, deep_unpack() unwraps to
+// plain JS, get_string() only suits a string variant.
+class FakeVariant implements GlibVariantLike {
+    readonly deep = true;
+    constructor(readonly format: string, readonly value: unknown) {}
+    unpack(): unknown {
+        if (this.format === "(s)") {
+            const items = this.value as ReadonlyArray<unknown>;
+            return items.map((item) => new FakeVariant("s", item));
+        }
+        return this.value;
+    }
+    deep_unpack(): unknown {
+        return this.value;
+    }
+    get_string(): string {
+        if (typeof this.value !== "string") {
+            throw new Error("GLib.Variant.get_string: variant is not a string");
+        }
+        return this.value;
+    }
+}
+
+class FakeCancellable implements GioCancellableLike {
+    cancelledFlag = false;
+    // Wired by FakeConnection when a call is issued with this
+    // cancellable: libdbus fires the call callback on cancel.
+    onCancel: (() => void) | null = null;
+    is_cancelled(): boolean {
+        return this.cancelledFlag;
+    }
+    cancel(): void {
+        if (this.cancelledFlag) {
+            return;
+        }
+        this.cancelledFlag = true;
+        this.onCancel?.();
+    }
+}
+
+interface WatchEntry {
+    readonly name: string;
+    readonly appeared: (connection: unknown, name: string, owner: string) => void;
+    readonly vanished: (connection: unknown, name: string) => void;
+    live: boolean;
+}
+
+interface PendingCall {
+    readonly method: string;
+    readonly body: string;
+    readonly callback: (connection: unknown, result: unknown) => void;
+}
+
+class FakeConnection implements GioDbusConnectionLike {
+    handler: ((method: string, payload: string) => string) | null = null;
+    // Test-only accessor (named boundary, not an inline cast): tests
+    // reach the connection through the FakeGio that owns it.
+    static of(gio: FakeGio): FakeConnection {
+        return gio.connection;
+    }
+    delayReply = false;
+    pending: PendingCall | null = null;
+    lastBusName = "";
+    lastCancellable: GioCancellableLike | null = null;
+    lastTimeout = -1;
+    lastFlags = -1;
+
+    call(
+        busName: string,
+        _objectPath: string,
+        _interfaceName: string,
+        methodName: string,
+        parameters: unknown,
+        _replyType: unknown,
+        flags: number,
+        timeoutMsec: number,
+        cancellable: unknown,
+        callback: (connection: unknown, result: unknown) => void,
+    ): void {
+        this.lastBusName = busName;
+        this.lastFlags = flags;
+        this.lastTimeout = timeoutMsec;
+        this.lastCancellable = cancellable as GioCancellableLike;
+        const unpacked = (parameters as FakeVariant).deep_unpack() as [string];
+        const body = unpacked[0] as string;
+        if (this.delayReply) {
+            this.pending = { method: methodName, body, callback };
+            const fake = cancellable as FakeCancellable;
+            fake.onCancel = () => {
+                if (this.pending?.callback === callback) {
+                    this.pending = null;
+                    callback(this, { error: "The operation was cancelled" });
+                }
+            };
+            return;
+        }
+        const reply = this.handler ? this.handler(methodName, body) : "";
+        callback(this, { variant: new FakeVariant("(s)", [reply]) });
+    }
+
+    flushPending(): void {
+        const pending = this.pending;
+        this.pending = null;
+        if (pending === null) {
+            return;
+        }
+        const reply = this.handler ? this.handler(pending.method, pending.body) : "";
+        pending.callback(this, { variant: new FakeVariant("(s)", [reply]) });
+    }
+
+    failPending(message: string): void {
+        const pending = this.pending;
+        this.pending = null;
+        if (pending === null) {
+            return;
+        }
+        pending.callback(this, { error: message });
+    }
+
+    call_finish(result: unknown): unknown {
+        const handle = result as { variant?: unknown; error?: string } | null;
+        if (handle !== null && typeof handle === "object") {
+            if (typeof handle.error === "string") {
+                throw new Error(handle.error);
+            }
+            if ("variant" in handle) {
+                return handle.variant;
+            }
+        }
+        return result;
+    }
+}
+
+class FakeGio implements GioModuleLike {
+    readonly BusType = { SESSION: 2 };
+    readonly DBusCallFlags = { NO_AUTO_START: 1 };
+    readonly Cancellable = FakeCancellable;
+    calls: Array<{ method: string; payload: string }> = [];
+    watches = new Map<string, WatchEntry>();
+    private watchSeq = 0;
+
+    constructor(readonly connection: FakeConnection) {}
+
+    bus_watch_name(
+        _busType: number,
+        name: string,
+        _flags: number,
+        appearedCallback: WatchEntry["appeared"],
+        vanishedCallback: WatchEntry["vanished"],
+    ): number {
+        this.watchSeq += 1;
+        const id = this.watchSeq;
+        this.watches.set(String(id), {
+            name,
+            appeared: appearedCallback,
+            vanished: vanishedCallback,
+            live: true,
+        });
+        return id;
+    }
+
+    bus_unwatch_name(id: number): void {
+        const entry = this.watches.get(String(id));
+        if (entry) {
+            entry.live = false;
+        }
+    }
+
+    appear(name: string, owner = ":1.42"): void {
+        for (const entry of this.watches.values()) {
+            if (entry.live && entry.name === name) {
+                entry.appeared(this.connection, name, owner);
+            }
+        }
+    }
+
+    vanish(name: string): void {
+        for (const entry of this.watches.values()) {
+            if (entry.live && entry.name === name) {
+                entry.vanished(this.connection, name);
+            }
+        }
+    }
+}
+
+const FAKE_GLIB: GlibModuleLike = {
+    Variant: FakeVariant,
+};
+
+const IDENTITY: ApplicationIdentity = { appId: null, executable: null, processId: null };
+
+// Mirrors the shell entry's gnomeCapabilities(false, false): the
+// actual supported GNOME surface (above unsupported, no pager, no
+// shared roster), never an aspirational superset.
+function capabilities(): HostCapabilities {
+    return {
+        hostOwned: true,
+        equalCount: false,
+        sharedNativeRoster: false,
+        birthClear: true,
+        nativeSelectorScope: "all-outputs",
+        windowSuppression: false,
+        maximize: true,
+        fullscreen: true,
+        nativeSticky: true,
+        above: false,
+        warp: false,
+        tiledFloatTransfer: false,
+        detachedFullscreenView: false,
+        nonOverlayPager: false,
+        nativeDynamicRoster: false,
+        // Catalogue-ordered union of every fact GNOME cannot
+        // produce (encoder emits null; broker holds undeclared
+        // null facts unreadable). See conformance suite note.
+        unavailableFacts: ["privileged", "activationInhibited", "toolWindow", "owned", "executable", "processId", "activationPolicy", "layer", "shellSurface"],
+    };
+}
+
+function innerReport(): string {
+    const json = buildWorldReportV4InnerJson({
+        screens: [
+            {
+                out: "out-a",
+                full: { x: 0, y: 0, w: 1920, h: 1080 },
+                work: { x: 0, y: 0, w: 1920, h: 1040 },
+                complete: true,
+                scale: 1,
+                manufacturer: null,
+                model: null,
+                serial: null,
+                connector: null,
+            },
+        ],
+        windows: [
+            {
+                win: "win-a",
+                out: "out-a",
+                rectV4: { x: 0, y: 0, w: 800, h: 600 },
+                hintsV4: { minW: null, minH: null, maxW: null, maxH: null },
+                nativeWsV4: "native-a",
+                resizable: true,
+                above: null,
+                below: null,
+                fullScreenable: true,
+                minimized: false,
+                hidden: false,
+                fullScreen: false,
+                maximizeMode: 0,
+                onAllDesktops: false,
+                managed: true,
+                wantsInput: true,
+                transient: false,
+                modal: false,
+                transientFor: null,
+                role: null,
+                appId: null,
+                processId: null,
+                class: null,
+                title: null,
+                windowType: "normal",
+            },
+        ],
+        closed: [],
+        native: [{ out: "out-a", order: ["native-a"], current: "native-a", occupancy: [{ native: "native-a", count: 1 }] }],
+        hostOwned: true,
+        focusedGlobal: "win-a",
+        foregroundKnown: true,
+        complete: true,
+        gesture: false,
+        cursor: null,
+        cursorHit: null,
+        actionForeground: "win-a",
+        actionCached: null,
+        actionOutputs: ["out-a"],
+        presentation: {
+            foreground: "win-a",
+            moveWindow: "",
+            hiddenWorkspace: false,
+            chordHeld: false,
+            pagerOrder: ["native-a"],
+            pagerFrames: [{ win: "win-a", live: { x: 0, y: 0, w: 800, h: 600 } }],
+        },
+        witness: null,
+        creationAttempts: [],
+        frameAttempts: [],
+        memberAttempts: [],
+        viewAttempts: [],
+        stateAttempts: [],
+        focusFeedbacks: [],
+        intentRecords: [],
+        focusChanges: null,
+    });
+    assert.ok(json !== null);
+    return json;
+}
+
+function fakeBroker(): { gio: FakeGio; transport: GnomeDbusTransport } {
+    const connection = new FakeConnection();
+    const gio = new FakeGio(connection);
+    let gen = "w-test-1";
+    let counter = 0;
+    const handler = (method: string, payload: string): string => {
+        gio.calls.push({ method, payload });
+        const body = JSON.parse(payload) as Record<string, unknown>;
+        if (method === "DiscoverWorld") {
+            if (body["type"] === "handshake") {
+                counter += 1;
+                gen = `w-test-${counter}`;
+                return JSON.stringify({
+                    type: "handshake-reply",
+                    v: 4,
+                    adapter: body["adapter"],
+                    req: body["req"],
+                    gen,
+                    ready: false,
+                    kind: "",
+                });
+            }
+            if (body["type"] === "settings") {
+                return JSON.stringify({
+                    type: "settings-reply",
+                    v: 4,
+                    adapter: body["adapter"],
+                    gen: body["gen"],
+                    req: body["req"],
+                    rev: body["rev"],
+                    status: "accepted",
+                    diagnostics: [],
+                });
+            }
+            return JSON.stringify({ v: 4, outcome: "rejected", kind: "malformed", message: "malformed", gen: "" });
+        }
+        if (method === "DescribeWorld") {
+            counter += 1;
+            return JSON.stringify({
+                v: 4,
+                adapter: body["adapter"],
+                gen: body["gen"],
+                req: body["source"],
+                obs: String(counter),
+                rev: "1",
+                ready: true,
+                consumed: false,
+                scopes: [],
+                workspaces: [],
+                outputs: [],
+                windows: [],
+                transfers: [],
+                focusRequest: null,
+                dragPreview: null,
+                gestureSettled: null,
+                gestureAssoc: null,
+                gestureSettledAssoc: null,
+                operationSettled: [],
+                switchSettled: [],
+                diagnostics: [],
+                nativeCreations: [],
+                warpRequest: null,
+                intentDesired: [],
+                presentation: {
+                    foreground: "win-a",
+                    rev: "1",
+                    border: {
+                        visible: true,
+                        reason: "",
+                        subject: "win-a",
+                        outsets: [3, 3, 3, 3],
+                        width: 3,
+                        radius: 6,
+                        witness: { win: "win-a", obs: "1", frame: [8, 8, 800, 600], foreground: "win-a" },
+                    },
+                    underlay: { status: "hidden", reason: "no-group", baseRev: null },
+                    pager: [],
+                },
+                source: body["source"],
+                nativeInvalid: body["nativeInvalid"],
+                clock: String(counter),
+            });
+        }
+        if (method === "WaitWorldWake") {
+            return JSON.stringify({ v: 4, outcome: "wake", gen: body["gen"], cursor: "7" });
+        }
+        return JSON.stringify({ v: 4, outcome: "rejected", kind: "unknown-value", message: "unknown", gen: "" });
+    };
+    connection.handler = handler;
+    const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+    gio.appear(PLANNER_SERVICE);
+    return { gio, transport };
+}
+
+// Hand-rolled transport with manually settled DescribeWorld calls:
+// the flight-token regression needs an old capture to settle AFTER
+// a newer one has started, which the single-slot fake connection
+// cannot interleave.
+class StubTransport implements GnomeDbusTransport {
+    readonly currentOwner: string | null = ":1.stub";
+    readonly ready = true;
+    private readonly describes: Array<{
+        payload: string;
+        resolve: (reply: string) => void;
+        reject: (error: Error) => void;
+    }> = [];
+
+    call(method: string, payload: string): Promise<string> {
+        const body = JSON.parse(payload) as Record<string, unknown>;
+        if (method === "DiscoverWorld" && body["type"] === "handshake") {
+            return Promise.resolve(JSON.stringify({
+                type: "handshake-reply",
+                v: 4,
+                adapter: body["adapter"],
+                req: body["req"],
+                gen: "gen-stub",
+                ready: false,
+                kind: "",
+            }));
+        }
+        if (method === "DiscoverWorld" && body["type"] === "settings") {
+            return Promise.resolve(JSON.stringify({
+                type: "settings-reply",
+                v: 4,
+                adapter: body["adapter"],
+                gen: body["gen"],
+                req: body["req"],
+                rev: body["rev"],
+                status: "accepted",
+                diagnostics: [],
+            }));
+        }
+        if (method === "DescribeWorld") {
+            let resolveFn: (reply: string) => void = () => undefined;
+            let rejectFn: (error: Error) => void = () => undefined;
+            const promise = new Promise<string>((resolve, reject) => {
+                resolveFn = resolve;
+                rejectFn = reject;
+            });
+            this.describes.push({ payload, resolve: resolveFn, reject: rejectFn });
+            return promise;
+        }
+        return Promise.reject(new Error(`unexpected method ${method}`));
+    }
+
+    watchName(): () => void {
+        return () => undefined;
+    }
+
+    cancelInFlight(): void {}
+
+    dispose(): void {}
+
+    failDescribe(index: number, error: Error): void {
+        const entry = this.describes[index];
+        assert.ok(entry !== undefined);
+        entry.reject(error);
+    }
+
+    resolveDescribe(index: number): void {
+        const entry = this.describes[index];
+        assert.ok(entry !== undefined);
+        const body = JSON.parse(entry.payload) as Record<string, unknown>;
+        entry.resolve(JSON.stringify({
+            v: 4,
+            adapter: body["adapter"],
+            gen: body["gen"],
+            req: body["source"],
+            obs: "1",
+            rev: "1",
+            ready: true,
+            consumed: false,
+            scopes: [],
+            workspaces: [],
+            outputs: [],
+            windows: [],
+            transfers: [],
+            focusRequest: null,
+            dragPreview: null,
+            gestureSettled: null,
+            gestureAssoc: null,
+            gestureSettledAssoc: null,
+            operationSettled: [],
+            switchSettled: [],
+            diagnostics: [],
+            nativeCreations: [],
+            warpRequest: null,
+            intentDesired: [],
+            presentation: {
+                foreground: "win-a",
+                rev: "1",
+                border: {
+                    visible: true,
+                    reason: "",
+                    subject: "win-a",
+                    outsets: [3, 3, 3, 3],
+                    width: 3,
+                    radius: 6,
+                    witness: { win: "win-a", obs: "1", frame: [8, 8, 800, 600], foreground: "win-a" },
+                },
+                underlay: { status: "hidden", reason: "no-group", baseRev: null },
+                pager: [],
+            },
+            source: body["source"],
+            nativeInvalid: body["nativeInvalid"],
+            clock: "1",
+        }));
+    }
+}
+
+describe("gio transport classification", () => {
+    it("maps busy/unavailable/timeout/cancelled without echoing payloads", () => {
+        assert.equal(classifyGioError(new Error("planner is busy")).kind, "busy");
+        assert.equal(classifyGioError(new Error("Gio.DBusError: timed out")).kind, "timeout");
+        assert.equal(classifyGioError(new Error("operation cancelled")).kind, "cancelled");
+        assert.equal(classifyGioError(new Error("request exceeds size bound")).kind, "oversized");
+        const secret = classifyGioError(new Error("leak SECRET-PAYLOAD"));
+        assert.equal(secret.message.includes("SECRET"), false);
+    });
+
+    it("calls the watched unique owner with NO_AUTO_START and the wait timeout", async () => {
+        const { gio, transport } = fakeBroker();
+        const reply = await transport.call("WaitWorldWake", "{}", { timeoutMs: 25000 });
+        const parsed = JSON.parse(reply) as { outcome?: unknown };
+        assert.equal(parsed.outcome, "wake");
+        const connection = FakeConnection.of(gio);
+        assert.equal(connection.lastBusName, ":1.42");
+        assert.equal(connection.lastFlags, 1);
+        assert.equal(connection.lastTimeout, 25000);
+    });
+
+    it("refuses calls before the planner appears, sending nothing", async () => {
+        const connection = new FakeConnection();
+        connection.handler = () => "{}";
+        const gio = new FakeGio(connection);
+        const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+        assert.equal(transport.currentOwner, null);
+        assert.equal(transport.ready, false);
+        await assert.rejects(
+            transport.call("DiscoverWorld", "{}"),
+            (error: unknown) => error instanceof Error && "kind" in error && (error as { kind: unknown }).kind === "unavailable",
+        );
+        assert.equal(gio.calls.length, 0);
+        transport.dispose();
+    });
+
+    it("cancels in-flight calls when the owner vanishes", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = transport.call("WaitWorldWake", "{}", { timeoutMs: 25000 });
+        gio.vanish(PLANNER_SERVICE);
+        await assert.rejects(
+            pending,
+            (error: unknown) => error instanceof Error && "kind" in error && (error as { kind: unknown }).kind === "cancelled",
+        );
+        assert.equal(connection.lastCancellable?.is_cancelled(), true);
+        assert.equal(transport.currentOwner, null);
+        transport.dispose();
+    });
+});
+
+describe("thin client over fake gio", () => {
+    it("handshakes, settings, captures, and parks a wake", async () => {
+        const { transport } = fakeBroker();
+        let appeared = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onPlannerAppeared: () => {
+                appeared += 1;
+            },
+        });
+        const hs = await client.handshake();
+        assert.equal(hs.status, "ok");
+        const st = await client.settings([["gap", 8]]);
+        assert.equal(st.status, "ok");
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "ok", JSON.stringify(cap));
+        if (cap.status === "ok") {
+            assert.equal(cap.value.clock, "2");
+            assert.equal(client.brokerClock, "2");
+        }
+        const wait = await client.waitWake();
+        assert.equal(wait.status, "ok", JSON.stringify(wait));
+        if (wait.status === "ok" && wait.value.outcome === "wake") {
+            assert.equal(wait.value.cursor, "7");
+        }
+        client.dispose();
+    });
+
+    it("refuses handshake locally while no planner owner is vouched for", async () => {
+        const connection = new FakeConnection();
+        const gio = new FakeGio(connection);
+        let sent = 0;
+        connection.handler = () => {
+            sent += 1;
+            return "{}";
+        };
+        const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        const hs = await client.handshake();
+        assert.equal(hs.status, "transport");
+        if (hs.status === "transport") {
+            assert.equal(hs.kind, "unavailable");
+        }
+        assert.equal(sent, 0);
+        client.dispose();
+    });
+
+    it("surfaces the Gio deadline as timeout and exact-resends the retained bytes", async () => {
+        const { gio, transport } = fakeBroker();
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.capture(innerReport());
+        connection.delayReply = false;
+        connection.failPending("Gio.DBusError: timed out");
+        const outcome = await pending;
+        assert.equal(outcome.status, "transport");
+        if (outcome.status === "transport") {
+            assert.equal(outcome.kind, "timeout");
+        }
+        const resent = await client.resendLastCapture();
+        assert.equal(resent.status, "ok", JSON.stringify(resent));
+        client.dispose();
+    });
+
+    it("marks a replay stale when native input lands between timeout and resend", async () => {
+        const { gio, transport } = fakeBroker();
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.capture(innerReport());
+        connection.delayReply = false;
+        connection.failPending("Gio.DBusError: timed out");
+        const timedOut = await pending;
+        assert.equal(timedOut.status, "transport");
+        if (timedOut.status === "transport") {
+            assert.equal(timedOut.kind, "timeout");
+        }
+        // Native input lands AFTER the lost capture, BEFORE replay:
+        // the replayed reply (watermark "0") must read stale against
+        // the retained original watermark, not the replay-time floor.
+        assert.equal(client.noteNativeInvalid("5"), true);
+        const resent = await client.resendLastCapture();
+        assert.equal(resent.status, "ok", JSON.stringify(resent));
+        if (resent.status === "ok") {
+            assert.equal(resent.value.staleReply, true, "invalidation between timeout and replay supersedes the reply");
+        }
+        client.dispose();
+    });
+
+    it("refuses a reply whose watermark does not echo the sent capture", async () => {
+        const { gio, transport } = fakeBroker();
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            const reply = JSON.parse(original(method, payload)) as Record<string, unknown>;
+            if (method === "DescribeWorld") {
+                reply["nativeInvalid"] = "99";
+            }
+            return JSON.stringify(reply);
+        };
+        const bad = await client.capture(innerReport());
+        assert.equal(bad.status, "transport", JSON.stringify(bad));
+        if (bad.status === "transport") {
+            assert.equal(bad.kind, "malformed");
+        }
+        assert.equal(client.brokerClock, null, "wrong-watermark reply advances no clock");
+        connection.handler = original;
+        const fresh = await client.capture(innerReport());
+        assert.equal(fresh.status, "ok", JSON.stringify(fresh));
+        client.dispose();
+    });
+
+    it("a late-settling cancelled capture cannot clear a newer flight", async () => {
+        const stub = new StubTransport();
+        const client = new GnomeWorldClient({
+            transport: stub,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const first = client.capture(innerReport());
+        client.reset("test-reset");
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const second = client.capture(innerReport());
+        // The pre-reset capture settles late (cancelled class at the
+        // transport); its release must not free the newer flight.
+        stub.failDescribe(0, new GnomeTransportError("timeout", "call timed out"));
+        const firstOutcome = await first;
+        assert.equal(firstOutcome.status, "transport");
+        if (firstOutcome.status === "transport") {
+            assert.equal(firstOutcome.kind, "superseded");
+        }
+        const third = await client.capture(innerReport());
+        assert.equal(third.status, "transport");
+        if (third.status === "transport") {
+            assert.equal(third.kind, "busy", "newer flight still owns the single-flight slot");
+        }
+        stub.resolveDescribe(1);
+        const secondOutcome = await second;
+        assert.equal(secondOutcome.status, "ok", JSON.stringify(secondOutcome));
+        client.dispose();
+    });
+
+    it("reset cancels a parked wait through the transport", async () => {
+        const { gio, transport } = fakeBroker();
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.waitWake();
+        client.reset("test-reset");
+        connection.delayReply = false;
+        const outcome = await pending;
+        assert.equal(outcome.status, "transport");
+        if (outcome.status === "transport") {
+            assert.equal(outcome.kind, "superseded");
+        }
+        assert.equal(connection.lastCancellable?.is_cancelled(), true);
+        client.dispose();
+    });
+
+    it("resets on planner vanish and trusted-owner loss, notifying once per bind", async () => {
+        const { gio, transport } = fakeBroker();
+        let lost = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onSessionLost: () => {
+                lost += 1;
+            },
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal(client.bound, true);
+        gio.vanish(PLANNER_SERVICE);
+        assert.equal(client.bound, false);
+        assert.equal(lost, 1);
+        gio.vanish("org.gnome.Shell");
+        assert.equal(lost, 1, "vanishes while unbound stay silent");
+        gio.appear(PLANNER_SERVICE, ":1.99");
+        assert.equal((await client.handshake()).status, "ok");
+        gio.vanish("org.gnome.Shell");
+        assert.equal(client.bound, false);
+        assert.equal(lost, 2, "a fresh bind earns a fresh loss notification");
+        client.dispose();
+    });
+
+    it("fences a stale reply at receive without blocking the next fresh capture", async () => {
+        const { gio, transport } = fakeBroker();
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.capture(innerReport(), { nativeInvalid: "0" });
+        assert.equal(client.noteNativeInvalid("5"), true);
+        connection.delayReply = false;
+        connection.flushPending();
+        const stale = await pending;
+        assert.equal(stale.status, "ok", JSON.stringify(stale));
+        if (stale.status === "ok") {
+            assert.equal(stale.value.staleReply, true);
+        }
+        const fresh = await client.capture(innerReport(), { nativeInvalid: "5" });
+        assert.equal(fresh.status, "ok", JSON.stringify(fresh));
+        client.dispose();
+    });
+
+    it("refuses malformed replies locally", async () => {
+        const connection = new FakeConnection();
+        connection.handler = () => "not json";
+        const gio = new FakeGio(connection);
+        const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+        gio.appear(PLANNER_SERVICE);
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        const hs = await client.handshake();
+        assert.equal(hs.status, "transport");
+        if (hs.status === "transport") {
+            assert.equal(hs.kind, "malformed");
+        }
+        client.dispose();
+    });
+});

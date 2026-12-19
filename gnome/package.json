@@ -1,0 +1,20 @@
+{
+  "name": "omnitiler-gnome",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "GNOME Shell extension for OmniTiler. The development toolchain is not bundled.",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "build": "esbuild src/extension.ts --bundle --format=esm --target=es2022 --external:gi://* --external:resource://* --define:__OMNITILER_SCOPE_CLASS__='\"'\"${OMNITILER_SCOPE_CLASS:-}\"'\"' --outfile=\"${OMNITILER_GNOME_BUNDLE:-dist/extension.js}\"",
+    "test": "npm run build && node tests/build.mjs && node --test \"dist/tests/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@types/node": "26.2.0",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}
