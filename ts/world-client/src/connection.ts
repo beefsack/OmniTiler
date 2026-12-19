@@ -84,6 +84,7 @@ export interface HostCapabilities {
     readonly warp: boolean;
     readonly tiledFloatTransfer: boolean;
     readonly nonOverlayPager: boolean;
+    readonly nativeDynamicRoster: boolean;
     readonly unavailableFacts: ReadonlyArray<string>;
 }
 
@@ -306,7 +307,16 @@ export function buildHandshakeRequest(
         typeof capabilities.above !== "boolean" ||
         typeof capabilities.warp !== "boolean" ||
         typeof capabilities.tiledFloatTransfer !== "boolean" ||
-        typeof capabilities.nonOverlayPager !== "boolean"
+        typeof capabilities.nonOverlayPager !== "boolean" ||
+        typeof capabilities.nativeDynamicRoster !== "boolean"
+    ) {
+        return null;
+    }
+    if (
+        capabilities.nativeDynamicRoster &&
+        (!capabilities.hostOwned ||
+            !(capabilities.nativeSelectorScope === "all-outputs" ||
+                capabilities.nativeSelectorScope === "primary-only"))
     ) {
         return null;
     }
@@ -321,7 +331,7 @@ export function buildHandshakeRequest(
         `"fullscreen":${capabilities.fullscreen},"nativeSticky":${capabilities.nativeSticky},` +
         `"above":${capabilities.above},"warp":${capabilities.warp},` +
         `"tiledFloatTransfer":${capabilities.tiledFloatTransfer},"unavailableFacts":[${facts}],` +
-        `"detachedFullscreenView":false,"nonOverlayPager":${capabilities.nonOverlayPager}}}`;
+        `"detachedFullscreenView":false,"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster}}}`;
     if (utf8ByteLength(out) > WORLD_MAX_REQUEST_BYTES) {
         return null;
     }

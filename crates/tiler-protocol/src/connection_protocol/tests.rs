@@ -72,11 +72,11 @@ fn manifest_connection_fixtures_round_trip_or_reject() {
         }
     }
     assert_eq!(
-        count, 93,
+        count, 104,
         "manifest fixture selection changed; update explicit family coverage deliberately"
     );
-    assert_eq!(rejects, 54);
-    assert_eq!(accepted, 39);
+    assert_eq!(rejects, 64);
+    assert_eq!(accepted, 40);
 }
 
 #[test]
@@ -157,6 +157,7 @@ fn fixture_caps() -> HostCapabilities {
         unavailable_facts: Vec::new(),
         detached_fullscreen_view: false,
         non_overlay_pager: false,
+        native_dynamic_roster: false,
     }
 }
 
@@ -571,6 +572,7 @@ fn setting_name_utf8_bounds_and_unknown_name_diagnostics_round_trip() {
         unavailable_facts: Vec::new(),
         detached_fullscreen_view: false,
         non_overlay_pager: false,
+        native_dynamic_roster: false,
     };
     let reply = SettingsState::default().process(&request, &capabilities);
     assert_eq!(reply.diagnostics.len(), 21);
@@ -650,6 +652,78 @@ fn non_overlay_pager_is_a_required_capability_with_no_wire_default() {
 }
 
 #[test]
+fn native_dynamic_roster_is_a_required_capability_with_no_wire_default() {
+    let valid = handshake_native_text();
+    assert!(valid.contains("\"nonOverlayPager\":false,\"nativeDynamicRoster\":false"));
+    let request = decode_handshake_request(&valid).unwrap();
+    assert!(!request.capabilities.native_dynamic_roster);
+    assert_eq!(encode_handshake_request(&request).unwrap(), valid);
+    // Missing key refuses on shape, never defaulting false.
+    let missing = valid.replace(",\"nativeDynamicRoster\":false", "");
+    assert_eq!(decode_handshake_request(&missing), Err(CodecError("shape")));
+    // Present but non-boolean refuses on type.
+    let typed = valid.replace(
+        "\"nativeDynamicRoster\":false",
+        "\"nativeDynamicRoster\":null",
+    );
+    assert_eq!(decode_handshake_request(&typed), Err(CodecError("type")));
+}
+
+#[test]
+fn native_dynamic_roster_requires_host_owned_approved_scope() {
+    // handshake-native is host-owned per-output with a shared roster: true
+    // refuses on the cross-field capability gate (per-output is not an
+    // approved GN4 scope, shared or not).
+    let per_output = handshake_native_text().replace(
+        "\"nativeDynamicRoster\":false",
+        "\"nativeDynamicRoster\":true",
+    );
+    assert_eq!(
+        decode_handshake_request(&per_output),
+        Err(CodecError("capability"))
+    );
+    // True without host ownership refuses even on an approved scope.
+    let not_owned = per_output
+        .replace("\"hostOwned\":true", "\"hostOwned\":false")
+        .replace(
+            "\"nativeSelectorScope\":\"per-output\"",
+            "\"nativeSelectorScope\":\"all-outputs\"",
+        );
+    assert_eq!(
+        decode_handshake_request(&not_owned),
+        Err(CodecError("capability"))
+    );
+    // True with host ownership on an approved scope round-trips verbatim,
+    // with or without a shared native roster.
+    for shared in ["true", "false"] {
+        let approved = not_owned
+            .replace("\"hostOwned\":false", "\"hostOwned\":true")
+            .replace(
+                "\"sharedNativeRoster\":true",
+                &format!("\"sharedNativeRoster\":{shared}"),
+            );
+        let request = decode_handshake_request(&approved).unwrap();
+        assert!(request.capabilities.native_dynamic_roster);
+        assert_eq!(encode_handshake_request(&request).unwrap(), approved);
+    }
+    // primary-only is the second approved scope.
+    let primary = per_output.replace(
+        "\"nativeSelectorScope\":\"per-output\"",
+        "\"nativeSelectorScope\":\"primary-only\"",
+    );
+    let request = decode_handshake_request(&primary).unwrap();
+    assert!(request.capabilities.native_dynamic_roster);
+    assert_eq!(encode_handshake_request(&request).unwrap(), primary);
+    // Typed encode of an invalid combination refuses via the decode gate.
+    let mut invalid = decode_handshake_request(&handshake_native_text()).unwrap();
+    invalid.capabilities.native_dynamic_roster = true;
+    assert_eq!(
+        encode_handshake_request(&invalid),
+        Err(CodecError("capability"))
+    );
+}
+
+#[test]
 fn primary_only_selector_round_trips_typed_and_unknown_tokens_refuse() {
     let request = HandshakeRequest {
         adapter: "adapter-a".to_owned(),
@@ -674,6 +748,7 @@ fn primary_only_selector_round_trips_typed_and_unknown_tokens_refuse() {
             tiled_float_transfer: false,
             detached_fullscreen_view: false,
             non_overlay_pager: true,
+            native_dynamic_roster: false,
             unavailable_facts: vec![FactName::Executable],
         },
     };
@@ -877,6 +952,7 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
             "fullscreen": true,
             "detachedFullscreenView": false,
             "nonOverlayPager": false,
+            "nativeDynamicRoster": false,
             "nativeSticky": true,
             "above": false,
             "warp": false,

@@ -88,6 +88,7 @@
             "unavailableFacts": [],
             "detachedFullscreenView": false,
             "nonOverlayPager": false,
+            "nativeDynamicRoster": false,
             "warp": true,
             "windowSuppression": true
           },

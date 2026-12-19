@@ -185,7 +185,7 @@ fn drag_preview_projection_logs_correlated_decisions() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
     );
     let _ = broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();

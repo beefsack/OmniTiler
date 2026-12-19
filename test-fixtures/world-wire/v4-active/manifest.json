@@ -6475,6 +6475,156 @@
       "json": true,
       "canonical": true,
       "note": "Unknown capability key alongside a valid sharedNativeRoster; exact key-set match rejects."
+    },
+    {
+      "id": "handshake-native-dynamic",
+      "file": "messages/handshake-native-dynamic.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Host-owned all-outputs profile declaring nativeDynamicRoster:true (GN4): the host owns the native workspace roster."
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-missing",
+      "file": "messages/invalid-handshake-native-dynamic-missing.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Omits required nativeDynamicRoster; strict shape rejects (missing key)."
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-type",
+      "file": "messages/invalid-handshake-native-dynamic-type.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Wrong-type nativeDynamicRoster (string); strict boolean gate rejects."
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-not-host-owned",
+      "file": "messages/invalid-handshake-native-dynamic-not-host-owned.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true without hostOwned (per-output, independent roster); cross-field capability gate rejects.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-not-host-owned",
+        "source": "handshake-emulated"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-per-output-shared",
+      "file": "messages/invalid-handshake-native-dynamic-per-output-shared.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true with sharedNativeRoster:true and nativeSelectorScope per-output; the slot route rejects the combination.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-per-output-shared",
+        "source": "handshake-native"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-per-output",
+      "file": "messages/invalid-handshake-native-dynamic-per-output.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true with hostOwned:true and nativeSelectorScope per-output (no shared roster); only all-outputs and primary-only scopes are approved.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-per-output",
+        "source": "handshake-macos"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-not-host-owned-all-outputs-shared",
+      "file": "messages/invalid-handshake-native-dynamic-not-host-owned-all-outputs-shared.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true without hostOwned (all-outputs, shared roster); cross-field capability gate rejects.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-not-host-owned-all-outputs-shared",
+        "source": "handshake-linked-selectors"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-not-host-owned-all-outputs",
+      "file": "messages/invalid-handshake-native-dynamic-not-host-owned-all-outputs.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true without hostOwned (all-outputs, independent roster); cross-field capability gate rejects.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-not-host-owned-all-outputs",
+        "source": "handshake-linked-selectors"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-not-host-owned-primary-only-shared",
+      "file": "messages/invalid-handshake-native-dynamic-not-host-owned-primary-only-shared.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true without hostOwned (primary-only, shared roster); cross-field capability gate rejects.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-not-host-owned-primary-only-shared",
+        "source": "handshake-primary-only"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-not-host-owned-primary-only",
+      "file": "messages/invalid-handshake-native-dynamic-not-host-owned-primary-only.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true without hostOwned (primary-only, independent roster); cross-field capability gate rejects.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-not-host-owned-primary-only",
+        "source": "handshake-emulated"
+      }
+    },
+    {
+      "id": "invalid-handshake-native-dynamic-not-host-owned-per-output-shared",
+      "file": "messages/invalid-handshake-native-dynamic-not-host-owned-per-output-shared.json",
+      "family": "HandshakeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "nativeDynamicRoster:true without hostOwned (per-output, shared roster); cross-field capability gate rejects.",
+      "invalid": {
+        "pointer": "/capabilities/nativeDynamicRoster",
+        "rule": "handshake-native-dynamic-not-host-owned-per-output-shared",
+        "source": "handshake-emulated"
+      }
     }
   ],
   "catalogs": {
@@ -6897,6 +7047,10 @@
       "output"
     ],
     "HostCapabilities.sharedNativeRoster": [
+      false,
+      true
+    ],
+    "HostCapabilities.nativeDynamicRoster": [
       false,
       true
     ]
@@ -10643,6 +10797,22 @@
           "value": true
         }
       ]
+    },
+    "HostCapabilities.nativeDynamicRoster": {
+      "false": [
+        {
+          "fixture": "handshake-emulated",
+          "pointer": "/capabilities/nativeDynamicRoster",
+          "value": false
+        }
+      ],
+      "true": [
+        {
+          "fixture": "handshake-native-dynamic",
+          "pointer": "/capabilities/nativeDynamicRoster",
+          "value": true
+        }
+      ]
     }
   },
   "distinctions": [
@@ -11548,5 +11718,5 @@
     }
   ],
   "frozenSource": "../v4 (read-only history; unchanged vectors referenced by relative path)",
-  "activeNote": "Active world-wire family for the required sharedNativeRoster handshake capability. The nine valid HandshakeRequest vectors carry explicit per-profile assignments (never inferred from hostOwned): handshake-native, handshake-linked-selectors, handshake-unavailable-facts, handshake-application-identity-bound and handshake-application-appid-bound are shared-native (true); handshake-emulated, handshake-macos (hostOwned output-local Spaces), handshake-primary-only and handshake-sticky-native-free are independent (false). The ten listed scenario handshake inputs were regenerated with the real strict encoder with explicit sharedNativeRoster:false, preserving the pre-amendment independent-roster semantics none of those generic scenarios targets; every other scenario byte is unchanged (scenario diffs are the single inserted key lines). Frozen v4 bytes are untouched history: pre-key handshakes now reject under the strict shape (see frozen rejection test). All other vectors are referenced from ../v4, not copied."
+  "activeNote": "Active world-wire family for the required sharedNativeRoster and nativeDynamicRoster handshake capabilities. Valid vectors carry explicit nativeDynamicRoster:false except handshake-native-dynamic (host-owned all-outputs, true; true also requires hostOwned:true and an all-outputs or primary-only scope, so per-output and non-host-owned true vectors reject isolated). The nine valid HandshakeRequest vectors carry explicit per-profile assignments (never inferred from hostOwned): handshake-native, handshake-linked-selectors, handshake-unavailable-facts, handshake-application-identity-bound and handshake-application-appid-bound are shared-native (true); handshake-emulated, handshake-macos (hostOwned output-local Spaces), handshake-primary-only and handshake-sticky-native-free are independent (false). The ten listed scenario handshake inputs were regenerated with the real strict encoder with explicit sharedNativeRoster:false, preserving the pre-amendment independent-roster semantics none of those generic scenarios targets; every other scenario byte is unchanged (scenario diffs are the single inserted key lines). Frozen v4 bytes are untouched history: pre-key handshakes now reject under the strict shape (see frozen rejection test). All other vectors are referenced from ../v4, not copied."
 }

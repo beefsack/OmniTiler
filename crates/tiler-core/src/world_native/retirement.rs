@@ -40,6 +40,11 @@ impl WorldTransaction<'_> {
     /// trailing lifecycle settle the row only after complete absence).
     pub(crate) fn retirement_deletion_set(&self) -> BTreeSet<(String, String)> {
         let mut doomed: BTreeSet<(String, String)> = BTreeSet::new();
+        // GN4: the host owns native pruning; core never publishes a
+        // native removal desire while a live native remains.
+        if self.connection.native_dynamic_roster() {
+            return doomed;
+        }
         if !self.connection.host_owned_workspace_domains()
             || !self.world.staged.observation.inventory_complete
             || self.scratch.primary_only_role_changed

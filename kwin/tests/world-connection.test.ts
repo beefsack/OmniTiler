@@ -111,10 +111,11 @@ describe("v4 connection codecs (handshake + settings)", () => {
         assert.deepEqual(Object.keys(caps), [
             "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "nativeSelectorScope", "windowSuppression",
             "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer", "unavailableFacts",
-            "detachedFullscreenView", "nonOverlayPager",
+            "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
         ]);
         assert.equal(caps["detachedFullscreenView"], false, "KDE declares no detached fullscreen view");
         assert.equal(caps["nonOverlayPager"], false, "the KDE panel pager can be covered by fullscreen content");
+        assert.equal(caps["nativeDynamicRoster"], false, "KDE declares no host-owned native dynamic roster");
         // A request never parses as a reply (exact type tag).
         assert.equal(parseHandshakeReply(text as string), null);
         const acceptText = handshakeAccept("adapter-a", "req-1", GEN);
@@ -153,6 +154,48 @@ describe("v4 connection codecs (handshake + settings)", () => {
             buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
                 ...caps,
                 nonOverlayPager: 1 as unknown as boolean,
+            }),
+            null,
+        );
+    });
+
+    it("nativeDynamicRoster true requires host ownership and an approved scope", () => {
+        const caps = defaultKwinCapabilities();
+        assert.equal(caps.nativeDynamicRoster, false, "the KWin producer declares the explicit false");
+        // True without host ownership refuses.
+        assert.equal(
+            buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps, hostOwned: false, nativeSelectorScope: "all-outputs", nativeDynamicRoster: true,
+            }),
+            null,
+        );
+        // True on a per-output scope refuses, shared roster or not.
+        assert.equal(
+            buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps, nativeSelectorScope: "per-output", nativeDynamicRoster: true,
+            }),
+            null,
+        );
+        assert.equal(
+            buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps, sharedNativeRoster: false, nativeSelectorScope: "per-output", nativeDynamicRoster: true,
+            }),
+            null,
+        );
+        // True host-owned on an approved scope builds and rides explicit.
+        for (const scope of ["all-outputs", "primary-only"] as const) {
+            const text = buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps, nativeSelectorScope: scope, nativeDynamicRoster: true,
+            });
+            assert.ok(text !== null, `true on ${scope} builds`);
+            const body = JSON.parse(text as string) as { capabilities: Record<string, unknown> };
+            assert.equal(body.capabilities["nativeDynamicRoster"], true);
+        }
+        // A non-boolean nativeDynamicRoster refuses instead of coercing.
+        assert.equal(
+            buildHandshakeRequest("adapter-a", "req-1", ownApplicationIdentity(), {
+                ...caps,
+                nativeDynamicRoster: "yes" as unknown as boolean,
             }),
             null,
         );

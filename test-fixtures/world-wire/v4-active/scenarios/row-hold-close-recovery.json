@@ -41,7 +41,8 @@
             "tiledFloatTransfer": true,
             "unavailableFacts": [],
             "detachedFullscreenView": false,
-            "nonOverlayPager": false
+            "nonOverlayPager": false,
+            "nativeDynamicRoster": false
           }
         }
       },

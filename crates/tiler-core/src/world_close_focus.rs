@@ -411,7 +411,7 @@ impl WorldTransaction<'_> {
     }
 
     /// Resolve only a live bound observation; no fallback to logical history.
-    fn observed_focus_subject(&self) -> Option<WindowId> {
+    pub(crate) fn observed_focus_subject(&self) -> Option<WindowId> {
         let observed = &self.world.staged.observation.focused_global;
         if observed.is_empty() {
             return None;

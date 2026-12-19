@@ -623,6 +623,19 @@ impl WorldEngine {
                 Some(ProtocolKind::Malformed),
             );
         }
+        // Direct typed capability invariant (same rule as the wire gate):
+        // a native dynamic roster requires host-owned all-outputs or
+        // primary-only selector scope. No unsupported declaration
+        // bypass; refusal mints no generation.
+        if !request.capabilities.native_dynamic_roster_valid() {
+            return reply(
+                request.adapter.clone(),
+                request.request.clone(),
+                None,
+                false,
+                Some(ProtocolKind::Malformed),
+            );
+        }
         let next_number = if self.connection.adapter.is_none() {
             self.connection.connection_number
         } else {

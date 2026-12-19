@@ -586,7 +586,11 @@ impl WorldTransaction<'_> {
     /// replay idempotent; the adapter never treats an unbound row without a
     /// desire as permission.
     pub(crate) fn ensure_native_creations(&mut self, output: &str) {
-        if !self.connection.host_owned_workspace_domains() || self.scratch.primary_only_role_changed
+        // GN4: the host owns native creation; core never mints an
+        // append desire for an unbound logical under a dynamic roster.
+        if self.connection.native_dynamic_roster()
+            || !self.connection.host_owned_workspace_domains()
+            || self.scratch.primary_only_role_changed
         {
             return;
         }
@@ -697,7 +701,10 @@ impl WorldTransaction<'_> {
     /// (independent orders may not list the sorted-first output at all);
     /// binding fans out on proof.
     pub(crate) fn ensure_native_creations_shared(&mut self, ordered: &[String]) {
-        if !self.connection.host_owned_workspace_domains() || ordered.is_empty() {
+        if self.connection.native_dynamic_roster()
+            || !self.connection.host_owned_workspace_domains()
+            || ordered.is_empty()
+        {
             return;
         }
         if !self.world.staged.observation.inventory_complete {
@@ -828,7 +835,9 @@ impl WorldTransaction<'_> {
     /// ambiguous rows carry no execution work (the workspace hold alone
     /// signals). Replay idempotent by op id.
     pub(crate) fn native_creation_desires(&self) -> Vec<crate::world_report::NativeCreationDesire> {
-        if !self.connection.host_owned_workspace_domains() || self.scratch.primary_only_role_changed
+        if self.connection.native_dynamic_roster()
+            || !self.connection.host_owned_workspace_domains()
+            || self.scratch.primary_only_role_changed
         {
             return Vec::new();
         }

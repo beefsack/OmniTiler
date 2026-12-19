@@ -847,7 +847,7 @@ mod tests {
               \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
               \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
               \"maximize\":false,\"fullscreen\":false,\"nativeSticky\":false,\"above\":false,\
-              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
+              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
         )
     }
 
@@ -1614,7 +1614,7 @@ mod tests {
               \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
               \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
               \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
+              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
         );
         let hs_reply: serde_json::Value =
             serde_json::from_str(&service.discover(&hs).expect("handshake")).expect("json");
@@ -1997,7 +1997,7 @@ mod tests {
               \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
               \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
               \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}}}"
+              \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
         );
         let hs_reply = parse(&service.discover(&hs).expect("handshake"));
         let generation = hs_reply["gen"].as_str().expect("gen").to_owned();
@@ -2175,7 +2175,7 @@ mod tests {
                       \"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":false,\
                       \"birthClear\":false,\"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
                       \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-                      \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}",
+                      \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}",
                 )
                 .expect("handshake"),
         );
@@ -2249,7 +2249,7 @@ mod tests {
                       \"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":false,\
                       \"birthClear\":false,\"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
                       \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-                      \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}",
+                      \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}",
                 )
                 .expect("handshake"),
         );
@@ -2327,7 +2327,7 @@ mod tests {
                       \"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":false,\
                       \"birthClear\":false,\"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
                       \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-                      \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false}}",
+                      \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}",
                 )
                 .expect("handshake"),
         );

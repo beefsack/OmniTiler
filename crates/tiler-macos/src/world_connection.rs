@@ -88,6 +88,7 @@ pub(crate) fn macos_capabilities() -> HostCapabilities {
         ],
         detached_fullscreen_view: DETACHED_FULLSCREEN_VIEW,
         non_overlay_pager: NON_OVERLAY_PAGER,
+        native_dynamic_roster: false,
     }
 }
 

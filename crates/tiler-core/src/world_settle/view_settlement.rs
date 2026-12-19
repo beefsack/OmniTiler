@@ -631,6 +631,10 @@ impl WorldTransaction<'_> {
     /// Runs before [`WorldEngine::build_staged`] so homing assigns against
     /// adapter truth, never a stale desire.
     pub(crate) fn settle_views_pre(&mut self) {
+        // GN4: flights whose target lost native backing on complete
+        // evidence retire (with dependent selections) before any view
+        // settlement republishes them; incomplete evidence holds.
+        self.retire_dynamic_roster_transfers();
         if self.connection.shared_roster_slots() {
             return;
         }

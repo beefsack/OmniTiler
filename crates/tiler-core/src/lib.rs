@@ -199,6 +199,8 @@ mod world_maximize_tests;
 #[cfg(test)]
 mod world_migration_refusal_tests;
 #[cfg(test)]
+mod world_native_dynamic_roster_tests;
+#[cfg(test)]
 mod world_no_focus_tests;
 #[cfg(test)]
 mod world_observe_capture_tests;

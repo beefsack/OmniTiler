@@ -14,9 +14,9 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
 
 | Route / host | Producer | Actuator | Results and retry | Capability and evidence |
 | --- | --- | --- | --- | --- |
-| Shared v4 baseline | Bound handshake with capabilities (`sharedNativeRoster` required on wire), revisioned settings, fresh correlated observations; screen/window inventory and completeness, `closed` as positive evidence, `foregroundKnown`, unified `propertyAttempts` (empty when none), separate focus feedback and creation proof | Apply only latest eligible desired state within authority, subject/lifetime, generation and freshness fences; report exact attempts or real no-calls and independent readbacks; never choose substitute targets | Queue ACK is filing only; disposition is separate from world. Retry by the route's identity; capture incorporation does not imply native apply or command execution | Capabilities, not port names, choose selector/roster, above, native sticky, warp and unavailable-fact behavior; no unsupported setters |
+| Shared v4 baseline | Bound handshake with capabilities (`sharedNativeRoster` and `nativeDynamicRoster` required on wire), revisioned settings, fresh correlated observations; screen/window inventory and completeness, `closed` as positive evidence, `foregroundKnown`, unified `propertyAttempts` (empty when none), separate focus feedback and creation proof | Apply only latest eligible desired state within authority, subject/lifetime, generation and freshness fences; report exact attempts or real no-calls and independent readbacks; never choose substitute targets | Queue ACK is filing only; disposition is separate from world. Retry by the route's identity; capture incorporation does not imply native apply or command execution | Capabilities, not port names, choose selector/roster, above, native sticky, warp and unavailable-fact behavior; no unsupported setters |
 | KDE / Linux broker | V4 envelope `v,adapter,gen,source,sourceSeq,nativeInvalid,report`; outer envelope alone carries `v`, `report` holds unversioned capture facts, and `tiler-broker` constructs the v4 standalone report with correlation, clock and sequences | Apply only eligible bound capture; renderer projection confers no setter authority | Exact remembered source bytes replay before drain; requester-only Take, Wait is wakeup; retry unremembered rejection with a fresh source | Implemented offline + scoped fixture legs; shared native roster, capability-gated selector, no KDE warp; physical risk-based battery pending ([backlog](../backlog.md)) |
-| GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | Native Mutter workspaces (`AllOutputs` + `NativeSelectorScope::PrimaryOnly`, `nativeDynamicRoster` pending M0 amendment per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true` | Same broker replay/wakeup contract plus same-owner lock-screen `suspend-for-lock` / `resume` (pending M0 contract amendment before M1; see [GN5](../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging)) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
+| GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | Native Mutter workspaces (`all-outputs` or `primary-only`; `nativeDynamicRoster` reflects `dynamic-workspaces` per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true` | Same broker replay/wakeup contract plus same-owner lock-screen `suspend-for-lock` / `resume` (pending M0 contract amendment before M1; see [GN5](../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging)) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
 | Typed shared route | Same facts and bound connection using typed values; caller-owned ordered commands; no wire stamps manufactured for JSON | Prepared typed publication and explicit incorporation; same outbound semantics, independent latest-only apply fence | Typed report-only replay with no new command execution; returned per-sequence outcomes, caller owns issuer delivery | Shared implementation proved offline |
 | macOS | Typed in-process route (`tiler-macos`) with bound handshake, revisioned settings, AX/CG observations, and `detachedFullscreenView: true` (`sharedNativeRoster: false`, `maximize: false`) | SIP-on Native Spaces (targeted Dock swipe `os_major >= 27` + MC AX fallback), composed maximize, active border; passive drag and group underlay in Wave 2D | Preserve per-issuer outcomes and in-flight evidence. The v4 pager carries unhomed detached slots for explicit selection. | Adapter landed on `main` (offline + signed fixture legs); signed acceptance of unhomed detached indicator selection, Wave 0/2D fixes, and physical risk-based battery pending ([macOS notes](macos-port-notes.md)) |
 | Windows | Typed in-process route (`tiler-windows`) with bound handshake, revisioned settings and source-first reports; retained warp declared (`warp: true`, `sharedNativeRoster: false`) | Tiler-owned `SW_HIDE` workspaces + crash ledger, dedicated input/render threads, `SWP_ASYNCWINDOWPOS` moves (Wave 2C), exact-once `SetCursorPos` warp lane | Preserve per-issuer outcomes and in-flight evidence | Adapter landed on `main` (offline + unit/live legs); Wave 0/2C fixes and physical risk-based battery pending ([Windows notes](windows-port-notes.md)) |
@@ -254,6 +254,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `kind` | `""` or ProtocolKind | empty | Empty on acceptance; refusal kind otherwise. |
 | `HostCapabilities` | `hostOwned,equalCount,birthClear` | bool | no | Existing native-domain/equal-count/automatic-birth-clear mechanisms. `equalCount` ordinarily applies to logical lengths; on the slot route it applies to pager projection lengths. |
 | | `sharedNativeRoster` | bool | no | One native desktop identity roster across outputs; ignored when hostOwned=false. Independent of `equalCount` and view-selector coupling. Does not alone enable the slot route. |
+| | `nativeDynamicRoster` | bool | no | The host alone creates and removes native workspaces. True requires `hostOwned:true` and `nativeSelectorScope:"all-outputs"` or `"primary-only"`, regardless of `sharedNativeRoster`. No missing-key default. KDE, Windows and macOS declare false. |
 | | `nativeSelectorScope` | `per-output/all-outputs/primary-only` | no | Effective native view selector coupling, not just API availability; ignored when hostOwned=false. Other values are invalid. |
 | | `windowSuppression` | bool | no | Independent recoverable per-window hide mechanism. |
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
@@ -310,7 +311,6 @@ identical bare ID in a Desktop position remains a Desktop ID.
   implement frame writes onto the target display, settled by W2 native arrival
   observation. Until proved, such attempts settle as failed with native observation;
   no remap, guessed destination membership or adapter-local replan is allowed.
-  No native-removal capability is added: see [G2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
 ## Revisioned settings
 
@@ -867,13 +867,14 @@ identical bare ID in a Desktop position remains a Desktop ID.
   contradictory order holds, not adapter merging. Stable logical ids survive
   migration; only positive arrival/close/newer off-output proof releases source
   binding. Existing native creation/ambiguity/released-source rules remain.
-  Core is the sole native-removal authority: `exist:false` under the
-  [existing retirement rules](#native-only-retirement-with-per-output-rings),
+  With `nativeDynamicRoster:false`, core is the sole native-removal authority:
+  `exist:false` under the [existing retirement rules](#native-only-retirement-with-per-output-rings),
   explicit removals on the [slot route](#shared-native-roster-slot-plans).
-  Unknown occupancy is not zero; incomplete evidence holds. Adapters never
-  delete autonomously, from omitted desires, or from local creation ownership.
-  Fresh occupancy, visibility, pin, minimum and completeness vetoes apply on
-  both routes. No native-removal capability is added.
+  Unknown occupancy is not zero; incomplete evidence holds. On those routes,
+  adapters never delete autonomously, from omitted desires, or from local
+  creation ownership. Fresh occupancy, visibility, pin, minimum and
+  completeness vetoes apply on both routes. With `nativeDynamicRoster:true`,
+  [the host owns native removal](#host-owned-dynamic-native-roster).
    [R19](../decisions/layout-and-admission.md#native-workspace-adoption-and-r19),
    [G2](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
@@ -922,9 +923,9 @@ identical bare ID in a Desktop position remains a Desktop ID.
 
 #### Native-only retirement with per-output rings
 
-Outside the slot route below, keep existing backing and `exist:false`
-retirement authority, including for linked `shared` on a native shared
-roster and effective `shared` with an all-output-only selector.
+With `nativeDynamicRoster:false` outside the slot route below, keep existing
+backing and `exist:false` retirement authority, including for linked `shared` on
+a native shared roster and effective `shared` with an all-output-only selector.
 For independent host-owned rosters, logical ring removal and native deletion
 are separate operations. A native desktop can remain on the host after its
 empty, unshown logical workspace leaves the ring. `equalCount` keeps equal
@@ -965,6 +966,35 @@ acceptance or adopt the separate close-focus amendment.
   migration-release adoption and displaced-workspace handling are unchanged.
 
 [User decision 2026-11-10](../decisions/contract.md#native-only-retirement-intent).
+
+#### Host-owned dynamic native roster
+
+With `nativeDynamicRoster:true`, the host is the sole creator and pruner of
+native workspaces. Core adopts observed additions. An empty native that is
+still present stays in applicable logical navigation; core does not hide it
+locally or record a native retirement tombstone. Core publishes no native
+creation, append or `exist:false` desires on this route.
+
+- Complete, non-empty native order evidence can remove an unbound logical row
+  that has lost its backing, including an unbacked bootstrap fallback once the
+  native roster is adopted. Partial evidence does not prove disappearance.
+  Occupancy, holds and static-secondary projection fences still apply.
+  Removed views fall back to an eligible surviving row. Retained view and
+  window transfers targeting vanished backing retire along with dependent
+  selection and focus work; incomplete evidence cannot retire them for absence.
+- `SelectTrailing` and `SendNumbered(0)` can reuse an eligible observed spare
+  with the existing adjacent-spare guard. If the command would need unobserved
+  backing, refuse only that command with `selection-unknown` or
+  `send-target-unknown`, respectively. Do not create a row or retain the command
+  to replay or retarget later. Selection preview treats the same target as
+  unknown. Explicit static-secondary selection still refuses with
+  `view-output-unknown` first.
+- Roster authority is fixed by the handshake. GNOME reflects the stock
+  `dynamic-workspaces` setting and leaves it unchanged. A toggle requires a
+  fresh handshake, replacing the engine and generation; old attempts cannot
+  cross into the new lifetime. There is no per-report toggle.
+
+[GN4 amendment, User 2026-12-19](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01).
 
 #### Shared native roster slot plans
 

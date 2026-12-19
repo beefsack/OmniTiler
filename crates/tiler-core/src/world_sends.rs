@@ -1120,6 +1120,15 @@ impl WorldTransaction<'_> {
                             message: MSG_SEND_TARGET,
                         };
                     }
+                    // GN4: a native dynamic roster never mints an
+                    // unbacked trailing row for a send; refuse at
+                    // command scope before any row/flight mutation.
+                    if self.connection.native_dynamic_roster() {
+                        return CommandApplied::Rejected {
+                            kind: KIND_SEND_TARGET,
+                            message: MSG_SEND_TARGET,
+                        };
+                    }
                     // Trailing workspaces exist immediately in the logical
                     // contract: mint, stage an empty readable domain for the
                     // fresh id, then commit the send. Without the staged

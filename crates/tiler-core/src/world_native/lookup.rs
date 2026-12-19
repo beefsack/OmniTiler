@@ -810,6 +810,31 @@ impl WorldTransaction<'_> {
         })
     }
 
+    /// GN4: whether the trailing path on `output` would mint a fresh
+    /// logical row for backing the host never observed. True only under
+    /// a native dynamic roster when the resolved trailing selection is
+    /// [`crate::workspace_scope::TrailingSelection::Create`] (the ring's
+    /// last row is occupied or the ring is empty). A reusable observed
+    /// spare (bound or not) never qualifies, and a static primary-only
+    /// secondary never qualifies: its view-output-unknown / send-target
+    /// refusal keeps precedence at the call site. Shared with trailing
+    /// selection resolution, dispatch, and numbered sends so preview
+    /// and execution cannot disagree.
+    pub(crate) fn native_dynamic_trailing_unbacked(
+        &self,
+        ring: &[String],
+        occupied: &BTreeSet<String>,
+        output: &str,
+    ) -> bool {
+        if !self.connection.native_dynamic_roster() || self.primary_only_static_output(output) {
+            return false;
+        }
+        matches!(
+            crate::workspace_scope::resolve_trailing(ring, occupied),
+            crate::workspace_scope::TrailingSelection::Create
+        )
+    }
+
     /// Shared roster divergent: active but without one identical native
     /// order (split async readbacks, partial rows, or genuinely different
     /// rosters). Callers must fail closed here: never fall back to the

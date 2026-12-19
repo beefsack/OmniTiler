@@ -28,6 +28,7 @@ use crate::world_report::{TransferTarget, WorkspaceRef};
 mod float_settlement;
 mod membership_settlement;
 mod migration_settlement;
+mod roster_retirement;
 mod view_settlement;
 
 #[cfg(test)]

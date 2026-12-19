@@ -129,8 +129,48 @@ impl WorldTransaction<'_> {
     /// live output survives everywhere (never deleted because one screen's
     /// scoped view is empty).
     /// Separate shared-pager lifecycle instead projects accepted commands at publication.
+    /// GN4 view sanity for a dynamic-roster capture: canonical lifecycle
+    /// never runs, so a view naming a pruned ring row falls back through
+    /// [`Self::preferred_view_fallback`] exactly as the lifecycle tail
+    /// does (echo first, else ring head; no member).
+    pub(crate) fn gn4_live_view_sanity(&mut self) {
+        let live: Vec<String> =
+            Self::live_output_order(&self.world.staged.screens, &self.world.staged.held_screens);
+        for output in &live {
+            if self.primary_only_static_output(output) {
+                continue;
+            }
+            let valid = self.world.workspace.views.get(output).is_some_and(|view| {
+                self.world
+                    .workspace
+                    .mapping
+                    .get(output)
+                    .is_some_and(|ring| ring.contains(view))
+            });
+            if !valid {
+                if let Some(fallback) = self.preferred_view_fallback(output) {
+                    self.world.workspace.views.insert(output.clone(), fallback);
+                } else {
+                    self.world.workspace.views.remove(output);
+                }
+            }
+        }
+    }
+
     pub(crate) fn converge_logical_post(&mut self) {
         if self.connection.shared_roster_slots() {
+            return;
+        }
+        // GN4: a native dynamic roster keeps every live native-backed
+        // row navigable until the host prunes it and mints no automatic
+        // unbacked spare. The trailing lifecycle (prune/append/equal
+        // padding) therefore never runs; vanished unbound rows prune in
+        // native convergence from complete evidence only.
+        if self.connection.native_dynamic_roster() {
+            // Native convergence captured and pruned on complete
+            // evidence after idle adoption fenced the shown row; the
+            // live-view fallback is the remaining sanity lane.
+            self.gn4_live_view_sanity();
             return;
         }
         use crate::workspace::{WorkspaceFacts, plan_trailing};
@@ -758,7 +798,10 @@ impl WorldTransaction<'_> {
                     && ordered
                         .iter()
                         .any(|output| native_nonempty.contains(output.as_str()));
-                if !native_ready && let Some(first) = ordered.first().cloned() {
+                if !native_ready
+                    && !self.connection.native_dynamic_roster()
+                    && let Some(first) = ordered.first().cloned()
+                {
                     let id = self.create_trailing_workspace(
                         &OutputId(first.clone()),
                         self.connection.default_tiled(),

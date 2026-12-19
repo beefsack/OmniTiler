@@ -235,6 +235,7 @@ impl WorldTransaction<'_> {
         // visibility and its own floor before deleting, and omission alone
         // never removes.
         if self.connection.host_owned_workspace_domains()
+            && !self.connection.native_dynamic_roster()
             && !slots
             && !self.scratch.primary_only_role_changed
         {

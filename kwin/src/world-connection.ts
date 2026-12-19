@@ -75,6 +75,7 @@ export function defaultKwinCapabilities(nativePerOutput: boolean = false): HostC
         warp: false,
         tiledFloatTransfer: true,
         nonOverlayPager: false,
+        nativeDynamicRoster: false,
         unavailableFacts: [...KWIN_UNAVAILABLE_FACTS],
     };
 }

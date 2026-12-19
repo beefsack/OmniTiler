@@ -109,6 +109,7 @@ pub(super) fn windows_capabilities() -> HostCapabilities {
         ],
         detached_fullscreen_view: false,
         non_overlay_pager: false,
+        native_dynamic_roster: false,
     }
 }
 

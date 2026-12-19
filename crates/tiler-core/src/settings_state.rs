@@ -473,6 +473,7 @@ mod tests {
             tiled_float_transfer: true,
             unavailable_facts: Vec::new(),
             detached_fullscreen_view: false,
+            native_dynamic_roster: false,
             non_overlay_pager: false,
         }
     }

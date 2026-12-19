@@ -461,6 +461,7 @@ fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecEr
         "unavailableFacts",
         "detachedFullscreenView",
         "nonOverlayPager",
+        "nativeDynamicRoster",
     ];
     exact(c, &ck)?;
     let cm = object(c)?;
@@ -507,9 +508,11 @@ fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecEr
         tiled_float_transfer: boolean(&cm["tiledFloatTransfer"])?,
         detached_fullscreen_view: boolean(&cm["detachedFullscreenView"])?,
         non_overlay_pager: boolean(&cm["nonOverlayPager"])?,
+        native_dynamic_roster: boolean(&cm["nativeDynamicRoster"])?,
         unavailable_facts: unavailable,
     };
-    if !capabilities.detached_fullscreen_view_valid() {
+    if !capabilities.detached_fullscreen_view_valid() || !capabilities.native_dynamic_roster_valid()
+    {
         return Err(CodecError("capability"));
     }
     Ok(HandshakeRequest {
@@ -858,7 +861,7 @@ pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecErr
         .collect::<Vec<_>>()
         .join(",");
     let out = format!(
-        "{{\"type\":\"handshake\",\"v\":4,\"adapter\":{},\"req\":{},\"applicationIdentity\":{{\"appId\":{},\"executable\":{},\"processId\":{}}},\"capabilities\":{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{}}}}}",
+        "{{\"type\":\"handshake\",\"v\":4,\"adapter\":{},\"req\":{},\"applicationIdentity\":{{\"appId\":{},\"executable\":{},\"processId\":{}}},\"capabilities\":{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{}}}}}",
         encode_json_string(&v.adapter),
         encode_json_string(&v.request),
         id(&v.application_identity.app_id),
@@ -878,7 +881,8 @@ pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecErr
         c.tiled_float_transfer,
         facts,
         c.detached_fullscreen_view,
-        c.non_overlay_pager
+        c.non_overlay_pager,
+        c.native_dynamic_roster
     );
     if out.len() > MAX_MESSAGE {
         return Err(CodecError("oversized"));

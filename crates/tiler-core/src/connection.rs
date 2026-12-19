@@ -108,6 +108,13 @@ pub struct HostCapabilities {
     /// Detached fullscreen view grants/evidence are meaningful only on a
     /// host-owned per-output selector (`true` requires both).
     pub detached_fullscreen_view: bool,
+    /// Host owns native workspace create/prune (GN4): core adopts
+    /// observed additions/prunes truthfully, mints no automatic
+    /// trailing spare or native create/remove desire, and refuses an
+    /// unbacked trailing select/send instead of minting a logical row.
+    /// `true` requires host-owned all-outputs or primary-only selector
+    /// scope (see [`Self::native_dynamic_roster_valid`]).
+    pub native_dynamic_roster: bool,
     /// Static host fact: the pager lives in OS chrome that never draws over
     /// fullscreen content. It is not a suspension opt-in; `suspendedOutput`
     /// stays unconditional. When true, core retains the suspended output's
@@ -134,6 +141,7 @@ impl Default for HostCapabilities {
             warp: false,
             tiled_float_transfer: false,
             detached_fullscreen_view: false,
+            native_dynamic_roster: false,
             non_overlay_pager: false,
             unavailable_facts: Vec::new(),
         }
@@ -152,6 +160,20 @@ impl HostCapabilities {
     pub fn detached_fullscreen_view_valid(&self) -> bool {
         !self.detached_fullscreen_view
             || (self.host_owned && self.native_selector_scope == NativeSelectorScope::PerOutput)
+    }
+
+    /// Closed native-dynamic-roster capability invariant (GN4): an
+    /// enabled host-owned dynamic roster requires host-owned
+    /// all-outputs or primary-only selector scope. Shared by the typed
+    /// engine handshake and the wire handshake codec.
+    #[must_use]
+    pub fn native_dynamic_roster_valid(&self) -> bool {
+        !self.native_dynamic_roster
+            || (self.host_owned
+                && matches!(
+                    self.native_selector_scope,
+                    NativeSelectorScope::AllOutputs | NativeSelectorScope::PrimaryOnly
+                ))
     }
 
     /// Test/support helper: default capabilities for a connection with no
