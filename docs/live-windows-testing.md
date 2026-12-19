@@ -186,6 +186,20 @@ do not broaden cleanup or repeatedly restart the experiment.
   Windows maps onto the primary output only. Verify cursor readback and the
   exact owned hit target before any button event; a requested point is not
   evidence that the pointer reached the other output.
+- The absolute range maps 0..65535 across the virtual desktop, so each pixel
+  owns an interval of normalised values. Encode the interval midpoint and
+  forward-check the round trip before sending; truncating or interval-edge
+  encodings can read back 1 px off and park a guarded leg. Treat a 1 px
+  readback miss as a mapping defect, never a reason to loosen exact readback.
+- Fixture min/max track size limits resizing, not caption moves. To hold a
+  frame still during a drag, clamp translation in `WM_MOVING` on the mover and
+  prove the hold with independent cursor and native-frame readbacks.
+- PowerShell names are case-insensitive: a `$leg` loop variable is the same
+  variable as a typed `[string]$Leg` parameter and coerces what it holds.
+  Never reuse a parameter name, and run offline dry seams with the real
+  typed parameter scope. Canonicalise executable paths with
+  `(Get-Item -LiteralPath ...).FullName` before comparing them with a
+  process `.Path`; forward-slash literals never match.
 - Injected Win+M bypasses the owner entirely; shortcut chords stay physical
   and user-owned.
 - Exhaustion fixtures use few large-declared-minimum helpers: a default-policy

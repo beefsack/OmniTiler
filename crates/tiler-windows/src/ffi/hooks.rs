@@ -583,6 +583,12 @@ fn visibility_pump_main(
 /// [`stop`](Self::stop) (and `Drop`) set the atomic stop flag, signal
 /// the control event, and join, so the pump unhooks on its own thread
 /// and never outlives the owner run.
+///
+/// Visibility waits must never pump the owner queue: dispatched
+/// SHOW/HIDE edges bump the visibility generation and hook queue, so the
+/// in-flight apply fails its own freshness check and stops before its
+/// focus and departure posts. Events therefore arrive on this side pump,
+/// which signals the owner wake event instead.
 pub struct VisibilityPump {
     control: Arc<VisibilityControl>,
     owner_wake: Arc<OwnedHandle>,
