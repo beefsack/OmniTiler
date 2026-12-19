@@ -122,6 +122,24 @@ impl WorldTransaction<'_> {
             homes.insert(desire.lifetime.clone(), home);
         }
         let suspended = self.above_suspended_scope();
+        // Settled lifecycle Above policy housekeeping: entries for
+        // lifetimes that left vanish, and a native preowned-above read
+        // drops a retained latch exactly like the binding latch reset
+        // below. Never consulted on ordinary paths without an entry.
+        {
+            let policy = &mut self.world.settlement.above_policy;
+            policy.retain(|window, entry| {
+                (self.world.workspace.members.contains_key(window)
+                    || self.world.staged.facts.contains_key(window))
+                    && !(entry.latched
+                        && self
+                            .world
+                            .staged
+                            .facts
+                            .get(window)
+                            .is_some_and(|fact| fact.above == Some(true)))
+            });
+        }
         // Latch reset: native preowned-above drops the latch untouched.
         let mut unlatch: Vec<(WindowId, StateProperty)> = Vec::new();
         for ((window, property), binding) in self.world.settlement.retained_states.iter() {
@@ -175,6 +193,26 @@ impl WorldTransaction<'_> {
                 meta.latched = true;
             }
         }
+        // Settled Above policy mirrors the binding latch rule without any
+        // retired target or receipt: proven ownership whose fresh fact
+        // externally cleared (`above == Some(false)`) or dropped below
+        // relinquishes into the latch, which blocks reacquisition below
+        // exactly like a latched tombstone. Ownership is never re-asked
+        // for on its own: an `above == Some(false)` fact on a still-
+        // floating owned window latches here instead of minting an
+        // unasked reacquire.
+        for (window, entry) in self.world.settlement.above_policy.iter_mut() {
+            if !entry.owned || entry.latched {
+                continue;
+            }
+            let Some(fact) = self.world.staged.facts.get(window) else {
+                continue;
+            };
+            if fact.below == Some(true) || fact.above == Some(false) {
+                entry.owned = false;
+                entry.latched = true;
+            }
+        }
         let revision = self.world.state_revision + 1;
         // Acquire: newly eligible safe floats with explicit false stacking
         // facts mint exactly one unspent true target. Suspended scopes,
@@ -207,6 +245,17 @@ impl WorldTransaction<'_> {
             } else {
                 false
             };
+            // A retained external-clear latch blocks reacquisition
+            // exactly like a latched tombstone binding.
+            if self
+                .world
+                .settlement
+                .above_policy
+                .get(window)
+                .is_some_and(|policy| policy.latched)
+            {
+                continue;
+            }
             let home = homes.get(window).cloned().unwrap_or_else(|| {
                 self.staged_homing(window).unwrap_or(DomainKey {
                     output: crate::directional::OutputId(String::new()),
@@ -252,6 +301,7 @@ impl WorldTransaction<'_> {
                 }
                 used += 1;
             }
+            self.world.settlement.above_policy.remove(window);
             acquire.push((window.clone(), home));
         }
         // Release/suspend/resume over producer-owned bindings only (manual
@@ -352,6 +402,58 @@ impl WorldTransaction<'_> {
                 release.push((window.clone(), home, true));
             }
         }
+        // Settled owned-policy release: proven ownership surviving a
+        // lifecycle rebind carries no binding, so the binding lanes above
+        // cannot see it (float->tile would never clean up, and a later
+        // false fact could reacquire unasked). Mirror the ordinary lanes
+        // here with a FRESH false target (new revision, no old target or
+        // receipt): float->tile, or suspension on the suspended scope, in
+        // a healthy readable scope whose fact still reads `above` true
+        // with a readable below. The policy entry is consumed by the
+        // mint; anything else (unreadable, already false, latched) stays
+        // policy for the latch/acquire lanes.
+        let mut policy_release: Vec<(WindowId, DomainKey)> = Vec::new();
+        for (window, entry) in self.world.settlement.above_policy.iter() {
+            if !entry.owned || entry.latched {
+                continue;
+            }
+            if self
+                .world
+                .settlement
+                .retained_states
+                .contains_key(&(window.clone(), StateProperty::Above))
+            {
+                continue;
+            }
+            let floating = float_now.contains(window);
+            let home = self
+                .staged_homing(window)
+                .unwrap_or_else(|| entry.home.clone());
+            let suspended_here = suspended.as_ref().is_some_and(|scope| scope == &home);
+            if floating && !suspended_here {
+                continue;
+            }
+            if !self.above_publish_healthy(held_scopes, window, &home) {
+                continue;
+            }
+            let Some(fact) = self.world.staged.facts.get(window) else {
+                continue;
+            };
+            let below_ok = fact.below == Some(false)
+                || (fact.below.is_none() && self.below_fact_unavailable());
+            if fact.above != Some(true) || !below_ok {
+                continue;
+            }
+            if used >= MAX_RETAINED_STATE_BINDINGS {
+                continue;
+            }
+            used += 1;
+            policy_release.push((window.clone(), home));
+        }
+        let policy_release_windows: Vec<WindowId> = policy_release
+            .iter()
+            .map(|(window, _)| window.clone())
+            .collect();
         for (window, home) in acquire.into_iter().chain(reacquire) {
             self.world.settlement.retained_states.insert(
                 (window.clone(), StateProperty::Above),
@@ -373,7 +475,11 @@ impl WorldTransaction<'_> {
                 },
             );
         }
-        for (window, home, retry) in release {
+        for (window, home, retry) in release.into_iter().chain(
+            policy_release
+                .into_iter()
+                .map(|(window, home)| (window, home, false)),
+        ) {
             if retry {
                 *self
                     .world
@@ -404,6 +510,11 @@ impl WorldTransaction<'_> {
         }
         for key in drop_unowned {
             self.world.settlement.retained_states.remove(&key);
+        }
+        // The fresh release bindings above now own the cleanup; their
+        // policy entries must not linger as a second authority.
+        for window in policy_release_windows {
+            self.world.settlement.above_policy.remove(&window);
         }
         // Central decoration: producer-owned bindings publish exactly one
         // Above row except latched tombstones (no row). Commandless always:

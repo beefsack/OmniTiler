@@ -52,7 +52,11 @@ use tiler_protocol::world_protocol::{WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BY
 
 use crate::broker_log::BrokerLog;
 use crate::host::Host;
+use crate::serving_auth::ServingAuth;
 use crate::world_broker::{BrokerCall, BrokerError, WorldBroker};
+use zbus::message::Sequence;
+
+mod lifecycle;
 
 /// World capture/actuator route: one broker capture envelope in, one bound
 /// response out.
@@ -124,12 +128,18 @@ pub enum WorldServiceError {
 #[derive(Debug)]
 struct WorldBackend {
     broker: WorldBroker,
+    /// Newest committed armed-GNOME binding-changing discovery receipt
+    /// position, scoped to its serving authorization cache. Guarded by
+    /// this backend's lock (every read/write already holds it) and
+    /// carried across poison replacement in `replace_poisoned`.
+    discovery_horizon: Option<DiscoveryOrder>,
 }
 
 impl WorldBackend {
     fn fresh(host: Host) -> Self {
         Self {
             broker: WorldBroker::with_host(host),
+            discovery_horizon: None,
         }
     }
 
@@ -139,7 +149,9 @@ impl WorldBackend {
 
     fn replace_poisoned(&mut self, host: Host) {
         let log = self.broker.log().clone();
+        let horizon = self.discovery_horizon.take();
         *self = Self::fresh(host);
+        self.discovery_horizon = horizon;
         log.log(
             Level::Warn,
             Event::BrokerFault,
@@ -151,6 +163,28 @@ impl WorldBackend {
         self.broker.set_log(log);
     }
 }
+
+/// Armed discovery receipt position for GN5 supersession: the serving
+/// connection's ordered authorization cache plus the request's receive
+/// position on it. Two authenticated same-owner handlers can commit
+/// out of receive order; the horizon recorded under the backend lock
+/// fences the older one once a newer strictly-validated
+/// binding-changing operation has committed.
+#[derive(Debug)]
+pub(crate) struct DiscoveryOrder {
+    auth: Arc<ServingAuth>,
+    position: Sequence,
+}
+
+impl DiscoveryOrder {
+    pub(crate) fn new(auth: Arc<ServingAuth>, position: Sequence) -> Self {
+        Self { auth, position }
+    }
+}
+
+/// Refusal token for an older valid discovery receipt superseded by a
+/// newer committed binding-changing operation (existing v4 token).
+const KIND_REQUEST_SUPERSEDED: &str = "request-superseded";
 
 #[derive(Debug)]
 struct InFlightEntry {
@@ -579,26 +613,6 @@ impl WorldService {
         }
     }
 
-    /// Typed-metadata lease-parameterized wait constructor.
-    fn wait_with_lease_call(
-        &self,
-        lifetime: String,
-        generation: String,
-        nonce: String,
-        cursor: u64,
-        lease_ms: u64,
-    ) -> WorldWaitCall {
-        WorldWaitCall {
-            service: self.clone(),
-            lifetime,
-            generation,
-            nonce,
-            cursor,
-            lease_ms,
-            timer: None,
-        }
-    }
-
     /// Run one broker operation under the backend lock: poison replaces the
     /// backend under a fresh generation first, counter exhaustion rotates
     /// the backend and fails closed (the caller re-discovers; a retry
@@ -623,10 +637,8 @@ impl WorldService {
         &self,
         op: impl FnOnce(&mut WorldBroker) -> std::result::Result<BrokerCall, BrokerError>,
     ) -> std::result::Result<BrokerCall, WorldServiceError> {
-        let mut backend = self.lock_backend_recovering_poison();
-        let outcome = op(&mut backend.broker);
-        self.backend.clear_poison_if_needed();
-        Self::coerce_call(outcome, &mut backend)
+        self.run_broker_call_fenced(op, None)
+            .map(|call| call.expect("unfenced calls always commit"))
     }
 
     /// Map one typed broker outcome onto the service surface. The body byte
@@ -697,6 +709,7 @@ pub struct WorldWaitCall {
     nonce: String,
     cursor: u64,
     lease_ms: u64,
+    fence: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     timer: Option<Pin<Box<async_io::Timer>>>,
 }
 
@@ -723,6 +736,16 @@ impl Future for WorldWaitCall {
             // with this waker, or in-band rejection.
             match this.service.backend.lock() {
                 Ok(mut backend) => {
+                    // Receipt fence first, under the same backend lock as
+                    // registration: a superseded owner never parks a
+                    // waiter, even when the loss has not rotated yet.
+                    if this.fence.as_ref().is_some_and(|fence| !fence()) {
+                        let reply = backend
+                            .broker
+                            .wait_rejection_call("not-compositor-owner", "not-compositor-owner");
+                        this.service.backend.clear_poison_if_needed();
+                        return Poll::Ready(reply);
+                    }
                     match backend.broker.wait_immediate_call(
                         &this.lifetime,
                         &this.generation,
@@ -778,6 +801,14 @@ impl Future for WorldWaitCall {
                     this.service.backend.clear_poison_if_needed();
                     return Poll::Ready(reply);
                 }
+                if this.fence.as_ref().is_some_and(|fence| !fence()) {
+                    backend.broker.expire_wait(&this.nonce);
+                    let reply = backend
+                        .broker
+                        .wait_rejection_call("not-compositor-owner", "not-compositor-owner");
+                    this.service.backend.clear_poison_if_needed();
+                    return Poll::Ready(reply);
+                }
                 let timer = this.timer.as_mut().expect("wait timer is armed");
                 match timer.as_mut().poll(cx) {
                     Poll::Ready(_) => {
@@ -811,7 +842,7 @@ impl Future for WorldWaitCall {
 /// Helper for poison-flag hygiene on the std mutex: no-op when healthy,
 /// clears the flag after the caller replaced the backend through
 /// `PoisonError::into_inner`.
-trait ClearPoison {
+pub(super) trait ClearPoison {
     fn clear_poison_if_needed(&self);
 }
 
@@ -828,6 +859,8 @@ impl ClearPoison for Mutex<WorldBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("world_service/lifecycle_tests.rs");
 
     #[test]
     fn minted_generation_is_valid_and_unique() {
@@ -1954,6 +1987,7 @@ mod tests {
     fn unit_p_coerce_separates_invalid_reply_oversized_and_rotation() {
         let mut backend = WorldBackend {
             broker: WorldBroker::new(),
+            discovery_horizon: None,
         };
         let gen_before = backend.broker.generation().to_owned();
         assert_eq!(

@@ -233,6 +233,7 @@ mod capture;
 mod command;
 mod diagnostics;
 mod discovery;
+mod lifecycle;
 mod presentation;
 mod state;
 mod summary;
@@ -252,6 +253,11 @@ pub use summary::{
 pub use wire::parse_wait_request;
 
 pub(crate) use wake::BrokerWaiter;
+
+pub(super) use lifecycle::{
+    KIND_LIFECYCLE_UNAVAILABLE, KIND_RESUME_PROOF_FAILED, MSG_LIFECYCLE_UNAVAILABLE,
+    MSG_RESUME_PROOF_FAILED,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

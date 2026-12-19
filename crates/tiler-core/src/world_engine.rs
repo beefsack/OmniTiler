@@ -134,6 +134,33 @@ pub(crate) const MSG_MIGRATION_TARGET_GEOMETRY: &str =
 pub(crate) const MSG_OPERATION: &str = "operation route refused without mutation";
 pub(crate) const MSG_TILING_TARGET: &str = "tiling target is not a known live workspace";
 
+/// Mint the bounded generation string for one connection number under a
+/// seed: the seed itself for number zero, `<seed>-<n>` normally, and the
+/// bounded `rebind-<n>` fallback when appending would exceed the
+/// generation bound. Shared by handshake, retained resume, and reset so
+/// every numerator mints exactly one string shape.
+pub(crate) fn mint_generation(generation_seed: &str, next_number: u64) -> Option<String> {
+    let generation = if next_number == 0 {
+        generation_seed.to_owned()
+    } else {
+        let suffixed = format!("{generation_seed}-{next_number}");
+        if suffixed.len() <= crate::ids::MAX_GENERATION_LEN {
+            suffixed
+        } else {
+            // Bounded within-engine rebind mint when appending to a long
+            // seed would exceed MAX_GENERATION_LEN (64): not a global
+            // cross-engine identity. Uniqueness fence: hitting this branch
+            // means `generation_seed` was too long to fit `-{next_number}`,
+            // whereas `rebind-{next_number}` is at most 27 bytes, so it
+            // cannot collide with the initial seed, and strictly monotonic
+            // `next_number` prevents collision with prior rebinds inside
+            // this engine.
+            format!("rebind-{next_number}")
+        }
+    };
+    GenerationId::parse(&generation).map(|id| id.as_str().to_owned())
+}
+
 /// Inset one carried world domain by its outer gap (legacy planner-protocol
 /// parity): the Engine retains the already-inset work area, never the raw
 /// client area. `None` when the inset exhausts the bounds (geometric
@@ -411,6 +438,7 @@ pub struct WorldEngine {
     pub(crate) connection: WorldConnectionState,
     pub(crate) replay: Option<AdmittedReplayV4>,
     pub(crate) world: WorldState,
+    pub(crate) retention: crate::world_retention::RetentionState,
 }
 
 impl WorldEngine {
@@ -558,6 +586,7 @@ impl WorldEngine {
             connection: WorldConnectionState::new(core_generation),
             replay: None,
             world: WorldState::new(),
+            retention: crate::world_retention::RetentionState::default(),
         })
     }
 
@@ -650,25 +679,8 @@ impl WorldEngine {
             };
             number
         };
-        let generation = if next_number == 0 {
-            self.connection.generation_seed.clone()
-        } else {
-            let suffixed = format!("{}-{next_number}", self.connection.generation_seed);
-            if suffixed.len() <= crate::ids::MAX_GENERATION_LEN {
-                suffixed
-            } else {
-                // Bounded within-engine rebind mint when appending to a long
-                // seed would exceed MAX_GENERATION_LEN (64): not a global
-                // cross-engine identity. Uniqueness fence: hitting this branch
-                // means `generation_seed` was too long to fit `-{next_number}`,
-                // whereas `rebind-{next_number}` is at most 27 bytes, so it
-                // cannot collide with the initial seed, and strictly monotonic
-                // `next_number` prevents collision with prior rebinds inside
-                // this engine.
-                format!("rebind-{next_number}")
-            }
-        };
-        if GenerationId::parse(&generation).is_none() {
+        let Some(generation) = mint_generation(&self.connection.generation_seed, next_number)
+        else {
             return reply(
                 request.adapter.clone(),
                 request.request.clone(),
@@ -676,7 +688,7 @@ impl WorldEngine {
                 false,
                 Some(ProtocolKind::RevisionExhausted),
             );
-        }
+        };
         let Some(mut fresh) = Self::new(&generation) else {
             return reply(
                 request.adapter.clone(),
@@ -717,6 +729,18 @@ impl WorldEngine {
         request: &SettingsRequest,
         prepare_reply: impl FnOnce(&SettingsReply) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
+        // Retention phase gate: suspended and proof-sealed lifetimes
+        // accept no settings transition (current-phase refusal; the
+        // unbound-style `None` here is mapped by the broker to in-band
+        // `lifecycle-unavailable`). Awaiting-proof settings remain the
+        // fresh-revision fence and are unaffected.
+        if matches!(
+            self.retention.phase,
+            crate::world_retention::RetentionPhase::Suspended
+                | crate::world_retention::RetentionPhase::ProofSealed
+        ) {
+            return Ok(None);
+        }
         if CorrelationId::parse(&request.request).is_none()
             || self.connection.adapter.as_deref() != Some(request.adapter.as_str())
             || self.connection.core_generation_str != request.generation
@@ -743,6 +767,12 @@ impl WorldEngine {
                     .layout
                     .set_fresh_placement(self.connection.settings.fresh_placement);
             }
+            // A committed accepted transition may release the retained
+            // proof gate (awaiting-proof only; revision floor inside).
+            self.retention_note_settings(
+                reply.status == crate::connection::SettingsStatus::Accepted,
+                reply.revision,
+            );
         }
         Ok(Some(prepared_reply))
     }

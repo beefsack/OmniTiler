@@ -112,6 +112,14 @@ struct TestQueueAuthGate {
     result_tx: Option<std::sync::mpsc::Sender<String>>,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct TestDiscoveryCommitGate {
+    match_substr: String,
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_lock: Arc<async_lock::Mutex<()>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlannerEndpoint {
     /// World boundary: retained [`WorldService`] backend (fresh core
@@ -153,6 +161,8 @@ pub struct PlannerEndpoint {
     queue_auth_gate: Arc<std::sync::Mutex<Option<Arc<TestQueueAuthGate>>>>,
     #[cfg(test)]
     queue_auth_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    discovery_commit_gate: Arc<std::sync::Mutex<Option<Arc<TestDiscoveryCommitGate>>>>,
 }
 
 impl PlannerEndpoint {
@@ -195,6 +205,8 @@ impl PlannerEndpoint {
             queue_auth_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             queue_auth_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            discovery_commit_gate: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 

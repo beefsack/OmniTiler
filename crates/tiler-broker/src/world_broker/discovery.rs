@@ -12,6 +12,7 @@ use tiler_protocol::world_protocol::{WORLD_MAX_REQUEST_BYTES, encode_error};
 use super::WorldBroker;
 use super::state::BrokerError;
 use super::summary::{BrokerCall, BrokerCallSummary, BrokerOutcome, BrokerReason, BrokerRoute};
+use crate::host::Host;
 
 impl WorldBroker {
     /// Discovery route for v4 connection-family messages (`handshake` and
@@ -35,10 +36,32 @@ impl WorldBroker {
     /// the broker forwards the producer identity as supplied with no
     /// application-identity policy.
     pub fn discover_connection_call(&mut self, input: &str) -> Result<BrokerCall, BrokerError> {
+        self.discover_connection_call_armed(input, false)
+    }
+
+    /// Armed discovery variant: `armed` is the authenticated armed
+    /// receipt verdict from the serving path. Only an armed call on
+    /// the selected GNOME host may enter the GN5 lifecycle arms or
+    /// opt the engine into retention capture; direct/unarmed entry
+    /// keeps the handshake/settings routes and refuses lifecycle
+    /// arms in-band.
+    pub(crate) fn discover_connection_call_armed(
+        &mut self,
+        input: &str,
+        armed: bool,
+    ) -> Result<BrokerCall, BrokerError> {
         if input.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
         let max_reply_bytes = self.final_reply_max_bytes();
+        // Settings phase fence (GNOME retention only): a well-formed
+        // current-binding settings record in Suspended/ProofSealed
+        // refuses here, before routing, so core settings state and
+        // the retained revision floor cannot advance. Everything else
+        // keeps the existing route precedence.
+        if let Some(call) = self.settings_phase_call(input) {
+            return Ok(call);
+        }
         let reply = match tiler_protocol::connection_protocol::route_connection_request_bounded(
             &mut self.engine,
             input,
@@ -48,6 +71,14 @@ impl WorldBroker {
             Err(e) => {
                 if e.0 == "oversized" {
                     return Err(BrokerError::Oversized);
+                }
+                if e.0 == "message-type"
+                    && let Some(call) = self.lifecycle_discover_call(input, armed)?
+                {
+                    if call.body.len() > max_reply_bytes {
+                        return Err(BrokerError::Oversized);
+                    }
+                    return Ok(call);
                 }
                 let body = self.setup_error_body("malformed", "request is malformed");
                 let summary = BrokerCallSummary::rejected(
@@ -110,6 +141,12 @@ impl WorldBroker {
                 self.complete_displaced(waiter);
             }
             self.capture_lifetime = Some(handshake.adapter);
+            // GN5 retention opt-in: only an authenticated armed GNOME
+            // handshake enables per-report snapshot capture (KDE and
+            // unarmed lifetimes leave it off and pay nothing).
+            if armed && self.host == Host::Gnome {
+                self.engine.enable_retention();
+            }
             let summary =
                 BrokerCallSummary::new(BrokerRoute::Discover, BrokerOutcome::Handshake, generation);
             return Ok(BrokerCall::new(reply, summary));

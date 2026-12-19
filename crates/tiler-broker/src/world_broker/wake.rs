@@ -95,6 +95,12 @@ impl WorldBroker {
         if self.capture_lifetime.as_deref() != Some(lifetime) {
             return Some(self.wait_rejection_call("unknown-adapter", "unknown adapter"));
         }
+        if self.phase_blocked() {
+            return Some(self.wait_rejection_call(
+                super::KIND_LIFECYCLE_UNAVAILABLE,
+                super::MSG_LIFECYCLE_UNAVAILABLE,
+            ));
+        }
         if self.wake_epoch > cursor && !self.pending.is_empty() {
             let summary = BrokerCallSummary::new(
                 BrokerRoute::Wait,
@@ -128,6 +134,19 @@ impl WorldBroker {
         }) && let Some(waker) = previous.waker
         {
             waker.wake();
+        }
+    }
+
+    /// Finish the parked waiter with an already-built reply (lifecycle
+    /// retirement): the reply is stored under the waiter's nonce and
+    /// its waker fires, so the parked call completes immediately
+    /// instead of sleeping out its lease.
+    pub(super) fn finish_parked_waiter_with(&mut self, reply: BrokerCall) {
+        if let Some(waiter) = self.waiter.take() {
+            self.wait_ready = Some((waiter.nonce.clone(), reply));
+            if let Some(waker) = waiter.waker {
+                waker.wake();
+            }
         }
     }
 

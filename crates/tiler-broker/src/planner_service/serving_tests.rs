@@ -1090,3 +1090,449 @@ fn private_bus_auth_cache_unarmed_path_keeps_live_queries() {
     drop(monitor);
     drop(bus);
 }
+
+fn gnome_trusted_name() -> &'static str {
+    Host::Gnome.trusted_owner_name()
+}
+
+/// Same-UID read used as a causal drainer barrier: its handler waits
+/// for the ordered stream to process everything received before the
+/// read, so any reply proves earlier owner signals (and their
+/// teardown) were already applied by the drainer. No sleeps.
+fn read_world_barrier(proxy: &zbus::blocking::Proxy<'_>) -> serde_json::Value {
+    use crate::world_service::READ_METHOD;
+    serde_json::from_str(&call_intent(
+        proxy,
+        READ_METHOD,
+        r#"{"v":4,"req":"owner-barrier"}"#,
+    ))
+    .expect("barrier reply is JSON")
+}
+
+fn capture_reply(
+    proxy: &zbus::blocking::Proxy<'_>,
+    adapter: &str,
+    generation: &str,
+    source: &str,
+    seq: u64,
+) -> serde_json::Value {
+    use crate::world_service::WORLD_METHOD;
+    serde_json::from_str(&call_intent(
+        proxy,
+        WORLD_METHOD,
+        &capture_envelope(adapter, generation, source, seq),
+    ))
+    .expect("capture reply is JSON")
+}
+
+#[test]
+fn gnome_selected_owner_loss_drops_bound_session_and_completes_waiter() {
+    use crate::world_service::WAIT_METHOD;
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root().expect("intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+
+    let owner_a = bus.session();
+    owner_a
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy_a = intent_proxy(&owner_a);
+    let generation = discover_full(&proxy_a, "gnome-adapter", "hs-loss-1");
+    let accepted = capture_reply(&proxy_a, "gnome-adapter", &generation, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    // Park the actuator wait on its own thread, then lose the name.
+    // Every interleaving resolves to a rejection: displaced waiter
+    // (generation-mismatch), lost receipt fence at registration
+    // (not-compositor-owner), or receipt authorization failure
+    // (namespace-unavailable). The reply itself is the barrier.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter_conn = owner_a.clone();
+    let wait_req = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"adapter\":\"gnome-adapter\",\
+          \"nonce\":\"wait-loss-1\",\"cursor\":\"0\"}}"
+    );
+    std::thread::spawn(move || {
+        let proxy = intent_proxy(&waiter_conn);
+        let reply: (String,) = proxy.call(WAIT_METHOD, &(wait_req,)).expect("wait answers");
+        let _ = tx.send(reply.0);
+    });
+    owner_a
+        .release_name(gnome_trusted_name())
+        .expect("release GNOME Shell name");
+    let wait_reply: serde_json::Value = serde_json::from_str(
+        &rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("wait completes on owner loss, never sleeps the lease"),
+    )
+    .expect("wait reply is JSON");
+    assert_eq!(wait_reply["outcome"], "rejected", "{wait_reply}");
+    assert!(
+        [
+            "generation-mismatch",
+            "not-compositor-owner",
+            "namespace-unavailable"
+        ]
+        .contains(&wait_reply["kind"].as_str().unwrap_or_default()),
+        "unexpected wait refusal kind: {wait_reply}"
+    );
+
+    // Causal barrier: a fresh same-UID read is processed only after
+    // the drainer applied the loss signal and its teardown.
+    let barrier = read_world_barrier(&proxy_a);
+    assert_eq!(barrier["outcome"], "rejected", "{barrier}");
+    assert_eq!(barrier["kind"], "not-ready", "{barrier}");
+    let rotated = barrier["gen"].as_str().expect("barrier gen").to_owned();
+    assert_ne!(rotated, generation, "loss must rotate the bound session");
+    assert_eq!(world.generation(), rotated);
+
+    // The successor binds a fresh session; the old generation is dead.
+    let owner_b = bus.session();
+    owner_b
+        .request_name(gnome_trusted_name())
+        .expect("successor claims GNOME Shell name");
+    let proxy_b = intent_proxy(&owner_b);
+    let successor_gen = discover_full(&proxy_b, "gnome-adapter-b", "hs-loss-2");
+    assert_ne!(successor_gen, generation);
+    let accepted = capture_reply(&proxy_b, "gnome-adapter-b", &successor_gen, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+    let stale = capture_reply(&proxy_b, "gnome-adapter", &generation, "src-2", 2);
+    assert_eq!(stale["outcome"], "rejected", "{stale}");
+    assert_eq!(stale["kind"], "generation-mismatch", "{stale}");
+
+    drop(proxy_a);
+    drop(proxy_b);
+    drop(owner_a);
+    drop(owner_b);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn gnome_selected_owner_replacement_drops_bound_session() {
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root().expect("intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+
+    let owner_a = bus.session();
+    owner_a
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy_a = intent_proxy(&owner_a);
+    let generation = discover_full(&proxy_a, "gnome-adapter", "hs-repl-1");
+    let accepted = capture_reply(&proxy_a, "gnome-adapter", &generation, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+    drop(proxy_a);
+
+    // Queue the successor's claim, then disconnect the incumbent so
+    // the daemon transfers the name in a single replacement signal.
+    let owner_b = bus.session();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let claim_conn = owner_b.clone();
+    std::thread::spawn(move || {
+        claim_conn
+            .request_name(gnome_trusted_name())
+            .expect("successor claim granted");
+        let _ = tx.send(());
+    });
+    owner_a.close().expect("disconnect incumbent Shell owner");
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("successor claim granted after transfer");
+
+    let proxy_b = intent_proxy(&owner_b);
+    let barrier = read_world_barrier(&proxy_b);
+    let rotated = barrier["gen"].as_str().expect("barrier gen").to_owned();
+    assert_ne!(
+        rotated, generation,
+        "replacement must rotate the bound session before any new handshake"
+    );
+    assert_eq!(world.generation(), rotated);
+
+    let successor_gen = discover_full(&proxy_b, "gnome-adapter-b", "hs-repl-2");
+    assert_ne!(successor_gen, generation);
+    let accepted = capture_reply(&proxy_b, "gnome-adapter-b", &successor_gen, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    drop(proxy_b);
+    drop(owner_b);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn gnome_selected_owner_same_sender_reacquisition_drops_session() {
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root().expect("intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy = intent_proxy(&owner);
+    let generation = discover_full(&proxy, "gnome-adapter", "hs-reacq-1");
+    let accepted = capture_reply(&proxy, "gnome-adapter", &generation, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    // Loss followed by reacquisition by the very same unique sender:
+    // the old session is still dropped at the loss.
+    owner
+        .release_name(gnome_trusted_name())
+        .expect("release GNOME Shell name");
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("same sender reacquires GNOME Shell name");
+    let barrier = read_world_barrier(&proxy);
+    let rotated = barrier["gen"].as_str().expect("barrier gen").to_owned();
+    assert_ne!(
+        rotated, generation,
+        "same-sender reacquisition must not revive the dropped session"
+    );
+    assert_eq!(world.generation(), rotated);
+    let stale = capture_reply(&proxy, "gnome-adapter", &generation, "src-2", 2);
+    assert_eq!(stale["outcome"], "rejected", "{stale}");
+    assert_eq!(stale["kind"], "generation-mismatch", "{stale}");
+
+    // A fresh handshake on the reacquired name binds a new session.
+    let fresh_gen = discover_full(&proxy, "gnome-adapter-2", "hs-reacq-2");
+    assert_ne!(fresh_gen, generation);
+    let accepted = capture_reply(&proxy, "gnome-adapter-2", &fresh_gen, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    drop(proxy);
+    drop(owner);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn gnome_selected_owner_unbound_loss_keeps_generation() {
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root().expect("intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+    let unbound_gen = world.generation();
+
+    // Initial acquisition before any handshake rotates nothing.
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy = intent_proxy(&owner);
+    let barrier = read_world_barrier(&proxy);
+    assert_eq!(
+        barrier["gen"].as_str(),
+        Some(unbound_gen.as_str()),
+        "unbound acquisition must not rotate: {barrier}"
+    );
+
+    // Loss before any handshake also rotates nothing.
+    owner
+        .release_name(gnome_trusted_name())
+        .expect("release GNOME Shell name");
+    let barrier = read_world_barrier(&proxy);
+    assert_eq!(
+        barrier["gen"].as_str(),
+        Some(unbound_gen.as_str()),
+        "unbound loss must not rotate: {barrier}"
+    );
+    assert_eq!(world.generation(), unbound_gen);
+
+    drop(proxy);
+    drop(owner);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn kde_selected_owner_reacquisition_keeps_bound_session() {
+    let bus = PrivateBus::start();
+    let endpoint = PlannerEndpoint::without_intent_store();
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+
+    let owner = bus.session();
+    owner.request_name(kwin_service()).expect("claim KWin name");
+    let proxy = intent_proxy(&owner);
+    let generation = discover_full(&proxy, "kde-adapter", "hs-kde-1");
+    let accepted = capture_reply(&proxy, "kde-adapter", &generation, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    // KDE contrast: loss plus same-sender reacquisition keeps the
+    // bound session, generation, and accepted presentation.
+    owner
+        .release_name(kwin_service())
+        .expect("release KWin name");
+    owner
+        .request_name(kwin_service())
+        .expect("same sender reacquires KWin name");
+    let barrier = read_world_barrier(&proxy);
+    assert_eq!(
+        barrier["gen"].as_str(),
+        Some(generation.as_str()),
+        "KDE must not rotate on owner loss: {barrier}"
+    );
+    assert_eq!(world.generation(), generation);
+    let accepted = capture_reply(&proxy, "kde-adapter", &generation, "src-2", 2);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    drop(proxy);
+    drop(owner);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn gnome_selected_owner_stale_handshake_cannot_reset_successor_session() {
+    use crate::world_service::DISCOVERY_METHOD;
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root().expect("intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+
+    let owner_a = bus.session();
+    owner_a
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy_a = intent_proxy(&owner_a);
+    let generation = discover_full(&proxy_a, "gnome-adapter", "hs-race-1");
+    let accepted = capture_reply(&proxy_a, "gnome-adapter", &generation, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    // A handshake is in flight from the incumbent when its name is
+    // lost. Every interleaving is safe: refused at receipt or at the
+    // commit fence, or linearized before the loss and then dropped
+    // with the old session. The successor session must survive.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stale_conn = owner_a.clone();
+    let stale_req = handshake_request("stale-adapter", "hs-stale-race");
+    std::thread::spawn(move || {
+        let proxy = intent_proxy(&stale_conn);
+        let reply: (String,) = proxy
+            .call(DISCOVERY_METHOD, &(stale_req,))
+            .expect("stale handshake answers");
+        let _ = tx.send(reply.0);
+    });
+    owner_a
+        .release_name(gnome_trusted_name())
+        .expect("release GNOME Shell name");
+
+    let owner_b = bus.session();
+    owner_b
+        .request_name(gnome_trusted_name())
+        .expect("successor claims GNOME Shell name");
+    let proxy_b = intent_proxy(&owner_b);
+    let successor_gen = discover_full(&proxy_b, "gnome-adapter-b", "hs-race-2");
+    assert_ne!(successor_gen, generation);
+    let accepted = capture_reply(&proxy_b, "gnome-adapter-b", &successor_gen, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    let stale_reply: serde_json::Value = serde_json::from_str(
+        &rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("stale handshake resolves"),
+    )
+    .expect("stale reply is JSON");
+    let refused = stale_reply["outcome"] == "rejected"
+        && ["not-compositor-owner", "namespace-unavailable"]
+            .contains(&stale_reply["kind"].as_str().unwrap_or_default());
+    let linearized_before_loss = stale_reply["type"] == "handshake-reply"
+        && stale_reply["gen"].as_str() != Some(successor_gen.as_str());
+    assert!(
+        refused || linearized_before_loss,
+        "stale handshake must never bind the successor generation: {stale_reply}"
+    );
+    let accepted = capture_reply(&proxy_b, "gnome-adapter-b", &successor_gen, "src-2", 2);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+    assert_eq!(world.generation(), successor_gen);
+
+    drop(proxy_a);
+    drop(proxy_b);
+    drop(owner_a);
+    drop(owner_b);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}
+
+#[test]
+fn gnome_selected_owner_inflight_capture_never_applies_after_loss() {
+    use crate::world_service::WORLD_METHOD;
+    let bus = PrivateBus::start();
+    let root = fresh_intent_root().expect("intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    let world = endpoint.world.clone();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+
+    let owner_a = bus.session();
+    owner_a
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let proxy_a = intent_proxy(&owner_a);
+    let generation = discover_full(&proxy_a, "gnome-adapter", "hs-cap-1");
+    let accepted = capture_reply(&proxy_a, "gnome-adapter", &generation, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    // A capture is in flight when the name is lost. It either
+    // linearized before the loss (ready bound to the old generation,
+    // whose session is then dropped) or refuses; it can never apply
+    // to the successor session.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stale_conn = owner_a.clone();
+    let stale_env = capture_envelope("gnome-adapter", &generation, "src-2", 2);
+    std::thread::spawn(move || {
+        let proxy = intent_proxy(&stale_conn);
+        let reply: (String,) = proxy
+            .call(WORLD_METHOD, &(stale_env,))
+            .expect("inflight capture answers");
+        let _ = tx.send(reply.0);
+    });
+    owner_a
+        .release_name(gnome_trusted_name())
+        .expect("release GNOME Shell name");
+
+    let owner_b = bus.session();
+    owner_b
+        .request_name(gnome_trusted_name())
+        .expect("successor claims GNOME Shell name");
+    let proxy_b = intent_proxy(&owner_b);
+    let successor_gen = discover_full(&proxy_b, "gnome-adapter-b", "hs-cap-2");
+    assert_ne!(successor_gen, generation);
+    let accepted = capture_reply(&proxy_b, "gnome-adapter-b", &successor_gen, "src-1", 1);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+
+    let stale_reply: serde_json::Value = serde_json::from_str(
+        &rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("inflight capture resolves"),
+    )
+    .expect("stale reply is JSON");
+    let linearized_before_loss =
+        stale_reply["ready"] == true && stale_reply["gen"].as_str() == Some(generation.as_str());
+    let refused = stale_reply["outcome"] == "rejected";
+    assert!(
+        linearized_before_loss || refused,
+        "inflight capture must bind only the dropped generation or refuse: {stale_reply}"
+    );
+    let accepted = capture_reply(&proxy_b, "gnome-adapter-b", &successor_gen, "src-2", 2);
+    assert_eq!(accepted["ready"], true, "{accepted}");
+    assert_eq!(world.generation(), successor_gen);
+
+    drop(proxy_a);
+    drop(proxy_b);
+    drop(owner_a);
+    drop(owner_b);
+    server.close().expect("close serving connection");
+    observer.join().expect("drainer exits");
+    drop(bus);
+}

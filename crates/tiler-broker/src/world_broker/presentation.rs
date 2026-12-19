@@ -45,6 +45,13 @@ impl WorldBroker {
                 return Ok(self.route_error_call(BrokerRoute::Read, kind, message));
             }
         };
+        if self.phase_blocked() {
+            return Ok(self.route_error_call(
+                BrokerRoute::Read,
+                super::KIND_LIFECYCLE_UNAVAILABLE,
+                super::MSG_LIFECYCLE_UNAVAILABLE,
+            ));
+        }
         let Some(cached) = &self.presentation else {
             return Ok(self.route_error_call(
                 BrokerRoute::Read,

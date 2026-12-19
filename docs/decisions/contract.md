@@ -106,6 +106,7 @@
 - Rejected: same-lifetime rediscovery without reset and resetting on every bound wait timeout.
 - Assumes / revisit if: the KDE port must prove restart/watchdog recovery live; no offline result establishes native recovery. Narrow exception: [GNOME lock-screen resume](gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) (`GN5`, User 2026-12-07) amends this rule in part for same-owner `org.gnome.Shell` `suspend-for-lock` / `resume` (failing closed to a fresh handshake on any mismatch, cancelling all flights/correlations, and withholding write authority until the first post-resume capture; contract text pending M0 amendment before M1). All non-lock handshakes and reconnects continue to start fresh.
 - Status: approved, 2026-11-06; amended in part User 2026-12-07 (`GN5`, contract text pending M0 amendment before M1).
+- Amendment (User 2026-12-19, GN5-1..12): The [GNOME lock lifecycle](../porting/world-contract.md#gnome-lock-lifecycle) defines the separate same-owner retained rebind and the proof transaction that must commit before write authority returns. Every `handshake`, including fallback, still starts fresh. KDE wait and reconnect behaviour is unchanged.
 - Evidence: [KDE recovery obligation](../porting/kde-port-notes.md#v4-connection-and-recovery), [earlier watchdog stalls](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md).
 
 ### Own-process UI and ordinary Settings

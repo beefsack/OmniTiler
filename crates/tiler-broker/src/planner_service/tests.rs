@@ -286,4 +286,5 @@ include!("serving_tests.rs");
 include!("diagnostics_tests.rs");
 include!("health_tests.rs");
 include!("capture_pause_tests.rs");
+include!("lifecycle_tests.rs");
 include!("shortcut_preimage_tests.rs");

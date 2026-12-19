@@ -113,6 +113,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-18: User decision: amend [Windows owner recovery](decisions/workspaces.md#windows-owner-workspace-storage-and-recovery) with ledger v5 and retained unconfirmed hide claims that standalone restore or a replacement owner can recover, without a long-lived watcher.
 - 2026-12-19: User decision: amend [Windows D4.2](decisions/windows.md#windows-async-window-positioning-swp_asyncwindowpos) to keep synchronous owner-thread settlement, accept the 0.1 release fixture baseline without changing the 16-33 ms target, and defer off-owner actuation past 0.1 under symptom-matched escalation.
 - 2026-12-19: User decision: amend [GN4](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01) with the required dynamic-roster capability, command refusals and complete-evidence retirement rules.
+- 2026-12-19: User decision: amend [GN5](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) with closed lifecycle arms, same-owner authority fencing, a field-by-field retention inventory and a commandless membership proof before resuming writes.
 
 ## Tentative decisions
 

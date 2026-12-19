@@ -16,7 +16,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
 | --- | --- | --- | --- | --- |
 | Shared v4 baseline | Bound handshake with capabilities (`sharedNativeRoster` and `nativeDynamicRoster` required on wire), revisioned settings, fresh correlated observations; screen/window inventory and completeness, `closed` as positive evidence, `foregroundKnown`, unified `propertyAttempts` (empty when none), separate focus feedback and creation proof | Apply only latest eligible desired state within authority, subject/lifetime, generation and freshness fences; report exact attempts or real no-calls and independent readbacks; never choose substitute targets | Queue ACK is filing only; disposition is separate from world. Retry by the route's identity; capture incorporation does not imply native apply or command execution | Capabilities, not port names, choose selector/roster, above, native sticky, warp and unavailable-fact behavior; no unsupported setters |
 | KDE / Linux broker | V4 envelope `v,adapter,gen,source,sourceSeq,nativeInvalid,report`; outer envelope alone carries `v`, `report` holds unversioned capture facts, and `tiler-broker` constructs the v4 standalone report with correlation, clock and sequences | Apply only eligible bound capture; renderer projection confers no setter authority | Exact remembered source bytes replay before drain; requester-only Take, Wait is wakeup; retry unremembered rejection with a fresh source | Implemented offline + scoped fixture legs; shared native roster, capability-gated selector, no KDE warp; physical risk-based battery pending ([backlog](../backlog.md)) |
-| GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | Native Mutter workspaces (`all-outputs` or `primary-only`; `nativeDynamicRoster` reflects `dynamic-workspaces` per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true` | Same broker replay/wakeup contract plus same-owner lock-screen `suspend-for-lock` / `resume` (pending M0 contract amendment before M1; see [GN5](../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging)) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
+| GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | Native Mutter workspaces (`all-outputs` or `primary-only`; `nativeDynamicRoster` reflects `dynamic-workspaces` per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true` | Same broker replay/wakeup contract plus [same-owner lock-screen suspend and verified resume](#gnome-lock-lifecycle) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
 | Typed shared route | Same facts and bound connection using typed values; caller-owned ordered commands; no wire stamps manufactured for JSON | Prepared typed publication and explicit incorporation; same outbound semantics, independent latest-only apply fence | Typed report-only replay with no new command execution; returned per-sequence outcomes, caller owns issuer delivery | Shared implementation proved offline |
 | macOS | Typed in-process route (`tiler-macos`) with bound handshake, revisioned settings, AX/CG observations, and `detachedFullscreenView: true` (`sharedNativeRoster: false`, `maximize: false`) | SIP-on Native Spaces (targeted Dock swipe `os_major >= 27` + MC AX fallback), composed maximize, active border; passive drag and group underlay in Wave 2D | Preserve per-issuer outcomes and in-flight evidence. The v4 pager carries unhomed detached slots for explicit selection. | Adapter landed on `main` (offline + signed fixture legs); signed acceptance of unhomed detached indicator selection, Wave 0/2D fixes, and physical risk-based battery pending ([macOS notes](macos-port-notes.md)) |
 | Windows | Typed in-process route (`tiler-windows`) with bound handshake, revisioned settings and source-first reports; retained warp declared (`warp: true`, `sharedNativeRoster: false`) | Tiler-owned `SW_HIDE` workspaces + crash ledger, dedicated input/render threads, `SWP_ASYNCWINDOWPOS` moves (Wave 2C), exact-once `SetCursorPos` warp lane | Preserve per-issuer outcomes and in-flight evidence | Adapter landed on `main` (offline + unit/live legs); Wave 0/2C fixes and physical risk-based battery pending ([Windows notes](windows-port-notes.md)) |
@@ -224,15 +224,14 @@ identical bare ID in a Desktop position remains a Desktop ID.
 
 ## Handshake and lifetime
 
-- Only new handshake/settings families have `type`; existing report/reply/error
+- Connection-family messages have `type`; existing report/reply/error
   discriminants and short keys remain. The connection authenticates one adapter
   lifetime, named by `adapter` in the handshake. Core mints `gen`; reports no
-  longer carry `owner` or mint/rebind generations. A reconnect starts fresh core
-  state and counters; it cancels correlations, flights, caches and ordering.
-  No retained-incarnation/session restore or replay crosses lifetimes
-  (narrow same-owner GNOME screen-lock `suspend-for-lock` / `resume` exception
-  approved in [GN5](../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging),
-  pending M0 contract amendment here before GNOME M1).
+  longer carry `owner` or mint/rebind generations. A handshake always starts
+  fresh core state and counters and cancels correlations, flights, caches and
+  ordering. The [GNOME lock lifecycle](#gnome-lock-lifecycle) is the only
+  retained-model rebind; it never changes the handshake shape or carries old
+  authority across adapter lifetimes.
   [Lifetime split](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md#original-backlog-lines-103-122).
 
 | Record | Key | Type | Null/absence | Meaning |
@@ -311,6 +310,108 @@ identical bare ID in a Desktop position remains a Desktop ID.
   implement frame writes onto the target display, settled by W2 native arrival
   observation. Until proved, such attempts settle as failed with native observation;
   no remap, guessed destination membership or adapter-local replan is allowed.
+
+### GNOME lock lifecycle
+
+[GN5](../decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging)
+applies only to a Linux broker with GNOME selected and a continuously
+authenticated lease for the selected `org.gnome.Shell` owner. The broker owns
+the lease epoch; caller identity is not wire data. Lifecycle commits revalidate
+the owner epoch and binding at the same linearisation point as other authority
+commits. A valid discovery operation superseded in receive order refuses as
+`request-superseded`; a stale hint remains fenced by its retiring binding.
+A delayed hint or grant cannot replace a newer binding. Selected-name loss or
+replacement drops the affected session immediately, even when the same unique
+sender reacquires the name. This does not change KDE owner replacement or wait
+recovery.
+
+The extension sends `suspend-for-lock` on locked disable and `reset` otherwise,
+asynchronously, with `NO_AUTO_START` and without a cancellable it cancels
+during teardown. It retires callbacks and native apply authority locally
+without waiting for the hint reply. It does not use `unlock-dialog` mode or
+carry module-scope or GObject-tagged state across disable.
+
+#### Lifecycle wire
+
+These are closed `DiscoverWorld` records, not new D-Bus methods and not
+alternate handshake shapes. Keys below are required and non-null, in canonical
+wire order. `v` is the integer `4`, `adapter` and `req` are `Id`s, and `gen`
+uses the existing generation grammar.
+
+| Record | Keys in order | Additional rules |
+| --- | --- | --- |
+| Suspend or reset hint | `type,v,adapter,req,gen` | `type` is `suspend-for-lock` or `reset`; `adapter,gen` identify the retiring binding. |
+| Resume request | `type,v,adapter,req,applicationIdentity,capabilities,workspaceCount` | `type` is `resume`; `adapter` is the new enable lifetime. Fixed declarations use the handshake grammar. `workspaceCount` is the physical Mutter workspace count, a JSON integer from 1 to 256 including the trailing spare. |
+| Hint acknowledgement | `type,v,adapter,req,gen` | `type` is `lifecycle-reply`; echo the accepted hint's correlation and retired generation. |
+| Resume grant | `type,v,adapter,req,gen,ready,sourceFloor,clock,settingsRev,nativeRoster` | `type` is `resume-reply`; echo the request correlation and bind a fresh generation. `ready` is literally `false`. The three counter fields are canonical quoted `Counter`s. `nativeRoster` is a non-empty array of at most 256 distinct `NativeWorkspaceId`s. |
+
+The roster is the last verified complete physical order, counted once, not
+logical pager order or a sum of output projections. The grant does not select
+a workspace or authorise any native write. `sourceFloor` is exclusive; the new
+adapter sends a fresh source correlation at `sourceSeq > sourceFloor`.
+`clock` samples the continuing broker clock, not adapter time or proof of
+freshness. Counter exhaustion does not wrap. `settingsRev` is the last
+accepted revision.
+
+#### Phases and refusals
+
+- From active, suspend requires the exact current binding and previously
+  latched readiness. It retires flights, waits, commands, correlations,
+  replay and presentational authority without native writes. A pre-ready
+  session is not eligible to suspend for retained resume. Reset drops the
+  affected in-memory session; an initial handshake or a fallback handshake
+  always starts fresh. Settings capture-pause leases and durable stores are
+  separate and no GN5 engine snapshot is persisted.
+- Resume requires a suspended, previously ready session, a fresh adapter
+  lifetime, exact equality of the complete normalised fixed declaration
+  (including `nativeDynamicRoster` and application identity), and the
+  physical roster count above. It explicitly rebinds retained state with a
+  new generation and enters `awaiting-proof`. An ineligible authorised
+  resume returns the five-key setup refusal `resume-unavailable` with empty
+  `gen`. A lost grant has no resume-ack replay. The client explicitly
+  handshakes on unavailability or failed proof; the broker does not
+  synthesise the handshake.
+- Preserve effective/requested settings and last accepted revision across
+  the rebind. Send a fresh full snapshot through `settings` at a checked
+  `rev > settingsRev` before proof, respecting existing restart-required
+  handling. A settings acknowledgement cannot release the proof gate.
+  Settings on a suspended or proof-sealed binding cannot advance its floor.
+- During suspension and proof, old publications, queues, results and
+  renderer targets are not usable. Old parked waits complete without a
+  lease timer. Old generation-scoped work returns `generation-mismatch`
+  when the generation differs; a current but phase-blocked operation
+  returns `lifecycle-unavailable` in the route's refusal envelope. A
+  well-formed failed proof returns the bound `resume-proof-failed` refusal
+  and seals that proof slot, with no publication. Transport-busy and
+  syntactically refused requests don't consume the slot.
+
+#### First capture proof
+
+The first post-resume `DescribeWorld` is a commandless transaction: send no
+attempt, gesture, focus-history or warp feedback and no intent import rows.
+Check the binding and proof phase before replay, and check the fresh capture against the
+immutable pre-adoption projection before any adoption, command drain,
+attempt consumption or publication. Only successful verification and
+commit of the bounded normal capture reply enter active authority again.
+
+Recheck the physical roster count and order after provisional ordinal
+rebinding. Validate a coherent complete governed inventory, including
+retained members currently ineligible for tiling. Encode
+`get_stable_sequence()` exactly as canonical unsigned decimal `win` text;
+never truncate, round or substitute another identity when exact encoding is
+unavailable. Use a bounded index by stable window ID and compare each live
+member's actual native workspace ordinal with its retained home translated
+through the accepted native bindings. Don't infer missing proof from geometry
+or current selection. A live-but-homeless or newly born window, unreadable or
+contradictory proof, or a home mismatch requires fresh handshake.
+
+For any workspace without a surviving live-window anchor, require fresh
+handshake if that workspace retains a selected view, a non-default tiling
+mode or write-affecting history. Pristine unanchored empties can rebind
+by ordinal. Count equality does not establish workspace identity.
+
+See the [field-by-field retain/retire inventory](lock-retention.md) for model
+continuity and the handling of unresolved native writes.
 
 ## Revisioned settings
 
@@ -2505,12 +2606,12 @@ v2 presentation relay are unchanged.
 | --- | --- | --- | --- | --- |
 | `WorldProtocolError` | `v` | integer 4 | no | Existing error envelope version. |
 | | `outcome` | `rejected` | no | No applicable world reply. |
-| | `kind` | ProtocolKind | no | Closed report/transport rejection. |
+| | `kind` | ProtocolKind or GN5 lifecycle kind | no | Closed report/transport rejection; GN5 adds route-specific kinds only. |
 | | `message` | fixed bounded token/text | no | Non-echoing diagnostic, never payload bytes. |
 | | `gen` | generation | empty if unavailable | Existing generation sentinel. |
 
-- In-band connection setup failures on `DiscoverWorld` (handshake and
-  settings, including codec and authorization rejections) use exactly
+- In-band connection setup failures on `DiscoverWorld` (handshake,
+  settings and GNOME lifecycle arms, including codec and authorization rejections) use exactly
   these five keys. They carry no capture source, watermark, clock or
   gesture associations. Transport failures without an in-band reply are
   unchanged.
@@ -2528,6 +2629,11 @@ v2 presentation relay are unchanged.
   invalidity uses RowDiagnostic instead of a whole-report snapshot error.
   [Existing errors](../../crates/tiler-protocol/src/world_protocol.rs),
   [core kinds](../../crates/tiler-core/src/world_engine.rs).
+
+- The [GNOME lock lifecycle](#gnome-lock-lifecycle) adds
+  `lifecycle-unavailable` on phase-blocked routes, `resume-unavailable`
+  on setup only and `resume-proof-failed` on bound captures only. These
+  are not additional core protocol kinds.
 
 - The capture envelope rejects duplicate object keys as `malformed`,
   including keys nested in its report. The protocol checks raw request
@@ -2552,6 +2658,9 @@ v2 presentation relay are unchanged.
   below it refuses as `stale-watermark`); the source-sequence floor
   (`stale-source`); then inline validation (`queue-full`, invalid entries).
   In-band refusals are remembered and replay like accepted replies.
+  On GNOME during suspension, proof or proof sealing, the broker checks
+  generation, adapter and phase before replay. No prior binding's reply
+  can publish into the retained session.
 - The watermark floor rises to `nativeInvalid` on every accepted capture,
   including `ready:false` bootstraps and replies whose snapshot the adapter
   then discards as stale. A cut frozen at an older watermark cannot be sent

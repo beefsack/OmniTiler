@@ -224,14 +224,59 @@ impl PlannerEndpoint {
             log_world_rejection(&self.log, route.as_str(), BrokerReason::Unauthorized);
             return Ok(self.world.setup_error_body("unauthorized", "unauthorized"));
         };
-        if let Err(reason) = self
-            .authorize_trusted_sender(emitter.connection(), &header, &caller)
+        let receipt = match self
+            .authorize_trusted_receipt(emitter.connection(), &header, &caller)
             .await
         {
-            log_world_rejection(&self.log, route.as_str(), BrokerReason::from_kind(reason));
-            return Ok(self.world.setup_error_body(reason, reason));
+            Ok((_namespace, receipt)) => receipt,
+            Err(reason) => {
+                log_world_rejection(&self.log, route.as_str(), BrokerReason::from_kind(reason));
+                return Ok(self.world.setup_error_body(reason, reason));
+            }
+        };
+        // Test-only commit barrier: park this handler after receipt
+        // authorization and before the backend commit so a regression
+        // can commit a newer received operation first, deterministically.
+        #[cfg(test)]
+        {
+            let gate = {
+                let mut slot = self
+                    .discovery_commit_gate
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                match slot.as_ref() {
+                    Some(gate) if request.contains(&gate.match_substr) => slot.take(),
+                    _ => None,
+                }
+            };
+            if let Some(gate) = gate {
+                let _ = gate.entered_tx.send(());
+                let _release = gate.release_lock.lock().await;
+            }
         }
-        let call = check_world_call(&self.log, route, self.world.discover_call(&request))?;
+        // Commit-time revalidation under the backend lock: a stale
+        // handshake can never reset a successor's bound session.
+        let armed = receipt.is_armed();
+        let result = match self.world.discover_call_fenced_armed(
+            &request,
+            Some(&|| receipt.still_current()),
+            armed,
+            receipt.ordering_token(),
+        ) {
+            Ok(Some(call)) => Ok(call),
+            Ok(None) => {
+                log_world_rejection(
+                    &self.log,
+                    route.as_str(),
+                    BrokerReason::from_kind("not-compositor-owner"),
+                );
+                return Ok(self
+                    .world
+                    .setup_error_body("not-compositor-owner", "not-compositor-owner"));
+            }
+            Err(error) => Err(error),
+        };
+        let call = check_world_call(&self.log, route, result)?;
         log_world_call(&self.log, &call.summary);
         Ok(call.body)
     }
@@ -291,15 +336,40 @@ impl PlannerEndpoint {
             log_world_rejection(&self.log, route.as_str(), BrokerReason::Unauthorized);
             return Ok(self.world.error_body("unauthorized", "unauthorized"));
         };
-        if let Err(reason) = self
-            .authorize_trusted_sender(emitter.connection(), &header, &caller)
+        let receipt = match self
+            .authorize_trusted_receipt(emitter.connection(), &header, &caller)
             .await
         {
-            drop(guard);
-            log_world_rejection(&self.log, route.as_str(), BrokerReason::from_kind(reason));
-            return Ok(self.world.error_body(reason, reason));
-        }
-        let result = self.world.evaluate_capture_call(&request);
+            Ok((_namespace, receipt)) => receipt,
+            Err(reason) => {
+                drop(guard);
+                log_world_rejection(&self.log, route.as_str(), BrokerReason::from_kind(reason));
+                return Ok(self.world.error_body(reason, reason));
+            }
+        };
+        // Commit-time revalidation under the backend lock (see
+        // `discover_world`): the capture applies only if the receipt
+        // owner is still the selected owner at the commit point.
+        let armed = receipt.is_armed();
+        let result = match self.world.evaluate_capture_call_fenced_armed(
+            &request,
+            Some(&|| receipt.still_current()),
+            armed,
+        ) {
+            Ok(Some(call)) => Ok(call),
+            Ok(None) => {
+                drop(guard);
+                log_world_rejection(
+                    &self.log,
+                    route.as_str(),
+                    BrokerReason::from_kind("not-compositor-owner"),
+                );
+                return Ok(self
+                    .world
+                    .error_body("not-compositor-owner", "not-compositor-owner"));
+            }
+            Err(error) => Err(error),
+        };
         drop(guard);
         let call = check_world_call(&self.log, route, result)?;
         log_world_call(&self.log, &call.summary);
@@ -528,13 +598,16 @@ impl PlannerEndpoint {
             log_world_rejection(&self.log, route.as_str(), BrokerReason::Unauthorized);
             return Ok(self.world.error_body("unauthorized", "unauthorized"));
         };
-        if let Err(reason) = self
-            .authorize_trusted_sender(emitter.connection(), &header, &caller)
+        let receipt = match self
+            .authorize_trusted_receipt(emitter.connection(), &header, &caller)
             .await
         {
-            log_world_rejection(&self.log, route.as_str(), BrokerReason::from_kind(reason));
-            return Ok(self.world.error_body(reason, reason));
-        }
+            Ok((_namespace, receipt)) => receipt,
+            Err(reason) => {
+                log_world_rejection(&self.log, route.as_str(), BrokerReason::from_kind(reason));
+                return Ok(self.world.error_body(reason, reason));
+            }
+        };
         let (generation, lifetime, nonce, cursor) =
             match crate::world_broker::parse_wait_request(&request) {
                 Ok(parsed) => parsed,
@@ -543,9 +616,18 @@ impl PlannerEndpoint {
                     return Ok(self.world.error_body(kind, message));
                 }
             };
+        // The parked wait retains the receipt fence: registration and
+        // every parked poll revalidate it under the backend lock, so
+        // a superseded owner cannot keep or take wait authority.
         let call = self
             .world
-            .wait_for_wake_call(lifetime, generation, nonce, cursor)
+            .wait_for_wake_call_fenced(
+                lifetime,
+                generation,
+                nonce,
+                cursor,
+                receipt.into_validator(),
+            )
             .await;
         let call = check_world_call(&self.log, route, Ok(call))?;
         log_world_call(&self.log, &call.summary);

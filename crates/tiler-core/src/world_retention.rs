@@ -1,0 +1,1065 @@
+//! Host-neutral retained-model lifecycle for one bound connection.
+//!
+//! A ready session may [`suspend`](WorldEngine::suspend) its in-memory
+//! model, [`resume`](WorldEngine::resume) it under a fresh adapter
+//! binding into an awaiting-proof phase, and clear the proof only with
+//! the first commandless capture; [`reset_session`](WorldEngine::reset_session)
+//! drops the session immediately. No host identity, OS branch, or wire
+//! spelling lives here: hosts differ only through the fixed capabilities
+//! and application identity already bound by the handshake. Source
+//! freshness (source sequences, clocks, lease epochs) stays with the
+//! caller; this module owns only engine-model continuity, flight
+//! retirement, and proof verification against the last verified complete
+//! native observation.
+//!
+//! Ordinary handshakes always start fresh. Suspended and awaiting-proof
+//! reports and commands are refused at the admission boundary
+//! (`lifecycle-unavailable` for a current binding, `resume-proof-failed`
+//! once a well-formed proof has sealed, generation mismatches keep their
+//! existing refusal). Syntactically refused and caller-busy proof
+//! attempts never consume the proof slot; a well-formed proof whose
+//! evidence is unreadable, contradictory, or mismatched seals the slot,
+//! after which only a fresh handshake or a reset recovers the engine.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::connection::{
+    ApplicationIdentity, HandshakeRequest, HostCapabilities, NativeSelectorScope,
+};
+use crate::directional::{OutputId, WindowId};
+use crate::ids::{CorrelationId, OwnerId};
+use crate::session::DomainKey;
+use crate::world_engine::{WorldEngine, WorldState};
+use crate::world_report::{
+    AttemptOutcome, PresentationRowV4, StateProperty, TilingMode, TransferKind, WorldReportV4,
+};
+use crate::world_settlement_state::AbovePolicy;
+use crate::world_state::StateBindingMeta;
+
+/// Phase-blocked current-binding refusal kind.
+pub(crate) const KIND_LIFECYCLE_UNAVAILABLE: &str = "lifecycle-unavailable";
+/// Ineligible retained-resume refusal kind.
+pub(crate) const KIND_RESUME_UNAVAILABLE: &str = "resume-unavailable";
+/// Sealed/failed proof refusal kind.
+pub(crate) const KIND_RESUME_PROOF_FAILED: &str = "resume-proof-failed";
+
+const MSG_LIFECYCLE_UNAVAILABLE: &str = "lifecycle operation unavailable in retention phase";
+const MSG_RESUME_PROOF_FAILED: &str = "retained resume proof failed";
+
+/// Maximum physical workspace count a resume may declare (grant bound).
+pub(crate) const MAX_PHYSICAL_WORKSPACES: u64 = 256;
+
+/// Retained-model phase of one bound connection lifetime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RetentionPhase {
+    /// Bound and serving reports normally (or unbound before handshake).
+    #[default]
+    Active,
+    /// Suspended: model retained, no report or command admitted.
+    Suspended,
+    /// Rebound under a fresh generation: only the guarded first-capture
+    /// proof (after fresh accepted higher-revision settings) may proceed.
+    AwaitingProof,
+    /// A well-formed proof failed and sealed the slot: only a fresh
+    /// handshake or `reset_session` recovers.
+    ProofSealed,
+}
+
+/// Suspend request: exact retiring binding `(adapter, generation)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendRequest {
+    pub adapter: String,
+    pub generation: String,
+}
+
+/// Suspend outcome echoing the accepted (or refused) retiring binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendReply {
+    pub adapter: String,
+    pub generation: String,
+    pub suspended: bool,
+    pub kind: Option<&'static str>,
+}
+
+/// Retained-resume request: the new adapter lifetime, its normalized
+/// fixed declarations, and the caller-counted physical workspace count.
+/// Prefer [`ResumeRequest::from_handshake`] when the caller already holds
+/// a normalized [`HandshakeRequest`] for the new lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRequest {
+    pub adapter: String,
+    /// Canonical resume correlation, same typed grammar as the handshake
+    /// correlation. Carried for the canonical-form gate only: resume is
+    /// not a second handshake and mints no correlation replay.
+    pub request: String,
+    pub application_identity: ApplicationIdentity,
+    pub capabilities: HostCapabilities,
+    pub physical_workspace_count: u64,
+}
+
+impl ResumeRequest {
+    /// Build from a normalized handshake declaration for the new lifetime
+    /// plus the physical workspace count.
+    #[must_use]
+    pub fn from_handshake(handshake: &HandshakeRequest, physical_workspace_count: u64) -> Self {
+        Self {
+            adapter: handshake.adapter.clone(),
+            request: handshake.request.clone(),
+            application_identity: handshake.application_identity.clone(),
+            capabilities: handshake.capabilities.clone(),
+            physical_workspace_count,
+        }
+    }
+}
+
+/// Bounded prepared grant minted before any candidate mutation. Source
+/// floors and clocks are caller-owned and are not part of the grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeGrant {
+    pub adapter: String,
+    pub generation: String,
+    pub ready: bool,
+    pub settings_rev: u64,
+    pub native_roster: Vec<String>,
+}
+
+/// Read-only retention query for lease/broker seams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionStatus {
+    pub phase: RetentionPhase,
+    pub adapter: Option<String>,
+    pub generation: String,
+    pub ready_latched: bool,
+    pub settings_rev: Option<u64>,
+    pub proof_settings_fresh: bool,
+    /// Last verified complete physical native order, when captured.
+    pub native_roster: Option<Vec<String>>,
+}
+
+/// One logical workspace as captured in the verified snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetainedWorkspace {
+    pub(crate) domain: DomainKey,
+    /// Pristine empties (no member at capture, not the selected view,
+    /// default tiling, no write-affecting history) rebind by ordinal;
+    /// anything else needs a surviving live anchor at proof time.
+    pub(crate) pristine: bool,
+}
+
+/// Immutable snapshot of the last verified complete observation:
+/// per-output native orders, the counted-once physical order, verified
+/// native bindings, retained member homes, and workspace provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetainedSnapshot {
+    pub(crate) orders: BTreeMap<OutputId, Vec<String>>,
+    pub(crate) physical_order: Vec<String>,
+    pub(crate) native_map: BTreeMap<(String, String), String>,
+    pub(crate) homes: BTreeMap<WindowId, DomainKey>,
+    pub(crate) workspaces: Vec<RetainedWorkspace>,
+}
+
+/// Frozen proof slot installed by a successful resume. The snapshot is
+/// moved (not cloned) out of `RetentionState::verified` at resume and
+/// never mutated afterwards; its `physical_order` IS the granted roster,
+/// so no second roster copy exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProofSlot {
+    pub(crate) snapshot: RetainedSnapshot,
+    /// Last accepted settings revision at resume; proof requires a fresh
+    /// accepted revision strictly above this floor.
+    pub(crate) settings_floor: u64,
+    pub(crate) physical_count: usize,
+    pub(crate) settings_fresh: bool,
+}
+
+/// Engine-owned retention state, outside transactional world candidates.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RetentionState {
+    /// Explicit host-neutral retention opt-in. Off by default: ordinary
+    /// engines pay no snapshot cost per report. The broker enables it
+    /// only for an authenticated GN5 (GNOME lock-lifecycle) successful
+    /// handshake; core itself never branches on host identity.
+    pub(crate) enabled: bool,
+    pub(crate) phase: RetentionPhase,
+    pub(crate) verified: Option<RetainedSnapshot>,
+    pub(crate) proof: Option<ProofSlot>,
+    /// Resume eligibility decided at suspend over the intact bindings,
+    /// before deep-work retirement. `false` while suspended means the
+    /// hint retired the work but retained resume is unavailable; only a
+    /// fresh handshake recovers.
+    pub(crate) resume_eligible: bool,
+}
+
+fn screens_usable(report: &WorldReportV4) -> bool {
+    !report.screens.is_empty()
+        && report.screens.iter().all(|screen| {
+            screen.complete
+                && screen
+                    .full_rect
+                    .is_some_and(|rect| rect.w > 0 && rect.h > 0)
+                && screen
+                    .work_area
+                    .is_some_and(|rect| rect.w > 0 && rect.h > 0)
+        })
+}
+
+fn unique_ids(order: &[String]) -> bool {
+    let mut seen = BTreeSet::new();
+    order.iter().all(|id| seen.insert(id.as_str()))
+}
+
+/// Counted-once physical order for one captured observation, when the
+/// bound selector scope defines one. Returns `None` for scopes with no
+/// single physical roster (per-output selectors): retained resume is
+/// offered only where one physical order exists.
+fn physical_order(
+    caps: &HostCapabilities,
+    orders: &BTreeMap<OutputId, Vec<String>>,
+    primary_output: Option<&OutputId>,
+) -> Option<Vec<String>> {
+    match caps.host_owned_selector_scope()? {
+        NativeSelectorScope::AllOutputs => {
+            let mut orders = orders.values();
+            let first = orders.next()?;
+            if orders.all(|order| order == first) {
+                Some(first.clone())
+            } else {
+                None
+            }
+        }
+        NativeSelectorScope::PrimaryOnly => {
+            if let Some(primary) = primary_output.filter(|out| orders.contains_key(*out)) {
+                Some(orders[primary].clone())
+            } else if orders.len() == 1 {
+                Some(orders.values().next()?.clone())
+            } else {
+                None
+            }
+        }
+        NativeSelectorScope::PerOutput => None,
+    }
+}
+
+/// Current retained member homes from the world model.
+fn snapshot_homes(world: &WorldState) -> BTreeMap<WindowId, DomainKey> {
+    let mut homes: BTreeMap<WindowId, DomainKey> = BTreeMap::new();
+    for window in world.workspace.members.keys() {
+        if let Some(home) = world.workspace.core_homing(window) {
+            homes.insert(window.clone(), home);
+        }
+    }
+    homes
+}
+
+/// Per-workspace provenance for one snapshot: pristine empties (no home,
+/// not the selected view, default tiling, no write-affecting history).
+fn snapshot_workspaces(
+    world: &WorldState,
+    homes: &BTreeMap<WindowId, DomainKey>,
+) -> Vec<RetainedWorkspace> {
+    let home_domains: BTreeSet<&DomainKey> = homes.values().collect();
+    let mut workspaces = Vec::new();
+    for (output, ring) in &world.workspace.mapping {
+        for workspace in ring {
+            let domain = DomainKey {
+                output: OutputId(output.clone()),
+                workspace: crate::directional::WorkspaceId(workspace.clone()),
+            };
+            let pristine = !home_domains.contains(&domain)
+                && world.workspace.views.get(output) != Some(workspace)
+                && world
+                    .workspace
+                    .tiling
+                    .get(&domain)
+                    .is_none_or(|mode| *mode == TilingMode::Tiled)
+                && world.workspace.history.previous(output).as_deref() != Some(workspace.as_str())
+                && world.workspace.history.baseline(output).as_deref() != Some(workspace.as_str())
+                && !world.workspace.history.has_logical_history(workspace);
+            workspaces.push(RetainedWorkspace { domain, pristine });
+        }
+    }
+    workspaces
+}
+
+/// Capture the verified snapshot from one accepted report and its
+/// post-run world, when the observation is complete and coherent.
+/// Returns `None` (leaving any prior snapshot untouched) otherwise.
+fn capture_snapshot(
+    report: &WorldReportV4,
+    world: &WorldState,
+    caps: &HostCapabilities,
+) -> Option<RetainedSnapshot> {
+    if !caps.host_owned
+        || !report.inventory_complete
+        || !report.held_native.is_empty()
+        || !report.held_screens.is_empty()
+        || !screens_usable(report)
+        || report.native.len() != report.screens.len()
+    {
+        return None;
+    }
+    let screen_outputs: BTreeSet<&OutputId> =
+        report.screens.iter().map(|screen| &screen.output).collect();
+    let mut orders: BTreeMap<OutputId, Vec<String>> = BTreeMap::new();
+    for row in &report.native {
+        if !screen_outputs.contains(&row.output)
+            || orders.contains_key(&row.output)
+            || !unique_ids(&row.native_order)
+        {
+            return None;
+        }
+        orders.insert(row.output.clone(), row.native_order.clone());
+    }
+    if orders.len() != screen_outputs.len() {
+        return None;
+    }
+    let physical = physical_order(caps, &orders, report.primary_output.as_ref())?;
+    // Retained bindings must name natives inside the verified orders, and
+    // every retained home must resolve to a verified binding; otherwise
+    // this observation cannot anchor a later proof. Map keys are
+    // `(output, native id) -> logical id`.
+    let native_map = world.settlement.native_map.clone();
+    for (output, native) in native_map.keys() {
+        let order = orders.get(&OutputId(output.clone()))?;
+        if !order.iter().any(|id| id == native) {
+            return None;
+        }
+    }
+    let homes = snapshot_homes(world);
+    // Indexed `(output, logical) -> native` resolution for home checks.
+    let bound_native: BTreeMap<(&str, &str), &String> = native_map
+        .iter()
+        .map(|((out, native), logical)| ((out.as_str(), logical.as_str()), native))
+        .collect();
+    for home in homes.values() {
+        bound_native.get(&(home.output.0.as_str(), home.workspace.0.as_str()))?;
+    }
+    let workspaces = snapshot_workspaces(world, &homes);
+    Some(RetainedSnapshot {
+        orders,
+        physical_order: physical,
+        native_map,
+        homes,
+        workspaces,
+    })
+}
+
+/// Rebind the verified snapshot's model-bound fields (homes, native
+/// bindings, workspace provenance) to the world immediately before
+/// retirement, against the verified per-output orders. Reports since
+/// the last complete capture may have advanced the model while leaving
+/// the frozen projection stale (partial or incoherent admitted reports
+/// never recapture), and a stale pristine flag must never anchor a
+/// proof: suspend proves against the ACTUAL pre-suspend retained
+/// model. Binds only on full success — every current binding must
+/// resolve inside the verified orders and every current home through
+/// the current indexed bindings — otherwise the caller refuses the
+/// hint without mutation. Indexed O(n log n), suspend-time only: no
+/// durable model copy rides hot reports.
+fn rebind_snapshot_to_world(snapshot: &mut RetainedSnapshot, world: &WorldState) -> bool {
+    let mut verified_native: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (output, order) in &snapshot.orders {
+        for native in order {
+            verified_native.insert((output.0.as_str(), native.as_str()));
+        }
+    }
+    let native_map = world.settlement.native_map.clone();
+    for (output, native) in native_map.keys() {
+        if !verified_native.contains(&(output.as_str(), native.as_str())) {
+            return false;
+        }
+    }
+    let bound_native: BTreeMap<(&str, &str), &String> = native_map
+        .iter()
+        .map(|((out, native), logical)| ((out.as_str(), logical.as_str()), native))
+        .collect();
+    let homes = snapshot_homes(world);
+    for home in homes.values() {
+        if !bound_native.contains_key(&(home.output.0.as_str(), home.workspace.0.as_str())) {
+            return false;
+        }
+    }
+    let workspaces = snapshot_workspaces(world, &homes);
+    snapshot.native_map = native_map;
+    snapshot.homes = homes;
+    snapshot.workspaces = workspaces;
+    true
+}
+
+fn binding_terminal(binding: &crate::world_state::RetainedStateBinding) -> bool {
+    binding.spent
+        && matches!(
+            binding.disposition,
+            AttemptOutcome::Applied | AttemptOutcome::RefusedProven
+        )
+}
+
+/// Resume eligibility over the pre-retirement world. `Some(policy)` when
+/// every outstanding write is settled or cleanly retireable; the policy
+/// map carries proven Above ownership/latch detached from retired
+/// targets. Any ambiguous pending acquire/release, unfinished sticky
+/// follow-up, pending paired leg, unresolved selection visibility, or
+/// migration flight refuses fail-closed (fresh handshake rederives).
+fn retention_eligibility(world: &WorldState) -> Option<BTreeMap<WindowId, AbovePolicy>> {
+    let mut policy: BTreeMap<WindowId, AbovePolicy> = BTreeMap::new();
+    for ((window, property), binding) in &world.settlement.retained_states {
+        let terminal = binding_terminal(binding);
+        match &binding.meta {
+            StateBindingMeta::Above(meta) => {
+                if *property != StateProperty::Above || !terminal {
+                    return None;
+                }
+                // Settled Above policy only: proven ownership (applied
+                // true, unlatched) or the external-clear latch. Refused
+                // acquires/releases carry neither; ordinary fact-driven
+                // lanes re-derive them after the proof.
+                let owned = binding.target.value
+                    && binding.disposition == AttemptOutcome::Applied
+                    && !meta.latched;
+                if owned || meta.latched {
+                    policy.insert(
+                        window.clone(),
+                        AbovePolicy {
+                            home: meta.home.clone(),
+                            owned,
+                            latched: meta.latched,
+                        },
+                    );
+                }
+            }
+            StateBindingMeta::Sticky(meta) => {
+                if !terminal || !meta.followup_done {
+                    return None;
+                }
+            }
+            StateBindingMeta::Fullscreen(_) | StateBindingMeta::Maximize(_) => {
+                // Either leg of a paired fullscreen-exit/maximize-entry
+                // still pending refuses here: the pair publishes under
+                // one command identity, so a non-terminal maximize leg
+                // with `clear_fullscreen` is non-terminal by this check.
+                if !terminal {
+                    return None;
+                }
+            }
+            StateBindingMeta::Clear(_) => {
+                if !terminal {
+                    return None;
+                }
+            }
+            StateBindingMeta::Unattributed => {}
+        }
+    }
+    for transfer in &world.settlement.retained {
+        // Window transfers retire: the proof re-verifies the member home
+        // against fresh native facts, so an optimistic committed home
+        // never passes unconfirmed. View and migration flights cannot
+        // establish their settled view/home without the retired flight.
+        if !matches!(transfer.target.kind, TransferKind::Window(_)) {
+            return None;
+        }
+    }
+    if world
+        .settlement
+        .retained_creations
+        .iter()
+        .any(|creation| creation.ambiguous)
+    {
+        return None;
+    }
+    let roster = &world.settlement.shared_roster;
+    if roster.has_pending() && !roster.has_settled() {
+        return None;
+    }
+    if !world.settlement.selection_targets.is_empty()
+        || !world.settlement.view_predecessors.is_empty()
+        || !world.settlement.view_follows.is_empty()
+    {
+        return None;
+    }
+    for selection in world.settlement.retained_selection.values() {
+        if selection
+            .view_targets
+            .values()
+            .any(|target| target.is_pending())
+            || selection
+                .switch_members
+                .iter()
+                .any(|member| !selection.switch_evidence.contains_key(&member.window))
+        {
+            return None;
+        }
+    }
+    Some(policy)
+}
+
+fn normalized_capabilities(caps: &HostCapabilities) -> HostCapabilities {
+    let mut normalized = caps.clone();
+    normalized.unavailable_facts.sort();
+    normalized.unavailable_facts.dedup();
+    normalized
+}
+
+impl WorldEngine {
+    /// Explicitly opt this engine lifetime into retained-model capture.
+    /// Host-neutral: the caller (broker) invokes it only after an
+    /// authenticated GN5 successful handshake for a lock-lifecycle
+    /// host; every other lifetime leaves it off and pays no per-report
+    /// retention cost. Idempotent. A fresh handshake or
+    /// [`reset_session`](Self::reset_session) clears the opt-in with the
+    /// rest of the retention state, so each authenticated lifetime opts
+    /// in again.
+    pub fn enable_retention(&mut self) {
+        self.retention.enabled = true;
+    }
+
+    /// Whether this lifetime opted into retention capture.
+    #[must_use]
+    pub fn retention_enabled(&self) -> bool {
+        self.retention.enabled
+    }
+
+    /// Resume eligibility as decided at suspend. Meaningful while
+    /// suspended or awaiting proof: `false` means the authenticated
+    /// hint still retired deep work, but retained resume refuses.
+    #[must_use]
+    pub fn retention_resume_eligible(&self) -> bool {
+        self.retention.resume_eligible
+    }
+
+    /// Current retention phase.
+    #[must_use]
+    pub fn retention_phase(&self) -> RetentionPhase {
+        self.retention.phase
+    }
+
+    /// Retention query for lease/broker seams.
+    #[must_use]
+    pub fn retention_status(&self) -> RetentionStatus {
+        RetentionStatus {
+            phase: self.retention.phase,
+            adapter: self.connection.adapter.clone(),
+            generation: self.connection.core_generation_str.clone(),
+            ready_latched: self.world.ready_latched,
+            settings_rev: self.connection.settings.revision(),
+            proof_settings_fresh: self
+                .retention
+                .proof
+                .as_ref()
+                .is_some_and(|proof| proof.settings_fresh),
+            native_roster: self
+                .retention
+                .verified
+                .as_ref()
+                .or_else(|| self.retention.proof.as_ref().map(|proof| &proof.snapshot))
+                .map(|snapshot| snapshot.physical_order.clone()),
+        }
+    }
+
+    /// Suspend the bound ready session for retained resume. Requires the
+    /// exact current `(adapter, generation)` binding, retention opt-in,
+    /// and latched readiness (a pre-ready session refuses). A captured
+    /// verified snapshot is NOT required to suspend: readiness is the
+    /// suspend gate, while a missing/unusable projection only denies
+    /// retained resume.
+    ///
+    /// Deep work retires HERE, at the authenticated hint: resume
+    /// eligibility is evaluated first over the intact bindings, the
+    /// verified projection is rebound to the actual pre-suspend model,
+    /// then every flight, target, correlation, and presentational
+    /// authority is cleared without native writes, retaining only the
+    /// settled inventory (verified snapshot, settings, settled Above
+    /// policy). A hint carrying ambiguous flight — or no usable
+    /// projection at all (missing verified order, or current bindings
+    /// that no longer resolve against it) — still suspends and
+    /// retires; it records resume ineligibility
+    /// ([`retention_resume_eligible`](Self::retention_resume_eligible)
+    /// reads `false`) so a later resume refuses fail-closed and only a
+    /// fresh handshake recovers, with no old authority left usable.
+    pub fn suspend(&mut self, request: &SuspendRequest) -> SuspendReply {
+        let reply = |suspended: bool, kind: Option<&'static str>| SuspendReply {
+            adapter: request.adapter.clone(),
+            generation: request.generation.clone(),
+            suspended,
+            kind,
+        };
+        if self.connection.adapter.as_deref() != Some(request.adapter.as_str())
+            || self.connection.core_generation_str != request.generation
+        {
+            return reply(false, Some(crate::world_engine::KIND_GENERATION));
+        }
+        if !self.retention.enabled
+            || self.retention.phase != RetentionPhase::Active
+            || !self.world.ready_latched
+        {
+            return reply(false, Some(KIND_LIFECYCLE_UNAVAILABLE));
+        }
+        // Eligibility over the intact bindings, then bind the frozen
+        // projection to the actual pre-suspend model (see
+        // `rebind_snapshot_to_world`): admitted reports since the last
+        // complete capture may have drifted homes/pristine state, and a
+        // stale projection must never anchor a proof. A missing or
+        // unresolvable projection denies only retained resume: the hint
+        // still suspends and retires below (GN5-7/GN5-10).
+        let policy = retention_eligibility(&self.world);
+        let usable_projection = self
+            .retention
+            .verified
+            .as_mut()
+            .is_some_and(|verified| rebind_snapshot_to_world(verified, &self.world));
+        self.retention.resume_eligible = usable_projection && policy.is_some();
+        self.retention_retire(policy.unwrap_or_default());
+        self.retention.phase = RetentionPhase::Suspended;
+        reply(true, None)
+    }
+
+    /// Retained resume under a fresh adapter binding.
+    ///
+    /// Every fallible check runs first; the bounded grant is passed to
+    /// `prepare` before ANY mutation of `self` (prepare sees the grant
+    /// alone), and a `prepare` error leaves the suspended session
+    /// exactly unchanged. Only then are fields updated in place — no
+    /// whole-engine candidate clone, and no fallible step remains after
+    /// prepare. An ineligible request returns
+    /// `Err(KIND_RESUME_UNAVAILABLE)` inside the `Ok`, also without
+    /// mutation.
+    pub fn try_resume<T, E>(
+        &mut self,
+        request: &ResumeRequest,
+        prepare: impl FnOnce(&ResumeGrant) -> Result<T, E>,
+    ) -> Result<Result<T, &'static str>, E> {
+        let refuse = || Ok::<Result<T, &'static str>, E>(Err(KIND_RESUME_UNAVAILABLE));
+        // Deep work already retired at suspend; resume eligibility was
+        // decided there over the intact bindings and frozen in the flag.
+        if self.retention.phase != RetentionPhase::Suspended || !self.retention.resume_eligible {
+            return refuse();
+        }
+        // GN5-2 explicit freshness: the resume adapter must be a NEW
+        // lifetime (never the suspended binding), and the correlation
+        // must be canonical under the same typed grammar as handshake.
+        // Both refuse pre-prepare, without mutation.
+        if self.connection.adapter.as_deref() == Some(request.adapter.as_str())
+            || CorrelationId::parse(&request.request).is_none()
+        {
+            return refuse();
+        }
+        let Some(snapshot) = self.retention.verified.as_ref() else {
+            return refuse();
+        };
+        let Some(bound_caps) = self.connection.capabilities.as_ref() else {
+            return refuse();
+        };
+        let Some(bound_identity) = self.connection.application_identity.as_ref() else {
+            return refuse();
+        };
+        // Fixed-declaration gates mirror the handshake gate exactly.
+        if !request
+            .application_identity
+            .support_consistent(&request.capabilities.unavailable_facts)
+            || !request.application_identity.grammar_valid()
+            || !request.capabilities.detached_fullscreen_view_valid()
+            || !request.capabilities.native_dynamic_roster_valid()
+        {
+            return refuse();
+        }
+        if normalized_capabilities(&request.capabilities) != normalized_capabilities(bound_caps)
+            || request.application_identity != *bound_identity
+        {
+            return refuse();
+        }
+        if request.physical_workspace_count == 0
+            || request.physical_workspace_count > MAX_PHYSICAL_WORKSPACES
+            || request.physical_workspace_count as usize != snapshot.physical_order.len()
+        {
+            return refuse();
+        }
+        let Some(settings_floor) = self.connection.settings.revision() else {
+            return refuse();
+        };
+        let Some(owner) = OwnerId::parse(&request.adapter) else {
+            return refuse();
+        };
+        let Some(next_number) = self.connection.connection_number.checked_add(1) else {
+            return refuse();
+        };
+        let Some(generation) =
+            crate::world_engine::mint_generation(&self.connection.generation_seed, next_number)
+        else {
+            return refuse();
+        };
+        let grant = ResumeGrant {
+            adapter: request.adapter.clone(),
+            generation: generation.clone(),
+            ready: false,
+            settings_rev: settings_floor,
+            native_roster: snapshot.physical_order.clone(),
+        };
+        let prepared = prepare(&grant)?;
+        // Infallible in-place rebind: every check above already passed.
+        self.replay = None;
+        self.connection.connection_number = next_number;
+        self.connection.core_generation_str = generation;
+        self.connection.adapter = Some(request.adapter.clone());
+        self.connection.connection_owner = Some(owner);
+        self.connection.application_identity = Some(request.application_identity.clone());
+        self.connection.capabilities = Some(request.capabilities.clone());
+        // Move (never clone) the frozen snapshot into the proof slot;
+        // it stays immutable from here on.
+        let snapshot = self.retention.verified.take().expect("checked above");
+        self.retention.phase = RetentionPhase::AwaitingProof;
+        self.retention.proof = Some(ProofSlot {
+            snapshot,
+            settings_floor,
+            physical_count: request.physical_workspace_count as usize,
+            settings_fresh: false,
+        });
+        Ok(Ok(prepared))
+    }
+
+    /// Retained resume with an infallible bounded-grant prepare.
+    pub fn resume(&mut self, request: &ResumeRequest) -> Result<ResumeGrant, &'static str> {
+        self.try_resume(request, |grant| {
+            Ok::<_, std::convert::Infallible>(grant.clone())
+        })
+        .expect("infallible")
+    }
+
+    /// Drop the affected in-memory session immediately (selected-owner
+    /// loss / reset hint), preserving only the generation seed and the
+    /// monotonic mint number so the next handshake mints a fresh
+    /// generation. Returns `false` without mutation on mint exhaustion.
+    pub fn reset_session(&mut self) -> bool {
+        let next_number = if self.connection.adapter.is_none() {
+            self.connection.connection_number
+        } else {
+            match self.connection.connection_number.checked_add(1) {
+                Some(number) => number,
+                None => return false,
+            }
+        };
+        let Some(generation) =
+            crate::world_engine::mint_generation(&self.connection.generation_seed, next_number)
+        else {
+            return false;
+        };
+        let Some(mut fresh) = Self::new(&generation) else {
+            return false;
+        };
+        fresh
+            .connection
+            .generation_seed
+            .clone_from(&self.connection.generation_seed);
+        fresh.connection.connection_number = next_number;
+        *self = fresh;
+        true
+    }
+
+    /// Field-disposition retirement run at suspend: keep the settled
+    /// model, drop every flight, correlation, replay, and
+    /// presentational authority. Eligibility was already decided over
+    /// the intact bindings; nothing here guesses a home.
+    pub(crate) fn retention_retire(&mut self, above_policy: BTreeMap<WindowId, AbovePolicy>) {
+        self.replay = None;
+        let world = &mut self.world;
+        world.prior_context = Default::default();
+        world.command_highwater = None;
+        world.workspace.displaced_rehomed.clear();
+        {
+            let settlement = &mut world.settlement;
+            settlement.retained.clear();
+            settlement.retained_floats.clear();
+            settlement.retained_creations.clear();
+            settlement.pending_source_releases.clear();
+            settlement.retained_states.clear();
+            for (window, policy) in above_policy {
+                settlement.above_policy.insert(window, policy);
+            }
+            settlement.consumed_frames.clear();
+            for burst in settlement.frame_bursts.values_mut() {
+                // Broken continuity, never a proved quiet interval.
+                burst.last_change_ms = 0;
+            }
+            settlement.retired_natives.clear();
+            settlement.shared_roster.retire_flight();
+            settlement.view_predecessors.clear();
+            settlement.view_follows.clear();
+            settlement.operation_settled.clear();
+            settlement.switch_settled.clear();
+            settlement.selection_targets.clear();
+            settlement.retained_selection.clear();
+            settlement.selection_scopes.clear();
+        }
+        {
+            let focus = &mut world.focus;
+            focus.pending_focus = None;
+            focus.pending_warp = None;
+            focus.last_cursor = None;
+            focus.prev_cursor = None;
+            focus.ffc_last_hover = None;
+            focus.fresh_focus = Default::default();
+            focus.logical_focus_cursor = None;
+            focus.detached_cursor_guards.clear();
+            focus.batch_base_focus.clear();
+            focus.batch_command_focus.clear();
+            focus.implicit_event_focus = None;
+        }
+        world.gesture = crate::world_gesture_state::GestureState::new();
+        world.intent.sticky_visible_rev.clear();
+        world.presentation = crate::world_presentation_state::PresentationState::new();
+        world.floating_scopes.clear();
+        world.hold_reasons.clear();
+        world.command_result = None;
+        world.detached_stamp = None;
+        world.detached_witnesses.clear();
+        world.detached_sources.clear();
+        world.staged = crate::world_staged::StagedReport::default();
+        world.layout.set_fresh_cursor(None);
+    }
+
+    /// Fresh-settings fence: only a newly accepted transition strictly
+    /// above the resume floor releases the proof gate. Idempotent
+    /// equal-revision replays and stale/reused refusals never do.
+    pub(crate) fn retention_note_settings(&mut self, accepted_transition: bool, revision: u64) {
+        if !accepted_transition {
+            return;
+        }
+        if let Some(proof) = &mut self.retention.proof
+            && self.retention.phase == RetentionPhase::AwaitingProof
+            && revision > proof.settings_floor
+        {
+            proof.settings_fresh = true;
+        }
+    }
+
+    /// Capture-or-keep the verified snapshot after an adopted report.
+    /// Without the explicit retention opt-in this is a no-op (normal
+    /// report cost preserved: no capabilities clone, no snapshot scan).
+    pub(crate) fn retention_observe_verified(&mut self, report: &WorldReportV4) {
+        if !self.retention.enabled {
+            return;
+        }
+        let Some(caps) = self.connection.capabilities.clone() else {
+            return;
+        };
+        if let Some(snapshot) = capture_snapshot(report, &self.world, &caps) {
+            self.retention.verified = Some(snapshot);
+        }
+    }
+
+    pub(crate) fn retention_complete_proof(&mut self) {
+        self.retention.phase = RetentionPhase::Active;
+        self.retention.proof = None;
+    }
+
+    /// Admission gate for suspended / awaiting-proof / sealed phases,
+    /// called after envelope and syntax gates and before replay. On
+    /// `Ok(true)` the first capture verified: the caller stages the
+    /// ordinary commandless transition and completes the proof on
+    /// adoption. Verified tokens are the granted wire tokens reused at
+    /// the same ordinals (exact echo, independently rechecked in
+    /// `verify_proof`) — there is no remint translation to apply, so
+    /// success is a plain marker, not a map rebuild. A well-formed
+    /// failed proof seals the slot as a side effect; caller-busy and
+    /// syntactically refused attempts never reach here.
+    pub(crate) fn retention_gate(
+        &mut self,
+        effective: &WorldReportV4,
+        has_commands: bool,
+    ) -> Result<bool, (&'static str, &'static str)> {
+        let unavailable = (KIND_LIFECYCLE_UNAVAILABLE, MSG_LIFECYCLE_UNAVAILABLE);
+        let failed = (KIND_RESUME_PROOF_FAILED, MSG_RESUME_PROOF_FAILED);
+        match self.retention.phase {
+            RetentionPhase::Active => Ok(false),
+            RetentionPhase::Suspended => Err(unavailable),
+            RetentionPhase::ProofSealed => Err(failed),
+            RetentionPhase::AwaitingProof => {
+                // Commands and pre-settings captures are caller protocol
+                // errors, not proof evidence. The slot stays open.
+                if has_commands
+                    || !self
+                        .retention
+                        .proof
+                        .as_ref()
+                        .is_some_and(|proof| proof.settings_fresh)
+                {
+                    return Err(unavailable);
+                }
+                if self.verify_proof(effective).is_ok() {
+                    Ok(true)
+                } else {
+                    self.retention.phase = RetentionPhase::ProofSealed;
+                    self.retention.proof = None;
+                    Err(failed)
+                }
+            }
+        }
+    }
+
+    /// Verify the first post-resume capture against the frozen snapshot:
+    /// coherent complete governed inventory, the exact granted native
+    /// roster echoed in count and order (the grant IDs are the
+    /// provisional ordinal-rebind wire tokens for the new lifetime),
+    /// every surviving retained member at its expected native home
+    /// (independent ordinal recheck through built-once indexes), no
+    /// births, and an anchor (or pristine emptiness) for every retained
+    /// workspace. The ordinary `native_workspace` fact lane plus the
+    /// reported native orders express the whole proof; a fact that
+    /// cannot name its native workspace is unreadable evidence and
+    /// fails closed here rather than through any new lane.
+    fn verify_proof(&self, report: &WorldReportV4) -> Result<(), ()> {
+        let proof = self.retention.proof.as_ref().ok_or(())?;
+        let snapshot = &proof.snapshot;
+        if !report.inventory_complete
+            || report.gesture_barrier
+            || report.gesture.is_some()
+            || !report.held_screens.is_empty()
+            || !report.held_windows.is_empty()
+            || !report.held_native.is_empty()
+            || !report.held_attempts.is_empty()
+            || !report.frames.is_empty()
+            || !report.member_attempts.is_empty()
+            || !report.view_attempts.is_empty()
+            || !report.creation_attempts.is_empty()
+            || !report.state_attempts.is_empty()
+            || !report.visibility_attempts.is_empty()
+            || !report.focus_feedback.is_empty()
+            // Old-binding feedback/delivery lanes never belong to a
+            // proof: a spent warp retires only a live pending warp, a
+            // focus interval adjudicates close-focus/cut floats, and
+            // intent records ingest into the intent model. Retirement
+            // cleared their authorities at suspend, so any presence here
+            // is contradictory evidence and seals rather than consuming.
+            || report.warp_spent.is_some()
+            || report.focus_changes.is_some()
+            || !report.intent_records.is_empty()
+            || matches!(report.presentation, PresentationRowV4::Held(_))
+            || !screens_usable(report)
+        {
+            return Err(());
+        }
+        let caps = self.connection.capabilities.as_ref().ok_or(())?;
+        let screen_outputs: BTreeSet<&OutputId> =
+            report.screens.iter().map(|screen| &screen.output).collect();
+        if screen_outputs.len() != snapshot.orders.len()
+            || !screen_outputs
+                .iter()
+                .all(|out| snapshot.orders.contains_key(*out))
+        {
+            return Err(());
+        }
+        let mut fresh_orders: BTreeMap<OutputId, Vec<String>> = BTreeMap::new();
+        for row in &report.native {
+            if !screen_outputs.contains(&row.output)
+                || fresh_orders.contains_key(&row.output)
+                || !unique_ids(&row.native_order)
+            {
+                return Err(());
+            }
+            fresh_orders.insert(row.output.clone(), row.native_order.clone());
+        }
+        if fresh_orders.len() != snapshot.orders.len() {
+            return Err(());
+        }
+        // Exact granted echo, independently rechecked: the fresh physical
+        // order must reproduce the granted roster verbatim (count and
+        // order), and each per-output order must echo its retained order.
+        // Equal lengths, or a positional zip over arbitrary reminted ids,
+        // never establish identity: count equality does not establish
+        // workspace identity, and a reordered equal-count roster seals.
+        let fresh_physical =
+            physical_order(caps, &fresh_orders, report.primary_output.as_ref()).ok_or(())?;
+        if fresh_physical != snapshot.physical_order || fresh_physical.len() != proof.physical_count
+        {
+            return Err(());
+        }
+        for (output, retained_order) in &snapshot.orders {
+            if fresh_orders.get(output) != Some(retained_order) {
+                return Err(());
+            }
+        }
+        // Built-once indexes (no per-window scans): per-output
+        // native -> ordinal for the retained and fresh orders, and
+        // `(output, logical) -> expected native` from the verified
+        // bindings. Every verified binding must resolve in the retained
+        // ordinal index.
+        let mut retained_ordinal: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (output, order) in &snapshot.orders {
+            for (index, native) in order.iter().enumerate() {
+                retained_ordinal.insert((output.0.as_str(), native.as_str()), index);
+            }
+        }
+        let mut fresh_ordinal: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (output, order) in &fresh_orders {
+            for (index, native) in order.iter().enumerate() {
+                fresh_ordinal.insert((output.0.as_str(), native.as_str()), index);
+            }
+        }
+        let mut expected_native: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for ((output, native), logical) in &snapshot.native_map {
+            if !retained_ordinal.contains_key(&(output.as_str(), native.as_str())) {
+                return Err(());
+            }
+            expected_native.insert((output.as_str(), logical.as_str()), native.as_str());
+        }
+        // Bounded index over the fresh facts: stable live ids only.
+        let mut facts: BTreeMap<&WindowId, &crate::world_report::WindowFact> = BTreeMap::new();
+        for fact in &report.windows {
+            if facts.insert(&fact.window, fact).is_some() {
+                return Err(());
+            }
+        }
+        let closed: BTreeSet<&WindowId> = report.closed.iter().collect();
+        let mut anchored: BTreeSet<DomainKey> = BTreeSet::new();
+        for (window, home) in &snapshot.homes {
+            if closed.contains(window) {
+                continue;
+            }
+            // A surviving retained member missing from a complete
+            // inventory is contradictory evidence, never an inference.
+            let fact = facts.get(window).ok_or(())?;
+            if fact.output.as_ref() != Some(&home.output) {
+                return Err(());
+            }
+            let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
+            // Indexed expected-native resolution, then an independent
+            // ordinal recheck: the fact must name the expected granted
+            // token, sitting at the retained ordinal in the fresh order.
+            // A pristine workspace without a live anchor needs no fact;
+            // its handle replacement uses the provisional inherited wire
+            // token at its ordinal, already echoed exactly above.
+            let expected = expected_native
+                .get(&(home.output.0.as_str(), home.workspace.0.as_str()))
+                .copied()
+                .ok_or(())?;
+            let retained_position = retained_ordinal
+                .get(&(home.output.0.as_str(), expected))
+                .copied()
+                .ok_or(())?;
+            if fresh_native != expected {
+                return Err(());
+            }
+            let fresh_position = fresh_ordinal
+                .get(&(home.output.0.as_str(), fresh_native))
+                .copied()
+                .ok_or(())?;
+            if fresh_position != retained_position {
+                return Err(());
+            }
+            anchored.insert(home.clone());
+        }
+        // Births during suspension cannot be homed from retained truth.
+        for window in facts.keys() {
+            if !snapshot.homes.contains_key(*window) {
+                return Err(());
+            }
+        }
+        for retained in &snapshot.workspaces {
+            if !anchored.contains(&retained.domain) && !retained.pristine {
+                return Err(());
+            }
+        }
+        // Exact echo verified: the fresh tokens ARE the granted wire
+        // tokens reused at their ordinals, so retained bindings name
+        // them verbatim and no translation/rebuild is owed on adoption.
+        Ok(())
+    }
+}

@@ -308,6 +308,22 @@ impl RosterState {
     pub(crate) fn settled_logical(&self, output: &OutputId, native: &str) -> Option<&str> {
         self.settled.as_ref()?.logical(output, native)
     }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn has_settled(&self) -> bool {
+        self.settled.is_some()
+    }
+
+    /// Lifecycle retirement: drop the flight and refused-work memory,
+    /// keep the verified settled projection untouched.
+    pub(crate) fn retire_flight(&mut self) {
+        self.pending = None;
+        self.last_refused = None;
+        self.padding_views.clear();
+    }
 }
 
 impl WorldEngine {

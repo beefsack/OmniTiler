@@ -197,6 +197,68 @@ async fn authorize_intent_sender(
     Ok(namespace)
 }
 
+/// Receipt fence for one trusted-owner authorization: everything a
+/// later commit needs to revalidate, under the world backend lock,
+/// that the owner observed at the request's receive position is
+/// still the current selected owner. Carries no lifecycle types;
+/// later lifecycle discovery ordering can consume the same fence
+/// (receipt position plus authenticated owner) at its own commits.
+pub(super) struct TrustedReceipt {
+    /// Authenticated sender validated as the selected owner at receipt.
+    expected_owner: String,
+    /// Armed serving cache, when the request arrived on the armed path.
+    auth: Option<Arc<ServingAuth>>,
+    /// Receive position of the request on the serving connection.
+    target: Option<zbus::message::Sequence>,
+}
+
+impl TrustedReceipt {
+    /// Whether this receipt arrived on the armed serving path (ordered
+    /// cache plus receive position). Unarmed receipts were checked by
+    /// live bus query only; they never grant a GN5 lifecycle exception,
+    /// however current they still read.
+    pub(super) fn is_armed(&self) -> bool {
+        self.auth.is_some() && self.target.is_some()
+    }
+
+    /// Synchronous commit-time revalidation: still current iff the
+    /// ordered cache still resolves the request's own receive
+    /// position to the authenticated owner. Any selected-owner
+    /// transition observed after the request (loss, replacement, or
+    /// same-sender reacquisition) revokes the historical owner, so
+    /// this fails closed. Unarmed receipts carry no ordered state and
+    /// stay current: their receipt check already queried the bus
+    /// live, and there is no cache verdict to revalidate.
+    pub(super) fn still_current(&self) -> bool {
+        match (&self.auth, self.target) {
+            (Some(auth), Some(target)) => auth
+                .owner_at(target)
+                .is_some_and(|owner| owner.as_deref() == Some(self.expected_owner.as_str())),
+            _ => true,
+        }
+    }
+
+    /// Shared validator for commits that retain authority beyond one
+    /// synchronous call (the parked actuator wait).
+    pub(super) fn into_validator(self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        Arc::new(move || self.still_current())
+    }
+
+    /// Receipt-position token for discovery supersession: the armed
+    /// cache identity plus this request's receive position. `None` on
+    /// the unarmed path, which carries no ordered position and never
+    /// supersedes or is fenced by position.
+    pub(super) fn ordering_token(&self) -> Option<crate::world_service::DiscoveryOrder> {
+        match (&self.auth, self.target) {
+            (Some(auth), Some(target)) => Some(crate::world_service::DiscoveryOrder::new(
+                Arc::clone(auth),
+                target,
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl PlannerEndpoint {
     /// Whether the armed serving cache already recorded this sender's
     /// unique-name disconnect. Unarmed endpoints have no ordered
@@ -274,8 +336,32 @@ impl PlannerEndpoint {
         header: &Header<'_>,
         sender: &str,
     ) -> Result<IntentNamespace, &'static str> {
+        self.authorize_trusted_receipt(connection, header, sender)
+            .await
+            .map(|(namespace, _receipt)| namespace)
+    }
+
+    /// Trusted authorization plus the [`TrustedReceipt`] fence for
+    /// commit-time revalidation. Capture, discovery, and wait commits
+    /// carry the fence into the world backend critical section;
+    /// intent/preimage routes keep using
+    /// [`Self::authorize_trusted_sender`] and drop it.
+    pub(super) async fn authorize_trusted_receipt(
+        &self,
+        connection: &zbus::Connection,
+        header: &Header<'_>,
+        sender: &str,
+    ) -> Result<(IntentNamespace, TrustedReceipt), &'static str> {
         let Some(auth) = self.armed_auth(connection) else {
-            return authorize_intent_sender(connection, sender, self.world.host()).await;
+            let namespace = authorize_intent_sender(connection, sender, self.world.host()).await?;
+            return Ok((
+                namespace,
+                TrustedReceipt {
+                    expected_owner: sender.to_owned(),
+                    auth: None,
+                    target: None,
+                },
+            ));
         };
         let Some(target) = auth.claim_request(header) else {
             return Err("not-compositor-owner");
@@ -300,6 +386,13 @@ impl PlannerEndpoint {
         if !namespace.authorizes_sender(sender) {
             return Err("not-compositor-owner");
         }
-        Ok(namespace)
+        Ok((
+            namespace,
+            TrustedReceipt {
+                expected_owner: sender.to_owned(),
+                auth: Some(Arc::clone(auth)),
+                target: Some(target),
+            },
+        ))
     }
 }

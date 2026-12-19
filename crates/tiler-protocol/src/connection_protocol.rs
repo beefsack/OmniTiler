@@ -9,8 +9,8 @@ use std::fmt;
 use tiler_core::connection::*;
 use tiler_core::settings_state::APP_RULES_WIRE_KEY;
 
-const MAX_MESSAGE: usize = 4 * 1024 * 1024;
-const MAX_METADATA_TEXT: usize = 4096;
+pub(crate) const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_METADATA_TEXT: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecError(pub &'static str);
@@ -350,35 +350,35 @@ pub fn encode_json_number(value: f64) -> Result<String, CodecError> {
     Ok(crate::canonical_json::encode_finite_json_number(value))
 }
 
-fn object(value: &Value) -> Result<&Map<String, Value>, CodecError> {
+pub(crate) fn object(value: &Value) -> Result<&Map<String, Value>, CodecError> {
     value.as_object().ok_or(CodecError("malformed"))
 }
-fn exact(value: &Value, required: &[&str]) -> Result<(), CodecError> {
+pub(crate) fn exact(value: &Value, required: &[&str]) -> Result<(), CodecError> {
     let m = object(value)?;
     if m.len() != required.len() || required.iter().any(|k| !m.contains_key(*k)) {
         return Err(CodecError("shape"));
     }
     Ok(())
 }
-fn strv(v: &Value) -> Result<&str, CodecError> {
+pub(crate) fn strv(v: &Value) -> Result<&str, CodecError> {
     v.as_str().ok_or(CodecError("type"))
 }
-fn boolean(v: &Value) -> Result<bool, CodecError> {
+pub(crate) fn boolean(v: &Value) -> Result<bool, CodecError> {
     v.as_bool().ok_or(CodecError("type"))
 }
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
-fn valid_gen(s: &str) -> bool {
+pub(crate) fn valid_gen(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
-fn counter(s: &str) -> Result<u64, CodecError> {
+pub(crate) fn counter(s: &str) -> Result<u64, CodecError> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
     {
         return Err(CodecError("counter"));
@@ -417,34 +417,25 @@ pub fn decode_handshake_request(input: &str) -> Result<HandshakeRequest, CodecEr
     decode_handshake_request_value(&v)
 }
 
-fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecError> {
-    exact(
-        v,
-        &[
-            "type",
-            "v",
-            "adapter",
-            "req",
-            "applicationIdentity",
-            "capabilities",
-        ],
-    )?;
-    let m = object(v)?;
-    if strv(&m["type"])? != "handshake" || m["v"].as_u64() != Some(4) {
-        return Err(CodecError("version"));
-    }
-    let adapter = strv(&m["adapter"])?.to_owned();
-    let req = strv(&m["req"])?.to_owned();
-    if !valid_id(&adapter) || !valid_id(&req) {
-        return Err(CodecError("id"));
-    }
-    let i = &m["applicationIdentity"];
-    exact(i, &["appId", "executable", "processId"])?;
-    let im = object(i)?;
-    let app_id = scalar_identity(&im["appId"])?;
-    let executable = scalar_identity(&im["executable"])?;
-    let process_id = process_identity(&im["processId"])?;
-    let c = &m["capabilities"];
+/// Exact `applicationIdentity` object of the fixed handshake grammar,
+/// shared by the handshake and GN5 resume declarations.
+pub(crate) fn decode_application_identity(v: &Value) -> Result<ApplicationIdentity, CodecError> {
+    exact(v, &["appId", "executable", "processId"])?;
+    let im = object(v)?;
+    Ok(ApplicationIdentity {
+        app_id: scalar_identity(&im["appId"])?,
+        executable: scalar_identity(&im["executable"])?,
+        process_id: process_identity(&im["processId"])?,
+    })
+}
+
+/// Exact `capabilities` object of the fixed handshake grammar, shared by
+/// the handshake and GN5 resume declarations. Support coupling uses the
+/// core predicate and runs before the boolean lanes, as before.
+pub(crate) fn decode_host_capabilities(
+    v: &Value,
+    identity: &ApplicationIdentity,
+) -> Result<HostCapabilities, CodecError> {
     let ck = [
         "hostOwned",
         "equalCount",
@@ -463,8 +454,8 @@ fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecEr
         "nonOverlayPager",
         "nativeDynamicRoster",
     ];
-    exact(c, &ck)?;
-    let cm = object(c)?;
+    exact(v, &ck)?;
+    let cm = object(v)?;
     let scope = match strv(&cm["nativeSelectorScope"])? {
         "per-output" => NativeSelectorScope::PerOutput,
         "all-outputs" => NativeSelectorScope::AllOutputs,
@@ -487,10 +478,7 @@ fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecEr
     if unavailable.windows(2).any(|w| w[0] >= w[1]) {
         return Err(CodecError("facts-order"));
     }
-    if unavailable.contains(&FactName::Executable) != executable.is_none() {
-        return Err(CodecError("identity-support"));
-    }
-    if unavailable.contains(&FactName::ProcessId) != process_id.is_none() {
+    if !identity.support_consistent(&unavailable) {
         return Err(CodecError("identity-support"));
     }
     let capabilities = HostCapabilities {
@@ -515,14 +503,36 @@ fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecEr
     {
         return Err(CodecError("capability"));
     }
+    Ok(capabilities)
+}
+
+fn decode_handshake_request_value(v: &Value) -> Result<HandshakeRequest, CodecError> {
+    exact(
+        v,
+        &[
+            "type",
+            "v",
+            "adapter",
+            "req",
+            "applicationIdentity",
+            "capabilities",
+        ],
+    )?;
+    let m = object(v)?;
+    if strv(&m["type"])? != "handshake" || m["v"].as_u64() != Some(4) {
+        return Err(CodecError("version"));
+    }
+    let adapter = strv(&m["adapter"])?.to_owned();
+    let req = strv(&m["req"])?.to_owned();
+    if !valid_id(&adapter) || !valid_id(&req) {
+        return Err(CodecError("id"));
+    }
+    let application_identity = decode_application_identity(&m["applicationIdentity"])?;
+    let capabilities = decode_host_capabilities(&m["capabilities"], &application_identity)?;
     Ok(HandshakeRequest {
         adapter,
         request: req,
-        application_identity: ApplicationIdentity {
-            app_id,
-            executable,
-            process_id,
-        },
+        application_identity,
         capabilities,
     })
 }
@@ -840,15 +850,24 @@ pub fn encode_settings(v: &SettingsRequest) -> Result<String, CodecError> {
     Ok(out)
 }
 
-pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecError> {
-    if !valid_id(&v.adapter) || !valid_id(&v.request) {
-        return Err(CodecError("identity"));
-    }
+/// Canonical `applicationIdentity` object fragment shared by the
+/// handshake and GN5 resume encoders.
+pub(crate) fn encode_application_identity_json(v: &ApplicationIdentity) -> String {
     let id = |x: &Option<String>| {
         x.as_deref()
             .map_or_else(|| "null".into(), encode_json_string)
     };
-    let c = &v.capabilities;
+    format!(
+        "{{\"appId\":{},\"executable\":{},\"processId\":{}}}",
+        id(&v.app_id),
+        id(&v.executable),
+        id(&v.process_id)
+    )
+}
+
+/// Canonical `capabilities` object fragment shared by the handshake and
+/// GN5 resume encoders.
+pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
     let scope = match c.native_selector_scope {
         NativeSelectorScope::PerOutput => "per-output",
         NativeSelectorScope::AllOutputs => "all-outputs",
@@ -860,13 +879,8 @@ pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecErr
         .map(|f| encode_json_string(f.as_str()))
         .collect::<Vec<_>>()
         .join(",");
-    let out = format!(
-        "{{\"type\":\"handshake\",\"v\":4,\"adapter\":{},\"req\":{},\"applicationIdentity\":{{\"appId\":{},\"executable\":{},\"processId\":{}}},\"capabilities\":{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{}}}}}",
-        encode_json_string(&v.adapter),
-        encode_json_string(&v.request),
-        id(&v.application_identity.app_id),
-        id(&v.application_identity.executable),
-        id(&v.application_identity.process_id),
+    format!(
+        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{}}}",
         c.host_owned,
         c.equal_count,
         c.shared_native_roster,
@@ -883,6 +897,19 @@ pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecErr
         c.detached_fullscreen_view,
         c.non_overlay_pager,
         c.native_dynamic_roster
+    )
+}
+
+pub fn encode_handshake_request(v: &HandshakeRequest) -> Result<String, CodecError> {
+    if !valid_id(&v.adapter) || !valid_id(&v.request) {
+        return Err(CodecError("identity"));
+    }
+    let out = format!(
+        "{{\"type\":\"handshake\",\"v\":4,\"adapter\":{},\"req\":{},\"applicationIdentity\":{},\"capabilities\":{}}}",
+        encode_json_string(&v.adapter),
+        encode_json_string(&v.request),
+        encode_application_identity_json(&v.application_identity),
+        encode_host_capabilities_json(&v.capabilities)
     );
     if out.len() > MAX_MESSAGE {
         return Err(CodecError("oversized"));

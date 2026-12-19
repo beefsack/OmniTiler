@@ -1,0 +1,1633 @@
+//! GN5 host-neutral retention/rebind regressions over the real engine:
+//! handshake, reports, commands, and the typed suspend/resume/proof
+//! lifecycle. No fake native cleanup: every native fact below is a
+//! report row the engine itself settles.
+
+use crate::connection::{
+    ApplicationIdentity, HandshakeRequest, HostCapabilities, NativeSelectorScope, RawSettingValue,
+    SettingsRequest, SettingsStatus,
+};
+use crate::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
+use crate::world_engine::{WorldEngine, WorldOutcome};
+use crate::world_report::{
+    BatchDisposition, CommandDisposition, FrameSetter, HeldWindowRow, NativeObservation,
+    NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, StateAttempt, StateProperty,
+    WindowFact, WorldCommand, WorldReportV4,
+};
+use crate::world_retention::{ResumeGrant, ResumeRequest, RetentionPhase, SuspendRequest};
+use crate::world_v4_support_tests::{
+    accepted, accepted_with_dispositions, fact, float_fact, report_full, screen,
+};
+
+fn caps(above: bool) -> HostCapabilities {
+    HostCapabilities {
+        host_owned: true,
+        equal_count: true,
+        shared_native_roster: false,
+        birth_clear: true,
+        native_selector_scope: NativeSelectorScope::AllOutputs,
+        window_suppression: true,
+        maximize: true,
+        fullscreen: true,
+        native_sticky: true,
+        above,
+        warp: false,
+        tiled_float_transfer: true,
+        unavailable_facts: Vec::new(),
+        detached_fullscreen_view: false,
+        native_dynamic_roster: false,
+        non_overlay_pager: false,
+    }
+}
+
+fn handshake(adapter: &str, capabilities: HostCapabilities) -> HandshakeRequest {
+    HandshakeRequest {
+        adapter: adapter.to_owned(),
+        request: "handshake-1".to_owned(),
+        application_identity: ApplicationIdentity {
+            app_id: Some("example.app".to_owned()),
+            executable: Some("example".to_owned()),
+            process_id: Some("pid-own-1".to_owned()),
+        },
+        capabilities,
+    }
+}
+
+fn bound_engine(capabilities: HostCapabilities) -> WorldEngine {
+    let mut engine = WorldEngine::new("gen-1").expect("generation");
+    let reply = engine.handshake(&handshake("adapter-1", capabilities));
+    assert_eq!(reply.kind, None);
+    let generation = reply.generation.expect("bound generation");
+    let settings = engine
+        .handle_settings(&SettingsRequest {
+            adapter: "adapter-1".to_owned(),
+            generation,
+            request: "settings-1".to_owned(),
+            revision: 1,
+            values: Vec::new(),
+        })
+        .expect("bound settings");
+    assert_eq!(settings.status, SettingsStatus::Accepted);
+    // Retention opt-in for this authenticated lifetime, before any
+    // active fact is admitted (mirrors the broker calling
+    // `enable_retention` after a successful GN5 handshake).
+    engine.enable_retention();
+    assert!(engine.retention_enabled());
+    engine
+}
+
+fn settings(
+    engine: &mut WorldEngine,
+    adapter: &str,
+    generation: &str,
+    revision: u64,
+    request: &str,
+    values: Vec<(String, RawSettingValue)>,
+) -> crate::connection::SettingsReply {
+    engine
+        .handle_settings(&SettingsRequest {
+            adapter: adapter.to_owned(),
+            generation: generation.to_owned(),
+            request: request.to_owned(),
+            revision,
+            values,
+        })
+        .expect("bound settings")
+}
+
+fn host_fact(window: &str, native: &str, x: i32) -> WindowFact {
+    let mut row = fact(window, "out-a", x);
+    row.suppression_available = Some(true);
+    row.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+    row
+}
+
+fn host_float(window: &str, native: &str, x: i32) -> WindowFact {
+    let mut row = float_fact(window, "out-a", x, 100);
+    row.suppression_available = Some(true);
+    row.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+    row
+}
+
+fn native_report(
+    seq: u64,
+    adapter: &str,
+    generation: &str,
+    windows: Vec<WindowFact>,
+    order: &[&str],
+    current: &str,
+    focused: &str,
+) -> WorldReportV4 {
+    let mut report = report_full(
+        seq,
+        seq,
+        vec![screen("out-a", 0)],
+        windows,
+        vec![],
+        focused,
+        None,
+        None,
+    );
+    report.adapter_incarnation = adapter.to_owned();
+    report.core_generation = generation.to_owned();
+    report.native = vec![NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+        current_native: Some(current.to_owned()),
+        occupancy: order
+            .iter()
+            .map(|native| NativeOccupancy {
+                native: (*native).to_owned(),
+                count: Some(1),
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }];
+    report
+}
+
+fn rejected_kind(outcome: &WorldOutcome) -> &'static str {
+    match outcome {
+        WorldOutcome::Rejected { kind, .. } => kind,
+        other => panic!("expected rejection, got {other:?}"),
+    }
+}
+
+fn report_rejected(engine: &mut WorldEngine, report: &WorldReportV4) -> &'static str {
+    let (outcome, dispositions) = engine.handle_report(report, &[]);
+    assert!(dispositions.is_empty());
+    rejected_kind(&outcome)
+}
+
+fn suspended_engine(engine: &mut WorldEngine) {
+    let reply = engine.suspend(&SuspendRequest {
+        adapter: "adapter-1".to_owned(),
+        generation: "gen-1".to_owned(),
+    });
+    assert!(reply.suspended, "suspend refused: {reply:?}");
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+fn resumed(engine: &mut WorldEngine, capabilities: &HostCapabilities, count: u64) -> ResumeGrant {
+    let grant = engine
+        .resume(&ResumeRequest::from_handshake(
+            &handshake("adapter-2", capabilities.clone()),
+            count,
+        ))
+        .expect("resume granted");
+    assert_eq!(engine.retention_phase(), RetentionPhase::AwaitingProof);
+    assert!(!grant.ready);
+    let reply = settings(
+        engine,
+        "adapter-2",
+        &grant.generation,
+        grant.settings_rev + 1,
+        "settings-fresh",
+        Vec::new(),
+    );
+    assert_eq!(reply.status, SettingsStatus::Accepted);
+    assert!(engine.retention_status().proof_settings_fresh);
+    grant
+}
+
+/// One-window boot on native-1 of two, native-1 current: the second
+/// workspace is a pristine empty (never homed, unselected, default).
+fn boot_two_native(capabilities: HostCapabilities) -> WorldEngine {
+    let mut engine = bound_engine(capabilities);
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    engine
+}
+
+#[test]
+fn retention_stable_pass_pristine_empty_and_gates() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring_before = engine.logical_ring("out-a");
+    assert_eq!(ring_before.len(), 2, "ring: {ring_before:?}");
+    assert_eq!(
+        engine.retention_status().native_roster,
+        Some(vec!["native-1".to_owned(), "native-2".to_owned()])
+    );
+
+    // Wrong binding refuses as generation mismatch; correct suspends.
+    let refused = engine.suspend(&SuspendRequest {
+        adapter: "adapter-1".to_owned(),
+        generation: "gen-9".to_owned(),
+    });
+    assert!(!refused.suspended);
+    assert_eq!(refused.kind, Some("generation-mismatch"));
+    suspended_engine(&mut engine);
+
+    // Suspended reports refuse in phase (current binding)...
+    let suspended_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut engine, &suspended_report),
+        "lifecycle-unavailable"
+    );
+    // ...and a stale generation keeps the generation fence.
+    let stale_report = native_report(
+        2,
+        "adapter-1",
+        "gen-0",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut engine, &stale_report),
+        "generation-mismatch"
+    );
+
+    // Count comparison refuses without mutation.
+    let wrong_count = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities.clone()),
+        3,
+    ));
+    assert_eq!(wrong_count, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert_eq!(engine.retention_status().generation, "gen-1");
+
+    let grant = engine
+        .resume(&ResumeRequest::from_handshake(
+            &handshake("adapter-2", capabilities.clone()),
+            2,
+        ))
+        .expect("resume granted");
+    assert_ne!(grant.generation, "gen-1");
+    assert_eq!(grant.settings_rev, 1);
+    assert_eq!(
+        grant.native_roster,
+        vec!["native-1".to_owned(), "native-2".to_owned()]
+    );
+
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+
+    // Queued commands block with NotRun before fresh settings; the slot
+    // stays open.
+    let (outcome, dispositions) = engine.handle_report(
+        &proof,
+        &[(
+            7,
+            WorldCommand::Focus {
+                window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            },
+        )],
+    );
+    assert_eq!(rejected_kind(&outcome), "lifecycle-unavailable");
+    assert_eq!(dispositions.len(), 1);
+    assert_eq!(dispositions[0].seq, 7);
+    assert!(matches!(
+        dispositions[0].disposition,
+        CommandDisposition::NotRun
+    ));
+
+    // Proof before fresh settings is phase-blocked, not consumed.
+    assert_eq!(
+        report_rejected(&mut engine, &proof),
+        "lifecycle-unavailable"
+    );
+    // Same revision, different content: reused refusal, still not fresh.
+    let reused = settings(
+        &mut engine,
+        "adapter-2",
+        &grant.generation,
+        1,
+        "settings-reused",
+        vec![("gap".to_owned(), RawSettingValue::Number(9.0))],
+    );
+    assert_eq!(
+        reused.status,
+        crate::connection::SettingsStatus::RevisionReused
+    );
+    assert!(!engine.retention_status().proof_settings_fresh);
+    // Same revision, same content: idempotent accepted, still not fresh.
+    let duplicate = settings(
+        &mut engine,
+        "adapter-2",
+        &grant.generation,
+        1,
+        "settings-duplicate",
+        Vec::new(),
+    );
+    assert_eq!(duplicate.status, SettingsStatus::Accepted);
+    assert!(!engine.retention_status().proof_settings_fresh);
+    // Fresh higher revision releases the gate (an acknowledgement alone
+    // does not: the accepted transition above is what counts).
+    let fresh = settings(
+        &mut engine,
+        "adapter-2",
+        &grant.generation,
+        2,
+        "settings-fresh",
+        Vec::new(),
+    );
+    assert_eq!(fresh.status, SettingsStatus::Accepted);
+    assert!(engine.retention_status().proof_settings_fresh);
+
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert_eq!(engine.logical_ring("out-a"), ring_before);
+    // Pristine handle replacement uses the provisional inherited wire
+    // token: the unanchored empty binds the granted `native-2` token
+    // echoed by the proof, exactly as retained.
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .native_map
+            .get(&("out-a".to_owned(), "native-2".to_owned())),
+        Some(&ring_before[1])
+    );
+    assert_eq!(
+        engine.logical_members_all(),
+        vec![WindowId("win-a".to_owned())]
+    );
+
+    // Normal commands run again after the proof.
+    let mut command_report = native_report(
+        2,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    command_report.command_seq = Some(7);
+    command_report.command = Some(WorldCommand::Focus {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &command_report);
+    assert_eq!(dispositions.len(), 1);
+    assert!(!matches!(
+        dispositions[0].disposition,
+        CommandDisposition::NotRun | CommandDisposition::Refused(_)
+    ));
+}
+
+#[test]
+fn retention_syntax_and_busy_refusals_leave_proof_slot_open() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+
+    // Syntactically refused capture (screen without its FULL rect):
+    // refused before the proof gate, slot unconsumed.
+    let mut broken = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    broken.screens[0].full_rect = None;
+    assert_eq!(report_rejected(&mut engine, &broken), "snapshot-invalid");
+    assert_eq!(engine.retention_phase(), RetentionPhase::AwaitingProof);
+
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+
+    // Caller-busy at bounded publication: prepare fails, nothing is
+    // adopted, and the same slot still accepts the proof afterwards.
+    let busy = engine.handle_report_with_gate_and_prepare(
+        &proof,
+        &[],
+        &crate::world_admit_v4::StructuralCoreAdmissionGate,
+        |_| Err::<(), &'static str>("busy"),
+    );
+    assert_eq!(busy, Err("busy"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::AwaitingProof);
+    assert_eq!(engine.retention_status().generation, grant.generation);
+
+    accepted(&mut engine, &proof);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_bypass_typed_entry_blocked_until_proof() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+
+    // A command-bearing capture through the internal typed entry is
+    // phase-blocked exactly like the public route; the slot survives.
+    let mut commanding = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    commanding.command_seq = Some(1);
+    commanding.command = Some(WorldCommand::Focus {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+    });
+    let refused = engine
+        .handle_report_v4_for_test(&commanding)
+        .expect_err("commanding proof must refuse");
+    assert_eq!(refused.0, "lifecycle-unavailable");
+    assert_eq!(engine.retention_phase(), RetentionPhase::AwaitingProof);
+
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    accepted(&mut engine, &proof);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_stateful_unanchored_empty_seals_then_handshake_recovers() {
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-2", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+
+    // win-b closed during suspension: its workspace held a member at
+    // capture, so it is stateful and now unanchored. The proof seals.
+    let mut proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    proof.closed = vec![WindowId("win-b".to_owned())];
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+
+    // Sealed: even a now-correct capture cannot reopen the slot.
+    let retry = native_report(
+        2,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-b", "native-2", 60),
+        ],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &retry), "resume-proof-failed");
+
+    // Recovery is the ordinary fresh handshake.
+    let reply = engine.handshake(&handshake("adapter-3", capabilities));
+    assert_eq!(reply.kind, None);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert!(!engine.retention_status().ready_latched);
+}
+
+#[test]
+fn retention_birth_and_home_and_count_mismatch_seal() {
+    let capabilities = caps(false);
+
+    // Birth during suspension seals.
+    let mut born = boot_two_native(capabilities.clone());
+    suspended_engine(&mut born);
+    let grant = resumed(&mut born, &capabilities, 2);
+    let birth = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-new", "native-2", 60),
+        ],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut born, &birth), "resume-proof-failed");
+    assert_eq!(born.retention_phase(), RetentionPhase::ProofSealed);
+    assert!(born.reset_session());
+    assert_eq!(born.retention_phase(), RetentionPhase::Active);
+    assert_eq!(born.retention_status().adapter, None);
+
+    // Home mismatch (window read on the other workspace) seals.
+    let mut swapped = boot_two_native(capabilities.clone());
+    suspended_engine(&mut swapped);
+    let grant = resumed(&mut swapped, &capabilities, 2);
+    let home_mismatch = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-2", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut swapped, &home_mismatch),
+        "resume-proof-failed"
+    );
+
+    // Physical count mismatch at proof seals.
+    let mut shrunk = boot_two_native(capabilities.clone());
+    suspended_engine(&mut shrunk);
+    let grant = resumed(&mut shrunk, &capabilities, 2);
+    let count_mismatch = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut shrunk, &count_mismatch),
+        "resume-proof-failed"
+    );
+}
+
+#[test]
+fn retention_held_member_seals_proof() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+
+    let mut proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![],
+        &["native-1", "native-2"],
+        "native-1",
+        "",
+    );
+    proof.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-a".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: true,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_suspend_requires_ready_session() {
+    let mut engine = bound_engine(caps(false));
+    let refused = engine.suspend(&SuspendRequest {
+        adapter: "adapter-1".to_owned(),
+        generation: "gen-1".to_owned(),
+    });
+    assert!(!refused.suspended);
+    assert_eq!(refused.kind, Some("lifecycle-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_inflight_send_home_is_not_optimistic() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+    let target = WorkspaceId(ring[1].clone());
+
+    let mut send_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    send_report.command_seq = Some(2);
+    send_report.command = Some(WorldCommand::Send {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: target.clone(),
+        follow: false,
+    });
+    let (reply, dispositions) = accepted_with_dispositions(&mut engine, &send_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "send must execute: {dispositions:?}"
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .any(|t| t.operation_id.contains("win-a") || t.target_workspace == ring[1]),
+        "send transfer published: {:?}",
+        reply.transfers
+    );
+    // The committed member home already names the target (optimistic);
+    // retirement must not let that home pass proof unconfirmed.
+    let home = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()))
+        .expect("homed");
+    assert_eq!(home.workspace, target);
+
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    // The send never executed before suspension: the fresh fact still
+    // reads the source workspace, so the proof must fail closed.
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_pending_selection_visibility_refuses_resume() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+
+    let mut select_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    select_report.command_seq = Some(2);
+    select_report.command = Some(WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[1].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &select_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "select must execute: {dispositions:?}"
+    );
+    let pending = engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .any(|sel| {
+            sel.view_targets.values().any(|target| target.is_pending())
+                || sel
+                    .switch_members
+                    .iter()
+                    .any(|m| !sel.switch_evidence.contains_key(&m.window))
+        })
+        || engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|t| matches!(t.target.kind, crate::world_report::TransferKind::View));
+    assert!(pending, "selection flight must be pending pre-suspend");
+
+    suspended_engine(&mut engine);
+    // Deep work retired at suspend, not deferred to resume.
+    assert!(engine.world.settlement.retained_selection.is_empty());
+    assert!(engine.world.settlement.retained.is_empty());
+    assert!(!engine.retention_resume_eligible());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+fn above_binding(
+    engine: &WorldEngine,
+    window: &str,
+) -> Option<crate::world_state::RetainedStateBinding> {
+    engine
+        .world
+        .settlement
+        .retained_states
+        .get(&(WindowId(window.to_owned()), StateProperty::Above))
+        .cloned()
+}
+
+fn above_row(reply: &crate::world_report::WorldReplyV4, window: &str) {
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .and_then(|row| {
+            row.state
+                .iter()
+                .find(|target| target.property == StateProperty::Above)
+                .copied()
+        });
+    assert!(row.is_some(), "above row expected for {window}");
+    let _ = row;
+}
+
+fn above_settled_engine() -> WorldEngine {
+    let mut engine = bound_engine(caps(true));
+    let acquire = host_float("win-a", "native-1", 100);
+    let reply = accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![acquire],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let binding = above_binding(&engine, "win-a").expect("acquire minted");
+    assert!(binding.target.value);
+    assert!(!binding.spent);
+
+    let mut proven = host_float("win-a", "native-1", 100);
+    proven.above = Some(true);
+    let mut report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![proven],
+        &["native-1"],
+        "native-1",
+        "win-a",
+    );
+    report.state_attempts.push(StateAttempt {
+        window: WindowId("win-a".to_owned()),
+        property: StateProperty::Above,
+        target: true,
+        revision: reply.state_revision,
+        disposition: FrameSetter::Accepted,
+        pre: Some(false),
+        post: Some(true),
+        attempt_ms: 2,
+    });
+    accepted(&mut engine, &report);
+    let binding = above_binding(&engine, "win-a").expect("binding retained");
+    assert_eq!(
+        binding.disposition,
+        crate::world_report::AttemptOutcome::Applied
+    );
+    engine
+}
+
+#[test]
+fn retention_settled_above_policy_survives_and_latches_on_clear() {
+    let capabilities = caps(true);
+    let mut engine = above_settled_engine();
+    suspended_engine(&mut engine);
+
+    // Guarded cut: a failing bounded prepare leaves the suspended
+    // session byte-identical (binding, generation, phase).
+    let failed = engine.try_resume(
+        &ResumeRequest::from_handshake(&handshake("adapter-2", capabilities.clone()), 1),
+        |_grant| Err::<(), &'static str>("busy"),
+    );
+    assert_eq!(failed, Err("busy"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert_eq!(engine.retention_status().generation, "gen-1");
+    // Deep work retired at suspend: the binding is already gone and only
+    // the settled policy inventory remains for the failed prepare to
+    // preserve untouched.
+    assert!(above_binding(&engine, "win-a").is_none());
+    assert!(
+        engine
+            .world
+            .settlement
+            .above_policy
+            .get(&WindowId("win-a".to_owned()))
+            .is_some_and(|policy| policy.owned && !policy.latched)
+    );
+
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let mut proven = host_float("win-a", "native-1", 100);
+    proven.above = Some(true);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![proven.clone()],
+        &["native-1"],
+        "native-1",
+        "win-a",
+    );
+    accepted(&mut engine, &proof);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    // Settled policy only: no stale target or binding remains...
+    assert!(above_binding(&engine, "win-a").is_none());
+    let policy = engine
+        .world
+        .settlement
+        .above_policy
+        .get(&WindowId("win-a".to_owned()))
+        .expect("above policy retained");
+    assert!(policy.owned);
+    assert!(!policy.latched);
+
+    // ...and ordinary policy lanes resume without any old target: an
+    // externally cleared stacking fact on the still-floating owned
+    // window latches the policy instead of minting an unasked
+    // reacquire. No binding and no Above row publish.
+    let mut cleared = host_float("win-a", "native-1", 100);
+    cleared.above = Some(false);
+    let reply = accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![cleared],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert!(above_binding(&engine, "win-a").is_none());
+    let policy = engine
+        .world
+        .settlement
+        .above_policy
+        .get(&WindowId("win-a".to_owned()))
+        .expect("latched policy retained");
+    assert!(policy.latched);
+    assert!(!policy.owned);
+    assert!(
+        reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .and_then(|row| row
+                .state
+                .iter()
+                .find(|target| target.property == StateProperty::Above))
+            .is_none()
+    );
+}
+
+#[test]
+fn retention_owned_above_policy_mints_fresh_release_on_tile() {
+    let capabilities = caps(true);
+    let mut engine = above_settled_engine();
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+
+    // Proof with the window still floating above: ownership survives as
+    // policy only — no stale proof target or receipt is resurrected.
+    let mut proven = host_float("win-a", "native-1", 100);
+    proven.above = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![proven],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert!(above_binding(&engine, "win-a").is_none());
+    assert!(
+        engine
+            .world
+            .settlement
+            .above_policy
+            .get(&WindowId("win-a".to_owned()))
+            .is_some_and(|policy| policy.owned && !policy.latched)
+    );
+
+    // Float->tile through the ordinary lane: the owned policy mints a
+    // NEW false cleanup binding (fresh, unattempted, no pending receipt)
+    // and is consumed by that mint.
+    let mut tiled = host_fact("win-a", "native-1", 100);
+    tiled.above = Some(true);
+    let reply = accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![tiled],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let binding = above_binding(&engine, "win-a").expect("fresh cleanup binding");
+    assert!(!binding.target.value);
+    assert!(!binding.spent);
+    assert_eq!(
+        binding.disposition,
+        crate::world_report::AttemptOutcome::Unattempted
+    );
+    assert!(binding.pending.is_none());
+    assert!(
+        !engine
+            .world
+            .settlement
+            .above_policy
+            .contains_key(&WindowId("win-a".to_owned()))
+    );
+    above_row(&reply, "win-a");
+}
+
+#[test]
+fn retention_latched_above_policy_blocks_reacquire_after_proof() {
+    let capabilities = caps(true);
+    let mut engine = above_settled_engine();
+
+    // External clear latches the proven binding in place.
+    let cleared = host_float("win-a", "native-1", 100);
+    accepted(
+        &mut engine,
+        &native_report(
+            3,
+            "adapter-1",
+            "gen-1",
+            vec![cleared],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let binding = above_binding(&engine, "win-a").expect("latched binding");
+    assert!(binding.above_meta().expect("above meta").latched);
+
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let proof_fact = host_float("win-a", "native-1", 100);
+    let reply = accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![proof_fact],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    let policy = engine
+        .world
+        .settlement
+        .above_policy
+        .get(&WindowId("win-a".to_owned()))
+        .expect("latched policy retained");
+    assert!(policy.latched);
+    assert!(!policy.owned);
+    // No reacquisition write publishes under the retained latch.
+    assert!(
+        reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .and_then(|row| row
+                .state
+                .iter()
+                .find(|target| target.property == StateProperty::Above))
+            .is_none()
+    );
+    assert!(above_binding(&engine, "win-a").is_none());
+}
+
+#[test]
+fn retention_pending_above_acquire_and_release_refuse_resume() {
+    let capabilities = caps(true);
+
+    // Pending acquire: minted true, never attempted.
+    let mut acquiring = bound_engine(capabilities.clone());
+    accepted(
+        &mut acquiring,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![host_float("win-a", "native-1", 100)],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let binding = above_binding(&acquiring, "win-a").expect("acquire minted");
+    assert!(!binding.spent);
+    suspended_engine(&mut acquiring);
+    let refused = acquiring.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities.clone()),
+        1,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(acquiring.retention_phase(), RetentionPhase::Suspended);
+    // Reset drops the session; a fresh handshake rebinds cleanly.
+    assert!(acquiring.reset_session());
+    let reply = acquiring.handshake(&handshake("adapter-9", capabilities.clone()));
+    assert_eq!(reply.kind, None);
+
+    // Pending release: settled acquire, then the window tiles and the
+    // false release mints unattempted.
+    let mut releasing = above_settled_engine();
+    let mut tiled = host_fact("win-a", "native-1", 100);
+    tiled.above = Some(true);
+    accepted(
+        &mut releasing,
+        &native_report(
+            3,
+            "adapter-1",
+            "gen-1",
+            vec![tiled],
+            &["native-1"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let binding = above_binding(&releasing, "win-a").expect("release binding");
+    assert!(!binding.target.value);
+    assert!(!binding.spent);
+    suspended_engine(&mut releasing);
+    let refused = releasing.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        1,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(releasing.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
+fn retention_resume_requires_suspended_phase_and_matching_fixed() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+
+    // Active (never suspended): resume unavailable.
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities.clone()),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+
+    suspended_engine(&mut engine);
+    // Fixed-declaration mismatch (capability flip) refuses.
+    let mut flipped = caps(false);
+    flipped.warp = true;
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", flipped),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert_eq!(engine.retention_status().generation, "gen-1");
+}
+
+#[test]
+fn retention_reordered_equal_count_roster_seals_proof() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+
+    // Equal count, reordered granted tokens: a positional zip over
+    // reminted ids would have accepted this (win-a read at ordinal 0);
+    // the exact granted echo must seal instead.
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-2", 8)],
+        &["native-2", "native-1"],
+        "native-2",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_without_opt_in_never_captures_or_suspends() {
+    let capabilities = caps(false);
+    let mut engine = WorldEngine::new("gen-1").expect("generation");
+    let reply = engine.handshake(&handshake("adapter-1", capabilities.clone()));
+    assert_eq!(reply.kind, None);
+    let generation = reply.generation.expect("bound generation");
+    let settings_reply = settings(
+        &mut engine,
+        "adapter-1",
+        &generation,
+        1,
+        "settings-1",
+        Vec::new(),
+    );
+    assert_eq!(settings_reply.status, SettingsStatus::Accepted);
+    assert!(!engine.retention_enabled());
+
+    // Ordinary lifetime: reports serve normally but nothing is captured
+    // (preserved normal-report cost) and suspend refuses.
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert_eq!(engine.retention_status().native_roster, None);
+    let refused = engine.suspend(&SuspendRequest {
+        adapter: "adapter-1".to_owned(),
+        generation: "gen-1".to_owned(),
+    });
+    assert!(!refused.suspended);
+    assert_eq!(refused.kind, Some("lifecycle-unavailable"));
+
+    // Opting in starts capture from subsequent adopted reports.
+    engine.enable_retention();
+    accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert_eq!(
+        engine.retention_status().native_roster,
+        Some(vec!["native-1".to_owned(), "native-2".to_owned()])
+    );
+    suspended_engine(&mut engine);
+}
+
+#[test]
+fn retention_pending_sticky_followup_retires_at_suspend_and_refuses_resume() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+
+    let mut command_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    command_report.command_seq = Some(2);
+    command_report.command = Some(WorldCommand::SetSticky {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+        value: true,
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &command_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "sticky-on must execute: {dispositions:?}"
+    );
+    let key = (WindowId("win-a".to_owned()), StateProperty::Sticky);
+    let binding = engine
+        .world
+        .settlement
+        .retained_states
+        .get(&key)
+        .expect("sticky binding minted");
+    assert!(
+        !binding.sticky_meta().expect("sticky meta").followup_done,
+        "follow-up must be unfinished pre-suspend"
+    );
+    assert!(!binding.spent);
+
+    // The authenticated hint retires the unfinished flight immediately;
+    // resume then refuses fail-closed on the frozen ineligibility.
+    suspended_engine(&mut engine);
+    assert!(!engine.world.settlement.retained_states.contains_key(&key));
+    assert!(!engine.retention_resume_eligible());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
+fn retention_pending_paired_maximize_retires_at_suspend_and_refuses_resume() {
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+    let mut fs_fact = host_fact("win-a", "native-1", 8);
+    fs_fact.fullscreen = Some(true);
+    fs_fact.fullscreen_exitable = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![fs_fact.clone()],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+
+    // Maximizing a fullscreen window mints the paired legs (clear
+    // fullscreen + maximize entry) under one command identity.
+    let mut command_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![fs_fact],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    command_report.command_seq = Some(2);
+    command_report.command = Some(WorldCommand::ToggleMaximize {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &command_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "maximize must execute: {dispositions:?}"
+    );
+    let maximize_key = (WindowId("win-a".to_owned()), StateProperty::Maximized);
+    let fullscreen_key = (WindowId("win-a".to_owned()), StateProperty::Fullscreen);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_states
+            .contains_key(&maximize_key),
+        "maximize leg minted: {:?}",
+        engine
+            .world
+            .settlement
+            .retained_states
+            .keys()
+            .collect::<Vec<_>>()
+    );
+
+    suspended_engine(&mut engine);
+    assert!(engine.world.settlement.retained_states.is_empty());
+    assert!(!engine.retention_resume_eligible());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    let _ = fullscreen_key;
+}
+
+#[test]
+fn retention_resume_requires_fresh_adapter_canonical_request_and_frozen_floor() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+
+    // Suspended-phase settings refuse at the direct boundary (`None`,
+    // like unbound) and cannot advance the resume grant floor.
+    let suspended_settings = engine.handle_settings(&SettingsRequest {
+        adapter: "adapter-1".to_owned(),
+        generation: "gen-1".to_owned(),
+        request: "settings-suspended".to_owned(),
+        revision: 2,
+        values: Vec::new(),
+    });
+    assert!(suspended_settings.is_none());
+    assert_eq!(engine.retention_status().settings_rev, Some(1));
+
+    // The suspended adapter lifetime itself refuses, without mutation.
+    let same_adapter =
+        ResumeRequest::from_handshake(&handshake("adapter-1", capabilities.clone()), 2);
+    assert_eq!(engine.resume(&same_adapter), Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert_eq!(engine.retention_status().generation, "gen-1");
+
+    // A non-canonical resume correlation refuses identically.
+    let mut bad_request =
+        ResumeRequest::from_handshake(&handshake("adapter-2", capabilities.clone()), 2);
+    bad_request.request = "bad request".to_owned();
+    assert_eq!(engine.resume(&bad_request), Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert_eq!(engine.retention_status().generation, "gen-1");
+
+    // The valid grant still floors at the pre-suspend accepted revision.
+    let grant = engine
+        .resume(&ResumeRequest::from_handshake(
+            &handshake("adapter-2", capabilities),
+            2,
+        ))
+        .expect("resume granted");
+    assert_eq!(grant.settings_rev, 1);
+    assert_eq!(grant.adapter, "adapter-2");
+}
+
+#[test]
+fn retention_proof_rejects_old_warp_focus_and_intent_delivery() {
+    let capabilities = caps(false);
+
+    // Old spent warp: seals the slot, never consumes a retired warp.
+    let mut warped = boot_two_native(capabilities.clone());
+    suspended_engine(&mut warped);
+    let grant = resumed(&mut warped, &capabilities, 2);
+    let mut warp_proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    warp_proof.warp_spent = Some("warp-old-1".to_owned());
+    assert_eq!(
+        report_rejected(&mut warped, &warp_proof),
+        "resume-proof-failed"
+    );
+    assert_eq!(warped.retention_phase(), RetentionPhase::ProofSealed);
+    // Sealed-phase settings refuse at the direct boundary as well.
+    assert!(
+        warped
+            .handle_settings(&SettingsRequest {
+                adapter: "adapter-2".to_owned(),
+                generation: grant.generation.clone(),
+                request: "settings-sealed".to_owned(),
+                revision: 99,
+                values: Vec::new(),
+            })
+            .is_none()
+    );
+
+    // Old focus interval: seals instead of adjudicating close-focus.
+    let mut focused = boot_two_native(capabilities.clone());
+    suspended_engine(&mut focused);
+    let grant = resumed(&mut focused, &capabilities, 2);
+    let mut focus_proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    focus_proof.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(1),
+        events: Some(vec![crate::world_report::FocusChange::Foreground {
+            win: Some(WindowId("win-a".to_owned())),
+        }]),
+    });
+    assert_eq!(
+        report_rejected(&mut focused, &focus_proof),
+        "resume-proof-failed"
+    );
+    assert_eq!(focused.retention_phase(), RetentionPhase::ProofSealed);
+
+    // Old intent delivery: seals instead of ingesting into the model.
+    let mut intended = boot_two_native(capabilities.clone());
+    suspended_engine(&mut intended);
+    let grant = resumed(&mut intended, &capabilities, 2);
+    let mut intent_proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    intent_proof.intent_records = vec![crate::world_report::IntentRecord {
+        win: WindowId("win-a".to_owned()),
+        data: String::new(),
+    }];
+    assert_eq!(
+        report_rejected(&mut intended, &intent_proof),
+        "resume-proof-failed"
+    );
+    assert_eq!(intended.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_partial_report_drift_rebinds_stateful_empty_and_seals() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+
+    // A partial (incomplete-inventory) admitted report selects the
+    // previously pristine empty. It never recaptures the verified
+    // snapshot, so the frozen projection still calls that workspace
+    // pristine — suspend must rebind provenance to the actual
+    // pre-suspend model (view/history moved to the empty).
+    let mut partial = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    );
+    partial.inventory_complete = false;
+    partial.command_seq = Some(2);
+    partial.command = Some(WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[1].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &partial);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "select must execute: {dispositions:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring[1]),
+        "view drifted to the formerly pristine empty"
+    );
+    // View drift alone marks the empty stateful at rebind time: the
+    // stale projection still calls it pristine (capture-time view was
+    // ring[0]), so only suspend-time rebinding sees the truth.
+    suspended_engine(&mut engine);
+    // The rebind must observe the drifted provenance AND the pending
+    // selection flight: resume refuses fail-closed (no ordinal rebind
+    // of a now-stateful empty through the stale pristine flag).
+    assert!(!engine.retention_resume_eligible());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
+fn retention_ready_without_roster_suspends_retires_and_cannot_grant() {
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+
+    // Ready-latching usable report with no native order rows: no
+    // verified projection can form, but readiness latches.
+    let mut report = native_report(
+        1,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    report.native.clear();
+    accepted(&mut engine, &report);
+    assert!(engine.retention_status().ready_latched);
+    assert_eq!(engine.retention_status().native_roster, None);
+
+    // Readiness (not a verified roster) gates suspend: the hint still
+    // retires the session into Suspended, resume-ineligible.
+    suspended_engine(&mut engine);
+    assert!(!engine.retention_resume_eligible());
+    assert!(engine.replay.is_none());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
+fn retention_unresolvable_projection_still_suspends_retires_and_refuses_resume() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+
+    // Drift the live binding off the verified order (simulating an
+    // admitted sequence the frozen projection can no longer resolve):
+    // the rebind at suspend must fail closed on RESUME eligibility,
+    // not refuse the authenticated hint itself.
+    let logical = engine.logical_ring("out-a")[0].clone();
+    engine
+        .world
+        .settlement
+        .native_map
+        .insert(("out-a".to_owned(), "native-ghost".to_owned()), logical);
+    assert_eq!(engine.retention_status().settings_rev, Some(1));
+
+    suspended_engine(&mut engine);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert!(!engine.retention_resume_eligible());
+    assert!(engine.replay.is_none());
+    assert!(engine.world.settlement.retained.is_empty());
+    // Settings floor frozen: suspended settings refuse and cannot move it.
+    assert!(
+        engine
+            .handle_settings(&SettingsRequest {
+                adapter: "adapter-1".to_owned(),
+                generation: "gen-1".to_owned(),
+                request: "settings-drift".to_owned(),
+                revision: 2,
+                values: Vec::new(),
+            })
+            .is_none()
+    );
+    assert_eq!(engine.retention_status().settings_rev, Some(1));
+
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    assert_eq!(engine.retention_status().generation, "gen-1");
+}
+
+#[allow(dead_code)]
+fn _unused(_disposition: &BatchDisposition) {}

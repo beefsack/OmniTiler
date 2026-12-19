@@ -566,6 +566,13 @@ impl ScopeHistory {
         self.previous.get(output).cloned()
     }
 
+    /// Whether any logical previous-view history names this workspace.
+    #[must_use]
+    pub(crate) fn has_logical_history(&self, workspace: &str) -> bool {
+        self.logical_previous.contains_key(workspace)
+            || self.shared_logical_previous.as_deref() == Some(workspace)
+    }
+
     /// Observation baseline for one output, if primed.
     #[must_use]
     pub fn baseline(&self, output: &str) -> Option<String> {

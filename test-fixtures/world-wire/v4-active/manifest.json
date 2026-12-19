@@ -6625,6 +6625,498 @@
         "rule": "handshake-native-dynamic-not-host-owned-per-output-shared",
         "source": "handshake-emulated"
       }
+    },
+    {
+      "id": "lifecycle-suspend-hint",
+      "file": "messages/lifecycle-suspend-hint.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "lifecycle-reset-hint",
+      "file": "messages/lifecycle-reset-hint.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "lifecycle-reply",
+      "file": "messages/lifecycle-reply.json",
+      "family": "LifecycleReply",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "resume-request",
+      "file": "messages/resume-request.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "resume-reply",
+      "file": "messages/resume-reply.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "error-resume-unavailable",
+      "file": "messages/error-resume-unavailable.json",
+      "family": "LifecycleSetupError",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "error-lifecycle-unavailable",
+      "file": "messages/error-lifecycle-unavailable.json",
+      "family": "LifecycleSetupError",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "error-resume-proof-failed-bound",
+      "file": "messages/error-resume-proof-failed-bound.json",
+      "family": "LifecycleBoundError",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "error-lifecycle-unavailable-bound",
+      "file": "messages/error-lifecycle-unavailable-bound.json",
+      "family": "LifecycleBoundError",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true
+    },
+    {
+      "id": "invalid-lifecycle-hint-unknown-key",
+      "file": "messages/invalid-lifecycle-hint-unknown-key.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Hint carrying the resume-grant ready key; exact key-set match rejects."
+    },
+    {
+      "id": "invalid-lifecycle-hint-missing-gen",
+      "file": "messages/invalid-lifecycle-hint-missing-gen.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Omits required gen; strict shape rejects (missing key)."
+    },
+    {
+      "id": "invalid-lifecycle-hint-duplicate",
+      "file": "messages/invalid-lifecycle-hint-duplicate.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": false,
+      "invalid": {
+        "rule": "duplicate-key"
+      }
+    },
+    {
+      "id": "invalid-lifecycle-hint-gen-uppercase",
+      "file": "messages/invalid-lifecycle-hint-gen-uppercase.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/gen",
+        "rule": "lifecycle-hint-gen-uppercase",
+        "source": "lifecycle-suspend-hint"
+      },
+      "note": "Generation grammar is lowercase/digit/dash only."
+    },
+    {
+      "id": "invalid-lifecycle-hint-version-float",
+      "file": "messages/invalid-lifecycle-hint-version-float.json",
+      "family": "LifecycleHint",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/v",
+        "rule": "lifecycle-hint-version-float",
+        "source": "lifecycle-suspend-hint"
+      },
+      "note": "Version is the canonical integer 4; fractional lexeme 4.0 refuses even though it equals 4 numerically."
+    },
+    {
+      "id": "invalid-lifecycle-reply-grant-type",
+      "file": "messages/invalid-lifecycle-reply-grant-type.json",
+      "family": "LifecycleReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Resume-grant type tag on the five-key hint-ack shape; closed arms refuse cross-arm records."
+    },
+    {
+      "id": "invalid-resume-request-gen-key",
+      "file": "messages/invalid-resume-request-gen-key.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Resume request carrying a gen key; exact key-set match rejects."
+    },
+    {
+      "id": "invalid-resume-request-workspace-count-zero",
+      "file": "messages/invalid-resume-request-workspace-count-zero.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/workspaceCount",
+        "rule": "resume-workspace-count-zero",
+        "source": "resume-request"
+      },
+      "note": "Physical workspace count is 1..=256 including the trailing spare."
+    },
+    {
+      "id": "invalid-resume-request-workspace-count-over",
+      "file": "messages/invalid-resume-request-workspace-count-over.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/workspaceCount",
+        "rule": "resume-workspace-count-over",
+        "source": "resume-request"
+      },
+      "note": "Physical workspace count exceeds 256."
+    },
+    {
+      "id": "invalid-resume-request-workspace-count-type",
+      "file": "messages/invalid-resume-request-workspace-count-type.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/workspaceCount",
+        "rule": "resume-workspace-count-type",
+        "source": "resume-request"
+      },
+      "note": "Workspace count is a JSON integer, never a quoted counter."
+    },
+    {
+      "id": "invalid-resume-request-workspace-count-fraction",
+      "file": "messages/invalid-resume-request-workspace-count-fraction.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/workspaceCount",
+        "rule": "resume-workspace-count-fraction",
+        "source": "resume-request"
+      },
+      "note": "Workspace count must be integral."
+    },
+    {
+      "id": "invalid-resume-request-workspace-count-float",
+      "file": "messages/invalid-resume-request-workspace-count-float.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/workspaceCount",
+        "rule": "resume-workspace-count-float",
+        "source": "resume-request"
+      },
+      "note": "Workspace count lexeme 1.0 refuses; closed arms carry canonical non-negative integers only."
+    },
+    {
+      "id": "invalid-resume-request-workspace-count-exponent",
+      "file": "messages/invalid-resume-request-workspace-count-exponent.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/workspaceCount",
+        "rule": "resume-workspace-count-exponent",
+        "source": "resume-request"
+      },
+      "note": "Workspace count lexeme 1e0 refuses; exponent form is not a canonical integer."
+    },
+    {
+      "id": "invalid-resume-request-identity-lone-surrogate",
+      "file": "messages/invalid-resume-request-identity-lone-surrogate.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/applicationIdentity/executable",
+        "rule": "resume-identity-lone-surrogate",
+        "source": "resume-request"
+      },
+      "note": "Escaped lone high surrogate refuses; Rust serde rejects it and the TS lifecycle scan mirrors that."
+    },
+    {
+      "id": "invalid-resume-request-capability-unknown",
+      "file": "messages/invalid-resume-request-capability-unknown.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/capabilities/completeWindowInventory",
+        "rule": "resume-capability-unknown",
+        "source": "resume-request"
+      },
+      "note": "Unknown capability key alongside the complete fixed declaration; exact key-set match rejects."
+    },
+    {
+      "id": "invalid-resume-request-duplicate-capability",
+      "file": "messages/invalid-resume-request-duplicate-capability.json",
+      "family": "ResumeRequest",
+      "direction": "adapter-to-core",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": false,
+      "invalid": {
+        "rule": "duplicate-key"
+      }
+    },
+    {
+      "id": "invalid-resume-reply-ready-true",
+      "file": "messages/invalid-resume-reply-ready-true.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/ready",
+        "rule": "resume-reply-ready-true",
+        "source": "resume-reply"
+      },
+      "note": "Grant ready is literally false; the grant authorises no world authority."
+    },
+    {
+      "id": "invalid-resume-reply-counter-numeric",
+      "file": "messages/invalid-resume-reply-counter-numeric.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/sourceFloor",
+        "rule": "resume-reply-counter-numeric",
+        "source": "resume-reply"
+      },
+      "note": "Counter fields are canonical quoted decimals, never JSON numbers."
+    },
+    {
+      "id": "invalid-resume-reply-counter-leading-zero",
+      "file": "messages/invalid-resume-reply-counter-leading-zero.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/clock",
+        "rule": "resume-reply-counter-leading-zero",
+        "source": "resume-reply"
+      },
+      "note": "Quoted counters carry no leading zeros."
+    },
+    {
+      "id": "invalid-resume-reply-counter-overflow",
+      "file": "messages/invalid-resume-reply-counter-overflow.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/settingsRev",
+        "rule": "resume-reply-counter-overflow",
+        "source": "resume-reply"
+      },
+      "note": "Quoted counters are bounded canonical u64; overflow refuses without wrapping."
+    },
+    {
+      "id": "invalid-resume-reply-roster-empty",
+      "file": "messages/invalid-resume-reply-roster-empty.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/nativeRoster",
+        "rule": "resume-reply-roster-empty",
+        "source": "resume-reply"
+      },
+      "note": "Grant roster is the non-empty last verified physical order."
+    },
+    {
+      "id": "invalid-resume-reply-roster-duplicate",
+      "file": "messages/invalid-resume-reply-roster-duplicate.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/nativeRoster",
+        "rule": "resume-reply-roster-duplicate",
+        "source": "resume-reply"
+      },
+      "note": "Grant roster entries are distinct native workspace ids."
+    },
+    {
+      "id": "invalid-resume-reply-roster-invalid-id",
+      "file": "messages/invalid-resume-reply-roster-invalid-id.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/nativeRoster/1",
+        "rule": "resume-reply-roster-invalid-id",
+        "source": "resume-reply"
+      },
+      "note": "Roster entries use the NativeWorkspaceId opaque grammar."
+    },
+    {
+      "id": "invalid-resume-reply-roster-over",
+      "file": "messages/invalid-resume-reply-roster-over.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Grant roster carries 257 distinct entries; the bound is at most 256."
+    },
+    {
+      "id": "invalid-resume-reply-handshake-kind",
+      "file": "messages/invalid-resume-reply-handshake-kind.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Grant carrying the handshake-reply kind key; closed arms refuse cross-arm keys."
+    },
+    {
+      "id": "invalid-resume-reply-duplicate",
+      "file": "messages/invalid-resume-reply-duplicate.json",
+      "family": "ResumeReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": false,
+      "invalid": {
+        "rule": "duplicate-key"
+      }
+    },
+    {
+      "id": "invalid-lifecycle-setup-resume-unavailable-gen",
+      "file": "messages/invalid-lifecycle-setup-resume-unavailable-gen.json",
+      "family": "LifecycleSetupError",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/gen",
+        "rule": "lifecycle-setup-resume-unavailable-gen",
+        "source": "error-resume-unavailable"
+      },
+      "note": "The resume-unavailable setup refusal always carries empty gen."
+    },
+    {
+      "id": "invalid-lifecycle-setup-proof-failed",
+      "file": "messages/invalid-lifecycle-setup-proof-failed.json",
+      "family": "LifecycleSetupError",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/kind",
+        "rule": "lifecycle-setup-proof-failed",
+        "source": "error-resume-unavailable"
+      },
+      "note": "resume-proof-failed rides the bound envelope only, never setup."
+    },
+    {
+      "id": "invalid-lifecycle-bound-resume-unavailable",
+      "file": "messages/invalid-lifecycle-bound-resume-unavailable.json",
+      "family": "LifecycleBoundError",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/kind",
+        "rule": "lifecycle-bound-resume-unavailable",
+        "source": "error-lifecycle-unavailable-bound"
+      },
+      "note": "resume-unavailable rides the setup envelope only, never the bound envelope."
+    },
+    {
+      "id": "invalid-lifecycle-bound-assoc",
+      "file": "messages/invalid-lifecycle-bound-assoc.json",
+      "family": "LifecycleBoundError",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "invalid": {
+        "pointer": "/gestureAssoc",
+        "rule": "lifecycle-bound-assoc",
+        "source": "error-lifecycle-unavailable-bound"
+      },
+      "note": "Bound refusals always carry null gesture associations."
     }
   ],
   "catalogs": {
@@ -7176,6 +7668,54 @@
         },
         {
           "fixture": "error-creation-exhausted",
+          "pointer": ""
+        }
+      ],
+      "LifecycleHint": [
+        {
+          "fixture": "lifecycle-suspend-hint",
+          "pointer": ""
+        },
+        {
+          "fixture": "lifecycle-reset-hint",
+          "pointer": ""
+        }
+      ],
+      "LifecycleReply": [
+        {
+          "fixture": "lifecycle-reply",
+          "pointer": ""
+        }
+      ],
+      "ResumeRequest": [
+        {
+          "fixture": "resume-request",
+          "pointer": ""
+        }
+      ],
+      "ResumeReply": [
+        {
+          "fixture": "resume-reply",
+          "pointer": ""
+        }
+      ],
+      "LifecycleSetupError": [
+        {
+          "fixture": "error-resume-unavailable",
+          "pointer": ""
+        },
+        {
+          "fixture": "error-lifecycle-unavailable",
+          "pointer": ""
+        }
+      ],
+      "LifecycleBoundError": [
+        {
+          "fixture": "error-resume-proof-failed-bound",
+          "pointer": ""
+        },
+        {
+          "fixture": "error-lifecycle-unavailable-bound",
           "pointer": ""
         }
       ]
@@ -8304,6 +8844,58 @@
         {
           "fixture": "handshake-macos",
           "pointer": "/applicationIdentity"
+        },
+        {
+          "fixture": "resume-request",
+          "pointer": "/applicationIdentity"
+        }
+      ],
+      "LifecycleHint": [
+        {
+          "fixture": "lifecycle-suspend-hint",
+          "pointer": ""
+        },
+        {
+          "fixture": "lifecycle-reset-hint",
+          "pointer": ""
+        }
+      ],
+      "LifecycleReply": [
+        {
+          "fixture": "lifecycle-reply",
+          "pointer": ""
+        }
+      ],
+      "ResumeRequest": [
+        {
+          "fixture": "resume-request",
+          "pointer": ""
+        }
+      ],
+      "ResumeReply": [
+        {
+          "fixture": "resume-reply",
+          "pointer": ""
+        }
+      ],
+      "LifecycleSetupError": [
+        {
+          "fixture": "error-resume-unavailable",
+          "pointer": ""
+        },
+        {
+          "fixture": "error-lifecycle-unavailable",
+          "pointer": ""
+        }
+      ],
+      "LifecycleBoundError": [
+        {
+          "fixture": "error-resume-proof-failed-bound",
+          "pointer": ""
+        },
+        {
+          "fixture": "error-lifecycle-unavailable-bound",
+          "pointer": ""
         }
       ]
     },

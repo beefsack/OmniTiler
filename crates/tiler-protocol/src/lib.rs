@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod canonical_json;
 pub mod connection_protocol;
+pub mod lifecycle_protocol;
 pub mod world_admission;
 mod world_admission_rows;
 pub mod world_admission_sizing;

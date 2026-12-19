@@ -220,6 +220,13 @@ impl WorldBroker {
                 "generation mismatch",
             ));
         }
+        if self.phase_blocked() {
+            return Ok(self.route_error_call(
+                BrokerRoute::Queue,
+                super::KIND_LIFECYCLE_UNAVAILABLE,
+                super::MSG_LIFECYCLE_UNAVAILABLE,
+            ));
+        }
         let Ok(command) = decode_command_value_v4(&command_value) else {
             return Ok(self.route_error_call(
                 BrokerRoute::Queue,
@@ -343,6 +350,13 @@ impl WorldBroker {
                 BrokerRoute::Take,
                 "generation-mismatch",
                 "generation mismatch",
+            ));
+        }
+        if self.phase_blocked() {
+            return Ok(self.route_error_call(
+                BrokerRoute::Take,
+                super::KIND_LIFECYCLE_UNAVAILABLE,
+                super::MSG_LIFECYCLE_UNAVAILABLE,
             ));
         }
         let key = (sender.clone(), client.clone(), client_cmd.to_string());

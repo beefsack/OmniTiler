@@ -101,7 +101,22 @@ fn decide_owner_signal_with_world(
     if let Some(auth) = auth
         && name == auth.trusted_name()
     {
+        // The owner change is recorded before any teardown takes the
+        // backend lock, so a commit revalidating its receipt under
+        // that lock either lands strictly before this note (and is
+        // then dropped by the rotation below) or observes the change
+        // and refuses. No lock is held across the two steps.
         auth.note_selected_owner_change(position, new_owner.as_deref());
+        if selected_owner_lost_or_replaced(old_owner.as_deref(), new_owner.as_deref())
+            && let Some(world) = world
+        {
+            // GNOME-only inside the world service (KDE keeps its
+            // transition semantics); a bound session rotates and
+            // displaced waiters complete, an unbound world is
+            // untouched. Settings capture-pause leases and the
+            // intent/preimage stores are independent and untouched.
+            world.drop_selected_owner_session();
+        }
     }
     if name.starts_with(':') && old_owner.as_deref() == Some(name.as_str()) && new_owner.is_none() {
         // The disconnect is recorded in the auth cache first: a
@@ -324,6 +339,15 @@ fn request_planner_name(connection: &Connection) -> zbus::Result<()> {
             "planner service name was not acquired: {reply}"
         ))),
     }
+}
+
+/// Selected trusted-owner loss or replacement: a previously owned
+/// name whose owner changed to nobody or to a different unique name.
+/// Initial acquisition (`None -> Some`) and a same-owner signal are
+/// not losses. Even same-sender reacquisition later is a fresh
+/// acquisition following this loss, never a continuation.
+fn selected_owner_lost_or_replaced(old_owner: Option<&str>, new_owner: Option<&str>) -> bool {
+    old_owner.is_some() && old_owner != new_owner
 }
 
 /// Pure name-loss decision: terminal when our planner name loses its owner.

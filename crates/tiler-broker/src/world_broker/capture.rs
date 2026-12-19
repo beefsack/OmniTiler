@@ -110,6 +110,21 @@ impl WorldBroker {
     /// never touch the presentation cache (last accepted projection only)
     /// and never retire queued commands they did not dispatch.
     pub fn dispatch_capture_call(&mut self, envelope: &str) -> Result<BrokerCall, BrokerError> {
+        self.dispatch_capture_call_armed(envelope, false)
+    }
+
+    /// Armed capture variant: `armed` is the authenticated armed
+    /// receipt verdict from the serving path. Only an armed call may
+    /// commit the GN5 first-capture proof exception; an unarmed
+    /// proof attempt refuses in phase without consuming the slot.
+    /// Active-phase captures are unaffected by the verdict.
+    pub fn dispatch_capture_call_armed(
+        &mut self,
+        envelope: &str,
+        armed: bool,
+    ) -> Result<BrokerCall, BrokerError> {
+        let phase = self.retention_phase();
+        let awaiting_proof = phase == tiler_core::world_retention::RetentionPhase::AwaitingProof;
         if envelope.len() > WORLD_MAX_REQUEST_BYTES {
             return Err(BrokerError::Oversized);
         }
@@ -134,8 +149,12 @@ impl WorldBroker {
         // Byte-identical redelivery of a remembered source replays exactly:
         // no new sequences, no revision bump, and never a drain from an old
         // capture. A remembered source with different bytes refuses as
-        // reused instead of aliasing a new observation.
-        if let Some(remembered) = self.responses.get(&parsed.source) {
+        // reused instead of aliasing a new observation. Prior-source
+        // replay is guarded to the active phase: suspended, awaiting
+        // proof and sealed sessions never republish a remembered reply.
+        if phase == tiler_core::world_retention::RetentionPhase::Active
+            && let Some(remembered) = self.responses.get(&parsed.source)
+        {
             if remembered.request == envelope.as_bytes() {
                 return Ok(BrokerCall::new(
                     remembered.reply.clone(),
@@ -165,6 +184,40 @@ impl WorldBroker {
         // new one binds (and undiscovered lifetimes never apply at all).
         if self.capture_lifetime.as_deref() != Some(parsed.adapter.as_str()) {
             return Ok(self.bound_error("unknown-adapter", "unknown adapter", &parsed, clock_now));
+        }
+        // Retention phase gate, after generation and adapter binding:
+        // suspended and sealed sessions refuse without touching the
+        // source floor, watermark, sequencing or replay cache, and an
+        // unarmed awaiting-proof attempt refuses without consuming
+        // the proof slot. An armed awaiting-proof capture proceeds
+        // to the ordinary syntax gates and then the core proof gate,
+        // which seals on well-formed evidence failures.
+        match phase {
+            tiler_core::world_retention::RetentionPhase::Suspended => {
+                return Ok(self.bound_error(
+                    super::KIND_LIFECYCLE_UNAVAILABLE,
+                    super::MSG_LIFECYCLE_UNAVAILABLE,
+                    &parsed,
+                    clock_now,
+                ));
+            }
+            tiler_core::world_retention::RetentionPhase::ProofSealed => {
+                return Ok(self.bound_error(
+                    super::KIND_RESUME_PROOF_FAILED,
+                    super::MSG_RESUME_PROOF_FAILED,
+                    &parsed,
+                    clock_now,
+                ));
+            }
+            tiler_core::world_retention::RetentionPhase::AwaitingProof if !armed => {
+                return Ok(self.bound_error(
+                    super::KIND_LIFECYCLE_UNAVAILABLE,
+                    super::MSG_LIFECYCLE_UNAVAILABLE,
+                    &parsed,
+                    clock_now,
+                ));
+            }
+            _ => {}
         }
         // Watermark monotonicity per lifetime: regressions refuse.
         let floor = self.watermarks.get(&parsed.adapter).copied().unwrap_or(0);
@@ -324,7 +377,12 @@ impl WorldBroker {
         // before dispatching through the batched core lane. Replay and
         // source-reuse remain anchored to the original envelope bytes above,
         // and each fresh source carries a fresh broker reqSeq.
-        gate_decoded_attempts_by_clock(&mut plain_decoded.report, clock);
+        // During the first-capture proof the attempt lanes are proof
+        // evidence, never broker-filtered input: core verification
+        // (and sealing) sees every well-formed row exactly as sent.
+        if !awaiting_proof {
+            gate_decoded_attempts_by_clock(&mut plain_decoded.report, clock);
+        }
         // Stage a checked internal command sequence range for the
         // capture-local inline entries after every external FIFO sequence, so
         // the single ordered batch stays strictly ascending: parked FIFO

@@ -275,7 +275,7 @@ fn usable_initial_observation_v4(report: &WorldReportV4) -> bool {
         })
 }
 
-fn not_run_dispositions(
+pub(crate) fn not_run_dispositions(
     report: &WorldReportV4,
     queued: &[(u64, WorldCommand)],
 ) -> Vec<BatchDisposition> {
@@ -297,7 +297,7 @@ fn not_run_dispositions(
     out
 }
 
-fn rejected_transition(
+pub(crate) fn rejected_transition(
     kind: &'static str,
     message: &'static str,
     dispositions: Vec<BatchDisposition>,
@@ -529,6 +529,21 @@ impl WorldEngine {
                 "detached-capability-false",
             ));
         }
+        // Retention phase gate: suspended/sealed refuse, awaiting-proof
+        // verifies the commandless first capture before replay or any
+        // adoption. Envelope, capability, size, and syntax refusals
+        // above never reach here, so they never consume the proof slot.
+        let proof_verified =
+            match self.retention_gate(effective, report.command.is_some() || !queued.is_empty()) {
+                Ok(verified) => verified,
+                Err((kind, message)) => {
+                    return Ok(rejected_transition(
+                        kind,
+                        message,
+                        not_run_dispositions(report, queued),
+                    ));
+                }
+            };
         let digest = report_digest_v4(report);
         if let Some(replay) = &self.replay {
             // Fast digest pre-check first; full typed input equality
@@ -826,6 +841,8 @@ impl WorldEngine {
         // adopted only after the staged reply encodes within budget. Only
         // reports passing every cheap gate pay for the clone.
         let mut staged = self.world.clone();
+        // Verified proof tokens are the granted wire tokens reused at
+        // their ordinals: no translation/rebuild on the staged clone.
         if usable_initial_observation {
             staged.ready_latched = true;
         }
@@ -873,6 +890,9 @@ impl WorldEngine {
                 )? {
                     V4RunOutcome::Accepted(reply) => {
                         debug_assert!(!consumed_reply);
+                        if proof_verified {
+                            self.retention_complete_proof();
+                        }
                         Ok(TransitionResult {
                             outcome: V4RunOutcome::Accepted(reply),
                             incorporation: ReportIncorporation::Incorporated,
@@ -1128,6 +1148,7 @@ impl WorldEngine {
             roster_feedback: feedback.cloned(),
             reply: reply.clone(),
         });
+        self.retention_observe_verified(report);
         if consumed_reply {
             Ok(V4RunOutcome::CommandConsumed(reply))
         } else {

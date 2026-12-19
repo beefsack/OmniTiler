@@ -108,6 +108,12 @@ pub(crate) struct PreparedSettingsTransition {
 }
 
 impl SettingsState {
+    /// Last accepted revision, when any settings were accepted.
+    #[must_use]
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
     pub fn process(&mut self, request: &SettingsRequest, caps: &HostCapabilities) -> SettingsReply {
         let (reply, next) = self.prepare(request, caps);
         if let Some(transition) = next {

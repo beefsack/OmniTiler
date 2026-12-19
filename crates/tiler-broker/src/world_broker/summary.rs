@@ -49,6 +49,8 @@ pub enum BrokerOutcome {
     Handshake,
     /// Discovery settings applied under their revision rules.
     Settings,
+    /// GNOME lock lifecycle hint acknowledged or resume grant minted.
+    Lifecycle,
     /// Fresh ready capture accepted.
     Accepted,
     /// Ready capture that also consumed the bound command.
@@ -87,6 +89,7 @@ impl BrokerOutcome {
         match self {
             Self::Handshake => "handshake",
             Self::Settings => "settings",
+            Self::Lifecycle => "lifecycle",
             Self::Accepted => "accepted",
             Self::Consumed => "consumed",
             Self::Bootstrap => "bootstrap",
@@ -134,6 +137,9 @@ pub enum BrokerReason {
     ReplyOversize,
     RevisionExhausted,
     CreationExhausted,
+    LifecycleUnavailable,
+    ResumeUnavailable,
+    ResumeProofFailed,
     NativeWithoutCapability,
     ArrivalHostMismatch,
     DetachedCapabilityFalse,
@@ -172,6 +178,9 @@ impl BrokerReason {
             Self::ReplyOversize => "reply-oversize",
             Self::RevisionExhausted => "revision-exhausted",
             Self::CreationExhausted => "creation-exhausted",
+            Self::LifecycleUnavailable => "lifecycle-unavailable",
+            Self::ResumeUnavailable => "resume-unavailable",
+            Self::ResumeProofFailed => "resume-proof-failed",
             Self::NativeWithoutCapability => "native-without-capability",
             Self::ArrivalHostMismatch => "arrival-host-mismatch",
             Self::DetachedCapabilityFalse => "detached-capability-false",
@@ -207,6 +216,9 @@ impl BrokerReason {
             "reply-oversize" => Self::ReplyOversize,
             "revision-exhausted" => Self::RevisionExhausted,
             "creation-exhausted" => Self::CreationExhausted,
+            "lifecycle-unavailable" => Self::LifecycleUnavailable,
+            "resume-unavailable" => Self::ResumeUnavailable,
+            "resume-proof-failed" => Self::ResumeProofFailed,
             "native-without-capability" => Self::NativeWithoutCapability,
             "arrival-host-mismatch" => Self::ArrivalHostMismatch,
             "detached-capability-false" => Self::DetachedCapabilityFalse,

@@ -166,11 +166,29 @@ pub(crate) struct RetainedNativeCreation {
     pub(crate) ambiguous: bool,
 }
 
+/// Settled Above ownership/latch policy retained across a lifecycle
+/// rebind, detached from any retired target, stamp, or receipt. Written
+/// only by lifecycle retirement from terminal bindings. Ordinary
+/// reconciliation consults it as real policy: owned entries latch on an
+/// external clear (never an unasked reacquire), mint a fresh false
+/// release when the window tiles or its scope suspends, and are consumed
+/// by that mint; latched entries block reacquisition until the native
+/// preowned-above reset. Entries drop when the lifetime leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AbovePolicy {
+    pub(crate) home: crate::session::DomainKey,
+    pub(crate) owned: bool,
+    pub(crate) latched: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SettlementState {
     pub(crate) retained: Vec<RetainedTransfer>,
     pub(crate) retained_floats: Vec<RetainedFloat>,
     pub(crate) retained_states: BTreeMap<(WindowId, StateProperty), RetainedStateBinding>,
+    /// Settled Above policy surviving lifecycle retirement; empty on
+    /// every ordinary (non-retention) path.
+    pub(crate) above_policy: BTreeMap<WindowId, AbovePolicy>,
     pub(crate) recovery_epoch: u64,
     /// Only windows that spent an Above recovery attempt need a counter.
     /// Survives replacement of the Above binding, not the window lifetime.
@@ -221,6 +239,7 @@ impl SettlementState {
             retained: Vec::new(),
             retained_floats: Vec::new(),
             retained_states: BTreeMap::new(),
+            above_policy: BTreeMap::new(),
             recovery_epoch: 0,
             above_recovery_retries: BTreeMap::new(),
             born_seq: 0,

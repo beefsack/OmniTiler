@@ -1,4 +1,4 @@
-// World v4 connection family (handshake + revisioned settings), host-neutral:
+// World v4 connection family (handshake, settings, GN5 lock lifecycle), host-neutral:
 // the exact connection shapes routed by `type` through
 // `tiler_protocol::connection_protocol::route_connection_request` on the
 // single discovery method. No report/reply/capture vocabulary lives here;
@@ -14,6 +14,7 @@
 
 import {
     isCanonicalU64,
+    isCorrelationId,
     isGenerationId,
     isOpaqueId,
     WORLD_MAX_REPLY_BYTES,
@@ -83,6 +84,10 @@ export interface HostCapabilities {
     readonly above: boolean;
     readonly warp: boolean;
     readonly tiledFloatTransfer: boolean;
+    // Optional on existing host adapters (absent renders false, as
+    // before); true requires hostOwned with a per-output selector,
+    // mirroring the Rust capability invariant.
+    readonly detachedFullscreenView?: boolean;
     readonly nonOverlayPager: boolean;
     readonly nativeDynamicRoster: boolean;
     readonly unavailableFacts: ReadonlyArray<string>;
@@ -266,17 +271,14 @@ function esc(value: string): string {
     return JSON.stringify(value) ?? "null";
 }
 
-// Exact v4 handshake request. Fail-closed (null) on any invalid field:
-// the entry never sends a malformed handshake.
-export function buildHandshakeRequest(
-    adapter: string,
-    req: string,
+// Fixed declaration fragment shared by the handshake and GN5 resume
+// requests: validates the application identity and capabilities with
+// the handshake grammar and renders both objects in contract order.
+// Fail-closed (null) on any invalid field.
+function handshakeDeclarations(
     identity: ApplicationIdentity,
     capabilities: HostCapabilities,
 ): string | null {
-    if (!isOpaqueId(adapter) || !isOpaqueId(req)) {
-        return null;
-    }
     if (
         (identity.appId !== null && !isIdentityText(identity.appId)) ||
         (identity.executable !== null && !isIdentityText(identity.executable)) ||
@@ -307,8 +309,17 @@ export function buildHandshakeRequest(
         typeof capabilities.above !== "boolean" ||
         typeof capabilities.warp !== "boolean" ||
         typeof capabilities.tiledFloatTransfer !== "boolean" ||
+        (capabilities.detachedFullscreenView !== undefined &&
+            typeof capabilities.detachedFullscreenView !== "boolean") ||
         typeof capabilities.nonOverlayPager !== "boolean" ||
         typeof capabilities.nativeDynamicRoster !== "boolean"
+    ) {
+        return null;
+    }
+    const detachedFullscreenView = capabilities.detachedFullscreenView ?? false;
+    if (
+        detachedFullscreenView &&
+        (!capabilities.hostOwned || capabilities.nativeSelectorScope !== "per-output")
     ) {
         return null;
     }
@@ -322,8 +333,7 @@ export function buildHandshakeRequest(
     }
     const id = (v: string | null): string => (v === null ? "null" : esc(v));
     const facts = capabilities.unavailableFacts.map(esc).join(",");
-    const out =
-        `{"type":"handshake","v":${WORLD_CONNECTION_VERSION},"adapter":${esc(adapter)},"req":${esc(req)},` +
+    return (
         `"applicationIdentity":{"appId":${id(identity.appId)},"executable":${id(identity.executable)},"processId":${id(identity.processId)}},` +
         `"capabilities":{"hostOwned":${capabilities.hostOwned},"equalCount":${capabilities.equalCount},"sharedNativeRoster":${capabilities.sharedNativeRoster},` +
         `"birthClear":${capabilities.birthClear},"nativeSelectorScope":${esc(capabilities.nativeSelectorScope)},` +
@@ -331,7 +341,28 @@ export function buildHandshakeRequest(
         `"fullscreen":${capabilities.fullscreen},"nativeSticky":${capabilities.nativeSticky},` +
         `"above":${capabilities.above},"warp":${capabilities.warp},` +
         `"tiledFloatTransfer":${capabilities.tiledFloatTransfer},"unavailableFacts":[${facts}],` +
-        `"detachedFullscreenView":false,"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster}}}`;
+        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster}}`
+    );
+}
+
+// Exact v4 handshake request. Fail-closed (null) on any invalid field:
+// the entry never sends a malformed handshake.
+export function buildHandshakeRequest(
+    adapter: string,
+    req: string,
+    identity: ApplicationIdentity,
+    capabilities: HostCapabilities,
+): string | null {
+    if (!isOpaqueId(adapter) || !isOpaqueId(req)) {
+        return null;
+    }
+    const declarations = handshakeDeclarations(identity, capabilities);
+    if (declarations === null) {
+        return null;
+    }
+    const out =
+        `{"type":"handshake","v":${WORLD_CONNECTION_VERSION},"adapter":${esc(adapter)},"req":${esc(req)},` +
+        `${declarations}}`;
     if (utf8ByteLength(out) > WORLD_MAX_REQUEST_BYTES) {
         return null;
     }
@@ -591,5 +622,654 @@ export function parseSettingsReply(text: string): SettingsReply | null {
         rev: r["rev"] as string,
         status: r["status"] as "accepted" | "stale" | "revision-reused",
         diagnostics,
+    };
+}
+
+// --- GN5 GNOME lock lifecycle (closed DiscoverWorld arms) -----------------
+// Suspend/reset hints and resume requests ride the discovery lane next to
+// the handshake; the hint acknowledgement (`lifecycle-reply`) is distinct
+// from the resume grant (`resume-reply`, `ready` literally false). The
+// resume declarations reuse the handshake grammar above. Session state
+// and dispatch stay with the broker; these codecs are pure wire shapes.
+
+export type LifecycleHintKind = "suspend-for-lock" | "reset";
+
+export interface LifecycleHint {
+    readonly kind: LifecycleHintKind;
+    readonly adapter: string;
+    readonly req: string;
+    readonly gen: string;
+}
+
+export interface ResumeRequest {
+    readonly adapter: string;
+    readonly req: string;
+    readonly applicationIdentity: ApplicationIdentity;
+    readonly capabilities: HostCapabilities;
+    readonly workspaceCount: number;
+}
+
+export interface LifecycleReply {
+    readonly adapter: string;
+    readonly req: string;
+    readonly gen: string;
+}
+
+export interface ResumeReply {
+    readonly adapter: string;
+    readonly req: string;
+    readonly gen: string;
+    readonly ready: false;
+    readonly sourceFloor: string;
+    readonly clock: string;
+    readonly settingsRev: string;
+    readonly nativeRoster: ReadonlyArray<string>;
+}
+
+export type LifecycleErrorKind = "resume-unavailable" | "resume-proof-failed" | "lifecycle-unavailable";
+
+export interface LifecycleSetupError {
+    readonly kind: "resume-unavailable" | "lifecycle-unavailable";
+    readonly message: string;
+    readonly gen: string;
+}
+
+export interface LifecycleBoundError {
+    readonly kind: "resume-proof-failed" | "lifecycle-unavailable";
+    readonly message: string;
+    readonly gen: string;
+    readonly source: string;
+    readonly nativeInvalid: string;
+    readonly clock: string;
+}
+
+// Physical workspace bound shared by the resume workspaceCount and the
+// grant nativeRoster (contract: 1..=256 including the trailing spare).
+export const MAX_LIFECYCLE_WORKSPACES = 256;
+
+const LIFECYCLE_SETUP_KINDS: ReadonlySet<string> = new Set([
+    "resume-unavailable",
+    "lifecycle-unavailable",
+]);
+const LIFECYCLE_BOUND_KINDS: ReadonlySet<string> = new Set([
+    "resume-proof-failed",
+    "lifecycle-unavailable",
+]);
+
+// Duplicate-key scan for lifecycle texts only. The other connection
+// parsers above keep their established JSON.parse behaviour; lifecycle
+// decoders mirror the Rust strict parser, which refuses duplicate keys
+// at every depth, so a duplicate (or malformed spelling, which the
+// caller's JSON.parse would refuse anyway) fails closed here first.
+// Depth is capped so adversarial nesting cannot exhaust the stack.
+// The scan also mirrors Rust on the two spellings JSON.parse is laxer
+// about: numeric lexemes (fraction/exponent forms such as 1.0 or 1e0
+// pass Number checks in JS but refuse Rust's as_u64 decode, and the
+// closed arms carry canonical non-negative integers only) and lone
+// surrogates in string escapes (accepted by JSON.parse, refused by
+// serde_json).
+function scanJsonStringEnd(text: string, start: number): { value: string; next: number } | null {
+    let i = start + 1;
+    let out = "";
+    while (i < text.length) {
+        const ch = text[i] as string;
+        if (ch === '"') {
+            return { value: out, next: i + 1 };
+        }
+        if (ch === "\\") {
+            const esc = text[i + 1];
+            if (esc === undefined) {
+                return null;
+            }
+            if (esc === "u") {
+                const hex = text.slice(i + 2, i + 6);
+                if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                    return null;
+                }
+                const code = Number.parseInt(hex, 16);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    if (text[i + 6] !== "\\" || text[i + 7] !== "u") {
+                        return null;
+                    }
+                    const lowHex = text.slice(i + 8, i + 12);
+                    if (!/^[0-9a-fA-F]{4}$/.test(lowHex)) {
+                        return null;
+                    }
+                    const low = Number.parseInt(lowHex, 16);
+                    if (low < 0xdc00 || low > 0xdfff) {
+                        return null;
+                    }
+                    out += String.fromCharCode(code, low);
+                    i += 12;
+                    continue;
+                }
+                if (code >= 0xdc00 && code <= 0xdfff) {
+                    return null;
+                }
+                out += String.fromCharCode(code);
+                i += 6;
+                continue;
+            }
+            const mapped: Record<string, string> = {
+                '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t",
+            };
+            const replacement = mapped[esc];
+            if (replacement === undefined) {
+                return null;
+            }
+            out += replacement;
+            i += 2;
+            continue;
+        }
+        const codeUnit = ch.charCodeAt(0);
+        if (codeUnit < 0x20) {
+            return null;
+        }
+        if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+            const next = text.charCodeAt(i + 1);
+            if (!(next >= 0xdc00 && next <= 0xdfff)) {
+                return null;
+            }
+            out += ch + (text[i + 1] as string);
+            i += 2;
+            continue;
+        }
+        if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+            return null;
+        }
+        out += ch;
+        i += 1;
+    }
+    return null;
+}
+
+function skipJsonWhitespace(text: string, start: number): number {
+    let i = start;
+    while (i < text.length) {
+        const ch = text[i] as string;
+        if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+            break;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+function scanJsonValueEnd(text: string, start: number, depth: number): number | null {
+    if (depth > 512) {
+        return null;
+    }
+    const i = skipJsonWhitespace(text, start);
+    if (i >= text.length) {
+        return null;
+    }
+    const ch = text[i] as string;
+    if (ch === '"') {
+        const scanned = scanJsonStringEnd(text, i);
+        return scanned === null ? null : scanned.next;
+    }
+    if (ch === "{") {
+        let pos = skipJsonWhitespace(text, i + 1);
+        if (text[pos] === "}") {
+            return pos + 1;
+        }
+        const seen = new Set<string>();
+        for (;;) {
+            pos = skipJsonWhitespace(text, pos);
+            if (text[pos] !== '"') {
+                return null;
+            }
+            const key = scanJsonStringEnd(text, pos);
+            if (key === null || seen.has(key.value)) {
+                return null;
+            }
+            seen.add(key.value);
+            pos = skipJsonWhitespace(text, key.next);
+            if (text[pos] !== ":") {
+                return null;
+            }
+            const valueEnd = scanJsonValueEnd(text, pos + 1, depth + 1);
+            if (valueEnd === null) {
+                return null;
+            }
+            pos = skipJsonWhitespace(text, valueEnd);
+            if (text[pos] === "}") {
+                return pos + 1;
+            }
+            if (text[pos] !== ",") {
+                return null;
+            }
+            pos += 1;
+        }
+    }
+    if (ch === "[") {
+        let pos = skipJsonWhitespace(text, i + 1);
+        if (text[pos] === "]") {
+            return pos + 1;
+        }
+        for (;;) {
+            const valueEnd = scanJsonValueEnd(text, pos, depth + 1);
+            if (valueEnd === null) {
+                return null;
+            }
+            pos = skipJsonWhitespace(text, valueEnd);
+            if (text[pos] === "]") {
+                return pos + 1;
+            }
+            if (text[pos] !== ",") {
+                return null;
+            }
+            pos += 1;
+        }
+    }
+    let end = i;
+    while (end < text.length) {
+        const c = text[end] as string;
+        if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "," || c === "}" || c === "]") {
+            break;
+        }
+        end += 1;
+    }
+    if (end <= i) {
+        return null;
+    }
+    const token = text.slice(i, end);
+    if (token === "true" || token === "false" || token === "null") {
+        return end;
+    }
+    return /^(0|[1-9][0-9]*)$/.test(token) ? end : null;
+}
+
+function hasDuplicateOrMalformedJson(text: string): boolean {
+    const end = scanJsonValueEnd(text, 0, 0);
+    if (end === null) {
+        return true;
+    }
+    return skipJsonWhitespace(text, end) !== text.length;
+}
+
+function lifecycleKeysExactly(record: Record<string, unknown>, want: ReadonlyArray<string>): boolean {
+    const keys = [...Object.keys(record)].sort();
+    const wanted = [...want].sort();
+    return keys.length === wanted.length && keys.every((key, index) => key === wanted[index]);
+}
+
+function parseLifecycleObject(text: string, maxBytes: number): Record<string, unknown> | null {
+    if (utf8ByteLength(text) > maxBytes || hasDuplicateOrMalformedJson(text)) {
+        return null;
+    }
+    let value: unknown;
+    try {
+        value = JSON.parse(text);
+    } catch (error) {
+        void error;
+        return null;
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return null;
+    }
+    return value as Record<string, unknown>;
+}
+
+// Exact v4 suspend/reset hint. Fail-closed (null) on any invalid field.
+export function buildLifecycleHint(
+    kind: LifecycleHintKind,
+    adapter: string,
+    req: string,
+    gen: string,
+): string | null {
+    if (kind !== "suspend-for-lock" && kind !== "reset") {
+        return null;
+    }
+    if (!isOpaqueId(adapter) || !isOpaqueId(req) || !isGenerationId(gen)) {
+        return null;
+    }
+    const out =
+        `{"type":${esc(kind)},"v":${WORLD_CONNECTION_VERSION},"adapter":${esc(adapter)},` +
+        `"req":${esc(req)},"gen":${esc(gen)}}`;
+    if (utf8ByteLength(out) > WORLD_MAX_REQUEST_BYTES) {
+        return null;
+    }
+    return out;
+}
+
+// Exact v4 resume request from the new enable lifetime: the fixed
+// handshake declarations plus the physical workspace count (JSON
+// integer 1..=256 including the trailing spare).
+export function buildResumeRequest(
+    adapter: string,
+    req: string,
+    identity: ApplicationIdentity,
+    capabilities: HostCapabilities,
+    workspaceCount: number,
+): string | null {
+    if (!isOpaqueId(adapter) || !isOpaqueId(req)) {
+        return null;
+    }
+    if (
+        typeof workspaceCount !== "number" ||
+        !Number.isInteger(workspaceCount) ||
+        workspaceCount < 1 ||
+        workspaceCount > MAX_LIFECYCLE_WORKSPACES
+    ) {
+        return null;
+    }
+    const declarations = handshakeDeclarations(identity, capabilities);
+    if (declarations === null) {
+        return null;
+    }
+    const out =
+        `{"type":"resume","v":${WORLD_CONNECTION_VERSION},"adapter":${esc(adapter)},` +
+        `"req":${esc(req)},${declarations},"workspaceCount":${workspaceCount}}`;
+    if (utf8ByteLength(out) > WORLD_MAX_REQUEST_BYTES) {
+        return null;
+    }
+    return out;
+}
+
+// Strict v4 suspend/reset hint parse (closed arm: exact keys and type).
+export function parseLifecycleHint(text: string): LifecycleHint | null {
+    const r = parseLifecycleObject(text, WORLD_MAX_REQUEST_BYTES);
+    if (r === null || !lifecycleKeysExactly(r, ["type", "v", "adapter", "req", "gen"])) {
+        return null;
+    }
+    if (r["v"] !== WORLD_CONNECTION_VERSION) {
+        return null;
+    }
+    const kind = r["type"];
+    if (kind !== "suspend-for-lock" && kind !== "reset") {
+        return null;
+    }
+    if (!isOpaqueId(r["adapter"]) || !isOpaqueId(r["req"]) || !isGenerationId(r["gen"])) {
+        return null;
+    }
+    return {
+        kind: kind as LifecycleHintKind,
+        adapter: r["adapter"] as string,
+        req: r["req"] as string,
+        gen: r["gen"] as string,
+    };
+}
+
+// Strict v4 resume request parse: exact keys, handshake-grammar
+// declarations (identity support coupling and capability invariants
+// included), and an integer workspace count in 1..=256.
+export function parseResumeRequest(text: string): ResumeRequest | null {
+    const r = parseLifecycleObject(
+        text,
+        WORLD_MAX_REQUEST_BYTES,
+    );
+    if (
+        r === null ||
+        !lifecycleKeysExactly(r, [
+            "type", "v", "adapter", "req", "applicationIdentity", "capabilities", "workspaceCount",
+        ])
+    ) {
+        return null;
+    }
+    if (r["type"] !== "resume" || r["v"] !== WORLD_CONNECTION_VERSION) {
+        return null;
+    }
+    if (!isOpaqueId(r["adapter"]) || !isOpaqueId(r["req"])) {
+        return null;
+    }
+    const identityValue = r["applicationIdentity"];
+    if (typeof identityValue !== "object" || identityValue === null || Array.isArray(identityValue)) {
+        return null;
+    }
+    const identityRecord = identityValue as Record<string, unknown>;
+    if (!lifecycleKeysExactly(identityRecord, ["appId", "executable", "processId"])) {
+        return null;
+    }
+    const identityText = (value: unknown, ownProcess: boolean): string | null | undefined => {
+        if (value === null) {
+            return null;
+        }
+        if (ownProcess) {
+            return isOwnProcessId(value) ? (value as string) : undefined;
+        }
+        return isIdentityText(value) ? (value as string) : undefined;
+    };
+    const appId = identityText(identityRecord["appId"], false);
+    const executable = identityText(identityRecord["executable"], false);
+    const processId = identityText(identityRecord["processId"], true);
+    if (appId === undefined || executable === undefined || processId === undefined) {
+        return null;
+    }
+    const applicationIdentity: ApplicationIdentity = { appId, executable, processId };
+    const capabilitiesValue = r["capabilities"];
+    if (typeof capabilitiesValue !== "object" || capabilitiesValue === null || Array.isArray(capabilitiesValue)) {
+        return null;
+    }
+    const cm = capabilitiesValue as Record<string, unknown>;
+    if (
+        !lifecycleKeysExactly(cm, [
+            "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "nativeSelectorScope",
+            "windowSuppression", "maximize", "fullscreen", "nativeSticky", "above", "warp",
+            "tiledFloatTransfer", "unavailableFacts", "detachedFullscreenView", "nonOverlayPager",
+            "nativeDynamicRoster",
+        ])
+    ) {
+        return null;
+    }
+    const booleanKeys = [
+        "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "windowSuppression",
+        "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer",
+        "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
+    ] as const;
+    for (const key of booleanKeys) {
+        if (typeof cm[key] !== "boolean") {
+            return null;
+        }
+    }
+    const scope = cm["nativeSelectorScope"];
+    if (scope !== "per-output" && scope !== "all-outputs" && scope !== "primary-only") {
+        return null;
+    }
+    if (!checkUnavailableFacts(cm["unavailableFacts"])) {
+        return null;
+    }
+    if (
+        !checkIdentityConsistency(
+            {
+                appId: identityRecord["appId"],
+                executable: identityRecord["executable"],
+                processId: identityRecord["processId"],
+            },
+            cm["unavailableFacts"],
+        )
+    ) {
+        return null;
+    }
+    const hostOwned = cm["hostOwned"] as boolean;
+    const detachedFullscreenView = cm["detachedFullscreenView"] as boolean;
+    if (detachedFullscreenView && !(hostOwned && scope === "per-output")) {
+        return null;
+    }
+    const nativeDynamicRoster = cm["nativeDynamicRoster"] as boolean;
+    if (
+        nativeDynamicRoster &&
+        !(hostOwned && (scope === "all-outputs" || scope === "primary-only"))
+    ) {
+        return null;
+    }
+    const capabilities: HostCapabilities = {
+        hostOwned,
+        equalCount: cm["equalCount"] as boolean,
+        sharedNativeRoster: cm["sharedNativeRoster"] as boolean,
+        birthClear: cm["birthClear"] as boolean,
+        nativeSelectorScope: scope,
+        windowSuppression: cm["windowSuppression"] as boolean,
+        maximize: cm["maximize"] as boolean,
+        fullscreen: cm["fullscreen"] as boolean,
+        nativeSticky: cm["nativeSticky"] as boolean,
+        above: cm["above"] as boolean,
+        warp: cm["warp"] as boolean,
+        tiledFloatTransfer: cm["tiledFloatTransfer"] as boolean,
+        detachedFullscreenView,
+        nonOverlayPager: cm["nonOverlayPager"] as boolean,
+        nativeDynamicRoster,
+        unavailableFacts: cm["unavailableFacts"] as ReadonlyArray<string>,
+    };
+    const workspaceCount = r["workspaceCount"];
+    if (
+        typeof workspaceCount !== "number" ||
+        !Number.isInteger(workspaceCount) ||
+        workspaceCount < 1 ||
+        workspaceCount > MAX_LIFECYCLE_WORKSPACES
+    ) {
+        return null;
+    }
+    return {
+        adapter: r["adapter"] as string,
+        req: r["req"] as string,
+        applicationIdentity,
+        capabilities,
+        workspaceCount: workspaceCount as number,
+    };
+}
+
+// Strict v4 hint acknowledgement parse (closed arm: exact keys and type).
+export function parseLifecycleReply(text: string): LifecycleReply | null {
+    const r = parseLifecycleObject(text, WORLD_MAX_REPLY_BYTES);
+    if (r === null || !lifecycleKeysExactly(r, ["type", "v", "adapter", "req", "gen"])) {
+        return null;
+    }
+    if (r["type"] !== "lifecycle-reply" || r["v"] !== WORLD_CONNECTION_VERSION) {
+        return null;
+    }
+    if (!isOpaqueId(r["adapter"]) || !isOpaqueId(r["req"]) || !isGenerationId(r["gen"])) {
+        return null;
+    }
+    return {
+        adapter: r["adapter"] as string,
+        req: r["req"] as string,
+        gen: r["gen"] as string,
+    };
+}
+
+// Strict v4 resume grant parse: `ready` literally false, three quoted
+// canonical counters, and a non-empty roster of at most 256 distinct
+// native workspace ids (the opaque-id grammar).
+export function parseResumeReply(text: string): ResumeReply | null {
+    const r = parseLifecycleObject(text, WORLD_MAX_REPLY_BYTES);
+    if (
+        r === null ||
+        !lifecycleKeysExactly(r, [
+            "type", "v", "adapter", "req", "gen", "ready", "sourceFloor", "clock",
+            "settingsRev", "nativeRoster",
+        ])
+    ) {
+        return null;
+    }
+    if (r["type"] !== "resume-reply" || r["v"] !== WORLD_CONNECTION_VERSION) {
+        return null;
+    }
+    if (!isOpaqueId(r["adapter"]) || !isOpaqueId(r["req"]) || !isGenerationId(r["gen"])) {
+        return null;
+    }
+    if (r["ready"] !== false) {
+        return null;
+    }
+    if (
+        typeof r["sourceFloor"] !== "string" ||
+        !isCanonicalU64(r["sourceFloor"] as string) ||
+        typeof r["clock"] !== "string" ||
+        !isCanonicalU64(r["clock"] as string) ||
+        typeof r["settingsRev"] !== "string" ||
+        !isCanonicalU64(r["settingsRev"] as string)
+    ) {
+        return null;
+    }
+    const roster = r["nativeRoster"];
+    if (!Array.isArray(roster) || roster.length === 0 || roster.length > MAX_LIFECYCLE_WORKSPACES) {
+        return null;
+    }
+    const seen = new Set<string>();
+    const nativeRoster: string[] = [];
+    for (const entry of roster as ReadonlyArray<unknown>) {
+        if (!isOpaqueId(entry) || seen.has(entry as string)) {
+            return null;
+        }
+        seen.add(entry as string);
+        nativeRoster.push(entry as string);
+    }
+    return {
+        adapter: r["adapter"] as string,
+        req: r["req"] as string,
+        gen: r["gen"] as string,
+        ready: false,
+        sourceFloor: r["sourceFloor"] as string,
+        clock: r["clock"] as string,
+        settingsRev: r["settingsRev"] as string,
+        nativeRoster,
+    };
+}
+
+// Lifecycle setup refusal on the existing five-key envelope: the
+// resume proof token never rides setup, and `resume-unavailable`
+// always carries empty `gen`.
+export function parseLifecycleSetupError(text: string): LifecycleSetupError | null {
+    if (hasDuplicateOrMalformedJson(text)) {
+        return null;
+    }
+    const parsed = parseSetupError(text);
+    if (parsed === null || !LIFECYCLE_SETUP_KINDS.has(parsed.kind)) {
+        return null;
+    }
+    if (parsed.kind === "resume-unavailable" && parsed.gen !== "") {
+        return null;
+    }
+    return {
+        kind: parsed.kind as LifecycleSetupError["kind"],
+        message: parsed.message,
+        gen: parsed.gen,
+    };
+}
+
+// Lifecycle bound refusal on the existing ten-key capture envelope:
+// setup body plus source/nativeInvalid/clock and null associations.
+// `resume-unavailable` never rides the bound envelope.
+export function parseLifecycleBoundError(text: string): LifecycleBoundError | null {
+    const r = parseLifecycleObject(text, WORLD_MAX_REPLY_BYTES);
+    if (r === null || !lifecycleKeysExactly(r, [...BOUND_ERROR_KEYS])) {
+        return null;
+    }
+    if (r["v"] !== WORLD_CONNECTION_VERSION || r["outcome"] !== "rejected") {
+        return null;
+    }
+    if (typeof r["kind"] !== "string" || !LIFECYCLE_BOUND_KINDS.has(r["kind"] as string)) {
+        return null;
+    }
+    if (typeof r["message"] !== "string" || utf8ByteLength(r["message"] as string) > 4096) {
+        return null;
+    }
+    if (!isGenerationId(r["gen"])) {
+        return null;
+    }
+    if (
+        typeof r["source"] !== "string" ||
+        (r["source"] !== "" && !isCorrelationId(r["source"]))
+    ) {
+        return null;
+    }
+    if (
+        typeof r["nativeInvalid"] !== "string" ||
+        !isCanonicalU64(r["nativeInvalid"] as string) ||
+        typeof r["clock"] !== "string" ||
+        !isCanonicalU64(r["clock"] as string)
+    ) {
+        return null;
+    }
+    if (r["gestureAssoc"] !== null || r["gestureSettledAssoc"] !== null) {
+        return null;
+    }
+    return {
+        kind: r["kind"] as LifecycleBoundError["kind"],
+        message: r["message"] as string,
+        gen: r["gen"] as string,
+        source: r["source"] as string,
+        nativeInvalid: r["nativeInvalid"] as string,
+        clock: r["clock"] as string,
     };
 }
