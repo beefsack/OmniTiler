@@ -150,3 +150,198 @@ license = "MIT"
 path = "license-mit"
 license = "MIT"
 checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+# Per-crate acceptance for the iced 0.14 settings-app graph, mirroring the
+# scoped exceptions in deny.toml (DB.1 pre-approves strictly permissive
+# Zlib/BSL-1.0 transitive licenses for this stack; see
+# docs/decisions/settings.md#unified-settings-app-and-save-model).
+# The global accepted list above stays narrow on purpose.
+[clipboard-win]
+accepted = ["BSL-1.0"]
+
+[error-code]
+accepted = ["BSL-1.0"]
+
+[foldhash]
+accepted = ["Zlib"]
+
+[slotmap]
+accepted = ["Zlib"]
+
+# These Apache-2.0 files lack the appendix and are misdetected as Pixar,
+# like ryu above.
+[ab_glyph.clarify]
+license = "Apache-2.0"
+
+[[ab_glyph.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+
+[ab_glyph_rasterizer.clarify]
+license = "Apache-2.0"
+
+[[ab_glyph_rasterizer.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+
+[owned_ttf_parser.clarify]
+license = "Apache-2.0"
+
+[[owned_ttf_parser.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
+
+# Pin both required dpi texts: autodetection misses the bundled MIT terms.
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
+
+# LICENSE.txt combines MIT, Apache-2.0 and copyright notices. Preserve
+# the selected MIT text and the copyright notices as verbatim sections.
+[libm.clarify]
+license = "MIT"
+
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+license = "MIT"
+checksum = "4929c31f30df543d6a400c10a5e6091cbe3fc1b6d7f642ea669f5cc433c66082"
+start = "rust-lang/libm as a whole is available for use under the MIT license:"
+end = "SOFTWARE.\n------------------------------------------------------------------------------\n"
+
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+license = "MIT"
+checksum = "cbdcdbb2c9a9da2ebdebfc9d0ef3349bac1cc4ddd78b7256a8150e515e52b5b8"
+start = "This Rust library contains the following copyrights:"
+end = "Copyright notices are retained in src/* files where relevant."
+
+[windows-targets.clarify]
+license = "MIT"
+
+[[windows-targets.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows_x86_64_msvc.clarify]
+license = "MIT"
+
+[[windows_x86_64_msvc.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+# The iced 0.14 graph (10 crates) and clipboard-win 5.5.0 ship no license
+# file in their published packages. Their authoritative upstream texts are
+# the repo-root LICENSE files at the revisions pinned in each package's
+# .cargo_vcs_info.json, vendored verbatim under third-party-licenses/
+# (exact versions, revisions, URLs and hashes:
+# third-party-licenses/PROVENANCE.md). The vendored-licenses placeholder
+# in the paths below is expanded by scripts/third-party-notices.sh to the
+# absolute vendored directory in a scratch copy of this config, so
+# generation stays offline and writes nothing to the cargo cache. The
+# script also verifies, before generation, that each vendored text's
+# SHA-256 matches the checksum below and that the shipping closure locks
+# each crate at its approved version (see PROVENANCE.md); cargo-about
+# clarify entries have no version field, so without that gate a vendored
+# text would apply silently to a newer, unverified release. clipboard-win
+# keeps its per-crate BSL-1.0 acceptance above; the iced crates declare
+# MIT upstream.
+[clipboard-win.clarify]
+license = "BSL-1.0"
+
+[[clipboard-win.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/clipboard-win-LICENSE"
+license = "BSL-1.0"
+checksum = "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+
+[iced_core.clarify]
+license = "MIT"
+
+[[iced_core.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_debug.clarify]
+license = "MIT"
+
+[[iced_debug.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_futures.clarify]
+license = "MIT"
+
+[[iced_futures.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_graphics.clarify]
+license = "MIT"
+
+[[iced_graphics.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_program.clarify]
+license = "MIT"
+
+[[iced_program.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_renderer.clarify]
+license = "MIT"
+
+[[iced_renderer.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_runtime.clarify]
+license = "MIT"
+
+[[iced_runtime.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_tiny_skia.clarify]
+license = "MIT"
+
+[[iced_tiny_skia.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_widget.clarify]
+license = "MIT"
+
+[[iced_widget.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+
+[iced_winit.clarify]
+license = "MIT"
+
+[[iced_winit.clarify.files]]
+path = "__OMNITILER_THIRD_PARTY_LICENSES__/iced-LICENSE"
+license = "MIT"
+checksum = "fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"

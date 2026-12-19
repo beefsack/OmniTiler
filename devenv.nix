@@ -10,10 +10,12 @@
     cargo-deny
     clang-tools
     dbus
+    fontconfig
     gh
     glib.dev
     jq
     just
+    pkg-config
     python3
     systemd
     unzip

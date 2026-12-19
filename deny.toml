@@ -2,3 +2,22 @@
 # Permissive dependency licenses; see docs/decisions/development.md#licensing.
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"]
+
+# Scoped exceptions for the iced 0.14 settings-app graph (DB.1 pre-approves
+# strictly permissive Zlib/BSL-1.0 transitive licenses for this stack; see
+# docs/decisions/settings.md#unified-settings-app-and-save-model).
+[[licenses.exceptions]]
+allow = ["BSL-1.0"]
+name = "clipboard-win"
+
+[[licenses.exceptions]]
+allow = ["BSL-1.0"]
+name = "error-code"
+
+[[licenses.exceptions]]
+allow = ["Zlib"]
+name = "foldhash"
+
+[[licenses.exceptions]]
+allow = ["Zlib"]
+name = "slotmap"

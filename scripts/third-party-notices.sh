@@ -14,13 +14,31 @@
 # Scope is the shipping roots returned by scripts/workspace-crates.mjs
 # shipping: product workspace crates with [package.metadata.omnitiler]
 # targets, and exactly those targets. There are no hardcoded roots or target
-# triples. Each root is rendered by cargo-about as JSON; the per-root JSON
-# inventories are aggregated by scripts/third-party-notices-render.mjs into a
-# deterministic selected-license union deduplicated by license text and crate
-# id. cargo tree independently computes each root/target normal-dependency
-# closure; the aggregate JSON must match it exactly and every expected crate
-# must have harvested license text and no synthesized-only uses. Supplemental
-# top-level upstream COPYRIGHT*/NOTICE* files are appended last.
+# triples. Each root-target is rendered separately by cargo-about as JSON:
+# cargo-about evaluates cfg/feature unification against the union of --target
+# flags, which leaks target-gated deps (e.g. a Linux-only dep enabled by a
+# shared feature) into other targets' inventories. The per-target JSON
+# inventories are passed losslessly to scripts/third-party-notices-render.mjs,
+# which aggregates them into a deterministic selected-license union
+# deduplicated by license text and crate id. cargo tree independently
+# computes each root/target normal-dependency closure; each per-target JSON
+# must match its closure exactly, every expected crate must have harvested
+# license text and no synthesized uses. Supplemental top-level upstream
+# COPYRIGHT*/NOTICE* files are appended last.
+#
+# Eleven locked crates (the iced 0.14 graph and clipboard-win) ship no license
+# file in their published packages, so their authoritative repo-root upstream
+# texts are vendored verbatim under third-party-licenses/ (see
+# third-party-licenses/PROVENANCE.md). about.toml references them through a
+# placeholder token; prepare_about_config expands it to an absolute path in
+# a scratch copy of the config, so cargo-about reads the vendored files
+# directly, offline, under the config's checksum. The expansion fails closed
+# before generation: each vendored text's SHA-256 must match its pinned
+# checksum, and any vendored crate present in the shipping closure must be
+# at its approved locked version - cargo-about clarify entries have no
+# version field and would otherwise apply a vendored text silently to an
+# unverified newer release. Nothing is written to the cargo cache. (The
+# texts here are upstream files, not this project's own LICENSES/ texts.)
 #
 # Scratch lives under $TMPDIR (plain mktemp); callers that want an isolated
 # location export TMPDIR explicitly.
@@ -45,13 +63,39 @@ trap 'rm -rf -- "$SCRATCH"' EXIT
 export CARGO_TARGET_DIR="$SCRATCH/cargo-target"
 
 ROOTS_FILE="$SCRATCH/roots.tsv"
-ROOTS_WORK="$SCRATCH/roots-work.tsv"
+ROOTS_EXPANDED="$SCRATCH/roots-expanded.tsv"
+TARGETS_WORK="$SCRATCH/targets-work.tsv"
 METADATA="$SCRATCH/metadata.json"
 PACKAGES="$SCRATCH/packages.tsv"
 WORKSPACE_IDS="$SCRATCH/workspace-ids.json"
 EXPECTED_ALL="$SCRATCH/expected-all.txt"
 EXPECTED_IDS="$SCRATCH/expected-ids.json"
 EXPECTED_IDS_TXT="$SCRATCH/expected-ids.txt"
+
+VENDORED_LICENSES_DIR="$REPO_ROOT/third-party-licenses"
+ABOUT_SCRATCH_CONFIG="$SCRATCH/about.toml"
+ICED_LICENSE_PATH="$VENDORED_LICENSES_DIR/iced-LICENSE"
+ICED_LICENSE_SHA256="fc9086ba4eba4b77e4c603906362742bc3715ffa2c7810c6074fe7780d3a0398"
+CLIPBOARD_WIN_LICENSE_PATH="$VENDORED_LICENSES_DIR/clipboard-win-LICENSE"
+CLIPBOARD_WIN_LICENSE_SHA256="c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+VENDORED_LICENSE_PLACEHOLDER="__OMNITILER_THIRD_PARTY_LICENSES__"
+# Approved (crate, locked version) pairs for the vendored texts, mirroring
+# the clarify entries in about.toml. A vendored text is applied only to the
+# exact locked version it was verified against; see
+# third-party-licenses/PROVENANCE.md.
+VENDORED_LICENSE_CRATES=(
+  "clipboard-win 5.5.0"
+  "iced_core 0.14.0"
+  "iced_debug 0.14.0"
+  "iced_futures 0.14.0"
+  "iced_graphics 0.14.0"
+  "iced_program 0.14.0"
+  "iced_renderer 0.14.0"
+  "iced_runtime 0.14.0"
+  "iced_tiny_skia 0.14.1"
+  "iced_widget 0.14.2"
+  "iced_winit 0.14.1"
+)
 
 die() {
   echo "error: $*" >&2
@@ -98,7 +142,8 @@ prepare_roots() {
   node "$HELPER" shipping "$REPO_ROOT" > "$ROOTS_FILE" \
     || die "workspace-crates.mjs shipping failed; refusing"
   [[ -s "$ROOTS_FILE" ]] || die "no shipping roots with metadata targets found; refusing"
-  : > "$ROOTS_WORK"
+  : > "$ROOTS_EXPANDED"
+  : > "$TARGETS_WORK"
   local index=0 manifest targets target
   local -a target_list
   while IFS=$'\t' read -r manifest targets; do
@@ -108,10 +153,11 @@ prepare_roots() {
     [[ "${#target_list[@]}" -gt 0 ]] || die "shipping root has no targets: $manifest"
     for target in "${target_list[@]}"; do
       [[ -n "$target" ]] || die "shipping root has an empty target: $manifest"
+      printf '%s\t%s\n' "$manifest" "$target" >> "$ROOTS_EXPANDED"
+      printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$index" "$manifest" "$target" "$SCRATCH/root-$index-$target.json" "$SCRATCH/expected-$index-$target.txt" \
+        >> "$TARGETS_WORK"
     done
-    printf '%s\t%s\t%s\t%s\t%s\n' \
-      "$index" "$manifest" "$targets" "$SCRATCH/root-$index.json" "$SCRATCH/expected-$index.txt" \
-      >> "$ROOTS_WORK"
     index=$((index + 1))
   done < "$ROOTS_FILE"
 }
@@ -136,66 +182,111 @@ build_expected_ids() {
 
 collect_expected() {
   : > "$EXPECTED_ALL"
-  local index manifest targets json expected target line pkg path name version tree_out
-  local -a target_list
-  while IFS=$'\t' read -r index manifest targets json expected; do
-    : > "$expected"
-    IFS=',' read -r -a target_list <<< "$targets"
-    for target in "${target_list[@]}"; do
-      tree_out="$SCRATCH/tree-$index-$target.txt"
-      cargo tree --manifest-path "$manifest" --edges normal --prefix none --format '{p}' \
-        --no-dedupe --target "$target" --locked --offline > "$tree_out" \
-        || die "cargo tree failed for $manifest $target; refusing"
-      [[ -s "$tree_out" ]] || die "cargo tree produced no output for $manifest $target; refusing"
-      while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        pkg="${line%% (*}"
-        path=""
-        if [[ "$line" == *" ("*")" ]]; then
-          path="${line#* (}"
-          path="${path%)}"
-          [[ "$path" == "*" ]] && path=""
-        fi
-        if [[ -n "$path" && -n "${WORKSPACE_MEMBER_DIRS["$path"]+x}" ]]; then
-          continue
-        fi
-        name="${pkg%% v*}"
-        version="${pkg#"$name v"}"
-        [[ -n "$name" && -n "$version" && "$name" != "$pkg" ]] \
-          || die "could not parse cargo tree line: $line"
-        printf '%s %s\n' "$name" "$version" >> "$expected"
-        printf '%s %s\n' "$name" "$version" >> "$EXPECTED_ALL"
-      done < "$tree_out"
-    done
-    sort -u -o "$expected" "$expected"
-  done < "$ROOTS_WORK"
+  local index manifest target json expected line pkg path name version tree_out
+  while IFS=$'\t' read -r index manifest target json expected; do
+    tree_out="$SCRATCH/tree-$index-$target.txt"
+    cargo tree --manifest-path "$manifest" --edges normal --prefix none --format '{p}' \
+      --no-dedupe --target "$target" --locked --offline > "$tree_out" \
+      || die "cargo tree failed for $manifest $target; refusing"
+    [[ -s "$tree_out" ]] || die "cargo tree produced no output for $manifest $target; refusing"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      pkg="${line%% (*}"
+      path=""
+      if [[ "$line" == *" ("*")" ]]; then
+        path="${line#* (}"
+        path="${path%)}"
+        [[ "$path" == "*" ]] && path=""
+      fi
+      if [[ -n "$path" && -n "${WORKSPACE_MEMBER_DIRS["$path"]+x}" ]]; then
+        continue
+      fi
+      name="${pkg%% v*}"
+      version="${pkg#"$name v"}"
+      [[ -n "$name" && -n "$version" && "$name" != "$pkg" ]] \
+        || die "could not parse cargo tree line: $line"
+      printf '%s %s\n' "$name" "$version"
+    done < "$tree_out" | sort -u > "$expected"
+    cat -- "$expected" >> "$EXPECTED_ALL"
+  done < "$TARGETS_WORK"
   sort -u -o "$EXPECTED_ALL" "$EXPECTED_ALL"
   [[ -s "$EXPECTED_ALL" ]] || die "expected third-party union is empty; refusing"
   build_expected_ids
 }
 
+verify_vendored_license_file() {
+  local file="$1" expected="$2" label="$3" actual
+  [[ -f "$file" && ! -L "$file" ]] \
+    || die "vendored license text missing for $label: $file; refusing"
+  actual="$(node -e 'const c=require("crypto"),f=require("fs");process.stdout.write(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' "$file")" \
+    || die "could not hash vendored license text for $label: $file; refusing"
+  [[ "$actual" == "$expected" ]] \
+    || die "vendored license text checksum mismatch for $label ($file): expected sha256 $expected, got $actual; refusing"
+}
+
+check_vendored_license_versions() {
+  # A vendored text applies only to the exact locked version it was verified
+  # against. cargo-about clarify entries carry no version field, so gate on
+  # the shipping closure computed from the loaded metadata (EXPECTED_ALL):
+  # any vendored crate present there at a different version fails closed.
+  # A crate absent from the closure has nothing applied to it.
+  local entry name approved version
+  for entry in "${VENDORED_LICENSE_CRATES[@]}"; do
+    name="${entry% *}"
+    approved="${entry##* }"
+    while IFS= read -r version; do
+      [[ -n "$version" ]] || continue
+      [[ "$version" == "$approved" ]] \
+        || die "vendored license text for $name is approved only for locked version $approved, but the shipping closure locks $version; refusing to apply it to an unverified release (see $VENDORED_LICENSES_DIR/PROVENANCE.md)"
+    done < <(awk -v n="$name" '$1 == n { print $2 }' "$EXPECTED_ALL")
+  done
+}
+
+prepare_about_config() {
+  # Explicit checksum gate: on a checksum mismatch cargo-about only warns
+  # and falls back to synthesized text, so verify the vendored files here
+  # and fail closed before any generation.
+  verify_vendored_license_file "$ICED_LICENSE_PATH" "$ICED_LICENSE_SHA256" "iced 0.14"
+  verify_vendored_license_file "$CLIPBOARD_WIN_LICENSE_PATH" "$CLIPBOARD_WIN_LICENSE_SHA256" "clipboard-win 5.5.0"
+  check_vendored_license_versions
+  # Expand the vendored-licenses placeholder to the absolute vendored
+  # directory in a scratch copy of the config. The replacement is the
+  # JSON-stringified path content, which is also a valid TOML basic-string
+  # content, so paths with quotes or backslashes stay correctly quoted.
+  node -e '
+    const fs = require("fs");
+    const [input, output, placeholder, replacement] = process.argv.slice(1);
+    const text = fs.readFileSync(input, "utf8");
+    const parts = text.split(placeholder);
+    if (parts.length < 2) {
+      console.error(`error: placeholder ${placeholder} not found in ${input}; refusing`);
+      process.exit(1);
+    }
+    fs.writeFileSync(output, parts.join(JSON.stringify(replacement).slice(1, -1)));
+  ' "$ABOUT_CONFIG" "$ABOUT_SCRATCH_CONFIG" "$VENDORED_LICENSE_PLACEHOLDER" "$VENDORED_LICENSES_DIR" \
+    || die "could not expand vendored license placeholder in scratch cargo-about config; refusing"
+}
+
 render_root_jsons() {
-  local index manifest targets json target
-  local -a target_list target_args
-  while IFS=$'\t' read -r index manifest targets json expected; do
-    IFS=',' read -r -a target_list <<< "$targets"
-    target_args=()
-    for target in "${target_list[@]}"; do
-      target_args+=(--target "$target")
-    done
-    local err="$SCRATCH/about-$index.err"
+  # One cargo-about JSON per root-target, passed losslessly to the renderer,
+  # which owns the (license id, name, text) merge. Merging here by license id
+  # alone would collapse distinct texts sharing an SPDX id and misattribute
+  # their crates, so no inventory is combined in this script.
+  local index manifest target json expected_target err
+  while IFS=$'\t' read -r index manifest target json expected_target; do
+    err="$SCRATCH/about-$index-$target.err"
     if ! cargo about generate \
       --manifest-path "$manifest" \
       --frozen \
-      -c "$ABOUT_CONFIG" \
+      -c "$ABOUT_SCRATCH_CONFIG" \
       --format json \
-      "${target_args[@]}" \
+      --target "$target" \
       > "$json" 2> "$err"; then
       cat -- "$err" >&2
-      die "cargo about generate (json) failed for $manifest; refusing"
+      die "cargo about generate (json) failed for $manifest $target; refusing"
     fi
-    [[ -s "$json" ]] || die "cargo about generate produced no JSON for $manifest; refusing"
-  done < "$ROOTS_WORK"
+    [[ -s "$json" ]] || die "cargo about generate produced no JSON for $manifest $target; refusing"
+  done < "$TARGETS_WORK"
 }
 
 package_dir() {
@@ -205,7 +296,7 @@ package_dir() {
 }
 
 check_completeness() {
-  local json="$1" expected="$2" manifest="$3" index="$4"
+  local json="$1" expected="$2" manifest="$3" index="$4" target="$5"
   local actual="$SCRATCH/actual-$index.txt"
   local nv
   jq -r --slurpfile workspace_ids "$WORKSPACE_IDS" '
@@ -221,9 +312,9 @@ check_completeness() {
     while IFS= read -r nv; do
       [[ -n "$nv" ]] && echo "error: unexpected third-party crate in cargo-about JSON: $nv" >&2
     done < <(comm -13 "$expected" "$actual")
-    die "normal-dependency closure mismatch for $manifest; refusing"
+    die "normal-dependency closure mismatch for $manifest $target; refusing"
   fi
-  echo "closure: $manifest ($(wc -l < "$expected") third-party name@version entries)"
+  echo "closure: $manifest $target ($(wc -l < "$expected") third-party name@version entries)"
 }
 
 check_harvested() {
@@ -266,23 +357,24 @@ check_harvested() {
 }
 
 validate_roots() {
-  local index manifest targets json expected
-  while IFS=$'\t' read -r index manifest targets json expected; do
-    check_completeness "$json" "$expected" "$manifest" "$index"
-    check_harvested "$json" "$expected" "$index"
-  done < "$ROOTS_WORK"
+  local index manifest target json expected_target
+  while IFS=$'\t' read -r index manifest target json expected_target; do
+    check_completeness "$json" "$expected_target" "$manifest" "$index-$target" "$target"
+    check_harvested "$json" "$expected_target" "$index-$target"
+  done < "$TARGETS_WORK"
 }
 
 render_notices() {
   local out="$1"
   local -a json_files=()
-  local index manifest targets json expected
-  while IFS=$'\t' read -r index manifest targets json expected; do
+  local index manifest target json expected_target
+  while IFS=$'\t' read -r index manifest target json expected_target; do
     json_files+=("$json")
-  done < "$ROOTS_WORK"
+  done < "$TARGETS_WORK"
+
   node "$RENDERER" \
     --metadata "$METADATA" \
-    --roots "$ROOTS_FILE" \
+    --roots "$ROOTS_EXPANDED" \
     --expected-ids "$EXPECTED_IDS" \
     --out "$out" \
     "${json_files[@]}" || die "notices renderer failed; refusing"
@@ -346,6 +438,7 @@ case "$cmd" in
     load_metadata
     prepare_roots
     collect_expected
+    prepare_about_config
     render_root_jsons
     validate_roots
     render_notices "$SCRATCH/notices"
@@ -361,6 +454,7 @@ case "$cmd" in
     load_metadata
     prepare_roots
     collect_expected
+    prepare_about_config
     render_root_jsons
     validate_roots
     render_notices "$SCRATCH/notices"

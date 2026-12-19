@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // scripts/third-party-notices-render.mjs: render the committed union notice
-// file from cargo-about JSON, one JSON document per shipping root.
+// file from cargo-about JSON, one JSON document per shipping root-target.
+// The roots file lists one line per root-target (manifest repeated per
+// target), in the same order as the JSON documents.
 //
-// The notice script supplies cargo-about's per-root JSON. This renderer
-// merges the selected-license inventories deterministically (first occurrence
-// wins, used_by entries are deduplicated by crate id) and emits the exact
-// format of the previous about.hbs template. The only presentation label is
-// ROOT_HINTS; it never affects notice scope or classification.
+// The notice script supplies cargo-about's per-root-target JSON losslessly.
+// This renderer merges the selected-license inventories deterministically
+// (first occurrence wins, used_by entries are deduplicated by crate id) and
+// emits the exact format of the previous about.hbs template. The only
+// presentation label is ROOT_HINTS; it never affects notice scope or
+// classification.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -227,7 +230,7 @@ const rootLines = fs
   .split(/\r?\n/)
   .filter((line) => line.length > 0);
 if (rootLines.length !== args.json.length) {
-  fail(`root count ${rootLines.length} does not match JSON count ${args.json.length}`);
+  fail(`root-target count ${rootLines.length} does not match JSON count ${args.json.length}`);
 }
 const roots = rootLines.map((line) => {
   const [manifest, targetsText] = line.split("\t");
@@ -238,6 +241,17 @@ const roots = rootLines.map((line) => {
   if (targets.length === 0) fail(`shipping root has no targets: ${manifest}`);
   return { name: pkg.name, manifest, targets };
 });
+// The same manifest repeats once per target; name each root once in headers.
+const uniqueRoots = [];
+{
+  const seenManifests = new Set();
+  for (const root of roots) {
+    const key = path.resolve(root.manifest);
+    if (seenManifests.has(key)) continue;
+    seenManifests.add(key);
+    uniqueRoots.push(root);
+  }
+}
 const targets = [];
 for (const root of roots) {
   for (const target of root.targets) {
@@ -256,4 +270,4 @@ if (licenses.length === 0) fail("no harvested license entries to render");
 const rendered = new Set(licenses.flatMap((license) => license.used_by.map((use) => use.crate.id)));
 const unrendered = expectedIdList.filter((id) => !rendered.has(id));
 if (unrendered.length > 0) fail(`expected crates without a rendered license: ${unrendered.join(", ")}`);
-fs.writeFileSync(args.out, headerFor(roots, targets) + renderLicenses(licenses));
+fs.writeFileSync(args.out, headerFor(uniqueRoots, targets) + renderLicenses(licenses));

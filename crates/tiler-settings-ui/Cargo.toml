@@ -1,0 +1,22 @@
+[package]
+name = "tiler-settings-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+autobins = false
+
+[[bin]]
+name = "omnitiler-settings"
+path = "src/main.rs"
+
+[package.metadata.omnitiler]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool", "linux-theme-detection", "wayland", "x11"] }
+
+[lints]
+workspace = true
