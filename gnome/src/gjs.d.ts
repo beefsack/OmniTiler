@@ -19,6 +19,8 @@ declare module "gi://Meta" {
         BOTH: number;
     };
 
+    // Meta 51 GIR FrameType enumeration (LAST=7 is a sentinel, not a
+    // window kind, so it is not declared).
     export enum FrameType {
         NORMAL = 0,
         DIALOG = 1,
@@ -29,9 +31,9 @@ declare module "gi://Meta" {
         ATTACHED = 6,
     }
 
-    // Verified against installed Meta 51 introspection. DIALOG=3,
-    // MODAL_DIALOG=4, UTILITY=7 are the load-bearing values; the rest
-    // follow mutter's MetaWindowType order.
+    // Meta 51 GIR WindowType enumeration. There is no ATTACHED
+    // member (attachment is a FrameType); SPLASHSCREEN is the GIR
+    // spelling of the splash member.
     export enum WindowType {
         NORMAL = 0,
         DESKTOP = 1,
@@ -41,8 +43,14 @@ declare module "gi://Meta" {
         TOOLBAR = 5,
         MENU = 6,
         UTILITY = 7,
-        SPLASH = 8,
-        ATTACHED = 9,
+        SPLASHSCREEN = 8,
+        DROPDOWN_MENU = 9,
+        POPUP_MENU = 10,
+        TOOLTIP = 11,
+        NOTIFICATION = 12,
+        COMBO = 13,
+        DND = 14,
+        OVERRIDE_OTHER = 15,
     }
 
     export function is_wayland_compositor(): boolean;
@@ -50,6 +58,7 @@ declare module "gi://Meta" {
     const MetaDefault: {
         is_wayland_compositor: typeof is_wayland_compositor;
         WindowType: typeof WindowType;
+        FrameType: typeof FrameType;
     };
     export default MetaDefault;
 
@@ -130,9 +139,22 @@ declare module "gi://Meta" {
         // GJS boxed return: get_frame_rect() returns a Meta.Rectangle,
         // never fills an out-param argument (verified headless Meta 51).
         get_frame_rect(): Rectangle;
-        get_client_rect?(): Rectangle;
         move_resize_frame(user_op: boolean, x: number, y: number, width: number, height: number): void;
-        get_window_type(): WindowType;
+        // Modern getter: absent on shells that only expose the
+        // legacy frame-type surface, so it stays optional and
+        // callers probe with typeof before use.
+        get_window_type?(): WindowType;
+        get_frame_type?(): FrameType;
+        // GIR: gboolean get_min_size(gint *width, gint *height) -
+        // GJS surfaces the optional out-params after the return
+        // value as [ok, w, h]; compat.ts parses defensively.
+        get_min_size?(): unknown;
+        get_max_size?(): unknown;
+        // GIR: void meta_window_client_rect_to_frame_rect with a
+        // caller-allocated out rect; GJS takes the client rect as
+        // its one argument and returns the frame rect (verified
+        // headless on Meta 51.1). compat.ts packs x=y=0 per axis.
+        client_rect_to_frame_rect?(client: Rectangle): Rectangle;
         is_hidden(): boolean;
         allows_resize(): boolean;
         get_title(): string;
@@ -168,6 +190,24 @@ declare module "gi://Meta" {
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
+}
+
+declare module "gi://Mtk" {
+    export interface Rectangle {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+    }
+
+    export const Rectangle: {
+        new (params?: { x?: number; y?: number; width?: number; height?: number }): Rectangle;
+    };
+
+    const MtkDefault: {
+        Rectangle: typeof Rectangle;
+    };
+    export default MtkDefault;
 }
 
 declare module "gi://Clutter" {

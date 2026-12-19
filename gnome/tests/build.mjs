@@ -12,6 +12,7 @@ const alias = new Map([
     ["gi://Gio", join(here, "gjs/Gio.ts")],
     ["gi://GLib", join(here, "gjs/GLib.ts")],
     ["gi://Meta", join(here, "gjs/Meta.ts")],
+    ["gi://Mtk", join(here, "gjs/Mtk.ts")],
     ["gi://Clutter", join(here, "gjs/Clutter.ts")],
     ["resource:///org/gnome/shell/ui/main.js", join(here, "gjs/main.ts")],
     ["resource:///org/gnome/shell/extensions/extension.js", join(here, "gjs/extension.ts")],

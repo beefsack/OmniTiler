@@ -58,9 +58,10 @@ const MUTTER_SCHEMA = "org.gnome.mutter";
 const DISPLAY_CONFIG_SERVICE = "org.gnome.Mutter.DisplayConfig";
 const DISPLAY_CONFIG_INTERFACE = "org.gnome.Mutter.DisplayConfig";
 const DISPLAY_CONFIG_PATH = "/org/gnome/Mutter/DisplayConfig";
-const MAX_BIND_ATTEMPTS = 3;
-const MAX_CAPTURE_ROUNDS = 32;
-const MAX_RETAINED_PER_LANE = 1024;
+const DISPLAY_CONFIG_TIMEOUT_MS = 2000; // Local compositor query; fall back to held identity rather than wait behind a stuck endpoint.
+const MAX_BIND_ATTEMPTS = 3; // Bound startup/owner races without polling a missing planner.
+const MAX_CAPTURE_ROUNDS = 32; // Bound nonconverging observe/apply feedback from a single event.
+const MAX_RETAINED_PER_LANE = 1024; // Bound unacknowledged native feedback during transport failure.
 
 export const GNOME_UNAVAILABLE_FACTS: ReadonlyArray<string> = [
     "privileged",
@@ -428,10 +429,10 @@ function applyHost(state: RuntimeState): ApplyHost {
                     return null;
                 }
                 const monitor = win.get_monitor();
-                if (!Number.isSafeInteger(monitor) || monitor < 0 || monitor >= state.outputs.length) {
+                if (!Number.isSafeInteger(monitor) || monitor < 0) {
                     return null;
                 }
-                const row = state.outputs[monitor];
+                const row = state.outputs.find((output) => output.monitorIndex === monitor);
                 if (row === undefined) {
                     return null;
                 }
@@ -537,14 +538,18 @@ export function primaryOutputId(
     return outputs.find((row) => row.monitorIndex === primaryIndex)?.out;
 }
 
-function buildReport(state: RuntimeState, snapshot: ObserveSnapshot, closed: readonly string[]): string | null {
+export function buildReport(
+    snapshot: ObserveSnapshot,
+    closed: readonly string[],
+    retained: RetainedAttempts,
+    primaryIndex: unknown,
+): string | null {
     // Screens ride the fresh snapshot rows only: geometry/scale are
     // measured this capture, never carried over from an older config.
     // A null scale fails closed (the screen fact requires a number).
     const screens = [];
     for (const row of snapshot.outputs) {
         if (row.scale === null) {
-            state.log.debug("screen scale unreadable; report held");
             return null;
         }
         screens.push({
@@ -561,13 +566,6 @@ function buildReport(state: RuntimeState, snapshot: ObserveSnapshot, closed: rea
     }
     const windows = snapshot.windows.map(windowFactOf);
     const focused = snapshot.focusedGlobal;
-    let primaryIndex: unknown = null;
-    try {
-        primaryIndex = global.display.get_primary_monitor();
-    } catch (error) {
-        void error;
-        primaryIndex = null;
-    }
     const primary = primaryOutputId(snapshot.outputs, primaryIndex);
     const input: WorldReportV4Input = {
         screens,
@@ -598,11 +596,11 @@ function buildReport(state: RuntimeState, snapshot: ObserveSnapshot, closed: rea
         },
         witness: null,
         creationAttempts: [],
-        frameAttempts: [...state.retained.frames],
-        memberAttempts: [...state.retained.members],
-        viewAttempts: [...state.retained.views],
-        stateAttempts: [...state.retained.states],
-        focusFeedbacks: [...state.retained.focus],
+        frameAttempts: retained.frames,
+        memberAttempts: retained.members,
+        viewAttempts: retained.views,
+        stateAttempts: retained.states,
+        focusFeedbacks: retained.focus,
         intentRecords: [],
         focusChanges: null,
         cursorHit: null,
@@ -666,9 +664,10 @@ function mergeRetained(state: RuntimeState, outcome: ReturnType<typeof applyWorl
     }
 }
 
-async function parkWaitWake(state: RuntimeState, onWake: () => Promise<void>): Promise<void> {
+async function parkWaitWake(state: RuntimeState): Promise<void> {
     const client = state.client;
-    if (client === null || state.waitParked || state.disposed) {
+    if (client === null || !client.bound || state.waitParked || state.disposed
+        || state.settingsAcceptedGeneration !== state.settingsGeneration) {
         return;
     }
     // Only the current wait task may clear or rearm the parked flag:
@@ -683,21 +682,15 @@ async function parkWaitWake(state: RuntimeState, onWake: () => Promise<void>): P
             return;
         }
         state.waitParked = false;
-        if (state.client === null) {
-            return;
-        }
         if (outcome.status === "ok" && outcome.value.outcome === "wake") {
-            await onWake();
+            await runCapture(state);
             if (isCurrent()) {
-                void parkWaitWake(state, onWake);
+                void parkWaitWake(state);
             }
         } else if (outcome.status === "ok" && (outcome.value.outcome === "lease" || outcome.value.outcome === "superseded")) {
-            void parkWaitWake(state, onWake);
+            void parkWaitWake(state);
         }
-        // Transport/rejected waits stand down without an immediate
-        // rebind loop; the next native event re-arms recovery through
-        // noteInvalid/requestBind, and a real planner appearance
-        // rebinds immediately.
+        // Failed waits stand down until a native event or planner appearance.
     } catch (error) {
         void error;
         if (isCurrent()) {
@@ -781,9 +774,7 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
             }
             state.settingsAcceptedGeneration = generation;
             await runCapture(state);
-            void parkWaitWake(state, async (): Promise<void> => {
-                await runCapture(state);
-            });
+            void parkWaitWake(state);
             return;
         }
         clearRetained(state);
@@ -834,6 +825,7 @@ async function runCapture(state: RuntimeState): Promise<void> {
         return;
     }
     const generation = state.settingsGeneration;
+    let memberFollowupSpent = false;
     state.captureInFlight = true;
     try {
         for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration; round += 1) {
@@ -867,46 +859,45 @@ async function runCapture(state: RuntimeState): Promise<void> {
                 }
             };
             const delivered = snapshotRetained(state);
-            const inner = buildReport(state, snapshot, closed);
+            let primaryIndex: unknown = null;
+            try {
+                primaryIndex = global.display.get_primary_monitor();
+            } catch (error) {
+                void error;
+            }
+            const inner = buildReport(snapshot, closed, delivered, primaryIndex);
             if (inner === null) {
                 state.log.warn("report encode refused");
                 break;
             }
-            const outcome = await client.capture(inner, { nativeInvalid: String(state.invalidCounter) });
+            let outcome = await client.capture(inner, { nativeInvalid: String(state.invalidCounter) });
             if (state.disposed || generation !== state.settingsGeneration) {
                 break;
             }
-            if (outcome.status !== "ok") {
-                if (outcome.status === "transport" && outcome.kind === "timeout") {
-                    const resent = await client.resendLastCapture();
-                    if (state.disposed || generation !== state.settingsGeneration) {
-                        break;
-                    }
-                    if (resent.status === "ok" && resent.value.reply.ready) {
-                        retireDelivered(state, delivered);
-                        acceptReport();
-                        if (resent.value.staleReply) {
-                            state.log.debug("resent capture stale; re-observe");
-                            continue;
-                        }
-                        if (applyOutcome(state, resent.value.reply, snapshot)) {
-                            continue;
-                        }
-                    }
+            if (outcome.status === "transport" && outcome.kind === "timeout") {
+                outcome = await client.resendLastCapture();
+                if (state.disposed || generation !== state.settingsGeneration) {
+                    break;
                 }
+            }
+            if (outcome.status !== "ok" || !outcome.value.reply.ready) {
                 break;
             }
             const value = outcome.value;
-            if (!value.reply.ready) {
-                break;
-            }
             retireDelivered(state, delivered);
             acceptReport();
             if (value.staleReply) {
                 state.log.debug("capture stale; re-observe fresh");
                 continue;
             }
-            if (applyOutcome(state, value.reply, snapshot)) {
+            const followup = applyOutcome(state, value.reply, snapshot);
+            if (followup === "apply") {
+                continue;
+            }
+            if (followup === "member-only" && !memberFollowupSpent) {
+                // Deliver the no-call receipt once immediately; if the broker
+                // still holds the transfer, wait for a new event rather than spin.
+                memberFollowupSpent = true;
                 continue;
             }
             if (state.capturePending) {
@@ -928,22 +919,23 @@ async function runCapture(state: RuntimeState): Promise<void> {
     }
 }
 
-// Returns true when any native write (or focus call) was spent, so the
-// capture loop re-observes once to deliver the attempt rows.
-function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): boolean {
+function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): "apply" | "member-only" | null {
     try {
         const observedByWin = new Map(snapshot.windows.map((w) => [w.win, w] as const));
         const outcome = applyWorldReply(applyHost(state), reply, observedByWin, state.scope.length > 0);
         if (outcome.deferredOverview) {
             state.log.debug("apply deferred for overview");
-            return false;
+            return null;
         }
         mergeRetained(state, outcome);
-        return outcome.frames.length > 0 || outcome.members.length > 0 || outcome.states.length > 0 || outcome.views.length > 0 || outcome.focusFeedback !== null;
+        if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0 || outcome.focusFeedback !== null) {
+            return "apply";
+        }
+        return outcome.members.length > 0 ? "member-only" : null;
     } catch (error) {
         void error;
         state.log.warn("apply failed");
-        return false;
+        return null;
     }
 }
 
@@ -954,10 +946,6 @@ function noteInvalid(state: RuntimeState): void {
     const client = state.client;
     const watermark = advanceCounter(state, "invalid");
     client?.noteNativeInvalid(watermark);
-    if (state.captureInFlight) {
-        state.capturePending = true;
-        return;
-    }
     if (client !== null && (!client.bound || state.settingsAcceptedGeneration !== state.settingsGeneration)) {
         // Failed/exhausted bind: this native event re-arms one bounded
         // binder sequence. Single-flight coalesces event storms; no
@@ -966,6 +954,7 @@ function noteInvalid(state: RuntimeState): void {
         return;
     }
     void runCapture(state);
+    void parkWaitWake(state);
 }
 
 function boundedIdentityText(value: unknown): string | null {
@@ -1057,6 +1046,12 @@ function fetchDisplayConfig(state: RuntimeState): void {
     }
     state.displayConfigCancellable = cancellable;
     const isCurrent = (): boolean => !state.disposed && epoch === state.displayConfigEpoch;
+    const finish = (config: DisplayConfigState): void => {
+        state.displayConfigCancellable = null;
+        state.displayConfig = config;
+        state.log.debug(`displayconfig ${config.kind}`);
+        noteInvalid(state);
+    };
     try {
         Gio.DBus.session.call(
             DISPLAY_CONFIG_SERVICE,
@@ -1065,45 +1060,33 @@ function fetchDisplayConfig(state: RuntimeState): void {
             "GetCurrentState",
             null,
             null,
-            Gio.DBusCallFlags.NONE,
-            -1,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            DISPLAY_CONFIG_TIMEOUT_MS,
             cancellable,
             (_connection: unknown, res: unknown): void => {
                 if (!isCurrent()) {
                     return;
                 }
+                let rows: OutputIdentityRow[] | null = null;
                 try {
                     const variant = Gio.DBus.session.call_finish(res);
-                    const unpacked = variant !== null && typeof variant === "object" && "deep_unpack" in variant
-                        ? (variant as { deep_unpack(): unknown }).deep_unpack()
+                    const unpacked = variant !== null && typeof variant === "object"
+                        && "deep_unpack" in variant && typeof variant.deep_unpack === "function"
+                        ? variant.deep_unpack()
                         : variant;
-                    const rows = parseDisplayConfigMonitors(unpacked, monitorIndexForConnector);
-                    state.displayConfig = rows === null ? { kind: "unavailable" } : { kind: "ready", rows };
-                    state.log.debug(`displayconfig ${state.displayConfig.kind}`);
-                    void runCapture(state);
+                    rows = parseDisplayConfigMonitors(unpacked, monitorIndexForConnector);
                 } catch (error) {
                     void error;
-                    if (isCurrent()) {
-                        state.displayConfig = { kind: "unavailable" };
-                    }
                 }
+                finish(rows === null ? { kind: "unavailable" } : { kind: "ready", rows });
             },
         );
     } catch (error) {
         void error;
         if (isCurrent()) {
-            state.displayConfig = { kind: "unavailable" };
+            finish({ kind: "unavailable" });
         }
     }
-}
-
-function checkProcessIdFence(identity: ApplicationIdentity, capabilities: HostCapabilities, log: OmnitilerLogger): boolean {
-    const declares = capabilities.unavailableFacts.indexOf("processId") >= 0;
-    if (!declares || identity.processId !== null) {
-        log.warn("processId declaration inconsistent");
-        return false;
-    }
-    return true;
 }
 
 export default class OmnitilerExtension extends Extension {
@@ -1161,7 +1144,6 @@ export default class OmnitilerExtension extends Extension {
         state.scope = normalized;
         const identity = gnomeIdentity();
         const capabilities = gnomeCapabilities(readMutterBool(state, "workspaces-only-on-primary"), readMutterBool(state, "dynamic-workspaces"));
-        void checkProcessIdFence(identity, capabilities, state.log);
         try {
             const transport = createGioDbusTransport({ gio: Gio, glib: GLib });
             state.client = new GnomeWorldClient({
@@ -1184,6 +1166,8 @@ export default class OmnitilerExtension extends Extension {
                     state.log.info("planner bound");
                 },
                 onSessionLost: (): void => {
+                    state.waitEpoch += 1;
+                    state.waitParked = false;
                     state.log.warn("session lost");
                     clearRetained(state);
                 },

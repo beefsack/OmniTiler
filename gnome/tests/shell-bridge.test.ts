@@ -27,10 +27,10 @@ import {
 } from "../src/observe";
 import { readMaximized, compatUnmaximize, readFrameRect } from "../src/compat";
 import OmnitilerExtension, { gnomeCapabilities, gnomeIdentity, nextEmittedTracking, parseDisplayConfigMonitors, primaryOutputId } from "../src/extension";
-import type { WorldReply } from "../../ts/world-client/src/index";
+import { parseWorldReply, type WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall } from "./gjs/Gio";
-import { __resetMain } from "./gjs/main";
+import { __resetMain, layoutManager } from "./gjs/main";
 
 class FakeWindow implements WindowLike {
     stableSequence: number;
@@ -51,7 +51,6 @@ class FakeWindow implements WindowLike {
     manager: WorkspaceManagerLike | null = null;
     monitor = 0;
     transientForWin: WindowLike | null = null;
-    modern = true;
 
     constructor(seq: number, appId: string | null, rect: { x: number; y: number; width: number; height: number }, workspace: WorkspaceLike | null) {
         this.stableSequence = seq;
@@ -78,21 +77,9 @@ class FakeWindow implements WindowLike {
     get_monitor(): number { return this.monitor; }
     is_fullscreen(): boolean { return this.fullscreen; }
     get_maximize_flags(): number {
-        if (!this.modern) {
-            throw new Error("no modern flags");
-        }
-        return (this.maximizedH ? 1 : 0) | (this.maximizedV ? 2 : 0);
-    }
-    get_maximized(): number {
-        if (this.modern) {
-            throw new Error("no legacy");
-        }
         return (this.maximizedH ? 1 : 0) | (this.maximizedV ? 2 : 0);
     }
     is_maximized(): boolean {
-        if (!this.modern) {
-            throw new Error("no modern");
-        }
         return this.maximizedH || this.maximizedV;
     }
     get maximized_horizontally(): boolean { return this.maximizedH; }
@@ -348,7 +335,7 @@ function observedFact(win: string, rect: { x: number; y: number; w: number; h: n
     return {
         win, out: "o0", rect, nativeWs: "w0",
         minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-        onAllWorkspaces: false, alwaysOnAllWorkspaces: false, above: false, below: null,
+        alwaysOnAllWorkspaces: false, above: false, below: null,
         modal: false, transient: false, transientFor: null, resizable: null,
         hints: { minW: null, minH: null, maxW: null, maxH: null },
         title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -362,11 +349,12 @@ describe("compat maximize branches", () => {
         modern.maximizedH = true;
         assert.equal(readMaximized(modern), true);
         const legacy = new FakeWindow(2, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
-        legacy.modern = false;
         legacy.maximizedV = true;
-        // Real GNOME 48 windows lack the modern accessors entirely; the
-        // probe must see them absent, not throwing.
-        Object.assign(legacy, { get_maximize_flags: undefined, is_maximized: undefined });
+        Object.assign(legacy, {
+            get_maximize_flags: undefined,
+            is_maximized: undefined,
+            get_maximized: () => 2,
+        });
         assert.equal(readMaximized(legacy), true);
     });
 
@@ -454,7 +442,7 @@ describe("apply fences", () => {
         const observed = new Map([["30", {
             win: "30", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            onAllWorkspaces: false, alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -478,7 +466,7 @@ describe("apply fences", () => {
         const observed = new Map([["31", {
             win: "31", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            onAllWorkspaces: false, alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -503,7 +491,7 @@ describe("apply fences", () => {
         const observed = new Map([["32", {
             win: "32", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            onAllWorkspaces: false, alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -526,7 +514,7 @@ describe("apply fences", () => {
         const observed = new Map([["33", {
             win: "33", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            onAllWorkspaces: false, alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -555,7 +543,7 @@ describe("apply fences", () => {
         const observed = new Map([["34", {
             win: "34", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            onAllWorkspaces: false, alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -579,8 +567,8 @@ describe("apply fences", () => {
         const member = outcome.members[0];
         assert.equal(member?.disposition.kind, "refused-before-call");
         if (member?.disposition.kind === "refused-before-call") {
-            assert.deepEqual(member.pre, { kind: "native", out: "o0", ws: "w0" });
-            assert.deepEqual(member.post, member.pre);
+            assert.equal(member.pre, null);
+            assert.deepEqual(member.post, { kind: "native", out: "o0", ws: "w0" });
         }
     });
 
@@ -893,6 +881,121 @@ describe("extension enable/disable sequencing", () => {
         }
         await flushMicrotasks();
     }
+
+    function pendingPlannerBody(method: string): Record<string, unknown> {
+        const call = gjsFake.plannerCalls.find((entry) => entry.method === method && !entry.completed);
+        assert.ok(call, `pending ${method}`);
+        return JSON.parse(call.body) as Record<string, unknown>;
+    }
+
+    async function acceptPlannerBind(): Promise<void> {
+        await flushMicrotasks();
+        const hs = pendingPlannerBody("DiscoverWorld");
+        assert.equal(hs.type, "handshake");
+        assert.equal(__completeNextPlannerCall(JSON.stringify({
+            type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
+        }), "DiscoverWorld"), true);
+        await flushMicrotasks();
+        const settings = pendingPlannerBody("DiscoverWorld");
+        assert.equal(settings.type, "settings");
+        assert.equal(__completeNextPlannerCall(JSON.stringify({
+            type: "settings-reply", v: 4, adapter: settings.adapter, gen: settings.gen, req: settings.req,
+            rev: settings.rev, status: "accepted", diagnostics: [],
+        }), "DiscoverWorld"), true);
+        await flushMicrotasks();
+    }
+
+    async function acceptCapture(extra: Partial<WorldReply> = {}): Promise<void> {
+        const capture = pendingPlannerBody("DescribeWorld");
+        const reply = replyShell([], { workspaces: [], outputs: [], ...extra });
+        const { suspendedOutput, ...presentation } = reply.presentation;
+        const wire = JSON.stringify({
+            ...reply,
+            presentation: suspendedOutput === null ? presentation : reply.presentation,
+            workspaces: reply.workspaces.map(({ trailing, ...row }) => trailing ? { ...row, trailing } : row),
+            transfers: reply.transfers.map((row) => ({ ...row, detachedDestination: null })),
+            v: 4, adapter: capture.adapter, gen: capture.gen, req: capture.source,
+            source: capture.source, nativeInvalid: capture.nativeInvalid,
+        });
+        assert.ok(parseWorldReply(wire), `invalid fake planner reply: ${wire}`);
+        assert.equal(__completeNextPlannerCall(wire, "DescribeWorld"), true);
+        await flushMicrotasks();
+    }
+
+    it("re-parks one wait on a bound native event after a timeout, without idle retries", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const manager = new FakeManager(1);
+        const display = new FakeDisplay(manager, [], null);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            await acceptPlannerBind();
+            await acceptCapture();
+            assert.equal(__completeNextPlannerCall(new Error("Timeout was reached"), "WaitWorldWake"), true);
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "WaitWorldWake").length, 1);
+
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const reparked = pendingPlannerBody("WaitWorldWake");
+            assert.equal(reparked.gen, "gen-1");
+            await acceptCapture();
+
+            const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+            assert.ok(config?.callback);
+            assert.ok(config.timeoutMs > 0);
+            config.callback(null, new Error("Timeout was reached"));
+            await flushMicrotasks();
+            await acceptCapture();
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "WaitWorldWake").length, 2);
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 2);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("delivers a member no-call once immediately and stands down when the transfer reappears", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            await acceptPlannerBind();
+            const base = replyShell([]);
+            const transferReply: Partial<WorldReply> = {
+                workspaces: base.workspaces,
+                outputs: base.outputs,
+                transfers: [{
+                    op: "op-held", kind: "window", win: "71", out: "o0", ws: "ws-b",
+                    follow: false, held: false, cmdSeq: null, parent: null,
+                }],
+            };
+            await acceptCapture(transferReply);
+            const next = pendingPlannerBody("DescribeWorld");
+            const report = next.report as { propertyAttempts: Array<Record<string, unknown>> };
+            assert.deepEqual(report.propertyAttempts.map(({ op, disposition, pre, post }) => ({ op, disposition, pre, post })), [{
+                op: "op-held", disposition: { kind: "refused-before-call" }, pre: null,
+                post: { kind: "native", out: "o0", ws: "w0" },
+            }]);
+            await acceptCapture(transferReply);
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length, 2);
+            pendingPlannerBody("WaitWorldWake");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
 
     it("serializes bind across boot and owner appearance, drains one queued generation, re-arms on next event", async () => {
         gjsFake.reset();

@@ -9,7 +9,7 @@
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import { isOpaqueId } from "../../ts/world-client/src/index";
-import { readFrameRect, readMaximized, readMaximizedFlags, rectOf } from "./compat";
+import { readFrameRect, readMaximized, readMaximizedFlags, readWindowHints, rectOf } from "./compat";
 import type { OmnitilerLogger } from "./log";
 
 // Compile-time scope baked by the dev launcher build (esbuild define
@@ -19,7 +19,6 @@ declare const __OMNITILER_SCOPE_CLASS__: string | undefined;
 const SCOPE_CLASS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export const MAX_SCREENS = 16;
-export const MAX_WORKSPACES_TOTAL = 4096;
 export const MAX_WORKSPACES_PER_OUTPUT = 256;
 export const MAX_WINDOWS = 10000;
 
@@ -126,7 +125,6 @@ export interface ObservedWindowFact {
     readonly fullScreen: boolean;
     readonly maximized: boolean | null;
     readonly maximizeFlags: number;
-    readonly onAllWorkspaces: boolean;
     readonly alwaysOnAllWorkspaces: boolean;
     readonly above: boolean;
     readonly below: boolean | null;
@@ -235,6 +233,11 @@ export function workspaceLivenessOk(
 // connector join must refute ordinals. A proven connector mints the
 // token; without one the stable position token is the fallback and the
 // row still carries null connector (never a substituted ordinal identity).
+// Sanitising is lossy ("DP 1" and "DP-1" collide): when two connectors
+// in one capture mint the same token, BOTH rows are held (see
+// buildOutputRows) rather than letting whichever sorts first keep the
+// token, which would silently transfer a live stable ID across
+// monitors on reorder.
 export function outputIdForConnector(connector: string | null, fallbackIndex: number): string {
     if (connector !== null && connector.length > 0) {
         const sanitized = connector.replace(/[^A-Za-z0-9._-]/g, "-");
@@ -246,13 +249,14 @@ export function outputIdForConnector(connector: string | null, fallbackIndex: nu
     return `o${fallbackIndex}`;
 }
 
-// MetaWindowType numeric values (verified Meta 51): NORMAL=0, DESKTOP=1,
-// DOCK=2, DIALOG=3, MODAL_DIALOG=4, TOOLBAR=5, MENU=6, UTILITY=7,
-// SPLASH=8, ATTACHED=9. Legacy MetaFrameType (only where
-// get_window_type is absent): NORMAL=0, DIALOG=1, MODAL_DIALOG=2,
-// UTILITY=3, MENU=4, BORDER=5, ATTACHED=6. wantsInput derives from the
-// type alone because Meta exposes no can-focus surface: desktop/dock/
-// menu surfaces do not take window input focus.
+// MetaWindowType (Meta 51 GIR; no ATTACHED member - attachment is a
+// FrameType): wire types mirror KWin's projection (toolbar->utility,
+// desktop/dock/menu/tooltip/notification keep their own names so the
+// core classifier sees the real kind). wantsInput is false only for
+// the pre-existing nonfocus surfaces (desktop/dock/menu family);
+// tooltip/notification carry no focusability evidence, so they ride
+// their real kind with wantsInput null and the row holds narrowly.
+// COMBO/DND/OVERRIDE_OTHER and unknown values hold the same way.
 export function windowTypeFor(win: WindowLike): { readonly type: string; readonly wantsInput: boolean | null; readonly modal: boolean } {
     try {
         if (typeof win.get_window_type === "function") {
@@ -260,13 +264,31 @@ export function windowTypeFor(win: WindowLike): { readonly type: string; readonl
                 case Meta.WindowType.NORMAL: return { type: "normal", wantsInput: true, modal: false };
                 case Meta.WindowType.DIALOG: return { type: "dialog", wantsInput: true, modal: false };
                 case Meta.WindowType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true };
-                case Meta.WindowType.TOOLBAR: return { type: "toolbar", wantsInput: true, modal: false };
+                case Meta.WindowType.TOOLBAR:
                 case Meta.WindowType.UTILITY: return { type: "utility", wantsInput: true, modal: false };
-                case Meta.WindowType.SPLASH: return { type: "splash", wantsInput: true, modal: false };
-                case Meta.WindowType.ATTACHED: return { type: "attached", wantsInput: true, modal: false };
-                case Meta.WindowType.DESKTOP:
-                case Meta.WindowType.DOCK:
-                case Meta.WindowType.MENU: return { type: "other", wantsInput: false, modal: false };
+                case Meta.WindowType.SPLASHSCREEN: return { type: "splash", wantsInput: true, modal: false };
+                case Meta.WindowType.DESKTOP: return { type: "desktop", wantsInput: false, modal: false };
+                case Meta.WindowType.DOCK: return { type: "dock", wantsInput: false, modal: false };
+                case Meta.WindowType.MENU:
+                case Meta.WindowType.DROPDOWN_MENU:
+                case Meta.WindowType.POPUP_MENU: return { type: "menu", wantsInput: false, modal: false };
+                case Meta.WindowType.TOOLTIP: return { type: "tooltip", wantsInput: null, modal: false };
+                case Meta.WindowType.NOTIFICATION: return { type: "notification", wantsInput: null, modal: false };
+                default: return { type: "other", wantsInput: null, modal: false };
+            }
+        }
+        // Legacy MetaFrameType, only where get_window_type is absent:
+        // a proved modern classification is never overridden here.
+        // ATTACHED dialogs take input (attachment rides transient/
+        // modal facts); BORDER has no honest input answer and holds.
+        if (typeof win.get_frame_type === "function") {
+            switch (win.get_frame_type()) {
+                case Meta.FrameType.NORMAL: return { type: "normal", wantsInput: true, modal: false };
+                case Meta.FrameType.DIALOG: return { type: "dialog", wantsInput: true, modal: false };
+                case Meta.FrameType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true };
+                case Meta.FrameType.UTILITY: return { type: "utility", wantsInput: true, modal: false };
+                case Meta.FrameType.MENU: return { type: "menu", wantsInput: false, modal: false };
+                case Meta.FrameType.ATTACHED: return { type: "other", wantsInput: true, modal: false };
                 default: return { type: "other", wantsInput: null, modal: false };
             }
         }
@@ -275,14 +297,6 @@ export function windowTypeFor(win: WindowLike): { readonly type: string; readonl
         return { type: "other", wantsInput: null, modal: false };
     }
     return { type: "other", wantsInput: null, modal: false };
-}
-
-export function hintsFor(win: WindowLike): { minW: number | null; minH: number | null; maxW: number | null; maxH: number | null } {
-    void win;
-    // Mutter exposes no script-readable size-hint surface on this path;
-    // unknown hints ride null (the core sanitizer treats null as absent),
-    // never invented zeroes.
-    return { minW: null, minH: null, maxW: null, maxH: null };
 }
 
 export function appIdFor(win: WindowLike): string | null {
@@ -384,7 +398,32 @@ export function buildOutputRows(
         };
         rows.push(row);
     }
-    return { rows, complete };
+    // Hold every token minted more than once (lossy sanitisation):
+    // ambiguous rows leave this capture so neither monitor silently
+    // inherits the other's stable ID; windows join by monitorIndex,
+    // so unrelated rows are unaffected. Reversible next capture.
+    const seen = new Set<string>();
+    const dupes = new Set<string>();
+    for (const row of rows) {
+        if (seen.has(row.out)) {
+            dupes.add(row.out);
+        } else {
+            seen.add(row.out);
+        }
+    }
+    if (dupes.size === 0) {
+        return { rows, complete };
+    }
+    let write = 0;
+    for (let read = 0; read < rows.length; read += 1) {
+        const row = rows[read];
+        if (row !== undefined && !dupes.has(row.out)) {
+            rows[write] = row;
+            write += 1;
+        }
+    }
+    rows.length = write;
+    return { rows, complete: false };
 }
 
 export function captureObservation(host: ShellHost, scope: readonly string[], displayConfig: DisplayConfigState): ObserveSnapshot | null {
@@ -512,8 +551,22 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             void error;
             monitorIndex = null;
         }
-        const outputRow = monitorIndex !== null && monitorIndex >= 0 && monitorIndex < outputs.length ? outputs[monitorIndex] : undefined;
-        const out = outputRow?.out ?? "";
+        // Join by the proved monitorIndex, never by position in the
+        // outputs array: held (colliding) or absent rows must not
+        // shift a later monitor's windows onto an earlier output.
+        const outputRow = monitorIndex !== null
+            ? outputs.find((r) => r.monitorIndex === monitorIndex)
+            : undefined;
+        // An unproved monitor (-1 during hotplug churn, a held
+        // colliding output, or an index with no output row) holds
+        // only this row: "" is not an opaque Id, so emitting it would
+        // refuse the whole report. Genuinely unreadable state is
+        // held, never guessed.
+        if (outputRow === undefined) {
+            complete = false;
+            continue;
+        }
+        const out = outputRow.out;
         let ws: WorkspaceLike | null = null;
         try {
             ws = win.get_workspace();
@@ -527,13 +580,11 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         }
         let minimized = false;
         let fullScreen = false;
-        let onAll = false;
         let alwaysOnAll = false;
         let above = false;
         try {
             minimized = win.minimized === true;
             fullScreen = win.is_fullscreen() === true;
-            onAll = win.is_on_all_workspaces() === true;
             alwaysOnAll = win.is_always_on_all_workspaces() === true;
             above = win.is_above() === true;
         } catch (error) {
@@ -607,7 +658,6 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             fullScreen,
             maximized,
             maximizeFlags,
-            onAllWorkspaces: onAll,
             alwaysOnAllWorkspaces: alwaysOnAll,
             above,
             below,
@@ -615,7 +665,7 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             transient,
             transientFor,
             resizable,
-            hints: hintsFor(win),
+            hints: readWindowHints(win),
             title,
             appId: appIdFor(win),
             windowType: kind.type,

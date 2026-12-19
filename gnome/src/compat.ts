@@ -3,6 +3,7 @@
 // never by version-number switches. Callers pass the already-resolved
 // host objects; this module holds no Shell state of its own.
 
+import Mtk from "gi://Mtk";
 import type { WindowLike } from "gi://Meta";
 
 export type MaximizeFlagsValue = 0 | 1 | 2 | 3;
@@ -131,6 +132,64 @@ export function rectOf(value: unknown): { x: number; y: number; w: number; h: nu
         return null;
     }
     return { x: r.x as number, y: r.y as number, w: r.width as number, h: r.height as number };
+}
+
+// Size hints: Meta's GIR declares
+// `gboolean meta_window_get_min_size(gint *width, gint *height)`
+// (likewise get_max_size) - a gboolean return plus two optional out
+// params, FALSE when unset and 0 written. GJS surfaces out-params
+// after the return value, so the read arrives as [ok, w, h]; a bare
+// boolean claim without numbers proves nothing about the bound, so
+// every malformed shape falls to null (the core sanitizer treats
+// null as absent; never invented zeroes).
+//
+// The values are CLIENT sizes ("set by the client application",
+// window.c:9160-9210) while shared hints are decorated-frame units.
+// Mutter's own constraints.c get_size_limits (764-777) packs each
+// bound into an MtkRectangle at x=y=0 and passes it through
+// meta_window_client_rect_to_frame_rect, ignoring the converted
+// origin; this probe mirrors that exactly (including custom Wayland
+// frame extents the helper applies). G_MAXINT per axis means
+// unbounded and rides null; only positive converted frame bounds
+// ship. Any failed step (absent reader/converter, throw, malformed
+// shape) holds that bound at null - never a guessed delta.
+const G_MAXINT = 2147483647;
+
+function frameHintPair(win: WindowLike, method: "get_min_size" | "get_max_size"): { w: number | null; h: number | null } | null {
+    try {
+        const read = win[method];
+        if (typeof read !== "function" || typeof win.client_rect_to_frame_rect !== "function") {
+            return null;
+        }
+        const value = read.call(win);
+        if (!Array.isArray(value) || value[0] !== true) {
+            return null;
+        }
+        const [, width, height]: unknown[] = value;
+        if (typeof width !== "number" || !Number.isInteger(width) || width < 0 || width > G_MAXINT
+            || typeof height !== "number" || !Number.isInteger(height) || height < 0 || height > G_MAXINT) {
+            return null;
+        }
+        if ((width === 0 || width === G_MAXINT) && (height === 0 || height === G_MAXINT)) {
+            return null;
+        }
+        const frame = win.client_rect_to_frame_rect(new Mtk.Rectangle({ x: 0, y: 0, width, height }));
+        const w = frame?.width;
+        const h = frame?.height;
+        return {
+            w: width > 0 && width < G_MAXINT && typeof w === "number" && Number.isInteger(w) && w > 0 && w < G_MAXINT ? w : null,
+            h: height > 0 && height < G_MAXINT && typeof h === "number" && Number.isInteger(h) && h > 0 && h < G_MAXINT ? h : null,
+        };
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export function readWindowHints(win: WindowLike): { minW: number | null; minH: number | null; maxW: number | null; maxH: number | null } {
+    const min = frameHintPair(win, "get_min_size");
+    const max = frameHintPair(win, "get_max_size");
+    return { minW: min?.w ?? null, minH: min?.h ?? null, maxW: max?.w ?? null, maxH: max?.h ?? null };
 }
 
 // Frame rect reads: in GJS get_frame_rect() returns a boxed

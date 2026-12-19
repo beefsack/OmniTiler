@@ -1,3 +1,4 @@
+import { PLANNER_SERVICE } from "../../src/dbus-client";
 import { gjsFake, type FakeSettings } from "./state";
 
 class FakeCancellable {
@@ -51,20 +52,23 @@ const fakePlannerConnection = {
         _objectPath: string,
         _interfaceName: string,
         method: string,
-        _parameters: unknown,
+        parameters: { deep_unpack(): [string] },
         _replyType: unknown,
         _flags: number,
         _timeoutMsec: number,
         _cancellable: unknown,
         callback: ((connection: unknown, result: unknown) => void) | null,
     ): void {
-        gjsFake.plannerCalls.push({ method, callback, completed: false });
+        gjsFake.plannerCalls.push({ method, body: parameters.deep_unpack()[0], callback, completed: false });
         gjsFake.plannerInFlight += 1;
         if (gjsFake.plannerInFlight > gjsFake.maxPlannerInFlight) {
             gjsFake.maxPlannerInFlight = gjsFake.plannerInFlight;
         }
     },
     call_finish(res: unknown): unknown {
+        if (res instanceof Error) {
+            throw res;
+        }
         return res;
     },
 };
@@ -72,25 +76,29 @@ const fakePlannerConnection = {
 export function __appearPlanner(owner: string): void {
     gjsFake.plannerOwner = owner;
     for (const watch of [...gjsFake.watches]) {
-        watch.appeared(fakePlannerConnection, watch.name, owner);
+        if (watch.name === PLANNER_SERVICE) {
+            watch.appeared(fakePlannerConnection, watch.name, owner);
+        }
     }
 }
 
 export function __vanishPlanner(): void {
     gjsFake.plannerOwner = null;
     for (const watch of [...gjsFake.watches]) {
-        watch.vanished(fakePlannerConnection, watch.name);
+        if (watch.name === PLANNER_SERVICE) {
+            watch.vanished(fakePlannerConnection, watch.name);
+        }
     }
 }
 
-export function __completeNextPlannerCall(text: string): boolean {
-    const rec = gjsFake.plannerCalls.find((c) => !c.completed);
+export function __completeNextPlannerCall(reply: string | Error, method?: string): boolean {
+    const rec = gjsFake.plannerCalls.find((c) => !c.completed && (method === undefined || method === c.method));
     if (rec === undefined) {
         return false;
     }
     rec.completed = true;
     gjsFake.plannerInFlight = Math.max(0, gjsFake.plannerInFlight - 1);
-    rec.callback?.(fakePlannerConnection, new FakeVariant("s", text));
+    rec.callback?.(fakePlannerConnection, reply instanceof Error ? reply : new FakeVariant("(s)", [reply]));
     return true;
 }
 
@@ -102,7 +110,7 @@ function recordWatch(
     gjsFake.watchCounter += 1;
     const id = gjsFake.watchCounter;
     gjsFake.watches.push({ id, name, appeared, vanished });
-    if (gjsFake.plannerOwner !== null) {
+    if (name === PLANNER_SERVICE && gjsFake.plannerOwner !== null) {
         const owner = gjsFake.plannerOwner;
         queueMicrotask((): void => {
             if (gjsFake.watches.some((w) => w.id === id)) {
@@ -122,15 +130,18 @@ const fakeSession = {
         _parameters: unknown,
         _replyType: unknown,
         _flags: number,
-        _timeoutMsec: number,
+        timeoutMs: number,
         cancellable: { cancelled: boolean } | null,
         callback: ((connection: unknown, res: unknown) => void) | null,
     ): void {
         // Recorded, never completed: sequencing tests drive completion
         // explicitly where needed and otherwise assert on the calls.
-        gjsFake.dbusCalls.push({ busName, objectPath, interfaceName, methodName, cancellable, callback });
+        gjsFake.dbusCalls.push({ busName, objectPath, interfaceName, methodName, timeoutMs, cancellable, callback });
     },
     call_finish(res: unknown): unknown {
+        if (res instanceof Error) {
+            throw res;
+        }
         return res;
     },
 };

@@ -10,8 +10,14 @@ const WindowType = {
     TOOLBAR: 5,
     MENU: 6,
     UTILITY: 7,
-    SPLASH: 8,
-    ATTACHED: 9,
+    SPLASHSCREEN: 8,
+    DROPDOWN_MENU: 9,
+    POPUP_MENU: 10,
+    TOOLTIP: 11,
+    NOTIFICATION: 12,
+    COMBO: 13,
+    DND: 14,
+    OVERRIDE_OTHER: 15,
 } as const;
 
 const MetaDefault = {
@@ -21,6 +27,16 @@ const MetaDefault = {
         return gjsFake.waylandPresent ? (): boolean => gjsFake.wayland : undefined;
     },
     WindowType,
+    FrameType: {
+        NORMAL: 0,
+        DIALOG: 1,
+        MODAL_DIALOG: 2,
+        UTILITY: 3,
+        MENU: 4,
+        BORDER: 5,
+        ATTACHED: 6,
+        LAST: 7,
+    },
 };
 
 export default MetaDefault;

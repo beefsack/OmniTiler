@@ -218,6 +218,10 @@ export class GnomeWorldClient {
     private pendingWait: PendingWait | null = null;
     private waitCursor = "0";
     private plannerPresent = false;
+    // Unique planner owner from the latest non-duplicate appeared
+    // edge. A re-announcement of this same owner is inert; a
+    // different owner is a replacement (see watchBusNames).
+    private plannerOwner: string | null = null;
     private unwatchPlanner: (() => void) | null = null;
     private unwatchOwner: (() => void) | null = null;
     private sessionLostNotified = false;
@@ -261,15 +265,32 @@ export class GnomeWorldClient {
     private watchBusNames(): void {
         this.unwatchPlanner = this.transport.watchName(
             PLANNER_SERVICE,
-            (_owner) => {
-                const first = !this.plannerPresent;
-                this.plannerPresent = true;
-                if (first) {
-                    this.onPlannerAppeared?.();
+            (owner) => {
+                // Same-owner re-announcement: inert (no appearance, no
+                // reset), whether bound or not.
+                if (owner === this.plannerOwner) {
+                    return;
                 }
+                const boundToDifferent =
+                    this.gen !== null && this.boundOwner !== null && owner !== this.boundOwner;
+                this.plannerOwner = owner;
+                this.plannerPresent = true;
+                if (boundToDifferent) {
+                    // Appeared-with-new-owner while bound: the bound
+                    // lifetime belonged to the old owner. Retire it
+                    // whether or not a vanish preceded the appearance;
+                    // Gio's vanish+appear pairing is never relied on.
+                    // reset notifies session loss (once per bind).
+                    this.reset("planner-owner-replaced");
+                }
+                // First appearance and owner replacement both (re)bind
+                // under the new owner; a replacement while unbound just
+                // re-arms the binder against the new owner.
+                this.onPlannerAppeared?.();
             },
             () => {
                 this.plannerPresent = false;
+                this.plannerOwner = null;
                 if (this.gen !== null) {
                     this.reset("planner-vanished");
                 }
@@ -779,8 +800,11 @@ export class GnomeWorldClient {
      * events between captures). At most one waiter per generation;
      * `wake` advances the cursor (shell captures to drain), `lease`
      * re-parks with the same cursor, `superseded` stands down to a
-     * fresh nonce. Transport loss resets nothing else; generation
-     * loss resets the cursor.
+     * fresh nonce. Transport loss resets nothing else; a
+     * `generation-mismatch` rejection resets the bound lifetime like
+     * the capture/settings lanes (the broker rotated under the parked
+     * wait), retiring the old authority so recovery re-handshakes
+     * without depending on an owner vanish.
      */
     async waitWake(opts?: { readonly timeoutMs?: number }): Promise<GnomeClientOutcome<WorldWaitReply>> {
         if (this.disposed) {
@@ -829,6 +853,9 @@ export class GnomeWorldClient {
             return localTransport("malformed", "wait reply malformed");
         }
         if (isWorldRejection(parsed)) {
+            if (parsed.kind === "generation-mismatch") {
+                this.reset("wait-generation-mismatch");
+            }
             return rejectionOf(parsed);
         }
         if (!isWorldWaitReply(parsed)) {

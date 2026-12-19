@@ -18,6 +18,7 @@ export interface RecordedWatch {
 
 export interface RecordedPlannerCall {
     method: string;
+    body: string;
     callback: ((connection: unknown, result: unknown) => void) | null;
     completed: boolean;
 }
@@ -27,6 +28,7 @@ export interface RecordedDbusCall {
     objectPath: string;
     interfaceName: string;
     methodName: string;
+    timeoutMs: number;
     cancellable: { cancelled: boolean } | null;
     callback: ((connection: unknown, res: unknown) => void) | null;
 }

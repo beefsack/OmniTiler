@@ -378,7 +378,7 @@ export function applyWorldReply(
     // Member transfers: native workspace writes are M2, so no setter
     // is ever called here. Feedback exists only on an exact live read:
     // already-at-target when the live membership equals the target,
-    // else refused-before-call with pre == post == that exact read.
+    // else refused-before-call with only the exact live post read.
     // Without an exact read the transfer holds silently (no row).
     for (const transfer of reply.transfers) {
         if (transfer.kind !== "window") {
@@ -405,7 +405,7 @@ export function applyWorldReply(
             out: transfer.out,
             ws: transfer.ws,
             disposition: atTarget ? { kind: "already-at-target" } : { kind: "refused-before-call" },
-            pre: ref,
+            pre: atTarget ? ref : null,
             post: ref,
             attemptMs: host.nowMs(),
         });

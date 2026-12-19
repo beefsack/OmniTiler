@@ -325,6 +325,24 @@ function innerReport(): string {
     return json;
 }
 
+// Bound v4 rejection wire shape (broker `bind_response` over the 5-key
+// error): the exact 10-key body `parseWorldReply` admits on the
+// capture/wait lanes.
+function boundRejection(kind: string, message: string): string {
+    return JSON.stringify({
+        v: 4,
+        outcome: "rejected",
+        kind,
+        message,
+        gen: "w-test-1",
+        source: "",
+        nativeInvalid: "0",
+        clock: "0",
+        gestureAssoc: null,
+        gestureSettledAssoc: null,
+    });
+}
+
 function fakeBroker(): { gio: FakeGio; transport: GnomeDbusTransport } {
     const connection = new FakeConnection();
     const gio = new FakeGio(connection);
@@ -585,6 +603,22 @@ describe("gio transport classification", () => {
         assert.equal(transport.currentOwner, null);
         transport.dispose();
     });
+
+    it("cancels in-flight calls when the owner is replaced without a vanish", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = transport.call("WaitWorldWake", "{}", { timeoutMs: 25000 });
+        // Direct replacement: appeared with a new owner, no vanish first.
+        gio.appear(PLANNER_SERVICE, ":1.99");
+        await assert.rejects(
+            pending,
+            (error: unknown) => error instanceof Error && "kind" in error && (error as { kind: unknown }).kind === "cancelled",
+        );
+        assert.equal(connection.lastCancellable?.is_cancelled(), true);
+        assert.equal(transport.currentOwner, ":1.99");
+        transport.dispose();
+    });
 });
 
 describe("thin client over fake gio", () => {
@@ -812,6 +846,130 @@ describe("thin client over fake gio", () => {
         gio.vanish("org.gnome.Shell");
         assert.equal(client.bound, false);
         assert.equal(lost, 2, "a fresh bind earns a fresh loss notification");
+        client.dispose();
+    });
+
+    it("resets on a wait generation-mismatch, retiring the old authority", async () => {
+        const { gio, transport } = fakeBroker();
+        let lost = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onSessionLost: () => {
+                lost += 1;
+            },
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            if (method === "WaitWorldWake") {
+                // The broker rotated under the parked wait: stranded
+                // waiters complete immediately with this rejection.
+                return boundRejection("generation-mismatch", "generation mismatch");
+            }
+            return original(method, payload);
+        };
+        const wait = await client.waitWake();
+        assert.equal(wait.status, "rejected", JSON.stringify(wait));
+        if (wait.status === "rejected") {
+            assert.equal(wait.kind, "generation-mismatch");
+        }
+        assert.equal(client.bound, false, "the old generation authority retires");
+        assert.equal(client.generation, null);
+        assert.equal(lost, 1, "the reset notifies session loss once");
+        const callsBefore = gio.calls.length;
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "transport");
+        if (cap.status === "transport") {
+            assert.equal(cap.kind, "not-bound");
+        }
+        assert.equal(gio.calls.length, callsBefore, "nothing is sent under the dead generation");
+        // Recovery needs no vanish: a fresh handshake binds anew.
+        connection.handler = original;
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal(client.bound, true);
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        assert.equal((await client.capture(innerReport())).status, "ok");
+        client.dispose();
+    });
+
+    it("keeps the bound generation on a non-generation-mismatch wait rejection", async () => {
+        const { gio, transport } = fakeBroker();
+        let lost = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onSessionLost: () => {
+                lost += 1;
+            },
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            if (method === "WaitWorldWake") {
+                return boundRejection("unknown-adapter", "unknown adapter");
+            }
+            return original(method, payload);
+        };
+        const wait = await client.waitWake();
+        assert.equal(wait.status, "rejected", JSON.stringify(wait));
+        if (wait.status === "rejected") {
+            assert.equal(wait.kind, "unknown-adapter");
+        }
+        assert.equal(client.bound, true, "only generation-mismatch retires the authority");
+        assert.equal(lost, 0);
+        connection.handler = original;
+        assert.equal((await client.waitWake()).status, "ok", "the wait lane still parks afterwards");
+        client.dispose();
+    });
+
+    it("treats appeared-with-new-owner while bound as session loss, without a vanish", async () => {
+        const { gio, transport } = fakeBroker();
+        let lost = 0;
+        let appeared = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onSessionLost: () => {
+                lost += 1;
+            },
+            onPlannerAppeared: () => {
+                appeared += 1;
+            },
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal(client.bound, true);
+        // Construction replayed the already-present owner once; count
+        // transitions from here.
+        const appearedAtBind = appeared;
+        // The bound owner re-announcing itself is inert.
+        gio.appear(PLANNER_SERVICE, ":1.42");
+        assert.equal(client.bound, true);
+        assert.equal(lost, 0);
+        assert.equal(appeared, appearedAtBind, "a same-owner duplicate is not an appearance");
+        // Direct replacement: a new owner appears with no vanish first.
+        gio.appear(PLANNER_SERVICE, ":1.99");
+        assert.equal(client.bound, false, "the replacement retires the old authority immediately");
+        assert.equal(lost, 1, "session loss notifies exactly once");
+        assert.equal(appeared, appearedAtBind + 1, "the replacement fires planner-appeared for rebind");
+        // Recovery binds to the replacement owner with no vanish owed.
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal(client.bound, true);
+        assert.equal(transport.currentOwner, ":1.99");
+        gio.appear(PLANNER_SERVICE, ":1.99");
+        assert.equal(client.bound, true, "the new bound owner is equally inert to duplicates");
+        assert.equal(lost, 1);
         client.dispose();
     });
 
