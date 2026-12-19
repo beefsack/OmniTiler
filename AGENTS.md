@@ -49,6 +49,14 @@
   [fixture reference](crates/tiler-live-fixture/README.md) and the
   [macOS fixture-first rules](docs/live-macos-testing.md#fixture-first-live-tests).
 
+## Live GNOME Testing
+
+- Before any live GNOME testing, read and follow
+  [docs/live-gnome-testing.md](docs/live-gnome-testing.md).
+  It does not grant mutation authorization. Agent live legs use live fixture
+  windows scoped fixture-only (`--scope-class OmniTilerTestWindow`); see the
+  [fixture reference](crates/tiler-live-fixture/README.md).
+
 ## Local-System Information
 
 - Never commit local paths or information about local machines (paths, host names, hardware/resource details); describe test conditions generically.

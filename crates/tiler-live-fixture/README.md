@@ -9,8 +9,9 @@ This crate is not product code and is never part of the shipping roots.
 Windows agent live tests use this fixture. The macOS probe target remains
 for the live legs explicitly bound to it. See the fixture-first rules in the
 [KDE](../../docs/live-kwin-testing.md#fixture-first-live-tests),
-[Windows](../../docs/live-windows-testing.md#fixture-first-live-tests) and
-[macOS](../../docs/live-macos-testing.md#fixture-first-live-tests) guides.
+[Windows](../../docs/live-windows-testing.md#fixture-first-live-tests),
+[macOS](../../docs/live-macos-testing.md#fixture-first-live-tests) and
+[GNOME](../../docs/live-gnome-testing.md#fixture-first-live-tests) guides.
 
 ## Smoke (two terminals, from the repo root after an env restart)
 

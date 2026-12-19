@@ -68,6 +68,7 @@ macOS CLI/Rust toolchains are declared in `mise.toml`.
   - [Live KWin/Plasma testing](docs/live-kwin-testing.md)
   - [Live Windows testing](docs/live-windows-testing.md)
   - [Live macOS testing](docs/live-macos-testing.md)
+  - [Live GNOME testing](docs/live-gnome-testing.md)
   - [Live fixture reference](crates/tiler-live-fixture/README.md)
 
 ## Documentation Map
