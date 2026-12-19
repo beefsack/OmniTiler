@@ -109,9 +109,9 @@ pub fn resolve_auto(xdg_current_desktop: Option<&str>) -> HostSelection {
 }
 
 /// Parse `planner-service` arguments. The accepted forms are any order of one
-/// optional `--host auto|kde|gnome` and one optional `--debug`, including
-/// neither. Repeated flags, missing values, and any other argument refuse;
-/// there is no silent fallback.
+/// optional `--host auto|kde|gnome` (or `--host=auto|kde|gnome`) and one
+/// optional `--debug`, including neither. Repeated flags, missing values,
+/// and any other argument refuse; there is no silent fallback.
 pub fn parse_service_args(
     args: &[String],
     xdg_current_desktop: Option<&str>,
@@ -132,11 +132,16 @@ pub fn parse_service_args(
                 };
                 host_value = Some(value.as_str());
             }
-            _ => {
-                return Err(
-                    "planner-service accepts only --host <auto|kde|gnome> and --debug".to_owned(),
-                );
-            }
+            _ => match argument.strip_prefix("--host=") {
+                Some(value) if host_value.is_none() => host_value = Some(value),
+                Some(_) => return Err("--host may appear only once".to_owned()),
+                None => {
+                    return Err(
+                        "planner-service accepts only --host <auto|kde|gnome> (or --host=<value>) and --debug"
+                            .to_owned(),
+                    );
+                }
+            },
         }
     }
     let host = match host_value {
@@ -259,11 +264,37 @@ mod tests {
     }
 
     #[test]
+    fn joined_host_values_resolve_like_separate_values() {
+        for (value, host, reason) in [
+            ("kde", Host::Kde, HostReason::Explicit),
+            ("gnome", Host::Gnome, HostReason::Explicit),
+            ("auto", Host::Gnome, HostReason::Auto),
+        ] {
+            let selection =
+                parse_service_args(&[format!("--host={value}"), "--debug".into()], Some("GNOME"))
+                    .expect("joined host flag is valid");
+            assert_eq!(selection.host, HostSelection::new(host, reason));
+            assert!(selection.debug);
+        }
+    }
+
+    #[test]
     fn invalid_host_values_and_forms_refuse() {
         assert!(parse_service_args(&args(&["--host", "bogus"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["--host", "KDE"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["--host"]), Some("KDE")).is_err());
-        assert!(parse_service_args(&args(&["--host=auto"]), Some("KDE")).is_err());
+        assert!(parse_service_args(&args(&["--host="]), Some("KDE")).is_err());
+        assert!(parse_service_args(&args(&["--host=bogus"]), Some("KDE")).is_err());
+        for values in [
+            &["--host=kde", "--host=gnome"][..],
+            &["--host=kde", "--host", "gnome"][..],
+            &["--host", "kde", "--host=gnome"][..],
+        ] {
+            assert_eq!(
+                parse_service_args(&args(values), Some("KDE")).unwrap_err(),
+                "--host may appear only once"
+            );
+        }
         assert!(parse_service_args(&args(&["--host", "auto", "extra"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["extra"]), Some("KDE")).is_err());
         assert!(parse_service_args(&args(&["--debug", "--debug"]), Some("KDE")).is_err());
