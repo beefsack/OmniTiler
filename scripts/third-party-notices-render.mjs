@@ -91,19 +91,12 @@ function headerFor(roots, targets) {
   const names = roots.map((root) => root.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const noun = names.length === 1 ? "root" : "roots";
   const rootList = names.map((name) => `\`${name}\``).join(", ");
-  let cratesLine = `- Crates: normal dependencies of the shipping Rust ${noun} ${rootList}\n`;
-  if (names.length === 1) {
-    const hint = ROOT_HINTS.get(names[0]);
-    cratesLine += hint
-      ? `  (${hint}), resolved from the locked Cargo.lock with default features.\n`
-      : "  resolved from the locked Cargo.lock with default features.\n";
-  } else {
-    const hints = names
-      .map((name) => [name, ROOT_HINTS.get(name)])
-      .filter(([, hint]) => hint)
-      .map(([name, hint]) => `${name}: ${hint}`);
-    cratesLine += `  ${hints.length > 0 ? `(${hints.join("; ")}), ` : ""}resolved from the locked Cargo.lock with default features.\n`;
-  }
+  const hints = names.flatMap((name) => {
+    const hint = ROOT_HINTS.get(name);
+    return hint ? [names.length === 1 ? hint : `${name}: ${hint}`] : [];
+  });
+  const cratesLine = `- Crates: normal dependencies of the shipping Rust ${noun} ${rootList}\n`
+    + `  ${hints.length > 0 ? `(${hints.join("; ")}), ` : ""}resolved per root and target from Cargo.lock using the features selected for each build.\n`;
   // Once a Windows target is in scope, "Windows-only roots ... excluded" is
   // no longer true; use the neutral wording instead.
   const windowsEmitted = targets.some((target) => target.includes("-windows-"));

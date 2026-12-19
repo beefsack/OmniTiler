@@ -7,7 +7,7 @@ Freshness check (also run by CI): just check-third-party-notices
 
 Scope (UNION - every condition below holds for this file):
 - Crates: normal dependencies of the shipping Rust roots `omnitiler`, `tiler-settings-ui`, `tiler-windows`
-  (omnitiler: planner/tray), resolved from the locked Cargo.lock with default features.
+  (omnitiler: planner/tray), resolved per root and target from Cargo.lock using the features selected for each build.
 - Targets: x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu (Linux); x86_64-pc-windows-msvc (Windows).
 - Excluded: first-party workspace crates, dev/build-only dependencies,
   non-shipping roots and test tooling. Conservative extra coverage is
