@@ -251,6 +251,14 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
 - Then Ours Windows: historical synthetic title/Win zero-move preserves all frames without mutation or preview residue on a three-window fixture; current producer is native title-bar only, exact row TBD `D(D-win-drag)`
 - Variant hook: V-DRAG-ZONE.
 
+### Pointer-moved, frame-unmoved drag discriminator
+
+Discriminator for R-DRAG-05, not a 14-profile scenario.
+
+| Minimal action sequence | Existing evidence | Unsupported outcome / decision |
+| --- | --- | --- |
+| With `H[A,B*]`, start a move gesture on B whose host clamps B's frame at its START frame throughout; move the pointer across A's drop zone; release | Preview resolves from the cursor, so A's zone previews. Release makes no plan, because the shared core classifier returns no intent when the release frame equals the START frame, whatever the cursor did ([`classify_gesture`](../../../crates/tiler-core/src/gesture.rs), called from [`world_gesture.rs`](../../../crates/tiler-core/src/world_gesture.rs)). The Windows adapter's exact-frame short-circuit ([`gesture_tick.rs`](../../../crates/tiler-windows/src/tiling_sys/gesture_tick.rs), `gesture-no-change`) logs the same result before core. A fixture trial with a window pinned via `WM_MOVING` showed both previews painting and no commit | Whether release should commit the previewed drop, or the preview should be suppressed, is TBD, along with reference-WM and other-host outcomes. 0.1 leaves this unchanged. Any later change fixes preview/commit parity once in `tiler-core` for all hosts, not as an adapter exception |
+
 <a id="r-drag-06-backfill-release-outside-the-work-area-scrolling"></a>
 ### R-DRAG-06: release outside the work area
 
