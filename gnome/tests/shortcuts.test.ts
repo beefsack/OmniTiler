@@ -18,6 +18,7 @@ import {
     GnomeShortcutBinder,
     gnomeAcceleratorForCanonicalChord,
     parseAllowlistedAccelerator,
+    type GnomeShortcutBinderOptions,
     type GnomeShortcutSettingsLike,
 } from "../src/shortcuts";
 
@@ -78,9 +79,11 @@ class FakeSettings implements GnomeShortcutSettingsLike {
 class FakeWm {
     readonly actions = new Map<string, { flags: number; mode: number; chords: readonly string[]; handler: (...args: readonly unknown[]) => void }>();
     readonly noneFor = new Set<string>();
+    readonly throwsFor = new Set<string>();
     // Removal hook: the fixture marks the removed action's chords
     // as still held by the not-yet-reloaded native table.
     onRemove: ((name: string, chords: readonly string[]) => void) | null = null;
+    onAdd: ((name: string) => void) | null = null;
 
     constructor(private readonly events: string[]) {}
 
@@ -95,7 +98,11 @@ class FakeWm {
         if (this.noneFor.has(name)) {
             return 0;
         }
+        if (this.throwsFor.has(name)) {
+            throw new Error(`addKeybinding refused ${name}`);
+        }
         this.actions.set(name, { flags, mode, chords: settings.get_strv(name), handler });
+        this.onAdd?.(name);
         return 1;
     }
 
@@ -122,6 +129,12 @@ class FakeDisplayProbe {
     readonly grabFlags: number[] = [];
     readonly aliases = new Map<string, string>();
     readonly grabs = new Map<number, string>();
+    readonly ungrabAttempts: number[] = [];
+    // Seam-level ungrab unknowns keyed by native key: configured
+    // attempts throw while the grab stays held, modelling an
+    // adapter/native failure whose outcome cannot be confirmed.
+    private readonly ungrabThrowLeft = new Map<string, number>();
+    private readonly ungrabThrowAlways = new Set<string>();
     private seq = 0;
 
     constructor(private readonly events: string[]) {}
@@ -139,7 +152,34 @@ class FakeDisplayProbe {
         return this.seq;
     }
 
+    throwOnUngrabFor(nativeKey: string, times: number): void {
+        this.ungrabThrowLeft.set(nativeKey, times);
+    }
+
+    throwOnUngrabAlways(nativeKey: string): void {
+        this.ungrabThrowAlways.add(nativeKey);
+    }
+
+    clearUngrabThrows(): void {
+        this.ungrabThrowLeft.clear();
+        this.ungrabThrowAlways.clear();
+    }
+
     ungrabAccelerator(actionId: number): boolean {
+        this.ungrabAttempts.push(actionId);
+        const nativeKey = this.grabs.get(actionId);
+        if (nativeKey === undefined) {
+            // Mutter false: no external grab entry for this id.
+            return false;
+        }
+        if (this.ungrabThrowAlways.has(nativeKey)) {
+            throw new Error(`ungrab unavailable for ${nativeKey}`);
+        }
+        const left = this.ungrabThrowLeft.get(nativeKey) ?? 0;
+        if (left > 0) {
+            this.ungrabThrowLeft.set(nativeKey, left - 1);
+            throw new Error(`ungrab unavailable for ${nativeKey}`);
+        }
         return this.grabs.delete(actionId);
     }
 
@@ -183,6 +223,7 @@ interface BinderFixture {
     binder: GnomeShortcutBinder;
     readonly submitted: Array<{ token: string; command: WorldCommand }>;
     readonly failed: string[];
+    readonly ungrabFailed: Array<{ readonly actionId: number; readonly accelerator: string }>;
     submitOk: boolean;
     submitThrows: boolean;
     resizeSignature: string | null;
@@ -193,6 +234,9 @@ function makeBinder(overrides?: {
     readonly settings?: Readonly<Record<string, readonly string[]>>;
     readonly held?: readonly string[];
     readonly wmNone?: readonly string[];
+    readonly wmThrows?: readonly string[];
+    readonly omitUngrabFailedCallback?: boolean;
+    readonly onRefused?: GnomeShortcutBinderOptions["onRefused"];
 }): BinderFixture {
     const events: string[] = [];
     const settings = new FakeSettings(events);
@@ -202,6 +246,9 @@ function makeBinder(overrides?: {
     const wm = new FakeWm(events);
     for (const token of overrides?.wmNone ?? []) {
         wm.noneFor.add(token);
+    }
+    for (const token of overrides?.wmThrows ?? []) {
+        wm.throwsFor.add(token);
     }
     const display = new FakeDisplayProbe(events);
     for (const chord of overrides?.held ?? []) {
@@ -215,6 +262,7 @@ function makeBinder(overrides?: {
     };
     const submitted: BinderFixture["submitted"] = [];
     const failed: string[] = [];
+    const ungrabFailed: BinderFixture["ungrabFailed"] = [];
     const fixture: BinderFixture = {
         events,
         settings,
@@ -224,6 +272,7 @@ function makeBinder(overrides?: {
         runNativeIdle: () => undefined,
         submitted,
         failed,
+        ungrabFailed,
         submitOk: true,
         submitThrows: false,
         resizeSignature: null,
@@ -234,7 +283,7 @@ function makeBinder(overrides?: {
         display.applyNativeReload();
         scheduler.flush();
     };
-    fixture.binder = new GnomeShortcutBinder({
+    const binderOptions: GnomeShortcutBinderOptions = {
         wm,
         settings,
         display,
@@ -253,11 +302,20 @@ function makeBinder(overrides?: {
         onFailed: (token) => {
             failed.push(token);
         },
+        ...(overrides?.onRefused === undefined ? {} : { onRefused: overrides.onRefused }),
+        ...(overrides?.omitUngrabFailedCallback === true
+            ? {}
+            : {
+                onUngrabFailed: (actionId: number, accelerator: string): void => {
+                    ungrabFailed.push({ actionId, accelerator });
+                },
+            }),
         env: {
             readResizeSignature: () => fixture.resizeSignature,
             toggleWorkspaceTilingTarget: () => fixture.tilingTarget,
         },
-    });
+    };
+    fixture.binder = new GnomeShortcutBinder(binderOptions);
     return fixture;
 }
 
@@ -265,6 +323,19 @@ function statusOf(fixture: BinderFixture, token: string): string {
     const entry = fixture.binder.snapshotReport().entries.find((row) => row.token === token);
     assert.ok(entry !== undefined, `missing status for ${token}`);
     return entry.status;
+}
+
+function probeIdFor(fixture: BinderFixture, accelerator: string): number {
+    for (const [id, chord] of fixture.display.grabs.entries()) {
+        if (chord === accelerator) {
+            return id;
+        }
+    }
+    assert.fail(`no held probe for ${accelerator}`);
+}
+
+function ungrabAttemptsFor(fixture: BinderFixture, actionId: number): number {
+    return fixture.display.ungrabAttempts.filter((id) => id === actionId).length;
 }
 
 describe("GNOME shortcut catalog", () => {
@@ -631,6 +702,183 @@ describe("delayed rebind after native removal", () => {
         fixture.runNativeIdle();
         assert.equal(fixture.events.slice(base).some((event) => event.startsWith("add:")), false);
         assert.equal(fixture.wm.actions.size, 0);
+    });
+});
+
+describe("probe release failure and duplicate recovery", () => {
+    it("binds a later normalized duplicate when the first add returns NONE", () => {
+        const fixture = makeBinder({
+            settings: { "focus-right": ["<Super>h"] },
+            wmNone: ["focus-left"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-none");
+        assert.equal(fixture.wm.actions.has("focus-left"), false);
+        assert.equal(statusOf(fixture, "focus-right"), "bound");
+        assert.equal(fixture.wm.actions.has("focus-right"), true);
+        fixture.binder.dispose();
+    });
+
+    it("binds a later normalized duplicate when the first add throws", () => {
+        const fixture = makeBinder({
+            settings: { "focus-right": ["<Super>h"] },
+            wmThrows: ["focus-left"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-none");
+        assert.equal(fixture.wm.actions.has("focus-left"), false);
+        assert.equal(statusOf(fixture, "focus-right"), "bound");
+        assert.equal(fixture.wm.actions.has("focus-right"), true);
+        fixture.binder.dispose();
+    });
+
+    it("binds a later alias when the aliased winner's add returns NONE", () => {
+        const fixture = makeBinder({ wmNone: ["focus-left"] });
+        fixture.display.aliases.set("<Super>0x0a", "<Super>h");
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-none");
+        assert.equal(statusOf(fixture, "workspace-select-1"), "bound");
+        assert.equal(fixture.wm.actions.has("workspace-select-1"), true);
+        fixture.binder.dispose();
+    });
+
+    it("releases earlier successful probes even if refusal reporting throws", () => {
+        const fixture = makeBinder({
+            settings: { "focus-right": ["<Super>h"] },
+            onRefused: (status) => {
+                if (status.token === "focus-right") {
+                    throw new Error("logging failed");
+                }
+            },
+        });
+        assert.throws(() => fixture.binder.bindAll(), /logging failed/);
+        assert.equal(fixture.wm.actions.has("focus-left"), true);
+        assert.equal(fixture.display.grabs.size, 0);
+        fixture.binder.dispose();
+    });
+
+    it("recovers a throwing ungrab within the bounded immediate cleanup", () => {
+        const fixture = makeBinder();
+        fixture.display.throwOnUngrabFor("<Super>h", 1);
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        assert.equal(fixture.display.grabs.size, 0);
+        assert.deepEqual(fixture.ungrabFailed, []);
+        const repeated = fixture.display.ungrabAttempts.filter(
+            (id, index, attempts) => attempts.indexOf(id) !== index,
+        );
+        assert.equal(repeated.length, 1, "exactly one probe needed a second release attempt");
+        assert.equal(
+            fixture.display.ungrabAttempts.length,
+            fixture.display.probed.length + 1,
+        );
+        fixture.binder.dispose();
+    });
+
+    it("retains a throwing ungrab id, blocks its chord, and recovers on pause and resume", () => {
+        const fixture = makeBinder({
+            settings: { "focus-right": ["<Super>h"] },
+            wmNone: ["focus-left"],
+        });
+        fixture.display.throwOnUngrabFor("<Super>h", 3);
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-none");
+        assert.equal(statusOf(fixture, "focus-right"), "refused-conflict");
+        assert.equal(
+            fixture.display.probed.filter((chord) => chord === "<Super>h").length,
+            1,
+            "the blocked duplicate never probes",
+        );
+        const probeId = probeIdFor(fixture, "<Super>h");
+        assert.equal(fixture.display.grabs.size, 1);
+        assert.deepEqual(fixture.ungrabFailed, [{ actionId: probeId, accelerator: "<Super>h" }]);
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 3);
+
+        fixture.binder.setCapturePaused(true);
+        assert.equal(fixture.display.grabs.size, 0, "pause retries the retained id");
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 4);
+        assert.equal(fixture.ungrabFailed.length, 1, "warned once only");
+
+        fixture.binder.setCapturePaused(false);
+        fixture.runNativeIdle();
+        assert.equal(statusOf(fixture, "focus-right"), "bound", "recovered chord binds on resume");
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 4, "resolved ids are never retried");
+        fixture.binder.dispose();
+    });
+
+    it("warns once when release stays unknown through dispose and a fresh binder recovers it", () => {
+        const fixture = makeBinder();
+        fixture.display.throwOnUngrabAlways("<Super>h");
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        const probeId = probeIdFor(fixture, "<Super>h");
+        assert.deepEqual(fixture.ungrabFailed, [{ actionId: probeId, accelerator: "<Super>h" }]);
+
+        fixture.binder.dispose();
+        assert.equal(fixture.wm.actions.size, 0);
+        assert.equal(fixture.display.grabs.size, 1, "a permanent unknown is not claimed released");
+        assert.equal(fixture.ungrabFailed.length, 1, "dispose retries warn no second time");
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 6);
+
+        fixture.display.clearUngrabThrows();
+        const secondFailed: Array<{ readonly actionId: number; readonly accelerator: string }> = [];
+        const second = new GnomeShortcutBinder({
+            wm: fixture.wm,
+            settings: fixture.settings,
+            display: fixture.display,
+            constants: CONSTANTS,
+            submitCommand: () => true,
+            onUngrabFailed: (actionId, accelerator) => {
+                secondFailed.push({ actionId, accelerator });
+            },
+        });
+        second.setCapturePaused(true);
+        assert.equal(fixture.display.grabs.size, 0, "the next binder retries the retained id");
+        assert.deepEqual(secondFailed, []);
+        second.dispose();
+    });
+
+    it("treats Mutter false (grab already absent) as resolved, with no warning or retry", () => {
+        const fixture = makeBinder();
+        fixture.wm.onAdd = (name) => {
+            if (name !== "focus-left") {
+                return;
+            }
+            const entry = [...fixture.display.grabs.entries()].find(([, chord]) => chord === "<Super>h");
+            if (entry !== undefined) {
+                fixture.display.grabs.delete(entry[0]);
+            }
+        };
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        assert.equal(fixture.display.grabs.size, 0);
+        assert.deepEqual(fixture.ungrabFailed, []);
+        const probeId = fixture.display.ungrabAttempts[0];
+        assert.ok(probeId !== undefined);
+        fixture.binder.dispose();
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 1, "a false resolution is not retried");
+    });
+
+    it("warns once via console when no ungrab-failure callback is supplied", () => {
+        const fixture = makeBinder({ omitUngrabFailedCallback: true });
+        const lines: string[] = [];
+        const originalWarn = console.warn;
+        console.warn = (...args: unknown[]): void => {
+            lines.push(args.map(String).join(" "));
+        };
+        try {
+            fixture.display.throwOnUngrabAlways("<Super>h");
+            fixture.binder.bindAll();
+            assert.equal(lines.length, 1);
+            assert.match(lines[0] ?? "", /accelerator=<Super>h/);
+            fixture.binder.setCapturePaused(true);
+            assert.equal(lines.length, 1, "pause retry does not warn again");
+            fixture.display.clearUngrabThrows();
+            fixture.binder.dispose();
+        } finally {
+            console.warn = originalWarn;
+        }
+        assert.equal(fixture.display.grabs.size, 0);
     });
 });
 

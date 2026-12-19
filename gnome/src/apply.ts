@@ -62,6 +62,11 @@ export interface ApplyHost {
     readonly workspaceWindowCount: (ws: WorkspaceLike) => number | null;
     readonly resolveWindow: (winId: string) => WindowLike | null;
     readonly focusedWinId: () => string | null;
+    // Proved focus-follows-cursor lane: the host setting is
+    // desired AND accepted by core. Absent or throwing reads as
+    // unproved. Only hover-cause requests consult it; every other
+    // cause (explicit commands included) actuates regardless.
+    readonly focusFollowsCursorProved?: () => boolean;
     readonly inScope: (winId: string) => boolean;
     // Broker-clock stamp (canonical u64 from the bound session), never
     // wall time.
@@ -193,6 +198,27 @@ export function applyWorldReply(
             // invent a bracket, spend a truthful no-call instead.
             if (focusRequest.afterShown !== null) {
                 noCallReason = "focus-show-blocked";
+            }
+            // Hover fence: a retained focus-follows-cursor request
+            // is only as live as the host lane that minted it. Core
+            // revalidates its retained request against game,
+            // gesture, and domain fences but not against the FFC
+            // setting or cursor evidence, so when the lane is
+            // disabled or its publication unproved the request is
+            // superseded here - a truthful not-called terminal
+            // that retires the id while sibling actuation in this
+            // reply proceeds untouched.
+            if (noCallReason === null && focusRequest.cause === "focus-follows-cursor") {
+                let proved = false;
+                try {
+                    proved = host.focusFollowsCursorProved?.() === true;
+                } catch (error) {
+                    void error;
+                    proved = false;
+                }
+                if (!proved) {
+                    noCallReason = "focus-superseded";
+                }
             }
             // Gaming fence: automatic focus never targets a live or
             // previously observed fullscreen window, nor an unknown

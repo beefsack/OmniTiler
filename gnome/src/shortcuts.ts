@@ -21,12 +21,29 @@
 // name/settings pair and is not collision-safe, while
 // `meta_display_grab_accelerator` (core/keybindings.c) atomically
 // parses, resolves and checks a chord against existing bindings,
-// returning NONE on conflict. Registration therefore probes every
-// chord with a synchronous grab on `global.display`, retaining the
-// successful probes for the pass so aliases resolving to the same
-// native keycode also conflict. Probes are released in the same
-// JS turn. A conflict refuses the WHOLE action (addKeybinding
-// reads the original native strv, so partial registration requires
+// returning NONE on conflict. Registration therefore walks actions
+// in catalogue order, probing every chord with a synchronous grab
+// on `global.display` and retaining a successful action's probes
+// until the pass ends, so aliases resolving to the same native
+// keycode also conflict even though Mutter's deferred key-table
+// reload has not loaded the just-registered action yet (releasing
+// a registered winner's probes and probing a duplicate in the same
+// pass could falsely succeed). Normalized claims therefore
+// represent only registered actions or candidates pending within
+// the pass: a candidate whose add returns NONE/throws releases its
+// claims and probes at once, so a later duplicate in the same pass
+// can still bind, which is safe because the failed action never
+// entered the deferred reload. Probes are released in the same
+// JS turn. Release outcomes follow pinned Mutter semantics
+// (48.0/51.1): true means released and false for a valid non-NONE
+// id means no external grab exists, so nothing is held. A throw
+// or non-boolean from the seam is unknown instead: the exact id
+// is retained module-scoped (below), fresh claims on its chord
+// are refused, and release is reattempted with bounded tries on
+// the bind/pause/dispose lifecycle, warning once per id; a
+// persistent unknown is never claimed forcibly reversible. A
+// conflict refuses the WHOLE action (addKeybinding reads the
+// original native strv, so partial registration requires
 // rewriting settings). A non-NONE action id alone is never treated
 // as the conflict test; bound requires probe pass AND id != NONE.
 // Residual: a foreign binding changed dynamically AFTER registration
@@ -559,6 +576,13 @@ export interface GnomeDisplayProbeLike {
     // entry's adapter absorbs the pre-48 one-argument shape);
     // returns the action id, NONE (0) on parse failure/conflict.
     grabAccelerator(accelerator: string, flags: number): number;
+    // `Meta.Display.ungrab_accelerator(actionId)`: true when the
+    // grab was released; false for a valid non-NONE id when no
+    // external grab entry exists (pinned Mutter 48.0/51.1), i.e.
+    // nothing is held. The entry adapter must propagate throws,
+    // missing-method and non-boolean results as throws rather
+    // than coercing them to false: those outcomes are unknown
+    // here and the binder retains the exact id for retry.
     ungrabAccelerator(actionId: number): boolean;
 }
 
@@ -591,6 +615,10 @@ export interface GnomeShortcutBinderOptions {
     readonly submitCommand: (command: WorldCommand, token: string) => boolean;
     readonly onFailed?: (token: string) => void;
     readonly onRefused?: (status: GnomeShortcutActionStatus) => void;
+    // Once per probe id whose release outcome stayed unknown
+    // after bounded tries; without it the binder warns via
+    // `console.warn` once per id.
+    readonly onUngrabFailed?: (actionId: number, accelerator: string) => void;
     readonly env?: GnomeShortcutCommandEnv;
     // One-shot scheduling port for rebinds that follow a native
     // keybinding removal. Removing a native Meta prefs entry only
@@ -606,6 +634,27 @@ export interface GnomeShortcutBinderOptions {
     readonly scheduleAfterNativeUpdate?: (callback: () => void) => () => void;
 }
 
+// Bounded immediate cleanup: tries per probe id in one release
+// pass. Lifecycle retries (bind/pause/dispose) run further
+// bounded passes; there is no polling.
+const PROBE_RELEASE_MAX_ATTEMPTS = 3;
+
+// Probe grabs whose release outcome is unknown because the seam
+// threw (or returned a non-boolean): the grab may or may not
+// still be held, unlike Mutter's own false (see the seam note).
+// Module-scoped, keyed by exact action id, because there is one
+// Meta.Display per shell process: ids a disposed binder could
+// not confirm are retried by the next binder instance on the
+// same display after a disable/re-enable cycle, and a false
+// from that display resolves stale ids. Fresh claims on a
+// retained accelerator are refused while its id is unresolved.
+const unknownProbeReleases = new Map<number, string>();
+
+interface ProbeCandidate {
+    readonly token: string;
+    readonly probes: readonly { readonly id: number; readonly accelerator: string }[];
+}
+
 export class GnomeShortcutBinder {
     private readonly wm: GnomeWmKeybindingsLike;
     private readonly settings: GnomeShortcutSettingsLike;
@@ -614,6 +663,7 @@ export class GnomeShortcutBinder {
     private readonly submitCommand: (command: WorldCommand, token: string) => boolean;
     private readonly onFailed: ((token: string) => void) | undefined;
     private readonly onRefused: GnomeShortcutBinderOptions["onRefused"];
+    private readonly onUngrabFailed: GnomeShortcutBinderOptions["onUngrabFailed"];
     private readonly env: GnomeShortcutCommandEnv | undefined;
     private readonly scheduleAfterNativeUpdate: ((callback: () => void) => () => void) | undefined;
     private readonly pendingRebindTokens = new Set<string>();
@@ -642,6 +692,7 @@ export class GnomeShortcutBinder {
         this.submitCommand = options.submitCommand;
         this.onFailed = options.onFailed;
         this.onRefused = options.onRefused;
+        this.onUngrabFailed = options.onUngrabFailed;
         this.env = options.env;
         this.scheduleAfterNativeUpdate = options.scheduleAfterNativeUpdate;
         const byToken = new Map<string, CatalogEntry>();
@@ -802,6 +853,7 @@ export class GnomeShortcutBinder {
             for (const entry of CATALOG) {
                 this.lastStatus.set(entry.token, { token: entry.token, status: "paused" });
             }
+            this.retryUnknownProbes();
         } else {
             // The pause unbind queued a native prefs reload; the
             // rebind waits for the post-reload idle so probes see
@@ -833,10 +885,13 @@ export class GnomeShortcutBinder {
         }
         this.changedIds.length = 0;
         this.unbindAll();
+        // Final bounded retry; ids still unknown stay in the
+        // module registry for the next binder on this display.
+        this.retryUnknownProbes();
     }
 
     private nextResizePress(direction: string, mode: string): number {
-        const key = `${direction} ${mode}`;
+        const key = `${direction}\u0000${mode}`;
         let signature: string | null = null;
         try {
             signature = this.env?.readResizeSignature?.() ?? null;
@@ -965,44 +1020,91 @@ export class GnomeShortcutBinder {
     }
 
     private bindActions(tokens: readonly string[]): GnomeShortcutActionStatus[] {
-        const probes: number[] = [];
-        const checked = tokens.map((token) => this.probeAction(token, probes));
-        const released = this.releaseProbes(probes);
-        return checked.map((result) => {
-            const status = typeof result !== "string"
-                ? result
-                : released ? this.addAction(result) : this.refuseProbedAction(result);
-            if (status.status.startsWith("refused-")) {
-                this.onRefused?.(status);
+        this.retryUnknownProbes();
+        const retainedProbes: Array<{ readonly id: number; readonly accelerator: string }> = [];
+        const statuses: GnomeShortcutActionStatus[] = [];
+        try {
+            for (const token of tokens) {
+                const probed = this.probeAction(token);
+                let status: GnomeShortcutActionStatus;
+                if ("probes" in probed) {
+                    const outcome = this.addAction(probed);
+                    status = outcome.status;
+                    if (outcome.bound) {
+                        // Mutter reloads its key table later. Until then the
+                        // winner's probes detect aliases its action cannot.
+                        retainedProbes.push(...probed.probes);
+                    }
+                } else {
+                    status = probed;
+                }
+                if (status.status.startsWith("refused-")) {
+                    this.onRefused?.(status);
+                }
+                statuses.push(status);
             }
-            return status;
-        });
+        } finally {
+            this.releaseProbes(retainedProbes);
+        }
+        return statuses;
     }
 
-    private releaseProbes(probes: readonly number[], start = 0): boolean {
-        let ok = true;
-        for (let i = start; i < probes.length; ++i) {
-            try {
-                if (!this.display.ungrabAccelerator(probes[i]!)) {
-                    ok = false;
+    // One bounded release pass over exactly these probe ids.
+    // True resolves, and Mutter false resolves too (no external
+    // grab entry for a valid id means nothing is held). A throw
+    // or a non-boolean return is unknown: the exact id stays in
+    // the module registry, blocking fresh claims on its chord,
+    // and is warned about once per id.
+    private releaseProbes(
+        probes: readonly { readonly id: number; readonly accelerator: string }[],
+    ): void {
+        for (const probe of probes) {
+            let resolved = false;
+            for (let attempt = 0; attempt < PROBE_RELEASE_MAX_ATTEMPTS && !resolved; attempt += 1) {
+                let outcome: unknown;
+                try {
+                    outcome = this.display.ungrabAccelerator(probe.id);
+                } catch (error) {
+                    void error;
+                    outcome = undefined;
                 }
-            } catch (error) {
-                void error;
-                ok = false;
+                resolved = outcome === true || outcome === false;
+            }
+            if (resolved) {
+                unknownProbeReleases.delete(probe.id);
+            } else if (!unknownProbeReleases.has(probe.id)) {
+                unknownProbeReleases.set(probe.id, probe.accelerator);
+                this.warnUnknownProbe(probe.id, probe.accelerator);
             }
         }
-        return ok;
     }
 
-    private refuseProbedAction(token: string): GnomeShortcutActionStatus {
-        this.unbindAction(token);
-        return this.record({ token, status: "refused-none" });
+    private retryUnknownProbes(): void {
+        if (unknownProbeReleases.size === 0) {
+            return;
+        }
+        const pending = [...unknownProbeReleases.entries()].map(([id, accelerator]) => ({ id, accelerator }));
+        this.releaseProbes(pending);
     }
 
-    private probeAction(
-        token: string,
-        probes: number[],
-    ): GnomeShortcutActionStatus | string {
+    private warnUnknownProbe(actionId: number, accelerator: string): void {
+        if (this.onUngrabFailed !== undefined) {
+            try {
+                this.onUngrabFailed(actionId, accelerator);
+            } catch (error) {
+                void error;
+            }
+            return;
+        }
+        try {
+            const scope = globalThis as { console?: { warn?: (message: string) => void } };
+            scope.console?.warn?.(`[omnitiler] shortcut probe release unknown actionId=${actionId} accelerator=${accelerator}`);
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private probeAction(token: string): GnomeShortcutActionStatus | ProbeCandidate {
         if (this.disposed) {
             return this.record({ token, status: "refused-none" });
         }
@@ -1042,33 +1144,39 @@ export class GnomeShortcutBinder {
                 distinct.push(accelerator.normalized);
             }
         }
-        const start = probes.length;
+        // No fresh claim on a chord whose probe release is still
+        // unknown: the earlier grab may still be held natively.
+        for (const chord of distinct) {
+            for (const accelerator of unknownProbeReleases.values()) {
+                if (accelerator === chord) {
+                    return this.record({ token, status: "refused-conflict" });
+                }
+            }
+        }
+        const probes: Array<{ readonly id: number; readonly accelerator: string }> = [];
         for (const chord of distinct) {
             let probeId: number;
             try {
                 probeId = this.display.grabAccelerator(chord, this.constants.keyBindingFlagsNone);
             } catch (error) {
                 void error;
-                if (this.releaseProbes(probes, start)) {
-                    probes.length = start;
-                }
+                this.releaseProbes(probes);
                 return this.record({ token, status: "refused-none" });
             }
             if (probeId === this.constants.keyBindingActionNone) {
-                if (this.releaseProbes(probes, start)) {
-                    probes.length = start;
-                }
+                this.releaseProbes(probes);
                 return this.record({ token, status: "refused-conflict" });
             }
-            probes.push(probeId);
+            probes.push({ id: probeId, accelerator: chord });
         }
         for (const chord of distinct) {
             this.claimedBy.set(chord, token);
         }
-        return token;
+        return { token, probes };
     }
 
-    private addAction(token: string): GnomeShortcutActionStatus {
+    private addAction(candidate: ProbeCandidate): { readonly status: GnomeShortcutActionStatus; readonly bound: boolean } {
+        const { token } = candidate;
         let actionId: number;
         try {
             actionId = this.wm.addKeybinding(
@@ -1082,12 +1190,25 @@ export class GnomeShortcutBinder {
             );
         } catch (error) {
             void error;
-            return this.refuseProbedAction(token);
+            return this.failCandidate(candidate);
         }
         if (actionId === this.constants.keyBindingActionNone) {
-            return this.refuseProbedAction(token);
+            return this.failCandidate(candidate);
         }
         this.boundIds.set(token, actionId);
-        return this.record({ token, status: "bound", actionId });
+        return { status: this.record({ token, status: "bound", actionId }), bound: true };
+    }
+
+    // The add never registered, so this candidate's normalized
+    // claims stop representing a pending action: drop them and
+    // release its probes now, letting a later duplicate (or
+    // alias) in catalogue order probe and bind in the same pass.
+    // Safe against the deferred reload because nothing entered
+    // it; if a probe release stays unknown, its chord stays
+    // blocked by the registry check in probeAction.
+    private failCandidate(candidate: ProbeCandidate): { readonly status: GnomeShortcutActionStatus; readonly bound: boolean } {
+        this.unbindAction(candidate.token);
+        this.releaseProbes(candidate.probes);
+        return { status: this.record({ token: candidate.token, status: "refused-none" }), bound: false };
     }
 }

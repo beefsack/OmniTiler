@@ -41,7 +41,12 @@ export function __resetMain(): void {
     handlers.length = 0;
     overview.visible = false;
     layoutManager.monitors = [];
-    sessionMode.isLocked = false;
+    Object.defineProperty(sessionMode, "isLocked", {
+        value: false,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+    });
     sessionMode.isGreeter = false;
     sessionMode.currentMode = "user";
     sessionMode.hasOverview = true;
@@ -62,6 +67,28 @@ export const sessionMode = {
 export function __setSessionLocked(locked: boolean): void {
     sessionMode.isLocked = locked;
     sessionMode.currentMode = locked ? "unlock-dialog" : "user";
+}
+
+// Lock state unreadable to the adapter: "throw" makes the isLocked
+// read raise, "unknown" stores a non-boolean. Both must fail the
+// positive-unlock check closed; null restores a readable false.
+export function __setSessionLockUnreadable(kind: "throw" | "unknown" | null): void {
+    if (kind === "throw") {
+        Object.defineProperty(sessionMode, "isLocked", {
+            configurable: true,
+            enumerable: true,
+            get(): boolean {
+                throw new Error("fake session lock unreadable");
+            },
+        });
+        return;
+    }
+    Object.defineProperty(sessionMode, "isLocked", {
+        value: kind === "unknown" ? undefined : false,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+    });
 }
 
 // windowManager.js shape: addKeybinding returns the action id

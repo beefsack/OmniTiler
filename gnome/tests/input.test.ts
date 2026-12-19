@@ -553,6 +553,44 @@ describe("window drag lifecycle", () => {
         harness.tracker.grabBegin(win, 1);
         assert.equal(harness.tracker.pendingIngress()?.row.id, "2");
     });
+
+    it("reset discards a queued terminal instead of replaying it in the next generation", () => {
+        const harness = makeHarness();
+        const win = beginBound(harness);
+        harness.tracker.grabEnd(win, releaseEvent());
+        assert.equal(harness.tracker.pendingIngress()?.row.phase, "released");
+        harness.tracker.reset();
+        assert.equal(harness.tracker.pendingIngress(), null);
+        assert.equal(harness.tracker.isGrabActive(), false);
+        assert.equal(harness.tracker.pendingOverflow, false);
+    });
+
+    it("reset retains an in-flight native grab as barrier only: no rows, no stale terminal", () => {
+        const harness = makeHarness();
+        const win = beginBound(harness);
+        assert.equal(harness.tracker.pendingIngress()?.row.phase, "started");
+        harness.tracker.reset();
+        // Barrier held, inbox empty: captures ride gesture:true
+        // with no ingress row for the stale grab.
+        assert.equal(harness.tracker.isGrabActive(), true);
+        assert.equal(harness.tracker.pendingIngress(), null);
+        // A fresh grab cannot begin over the native grab still held.
+        assert.equal(harness.tracker.grabBegin(win, 1), false);
+        // Movement evidence produces no updated row.
+        harness.tracker.noteWindowMoved(win);
+        assert.equal(harness.tracker.pendingIngress(), null);
+        // Ending the stale grab produces no released drop intent;
+        // it only clears the barrier.
+        assert.equal(harness.tracker.grabEnd(win, releaseEvent()), false);
+        assert.equal(harness.tracker.isGrabActive(), false);
+        assert.equal(harness.tracker.pendingIngress(), null);
+        // The next genuine grab tracks and terminates normally,
+        // with the monotonic id sequence intact.
+        assert.equal(harness.tracker.grabBegin(win, 1), true);
+        assert.equal(harness.tracker.pendingIngress()?.row.id, "2");
+        harness.tracker.grabEnd(win, releaseEvent());
+        assert.equal(harness.tracker.pendingIngress()?.row.phase, "released");
+    });
 });
 
 describe("pending ownership", () => {

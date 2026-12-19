@@ -64,9 +64,12 @@
 //   before the first ack never overwrites an unacknowledged
 //   terminal. `pendingIngress()` is the queue head; acking the
 //   head wakes the host to pull the next entry (no polling). The
-//   queue is bounded (`MAX_PENDING_INGRESS`); overflow drops the
-//   NEW row (fail closed, queued rows intact) and sets
-//   `pendingOverflow` until the queue drains.
+// queue is bounded (`MAX_PENDING_INGRESS`); overflow drops the
+// NEW row (fail closed, queued rows intact) and sets
+// `pendingOverflow` until the queue drains. A generation reset
+// drops every queued row; a native grab still in flight is
+// retained barrier-only (no rows, terminal included, can be
+// produced for it in the new generation).
 
 import type { WorldGestureIngress } from "../../ts/world-client/src/report";
 
@@ -183,6 +186,10 @@ interface ActiveGrab {
     readonly modal: boolean;
     readonly start: GestureStartTuple | null;
     readonly startCursor: GesturePointTuple | null;
+    // True after a generation reset retained this native grab as
+    // a barrier only: it holds the capture barrier and FFC
+    // suppression, but produces no rows in the new generation.
+    stale: boolean;
 }
 
 function finiteNumber(value: unknown): number | null {
@@ -332,7 +339,8 @@ export class GnomeInputTracker {
             keyboard: decoded.keyboard,
             modal: decoded.modal,
             start,
-            startCursor: token !== null && start !== null ? this.samplePointer() : null
+            startCursor: token !== null && start !== null ? this.samplePointer() : null,
+            stale: false
         };
         this.nextGestureId += 1;
         this.activeGrab = active;
@@ -350,7 +358,7 @@ export class GnomeInputTracker {
     // carries the immutable start snapshot core binds from).
     noteWindowMoved(nativeWindow: unknown): void {
         const active = this.activeGrab;
-        if (this.disposedFlag || active === null || active.token === null || active.start === null) {
+        if (this.disposedFlag || active === null || active.stale || active.token === null || active.start === null) {
             return;
         }
         if (!this.isActiveWindow(nativeWindow, active)) {
@@ -375,7 +383,7 @@ export class GnomeInputTracker {
         }
         const finalPointer = this.samplePointer();
         let produced = false;
-        if (active.token !== null && active.start !== null) {
+        if (!active.stale && active.token !== null && active.start !== null) {
             const classified = this.classifyGrabEnd(active, nativeWindow, currentEvent);
             produced = this.offerRow(this.makeRow(active, active.start, classified.phase, finalPointer, classified.esc), true) !== null;
         }
@@ -502,11 +510,19 @@ export class GnomeInputTracker {
         return true;
     }
 
-    // Clears grab/pending/crossing state for a new host
-    // generation. Ids and seqs stay monotonic (core replays at
-    // or below its watermark refuse; ids are never reused here).
+    // Clears pending/crossing state for a new host generation.
+    // Ids and seqs stay monotonic (core replays at or below its
+    // watermark refuse; ids are never reused here). A native grab
+    // still in flight survives as a stale barrier only: the
+    // capture barrier, FFC filter disarm, and cursor-fact
+    // suppression hold across the rebind, while every queued row
+    // (including a finished grab's terminal drop intent) is
+    // discarded and the stale grab produces no terminal when it
+    // ends - it only clears, re-arming the filter edge.
     reset(): void {
-        this.activeGrab = null;
+        if (this.activeGrab !== null) {
+            this.activeGrab = { ...this.activeGrab, stale: true };
+        }
         this.pendingQueue = [];
         this.activePending = null;
         this.overflowDropped = 0;

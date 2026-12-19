@@ -132,6 +132,14 @@ interface RuntimeState {
     workspaceGates: readonly [primaryOnly: boolean, dynamic: boolean] | null;
     focusFollowsCursor: boolean;
     focusFollowsCursorAccepted: boolean | null;
+    // True when the current bind flight already attempted the
+    // optional focus-follows-cursor publication: the capture it
+    // immediately precedes must not retry the same divergence a
+    // second time (the next native event retries, once).
+    focusFollowsCursorAttemptedAtBind: boolean;
+    // Once-per-episode overflow diagnostic latch (input.ts drops
+    // rows fail-closed when its bounded inbox saturates).
+    gestureOverflowLogged: boolean;
     inputTracker: GnomeInputTracker | null;
     shortcutBinder: GnomeShortcutBinder | null;
     unwatchCapturePause: (() => void) | null;
@@ -189,6 +197,8 @@ function createState(): RuntimeState {
         workspaceGates: null,
         focusFollowsCursor: false,
         focusFollowsCursorAccepted: null,
+        focusFollowsCursorAttemptedAtBind: false,
+        gestureOverflowLogged: false,
         inputTracker: null,
         shortcutBinder: null,
         unwatchCapturePause: null,
@@ -236,6 +246,14 @@ function clearRetained(state: RuntimeState): void {
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];
+    // The gesture inbox belongs to the dead generation too:
+    // unacknowledged rows (including a finished grab's terminal
+    // drop intent) are discarded, never replayed into the next
+    // bind's first capture. A native grab still in flight is
+    // retained by the tracker as a barrier only.
+    state.inputTracker?.reset();
+    state.gestureOverflowLogged = false;
+    state.focusFollowsCursorAttemptedAtBind = false;
 }
 
 function advanceCounter(state: RuntimeState, kind: "invalid" | "frame"): string {
@@ -528,26 +546,35 @@ function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder | null {
         settings,
         display: {
             grabAccelerator: (accelerator: string, flags: number): number => {
-                const display = global.display as { grab_accelerator?: unknown };
+                const display = global.display as { grab_accelerator?: unknown; ungrab_accelerator?: unknown };
                 if (typeof display.grab_accelerator !== "function") {
                     throw new Error("grab_accelerator unavailable");
+                }
+                // Never acquire a grab whose release surface is
+                // absent: the failure is known before the grab,
+                // unlike afterwards, when it could be permanent.
+                if (typeof display.ungrab_accelerator !== "function") {
+                    throw new Error("ungrab_accelerator unavailable; refusing grab");
                 }
                 const grab = display.grab_accelerator as (a: string, f: number) => unknown;
                 const id = grab.call(global.display, accelerator, flags);
                 return typeof id === "number" && Number.isSafeInteger(id) && id >= 0 ? id : 0;
             },
             ungrabAccelerator: (actionId: number): boolean => {
-                try {
-                    const display = global.display as { ungrab_accelerator?: unknown };
-                    if (typeof display.ungrab_accelerator !== "function") {
-                        return false;
-                    }
-                    const ungrab = display.ungrab_accelerator as (a: number) => unknown;
-                    return ungrab.call(global.display, actionId) === true;
-                } catch (error) {
-                    void error;
-                    return false;
+                // False is a proved answer (no external grab for a
+                // valid id); a missing surface, a throw, or a
+                // non-boolean result is unknown and propagates for
+                // the binder to retain and retry - never coerced.
+                const display = global.display as { ungrab_accelerator?: unknown };
+                if (typeof display.ungrab_accelerator !== "function") {
+                    throw new Error("ungrab_accelerator unavailable");
                 }
+                const ungrab = display.ungrab_accelerator as (a: number) => unknown;
+                const result = ungrab.call(global.display, actionId);
+                if (result !== true && result !== false) {
+                    throw new Error("ungrab_accelerator result unreadable");
+                }
+                return result;
             },
         },
         constants: shortcutConstants(),
@@ -558,6 +585,9 @@ function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder | null {
         },
         onRefused: (status): void => {
             state.log.warn(`shortcut refused token=${status.token} status=${status.status}`);
+        },
+        onUngrabFailed: (actionId): void => {
+            state.log.warn(`shortcut ungrab failed actionId=${actionId}`);
         },
         env: {
             toggleWorkspaceTilingTarget: () => {
@@ -696,7 +726,14 @@ function shellHost(state: RuntimeState): ShellHost {
         monitorForConnector: (connector: string): number => monitorIndexForConnector(connector),
         currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => enumeratedWorkspaces(),
         workspaceIdOf: (ws: WorkspaceLike): string => state.workspaceIds.idFor(ws),
-        workspacesOnlyOnPrimary: readMutterBool(state, "workspaces-only-on-primary"),
+        // Projection reuses the proved bound gates: runCapture
+        // validates a fresh tri-state read equals the bound pair
+        // before captureObservation may project, so the selector
+        // is never guessed here. Actuation reads in applyHost
+        // keep their own strict fresh reads and fallbacks.
+        workspacesOnlyOnPrimary: state.workspaceGates !== null
+            ? state.workspaceGates[0]
+            : readMutterBool(state, "workspaces-only-on-primary"),
         log: state.log,
     };
 }
@@ -1003,6 +1040,12 @@ function applyHost(state: RuntimeState): ApplyHost {
                 return null;
             }
         },
+        // Hover actuation license: desired on and accepted by
+        // core. Anything else (off, unproved, refused) fences
+        // retained hover requests in apply while ordinary focus
+        // and tiling actuation proceed.
+        focusFollowsCursorProved: (): boolean =>
+            state.focusFollowsCursor === true && state.focusFollowsCursorAccepted === true,
         inScope: (winId: string): boolean => {
             if (state.scope.length === 0) {
                 return true;
@@ -1346,22 +1389,54 @@ async function parkWaitWake(state: RuntimeState): Promise<void> {
     }
 }
 
-async function publishFocusFollowsCursor(
+// Baseline settings readiness: core latches ready only after a
+// first accepted settings publication for the generation
+// (pre-settings reports answer pre-ready and authorize nothing).
+// The baseline rides alone - an empty values object the core
+// backfills from its catalog defaults - so its acceptance never
+// depends on the optional focus-follows-cursor key. Per-key
+// diagnostics on the baseline (missing defaults) are expected and
+// never fail the bind; transport, rejection, a non-accepted
+// status, or a lost generation do.
+async function publishBaselineSettings(
     state: RuntimeState, client: GnomeWorldClient, generation: number,
 ): Promise<boolean> {
+    const outcome = await client.settings([]);
+    if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
+        return false;
+    }
+    if (outcome.status !== "ok" || outcome.value.status !== "accepted") {
+        state.log.warn("baseline settings refused");
+        return false;
+    }
+    return true;
+}
+
+type FocusFollowsCursorPublishOutcome = "accepted" | "refused" | "lost";
+
+// The optional focus-follows-cursor publication, isolated from
+// baseline readiness: a per-key diagnostic, a whole-message
+// refusal, or a transport failure disarms the tracker (no filter,
+// no cursor facts) and reports "refused" - normal tiling proceeds
+// on the baseline. A lost generation/bound state mid-flight
+// reports "lost" instead, and callers must not capture under it.
+async function publishFocusFollowsCursor(
+    state: RuntimeState, client: GnomeWorldClient, generation: number,
+): Promise<FocusFollowsCursorPublishOutcome> {
     const enabled = state.focusFollowsCursor;
     const outcome = await client.settings([["focusFollowsCursor", enabled]]);
     if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
-        return false;
+        return "lost";
     }
     if (outcome.status !== "ok" || outcome.value.status !== "accepted"
         || outcome.value.diagnostics.some(({ key }) => key === "focusFollowsCursor")) {
         state.log.warn("focus-follows-cursor settings refused");
-        return false;
+        state.inputTracker?.setFocusFollowsCursor(false);
+        return "refused";
     }
     state.focusFollowsCursorAccepted = enabled;
     state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursor);
-    return true;
+    return "accepted";
 }
 
 async function bindClient(state: RuntimeState, client: GnomeWorldClient, generation: number): Promise<boolean> {
@@ -1373,7 +1448,15 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
         state.log.warn(`handshake refused kind=${hs.status === "rejected" ? hs.kind : "transport"}`);
         return false;
     }
-    if (!(await publishFocusFollowsCursor(state, client, generation))) {
+    if (!(await publishBaselineSettings(state, client, generation))) {
+        return false;
+    }
+    // Baseline accepted: readiness is latched for this generation
+    // whatever the optional key does next. A lost generation
+    // mid-publication still fails the bind (never capture under
+    // it); a refusal binds with the tracker disarmed.
+    state.focusFollowsCursorAttemptedAtBind = true;
+    if ((await publishFocusFollowsCursor(state, client, generation)) === "lost") {
         return false;
     }
     state.log.info(`bound gen=${hs.value.gen}`);
@@ -1493,16 +1576,51 @@ async function runCapture(state: RuntimeState): Promise<void> {
     }
     const generation = state.settingsGeneration;
     let memberFollowupSpent = false;
+    // A bind flight that just attempted the optional publication
+    // counts as this run's one attempt: consume its marker here so
+    // the first post-bind capture never retries the same
+    // divergence twice. The next native event's run retries once,
+    // event-driven, with no timer.
+    const ffcAttemptedAtBind = state.focusFollowsCursorAttemptedAtBind;
+    state.focusFollowsCursorAttemptedAtBind = false;
+    let ffcPublishAttempted = ffcAttemptedAtBind;
     state.captureInFlight = true;
     try {
         for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration; round += 1) {
-            if (state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
-                if (!(await publishFocusFollowsCursor(state, client, generation))) {
+            if (!ffcPublishAttempted && state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
+                ffcPublishAttempted = true;
+                const outcome = await publishFocusFollowsCursor(state, client, generation);
+                if (outcome === "lost" || state.disposed || generation !== state.settingsGeneration || !client.bound) {
+                    // Never capture under a lost generation.
                     break;
                 }
-                if (state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
-                    continue;
+                // "refused" proceeds: the tracker is disarmed and
+                // the baseline readiness stands, so ordinary
+                // tiling capture continues without the feature.
+            }
+            // Fresh tri-state gate validation before any projection:
+            // the selector mode captured below must be the proved
+            // bound mode. An unreadable or changed gate withholds
+            // this capture (no guessed report) and rebinds - an
+            // unreadable gate binds nothing until a later readable
+            // event, a changed gate redeclares capabilities first.
+            const freshGates = readWorkspaceGates(state);
+            const boundGates = state.workspaceGates;
+            if (freshGates === null || boundGates === null
+                || freshGates[0] !== boundGates[0] || freshGates[1] !== boundGates[1]) {
+                if (freshGates === null) {
+                    state.log.debug("mutter workspace settings unreadable; capture withheld");
+                } else {
+                    state.log.warn("mutter workspace gates changed; capture withheld pending rebind");
+                    // A proved change invalidates the old settings
+                    // acceptance before the rebind flight, mirroring
+                    // the workspace-settings change handler: no
+                    // capture may ride the stale bound mode while
+                    // the new capabilities are still handshaking.
+                    state.settingsGeneration += 1;
                 }
+                requestBind(state);
+                break;
             }
             // An enumeration error fails closed: the emptied index
             // must never be read as a positive "all closed" claim.
@@ -1549,6 +1667,14 @@ async function runCapture(state: RuntimeState): Promise<void> {
             const pendingGesture: PendingGestureIngress | null = tracker?.pendingIngress() ?? null;
             let gestureExtras: BuildReportExtras | undefined;
             if (tracker !== null) {
+                if (tracker.pendingOverflow) {
+                    if (!state.gestureOverflowLogged) {
+                        state.gestureOverflowLogged = true;
+                        state.log.warn("gesture ingress overflow; newest rows dropped fail-closed");
+                    }
+                } else {
+                    state.gestureOverflowLogged = false;
+                }
                 const facts = tracker.captureCursorFacts();
                 gestureExtras = {
                     ...(pendingGesture !== null ? { gestureIngress: pendingGesture.row } : {}),
@@ -1595,6 +1721,11 @@ async function runCapture(state: RuntimeState): Promise<void> {
             acceptReport();
             if (pendingGesture !== null) {
                 tracker?.acknowledgePending(pendingGesture);
+                // Acking the last queued row drains the overflow
+                // episode: the next saturation may log again.
+                if (tracker !== null && !tracker.pendingOverflow) {
+                    state.gestureOverflowLogged = false;
+                }
             }
             if (inlineBatch.length > 0) {
                 state.commandQueue.splice(0, inlineBatch.length);
@@ -2130,21 +2261,23 @@ export default class OmnitilerExtension extends Extension {
         state.unwatchCapturePause = null;
         state.grabWindow = null;
         state.grabUnmanaging = false;
-        // Non-lock disable asks the broker to restore recorded
-        // shortcut preimages (GN2): fire-and-forget only, because
-        // Shell disable() is synchronous; the transport directs it
-        // at the watcher-pinned owner with NO_AUTO_START and issues
-        // no call at all without one. A locked session keeps its
-        // bindings untouched. Requested before client dispose,
-        // which disposes the transport underneath it.
-        let locked = false;
+        // Positively-unlocked disable asks the broker to restore
+        // recorded shortcut preimages (GN2): fire-and-forget only,
+        // because Shell disable() is synchronous; the transport
+        // directs it at the watcher-pinned owner with NO_AUTO_START
+        // and issues no call at all without one. Locked and
+        // unknown alike keep bindings untouched: only a proved
+        // `isLocked === false` permits the restore, so a throwing
+        // or non-boolean lock read fails closed. Requested before
+        // client dispose, which disposes the transport underneath.
+        let unlocked = false;
         try {
-            locked = Main.sessionMode?.isLocked === true;
+            unlocked = Main.sessionMode?.isLocked === false;
         } catch (error) {
             void error;
-            locked = false;
+            unlocked = false;
         }
-        if (!locked && state.transport !== null) {
+        if (unlocked && state.transport !== null) {
             try {
                 void state.transport.restoreShortcutPreimage().then(
                     (): void => undefined,
