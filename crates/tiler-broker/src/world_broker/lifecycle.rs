@@ -343,7 +343,8 @@ impl WorldBroker {
                         BrokerRoute::Discover,
                         BrokerOutcome::Lifecycle,
                         self.generation_token.clone(),
-                    ),
+                    )
+                    .resume_grant(),
                 ))
             }
         }

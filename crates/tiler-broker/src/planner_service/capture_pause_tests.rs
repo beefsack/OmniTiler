@@ -563,3 +563,610 @@ fn capture_pause_kde_host_begin_is_unsupported_without_gnome_signal() {
     server.close().expect("close serving connection");
     observer.join().expect("serving drainer must exit cleanly");
 }
+/// One ordered message off the joined owner's unfiltered socket
+/// stream: either a `CapturePauseChanged` signal (with header
+/// destination: `None` = broadcast transition, `Some` = unicast
+/// bootstrap) and payload, or a method reply correlated by
+/// reply-serial, each stamped with its receive position so
+/// signal-before-reply order is asserted on the same stream, not
+/// inferred from separate channels completing at unknown times.
+enum JoinedMessage {
+    Signal {
+        position: zbus::message::Sequence,
+        destination: Option<String>,
+        paused: bool,
+    },
+    Reply {
+        position: zbus::message::Sequence,
+        serial: std::num::NonZeroU32,
+        body: String,
+    },
+}
+
+/// The owner's stdin for raw observations: one thread owns the
+/// connection's unfiltered [`zbus::MessageStream`] - the same
+/// plumbing shape as [`CapturePauseListener`], minus its
+/// signal-only filtering - and forwards every correlated reply
+/// and `CapturePauseChanged` signal in stream order. The socket
+/// reader broadcasts every received message to this stream
+/// before completing any pending call, so stream order here is
+/// socket receive order. `DiscoverWorld` is sent as an ordinary
+/// pending call on the async connection (no `NoReplyExpected`
+/// reader race: the reply future carries its `recv_position`,
+/// and the stream forwards the same message by reply-serial).
+struct JoinedCapturePauseListener {
+    signals: Receiver<JoinedMessage>,
+    async_connection: zbus::Connection,
+}
+
+impl JoinedCapturePauseListener {
+    fn start(connection: &Connection) -> Self {
+        let async_connection = connection.inner().clone();
+        // Unfiltered stream first, so no signal can race the match
+        // registration below (same ordering as CapturePauseListener).
+        let stream = zbus::MessageStream::from(&async_connection);
+        connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "AddMatch",
+                &("type='signal',path='/com/omnitiler/Planner',\
+                     interface='com.omnitiler.Planner1',member='CapturePauseChanged'",),
+            )
+            .expect("joined listener AddMatch must register");
+        let (sender, signals) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stream = stream;
+            while let Some(message) = async_io::block_on(std::future::poll_fn(|cx| {
+                <_ as zbus::export::futures_core::stream::Stream>::poll_next(
+                    std::pin::Pin::new(&mut stream),
+                    cx,
+                )
+            })) {
+                let Ok(message) = message else { break };
+                let header = message.header();
+                let position = message.recv_position();
+                if header.message_type() == zbus::message::Type::Signal
+                    && header
+                        .member()
+                        .is_some_and(|member| member.as_str() == "CapturePauseChanged")
+                {
+                    let Ok((paused,)): Result<(bool,), _> = message.body().deserialize() else {
+                        continue;
+                    };
+                    let destination = header.destination().map(|name| name.to_string());
+                    if sender
+                        .send(JoinedMessage::Signal {
+                            position,
+                            destination,
+                            paused,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else if header.message_type() == zbus::message::Type::MethodReturn {
+                    let Ok((body,)): Result<(String,), _> = message.body().deserialize() else {
+                        continue;
+                    };
+                    let Some(reply_serial) = header.reply_serial() else {
+                        continue;
+                    };
+                    if sender
+                        .send(JoinedMessage::Reply {
+                            position,
+                            serial: reply_serial,
+                            body,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            signals,
+            async_connection,
+        }
+    }
+
+    /// Send a `DiscoverWorld` call ordinary-fashion and return
+    /// its serial; the reply is correlated on this stream by
+    /// reply-serial. (zbus 5.19's pending-call future is
+    /// crate-private, so the stream copy is the observable.)
+    fn discover(&self, request: &str) -> std::num::NonZeroU32 {
+        let message =
+            zbus::message::Message::method_call(OBJECT, crate::world_service::DISCOVERY_METHOD)
+                .expect("discover message path")
+                .destination(SERVICE)
+                .expect("discover destination")
+                .interface(INTERFACE)
+                .expect("discover interface")
+                .build(&(request.to_owned(),))
+                .expect("discover body");
+        let serial = message.header().primary().serial_num();
+        async_io::block_on(self.async_connection.send(&message)).expect("discover send");
+        serial
+    }
+
+    fn next_message(&self, context: &str) -> JoinedMessage {
+        self.signals
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|error| panic!("{context}: expected joined message: {error}"))
+    }
+
+    /// Read until the reply for `serial`: returns every signal
+    /// seen first, in stream order, plus the reply body and its
+    /// receive position. The caller asserts positions, so a
+    /// bootstrap behind its reply fails instead of passing on
+    /// channel timing.
+    fn reply_with_prior_signals(
+        &self,
+        serial: std::num::NonZeroU32,
+        context: &str,
+    ) -> (Vec<PositionedPauseSignal>, zbus::message::Sequence, String) {
+        let mut prior = Vec::new();
+        loop {
+            match self.next_message(context) {
+                JoinedMessage::Signal {
+                    position,
+                    destination,
+                    paused,
+                } => prior.push((position, destination, paused)),
+                JoinedMessage::Reply {
+                    position,
+                    serial: reply_serial,
+                    body,
+                } if reply_serial == serial => return (prior, position, body),
+                JoinedMessage::Reply { .. } => {}
+            }
+        }
+    }
+}
+
+type PositionedPauseSignal = (zbus::message::Sequence, Option<String>, bool);
+
+#[test]
+fn capture_pause_bootstrap_unicasts_current_state_to_joining_owner() {
+    // Order is asserted on the joiner's single socket stream: the
+    // raw iterator thread forwards signals and the correlated
+    // `DiscoverWorld` reply in receive order, each stamped with
+    // `recv_position`, so "bootstrap before reply" is a position
+    // comparison on one stream, not channel-completion timing.
+    // Absence checks ride the next correlated reply/transition
+    // barriers instead of fixed timeouts: everything before that
+    // barrier on the stream is already drained.
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, _capture, root) = serve_gnome_capture_endpoint(&bus);
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+
+    // Lease holder on its own connection, warmed and armed.
+    let client = bus.session();
+    let client_proxy = intent_proxy(&client);
+    capture_pause_warm(&client_proxy);
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 61, 10_000).expect("holder begin"),
+        "direct"
+    );
+    assert!(watcher.next("holder begin pauses"));
+
+    // Fresh joiner: claims the trusted name, starts the ordered
+    // stream pre-handshake, warms through the blocking proxy (its
+    // reply is demuxed by zbus and never reaches the iterator as a
+    // forwarded message), then handshakes fire-and-forget so the
+    // reply lands on this same stream.
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let owner_unique = owner.unique_name().expect("owner unique name").to_string();
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let proxy = intent_proxy(&owner);
+    capture_pause_warm(&proxy);
+
+    let serial = joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-1"));
+    let (prior, reply_position, reply_body) =
+        joined.reply_with_prior_signals(serial, "handshake reply");
+    let handshake: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("handshake reply is JSON");
+    assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
+    assert_eq!(handshake["kind"], "", "{handshake}");
+
+    // Exactly one unicast bootstrap, `true`, strictly before the
+    // correlated reply on this stream. A broadcast copy of the
+    // holder's earlier `true` can never appear here: the match was
+    // registered before any signal was sent to this connection
+    // after subscription, and the broker only re-sends on the
+    // handshake above.
+    assert_eq!(prior.len(), 1, "one bootstrap before the reply: {prior:?}");
+    let (bootstrap_position, destination, paused) = &prior[0];
+    assert_eq!(
+        destination.as_deref(),
+        Some(owner_unique.as_str()),
+        "bootstrap must unicast to the joining owner"
+    );
+    assert!(*paused, "bootstrap reports the live pause");
+    assert!(
+        *bootstrap_position < reply_position,
+        "bootstrap must precede its correlated reply on this stream"
+    );
+    watcher.assert_none("bootstrap is unicast, watcher sees nothing");
+
+    // Settings never bootstrap: the correlated settings reply
+    // barrier proves no signal preceded it on this stream.
+    let generation = handshake["gen"]
+        .as_str()
+        .expect("handshake generation")
+        .to_owned();
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-cap-1",
+        &generation,
+        "settings-cap-1",
+        1,
+    ));
+    let (prior, _settings_position, settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(prior.is_empty(), "settings must not bootstrap: {prior:?}");
+
+    // Malformed discovery never bootstraps, same barrier proof.
+    let malformed_serial = joined.discover("{\"type\":\"bogus\"");
+    let (prior, _malformed_position, malformed_body) =
+        joined.reply_with_prior_signals(malformed_serial, "malformed reply");
+    let malformed: serde_json::Value =
+        serde_json::from_str(&malformed_body).expect("malformed reply is JSON");
+    assert_eq!(malformed["outcome"], "rejected", "{malformed}");
+    assert!(
+        prior.is_empty(),
+        "rejected discovery must not bootstrap: {prior:?}"
+    );
+
+    // End the lease from the holder: the transition is broadcast
+    // and reaches the joiner as exactly one signal.
+    assert!(capture_pause_end(&client_proxy, 61).is_ok());
+    assert!(!watcher.next("holder end releases"));
+    match joined.next_message("broadcast release") {
+        JoinedMessage::Signal {
+            destination,
+            paused,
+            ..
+        } => {
+            assert_eq!(destination, None, "transitions stay broadcast");
+            assert!(!paused, "release reports unpaused");
+        }
+        JoinedMessage::Reply { .. } => {
+            panic!("expected broadcast release signal, got a reply")
+        }
+    }
+
+    // A second accepted handshake bootstraps `false`, again
+    // strictly before its correlated reply on this stream.
+    let serial2 = joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-2"));
+    let (prior, reply_position2, reply_body2) =
+        joined.reply_with_prior_signals(serial2, "second handshake reply");
+    let handshake2: serde_json::Value =
+        serde_json::from_str(&reply_body2).expect("second handshake reply is JSON");
+    assert_eq!(handshake2["type"], "handshake-reply", "{handshake2}");
+    assert_eq!(prior.len(), 1, "one bootstrap before the reply: {prior:?}");
+    let (bootstrap_position, destination, paused) = &prior[0];
+    assert_eq!(destination.as_deref(), Some(owner_unique.as_str()));
+    assert!(!*paused, "bootstrap reports the released pause");
+    assert!(
+        *bootstrap_position < reply_position2,
+        "second bootstrap must precede its correlated reply on this stream"
+    );
+    watcher.assert_none("second bootstrap stays unicast");
+
+    watcher.close();
+    drop(proxy);
+    drop(client_proxy);
+    drop(client);
+    server.close().expect("close serving connection");
+    observer.join().expect("serving drainer must exit cleanly");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn capture_pause_bootstrap_covers_resume_grant_only() {
+    // The resume arm of the joining bootstrap: a refused resume and a
+    // duplicate grant never bootstrap, a lifecycle hint never
+    // bootstraps, and the accepted resume grant unicasts the live
+    // pause state strictly before its correlated reply. A non-owner
+    // handshake is refused before any broker call exists, so it can
+    // never bootstrap on either stream. Bootstrap is a pure read:
+    // the lease stays bound throughout.
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, capture, root) = serve_gnome_capture_endpoint(&bus);
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+
+    let client = bus.session();
+    let client_proxy = intent_proxy(&client);
+    capture_pause_warm(&client_proxy);
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 63, 10_000).expect("holder begin"),
+        "direct"
+    );
+    assert!(watcher.next("holder begin pauses"));
+
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let owner_unique = owner.unique_name().expect("owner unique name").to_string();
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let proxy = intent_proxy(&owner);
+    capture_pause_warm(&proxy);
+
+    let serial = joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-r1"));
+    let (prior, _position, reply_body) = joined.reply_with_prior_signals(serial, "handshake reply");
+    let handshake: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("handshake reply is JSON");
+    assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
+    assert_eq!(prior.len(), 1, "handshake bootstraps once: {prior:?}");
+    assert_eq!(prior[0].1.as_deref(), Some(owner_unique.as_str()));
+    assert!(prior[0].2, "handshake bootstrap reports the live pause");
+    let generation = handshake["gen"]
+        .as_str()
+        .expect("handshake generation")
+        .to_owned();
+
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-cap-1",
+        &generation,
+        "settings-cap-r1",
+        1,
+    ));
+    let (prior, _position, settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(prior.is_empty(), "settings must not bootstrap: {prior:?}");
+
+    // Ready capture, then suspend: the hint acknowledgement is a
+    // lifecycle-reply, never a bootstrap.
+    let proof = lcgn_capture(
+        &proxy,
+        &lcgn_envelope(
+            "adapter-cap-1",
+            &generation,
+            "src-cap-r1",
+            1,
+            &[("win-a", "native-1")],
+        ),
+    );
+    assert_eq!(proof["ready"], true, "{proof}");
+
+    let suspend_serial = joined.discover(&lcgn_suspend_hint(
+        "adapter-cap-1",
+        "susp-cap-r1",
+        &generation,
+    ));
+    let (prior, _position, suspend_body) =
+        joined.reply_with_prior_signals(suspend_serial, "suspend reply");
+    let suspended: serde_json::Value =
+        serde_json::from_str(&suspend_body).expect("suspend reply is JSON");
+    assert_eq!(suspended["type"], "lifecycle-reply", "{suspended}");
+    assert!(
+        prior.is_empty(),
+        "lifecycle hints must not bootstrap: {prior:?}"
+    );
+
+    // A refused resume leaves the suspended session unchanged and
+    // bootstraps nothing; the grant that follows unicasts the live
+    // pause strictly before its correlated reply.
+    let refused_serial = joined.discover(&lcgn_resume_request(
+        "adapter-cap-2",
+        "resume-cap-r0",
+        9,
+        false,
+    ));
+    let (prior, _position, refused_body) =
+        joined.reply_with_prior_signals(refused_serial, "refused resume reply");
+    let refused: serde_json::Value =
+        serde_json::from_str(&refused_body).expect("refused resume reply is JSON");
+    assert_eq!(refused["kind"], "resume-unavailable", "{refused}");
+    assert!(
+        prior.is_empty(),
+        "refused resume must not bootstrap: {prior:?}"
+    );
+
+    let grant_serial = joined.discover(&lcgn_resume_request(
+        "adapter-cap-2",
+        "resume-cap-r1",
+        2,
+        false,
+    ));
+    let (prior, grant_position, grant_body) =
+        joined.reply_with_prior_signals(grant_serial, "resume grant reply");
+    let grant: serde_json::Value =
+        serde_json::from_str(&grant_body).expect("resume grant reply is JSON");
+    assert_eq!(grant["type"], "resume-reply", "{grant}");
+    assert_eq!(prior.len(), 1, "accepted resume bootstraps once: {prior:?}");
+    let (bootstrap_position, destination, paused) = &prior[0];
+    assert_eq!(
+        destination.as_deref(),
+        Some(owner_unique.as_str()),
+        "resume bootstrap must unicast to the resuming owner"
+    );
+    assert!(*paused, "resume bootstrap reports the live pause");
+    assert!(
+        *bootstrap_position < grant_position,
+        "resume bootstrap must precede its correlated reply on this stream"
+    );
+
+    // A duplicate grant is refused without replaying the bootstrap.
+    let duplicate_serial = joined.discover(&lcgn_resume_request(
+        "adapter-cap-2",
+        "resume-cap-r1",
+        2,
+        false,
+    ));
+    let (prior, _position, duplicate_body) =
+        joined.reply_with_prior_signals(duplicate_serial, "duplicate resume reply");
+    let duplicate: serde_json::Value =
+        serde_json::from_str(&duplicate_body).expect("duplicate resume reply is JSON");
+    assert_eq!(duplicate["kind"], "resume-unavailable", "{duplicate}");
+    assert!(
+        prior.is_empty(),
+        "duplicate resume must not bootstrap: {prior:?}"
+    );
+
+    // A non-owner handshake never reaches the bootstrap gate.
+    let stranger = bus.session();
+    let stranger_joined = JoinedCapturePauseListener::start(&stranger);
+    let stranger_proxy = intent_proxy(&stranger);
+    capture_pause_warm(&stranger_proxy);
+    let stranger_serial = stranger_joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-r9"));
+    let (prior, _position, stranger_body) =
+        stranger_joined.reply_with_prior_signals(stranger_serial, "non-owner handshake reply");
+    let refusal: serde_json::Value =
+        serde_json::from_str(&stranger_body).expect("non-owner handshake reply is JSON");
+    assert_eq!(refusal["outcome"], "rejected", "{refusal}");
+    assert!(
+        prior.is_empty(),
+        "non-owner handshake must not bootstrap: {prior:?}"
+    );
+
+    // Every bootstrap above was unicast: the broadcast watcher saw
+    // nothing, and the lease itself was never touched.
+    watcher.assert_none("no bootstrap ever broadcasts");
+    assert!(capture.is_paused(), "bootstrap never releases the lease");
+    assert!(capture_pause_end(&client_proxy, 63).is_ok());
+    assert!(!watcher.next("holder end releases"));
+
+    watcher.close();
+    drop(proxy);
+    drop(stranger_proxy);
+    drop(client_proxy);
+    drop(client);
+    server.close().expect("close serving connection");
+    observer.join().expect("serving drainer must exit cleanly");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn capture_pause_expired_lease_reaps_before_bootstrap_and_rearm_resignals() {
+    // H2 closure, deterministic: hold the emission lock, expire the
+    // bound lease in place (its watcher cannot reap while parked),
+    // then drive the bootstrap body under the held lock. The lease
+    // is reaped, its release broadcasts first, and only then does
+    // the unicast follow. The re-arm after the reap still owes its
+    // `true` because no live lease preceded it, while a direct
+    // re-arm over an expired predecessor (no bootstrap reap) also
+    // owes `true` because presence is not liveness.
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, capture, root) = serve_gnome_capture_endpoint(&bus);
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+
+    let client = bus.session();
+    let client_proxy = intent_proxy(&client);
+    capture_pause_warm(&client_proxy);
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 71, 10_000).expect("holder begin"),
+        "direct"
+    );
+    assert!(watcher.next("holder begin pauses"));
+
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let owner_unique = owner.unique_name().expect("owner unique name").to_string();
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let proxy = intent_proxy(&owner);
+    capture_pause_warm(&proxy);
+
+    // Hold the emission lock and expire in place: the watcher parks.
+    let held = async_io::block_on(capture.acquire_emit_lock_for_test());
+    capture.expire_lease_in_place();
+    assert!(!capture.is_paused(), "expired lease reads unpaused");
+    let serving = server.inner().clone();
+    let sent = async_io::block_on(capture.emit_current_locked(&serving, &owner_unique));
+    assert!(sent, "bootstrap send must queue");
+    drop(held);
+
+    // The reap broadcast precedes the unicast on the joiner stream:
+    // correlated by receive position on the same socket, first the
+    // broadcast `false`, then the unicast `false`, exactly once each.
+    // (Reply frames on this stream, e.g. the warm-up reply, are
+    // skipped: only signals carry the ordering under test.)
+    let next_signal = |context: &str| loop {
+        match joined.next_message(context) {
+            JoinedMessage::Signal {
+                position,
+                destination,
+                paused,
+            } => break (position, destination, paused),
+            JoinedMessage::Reply { .. } => continue,
+        }
+    };
+    let (first_position, first_destination, first_paused) = next_signal("reap broadcast");
+    assert_eq!(first_destination, None, "reap stays a broadcast transition");
+    assert!(!first_paused, "reap reports unpaused");
+    let (second_position, second_destination, second_paused) = next_signal("bootstrap after reap");
+    assert!(
+        first_position < second_position,
+        "reap precedes its unicast"
+    );
+    assert_eq!(second_destination.as_deref(), Some(owner_unique.as_str()));
+    assert!(!second_paused, "bootstrap reports the reaped pause");
+    assert!(!watcher.next("watcher sees the reap broadcast"));
+
+    // Re-arm from the holder: no live lease preceded it, so `true` is
+    // owed again and the joiner is live-paused once more.
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 72, 10_000).expect("re-arm after reap"),
+        "direct"
+    );
+    assert!(watcher.next("re-arm signals true"));
+    let (_position, destination, paused) = next_signal("re-arm broadcast");
+    assert_eq!(destination, None);
+    assert!(paused, "re-arm reports paused");
+
+    // Direct re-arm over an expired predecessor without a bootstrap:
+    // expire in place again, then begin anew. Presence is not
+    // liveness, so the fresh arm still owes `true`; the expired
+    // predecessor's watcher goes silent on supersession (no
+    // release broadcast), so exactly one `true` follows.
+    assert!(capture_pause_end(&client_proxy, 72).is_ok());
+    assert!(!watcher.next("end releases"));
+    let (_position, destination, paused) = next_signal("end broadcast");
+    assert_eq!(destination, None);
+    assert!(!paused);
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 73, 10_000).expect("third begin"),
+        "direct"
+    );
+    assert!(watcher.next("third begin pauses"));
+    let (_position, destination, paused) = next_signal("third begin broadcast");
+    assert_eq!(destination, None);
+    assert!(paused);
+    capture.expire_lease_in_place();
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 74, 10_000).expect("re-arm over expired"),
+        "direct"
+    );
+    assert!(watcher.next("expired re-arm signals true"));
+    let (_position, destination, paused) = next_signal("expired re-arm broadcast");
+    assert_eq!(destination, None);
+    assert!(paused, "re-arm over expired predecessor re-signals true");
+
+    assert!(capture_pause_end(&client_proxy, 74).is_ok());
+    assert!(!watcher.next("final end releases"));
+
+    watcher.close();
+    drop(proxy);
+    drop(client_proxy);
+    drop(client);
+    server.close().expect("close serving connection");
+    observer.join().expect("serving drainer must exit cleanly");
+    let _ = std::fs::remove_dir_all(root);
+}

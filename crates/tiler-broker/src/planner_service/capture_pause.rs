@@ -234,6 +234,13 @@ impl CapturePause {
         })
     }
 
+    /// Test seam: acquire the emission lock so a regression test can
+    /// hold one transition window open while driving the next.
+    #[cfg(test)]
+    pub(super) async fn acquire_emit_lock_for_test(&self) -> async_lock::MutexGuard<'_, ()> {
+        self.emit_lock.lock().await
+    }
+
     async fn emit_paused(&self, connection: &zbus::Connection, paused: bool) {
         if self.host != Host::Gnome {
             return;
@@ -271,7 +278,7 @@ impl CapturePause {
             Fresh {
                 generation: u64,
                 emit_true: bool,
-                had_existing: bool,
+                emit_false_on_rollback: bool,
             },
         }
         let decision = {
@@ -291,7 +298,21 @@ impl CapturePause {
                     return Err(CapturePauseError::Busy);
                 }
                 existing => {
+                    // Fresh-arm `true` keys on liveness: an
+                    // expired-but-unreaped lease left the adapter
+                    // paused, so reclaiming it still owes the `true`
+                    // transition unless the bootstrap reaped it first
+                    // and broadcast the release. Presence alone is not
+                    // liveness for the `true`. Rollback `false` keys
+                    // on presence instead: this arm replaced the
+                    // generation and woke the predecessor's watcher,
+                    // and clearing the slot on spawn failure leaves
+                    // that watcher with a mismatched generation or no
+                    // lease, so it can never emit the release itself -
+                    // whenever any predecessor left the adapter paused,
+                    // the rollback must broadcast it.
                     let had_existing = existing.is_some();
+                    let was_live = existing.is_some_and(|lease| lease.live_at(now));
                     let generation = state.next_generation;
                     state.next_generation = state.next_generation.checked_add(1).unwrap_or(1);
                     state.lease = Some(Lease {
@@ -303,8 +324,8 @@ impl CapturePause {
                     self.expiry_changed.notify_all();
                     Arm::Fresh {
                         generation,
-                        emit_true: !had_existing,
-                        had_existing,
+                        emit_true: !was_live,
+                        emit_false_on_rollback: had_existing,
                     }
                 }
             }
@@ -323,16 +344,18 @@ impl CapturePause {
             Arm::Fresh {
                 generation,
                 emit_true: fresh_emit_true,
-                had_existing,
+                emit_false_on_rollback,
             } => {
                 // The sleeper is spawned before the signal so no
                 // expiry can be missed; spawning under the emission
                 // lock only parks that sleeper on the lock if the TTL
                 // lapses first. A spawn failure rolls the arm back:
-                // when an expired lease was being reclaimed the
-                // adapter was left paused by it and its sleeper will
-                // now go silent, so the rollback itself must emit
-                // the release; a fresh arm emitted nothing yet.
+                // whenever a predecessor occupied the slot the adapter
+                // was left paused by it and its watcher, woken by this
+                // arm's generation replacement, now exits silent on
+                // the mismatch (or on the empty slot after the clear),
+                // so the rollback itself must broadcast the release;
+                // a fresh arm with no predecessor emitted nothing yet.
                 match self.spawn_expiry_watcher(generation, connection) {
                     Ok(()) => emit_true = fresh_emit_true,
                     Err(_) => {
@@ -345,7 +368,7 @@ impl CapturePause {
                             state.lease = None;
                             self.expiry_changed.notify_all();
                         }
-                        emit_false = had_existing;
+                        emit_false = emit_false_on_rollback;
                         result = Err(CapturePauseError::Unavailable);
                     }
                 }
@@ -535,6 +558,95 @@ impl CapturePause {
             }
             outcome
         })
+    }
+
+    /// Bootstrap read for a joining trusted compositor: unicast the
+    /// current paused state to exactly `destination`, under the same
+    /// emission lock as every transition, so the bootstrap value
+    /// cannot overtake, reorder, or duplicate a transition signal.
+    /// The caller passes its already-authenticated sender unique name;
+    /// the wire shape is the unchanged `CapturePauseChanged(b)`
+    /// broadcast signal with only the header destination narrowed.
+    ///
+    /// An expired-but-unreaped lease is reaped here, first: its
+    /// release broadcasts under this same lock before the unicast, so
+    /// no joiner can be told `false` for a lease a later arm silently
+    /// keeps paused, and the re-arm after the reap owes its `true`.
+    /// The reap is a pure state clear (no watcher notify needed: the
+    /// watcher keys on generation and exits on the empty slot); the
+    /// lease identity is never touched beyond the clear.
+    pub(super) async fn emit_current_to(
+        &self,
+        connection: &zbus::Connection,
+        destination: &str,
+    ) -> bool {
+        if self.host != Host::Gnome {
+            return false;
+        }
+        let _emit = self.emit_lock.lock().await;
+        self.emit_current_locked(connection, destination).await
+    }
+
+    /// [`Self::emit_current_to`] body under an already-held emission
+    /// lock. Split so the test seam can hold the lock while expiring
+    /// a lease deterministically.
+    pub(super) async fn emit_current_locked(
+        &self,
+        connection: &zbus::Connection,
+        destination: &str,
+    ) -> bool {
+        // One lock, one `Instant`: reap, liveness, and the unicast
+        // value come from a single snapshot, never a second read
+        // that could report `false` for a lease that expired between
+        // the reads yet was never reaped.
+        let now = Instant::now();
+        let (paused, reaped) = {
+            let mut state = lock(&self.state);
+            let live = state.lease.as_ref().is_some_and(|lease| lease.live_at(now));
+            let expired = state
+                .lease
+                .as_ref()
+                .is_some_and(|lease| !lease.live_at(now));
+            if expired {
+                state.lease = None;
+            }
+            (live, expired)
+        };
+        if reaped {
+            self.emit_paused(connection, false).await;
+        }
+        fn build_bootstrap(
+            destination: &str,
+            paused: bool,
+        ) -> zbus::Result<zbus::message::Message> {
+            zbus::message::Message::signal(
+                OBJECT,
+                crate::planner_service::INTERFACE,
+                "CapturePauseChanged",
+            )?
+            .destination(destination)?
+            .build(&(paused,))
+        }
+        let Ok(message) = build_bootstrap(destination, paused) else {
+            return false;
+        };
+        // `send` returns once the message is queued on the serving
+        // socket; socket order then keeps it causally ahead of any
+        // later transition and of this handler's method reply.
+        connection.send(&message).await.is_ok()
+    }
+
+    /// Test seam: expire the bound lease in place (deadline in the
+    /// past) without notifying its watcher, so a regression test can
+    /// hold the emission lock and then drive `emit_current_locked`
+    /// and `begin` through the exact H2 window the watcher would
+    /// otherwise race. Production expiry paths never call this.
+    #[cfg(test)]
+    pub(super) fn expire_lease_in_place(&self) {
+        let mut state = lock(&self.state);
+        if let Some(lease) = state.lease.as_mut() {
+            lease.deadline = Instant::now() - Duration::from_millis(1);
+        }
     }
 
     #[cfg(test)]

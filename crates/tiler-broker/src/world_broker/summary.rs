@@ -288,6 +288,11 @@ pub struct BrokerCallSummary {
     pub cursor: Option<u64>,
     /// Signal the existing service layer would emit for this call.
     pub signal: Option<BrokerSignal>,
+    /// True only at the retained resume-mint site: this call minted a
+    /// resume grant. Set typed at the decision point so the service
+    /// layer never re-parses reply bytes to tell a grant from a
+    /// lifecycle hint acknowledgement (which shares the outcome).
+    pub resume_grant: bool,
 }
 
 impl BrokerCallSummary {
@@ -304,6 +309,7 @@ impl BrokerCallSummary {
             command_seq: None,
             cursor: None,
             signal: None,
+            resume_grant: false,
         }
     }
 
@@ -341,6 +347,11 @@ impl BrokerCallSummary {
 
     pub(crate) fn replayed(mut self) -> Self {
         self.replayed = true;
+        self
+    }
+
+    pub(crate) fn resume_grant(mut self) -> Self {
+        self.resume_grant = true;
         self
     }
 }

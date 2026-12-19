@@ -278,6 +278,34 @@ impl PlannerEndpoint {
         };
         let call = check_world_call(&self.log, route, result)?;
         log_world_call(&self.log, &call.summary);
+        // Joining-compositor bootstrap (GN2): an accepted handshake or
+        // resume grant unicasts the current pause state to this exact
+        // sender, under the lease emission lock, before the reply is
+        // returned. Settings, lifecycle hints, and every refusal never
+        // bootstrap: success outcomes carry no `reason`, and the resume
+        // arm is the typed `resume_grant` discriminator minted at the
+        // resume site, never a re-parse of reply bytes.
+        let joining = self.world.host() == Host::Gnome
+            && call.summary.reason.is_none()
+            && (call.summary.outcome == BrokerOutcome::Handshake || call.summary.resume_grant);
+        if joining
+            && !self
+                .capture_pause
+                .emit_current_to(emitter.connection(), &caller)
+                .await
+        {
+            // Best-effort like `WorldWake`: a failed send never
+            // changes the bound reply, but a lost bootstrap stays
+            // observable (fixed tokens only, never payload bytes).
+            self.log.log(
+                Level::Warn,
+                Event::BrokerFault,
+                &[
+                    Field::text(FieldKey::Op, "discover-world"),
+                    Field::text(FieldKey::Reason, "capture-pause-bootstrap-failed"),
+                ],
+            );
+        }
         Ok(call.body)
     }
 
