@@ -198,6 +198,16 @@ async fn authorize_intent_sender(
 }
 
 impl PlannerEndpoint {
+    /// Whether the armed serving cache already recorded this sender's
+    /// unique-name disconnect. Unarmed endpoints have no ordered
+    /// disconnect record and always read `false` (their leases still
+    /// expire by TTL; only the armed production path releases on
+    /// disconnect, through the drainer hook).
+    pub(super) fn sender_disconnected(&self, connection: &zbus::Connection, sender: &str) -> bool {
+        self.armed_auth(connection)
+            .is_some_and(|auth| auth.sender_disconnected(sender))
+    }
+
     /// Armed auth state bound to this exact serving connection, if any.
     fn armed_auth(&self, connection: &zbus::Connection) -> Option<&Arc<ServingAuth>> {
         self.serving_auth

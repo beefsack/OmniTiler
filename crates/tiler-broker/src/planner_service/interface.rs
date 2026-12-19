@@ -4,12 +4,17 @@ use tiler_log::{Event, Field, FieldKey, Level};
 
 use crate::broker_log::BrokerLog;
 use crate::float_intent_store::INTENT_MAX_REPLY_BYTES;
+use crate::host::Host;
 use crate::world_broker::{
     BrokerCall, BrokerCallSummary, BrokerOutcome, BrokerReason, BrokerRoute,
 };
 use crate::world_service::{WORLD_SERVICE_MAX_REPLY, WORLD_SERVICE_MAX_REQUEST, WorldServiceError};
 
 use super::admission::{IntentAdmission, admit_intent_call};
+use super::capture_pause::{
+    CapturePauseError, query_connection_pid, validate_capture_pause_lease_id,
+    validate_capture_pause_ttl,
+};
 use super::diagnostics::SetLogLevelError;
 use super::{INTERFACE, OBJECT, PlannerEndpoint, PlannerError, WORLD_WAKE_SIGNAL};
 
@@ -43,6 +48,18 @@ fn log_world_failure(log: &BrokerLog, op: &'static str, error: &WorldServiceErro
         &[
             Field::text(FieldKey::Op, op),
             Field::text(FieldKey::Outcome, outcome),
+            Field::text(FieldKey::Reason, reason),
+        ],
+    );
+}
+
+fn log_capture_rejection(log: &BrokerLog, op: &'static str, reason: &'static str) {
+    log.log(
+        Level::Warn,
+        Event::WorldCall,
+        &[
+            Field::text(FieldKey::Op, op),
+            Field::text(FieldKey::Outcome, "rejected"),
             Field::text(FieldKey::Reason, reason),
         ],
     );
@@ -1031,6 +1048,174 @@ impl PlannerEndpoint {
             );
             PlannerError::Unavailable("world summary unavailable".to_owned())
         })
+    }
+
+    /// GNOME adapter signal: emitted when the capture-paused state
+    /// flips (`true` on arm, `false` on end/disconnect/expiry).
+    #[zbus(signal)]
+    pub(super) async fn capture_pause_changed(
+        emitter: zbus::object_server::SignalEmitter<'_>,
+        paused: bool,
+    ) -> zbus::Result<()>;
+
+    /// Capture-pause begin route. Same-UID authentication runs first
+    /// (an unauthorized caller learns nothing about accepted values).
+    /// On KDE the route then answers `UnsupportedOperation`: a KDE
+    /// pause only means something if it blocks KGlobalAccel
+    /// shortcuts, and no such native block exists in this slice, so
+    /// returning `direct` would claim an effect that never happens.
+    /// On GNOME the wire arguments (`lease_id` nonzero, `ttl_ms` in
+    /// `1..=10_000`) are validated next, then the claimed
+    /// `client_pid` is verified
+    /// against `GetConnectionUnixProcessID` for the authenticated
+    /// sender: a mismatch or a failed lookup is `Unauthorized`. The
+    /// lease binds that sender; a competing live lease is `Busy` and
+    /// re-beginning the same sender+lease renews in place. Linux
+    /// capture is direct, so the reply mode is always `direct`; on
+    /// GNOME the false-to-true transition emits
+    /// `CapturePauseChanged(true)`. The lease fails open on End,
+    /// sender disconnect, or TTL expiry (see `capture_pause`).
+    #[zbus(name = "BeginCapturePause")]
+    async fn begin_capture_pause(
+        &self,
+        client_pid: u32,
+        lease_id: u64,
+        ttl_ms: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> Result<String, CapturePauseError> {
+        const OP: &str = "begin-capture-pause";
+        if emitter.connection().is_closed() {
+            log_capture_rejection(&self.log, OP, "connection-closed");
+            return Err(CapturePauseError::Unavailable);
+        }
+        let Some(sender) = self.authorize_caller(emitter.connection(), &header).await else {
+            log_capture_rejection(&self.log, OP, "unauthorized");
+            return Err(CapturePauseError::Unauthorized);
+        };
+        if self.world.host() != Host::Gnome {
+            log_capture_rejection(&self.log, OP, "unsupported-operation");
+            return Err(CapturePauseError::UnsupportedOperation);
+        }
+        if let Err(error) = validate_capture_pause_lease_id(lease_id)
+            .and_then(|()| validate_capture_pause_ttl(ttl_ms))
+        {
+            log_capture_rejection(&self.log, OP, error.reason());
+            return Err(error);
+        }
+        if self.sender_disconnected(emitter.connection(), &sender) {
+            log_capture_rejection(&self.log, OP, "unauthorized");
+            return Err(CapturePauseError::Unauthorized);
+        }
+        match query_connection_pid(emitter.connection(), &sender).await {
+            Some(pid) if pid == client_pid => {}
+            _ => {
+                log_capture_rejection(&self.log, OP, "pid-mismatch");
+                return Err(CapturePauseError::Unauthorized);
+            }
+        }
+        let sender_disconnected = || self.sender_disconnected(emitter.connection(), &sender);
+        match self
+            .capture_pause
+            .begin(
+                emitter.connection(),
+                &sender,
+                lease_id,
+                ttl_ms,
+                &sender_disconnected,
+            )
+            .await
+        {
+            Ok(mode) => Ok(mode.to_owned()),
+            Err(error) => {
+                log_capture_rejection(&self.log, OP, error.reason());
+                Err(error)
+            }
+        }
+    }
+
+    /// Capture-pause renew route. Same-UID authentication, then the
+    /// wire arguments, then the exact bound sender+lease must be live:
+    /// foreign, stale, or expired leases are `StaleLease` (an expired
+    /// lease is released here and never resurrected).
+    #[zbus(name = "RenewCapturePause")]
+    async fn renew_capture_pause(
+        &self,
+        lease_id: u64,
+        ttl_ms: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> Result<(), CapturePauseError> {
+        const OP: &str = "renew-capture-pause";
+        if emitter.connection().is_closed() {
+            log_capture_rejection(&self.log, OP, "connection-closed");
+            return Err(CapturePauseError::Unavailable);
+        }
+        let Some(sender) = self.authorize_caller(emitter.connection(), &header).await else {
+            log_capture_rejection(&self.log, OP, "unauthorized");
+            return Err(CapturePauseError::Unauthorized);
+        };
+        if self.world.host() != Host::Gnome {
+            log_capture_rejection(&self.log, OP, "unsupported-operation");
+            return Err(CapturePauseError::UnsupportedOperation);
+        }
+        if let Err(error) = validate_capture_pause_lease_id(lease_id)
+            .and_then(|()| validate_capture_pause_ttl(ttl_ms))
+        {
+            log_capture_rejection(&self.log, OP, error.reason());
+            return Err(error);
+        }
+        match self
+            .capture_pause
+            .renew(emitter.connection(), &sender, lease_id, ttl_ms)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                log_capture_rejection(&self.log, OP, error.reason());
+                Err(error)
+            }
+        }
+    }
+
+    /// Capture-pause end route. Same-UID authentication, then the
+    /// exact bound sender+lease is released immediately; anything
+    /// else is `StaleLease` and never touches a live foreign lease.
+    #[zbus(name = "EndCapturePause")]
+    async fn end_capture_pause(
+        &self,
+        lease_id: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> Result<(), CapturePauseError> {
+        const OP: &str = "end-capture-pause";
+        if emitter.connection().is_closed() {
+            log_capture_rejection(&self.log, OP, "connection-closed");
+            return Err(CapturePauseError::Unavailable);
+        }
+        let Some(sender) = self.authorize_caller(emitter.connection(), &header).await else {
+            log_capture_rejection(&self.log, OP, "unauthorized");
+            return Err(CapturePauseError::Unauthorized);
+        };
+        if self.world.host() != Host::Gnome {
+            log_capture_rejection(&self.log, OP, "unsupported-operation");
+            return Err(CapturePauseError::UnsupportedOperation);
+        }
+        if let Err(error) = validate_capture_pause_lease_id(lease_id) {
+            log_capture_rejection(&self.log, OP, error.reason());
+            return Err(error);
+        }
+        match self
+            .capture_pause
+            .end(emitter.connection(), &sender, lease_id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                log_capture_rejection(&self.log, OP, error.reason());
+                Err(error)
+            }
+        }
     }
 
     /// Diagnostics control: switch this serving lifetime's broker log

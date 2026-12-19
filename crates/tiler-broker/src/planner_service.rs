@@ -64,6 +64,7 @@
 //! reply.
 
 mod admission;
+mod capture_pause;
 mod diagnostics;
 mod interface;
 mod serving;
@@ -133,6 +134,10 @@ pub struct PlannerEndpoint {
     /// exclusion; back-to-back seed reads (intent plus preimage) admit
     /// together instead of the second surfacing busy.
     preimage_lock: Arc<async_lock::Mutex<()>>,
+    /// Single fail-open capture-pause lease shared with the serving
+    /// drainer (disconnect release) and per-arm expiry sleepers.
+    /// Cloned endpoints share one lease.
+    capture_pause: Arc<capture_pause::CapturePause>,
     /// Per-serving-connection ordered authorization cache. Remains `None`
     /// for endpoints attached directly to an object server (tests and other
     /// local seams): those cache nothing and query the bus live. The armed
@@ -178,6 +183,7 @@ impl PlannerEndpoint {
             preimage_store,
             intent_lock: Arc::new(async_lock::Mutex::new(())),
             preimage_lock: Arc::new(async_lock::Mutex::new(())),
+            capture_pause: capture_pause::CapturePause::new(host),
             serving_auth: None,
             log: BrokerLog::default(),
             #[cfg(test)]

@@ -15,6 +15,7 @@ use crate::host::ServiceSelection;
 use crate::serving_auth::ServingAuth;
 use crate::world_service::WorldService;
 
+use super::capture_pause::CapturePause;
 use super::{OBJECT, PlannerEndpoint, SERVICE};
 
 pub(super) fn serving_connection_lost_error() -> zbus::Error {
@@ -42,6 +43,8 @@ pub(super) fn decide_owner_signal(
         planner_name_acquired,
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -52,6 +55,8 @@ fn decide_owner_signal_with_world(
     planner_name_acquired: &mut bool,
     world: Option<&WorldService>,
     auth: Option<&ServingAuth>,
+    capture: Option<&CapturePause>,
+    connection: Option<&zbus::Connection>,
 ) -> zbus::Result<OwnerSignalDecision> {
     if !message
         .header()
@@ -101,11 +106,19 @@ fn decide_owner_signal_with_world(
         auth.note_selected_owner_change(position, new_owner.as_deref());
     }
     if name.starts_with(':') && old_owner.as_deref() == Some(name.as_str()) && new_owner.is_none() {
+        // The disconnect is recorded in the auth cache first: a
+        // capture-pause `Begin` racing this signal either observes
+        // the record under its emission lock and refuses to bind a
+        // dead sender, or bound the lease first and is released by
+        // the capture hook below, still in drainer receive order.
         if let Some(auth) = auth {
             auth.note_sender_disconnect(&name);
         }
         if let Some(world) = world {
             world.retire_bus_sender(&name);
+        }
+        if let (Some(capture), Some(connection)) = (capture, connection) {
+            capture.release_on_disconnect(&name, connection);
         }
     }
     #[cfg(test)]
@@ -457,6 +470,7 @@ pub(super) fn publish_serving_endpoint_inner(
         messages,
         endpoint.world.clone(),
         Arc::clone(&auth),
+        Some(Arc::clone(&endpoint.capture_pause)),
         our_unique,
         log,
         drainer_exited,
@@ -507,12 +521,14 @@ fn spawn_serving_observer(
     messages: MessageIterator,
     world: WorldService,
     auth: Arc<ServingAuth>,
+    capture: Option<Arc<CapturePause>>,
     our_unique: Option<String>,
     log: BrokerLog,
     drainer_exited: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> zbus::Result<ServingObserver> {
     let thread_connection = connection.clone();
     let thread_auth = Arc::clone(&auth);
+    let thread_capture = capture;
     let thread_log = log.clone();
     let thread = std::thread::Builder::new()
         .name("planner-serving-receive".to_owned())
@@ -523,6 +539,7 @@ fn spawn_serving_observer(
                 messages,
                 &world,
                 &thread_auth,
+                thread_capture.as_deref(),
                 our_unique.as_deref(),
                 &thread_log,
             );
@@ -564,6 +581,7 @@ pub(super) fn run_serving_receive_loop(
     messages: MessageIterator,
     world: &WorldService,
     auth: &ServingAuth,
+    capture: Option<&CapturePause>,
     our_unique: Option<&str>,
     log: &BrokerLog,
 ) -> zbus::Result<()> {
@@ -597,6 +615,8 @@ pub(super) fn run_serving_receive_loop(
                 &mut planner_name_acquired,
                 Some(world),
                 Some(auth),
+                capture,
+                Some(connection.inner()),
             ) {
                 Ok(OwnerSignalDecision::SkippedMalformed) => {
                     log.owner_signal_skipped("malformed-signal");

@@ -284,3 +284,4 @@ include!("preimage_tests.rs");
 include!("inline_tests.rs");
 include!("serving_tests.rs");
 include!("diagnostics_tests.rs");
+include!("capture_pause_tests.rs");

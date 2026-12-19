@@ -45,7 +45,7 @@
 //! through [`arm`]; endpoints not attached by the armed serving path keep
 //! doing live queries.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -116,6 +116,16 @@ struct AuthState {
     uid: HashMap<String, u32>,
     uid_order: VecDeque<String>,
     uid_epoch: u64,
+    /// Senders the daemon reported gone while at least one of their
+    /// requests was in flight (a live registration in `requests`).
+    /// Keyed to those registrations, never to per-bus churn:
+    /// disconnects of senders with nothing in flight record nothing,
+    /// and an entry is dropped when the sender's last ticket
+    /// releases, so the set is bounded by concurrent callers. A
+    /// handler whose registration lagged the disconnect note still
+    /// cannot bind: its identity queries then necessarily reach the
+    /// daemon after the close was processed and fail.
+    disconnect_fenced: HashSet<String>,
     requests: HashMap<RequestKey, RequestSlot>,
     next_request_id: u64,
     waiters: Vec<Waker>,
@@ -170,6 +180,7 @@ impl ServingAuth {
                 uid: HashMap::new(),
                 uid_order: VecDeque::new(),
                 uid_epoch: 0,
+                disconnect_fenced: HashSet::new(),
                 requests: HashMap::new(),
                 next_request_id: 0,
                 waiters: Vec::new(),
@@ -248,6 +259,12 @@ impl ServingAuth {
         if remove {
             state.requests.remove(key);
         }
+        // The disconnect fence for this sender is only consulted by
+        // handlers holding tickets; once the last one releases it
+        // has no reader left.
+        if !state.requests.keys().any(|live| live.sender == key.sender) {
+            state.disconnect_fenced.remove(&key.sender);
+        }
     }
 
     /// Receive position of the request this handler is serving, or `None`
@@ -318,6 +335,22 @@ impl ServingAuth {
         if state.uid.remove(unique_name).is_some() {
             state.uid_order.retain(|name| name != unique_name);
         }
+        if state.requests.keys().any(|live| live.sender == unique_name) {
+            state.disconnect_fenced.insert(unique_name.to_owned());
+        }
+    }
+
+    /// True when the daemon reported this sender gone while one of
+    /// its requests was in flight (or the cache is terminal).
+    /// Callers binding state to a sender (the capture-pause lease)
+    /// check this again at bind time, under the same lock that
+    /// serializes the bind against the drainer's bind-time release
+    /// hook: the fence is written before that hook consults the
+    /// bound state, so a bind either sees the fence and refuses, or
+    /// binds first and is released by the hook.
+    pub(crate) fn sender_disconnected(&self, sender: &str) -> bool {
+        let state = self.lock();
+        state.closed || state.disconnect_fenced.contains(sender)
     }
 
     /// Terminal transition: no further barrier or cached authorization can be
@@ -735,6 +768,35 @@ mod tests {
             None,
             "oldest entries are evicted first"
         );
+    }
+
+    #[test]
+    fn capture_pause_disconnect_fence_keys_to_in_flight_tickets() {
+        let auth = serving_auth();
+        // Churn with nothing in flight records no fence.
+        auth.note_sender_disconnect(":1.7");
+        assert!(!auth.sender_disconnected(":1.7"));
+
+        // A disconnect while a ticket is live fences exactly that
+        // sender, until its last ticket releases.
+        let first = method_call(":1.9", 3);
+        let first_ticket = auth.register_request(&first).expect("first ticket");
+        let second = method_call(":1.9", 4);
+        let second_ticket = auth.register_request(&second).expect("second ticket");
+        auth.note_sender_disconnect(":1.9");
+        assert!(auth.sender_disconnected(":1.9"));
+        assert!(!auth.sender_disconnected(":1.8"));
+        drop(first_ticket);
+        assert!(
+            auth.sender_disconnected(":1.9"),
+            "a remaining live ticket keeps the fence"
+        );
+        drop(second_ticket);
+        assert!(
+            !auth.sender_disconnected(":1.9"),
+            "last ticket release drops the fence"
+        );
+        assert!(auth.lock().disconnect_fenced.is_empty());
     }
 
     #[test]

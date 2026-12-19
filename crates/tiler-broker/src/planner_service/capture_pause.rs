@@ -1,0 +1,557 @@
+//! Capture-pause lease lifecycle for chord recording.
+//!
+//! One lease at a time, fail-open on every ending:
+//!
+//! - explicit `EndCapturePause` from the bound sender;
+//! - the bound sender's unique-name disconnect, reported by the serving
+//!   connection's ordered `NameOwnerChanged` drainer (no polling); and
+//! - TTL expiry, driven by one sleeper thread per arm that blocks on
+//!   a condvar until the deadline (renewals notify it, so it re-times
+//!   promptly whether they extend or shorten the deadline; the wire
+//!   TTL is capped at 10_000 ms, so a hung client can never pause
+//!   capture longer than that without renewing).
+//!
+//! A lease binds the authenticated unique sender (same-UID verification
+//! happens in the interface handlers); `BeginCapturePause` additionally
+//! verifies the claimed `client_pid` against
+//! `GetConnectionUnixProcessID` there before arming here. Renew and End
+//! only ever match the exact bound sender plus lease id: a foreign
+//! sender or a stale/expiry-consumed lease answers `StaleLease` and
+//! never touches the live lease, a competing live claim answers
+//! `Busy`, and re-beginning the same sender+lease is an in-place
+//! renewal (reply retries are idempotent).
+//!
+//! Emission ordering: every transition first takes `emit_lock`, then
+//! the state lock, decides, drops the state lock, and emits while still
+//! holding `emit_lock`. The drainer and expiry threads reach the same
+//! lock through `async_io::block_on`, so `CapturePauseChanged` signals
+//! always leave in transition order and can never flap
+//! `true, false, true` into `true, true, false`. The signal is the
+//! GNOME adapter surface, so it is emitted only on the GNOME host.
+//! On KDE `BeginCapturePause` answers `UnsupportedOperation` right
+//! after same-UID authentication (see the interface handler): a KDE
+//! lease would have to block KGlobalAccel shortcuts to mean anything,
+//! and returning `direct` for a no-effect lease would lie to the
+//! client. Emission is best-effort like `WorldWake`: a bus failure
+//! never changes the method result.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::host::Host;
+
+use super::{OBJECT, PlannerEndpoint};
+
+/// TTL bounds from the v1 control-plane contract (`1..=10_000` ms).
+/// The 10 s cap is the hung-client bound: a recording client that
+/// stays focused renews every few seconds, while one that hangs
+/// without closing its connection loses the pause at the deadline
+/// instead of wedging capture indefinitely.
+pub(super) const MIN_CAPTURE_PAUSE_TTL_MS: u32 = 1;
+pub(super) const MAX_CAPTURE_PAUSE_TTL_MS: u32 = 10_000;
+/// Linux capture is direct: no recorded-key stream leaves the broker.
+pub(super) const CAPTURE_PAUSE_MODE_DIRECT: &str = "direct";
+
+/// Capture-pause wire errors. Names follow the v1 mapping:
+/// invalid-argument is the standard D-Bus `InvalidArgs`; the rest live
+/// in the planner error namespace.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CapturePauseError {
+    Unauthorized,
+    InvalidArgs,
+    StaleLease,
+    Busy,
+    UnsupportedOperation,
+    Unavailable,
+}
+
+impl CapturePauseError {
+    /// Fixed diagnostics reason token (never payload-derived).
+    pub(super) const fn reason(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::InvalidArgs => "invalid-argument",
+            Self::StaleLease => "stale-lease",
+            Self::Busy => "busy",
+            Self::UnsupportedOperation => "unsupported-operation",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+const INVALID_CAPTURE_PAUSE_ARGS: &str = "lease_id must be nonzero and ttl_ms must be in 1..=10000";
+
+impl zbus::DBusError for CapturePauseError {
+    fn create_reply(
+        &self,
+        call: &zbus::message::Header<'_>,
+    ) -> zbus::Result<zbus::message::Message> {
+        let name = self.name();
+        match self {
+            Self::InvalidArgs => {
+                zbus::message::Message::error(call, name)?.build(&INVALID_CAPTURE_PAUSE_ARGS)
+            }
+            _ => zbus::message::Message::error(call, name)?.build(&()),
+        }
+    }
+
+    fn name(&self) -> zbus::names::ErrorName<'_> {
+        match self {
+            Self::Unauthorized => zbus::names::ErrorName::from_static_str_unchecked(
+                "com.omnitiler.Planner1.Unauthorized",
+            ),
+            Self::InvalidArgs => zbus::names::ErrorName::from_static_str_unchecked(
+                "org.freedesktop.DBus.Error.InvalidArgs",
+            ),
+            Self::StaleLease => zbus::names::ErrorName::from_static_str_unchecked(
+                "com.omnitiler.Planner1.StaleLease",
+            ),
+            Self::Busy => {
+                zbus::names::ErrorName::from_static_str_unchecked("com.omnitiler.Planner1.Busy")
+            }
+            Self::UnsupportedOperation => zbus::names::ErrorName::from_static_str_unchecked(
+                "com.omnitiler.Planner1.UnsupportedOperation",
+            ),
+            Self::Unavailable => zbus::names::ErrorName::from_static_str_unchecked(
+                "com.omnitiler.Planner1.Unavailable",
+            ),
+        }
+    }
+
+    fn description(&self) -> Option<&str> {
+        match self {
+            Self::InvalidArgs => Some(INVALID_CAPTURE_PAUSE_ARGS),
+            _ => None,
+        }
+    }
+}
+
+/// The wire requires a nonzero lease id; `0` can never bind, so it is
+/// an argument error rather than a stale lease.
+pub(super) fn validate_capture_pause_lease_id(lease_id: u64) -> Result<(), CapturePauseError> {
+    if lease_id == 0 {
+        Err(CapturePauseError::InvalidArgs)
+    } else {
+        Ok(())
+    }
+}
+
+/// The wire TTL range is `1..=10_000` ms.
+pub(super) fn validate_capture_pause_ttl(ttl_ms: u32) -> Result<(), CapturePauseError> {
+    if (MIN_CAPTURE_PAUSE_TTL_MS..=MAX_CAPTURE_PAUSE_TTL_MS).contains(&ttl_ms) {
+        Ok(())
+    } else {
+        Err(CapturePauseError::InvalidArgs)
+    }
+}
+
+/// Live `GetConnectionUnixProcessID` lookup for the authenticated
+/// sender. `None` on any conversion or daemon failure; callers treat
+/// that as an unverifiable pid claim and refuse fail-closed.
+pub(super) async fn query_connection_pid(
+    connection: &zbus::Connection,
+    sender: &str,
+) -> Option<u32> {
+    let unique_name = zbus::names::UniqueName::try_from(sender).ok()?;
+    let dbus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+    dbus.get_connection_unix_process_id(unique_name.into())
+        .await
+        .ok()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug)]
+struct Lease {
+    sender: String,
+    lease_id: u64,
+    deadline: Instant,
+    generation: u64,
+}
+
+impl Lease {
+    fn live_at(&self, now: Instant) -> bool {
+        now < self.deadline
+    }
+}
+
+#[derive(Debug)]
+struct CaptureState {
+    lease: Option<Lease>,
+    next_generation: u64,
+}
+
+/// Outcome of one expiry pass by a sleeper thread.
+enum Expiry {
+    /// The watched lease expired and was cleared (signal sent).
+    Cleared,
+    /// The watched lease was renewed past its old deadline; re-sleep.
+    Extended,
+    /// The watched lease is gone or superseded; the sleeper exits.
+    Gone,
+}
+
+/// Shared capture-pause state for one planner serving lifetime. Cloned
+/// endpoints share it through the `Arc`; the serving drainer and the
+/// expiry sleepers hold clones of the same `Arc`.
+#[derive(Debug)]
+pub(super) struct CapturePause {
+    host: Host,
+    state: Mutex<CaptureState>,
+    /// Serializes decide+emit across handlers, the drainer, and expiry
+    /// sleepers so signals cannot leave in transition-reversed order.
+    emit_lock: async_lock::Mutex<()>,
+    /// Wakes expiry sleepers when the lease or its deadline changes,
+    /// so a renewal re-times the sleeper promptly whether it extends
+    /// or shortens the deadline, and a release lets it exit at once
+    /// instead of sleeping out the old TTL.
+    expiry_changed: Condvar,
+    // Deliberately no stored `zbus::Connection`: the object server
+    // holds the endpoint that holds this state, so a strong
+    // connection here would close a reference cycle
+    // (connection -> object server -> endpoint -> capture state ->
+    // connection) and leak the serving lifetime. Emissions borrow
+    // the caller's connection instead: handlers pass theirs, the
+    // drainer passes its serving connection, and each expiry
+    // watcher holds a clone only for its lease's lifetime, exiting
+    // on release so the idle state holds no cycle.
+}
+
+impl CapturePause {
+    pub(super) fn new(host: Host) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            state: Mutex::new(CaptureState {
+                lease: None,
+                next_generation: 1,
+            }),
+            emit_lock: async_lock::Mutex::new(()),
+            expiry_changed: Condvar::new(),
+        })
+    }
+
+    async fn emit_paused(&self, connection: &zbus::Connection, paused: bool) {
+        if self.host != Host::Gnome {
+            return;
+        }
+        // The declared signal on `PlannerEndpoint` owns the member
+        // name and signature (introspection advertises both); this
+        // only borrows a connection to build its emitter. Off-handler
+        // callers (drainer, expiry watcher) pass the serving
+        // connection they already hold.
+        if let Ok(emitter) = zbus::object_server::SignalEmitter::new(connection, OBJECT) {
+            let _ = PlannerEndpoint::capture_pause_changed(emitter, paused).await;
+        }
+    }
+
+    /// Arm (or idempotently renew) the single lease for `sender`.
+    /// `sender_disconnected` is re-checked under the state lock at
+    /// arm time, in the same critical section as the bind: the
+    /// drainer records the disconnect fence before its release hook
+    /// consults this state, so a disconnect processed before the
+    /// bind is seen and refused here, and one processed after the
+    /// bind is released by that hook under the same state lock.
+    pub(super) async fn begin(
+        self: &Arc<Self>,
+        connection: &zbus::Connection,
+        sender: &str,
+        lease_id: u64,
+        ttl_ms: u32,
+        sender_disconnected: &(dyn Fn() -> bool + Sync),
+    ) -> Result<&'static str, CapturePauseError> {
+        let _emit = self.emit_lock.lock().await;
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(u64::from(ttl_ms));
+        enum Arm {
+            Renewed,
+            Fresh {
+                generation: u64,
+                emit_true: bool,
+                had_existing: bool,
+            },
+        }
+        let decision = {
+            let mut state = lock(&self.state);
+            if sender_disconnected() {
+                return Err(CapturePauseError::Unauthorized);
+            }
+            match state.lease.as_ref() {
+                Some(lease)
+                    if lease.live_at(now)
+                        && lease.sender == sender
+                        && lease.lease_id == lease_id =>
+                {
+                    Arm::Renewed
+                }
+                Some(lease) if lease.live_at(now) => {
+                    return Err(CapturePauseError::Busy);
+                }
+                existing => {
+                    let had_existing = existing.is_some();
+                    let generation = state.next_generation;
+                    state.next_generation = state.next_generation.checked_add(1).unwrap_or(1);
+                    state.lease = Some(Lease {
+                        sender: sender.to_owned(),
+                        lease_id,
+                        deadline,
+                        generation,
+                    });
+                    self.expiry_changed.notify_all();
+                    Arm::Fresh {
+                        generation,
+                        emit_true: !had_existing,
+                        had_existing,
+                    }
+                }
+            }
+        };
+        let mut result = Ok(CAPTURE_PAUSE_MODE_DIRECT);
+        let mut emit_true = false;
+        let mut emit_false = false;
+        match decision {
+            Arm::Renewed => {
+                let mut state = lock(&self.state);
+                if let Some(lease) = state.lease.as_mut() {
+                    lease.deadline = deadline;
+                    self.expiry_changed.notify_all();
+                }
+            }
+            Arm::Fresh {
+                generation,
+                emit_true: fresh_emit_true,
+                had_existing,
+            } => {
+                // The sleeper is spawned before the signal so no
+                // expiry can be missed; spawning under the emission
+                // lock only parks that sleeper on the lock if the TTL
+                // lapses first. A spawn failure rolls the arm back:
+                // when an expired lease was being reclaimed the
+                // adapter was left paused by it and its sleeper will
+                // now go silent, so the rollback itself must emit
+                // the release; a fresh arm emitted nothing yet.
+                match self.spawn_expiry_watcher(generation, connection) {
+                    Ok(()) => emit_true = fresh_emit_true,
+                    Err(_) => {
+                        let mut state = lock(&self.state);
+                        if state
+                            .lease
+                            .as_ref()
+                            .is_some_and(|lease| lease.generation == generation)
+                        {
+                            state.lease = None;
+                            self.expiry_changed.notify_all();
+                        }
+                        emit_false = had_existing;
+                        result = Err(CapturePauseError::Unavailable);
+                    }
+                }
+            }
+        }
+        drop(decision);
+        if emit_true {
+            self.emit_paused(connection, true).await;
+        } else if emit_false {
+            self.emit_paused(connection, false).await;
+        }
+        result
+    }
+
+    /// Extend the bound lease. Never resurrects: an expired lease is
+    /// cleared (emitting the release) and answered `StaleLease`.
+    pub(super) async fn renew(
+        &self,
+        connection: &zbus::Connection,
+        sender: &str,
+        lease_id: u64,
+        ttl_ms: u32,
+    ) -> Result<(), CapturePauseError> {
+        let _emit = self.emit_lock.lock().await;
+        let now = Instant::now();
+        let mut emit_false = false;
+        let result = {
+            let mut state = lock(&self.state);
+            let matches = |lease: &Lease| lease.sender == sender && lease.lease_id == lease_id;
+            match state.lease.as_ref() {
+                Some(lease) if matches(lease) && lease.live_at(now) => {
+                    if let Some(lease) = state.lease.as_mut() {
+                        lease.deadline = now + Duration::from_millis(u64::from(ttl_ms));
+                        self.expiry_changed.notify_all();
+                    }
+                    Ok(())
+                }
+                Some(lease) if matches(lease) => {
+                    state.lease = None;
+                    self.expiry_changed.notify_all();
+                    emit_false = true;
+                    Err(CapturePauseError::StaleLease)
+                }
+                _ => Err(CapturePauseError::StaleLease),
+            }
+        };
+        if emit_false {
+            self.emit_paused(connection, false).await;
+        }
+        result
+    }
+
+    /// Release the bound lease. A lease whose deadline passed but
+    /// whose sleeper has not reaped it yet still ends successfully
+    /// here (mirroring the reference recorder handler); an already
+    /// reaped or foreign lease is `StaleLease` and touches nothing.
+    pub(super) async fn end(
+        &self,
+        connection: &zbus::Connection,
+        sender: &str,
+        lease_id: u64,
+    ) -> Result<(), CapturePauseError> {
+        let _emit = self.emit_lock.lock().await;
+        let result = {
+            let mut state = lock(&self.state);
+            let matches = state
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.sender == sender && lease.lease_id == lease_id);
+            if matches {
+                state.lease = None;
+                self.expiry_changed.notify_all();
+                Ok(())
+            } else {
+                Err(CapturePauseError::StaleLease)
+            }
+        };
+        if result.is_ok() {
+            self.emit_paused(connection, false).await;
+        }
+        result
+    }
+
+    /// Drainer hook for a unique-sender disconnect. Called from the
+    /// serving receive thread after the disconnect was recorded in
+    /// the authorization cache, so a racing `begin` either sees the
+    /// record and refuses, or arms first and is released here.
+    /// Blocks only when this sender holds the lease (fast path), then
+    /// on the emission lock for one best-effort signal.
+    pub(super) fn release_on_disconnect(&self, sender: &str, connection: &zbus::Connection) {
+        {
+            let state = lock(&self.state);
+            if !state
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.sender == sender)
+            {
+                return;
+            }
+        }
+        async_io::block_on(async {
+            let _emit = self.emit_lock.lock().await;
+            let cleared = {
+                let mut state = lock(&self.state);
+                let matches = state
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.sender == sender);
+                if matches {
+                    state.lease = None;
+                    self.expiry_changed.notify_all();
+                }
+                matches
+            };
+            if cleared {
+                self.emit_paused(connection, false).await;
+            }
+        });
+    }
+
+    fn spawn_expiry_watcher(
+        self: &Arc<Self>,
+        generation: u64,
+        connection: &zbus::Connection,
+    ) -> std::io::Result<()> {
+        // The watcher holds this connection clone only until its
+        // lease resolves (release notifies it to exit at once;
+        // expiry and supersession likewise), so it cannot close
+        // an idle-lifetime reference cycle.
+        let capture = Arc::clone(self);
+        let connection = connection.clone();
+        std::thread::Builder::new()
+            .name("planner-capture-pause-expiry".to_owned())
+            .spawn(move || capture.run_expiry_watcher(generation, &connection))
+            .map(|_| ())
+    }
+
+    /// Block on the expiry condvar until the watched lease's deadline
+    /// (recomputed after every wake, so renewals re-time it whether
+    /// they extend or shorten it, and releases or supersession wake
+    /// it to exit at once), then expire it if still due. One thread
+    /// per arm; it exits when its generation is released,
+    /// superseded, or expired.
+    fn run_expiry_watcher(&self, generation: u64, connection: &zbus::Connection) {
+        loop {
+            let mut state = lock(&self.state);
+            let wait = match state
+                .lease
+                .as_ref()
+                .filter(|lease| lease.generation == generation)
+            {
+                None => return,
+                Some(lease) => lease.deadline.saturating_duration_since(Instant::now()),
+            };
+            if wait.is_zero() {
+                drop(state);
+                match self.expire_if_due(generation, connection) {
+                    Expiry::Cleared | Expiry::Gone => return,
+                    Expiry::Extended => continue,
+                }
+            }
+            state = match self.expiry_changed.wait_timeout(state, wait) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+            drop(state);
+        }
+    }
+
+    fn expire_if_due(&self, generation: u64, connection: &zbus::Connection) -> Expiry {
+        async_io::block_on(async {
+            let _emit = self.emit_lock.lock().await;
+            let now = Instant::now();
+            let outcome = {
+                let mut state = lock(&self.state);
+                match state.lease.as_ref() {
+                    Some(lease) if lease.generation == generation && !lease.live_at(now) => {
+                        state.lease = None;
+                        self.expiry_changed.notify_all();
+                        Expiry::Cleared
+                    }
+                    Some(lease) if lease.generation == generation => Expiry::Extended,
+                    _ => Expiry::Gone,
+                }
+            };
+            if matches!(outcome, Expiry::Cleared) {
+                self.emit_paused(connection, false).await;
+            }
+            outcome
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_paused(&self) -> bool {
+        let state = lock(&self.state);
+        state
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.live_at(Instant::now()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn lease_sender(&self) -> Option<String> {
+        lock(&self.state)
+            .lease
+            .as_ref()
+            .map(|lease| lease.sender.clone())
+    }
+}

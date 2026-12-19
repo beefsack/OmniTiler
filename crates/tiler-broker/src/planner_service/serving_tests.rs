@@ -785,6 +785,7 @@ fn startup_closed_barrier_eof_does_not_log_receive_ended() {
         messages,
         &endpoint.world,
         &auth,
+        Some(endpoint.capture_pause.as_ref()),
         Some(&our_unique),
         &log,
     );
