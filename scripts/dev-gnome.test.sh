@@ -132,6 +132,15 @@ sed -i "s|__FAKE_TARGET__|$FAKE_TARGET|g" "$FAKE_BIN/cargo"
 REAL_JQ="$(type -a jq 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
 REAL_MV="$(type -a mv 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
 REAL_CP="$(type -a cp 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
+REAL_RM="$(type -P rm)"
+cat > "$FAKE_BIN/rm" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${DEV_GNOME_TEST_BACKUP_REMOVE_FAIL:-}" && "${*: -1}" == */.omnitiler-restage-old.* ]]; then
+  exit 1
+fi
+exec "__REAL_RM__" "$@"
+EOF
+sed -i "s|__REAL_RM__|$REAL_RM|g" "$FAKE_BIN/rm"
 cat > "$FAKE_BIN/jq" <<'EOF'
 #!/usr/bin/env bash
 if [[ -n "${DEV_GNOME_TEST_JQ_FAIL:-}" ]]; then
@@ -223,7 +232,7 @@ export REAL_BASH
 run_script() {
   local data="$1" config="$2" runtime="$3" display="$4"
   shift 4
-  env PATH="$FAKE_BIN:$PATH" \
+  env PATH="${DEV_GNOME_TEST_NO_JQ_BIN:-"$FAKE_BIN:$PATH"}" \
     HOME="$WORK/home" \
     XDG_DATA_HOME="$data" \
     XDG_CONFIG_HOME="$config" \
@@ -237,22 +246,18 @@ run_script() {
     DEV_GNOME_TEST_JQ_FAIL="${DEV_GNOME_TEST_JQ_FAIL:-}" \
     DEV_GNOME_TEST_MV_RACE="${DEV_GNOME_TEST_MV_RACE:-}" \
     DEV_GNOME_TEST_MV_RACE_MARKER="$WORK/mv-race.marker" \
-    DEV_GNOME_TEST_MV_LOG="$WORK/mv.log" \
+    DEV_GNOME_TEST_BACKUP_REMOVE_FAIL="${DEV_GNOME_TEST_BACKUP_REMOVE_FAIL:-}" \
     DEV_GNOME_TEST_CP_RACE="${DEV_GNOME_TEST_CP_RACE:-}" \
     DEV_GNOME_TEST_CP_RACE_MARKER="$WORK/cp-race.marker" \
     DEV_GNOME_TEST_EXTENSIONS_LIST="${DEV_GNOME_TEST_EXTENSIONS_LIST:-}" \
     DEV_GNOME_TEST_EXTENSIONS_LOG="$WORK/extensions.log" \
-    DEV_GNOME_TEST_HIDE_JQ="${DEV_GNOME_TEST_HIDE_JQ:-}" \
-    "$REAL_BASH" -c 'if [[ -n "${DEV_GNOME_TEST_HIDE_JQ:-}" ]]; then
-      # Hide only the fake jq (the script under test must not find
-      # jq in PATH for fresh --live); every other tool stays put.
-      NOJQ_BIN="$(mktemp -d)"
-      for tool in "$FAKE_BIN"/*; do
-        [[ "$(basename -- "$tool")" == jq ]] || ln -s -- "$tool" "$NOJQ_BIN/"
-      done
-      export PATH="$NOJQ_BIN:${PATH#"$FAKE_BIN:"}"
-    fi
-    exec "$REAL_BASH" "$1" "${@:2}"' _ "$REPO_ROOT/scripts/dev-gnome.sh" "$@"
+    DEV_GNOME_TEST_NO_JQ_BIN="${DEV_GNOME_TEST_NO_JQ_BIN:-}" \
+    "$REAL_BASH" -uc '
+      if [[ -n "$DEV_GNOME_TEST_NO_JQ_BIN" ]] && command -v jq >/dev/null 2>&1; then
+        printf "no-jq test unexpectedly found jq\n" >&2
+        exit 1
+      fi
+      exec "$REAL_BASH" "$@"' _ "$REPO_ROOT/scripts/dev-gnome.sh" "$@"
 }
 
 OUT="$WORK/out.log"
@@ -534,11 +539,16 @@ ok 'live stamps the install marker and still refuses to overwrite it'
 # Fresh --live must not require jq: the bundle is trusted repo
 # content and is only stamped with the exact marker line.
 fresh_case live-no-jq
-DEV_GNOME_TEST_CARGO_FAIL=1
-DEV_GNOME_TEST_HIDE_JQ=1
-invoke --live
-DEV_GNOME_TEST_HIDE_JQ=
-DEV_GNOME_TEST_CARGO_FAIL=
+no_jq_bin="$WORK/no-jq-bin"
+mkdir -- "$no_jq_bin"
+ln -s -- "$REAL_BASH" "$no_jq_bin/bash"
+for tool in cp dirname env grep mkdir mktemp rm stat; do
+  ln -s -- "$(type -P "$tool")" "$no_jq_bin/$tool"
+done
+for tool in gnome-shell gnome-extensions npm glib-compile-schemas; do
+  ln -s -- "$FAKE_BIN/$tool" "$no_jq_bin/$tool"
+done
+DEV_GNOME_TEST_NO_JQ_BIN="$no_jq_bin" invoke --live
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live without jq exited $CODE"; }
 assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
 ok 'fresh live stages the marked install without jq'
@@ -719,6 +729,19 @@ assert_contains "$OUT" 'refusing to restage through a symlinked path component'
   || fail 'path-symlink restage modified the install through the symlink'
 ok 'restage refuses a symlinked component in the extensions path'
 
+fresh_case restage-data-symlink
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for data-symlink restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+mv -- "$DATA" "$CASE/real-data"
+ln -s -- "$CASE/real-data" "$DATA"
+DATA="$DATA///" invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "data-symlink restage exited $CODE, expected 1"
+assert_contains "$OUT" 'refusing to restage through a symlinked path component'
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'data-symlink restage modified the install through the symlink'
+ok 'restage refuses a symlinked XDG data root with trailing slashes'
+
 # Unparseable metadata (jq failure) is refused, never guessed.
 fresh_case restage-jq-fail
 invoke --live
@@ -741,7 +764,6 @@ fresh_case restage-foreign-race
 invoke --live
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for foreign-race restage exited $CODE"; }
 printf 'previous bundle\n' > "$INSTALL/extension.js"
-rm -f -- "$WORK/mv-race.marker" "$WORK/mv.log" "$WORK/cp-race.marker"
 DEV_GNOME_TEST_MV_RACE=foreign
 invoke --live-restage
 DEV_GNOME_TEST_MV_RACE=
@@ -778,6 +800,23 @@ backup_path="$(find "$(dirname -- "$INSTALL")" -maxdepth 2 -path '*/.omnitiler-r
 [[ "$(cat "$backup_path/foreign.txt")" == 'foreign sentinel' ]] || fail 'rollback modified a foreign backup'
 [[ "$(cat "$backup_path.saved/extension.js")" == 'previous bundle' ]] || fail 'rollback removed the displaced previous install'
 ok 'restage does not restore a backup whose identity changed'
+
+fresh_case restage-backup-remove-failure
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for backup-removal failure exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+DEV_GNOME_TEST_BACKUP_REMOVE_FAIL=1 invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "backup-removal failure exited $CODE, expected 1"
+assert_contains "$OUT" 'could not remove the previous-install backup'
+if grep -Fq -- 'could not restore' "$OUT"; then
+  fail 'restage attempted rollback after successfully replacing the install'
+fi
+[[ "$(cat "$INSTALL/extension.js")" == 'fake extension bundle' ]] \
+  || fail 'backup-removal failure undid the restage'
+backup_path="$(find "$(dirname -- "$INSTALL")" -maxdepth 2 -path '*/.omnitiler-restage-old.*/previous' -print -quit)"
+[[ "$(cat "$backup_path/extension.js")" == 'previous bundle' ]] \
+  || fail 'backup-removal failure discarded the previous install'
+ok 'backup removal failure leaves the successful restage in place without rollback'
 
 # Race: the gnome-shell ancestor is swapped for a symlink after the
 # bundle copy. Restage must recheck the whole path before creating

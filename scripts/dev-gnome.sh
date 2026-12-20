@@ -52,6 +52,9 @@ is_staged_install() {
 # rename swap outside the user's extension directory.
 restage_path_has_symlink() {
   local data_root="$1"
+  while [[ "$data_root" != / && "$data_root" == */ ]]; do
+    data_root="${data_root%/}"
+  done
   [[ -L "$data_root" ]] && return 0
   [[ -d "$data_root" ]] || return 1
   [[ -L "$data_root/gnome-shell" ]] && return 0
@@ -188,7 +191,7 @@ rm_owned_dir() {
 cleanup() {
   if [[ -n "$partial" ]]; then
     rm_owned_dir "$partial" "${partial_identity:-}" \
-      || printf 'error: staged restage directory preserved at %s; remove it manually\n' "$partial" >&2
+      || printf 'error: could not remove the staging directory at %s\n' "$partial" >&2
   fi
   if [[ -n "$backup" ]] && ! has_identity "$backup" "$backup_identity"; then
     printf 'warning: leaving backup path %s alone (path identity changed)\n' "$backup" >&2
@@ -286,10 +289,10 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
     # extension install - no autostart entry is staged or rolled
     # back here.
     if restage_path_has_symlink "$data_root"; then
-      die "refusing to restage through a symlinked path component under $data_root (gnome-shell/extensions/$uuid); leaving the staged directories alone for inspection"
+      die "refusing to restage through a symlinked path component under $data_root (gnome-shell/extensions/$uuid)"
     fi
     has_identity "$install_root" "$install_root_identity" \
-      || die "refusing to restage: the extensions directory at $install_root changed since staging; leaving the staged directories alone for inspection"
+      || die "refusing to restage: the extensions directory at $install_root changed since staging"
     is_staged_install "$install" \
       || die "refusing to restage $install: it changed since preflight and is no longer a marked staged install; leaving it alone"
     mv_no_clobber "$install" "$backup/previous" "$staged_install_identity" \
@@ -300,14 +303,15 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
     partial=
     is_staged_install "$install" \
       || die "the restaged install at $install failed ownership verification"
+    # The new install is verified; backup disposal must not trigger rollback.
+    old_backup="$backup" old_backup_identity="$backup_identity"
+    backup= backup_identity=
     if ! has_identity "$install_root" "$install_root_identity" ||
-      ! has_identity "$backup/previous" "$staged_install_identity"; then
-      die "restaged $install but the backup path changed; leaving $backup alone"
+      ! has_identity "$old_backup/previous" "$staged_install_identity"; then
+      die "restaged $install but the backup path changed; leaving $old_backup alone"
     fi
-    rm_owned_dir "$backup" "$backup_identity" \
-      || die "restaged $install but could not remove the previous-install backup at $backup"
-    backup=
-    backup_identity=
+    rm_owned_dir "$old_backup" "$old_backup_identity" \
+      || die "restaged $install but could not remove the previous-install backup at $old_backup"
   fi
   if [[ -n "$shortcut_recovery" ]]; then
     autostart_dir="$(dirname -- "$autostart_dest")"
