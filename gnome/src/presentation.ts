@@ -5,7 +5,7 @@
 // the submitted witness, the drag-preview join against the input
 // tracker's exact active grab, the overlay renderer's host ports
 // (live joins, per-output paint gate, St widget factory), and the
-// read-only top-bar pager projection. No layout policy lives here:
+// top-bar pager projection. No layout policy lives here:
 // core owns eligibility, group geometry and workspace selection,
 // and every failure path hides overlays and clears the pager
 // projection instead of painting stale shapes.

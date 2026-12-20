@@ -15,6 +15,7 @@ import {
     buildSettingsRequest,
     buildWaitRequest,
     compareU64,
+    encodeInlineCommands,
     incrementU64,
     isCanonicalU64,
     isCoreWorldReply,
@@ -33,7 +34,7 @@ import {
     type HandshakeReply,
     type HostCapabilities,
     type SettingsReply,
-    type WorldCommand,
+    type WorldInlineCommandEntry,
     type WorldReply,
     type WorldRejection,
     type WorldWaitReply,
@@ -577,7 +578,7 @@ export class GnomeWorldClient {
         return { status: "ok", value: reply };
     }
 
-    private inlineJson(commands: readonly WorldCommand[] | undefined): string | null | undefined {
+    private inlineJson(commands: readonly WorldInlineCommandEntry[] | undefined): string | null | undefined {
         if (commands === undefined || commands.length === 0) {
             return undefined;
         }
@@ -587,12 +588,16 @@ export class GnomeWorldClient {
         if (commands.length > MAX_INLINE_COMMANDS) {
             return null;
         }
-        // Serialized by the caller-shaped shared command rows. The raw
-        // JSON spellings are the shared WorldCommand objects; JSON is
-        // spelled here once (commands carry no nested free text beyond
-        // bounded ids/tokens validated broker-side).
+        // Serialized by the shared typed inline encoder: proofless
+        // entries keep their plain spelling, entries carrying a
+        // `rendererInput` proof are canonicalized, and any invalid
+        // proof refuses the whole batch (null) instead of encoding
+        // or silently dropping the proof.
         try {
-            const text = JSON.stringify(commands);
+            const text = encodeInlineCommands(commands);
+            if (text === null) {
+                return null;
+            }
             return utf8ByteLength(text) > WORLD_MAX_REQUEST_BYTES ? null : text;
         } catch (error) {
             void error;
@@ -602,7 +607,7 @@ export class GnomeWorldClient {
 
     async capture(
         innerReportJson: string,
-        opts?: { readonly inlineCommands?: readonly WorldCommand[]; readonly nativeInvalid?: string },
+        opts?: { readonly inlineCommands?: readonly WorldInlineCommandEntry[]; readonly nativeInvalid?: string },
     ): Promise<GnomeClientOutcome<GnomeCaptureOutcome>> {
         if (this.disposed) {
             return localTransport("unavailable", "client disposed");

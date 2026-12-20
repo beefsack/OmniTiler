@@ -22,6 +22,7 @@ import type {
     ApplicationIdentity,
     HostCapabilities,
     WorldCommand,
+    WorldInlineCommandEntry,
     WorldReply,
 } from "../../ts/world-client/src/index";
 import { MAX_INLINE_COMMANDS } from "../../ts/world-client/src/index";
@@ -36,7 +37,7 @@ import {
     type GnomeShortcutConstants,
 } from "./shortcuts";
 import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
-import { GnomeTopBarPager } from "./pager";
+import { GnomeTopBarPager, type PagerWorkspaceSelectionEntry } from "./pager";
 import {
     GnomePresentationAdapter,
     createNativePresentationPort,
@@ -159,7 +160,7 @@ interface RuntimeState {
     // accepts never puts live chords on an unaccepted bind.
     brokerCapturePaused: boolean;
     unwatchCapturePause: (() => void) | null;
-    commandQueue: WorldCommand[];
+    commandQueue: WorldInlineCommandEntry[];
     clutterFilterId: number | null;
     captureWakeId: number | null;
     grabWindow: WindowLike | null;
@@ -205,6 +206,11 @@ interface RuntimeState {
     // pause retains the mapping (the lease gates capture, not
     // world authority).
     workspaceBindings: Map<string, string>;
+    // Reverse proof for pager identities: (out, logicalId) pairs
+    // derived once per publish from the final unambiguous live
+    // forward map above (never a per-row rescan). Replaced and
+    // cleared together with it, under the same generation stamp.
+    workspaceBoundIdentities: Set<string>;
     workspaceBindingsGeneration: number;
     waitEpoch: number;
     disposed: boolean;
@@ -264,6 +270,7 @@ function createState(): RuntimeState {
         settingsGeneration: 0,
         settingsAcceptedGeneration: -1,
         workspaceBindings: new Map<string, string>(),
+        workspaceBoundIdentities: new Set<string>(),
         workspaceBindingsGeneration: -1,
         waitEpoch: 0,
         disposed: false,
@@ -287,6 +294,7 @@ function clearRetained(state: RuntimeState): void {
     state.gestureOverflowLogged = false;
     state.focusFollowsCursorAttemptedAtBind = false;
     state.workspaceBindings.clear();
+    state.workspaceBoundIdentities.clear();
     state.workspaceBindingsGeneration = -1;
     // Generation loss: overlays strict-hide and the pager
     // projection clears with the retained lanes above.
@@ -426,7 +434,7 @@ function cancelCaptureWake(state: RuntimeState): void {
 // queue, woken onto the next capture in press order. Refusal
 // (disposed, queue at the shared inline cap) is reported to the
 // binder, which fails the press closed through onFailed.
-function submitInlineCommand(state: RuntimeState, command: WorldCommand, token: string): boolean {
+function submitInlineCommand(state: RuntimeState, command: WorldInlineCommandEntry, token: string): boolean {
     if (state.disposed || state.commandQueue.length >= MAX_INLINE_COMMANDS) {
         state.log.warn(`shortcut submission refused token=${token}`);
         return false;
@@ -466,6 +474,7 @@ function setCapturePausedLane(state: RuntimeState, brokerPaused: boolean): void 
 
 export interface WorkspaceBindingsState {
     workspaceBindings: Map<string, string>;
+    workspaceBoundIdentities: Set<string>;
     workspaceBindingsGeneration: number;
 }
 
@@ -505,7 +514,94 @@ export function publishWorkspaceBindings(
         next.set(key, row.id);
     }
     state.workspaceBindings = next;
+    // Reverse (out, logicalId) proof derived once from the reply
+    // rows gated by final forward-map equality: a row enters only
+    // when the finished forward map still binds its exact native
+    // cell to its logical id, so ambiguous native cells (dropped
+    // above) fail closed for every claimant. The wire parser
+    // already enforces unique (out, id); the identity conflict
+    // branch keeps direct synthetic calls fail-closed too.
+    // Bounded by the reply rows, replaced wholesale here, and
+    // cleared with the forward authority in clearRetained.
+    const boundIdentities = new Set<string>();
+    const conflictedIdentities = new Set<string>();
+    const identityNative = new Map<string, string>();
+    for (const row of rows) {
+        if (row.out === "" || row.bind === "" || row.id === "" || !row.exist) {
+            continue;
+        }
+        const nativeKey = workspaceBindingKey(row.out, row.bind);
+        if (next.get(nativeKey) !== row.id) {
+            continue;
+        }
+        const identity = `${row.out}\u0000${row.id}`;
+        if (conflictedIdentities.has(identity)) {
+            continue;
+        }
+        const priorNative = identityNative.get(identity);
+        if (priorNative !== undefined && priorNative !== nativeKey) {
+            boundIdentities.delete(identity);
+            conflictedIdentities.add(identity);
+            continue;
+        }
+        identityNative.set(identity, nativeKey);
+        boundIdentities.add(identity);
+    }
+    state.workspaceBoundIdentities = boundIdentities;
     state.workspaceBindingsGeneration = generation;
+}
+
+// The bound logical id for one rendered pager identity, or null
+// when the accepted snapshot proves nothing for it. O(1) against
+// the reverse proof publishWorkspaceBindings derived from the
+// final unambiguous live bindings: unbound rows (no native bind),
+// exiting rows (`exist` false, dropped at publish) and ambiguous
+// cells (dropped at publish) are simply absent and fail closed.
+// This proves the captured identity only; it never resolves a
+// different target from it.
+export function boundLogicalWorkspaceId(
+    state: WorkspaceBindingsState,
+    out: string,
+    wsId: string,
+): string | null {
+    if (out === "" || wsId === "") {
+        return null;
+    }
+    return state.workspaceBoundIdentities.has(`${out}\u0000${wsId}`) ? wsId : null;
+}
+
+// Pager activation sink: re-prove the captured proof (never
+// retarget it), then enter the same bounded FIFO shortcuts use.
+// Dead generation, unaccepted settings, an unbound capture lane,
+// or a binding that no longer proves the exact captured (out,
+// logical id) refuses fail-closed with nothing queued. The
+// capture-pause lease gates shortcut capture only, so it does
+// not gate pager clicks on the already-mounted panel surface.
+function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerWorkspaceSelectionEntry): boolean {
+    try {
+        if (state.disposed
+            || state.client === null || !state.client.bound
+            || state.workspaceBindingsGeneration !== state.settingsGeneration
+            || state.settingsAcceptedGeneration !== state.settingsGeneration) {
+            return false;
+        }
+        // The typed entry already carries exactly a
+        // select-workspace command with a workspace-target proof;
+        // the remaining runtime checks are authority, not shape:
+        // the proof must name the command's own target, and the
+        // accepted bindings must still prove that exact identity.
+        const target = entry.rendererInput.target;
+        if (target.out !== entry.out || target.ws !== entry.ws) {
+            return false;
+        }
+        if (boundLogicalWorkspaceId(state, entry.out, entry.ws) !== entry.ws) {
+            return false;
+        }
+        return submitInlineCommand(state, entry, "pager");
+    } catch (error) {
+        void error;
+        return false;
+    }
 }
 
 // Press-time target for toggle-workspace-tiling: the focused
@@ -2137,10 +2233,32 @@ export default class OmnitilerExtension extends Extension {
         // and the focus-follows-cursor gate; no foreign settings
         // object is ever written or read for shortcuts.
         state.extensionSettings = state.debugSettings;
-        // Probe + attach the read-only top-bar pager BEFORE the
-        // client is constructed: the declared nonOverlayPager
-        // capability is this attach verdict for the whole enable.
-        const topBarPager = new GnomeTopBarPager({ logger: state.log });
+        // Probe + attach the top-bar pager BEFORE the client is
+        // constructed: the declared nonOverlayPager capability is
+        // this attach verdict for the whole enable. Row activation
+        // resolves only through the accepted-reply binding snapshot
+        // and submits through the bounded inline FIFO.
+        const topBarPager = new GnomeTopBarPager({
+            logger: state.log,
+            workspaceBound: (out: string, wsId: string): boolean => {
+                try {
+                    if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
+                        return false;
+                    }
+                    return boundLogicalWorkspaceId(state, out, wsId) === wsId;
+                } catch (error) {
+                    void error;
+                    return false;
+                }
+            },
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean =>
+                submitPagerWorkspaceSelection(state, entry),
+            // Rendered-row generation fence: a broker/settings
+            // generation change retires stamps drawn before it,
+            // even if the replacement generation rebinds the same
+            // logical id on the same output.
+            generation: (): number => state.settingsGeneration,
+        });
         let pagerReady = false;
         try {
             topBarPager.attach();

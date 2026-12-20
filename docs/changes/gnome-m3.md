@@ -4,15 +4,15 @@ Deliver the Wave 3 M3 renderer in the GNOME Shell extension on the existing
 world v4 connection. Core retains eligibility, group membership, preview
 geometry and workspace selection. The extension owns native liveness, anchor
 and stacking proof, actor visibility and the pager's display.
-No new window writes, contract changes, lock lifecycle changes or idle motion
-sources. Keep the overlay and pager implementations out of `extension.ts`.
+No new window writes, lock lifecycle changes or idle motion sources. Keep the
+overlay and pager implementations out of `extension.ts`.
 
 - Feed truthful renderer observations through the shared capture and join
   accepted border descriptors to the live foreground and its frame events.
 - Render the shared underlay and move-preview results; hide immediately when
   native evidence is lost, on Overview, and on fullscreen-occupied outputs.
-- Use a Shell top-bar menu for the read-only logical workspace pager. Keep
-  selection off pending a decision on the existing broker proof gap below.
+- Use a Shell top-bar menu for the logical workspace pager, with selection
+  proved through the shared world v4 command path.
 - Cover the native boundary. The M2 shortcut warning and extension-level
   release conversion regression landed in `e713e18c`. Keep real compositor,
   animation and direct-scanout proof in the [fixture-only GNOME live
@@ -21,26 +21,19 @@ sources. Keep the overlay and pager implementations out of `extension.ts`.
 
 ## Pager command proof
 
-Tentative: declare `nonOverlayPager: true` for the passive Shell
-surface, but don't make a workspace row an actionable control. `DescribeWorld`
-stamps `cmdSeq` and `command` null in
-[`capture.rs`](../../crates/tiler-broker/src/world_broker/capture.rs); it
-forwards `inlineCommands` as queued typed commands. Core's
-[`world_run_v4.rs`](../../crates/tiler-core/src/world_run_v4.rs) sets
-`renderer_input: None` for those commands, because only the report command
-can carry its `RendererInput` today. The rendered output/workspace/revision
-therefore cannot travel with the command as the world contract requires.
-The passive pager is useful without bypassing core's stale-target fence.
-Reverse the deferment only after approval of either a neutral wire lane
-carrying per-command renderer proof or an explicit scope/contract waiver.
+Decided (#37, option (a), User 2026-12-20): carry optional per-command
+`rendererInput` through the [shared broker command lanes](../porting/world-contract.md#linux-broker-inline-command-batches).
+Submit selection only with the menu's rendered revision and the exact logical
+output/workspace row from accepted world evidence. A vanished row must never
+select a replacement. Keep `nonOverlayPager: true` contingent on a mounted
+Shell surface; don't introduce overlay actors for the pager.
 
-Tentative: show an output-grouped logical row list rather than a miniature
+Tentative: keep the output-grouped logical row list rather than a miniature
 map. It directly represents the core's workspace order and current marker
-without a second geometry and hit-test surface. Revisit when actionable
-pager input is available. The separate Settings entry uses the planned
-`com.omnitiler.Settings.desktop` ID and displays an unavailable row without
-that entry; adding an executable fallback would bypass normal app launch
-integration.
+without a second geometry and hit-test surface. The separate Settings entry
+uses the planned `com.omnitiler.Settings.desktop` ID and displays an
+unavailable row without that entry; adding an executable fallback would
+bypass normal app launch integration.
 
 ## Native underlay proof
 
@@ -85,14 +78,18 @@ construction lives in `report.ts`; `extension.ts` retains capture ownership
 and native signal wiring, not renderer or pager implementation.
 
 Unreadable Overview state and unproved native transforms suppress paint.
-The pager's logical rows accept neither pointer nor keyboard focus, and
-only changes to visible rows rebuild the menu.
+Pager rebuilds do not submit commands; only activation of a proved row does.
 
 ## Offline evidence
 
-GNOME: 257 tests passed, including producer/broker conformance and offline
-Shell lifecycle tests. KWin: 1,585 passed; one pre-existing native-consumer
-check skipped without its optional native binaries. Both TypeScript
-checks, strict schema validation, Rust formatting, and the static
-anti-cheat check passed. The real-session fixture legs and pager command
-decision remain open.
+Initial M3: 257 GNOME tests passed, including producer/broker conformance
+and offline Shell lifecycle tests. KWin: 1,585 passed; one pre-existing
+native-consumer check skipped without its optional native binaries. Both
+TypeScript checks, strict schema validation, Rust formatting, and the
+static anti-cheat check passed.
+
+Pager selection: offline menu tests cover inert unproved rows and retired
+callbacks. The production GNOME entry and real broker evaluator select the
+exact logical workspace using the revision of the menu row that was
+activated, not a later cached revision. The real-session fixture legs
+remain open.

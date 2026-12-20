@@ -324,8 +324,17 @@ following steps, physical interactions and visual observations are user-owned.
    previous preview. Repeat with Escape and with the dragged fixture
    closed; no preview or commit survives either cancellation. Switch
    workspaces with a native control and check the top-bar menu's current
-   marker against the native active workspace on each switch. The
-   workspace rows are read-only; don't treat them as a selection route.
+   marker against the native active workspace on each switch. Activate a
+   bound, non-current row and check that Shell selects that exact workspace
+   and updates the marker. Repeat with keyboard menu activation. Confirm
+   opening and rebuilding the menu do not select anything on their own.
+   With dynamic workspaces enabled, leave the menu open on a non-current
+   workspace containing a single fixture and close that fixture so its
+   workspace vanishes. Try to activate the old row after the workspace is
+   gone: it must disappear, be inert, or refuse as `stale-render-target` if
+   the click reaches core. Check that an ordinal replacement is never
+   selected. If the row disappears too quickly to deliver a stale click,
+   record the UI check and mark the stale-click delivery unverified.
    When Shell reveals its top bar over a focused fullscreen fixture, the
    fullscreen output's logical workspace rows should remain visible
    without any window-group overlay. The GNOME pager is a list, so this

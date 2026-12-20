@@ -2,15 +2,16 @@
 // recording fakes mirroring GNOME 48+ PanelMenu.Button / PopupMenu
 // surface shapes (panelMenu.js Button with menu + add_child,
 // popupMenu.js PopupMenuItem/PopupSeparatorMenuItem/Ornament, and
-// Main.panel.addToStatusArea). Rows are read-only labels rendered
-// verbatim from core presentation rows; the only interactive item
-// is the Settings quick entry. No workspace selection gesture is
-// wired in this unit (broker cannot yet consume rendererInput).
+// Main.panel.addToStatusArea). Rows render verbatim from core
+// presentation rows; a row is reactive only when the host proves
+// its identity bound and the rendered revision is canonical, and
+// activation submits the stamp captured at render time. The
+// Settings quick entry stays separately interactive.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
-import { GnomeTopBarPager, gnomeTopBarPagerReady } from "../src/pager";
+import { GnomeTopBarPager, gnomeTopBarPagerReady, type PagerWorkspaceSelectionEntry } from "../src/pager";
 import { gjsFake } from "./gjs/state";
 import { __setPagerSurfacePresent } from "./gjs/main";
 import { PopupMenuItem } from "./gjs/popupMenu";
@@ -53,6 +54,37 @@ function labels(menu: FakePopupMenu): string[] {
     );
 }
 
+function boundKey(out: string, wsId: string): string {
+    return `${out}\u0000${wsId}`;
+}
+
+// A pager whose bound set the test can flip between updates and
+// whose activations record every submitted entry verbatim.
+function recordingPager(
+    bound: Set<string>,
+    submitted: PagerWorkspaceSelectionEntry[],
+    accept = true,
+    generation?: () => number,
+): GnomeTopBarPager {
+    return new GnomeTopBarPager({
+        workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+        onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+            submitted.push(entry);
+            return accept;
+        },
+        ...(generation !== undefined ? { generation } : {}),
+    });
+}
+
+function rowItem(menu: FakePopupMenu, label: string): PopupMenuItem {
+    const item = menu.items.find(
+        (candidate): candidate is PopupMenuItem =>
+            candidate instanceof PopupMenuItem && candidate.label.text === label,
+    );
+    assert.ok(item !== undefined, `pager row ${label} missing`);
+    return item;
+}
+
 function settingsItem(menu: FakePopupMenu): PopupMenuItem {
     const item = menu.items.find(
         (candidate): candidate is PopupMenuItem =>
@@ -73,7 +105,7 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
-    it("renders core rows grouped by output with current ornament, read-only", () => {
+    it("renders core rows grouped by output with current ornament, inert without activation wiring", () => {
         enablePagerSurface();
         assert.equal(gnomeTopBarPagerReady(), true);
         const pager = new GnomeTopBarPager();
@@ -278,6 +310,255 @@ describe("gnome top-bar pager", () => {
         assert.deepEqual(gjsFake.pagerPanelRemoves, ["omnitiler-pager"]);
         assert.equal(pager.ready, false);
         pager.update(rows, "rev-2");
+        pager.dispose();
+    });
+
+    it("activates a proved-bound row with its rendered stamp and leaves unproved rows inert", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-b")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            {
+                out: "HDMI-A-1",
+                workspaces: [
+                    ws({ id: "ws-a", label: "1", current: true }),
+                    ws({ id: "ws-b", label: "2" }),
+                ],
+            },
+        ];
+        pager.update(rows, "7");
+        const menu = menuOf(pager);
+        // No dispatch at rebuild time.
+        assert.deepEqual(submitted, []);
+        const unproved = rowItem(menu, "1");
+        assert.equal(unproved.params?.["reactive"], false);
+        assert.equal(unproved.params?.["can_focus"], false);
+        const proved = rowItem(menu, "2");
+        assert.equal(proved.params?.["reactive"], true);
+        assert.equal(proved.params?.["can_focus"], true);
+        unproved.__fireActivate();
+        assert.deepEqual(submitted, []);
+        proved.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-b",
+            rendererInput: { rev: "7", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
+        }]);
+        pager.dispose();
+    });
+
+    it("fails closed on a non-canonical revision even for a bound row", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "rev-1");
+        const item = rowItem(menuOf(pager), "1");
+        assert.equal(item.params?.["reactive"], false);
+        assert.equal(item.params?.["can_focus"], false);
+        item.__fireActivate();
+        assert.deepEqual(submitted, []);
+        pager.dispose();
+    });
+
+    it("retains the original rendered stamp on identical rows under a bumped revision", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
+        ];
+        pager.update(rows, "1");
+        const menu = menuOf(pager);
+        const rendered = rowItem(menu, "1");
+        // Identical display and identity at a newer revision: no
+        // rebuild, no submission, and the drawn stamp is kept.
+        pager.update(rows, "2");
+        assert.equal(rowItem(menu, "1"), rendered);
+        assert.deepEqual(submitted, []);
+        rendered.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-a",
+            rendererInput: { rev: "1", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-a" } },
+        }]);
+        pager.dispose();
+    });
+
+    it("rebuilds on binding loss under the same label and rejects the retired row", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
+        ];
+        pager.update(rows, "1");
+        const retired = rowItem(menuOf(pager), "1");
+        assert.equal(retired.params?.["reactive"], true);
+        // Same visible row, binding gone: rebuild inert, and the
+        // retired item's callback submits nothing.
+        bound.delete(boundKey("HDMI-A-1", "ws-a"));
+        pager.update(rows, "2");
+        const current = rowItem(menuOf(pager), "1");
+        assert.notEqual(current, retired);
+        assert.equal(current.params?.["reactive"], false);
+        assert.deepEqual(submitted, []);
+        retired.__fireActivate();
+        current.__fireActivate();
+        assert.deepEqual(submitted, []);
+        pager.dispose();
+    });
+
+    it("rebuilds on identity replacement under the same label without retargeting", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a"), boundKey("HDMI-A-1", "ws-b")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "1");
+        const retired = rowItem(menuOf(pager), "1");
+        // The row at this position disappears and is replaced by a
+        // different identity under the same label: the old item
+        // must not dispatch its stamp onto the replacement.
+        pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-b", label: "1" })] }], "2");
+        const current = rowItem(menuOf(pager), "1");
+        assert.notEqual(current, retired);
+        assert.deepEqual(submitted, []);
+        retired.__fireActivate();
+        assert.deepEqual(submitted, []);
+        current.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-b",
+            rendererInput: { rev: "2", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
+        }]);
+        pager.dispose();
+    });
+
+    it("rejects callbacks after clear and dispose with no extra submissions", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
+        ];
+        pager.update(rows, "1");
+        const beforeClear = rowItem(menuOf(pager), "1");
+        pager.clear();
+        beforeClear.__fireActivate();
+        assert.deepEqual(submitted, []);
+        pager.update(rows, "1");
+        const afterClear = rowItem(menuOf(pager), "1");
+        assert.notEqual(afterClear, beforeClear);
+        afterClear.__fireActivate();
+        assert.equal(submitted.length, 1);
+        pager.dispose();
+        afterClear.__fireActivate();
+        beforeClear.__fireActivate();
+        assert.equal(submitted.length, 1);
+    });
+
+    it("rejects a stamp drawn before a host generation change even when the identity rebinds", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        let generation = 1;
+        const pager = recordingPager(bound, submitted, true, (): number => generation);
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
+        ];
+        pager.update(rows, "1");
+        const before = rowItem(menuOf(pager), "1");
+        // The generation changes and the same logical identity is
+        // bound again there: the pre-change stamp must not submit
+        // into the new generation.
+        generation = 2;
+        before.__fireActivate();
+        assert.deepEqual(submitted, []);
+        // The covering projection in the new generation rebuilds
+        // the row (generation is in the fingerprint) and its fresh
+        // stamp submits normally.
+        pager.update(rows, "1");
+        const after = rowItem(menuOf(pager), "1");
+        assert.notEqual(after, before);
+        assert.equal(after.params?.["reactive"], true);
+        after.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-a",
+            rendererInput: { rev: "1", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-a" } },
+        }]);
+        pager.dispose();
+    });
+
+    it("a failed rebuild retires old handlers, clears the fingerprint, and retries whole", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted);
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
+        ];
+        pager.update(rows, "1");
+        const menu = menuOf(pager);
+        const first = rowItem(menu, "1");
+        first.__fireActivate();
+        assert.equal(submitted.length, 1);
+        // Force the replacement rebuild to fail midway: the old
+        // handler stays retired (invalidated before removeAll)
+        // and nothing new is armed.
+        const originalAdd = menu.addMenuItem.bind(menu);
+        menu.addMenuItem = (): void => {
+            throw new Error("menu add failed");
+        };
+        const changed: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed" })] },
+        ];
+        pager.update(changed, "2");
+        first.__fireActivate();
+        assert.equal(submitted.length, 1);
+        // The fingerprint was cleared before the attempt, so the
+        // same update retries the whole rebuild once the menu
+        // works again, and its freshly armed row submits.
+        menu.addMenuItem = originalAdd;
+        pager.update(changed, "2");
+        const second = rowItem(menu, "Renamed");
+        assert.notEqual(second, first);
+        second.__fireActivate();
+        assert.equal(submitted.length, 2);
+        assert.deepEqual(submitted[1], {
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-a",
+            rendererInput: { rev: "2", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-a" } },
+        });
+        pager.dispose();
+    });
+
+    it("surfaces a refused submission without throwing", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(bound, submitted, false);
+        assert.equal(pager.attach(), true);
+        pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "3");
+        rowItem(menuOf(pager), "1").__fireActivate();
+        assert.equal(submitted.length, 1);
         pager.dispose();
     });
 });

@@ -32,6 +32,7 @@ import {
 import { readMaximized, compatUnmaximize, readFrameRect } from "../src/compat";
 import { buildReport, primaryOutputId } from "../src/report";
 import OmnitilerExtension, {
+    boundLogicalWorkspaceId,
     completePendingCreations,
     gnomeCapabilities,
     gnomeIdentity,
@@ -2221,8 +2222,158 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("pager row activation selects the exact logical workspace through the real broker", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(87, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            // Stepwise drain observing the menu after every ready
+            // capture: the row's render stamp is the presentation
+            // revision of the reply that created the item instance
+            // currently mounted - which may be older than the
+            // latest cached reply when a later identical projection
+            // correctly skips the rebuild. Native and logical ids
+            // are distinct lanes: the press must name the logical
+            // id, never the native bind.
+            type PagerMenuItemLike = {
+                label?: { text: string };
+                params?: Record<string, unknown>;
+                __fireActivate?: () => void;
+            };
+            const entry = panel.statusArea["omnitiler-pager"] as unknown as {
+                menu: { items: PagerMenuItemLike[] };
+            } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            let targetOut: string | null = null;
+            let targetId: string | null = null;
+            let targetBind: string | null = null;
+            let targetLabel: string | null = null;
+            let renderedItem: PagerMenuItemLike | null = null;
+            let renderedRev: string | null = null;
+            let parked = false;
+            for (let round = 0; round < 64; round += 1) {
+                await flushMicrotasks();
+                const call = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method !== "WaitWorldWake");
+                if (call === undefined) {
+                    parked = true;
+                    break;
+                }
+                const replyText = await transport.call(call.method, call.body);
+                let parsed: Record<string, unknown> = {};
+                try {
+                    parsed = JSON.parse(replyText) as Record<string, unknown>;
+                } catch (error) {
+                    void error;
+                    parsed = {};
+                }
+                replies.push({ method: call.method, reply: parsed });
+                assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+                await flushMicrotasks();
+                await flushMicrotasks();
+                if (call.method !== "DescribeWorld" || parsed["ready"] !== true) {
+                    continue;
+                }
+                const presentation = parsed["presentation"] as {
+                    rev: string;
+                    pager: Array<{
+                        out: string;
+                        workspaces: Array<{ id: string; label: string; current: boolean; trailing?: boolean }>;
+                    }>;
+                };
+                const rowsNow = workspaceRows(parsed);
+                if (targetId === null) {
+                    const outRow = presentation.pager.find((row) =>
+                        row.workspaces.some((ws) => !ws.current && rowsNow.some((reply) => reply.id === ws.id && reply.bind !== "")));
+                    if (outRow === undefined) {
+                        continue;
+                    }
+                    const wsRow = outRow.workspaces.find((ws) =>
+                        !ws.current && rowsNow.some((reply) => reply.id === ws.id && reply.bind !== ""));
+                    if (wsRow === undefined) {
+                        continue;
+                    }
+                    targetOut = outRow.out;
+                    targetId = wsRow.id;
+                    targetBind = rowsNow.find((row) => row.id === wsRow.id)?.bind ?? "";
+                    targetLabel = wsRow.trailing === true ? `${wsRow.label} (new)` : wsRow.label;
+                }
+                const itemNow = entry.menu.items.find((candidate) => candidate.label?.text === targetLabel);
+                if (itemNow !== undefined && itemNow !== renderedItem) {
+                    renderedItem = itemNow;
+                    renderedRev = presentation.rev;
+                }
+            }
+            assert.equal(parked, true, "planner drain did not park on a wait");
+            assert.equal(lastCaptureReply(replies)["ready"], true, `first capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            assert.ok(targetOut !== null && targetId !== null && targetBind !== null && targetBind !== "",
+                `no bound non-current pager row: ${JSON.stringify(lastCaptureReply(replies)["presentation"])}`);
+            assert.notEqual(targetId, targetBind);
+            // The mounted row is still the instance observed at
+            // its render reply: any later identical projection
+            // (even at a newer revision) did not rebuild it, so
+            // its stamp is renderedRev, not the latest reply rev.
+            assert.ok(renderedItem !== null && renderedRev !== null,
+                `pager row ${targetLabel} never rendered: ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
+            assert.equal(entry.menu.items.find((candidate) => candidate.label?.text === targetLabel), renderedItem);
+            const item = renderedItem;
+            assert.equal(item.params?.["reactive"], true);
+            assert.equal(item.params?.["can_focus"], true);
+            bindShortcutLane();
+            await flushMicrotasks();
+            const repliesBeforeActivation = replies.length;
+            item.__fireActivate?.();
+            __flushGlue();
+            await flushMicrotasks();
+            const call = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
+            assert.ok(call !== undefined, "pager activation queued no capture");
+            const body = JSON.parse(call.body) as Record<string, unknown>;
+            assert.deepEqual(body["inlineCommands"], [{
+                op: "select-workspace",
+                out: targetOut,
+                ws: targetId,
+                rendererInput: {
+                    rev: renderedRev,
+                    target: { kind: "workspace", out: targetOut, ws: targetId },
+                },
+            }]);
+            await drainPlannerToBroker(transport, replies);
+            const after = lastCaptureReply(replies);
+            // The reply that executed the inline batch carries
+            // inlineResults; a follow-up capture drained after it
+            // (apply follow-through) has no inline lane.
+            const activationReply = replies.slice(repliesBeforeActivation).find((record) =>
+                record.method === "DescribeWorld" && Array.isArray(record.reply["inlineResults"]));
+            assert.ok(activationReply !== undefined, "no capture reply carried inlineResults");
+            const inlineResults = activationReply.reply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inlineResults?.[0]?.["outcome"], "ready", JSON.stringify(inlineResults));
+            const outputs = after["outputs"] as Array<{ out: string; view: string }>;
+            assert.equal(outputs.find((row) => row.out === targetOut)?.view, targetId);
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
     it("publishWorkspaceBindings replaces wholesale and drops unbound, dead, and conflicting rows", () => {
-        const state = { workspaceBindings: new Map<string, string>(), workspaceBindingsGeneration: -1 };
+        const state = {
+            workspaceBindings: new Map<string, string>(),
+            workspaceBoundIdentities: new Set<string>(),
+            workspaceBindingsGeneration: -1,
+        };
         const row = (over: Partial<WorldReply["workspaces"][number]> = {}): WorldReply["workspaces"][number] => ({
             id: "ws-1",
             out: "o1",
@@ -2252,6 +2403,49 @@ describe("extension enable/disable sequencing", () => {
         publishWorkspaceBindings(state, [row(), row({ id: "ws-9" })], 4);
         assert.equal(state.workspaceBindingsGeneration, 4);
         assert.equal(state.workspaceBindings.size, 0);
+    });
+
+    it("boundLogicalWorkspaceId proves only live, bound, unambiguous published identities", () => {
+        const state = {
+            workspaceBindings: new Map<string, string>(),
+            workspaceBoundIdentities: new Set<string>(),
+            workspaceBindingsGeneration: -1,
+        };
+        const row = (over: Partial<WorldReply["workspaces"][number]> = {}): WorldReply["workspaces"][number] => ({
+            id: "ws-1",
+            out: "o1",
+            bind: "w0",
+            scope: { kind: "output", out: "o1" },
+            order: 0,
+            mode: "tiled",
+            exist: true,
+            hold: "",
+            trailing: false,
+            ...over,
+        });
+        publishWorkspaceBindings(state, [
+            row(),
+            row({ id: "ws-unbound", bind: "" }),
+            row({ id: "ws-dead", bind: "w2", exist: false }),
+        ], 1);
+        assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-1"), "ws-1");
+        // The reverse proof is derived once at publish from the
+        // final map and replaced wholesale with it.
+        assert.equal(state.workspaceBoundIdentities.has(workspaceBindingKey("o1", "ws-1")), true);
+        assert.equal(state.workspaceBoundIdentities.has(workspaceBindingKey("o1", "ws-unbound")), false);
+        assert.equal(state.workspaceBoundIdentities.size, 1);
+        // Unbound and exiting rows publish no binding to prove.
+        assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-unbound"), null);
+        assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-dead"), null);
+        // The native bind is not a logical identity, and a proved
+        // identity on one output proves nothing on another.
+        assert.equal(boundLogicalWorkspaceId(state, "o1", "w0"), null);
+        assert.equal(boundLogicalWorkspaceId(state, "o2", "ws-1"), null);
+        // A cell claimed by two logical ids was dropped at publish.
+        publishWorkspaceBindings(state, [row(), row({ id: "ws-9" })], 2);
+        assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-1"), null);
+        assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-9"), null);
+        assert.equal(state.workspaceBoundIdentities.size, 0);
     });
 
     it("re-parks one wait on a bound native event after a timeout, without idle retries", async () => {
