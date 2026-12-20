@@ -877,11 +877,11 @@ describe("extension enable/disable sequencing", () => {
         const ext = new OmnitilerExtension();
         try {
             await bootToCreation(ext);
-            manager.throwOnGetWorkspaces = true;
+            manager.throwOnRosterRead = true;
             try {
                 await acceptCapture(creationReply());
             } finally {
-                manager.throwOnGetWorkspaces = false;
+                manager.throwOnRosterRead = false;
             }
             assert.deepEqual(manager.appendCalls, []);
             assert.equal(manager.appendedWorkspaces.length, 0);

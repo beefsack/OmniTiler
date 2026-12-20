@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 
 import type { DisplayLike, Rectangle, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { ApplyHost } from "../../src/apply";
-import { readFrameRect, readMaximized } from "../../src/compat";
+import { listWorkspaces, readFrameRect, readMaximized } from "../../src/compat";
 import { windowMatchesScope, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../../src/observe";
 import type { WorldReply } from "../../../ts/world-client/src/index";
 
@@ -415,17 +415,17 @@ export class FakeManager implements WorkspaceManagerLike {
             this.workspaces.push(ws);
         }
     }
-    get_n_workspaces(): number { return this.workspaces.length; }
-    get_workspace_by_index(index: number): WorkspaceLike | null { return this.workspaces[index] ?? null; }
     // M3: when true the roster read throws (unreadable roster must
     // veto creation, never fabricate an empty before-roster).
-    throwOnGetWorkspaces = false;
-    get_workspaces(): WorkspaceLike[] {
-        if (this.throwOnGetWorkspaces) {
+    // No get_workspaces: Meta 51 does not bind it to GJS.
+    throwOnRosterRead = false;
+    get_n_workspaces(): number {
+        if (this.throwOnRosterRead) {
             throw new Error("fake roster unreadable");
         }
-        return this.workspaces;
+        return this.workspaces.length;
     }
+    get_workspace_by_index(index: number): WorkspaceLike | null { return this.workspaces[index] ?? null; }
     get_active_workspace(): WorkspaceLike | null { return this.workspaces[0] ?? null; }
     get_active_workspace_index(): number { return 0; }
     appendedWorkspaces: FakeWorkspace[] = [];
@@ -621,7 +621,7 @@ export function shellHost(display: DisplayLike, ids: WorkspaceLifetimeIds = new 
         layoutMonitors: [{}],
         getOverviewVisible: (): boolean => false,
         monitorForConnector: (): number => 0,
-        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => display.get_workspace_manager().get_workspaces(),
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => listWorkspaces(display.get_workspace_manager()) ?? [],
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
         workspacesOnlyOnPrimary: false,
     };

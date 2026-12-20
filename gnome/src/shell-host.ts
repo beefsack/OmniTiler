@@ -18,7 +18,7 @@ import {
     type OutputIdentityRow,
     type ShellHost,
 } from "./observe";
-import { compatAppendWorkspace, compatRemoveWorkspace, readFrameRect, readMaximized } from "./compat";
+import { compatAppendWorkspace, compatRemoveWorkspace, listWorkspaces, readFrameRect, readMaximized } from "./compat";
 import { primaryOutputId } from "./report";
 import { createNativePresentationPort, type PresentationAdapterPort } from "./presentation";
 import type { ActiveGrabFacts } from "./input";
@@ -86,8 +86,7 @@ function layoutMonitors(): ReadonlyArray<unknown> {
 
 function enumeratedWorkspaces(): ReadonlyArray<WorkspaceLike> {
     try {
-        const workspaces = global.display.get_workspace_manager().get_workspaces();
-        return Array.isArray(workspaces) ? workspaces : [];
+        return listWorkspaces(global.display.get_workspace_manager()) ?? [];
     } catch (error) {
         void error;
         return [];
@@ -248,11 +247,8 @@ export function applyHost(state: RuntimeState): ApplyHost {
             // helper masks failures as [], which would fabricate an
             // empty `before` roster instead of vetoing the creation.
             try {
-                const workspaces = global.display.get_workspace_manager().get_workspaces();
-                if (!Array.isArray(workspaces)) {
-                    return null;
-                }
-                return workspaces.map((ws) => state.workspaceIds.idFor(ws));
+                const workspaces = listWorkspaces(global.display.get_workspace_manager());
+                return workspaces === null ? null : workspaces.map((ws) => state.workspaceIds.idFor(ws));
             } catch (error) {
                 void error;
                 return null;

@@ -12,6 +12,29 @@ function isFunction(value: unknown): value is (...args: never[]) => unknown {
     return typeof value === "function";
 }
 
+// Live workspace roster in manager order. Meta 51 marks
+// meta_workspace_manager_get_workspaces introspectable="0", so GJS has
+// no binding for it; enumerate by index instead (bound on 48-51).
+// Null when the roster is unreadable; native errors propagate.
+export function listWorkspaces(manager: WorkspaceManagerLike | null | undefined): WorkspaceLike[] | null {
+    if (manager === null || manager === undefined) {
+        return null;
+    }
+    const count = manager.get_n_workspaces();
+    if (!Number.isSafeInteger(count) || count < 0) {
+        return null;
+    }
+    const workspaces: WorkspaceLike[] = [];
+    for (let index = 0; index < count; index += 1) {
+        const ws = manager.get_workspace_by_index(index);
+        if (ws === null || ws === undefined) {
+            return null;
+        }
+        workspaces.push(ws);
+    }
+    return workspaces;
+}
+
 export function hasFunction(owner: object | null | undefined, name: string): boolean {
     if (owner === null || owner === undefined) {
         return false;

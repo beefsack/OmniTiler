@@ -11,7 +11,7 @@ import Meta from "gi://Meta";
 import type { DisplayLike, FrameType, Rectangle, StackLayer, WindowActorLike, WindowType, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import { captureObservation, nativeStickyOf, outputIdForConnector, windowTypeFor, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../src/observe";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
-import { compatAppendWorkspace, compatRemoveWorkspace, readWindowHints } from "../src/compat";
+import { compatAppendWorkspace, compatRemoveWorkspace, listWorkspaces, readWindowHints } from "../src/compat";
 import { buildReport } from "../src/report";
 import type { WorldReply } from "../../ts/world-client/src/index";
 
@@ -147,7 +147,6 @@ class FakeManager implements WorkspaceManagerLike {
     readonly workspace = new FakeWorkspace(0);
     get_n_workspaces(): number { return 1; }
     get_workspace_by_index(i: number): WorkspaceLike | null { return i === 0 ? this.workspace : null; }
-    get_workspaces(): WorkspaceLike[] { return [this.workspace]; }
     get_active_workspace(): WorkspaceLike | null { return this.workspace; }
     get_active_workspace_index(): number { return 0; }
     connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
@@ -159,7 +158,6 @@ class MultiManager implements WorkspaceManagerLike {
     active = 1;
     get_n_workspaces(): number { return this.workspaces.length; }
     get_workspace_by_index(i: number): WorkspaceLike | null { return this.workspaces[i] ?? null; }
-    get_workspaces(): WorkspaceLike[] { return [...this.workspaces]; }
     get_active_workspace(): WorkspaceLike | null { return this.workspaces[this.active] ?? null; }
     get_active_workspace_index(): number { return this.active; }
     connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
@@ -196,7 +194,7 @@ function makeHost(display: FakeDisplay, primaryOnly = false): ShellHost {
         layoutMonitors: Array.from({ length: display.monitors }, () => ({})),
         getOverviewVisible: (): boolean => false,
         monitorForConnector: (): number => -1,
-        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => display.manager.get_workspaces(),
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => listWorkspaces(display.manager) ?? [],
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
         workspacesOnlyOnPrimary: primaryOnly,
     };

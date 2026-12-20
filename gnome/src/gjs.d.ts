@@ -120,7 +120,6 @@ declare module "gi://Meta" {
     export interface WorkspaceManagerLike {
         get_n_workspaces(): number;
         get_workspace_by_index(index: number): WorkspaceLike | null;
-        get_workspaces(): WorkspaceLike[];
         get_active_workspace(): WorkspaceLike | null;
         get_active_workspace_index(): number;
         // Meta 51 static-roster actuation: append_new_workspace
