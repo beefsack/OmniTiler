@@ -1549,10 +1549,14 @@ describe("follow send view actuation", () => {
         transferHeld?: boolean;
         transferRetired?: boolean;
         afterShownMembers?: WorldAfterShown["members"];
+        secondHomed?: boolean;
     } = {}) {
         const wsA1 = new FakeWorkspace(0);
         const wsA2 = new FakeWorkspace(1);
         const win = new FakeWindow(50, "App", { x: 10, y: 39, width: 753, height: 975 }, wsA2 as WorkspaceLike);
+        const win51 = opts.secondHomed === undefined
+            ? null
+            : new FakeWindow(51, "App", { x: 10, y: 39, width: 753, height: 975 }, wsA2 as WorkspaceLike);
         const state = {
             view: (opts.viewAlreadyThere === true
                 ? { out: "o-A", ws: "wa2" }
@@ -1560,11 +1564,18 @@ describe("follow send view actuation", () => {
             membership: (opts.homed === false
                 ? { out: "o-A", ws: "wa1" }
                 : { out: "o-A", ws: "wa2" }) as { out: string; ws: string } | null,
+            membership51: (opts.secondHomed === false
+                ? { out: "o-A", ws: "wa1" }
+                : { out: "o-A", ws: "wa2" }) as { out: string; ws: string } | null,
             dispatched: new Set<string>(),
             activateCalls: 0,
         };
+        const windows = new Map<string, WindowLike>([["50", win]]);
+        if (win51 !== null) {
+            windows.set("51", win51);
+        }
         const base = applyHost({
-            windows: new Map<string, WindowLike>([["50", win]]),
+            windows,
             focused: null,
             scope: [],
             primaryOut: "o-A",
@@ -1572,7 +1583,7 @@ describe("follow send view actuation", () => {
             monitorIndexByOut: { "o-A": 0 },
             workspaceObjects: { wa1: wsA1 as WorkspaceLike, wa2: wsA2 as WorkspaceLike },
             liveView: { out: "o-A", ws: "wa1" },
-            liveMembership: (): { out: string; ws: string } | null => state.membership,
+            liveMembership: (liveWin: WindowLike): { out: string; ws: string } | null => (liveWin === win51 ? state.membership51 : state.membership),
         });
         const host: ApplyHost = {
             ...base,
@@ -1598,6 +1609,9 @@ describe("follow send view actuation", () => {
             state.view = { out: "o-A", ws: "wa2" };
         };
         const observed = new Map([["50", { ...observedFact("50", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "w1" }]]);
+        if (win51 !== null) {
+            observed.set("51", { ...observedFact("51", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "w1" });
+        }
         const moverRow: WorldReply["windows"][number] = {
             win: "50", out: "o-A", ws: "ws-a2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
@@ -1768,9 +1782,10 @@ describe("follow send view actuation", () => {
     it("switches a post-retirement follow view from frozen afterShown once every member is homed", () => {
         const rig = followRig({
             transferRetired: true,
+            secondHomed: true,
             afterShownMembers: [
                 { win: "50", out: "o-A", ws: "ws-a2", frame: null },
-                { win: "50", out: "o-A", ws: "ws-a2", frame: null },
+                { win: "51", out: "o-A", ws: "ws-a2", frame: null },
             ],
         });
         const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
@@ -1779,6 +1794,47 @@ describe("follow send view actuation", () => {
         assert.equal(outcome.views[0]?.op, "op-20");
         assert.equal(outcome.views[0]?.out, "o-A");
         assert.equal(outcome.views[0]?.ws, "ws-a2");
+    });
+
+    it("holds a post-retirement follow view when exactly one of two frozen members is unhomed", () => {
+        const rig = followRig({
+            transferRetired: true,
+            secondHomed: false,
+            afterShownMembers: [
+                { win: "50", out: "o-A", ws: "ws-a2", frame: null },
+                { win: "51", out: "o-A", ws: "ws-a2", frame: null },
+            ],
+        });
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(outcome.views.length, 0);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(rig.win.activated, false);
+        assert.equal(rig.state.dispatched.size, 0);
+    });
+
+    it("marks a standalone view dispatch so a retired flight cannot re-activate a lingering afterShown on switch-back", () => {
+        const rig = followRig({ transferRetired: true });
+        const after = rig.reply.focusRequest?.afterShown;
+        assert.ok(after !== null && after !== undefined);
+        rig.reply.transfers = [{ op: after.op, kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: "20", parent: null }];
+        const live = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(live.views.length, 1);
+        // The live standalone flight keeps its retry semantics: a
+        // switch-back before retirement re-activates on the next turn.
+        rig.state.view = { out: "o-A", ws: "wa1" };
+        const retried = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 2);
+        assert.equal(retried.views.length, 1);
+        // The flight retires on observed arrival, the user switches
+        // back to the departing workspace, and the frozen afterShown
+        // still lingers: the retired selection must not re-activate.
+        rig.state.view = { out: "o-A", ws: "wa1" };
+        rig.reply.transfers = [];
+        const retired = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 2);
+        assert.equal(retired.views.length, 0);
     });
 
     it("does not resurrect a still-published same-op non-follow flight from frozen facts", () => {

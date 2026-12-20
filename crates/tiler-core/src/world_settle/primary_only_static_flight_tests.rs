@@ -1,4 +1,4 @@
-use crate::connection::{HostCapabilities, NativeSelectorScope};
+use crate::connection::{HostCapabilities, NativeSelectorScope, RawSettingValue};
 use crate::directional::{Direction, OutputId, WindowId, WindowSubject, WorkspaceId};
 use crate::ids::NativeWorkspaceId;
 use crate::world_engine::WorldEngine;
@@ -27,6 +27,97 @@ fn engine() -> WorldEngine {
         Vec::new(),
     )
     .expect("primary-only generation")
+}
+
+fn engine_with_scope(scope: NativeSelectorScope, mode: &str) -> WorldEngine {
+    let shared_roster = scope == NativeSelectorScope::AllOutputs;
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-a",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: shared_roster,
+            native_selector_scope: scope,
+            non_overlay_pager: true,
+            warp: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![("mode".to_owned(), RawSettingValue::String(mode.to_owned()))],
+    )
+    .expect("scoped generation")
+}
+
+fn follow_scope_report(
+    scope: NativeSelectorScope,
+    mode: &str,
+    secondary_rows: &[&str],
+    secondary_current: &str,
+) -> (WorldEngine, WorldReportV4) {
+    let engine = engine_with_scope(scope, mode);
+    let win_a_native = if scope == NativeSelectorScope::AllOutputs {
+        secondary_current
+    } else {
+        "native-a2"
+    };
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            window_fact("win-a", "out-a", win_a_native),
+            window_fact("win-b", "out-b", secondary_current),
+        ],
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    base.adapter_incarnation = "adapter-a".to_owned();
+    base.native = if scope == NativeSelectorScope::AllOutputs {
+        vec![
+            native("out-a", secondary_rows, secondary_current),
+            native("out-b", secondary_rows, secondary_current),
+        ]
+    } else {
+        vec![
+            native("out-a", &["native-a1", "native-a2"], "native-a2"),
+            native("out-b", secondary_rows, secondary_current),
+        ]
+    };
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    base.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    (engine, base)
+}
+
+fn assert_follow_settles_complete_proven(
+    engine: &mut WorldEngine,
+    arrived: &WorldReportV4,
+    op: &str,
+    mover: &str,
+    target_output: &str,
+    target_workspace: &str,
+) {
+    let settled = accepted(engine, arrived);
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == mover)
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some((target_output, target_workspace)),
+        "the followed mover settles at the destination: {settled:?}"
+    );
+    assert!(
+        settled.switch_settled.iter().any(|event| {
+            event.operation_id == op
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "same operation settles Complete and Proven: {:?}",
+        settled.switch_settled
+    );
 }
 
 fn native(output: &str, order: &[&str], current: &str) -> NativeObservation {
@@ -1024,6 +1115,191 @@ fn primary_only_static_flight_preserves_already_shown_follow() {
         }),
         "already-shown follow focus completes with proven arrival: {:?}",
         settled.switch_settled
+    );
+}
+
+#[test]
+fn primary_only_static_secondary_sends_follow_to_already_shown_primary() {
+    let mut engine = engine();
+    let base = base_report();
+    let first = accepted(&mut engine, &base);
+    let a_view = view_of(&first, "out-a").expect("primary view");
+    let b_view = view_of(&first, "out-b").expect("static view");
+    assert_ne!(a_view, b_view);
+
+    // The destination output already shows the target workspace, so the
+    // destination must not appear as departing in the frozen scope.
+    let mut send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            direction: Direction::Left,
+            follow: true,
+        },
+    );
+    send.focused_global = "win-b".to_owned();
+    send.foreground_known = true;
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-b");
+    assert_eq!(transfer.target_output.0, "out-a");
+    assert_eq!(transfer.target_workspace, a_view);
+    assert!(transfer.follow, "already-shown primary follow stays follow");
+    let focus = issued.focus_request.clone().expect("retained focus");
+    let after = focus
+        .after_shown
+        .as_ref()
+        .expect("already-shown follow keeps frozen afterShown");
+    assert_eq!(after.op, "op-2");
+    assert!(
+        !after
+            .departing
+            .iter()
+            .any(|scope| scope.out.0 == "out-a" && scope.ws == a_view),
+        "already-shown primary destination is not departing: {after:?}"
+    );
+
+    let mut arrived = report_at(&base, 3);
+    report_follow_arrival(&mut arrived, &issued, 1, "native-a2", &focus);
+    assert_follow_settles_complete_proven(&mut engine, &arrived, "op-2", "win-b", "out-a", &a_view);
+}
+
+#[test]
+fn shared_all_outputs_cross_output_send_follow_settles_already_shown() {
+    let (mut engine, base) = follow_scope_report(
+        NativeSelectorScope::AllOutputs,
+        "shared",
+        &["native-b1", "native-b2"],
+        "native-b1",
+    );
+    let first = accepted(&mut engine, &base);
+    let a_view = view_of(&first, "out-a").expect("out-a view");
+    let b_view = view_of(&first, "out-b").expect("out-b view");
+    assert_eq!(a_view, b_view, "Shared boot view is common");
+
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-a");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, b_view);
+    assert!(transfer.follow, "Shared cross-output follow stays follow");
+    let focus = issued.focus_request.clone().expect("retained focus");
+    let after = focus
+        .after_shown
+        .as_ref()
+        .expect("already-shown follow keeps frozen afterShown");
+    assert_eq!(after.op, "op-2");
+    assert!(
+        !after
+            .departing
+            .iter()
+            .any(|scope| scope.out.0 == "out-b" && scope.ws == b_view),
+        "already-shown Shared destination is not departing: {after:?}"
+    );
+
+    let mut arrived = report_at(&base, 3);
+    let b_home = workspace_bound(&issued, "out-b", "native-b1");
+    assert_eq!(b_home, b_view, "Shared arrival home is the shown workspace");
+    report_follow_arrival(&mut arrived, &issued, 0, "native-b1", &focus);
+    assert_follow_settles_complete_proven(&mut engine, &arrived, "op-2", "win-a", "out-b", &b_view);
+}
+
+#[test]
+fn per_output_cross_output_send_follow_settles_already_shown() {
+    let (mut engine, base) = follow_scope_report(
+        NativeSelectorScope::PerOutput,
+        "per-output-local",
+        &["native-b1", "native-b2"],
+        "native-b2",
+    );
+    let first = accepted(&mut engine, &base);
+    let a_view = view_of(&first, "out-a").expect("out-a view");
+    let b_view = view_of(&first, "out-b").expect("out-b view");
+    assert_ne!(a_view, b_view);
+
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-a");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, b_view);
+    assert!(transfer.follow, "PerOutput cross-output follow stays follow");
+    let focus = issued.focus_request.clone().expect("retained focus");
+    let after = focus
+        .after_shown
+        .as_ref()
+        .expect("already-shown follow keeps frozen afterShown");
+    assert_eq!(after.op, "op-2");
+    assert!(
+        !after
+            .departing
+            .iter()
+            .any(|scope| scope.out.0 == "out-b" && scope.ws == b_view),
+        "already-shown PerOutput destination is not departing: {after:?}"
+    );
+
+    let mut arrived = report_at(&base, 3);
+    report_follow_arrival(&mut arrived, &issued, 0, "native-b2", &focus);
+    assert_follow_settles_complete_proven(&mut engine, &arrived, "op-2", "win-a", "out-b", &b_view);
+}
+
+#[test]
+fn primary_follow_to_changed_view_keeps_genuine_departing_scope() {
+    let mut engine = engine();
+    let base = base_report();
+    let first = accepted(&mut engine, &base);
+    let a1 = workspace_bound(&first, "out-a", "native-a1");
+    let a2 = workspace_bound(&first, "out-a", "native-a2");
+    assert_ne!(a1, a2);
+    assert_eq!(view_of(&first, "out-a").as_deref(), Some(a2.as_str()));
+
+    // A changed-view follow still freezes the genuinely departing scope:
+    // the destination output leaves `a2` for the target `a1`.
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(a1.clone()),
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &send);
+    let focus = issued.focus_request.clone().expect("retained focus");
+    let after = focus
+        .after_shown
+        .as_ref()
+        .expect("changed-view follow keeps frozen afterShown");
+    assert_eq!(after.op, "op-2");
+    assert!(
+        after
+            .departing
+            .iter()
+            .any(|scope| scope.out.0 == "out-a" && scope.ws == a2),
+        "genuinely departing pre-move view stays departing: {after:?}"
+    );
+    assert!(
+        !after
+            .departing
+            .iter()
+            .any(|scope| scope.out.0 == "out-a" && scope.ws == a1),
+        "the destination view itself is not departing: {after:?}"
     );
 }
 

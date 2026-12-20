@@ -358,13 +358,13 @@ impl WorldTransaction<'_> {
                     };
                     let departing: Vec<DomainKey> = affected
                         .iter()
-                        // An admitted follow to a static output already targets its shown view.
-                        .filter(|out| !self.primary_only_static_output(&out.0))
                         .filter_map(|out| {
-                            self.effective_view(out).map(|view| DomainKey {
-                                output: out.clone(),
-                                workspace: crate::directional::WorkspaceId(view),
-                            })
+                            self.effective_view(out)
+                                .filter(|view| view != &retained.target.target_workspace)
+                                .map(|view| DomainKey {
+                                    output: out.clone(),
+                                    workspace: crate::directional::WorkspaceId(view),
+                                })
                         })
                         .collect();
                     let current = self.effective_view(&retained.target.target_output);

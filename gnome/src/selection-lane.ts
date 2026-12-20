@@ -552,6 +552,10 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         // generation never re-activates, so a refused/threw/async
         // landing cannot fight a user switch-back turn after turn.
         // An unreadable dispatch read holds silently, never writes.
+        // Marking is unconditional: a standalone dispatch records its
+        // op so a lingering afterShown cannot re-activate it once the
+        // flight retires and the user switches back, while the
+        // spend-once pre-check alone gates live-flight retries.
         if (req.spendOnce) {
             let alreadyDispatched = false;
             try {
@@ -563,11 +567,11 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             if (alreadyDispatched) {
                 return false;
             }
-            try {
-                host.markViewDispatched?.(req.op);
-            } catch (error) {
-                void error;
-            }
+        }
+        try {
+            host.markViewDispatched?.(req.op);
+        } catch (error) {
+            void error;
         }
         const preRef = viewRefFor(view, req.out, selector);
         let ok = false;
