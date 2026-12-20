@@ -1026,8 +1026,12 @@ export class GnomeWorldClient {
         this.clock = reply.clock;
         this.clearCaptureReplay();
         // Safe commit: every fence above passed on the correlated
-        // accepted capture, so a pending proof gate now opens.
-        this.proofPending = false;
+        // accepted capture, so a ready reply opens a pending proof
+        // gate. A pre-ready reply proved nothing: the gate stays
+        // shut for the caller to retire the resumed binding.
+        if (reply.ready) {
+            this.proofPending = false;
+        }
         return {
             status: "ok",
             value: { reply, clock: reply.clock, exactBytes: envelope, staleReply: staleAtReceive },
@@ -1133,7 +1137,9 @@ export class GnomeWorldClient {
         }
         this.clock = reply.clock;
         this.clearCaptureReplay();
-        this.proofPending = false;
+        if (reply.ready) {
+            this.proofPending = false;
+        }
         return {
             status: "ok",
             value: { reply, clock: reply.clock, exactBytes: bytes, staleReply: staleAtReceive },

@@ -1021,6 +1021,179 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("GN5 B1: DisplayConfig resolving after resume bind parks the wake wait on proof commit and publishes held settings without a native event", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        // Mutable computational settings (the live-gaps pattern
+        // below): getters answer from these maps and changed::key
+        // signals fire by hand, so a change landing while the
+        // proof is held on DisplayConfig is observable.
+        const boolValues: Record<string, boolean> = {
+            "debug-logging": false,
+            "focus-follows-cursor": false,
+            "workspace-default-tiled": true,
+            "border-enabled": true,
+            "underlay-enabled": true,
+        };
+        const intValues = new Map<string, number>([["gaps-inner", 8], ["gaps-outer", 8]]);
+        const doubleValues: Record<string, number> = {
+            "border-width": 3,
+            "border-gap": 0,
+            "border-radius": 6,
+            "underlay-extension": -1,
+        };
+        const stringValues: Record<string, string> = {
+            "move-same-axis": "group-with-neighbor",
+            "admission-born-maximized": "tile-on-launch",
+            "admission-fixed-size": "both-axes-fixed",
+            "migration-refill": "last-remaining-workspace",
+            "output-switch-target": "cursor-output",
+            "output-fresh-placement": "cursor-output-last-focused",
+        };
+        const baseSettings = shortcutSettings();
+        const handlers = new Map<number, { readonly signal: string; readonly callback: () => void }>();
+        let nextHandlerId = 0;
+        gjsFake.settings = {
+            get_boolean: (key: string): boolean => boolValues[key] ?? false,
+            get_int: (key: string): number => {
+                const value = intValues.get(key);
+                if (value === undefined) {
+                    throw new Error(`fake settings: no int ${key}`);
+                }
+                return value;
+            },
+            get_double: (key: string): number => {
+                const value = doubleValues[key];
+                if (value === undefined) {
+                    throw new Error(`fake settings: no double ${key}`);
+                }
+                return value;
+            },
+            get_string: (key: string): string => stringValues[key] ?? "",
+            get_strv: (key: string): string[] => baseSettings.get_strv(key),
+            connect: (signal: string, callback: (...args: never[]) => void): number => {
+                nextHandlerId += 1;
+                handlers.set(nextHandlerId, { signal, callback: callback as () => void });
+                return nextHandlerId;
+            },
+            disconnect: (id: number): void => {
+                handlers.delete(id);
+            },
+        };
+        const fireChanged = (key: string): void => {
+            for (const handler of [...handlers.values()]) {
+                if (handler.signal === `changed::${key}`) {
+                    handler.callback();
+                }
+            }
+        };
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `boot capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            assert.ok(replies.some((record) => record.reply["type"] === "lifecycle-reply" && record.reply["gen"] === gen1));
+
+            // Re-enable: resume grants and bind settings land, but
+            // the proof capture is held while the initial
+            // DisplayConfig discovery is still pending. No native
+            // window/display event fires from here on: the
+            // DisplayConfig finish below is the only production
+            // event that may move the proof.
+            const segmentStart = replies.length;
+            const callsBeforeResume = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            ext.enable();
+            await drainPlannerToBroker(transport, replies);
+            const withheldSegment = replies.slice(segmentStart);
+            assert.ok(withheldSegment.some((record) => record.reply["type"] === "resume-reply"), JSON.stringify(withheldSegment).slice(0, 400));
+            assert.equal(
+                gjsFake.plannerCalls.slice(callsBeforeResume).some((call) => call.method === "DescribeWorld"),
+                false,
+                "proof capture sent before DisplayConfig settled",
+            );
+
+            // A settings change lands while the proof is held:
+            // the dirty ticket is set, no flight rides yet.
+            intValues.set("gaps-outer", 24);
+            fireChanged("gaps-outer");
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.slice(callsBeforeResume).some((call) => call.method === "DescribeWorld"),
+                false,
+                "held settings change forced a capture before DisplayConfig settled",
+            );
+
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 400));
+            const gen2 = grant["gen"] as string;
+            const proofReply = segment.find((record) => record.method === "DescribeWorld")?.reply;
+            assert.ok(proofReply !== undefined);
+            assert.equal(proofReply["ready"], true, `proof refused: ${JSON.stringify(proofReply).slice(0, 600)}`);
+            assert.equal(proofReply["gen"], gen2);
+
+            // B1: the wake wait parks immediately on the proof
+            // commit above - a pending WaitWorldWake issued after
+            // the proof capture, with no native event since the
+            // DisplayConfig finish.
+            const segmentCalls = gjsFake.plannerCalls.slice(callsBeforeResume);
+            const proofCallIndex = segmentCalls.findIndex((call) => call.method === "DescribeWorld");
+            assert.ok(proofCallIndex >= 0, "no proof capture issued");
+            const waitCalls = segmentCalls.filter((call) => call.method === "WaitWorldWake");
+            assert.equal(waitCalls.length, 1, "WaitWorldWake never parked after proof commit");
+            assert.equal(waitCalls[0]?.completed, false, "parked wait already settled");
+            assert.ok(
+                segmentCalls.indexOf(waitCalls[0] as typeof waitCalls[0]) > proofCallIndex,
+                "wake wait parked before the proof capture",
+            );
+
+            // The held settings change publishes right after the
+            // proof commit (bind flight, then the live flight
+            // carrying the new full snapshot), still with no
+            // native event, and the follow-up capture is ready on
+            // the resumed generation.
+            const settingsCalls = segmentCalls.filter((call) => call.method === "DiscoverWorld"
+                && (JSON.parse(call.body) as Record<string, unknown>)["type"] === "settings");
+            assert.equal(settingsCalls.length, 2, JSON.stringify(settingsCalls.map((call) => call.body)).slice(0, 600));
+            const liveValues = (JSON.parse(settingsCalls[1]?.body ?? "") as Record<string, unknown>)["values"] as Record<string, unknown>;
+            assert.equal(liveValues["outer"], 24);
+            assert.ok(
+                segmentCalls.indexOf(settingsCalls[1] as typeof settingsCalls[1]) > proofCallIndex,
+                "held settings published before the proof commit",
+            );
+            const settingsRevs = segment.filter((record) => record.reply["type"] === "settings-reply").map((record) => record.reply["rev"]);
+            assert.deepEqual(settingsRevs, [
+                String(BigInt(grant["settingsRev"] as string) + 1n),
+                String(BigInt(grant["settingsRev"] as string) + 2n),
+            ]);
+            const followupReply = lastCaptureReply(replies);
+            assert.equal(followupReply["ready"], true, `follow-up capture not ready: ${JSON.stringify(followupReply).slice(0, 400)}`);
+            assert.equal(followupReply["gen"], gen2);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
     it("GN5 armed evaluator: lock-time close seals the proof with empty closed and handshakes fresh", async () => {
         gjsFake.reset();
         __resetMain();

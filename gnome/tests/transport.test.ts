@@ -1645,6 +1645,39 @@ describe("gnome lifecycle client: resume, proof gate, hint", () => {
         client.dispose();
     });
 
+    it("keeps the proof pending on a correlated pre-ready capture reply", async () => {
+        const { gio, client } = lifecycleClient();
+        assert.equal((await client.resume(2)).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            const text = original(method, payload);
+            if (method === "DescribeWorld") {
+                const reply = JSON.parse(text) as Record<string, unknown>;
+                reply["ready"] = false;
+                return JSON.stringify(reply);
+            }
+            return text;
+        };
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "ok", JSON.stringify(cap));
+        if (cap.status === "ok") {
+            assert.equal(cap.value.reply.ready, false);
+        }
+        assert.equal(client.bound, true);
+        assert.equal(client.awaitingProof, true, "a pre-ready reply proved nothing; the proof gate stays shut");
+        connection.handler = original;
+        const commit = await client.capture(innerReport());
+        assert.equal(commit.status, "ok", JSON.stringify(commit));
+        if (commit.status === "ok") {
+            assert.equal(commit.value.reply.ready, true);
+        }
+        assert.equal(client.awaitingProof, false, "a ready correlated capture commits the proof");
+        client.dispose();
+    });
+
     it("moves nothing on strict-malformed or uncorrelated lifecycle bound refusals", async () => {
         const variants: Array<(gen: string, source: string) => string> = [
             (gen, source) => JSON.stringify({

@@ -63,4 +63,3 @@ export class ExtensionPreferences {
         return new FakePrefsSettings();
     }
 }
-

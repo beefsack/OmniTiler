@@ -606,7 +606,12 @@ function mergeRetained(state: RuntimeState, outcome: ReturnType<typeof applyWorl
 
 async function parkWaitWake(state: RuntimeState): Promise<void> {
     const client = state.client;
-    if (client === null || !client.bound || state.waitParked || state.disposed || state.sleeping
+    // Awaiting the GN5 proof parks nothing: churn before the
+    // epoch increment would burn a wait epoch on a wait the
+    // client must refuse while proof-pending and strand the
+    // parked flag, so the post-proof wait could never arm. The
+    // proof commit re-arms explicitly (see runCapture).
+    if (client === null || !client.bound || client.awaitingProof || state.waitParked || state.disposed || state.sleeping
         || recoveryDisplayBlocked(state)
         || state.settingsAcceptedGeneration !== state.settingsGeneration) {
         return;
@@ -772,7 +777,9 @@ function proofSnapshotOf(snapshot: ObserveSnapshot): ObserveSnapshot {
 
 // The counted-once physical roster of one snapshot: the primary
 // output's order under primary-only, the shared order under
-// all-outputs. Contradictory per-output orders prove nothing.
+// all-outputs. Contradictory per-output orders prove nothing, and
+// a missing designated primary under primary-only proves nothing
+// either: never guess the lone row as the primary's.
 function proofPhysicalRoster(
     snapshot: ObserveSnapshot,
     primaryIndex: unknown,
@@ -782,9 +789,10 @@ function proofPhysicalRoster(
     }
     if (snapshot.primaryOnly) {
         const primary = primaryOutputId(snapshot.outputs, primaryIndex);
-        const row = primary !== undefined
-            ? snapshot.native.find((n) => n.out === primary)
-            : snapshot.native.length === 1 ? snapshot.native[0] : undefined;
+        if (primary === undefined) {
+            return null;
+        }
+        const row = snapshot.native.find((n) => n.out === primary);
         return row?.order ?? null;
     }
     const first = snapshot.native[0]?.order ?? null;
@@ -1315,6 +1323,19 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // shortcuts) opens from here, never before.
                 state.resumeRoster = null;
                 applyCapturePauseLane(state);
+                // A settings change that landed while the proof
+                // was held owes a fresh full publication now:
+                // queue the follow-up round instead of waiting
+                // for another native event to carry it.
+                if (state.settingsDirty) {
+                    state.capturePending = true;
+                }
+                // Re-arm the wake wait the proof gate held off:
+                // parking only ever happened on the bind/native
+                // paths, so a proof committed by a capture those
+                // paths already passed would otherwise leave no
+                // waiter parked until the next native event.
+                void parkWaitWake(state);
             }
             retireDelivered(state, delivered);
             acceptReport();
