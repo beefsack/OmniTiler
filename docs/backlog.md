@@ -70,7 +70,7 @@ fixtures, Callgrind report-cost gate, and `unsafe_guardrail` all green.
 
 - **Portable settings, `tiler-core::shortcuts` & shared observability (`D6.3`, `D8.4`, `GN2`, `S1`, `S4`)**:
   - `[host: any]` Define `apps.rules`, `update_check` and platform-section JSON v2 persistence shapes when Wave 2 consumers adopt v2.
-- `[host: kde, windows]` Keep the current `Applied` state binding publication as `Hold(Unreadable)` until KWin and Windows regressions can run ([convergence](../crates/tiler-core/src/world_state.rs#L397), [maximize projection](../crates/tiler-core/src/world_maximize.rs#L869)). On revisit, prefer retiring `Applied` bindings in convergence over suppressing publication alone; audit paired operations, sticky follow-up and above ownership (User 2026-12-21, external review agreement).
+- `[host: linux, kde, windows]` Keep the current `Applied` state binding publication as `Hold(Unreadable)` until KWin and Windows regressions can run ([convergence](../crates/tiler-core/src/world_state.rs#L397), [maximize projection](../crates/tiler-core/src/world_maximize.rs#L869)). On revisit, prefer retiring `Applied` bindings in convergence over suppressing publication alone; audit paired operations, sticky follow-up and above ownership (User 2026-12-21, external review agreement).
 
 ## Wave 2: Unified Settings App & KDE/Windows/macOS Modernization
 
