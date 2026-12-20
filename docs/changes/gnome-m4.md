@@ -129,3 +129,31 @@ logos reproduce with `node scripts/generate-icon.mjs --symbolic`.
   Shell does not register against bindings about to change. The sweep runs
   outside the world lock and yields to newer lifecycle requests. Slow
   native reads can still outlast the Shell discovery deadline.
+- Check receipt currency and supersession before discovery, native reads,
+  and each step leading to a write. A write already dispatched completes
+  verification and ledger settlement; a later operation remains serialised
+  behind it.
+- Treat a drifted live value as outside the ledger's ownership. Keep its
+  preimage, refuse to overwrite drift, and stop requiring Restore for the
+  old strip once its saved approval is revoked.
+- Preview saved approval revocation even when automatic restore already
+  emptied the ledger. Validate the same saved state for preview and execution.
+  For uninstall, a missing or corrupt own state cannot suppress recovery of
+  a valid foreign preimage ledger.
+- Do not discard approvals for unavailable stock holders. Keep the exact
+  approval when the new intent still asks for its strip, or require explicit
+  revocation. Restore retains unreadable ledger rows for a later attempt; an
+  unavailable holder is not authorised by the current preview.
+- Settle a crash-pending entry without rewriting the host when a fresh
+  comparison shows its exact pending intended value.
+- Keep dev-staging ownership metadata out of the distributable autostart
+  template. The live installer adds the marker before publishing its own
+  entry; teardown still requires that marker.
+- Keep the existing subprocess timeout and concurrent drains. Decode each
+  byte stream lossily so one invalid UTF-8 byte does not hide the
+  remainder of the diagnostics.
+- Do not infer the absence of saved re-apply approvals from an empty
+  preimage ledger. A successful automatic restore empties the ledger while
+  deliberately retaining approvals in GSettings. Without separate
+  authoritative evidence, a fresh handshake still resolves the own schema
+  and reads the saved state.

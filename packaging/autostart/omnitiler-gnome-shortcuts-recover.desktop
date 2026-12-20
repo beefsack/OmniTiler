@@ -6,4 +6,3 @@ Exec=omnitiler gnome-shortcuts-recover
 OnlyShowIn=GNOME;
 NoDisplay=true
 Terminal=false
-X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh --live

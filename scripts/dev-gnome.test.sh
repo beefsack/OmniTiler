@@ -165,8 +165,8 @@ ok 'dev-gnome.sh syntax'
 TEMPLATE="$REPO_ROOT/packaging/autostart/$AUTOSTART_NAME"
 assert_file_line "$TEMPLATE" 'OnlyShowIn=GNOME;'
 assert_file_line "$TEMPLATE" 'Exec=omnitiler gnome-shortcuts-recover'
-assert_file_line "$TEMPLATE" "$OWNER_TAG"
-ok 'checked-in template is GNOME-only, generic Exec, ownership-tagged'
+assert_not_contains "$TEMPLATE" 'X-OmniTiler-Staged-Owner='
+ok 'checked-in template is GNOME-only with generic Exec and no staging owner'
 
 # Ordinary --live stages no autostart entry and never builds the
 # planner (the fake cargo fails the run if it is invoked at all).
@@ -289,13 +289,13 @@ assert_contains "$OUT" "a GNOME autostart entry already exists at $DEST; refusin
 ok 'live refuses a race-created symlink-to-directory and rolls back the install'
 
 # Teardown must not remove foreign replacements of any shape.
-fresh_case remove-foreign
+fresh_case remove-packaged
 mkdir -p -- "$(dirname -- "$DEST")"
-printf 'foreign entry\n' > "$DEST"
+cp -- "$TEMPLATE" "$DEST"
 invoke --live-remove-autostart
-[[ "$CODE" -eq 1 ]] || fail "teardown of foreign file exited $CODE, expected 1"
-[[ "$(cat "$DEST")" == 'foreign entry' ]] || fail 'teardown removed a foreign file'
-ok 'teardown leaves a foreign regular file alone'
+[[ "$CODE" -eq 1 ]] || fail "teardown of a packaged entry exited $CODE, expected 1"
+cmp -s -- "$TEMPLATE" "$DEST" || fail 'teardown modified or removed the packaged entry'
+ok 'teardown leaves an untagged packaged entry alone'
 
 fresh_case remove-dangling
 mkdir -p -- "$(dirname -- "$DEST")"

@@ -12,10 +12,10 @@
 //! (`meta_parse_accelerator`, `src/core/meta-accel-parse.c` in Mutter
 //! 51.1, copied from GTK): spellings are case-insensitive and
 //! `<Ctl>`/`<Ctrl>`/`<Control>`/`<Primary>` all mean Control;
-//! `<Alt>` means Mod1; `<Shift>`/`<Shft>` mean Shift. `<Meta>`,
-//! `<Hyper>`, `<Super>` and `<Mod1>`..`<Mod5>` are *distinct* masks
-//! (Clutter `CLUTTER_*_MASK`) devirtualised separately against the
-//! live keymap (`devirtualize_modifiers`, `src/core/keybindings.c`),
+//! `<Alt>` means Mod1; `<Shift>`/`<Shft>` mean Shift. `<Super>`
+//! is recognised as Super. `<Meta>`, `<Hyper>` and `<Mod2>`..`<Mod5>`
+//! are *distinct* masks (Clutter `CLUTTER_*_MASK`) devirtualised separately
+//! against the live keymap (`devirtualize_modifiers`, `src/core/keybindings.c`),
 //! so none of them is equated with a physical category here: a
 //! spelling carrying one is unrecognised (`None`) and preserved
 //! verbatim, never stripped. `<Win>`, `<Cmd>`, `<Command>` are not

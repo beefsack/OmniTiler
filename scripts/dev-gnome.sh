@@ -83,8 +83,6 @@ if [[ "$mode" == --live ]]; then
       || die "staged autostart template is missing: $autostart_template"
     grep -Fxq -- 'OnlyShowIn=GNOME;' "$autostart_template" \
       || die "staged autostart template lacks OnlyShowIn=GNOME;: $autostart_template"
-    grep -Fxq -- "$autostart_owner_tag" "$autostart_template" \
-      || die "staged autostart template lacks its ownership tag: $autostart_template"
     [[ "$(grep -c '^Exec=' "$autostart_template")" == 1 ]] \
       || die "staged autostart template must contain exactly one Exec line: $autostart_template"
     for tool in cargo jq; do
@@ -155,7 +153,8 @@ if [[ "$mode" == --live ]]; then
       || die 'could not create a temporary autostart entry'
     chmod 644 -- "$staged_tmp" \
       || { rm -f -- "$staged_tmp"; die 'could not set permissions on the temporary autostart entry'; }
-    sed "s|^Exec=.*|Exec=$planner_bin gnome-shortcuts-recover|" -- "$autostart_template" > "$staged_tmp" \
+    { sed "s|^Exec=.*|Exec=$planner_bin gnome-shortcuts-recover|" -- "$autostart_template" \
+      && printf '%s\n' "$autostart_owner_tag"; } > "$staged_tmp" \
       || { rm -f -- "$staged_tmp"; die 'could not render the GNOME autostart entry'; }
     if ! grep -Fxq -- "$autostart_owner_tag" "$staged_tmp" \
       || ! grep -Fxq -- 'OnlyShowIn=GNOME;' "$staged_tmp" \

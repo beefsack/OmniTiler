@@ -247,22 +247,26 @@ impl CommandRunner for ProcessRunner {
                 .ok_or_else(|| format!("could not read {program} stderr"))?;
             std::thread::Builder::new()
                 .spawn(move || {
-                    let mut text = String::new();
-                    let _ = stdout_pipe.read_to_string(&mut text);
-                    let _ = stdout_tx.send(text);
+                    let mut bytes = Vec::new();
+                    let _ = stdout_pipe.read_to_end(&mut bytes);
+                    let _ = stdout_tx.send(bytes);
                 })
                 .map_err(|error| error.to_string())?;
             std::thread::Builder::new()
                 .spawn(move || {
-                    let mut text = String::new();
-                    let _ = stderr_pipe.read_to_string(&mut text);
-                    let _ = stderr_tx.send(text);
+                    let mut bytes = Vec::new();
+                    let _ = stderr_pipe.read_to_end(&mut bytes);
+                    let _ = stderr_tx.send(bytes);
                 })
                 .map_err(|error| error.to_string())?;
-            let drain = |receiver: &Receiver<String>| -> Option<String> {
-                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
-                receiver.recv_timeout(remaining).ok()
-            };
+            let drain =
+                |receiver: &Receiver<Vec<u8>>| -> Option<String> {
+                    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+                    let bytes = receiver.recv_timeout(remaining).ok()?;
+                    Some(String::from_utf8(bytes).unwrap_or_else(|error| {
+                        String::from_utf8_lossy(error.as_bytes()).into_owned()
+                    }))
+                };
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -366,19 +370,52 @@ pub struct DBusExtensionInfoResolver;
 
 impl ExtensionInfoResolver for DBusExtensionInfoResolver {
     fn extension_path(&self) -> Option<PathBuf> {
-        let connection = zbus::blocking::Connection::session().ok()?;
-        let proxy = zbus::blocking::Proxy::new(
+        self.extension_path_inner(&|| true).ok().flatten()
+    }
+}
+
+impl DBusExtensionInfoResolver {
+    /// Gate-checked discovery for the fenced reapply entry: the gate
+    /// runs before the session connection, before the proxy is
+    /// built, and before the `GetExtensionInfo` call is dispatched,
+    /// so an already-superseded caller performs no D-Bus I/O.
+    /// `Err(())` means the gate closed; `Ok(None)` keeps the ungated
+    /// failure semantics (no bus, no interface, unknown uuid).
+    fn extension_path_gated(&self, gate: &dyn Fn() -> bool) -> Result<Option<PathBuf>, ()> {
+        self.extension_path_inner(gate)
+    }
+
+    fn extension_path_inner(&self, gate: &dyn Fn() -> bool) -> Result<Option<PathBuf>, ()> {
+        if !gate() {
+            return Err(());
+        }
+        let Ok(connection) = zbus::blocking::Connection::session() else {
+            return Ok(None);
+        };
+        if !gate() {
+            return Err(());
+        }
+        let Ok(proxy) = zbus::blocking::Proxy::new(
             &connection,
             SHELL_EXTENSIONS_BUS,
             SHELL_EXTENSIONS_PATH,
             SHELL_EXTENSIONS_INTERFACE,
-        )
-        .ok()?;
-        let reply = proxy
-            .call_method("GetExtensionInfo", &(GNOME_EXTENSION_UUID,))
-            .ok()?;
-        let info: HashMap<String, zbus::zvariant::OwnedValue> = reply.body().deserialize().ok()?;
-        extension_path_from_info(&info)
+        ) else {
+            return Ok(None);
+        };
+        if !gate() {
+            return Err(());
+        }
+        let Ok(reply) = proxy.call_method("GetExtensionInfo", &(GNOME_EXTENSION_UUID,)) else {
+            return Ok(None);
+        };
+        let Ok(info) = reply
+            .body()
+            .deserialize::<HashMap<String, zbus::zvariant::OwnedValue>>()
+        else {
+            return Ok(None);
+        };
+        Ok(extension_path_from_info(&info))
     }
 }
 
@@ -527,20 +564,55 @@ fn resolve_schema_location(
     runner: &dyn CommandRunner,
     program: &str,
 ) -> Result<SchemaLocation, GnomeSettingsError> {
+    match resolve_schema_location_gated(env, runner, program, &|| true) {
+        Ok(location) => Ok(location),
+        Err(ResolveFailure::SchemaMissing(error)) => Err(error),
+        // Unreachable: the always-true gate above never closes.
+        Err(ResolveFailure::GateClosed) => Err(GnomeSettingsError::SchemaMissing {
+            detail: "schema resolution gate closed unexpectedly".to_owned(),
+        }),
+    }
+}
+
+/// Why gated schema resolution stopped: the caller's gate closed
+/// (ownership lost), or no candidate carried the supported keys.
+enum ResolveFailure {
+    GateClosed,
+    SchemaMissing(GnomeSettingsError),
+}
+
+/// Gate-checked resolution for the fenced reapply entry: the gate is
+/// consulted before each candidate probe (`gsettings list-keys`), so
+/// an already-superseded caller performs no probe I/O at all, and a
+/// caller superseded mid-chain stops before the next probe.
+fn resolve_schema_location_gated(
+    env: &GnomeEnv,
+    runner: &dyn CommandRunner,
+    program: &str,
+    gate: &dyn Fn() -> bool,
+) -> Result<SchemaLocation, ResolveFailure> {
     for candidate in schema_dir_candidates(env) {
+        if !gate() {
+            return Err(ResolveFailure::GateClosed);
+        }
         let location = SchemaLocation::Dir(candidate);
         if supports_owned_keys(runner, program, &location) {
             return Ok(location);
         }
     }
+    if !gate() {
+        return Err(ResolveFailure::GateClosed);
+    }
     if supports_owned_keys(runner, program, &SchemaLocation::SystemDefault) {
         return Ok(SchemaLocation::SystemDefault);
     }
-    Err(GnomeSettingsError::SchemaMissing {
-        detail: format!(
-            "no compiled {GNOME_SCHEMA_ID} schema carrying the supported keys found (set {SCHEMADIR_ENV} or install the GNOME extension)"
-        ),
-    })
+    Err(ResolveFailure::SchemaMissing(
+        GnomeSettingsError::SchemaMissing {
+            detail: format!(
+                "no compiled {GNOME_SCHEMA_ID} schema carrying the supported keys found (set {SCHEMADIR_ENV} or install the GNOME extension)"
+            ),
+        },
+    ))
 }
 
 /// Backend-owned keys in digest order is not required; the digest covers the
@@ -1806,6 +1878,50 @@ mod tests {
     }
 
     #[test]
+    fn gated_schema_resolution_checks_before_each_probe() {
+        struct CountingRunner {
+            runs: std::sync::atomic::AtomicU64,
+        }
+        impl CommandRunner for CountingRunner {
+            fn run(&self, _program: &str, _args: &[&str]) -> Result<CommandOutput, String> {
+                self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "No such schema".to_owned(),
+                })
+            }
+        }
+        let runner = CountingRunner {
+            runs: std::sync::atomic::AtomicU64::new(0),
+        };
+        let env = GnomeEnv {
+            schemadir_override: Some(PathBuf::from("/fake/stale")),
+            ..GnomeEnv::default()
+        };
+        // Already superseded: no candidate probe runs at all.
+        let refused = resolve_schema_location_gated(&env, &runner, "gsettings", &|| false);
+        assert!(matches!(refused, Err(ResolveFailure::GateClosed)));
+        assert_eq!(
+            runner.runs.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "stale gate must not probe any schema candidate"
+        );
+
+        // Cancellation is keyed to the probe event, not a check
+        // count: once the first candidate has been probed, the
+        // gate closes before the next candidate (system default).
+        let gate = || runner.runs.load(std::sync::atomic::Ordering::SeqCst) == 0;
+        let refused = resolve_schema_location_gated(&env, &runner, "gsettings", &gate);
+        assert!(matches!(refused, Err(ResolveFailure::GateClosed)));
+        assert_eq!(
+            runner.runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the admitted candidate may be probed"
+        );
+    }
+
+    #[test]
     fn fake_round_trip_load_save_and_stale_refusal() {
         let fake = Arc::new(FakeRunner::with_values(&[
             ("gaps-inner", "8"),
@@ -2216,9 +2332,10 @@ mod tests {
         // The fake stores raw text per (schema, key); get/set for the
         // foreign schema must produce GVariant `as` text and read it
         // back verbatim, including entries this codec does not know.
+        type ObservedInvocation = (String, Vec<(String, String)>);
         struct StrvFake {
             values: StdMutex<BTreeMap<(String, String), String>>,
-            seen_env: StdMutex<Vec<(String, Vec<(String, String)>)>>,
+            seen_env: StdMutex<Vec<ObservedInvocation>>,
         }
         impl CommandRunner for StrvFake {
             fn run(&self, _program: &str, args: &[&str]) -> Result<CommandOutput, String> {
@@ -2433,6 +2550,16 @@ mod tests {
         assert!(output.success, "child failed: {}", output.stderr.len());
         assert_eq!(output.stdout.len(), 262_144);
         assert_eq!(output.stderr.len(), 262_144);
+    }
+
+    #[test]
+    fn process_runner_keeps_output_after_invalid_utf8() {
+        let output = ProcessRunner
+            .run("sh", &["-c", "printf 'a\\377b'; printf 'c\\377d' >&2"])
+            .expect("read both pipes");
+        assert!(output.success);
+        assert_eq!(output.stdout, "a\u{fffd}b");
+        assert_eq!(output.stderr, "c\u{fffd}d");
     }
 
     #[test]

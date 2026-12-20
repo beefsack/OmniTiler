@@ -640,13 +640,16 @@ impl LockedGnomeShortcutLedger {
     /// value — a mismatch refuses with [`ShortcutLedgerError::ExpectedMismatch`]
     /// *before* prepare, so a later unapproved value is never captured
     /// as a first-touch preimage and an obsolete planned vector is
-    /// never dispatched over it; durable `prepare(expected, intended)`
-    /// (which itself refuses drift over an existing entry); a second
-    /// fresh read that must still equal `expected` (no divergence at
-    /// dispatch); gate check again; verified write; and
-    /// `record_applied` only on exact read-back. On re-apply after a
-    /// crash or a broker re-enable, pass the entry's settled or pending
-    /// value as `expected`, never a newly discovered host value.
+    /// never dispatched over it; gate check again; durable
+    /// `prepare(expected, intended)` (which itself refuses drift over
+    /// an existing entry); gate check again; a second fresh read that
+    /// must still equal `expected` (no divergence at dispatch); gate
+    /// check again; verified write; and `record_applied` only on exact
+    /// read-back. Only the already-dispatched write, its verification,
+    /// and `record_applied` stay together without an intervening gate
+    /// check. On re-apply after a crash or a broker re-enable, pass
+    /// the entry's settled or pending value as `expected`, never a
+    /// newly discovered host value.
     ///
     /// Returns the ledger prepare outcome once the write is verified.
     pub fn apply_one(
@@ -670,9 +673,15 @@ impl LockedGnomeShortcutLedger {
                 ),
             });
         }
+        if !gate() {
+            return Err(ShortcutLedgerError::OwnershipRefused);
+        }
         let outcome = self
             .ledger
             .prepare(ledger_key.clone(), fresh.clone(), intended.to_vec())?;
+        if !gate() {
+            return Err(ShortcutLedgerError::OwnershipRefused);
+        }
         let at_dispatch = store.get_strv(target.schema_id(), target.key(), env)?;
         if at_dispatch.as_slice() != expected {
             return Err(ShortcutLedgerError::ExpectedMismatch {
@@ -687,6 +696,36 @@ impl LockedGnomeShortcutLedger {
         store.set_strv_verified(target.schema_id(), target.key(), intended, env)?;
         self.ledger.record_applied(&ledger_key, intended.to_vec())?;
         Ok(outcome)
+    }
+
+    /// Settle a pending apply in place when the host already holds
+    /// exactly its pending intended value (the write landed and only
+    /// settling was lost): persists the settled state with no native
+    /// write. Any other current value settles nothing. Returns
+    /// whether the entry was settled by this call. The gate is
+    /// consulted immediately before the ledger write: a superseded
+    /// caller leaves the entry pending for whoever owns the host
+    /// next, rather than completing a mutation under a stale order.
+    pub fn settle_pending_at_current(
+        &mut self,
+        target: &ForeignShortcutKey,
+        current: &[String],
+        gate: &dyn Fn() -> bool,
+    ) -> Result<bool, ShortcutLedgerError> {
+        let ledger_key = target.ledger_key();
+        let at_intended = self.ledger.get(&ledger_key).is_some_and(|entry| {
+            entry
+                .pending_intended()
+                .is_some_and(|intended| intended.as_slice() == current)
+        });
+        if !at_intended {
+            return Ok(false);
+        }
+        if !gate() {
+            return Err(ShortcutLedgerError::OwnershipRefused);
+        }
+        self.ledger.record_applied(&ledger_key, current.to_vec())?;
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -736,9 +775,44 @@ impl LockedGnomeShortcutLedger {
             return Err(ShortcutLedgerError::OwnershipRefused);
         }
         let ledger_keys: Vec<String> = self.ledger.entries().keys().cloned().collect();
+        self.restore_keys(&ledger_keys, store, env, gate)
+    }
+
+    /// Conditionally restore only `ledger_keys`, in the order given,
+    /// with the same per-holder failure policy as [`Self::restore_all`].
+    /// Entries not listed are neither read nor written and stay in
+    /// the ledger untouched. This serves the explicit backend Restore,
+    /// whose preview may have marked some holders unreadable: those
+    /// keys are excluded here even if they become readable again
+    /// before the sweep, so a preview promise to preserve them is
+    /// never broken by the sweep's own fresh reads. Automatic and
+    /// uninstall restore keep using [`Self::restore_all`] unchanged.
+    pub(super) fn restore_selected(
+        &mut self,
+        ledger_keys: &[String],
+        store: &GnomeSettingsStore,
+        env: &[(String, String)],
+        gate: &dyn Fn() -> bool,
+    ) -> Result<RestoreAllOutcome, ShortcutLedgerError> {
+        if ledger_keys.is_empty() {
+            return Ok(RestoreAllOutcome::default());
+        }
+        if !gate() {
+            return Err(ShortcutLedgerError::OwnershipRefused);
+        }
+        self.restore_keys(ledger_keys, store, env, gate)
+    }
+
+    fn restore_keys(
+        &mut self,
+        ledger_keys: &[String],
+        store: &GnomeSettingsStore,
+        env: &[(String, String)],
+        gate: &dyn Fn() -> bool,
+    ) -> Result<RestoreAllOutcome, ShortcutLedgerError> {
         let mut outcome = RestoreAllOutcome::default();
         let mut failures: Vec<HolderRestoreFailure> = Vec::new();
-        for ledger_key in &ledger_keys {
+        for ledger_key in ledger_keys {
             // A corrupt ledger key is structural damage, not a holder
             // failure: fail closed before touching any later holder.
             let target = ForeignShortcutKey::parse_ledger_key(ledger_key)?;
@@ -1048,6 +1122,13 @@ mod tests {
                 .collect()
         }
 
+        fn get_calls(&self) -> Vec<String> {
+            self.calls()
+                .into_iter()
+                .filter(|call| call.starts_with("get "))
+                .collect()
+        }
+
         fn value(&self, schema: &str, key: &str) -> Vec<String> {
             self.values
                 .lock()
@@ -1175,6 +1256,17 @@ mod tests {
         ledger
             .prepare(ledger_key.to_owned(), words(original), words(intended))
             .expect("seed prepare");
+    }
+
+    /// Whether the ledger file on disk already carries a pending
+    /// entry for `ledger_key`: the durable-prepare event a gate can
+    /// key cancellation on, observed from outside the locked holder.
+    fn ledger_file_has_pending(path: &Path, ledger_key: &str) -> bool {
+        let ledger =
+            ShortcutPreimageLedger::<Vec<String>>::open(path.to_path_buf()).expect("probe open");
+        ledger
+            .get(ledger_key)
+            .is_some_and(|entry| entry.pending_intended().is_some())
     }
 
     #[test]
@@ -1533,12 +1625,16 @@ mod tests {
         let fake = FakeRunner::seeded(&[((MUTTER, "switch-windows"), &["<Alt>Tab"])]);
         let store = fake.fake_store();
         let target = ForeignShortcutKey::new(MUTTER, "switch-windows").expect("target");
-        // Gate passes on entry, fails at the pre-write check.
-        let checks = std::cell::Cell::new(0u32);
-        let gate = || {
-            checks.set(checks.get() + 1);
-            checks.get() == 1
+        // Cancellation is an event on the fake, not a check count:
+        // ownership is lost once the first holder read has landed,
+        // so the pre-prepare gate refuses before any durable entry
+        // exists and before any host write.
+        let lost = || {
+            fake.get_calls()
+                .iter()
+                .any(|call| call.starts_with(&format!("get {MUTTER}")))
         };
+        let gate = || !lost();
         let mut locked = LockedGnomeShortcutLedger::open(&path).expect("open");
         let result = locked.apply_one(
             &target,
@@ -1552,13 +1648,11 @@ mod tests {
             matches!(result, Err(ShortcutLedgerError::OwnershipRefused)),
             "got {result:?}"
         );
-        assert!(fake.set_calls().is_empty());
-        // The durable pending entry is retained for recovery.
-        let entry = locked
-            .ledger
-            .get(&target.ledger_key())
-            .expect("pending retained");
-        assert!(entry.pending_intended().is_some());
+        assert!(fake.set_calls().is_empty(), "calls: {:?}", fake.calls());
+        assert!(
+            locked.ledger.get(&target.ledger_key()).is_none(),
+            "nothing may be prepared after gate loss"
+        );
         // And a gate refused on entry performs no host read at all.
         let fake2 = FakeRunner::seeded(&[((MUTTER, "switch-windows"), &["<Alt>Tab"])]);
         let store2 = fake2.fake_store();
@@ -1572,6 +1666,73 @@ mod tests {
         );
         assert!(matches!(result, Err(ShortcutLedgerError::OwnershipRefused)));
         assert!(fake2.calls().is_empty(), "calls: {:?}", fake2.calls());
+    }
+
+    #[test]
+    fn apply_one_refuses_gate_loss_before_dispatch_reread() {
+        let (_dir, path) = temp_ledger();
+        let fake = FakeRunner::seeded(&[((MUTTER, "switch-windows"), &["<Alt>Tab"])]);
+        let store = fake.fake_store();
+        let target = ForeignShortcutKey::new(MUTTER, "switch-windows").expect("target");
+        // Cancellation lands after the durable prepare (the ledger
+        // file gains a pending entry; the gate closes) but before
+        // the dispatch reread: the pending entry is retained for
+        // recovery and no host value is written.
+        let gate = || !ledger_file_has_pending(&path, &target.ledger_key());
+        let mut locked = LockedGnomeShortcutLedger::open(&path).expect("open");
+        let result = locked.apply_one(
+            &target,
+            &words(&["<Alt>Tab"]),
+            &words(&[]),
+            &store,
+            &[],
+            &gate,
+        );
+        assert!(
+            matches!(result, Err(ShortcutLedgerError::OwnershipRefused)),
+            "got {result:?}"
+        );
+        assert!(fake.set_calls().is_empty(), "calls: {:?}", fake.calls());
+        assert_eq!(fake.value(MUTTER, "switch-windows"), words(&["<Alt>Tab"]));
+        // The durable pending entry is retained for recovery.
+        let entry = locked
+            .ledger
+            .get(&target.ledger_key())
+            .expect("pending retained");
+        assert!(entry.pending_intended().is_some());
+    }
+
+    #[test]
+    fn settle_pending_refuses_when_gate_closed() {
+        let (_dir, path) = temp_ledger();
+        let target = ForeignShortcutKey::new(MUTTER, "switch-windows").expect("target");
+        let key = target.ledger_key();
+        {
+            let mut ledger = ShortcutPreimageLedger::<Vec<String>>::open(&path).expect("seed");
+            ledger
+                .prepare(key.clone(), words(&["<Alt>Tab"]), words(&["stripped"]))
+                .expect("seed pending");
+        }
+        let mut locked = LockedGnomeShortcutLedger::open(&path).expect("open");
+        let refused = locked.settle_pending_at_current(&target, &words(&["stripped"]), &never());
+        assert!(
+            matches!(refused, Err(ShortcutLedgerError::OwnershipRefused)),
+            "got {refused:?}"
+        );
+        let entry = locked.ledger.get(&key).expect("entry retained");
+        assert_eq!(
+            entry.pending_intended().cloned(),
+            Some(words(&["stripped"]))
+        );
+        assert_eq!(entry.applied(), None);
+
+        let settled = locked
+            .settle_pending_at_current(&target, &words(&["stripped"]), &always())
+            .expect("settle with open gate");
+        assert!(settled);
+        let entry = locked.ledger.get(&key).expect("entry settled");
+        assert_eq!(entry.applied().cloned(), Some(words(&["stripped"])));
+        assert_eq!(entry.pending_intended(), None);
     }
 
     #[test]
