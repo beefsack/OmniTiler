@@ -290,6 +290,85 @@ fn fake_round_trip_load_save_and_stale_refusal() {
 }
 
 #[test]
+fn fake_three_page_round_trip_covers_tiling_workspaces_appearance() {
+    // One portable field per canonical page that carries portable fields,
+    // proved end to end through the fake GSettings runner: load, one bulk
+    // ordinary save, reload, and a typed stale refusal.
+    let page_of = |field_id: &str| {
+        catalog::find_section(catalog::find_field(field_id).expect("field").section)
+            .expect("section")
+            .page
+    };
+    assert_eq!(
+        page_of("gaps.inner"),
+        tiler_core::settings_catalog::SettingsPageId::Tiling
+    );
+    assert_eq!(
+        page_of("workspace.default-tiled"),
+        tiler_core::settings_catalog::SettingsPageId::Workspaces
+    );
+    assert_eq!(
+        page_of("border.width"),
+        tiler_core::settings_catalog::SettingsPageId::Appearance
+    );
+
+    let fake = Arc::new(FakeRunner::default());
+    let backend = fake_backend(Arc::clone(&fake));
+    let loaded = backend.load_portable().expect("load");
+    assert_eq!(loaded.settings.get_int("gaps.inner"), Some(8));
+    assert_eq!(
+        loaded.settings.get_bool("workspace.default-tiled"),
+        Some(true)
+    );
+    assert_eq!(loaded.settings.get_float("border.width"), Some(3.0));
+
+    let mut draft = loaded.settings.ordinary_draft();
+    draft.set_int("gaps.inner", 12).expect("tiling edit");
+    draft
+        .set_bool("workspace.default-tiled", false)
+        .expect("workspaces edit");
+    draft
+        .set_float("border.width", 4.5)
+        .expect("appearance edit");
+    let token = backend
+        .save_ordinary(&loaded.token, &draft)
+        .expect("three-page save");
+    assert_ne!(token, loaded.token);
+
+    let reloaded = backend.load_portable().expect("reload");
+    assert_eq!(reloaded.token, token);
+    assert_eq!(reloaded.settings.get_int("gaps.inner"), Some(12));
+    assert_eq!(
+        reloaded.settings.get_bool("workspace.default-tiled"),
+        Some(false)
+    );
+    assert_eq!(reloaded.settings.get_float("border.width"), Some(4.5));
+
+    let mut set_keys = fake.set_calls.lock().expect("lock").clone();
+    set_keys.sort();
+    assert_eq!(
+        set_keys,
+        vec![
+            "border-width".to_owned(),
+            "gaps-inner".to_owned(),
+            "workspace-default-tiled".to_owned(),
+        ],
+        "only the three changed keys are written, one per page"
+    );
+
+    let stale = backend
+        .save_ordinary(&loaded.token, &draft)
+        .expect_err("stale three-page save refuses");
+    assert!(
+        matches!(
+            stale.downcast_ref::<GnomeSettingsError>(),
+            Some(GnomeSettingsError::StaleRevision)
+        ),
+        "typed stale revision for UI classification: {stale}"
+    );
+}
+
+#[test]
 fn debug_toggle_writes_key_and_invalid_field_refuses() {
     let fake = Arc::new(FakeRunner::default());
     let backend = fake_backend(Arc::clone(&fake));
@@ -318,6 +397,56 @@ fn silent_set_failure_is_caught_by_read_back() {
         .set_platform_field("debug-logging", PlatformFieldValue::Toggle(true))
         .expect_err("unverified write refuses");
     assert!(err.to_string().contains("did not take"), "{err}");
+}
+
+#[test]
+fn fake_partial_write_failure_persists_earlier_keys_and_refuses() {
+    // A bulk ordinary save writes keys one by one in catalog order
+    // (gaps.inner before border.width). Forcing the later key to fail
+    // its read-back verification must fail the whole save, while the
+    // earlier key stays persisted: callers must reread, never assume
+    // the draft was rejected wholesale.
+    let fake = Arc::new(FakeRunner::default());
+    *fake.silent_fail_for.lock().expect("lock") = Some("border-width".to_owned());
+    let backend = fake_backend(Arc::clone(&fake));
+    let loaded = backend.load_portable().expect("load");
+
+    let mut draft = loaded.settings.ordinary_draft();
+    draft.set_int("gaps.inner", 12).expect("tiling edit");
+    draft
+        .set_float("border.width", 4.5)
+        .expect("appearance edit");
+    let err = backend
+        .save_ordinary(&loaded.token, &draft)
+        .expect_err("partial write refuses");
+    assert!(err.to_string().contains("did not take"), "{err}");
+
+    assert_eq!(
+        fake.values.lock().expect("lock").get("gaps-inner"),
+        Some(&"12".to_owned()),
+        "earlier key persisted before the failure"
+    );
+    assert_eq!(
+        fake.values.lock().expect("lock").get("border-width"),
+        None,
+        "failed key never stored"
+    );
+    let reloaded = backend.load_portable().expect("reload after partial write");
+    assert_eq!(reloaded.settings.get_int("gaps.inner"), Some(12));
+    assert_eq!(reloaded.settings.get_float("border.width"), Some(3.0));
+
+    // The partial write moved the snapshot, so the original token is
+    // now stale: a blind retry under it refuses typed.
+    let stale = backend
+        .save_ordinary(&loaded.token, &draft)
+        .expect_err("stale retry refuses");
+    assert!(
+        matches!(
+            stale.downcast_ref::<GnomeSettingsError>(),
+            Some(GnomeSettingsError::StaleRevision)
+        ),
+        "typed stale revision: {stale}"
+    );
 }
 
 #[test]
@@ -649,17 +778,16 @@ fn own_shortcut_keys_never_collide_with_stock_keybindings() {
                     }
                 } else if line.contains("</schema>") {
                     current = None;
-                } else if let Some(id) = &current {
-                    if STOCK.contains(&id.as_str()) {
-                        if let Some(start) = line.find("<key name=\"") {
-                            let rest = &line[start + "<key name=\"".len()..];
-                            if let Some(end) = rest.find('"') {
-                                stock_keys
-                                    .entry(id.clone())
-                                    .or_default()
-                                    .insert(rest[..end].to_owned());
-                            }
-                        }
+                } else if let Some(id) = &current
+                    && STOCK.contains(&id.as_str())
+                    && let Some(start) = line.find("<key name=\"")
+                {
+                    let rest = &line[start + "<key name=\"".len()..];
+                    if let Some(end) = rest.find('"') {
+                        stock_keys
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(rest[..end].to_owned());
                     }
                 }
             }
@@ -669,7 +797,7 @@ fn own_shortcut_keys_never_collide_with_stock_keybindings() {
         return;
     }
     for (schema, keys) in &stock_keys {
-        for key in keys.intersection(&own) {
+        if let Some(key) = keys.intersection(&own).next() {
             panic!("own shortcut key {key} collides with stock {schema}");
         }
     }

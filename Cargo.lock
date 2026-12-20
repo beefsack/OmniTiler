@@ -2781,7 +2781,10 @@ dependencies = [
 name = "tiler-settings-ui"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "iced",
+ "tiler-core",
+ "tiler-settings",
 ]
 
 [[package]]
