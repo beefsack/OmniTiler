@@ -15,7 +15,7 @@ import type { WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __setLogindOwner, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
-import { __resetMain, __setPagerSurfacePresent, __setSessionLocked, layoutManager, panel } from "./gjs/main";
+import { __pressWmAction, __resetMain, __setPagerSurfacePresent, __setSessionLocked, layoutManager, panel } from "./gjs/main";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, replyShell } from "./support/shell-fakes";
 import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
 
@@ -244,6 +244,90 @@ describe("extension enable/disable sequencing", () => {
             const inlineEmpty = afterEmpty["inlineResults"] as Array<Record<string, unknown>>;
             assert.equal(inlineEmpty?.[0]?.["outcome"], "ready", JSON.stringify(inlineEmpty));
             assert.equal(workspaceRows(afterEmpty).find((row) => row.id === rowW0.id)?.mode, "floating");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("proves static-secondary directional follow through the real broker after an asynchronous landing", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        const manager = new FakeManager(2);
+        const first = manager.workspaces[0] as FakeWorkspace;
+        manager.get_active_workspace = () => first;
+        manager.get_active_workspace_index = () => 0;
+        first.workAreas.set(1, { x: 1920, y: 0, width: 1280, height: 984 });
+        const mover = new FakeWindow(301, "App", { x: 0, y: 0, width: 200, height: 200 }, first);
+        mover.move_to_monitor = (monitor): void => { mover.monitorCalls.push(monitor); };
+        // Keep the secondary's singleton native home readable before and after landing.
+        const seedB = new FakeWindow(302, "App", { x: 1930, y: 50, width: 200, height: 200 }, first);
+        seedB.monitor = 1;
+        const display = new FakeDisplay(manager, [mover, seedB], mover);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const connectors: Array<[string, string, string, string]> = [
+            ["HDMI-1", "ACME", "Mon", "S1"],
+            ["DP-1", "ACME", "MonTwo", "S2"],
+        ];
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        const captures = (): Partial<WorldReply>[] => replies
+            .filter(({ method }) => method === "DescribeWorld")
+            .map(({ reply }) => reply);
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig(connectors);
+            await drainPlannerToBroker(transport, replies);
+            const boot = lastCaptureReply(replies);
+            assert.equal(boot["ready"], true);
+            assert.ok(workspaceRows(boot).some((row) => row.out === "o-DP-1" && row.bind !== ""));
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(__pressWmAction("send-output-right"), true);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+
+            const sendFocus = captures().map((reply) => reply.focusRequest).find((focus) => focus?.target === "301");
+            assert.ok(sendFocus?.afterShown, "send did not issue frozen focus");
+            const op = sendFocus.afterShown.op;
+            assert.ok(
+                captures().some((reply) => reply.transfers?.some((transfer) =>
+                    transfer.op === op && transfer.kind === "window" && transfer.held)),
+                "member attempt didn't hold before the monitor landing",
+            );
+            assert.ok(!captures().some((reply) => reply.switchSettled?.some((event) => event.op === op)));
+
+            mover.monitor = 1;
+            display.fire("notify::focus-window");
+            await drainPlannerToBroker(transport, replies);
+
+            const settled = captures().flatMap((reply) => reply.switchSettled ?? []).find((event) => event.op === op);
+            assert.equal(settled?.outcome, "complete");
+            assert.equal(settled?.focus, "proven");
+
+            const sendFeedback = gjsFake.plannerCalls
+                .filter(({ method, completed }) => method === "DescribeWorld" && completed)
+                .flatMap(({ body }) => JSON.parse(body).report.focusFeedback ?? [])
+                .find((row) => row.id === sendFocus.id);
+            assert.ok(sendFeedback, "no focus feedback for the frozen request reached the broker");
+            assert.deepEqual(sendFeedback.disposition, { kind: "not-called", reason: "focus-no-reason" });
+            assert.equal(sendFeedback.foregroundProven, true);
+            assert.deepEqual(sendFeedback.arrival.map((row: { win: string }) => row.win).sort(), ["301", "302"]);
+            assert.deepEqual(mover.monitorCalls, [1]);
+            assert.equal(mover.activated, false, "an already-focused window was redundantly activated");
         } finally {
             ext.disable();
             cleanGlobal(scope);

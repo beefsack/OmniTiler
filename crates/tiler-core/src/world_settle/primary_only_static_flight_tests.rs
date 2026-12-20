@@ -978,6 +978,20 @@ fn primary_only_static_flight_preserves_already_shown_follow() {
             .any(|scope| scope.out.0 == "out-b" && scope.ws == b_view),
         "already-shown view dependency stays satisfied on the static output: {after:?}"
     );
+    assert!(
+        after
+            .selected
+            .iter()
+            .any(|scope| scope.out.0 == "out-b" && scope.ws == b_view),
+        "already-shown destination stays selected on the static output: {after:?}"
+    );
+    assert!(
+        !after
+            .departing
+            .iter()
+            .any(|scope| scope.out.0 == "out-b" && scope.ws == b_view),
+        "unchanged static destination is not departing: {after:?}"
+    );
     assert_eq!(view_of(&issued, "out-b").as_deref(), Some(b_view.as_str()));
 
     // Arrival on the already-shown workspace still settles and proves
@@ -1006,8 +1020,9 @@ fn primary_only_static_flight_preserves_already_shown_follow() {
         settled.switch_settled.iter().any(|event| {
             event.operation_id == "op-2"
                 && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
         }),
-        "already-shown follow focus still completes: {:?}",
+        "already-shown follow focus completes with proven arrival: {:?}",
         settled.switch_settled
     );
 }
