@@ -43,3 +43,10 @@
 - Assumes / revisit if: Mutter/EGO review rules permit D-Bus communication to the user-session broker; if EGO review lags tag `v0.1.0`, distro/Nix/GitHub artifacts ship day 1 and EGO goes live on approval.
 - Status: active, User 2026-12-02 (D5.1, D6.1, D7.3, D8.1, D8.4); amended User 2026-12-07 (GN1, GN2, GN3, GN5, GN6) and User 2026-12-19 (GN5-1..12).
 - Evidence: [GNOME implementation plan](../research/gnome-port/plan.md).
+
+### GNOME Above support
+- Decision: GNOME keeps `above:false` for 0.1 and retains read-only `is_above()` observation of native Always on Top. Native `Above` actuation is deferred until after 0.1.
+- Why: Mutter's `make_above()` and `unmake_above()` unconditionally raise the window, even on same-value calls, and there is no public `is_below()` accessor in the reviewed Mutter API. Safe writes need a new Shell-side preimage recovery coordinator and live proof of stacking, focus and fullscreen non-interference. macOS also keeps `above:false`; [D8.1](platforms.md#unified-4-platform-01-release-scope) and [D8.2](platforms.md#risk-based-physical-acceptance-gate-01) do not require exact capability parity or waive common release gates.
+- Rejected: enabling writes without verified recovery, or relying on `disable()` alone for restore.
+- Assumes / revisit if: investigate Option 2 after 0.1: check GJS exposure of `meta_window_get_layer()` and `meta_window_get_client_type()` across GNOME 48-50 to establish safe Wayland and XWayland eligibility, rather than adding `below` to unavailable facts. Use one clean `GnomePreimage` schema, with no dual-shape parser. Every [GN5 fallback](../porting/lock-retention.md) or other fresh handshake loses core ownership and would strand a surviving project-owned `above:true` as pre-existing unless adapter-side [R12 recovery](contract.md#native-writes-difficult-to-undo-r12) runs on each fresh handshake before ordinary Above writes. Restore only verified leftovers and prove recovery and fullscreen safety live before advertising writes.
+- Status: User 2026-12-20 (external review agreement).
