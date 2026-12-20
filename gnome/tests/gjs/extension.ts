@@ -16,5 +16,3 @@ export class Extension {
         // base no-op
     }
 }
-
-export default Extension;
