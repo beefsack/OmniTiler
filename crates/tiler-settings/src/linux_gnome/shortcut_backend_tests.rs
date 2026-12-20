@@ -1332,6 +1332,32 @@ fn restore_preview_rejects_corrupt_saved_payload() {
 }
 
 #[test]
+fn uninstall_restores_nonempty_ledger_and_reports_approval_revocation() {
+    let fixture = fixture();
+    let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
+    fixture.backend.execute_apply(&plan).expect("execute");
+    assert!(ledger_entry(&fixture, &format!("{WM}/minimize")).is_some());
+    let outcome = fixture
+        .backend
+        .restore_all_for_uninstall()
+        .expect("uninstall");
+    assert_eq!(outcome.host_writes, 3);
+    assert_eq!(
+        outcome.summary,
+        "Restored 2 host binding(s); preserved 0 external edit(s). Saved shortcut approvals were revoked."
+    );
+    assert!(fixture.fake.payload_scalar().contains("\"approvals\":[]"));
+    assert_eq!(
+        fixture.fake.value(WM, "minimize"),
+        words(&["<Super>h", "mystery-entry", "<Super>2"])
+    );
+    assert_eq!(
+        fixture.fake.value(MUTTER, "switch-windows"),
+        words(&["<Alt>Tab", "<Super>j"])
+    );
+}
+
+#[test]
 fn uninstall_restores_ledger_despite_corrupt_or_missing_own_state() {
     // Corrupt own payload: the valid non-empty ledger decides.
     {
@@ -1858,6 +1884,217 @@ fn missing_schema_approval_without_saved_chord_errors_guiding_restore() {
         .backend
         .execute_apply(&released_plan)
         .expect("released execute after restore");
+}
+
+#[test]
+fn drifted_approval_without_saved_chord_errors_guiding_restore() {
+    let fixture = fixture();
+    let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
+    fixture.backend.execute_apply(&plan).expect("execute");
+    // Malformed saved approval over an externally drifted (still
+    // available) holder: it must error guiding to Restore, never
+    // vanish silently from the next persisted payload.
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fixture.fake.payload_scalar()).expect("payload json");
+    for approval in value["approvals"].as_array_mut().expect("approvals") {
+        if approval["holder"] == serde_json::json!(format!("{WM}/minimize")) {
+            approval["removed"] = serde_json::json!(["bogus-entry"]);
+        }
+    }
+    fixture.fake.scalars.lock().expect("scalars").insert(
+        (
+            GNOME_SCHEMA_ID.to_owned(),
+            SHORTCUT_BACKEND_STATE_KEY.to_owned(),
+        ),
+        value.to_string(),
+    );
+    fixture.fake.plant(WM, "minimize", &["custom-drift"]);
+    fixture.fake.clear_calls();
+    let error = fixture
+        .backend
+        .plan_apply(&default_intent())
+        .expect_err("malformed approval over drift must error, not vanish");
+    assert!(
+        error.to_string().contains("Run Restore first"),
+        "error must guide to Restore: {error}"
+    );
+    assert!(fixture.fake.set_calls().is_empty());
+}
+
+#[test]
+fn unrelated_override_apply_carries_verbatim_approval_over_external_drift() {
+    let fixture = fixture();
+    let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
+    fixture.backend.execute_apply(&plan).expect("execute");
+
+    let persisted_before = parse_payload_opt(&fixture.fake.payload_scalar())
+        .expect("persisted")
+        .expect("payload")
+        .approvals
+        .into_iter()
+        .find(|approval| approval.holder == format!("{WM}/minimize"))
+        .expect("saved wm approval");
+    assert_eq!(persisted_before.action, ActionId::FocusLeft);
+    assert_eq!(persisted_before.removed, words(&["<Super>h"]));
+
+    // External drift replaces the stripped value. The drift does not
+    // contain a freshly claimed chord for this holder, so the
+    // existing drift-overwrite blocker stays out of the way.
+    fixture.fake.plant(WM, "minimize", &["custom-drift"]);
+    fixture.fake.clear_calls();
+
+    // Unrelated OverrideOs intent: move <Super>h from FocusLeft to
+    // ToggleFloat, keeping the chord claimed. A reconstructed
+    // approval would name ToggleFloat as the causing action, so
+    // exact equality below discriminates verbatim carry-over.
+    let mut unrelated = default_intent();
+    unrelated.overrides.insert(ActionId::FocusLeft, Vec::new());
+    unrelated
+        .overrides
+        .insert(ActionId::ToggleFloat, vec![chord("Primary+H")]);
+    let plan2 = fixture
+        .backend
+        .plan_apply(&unrelated)
+        .expect("unrelated plan");
+    assert!(
+        !plan2
+            .blockers
+            .iter()
+            .any(|blocker| blocker.holder_label.contains("minimize")),
+        "drifted holder must not block unrelated apply: {:?}",
+        plan2.blockers
+    );
+    assert!(
+        plan2.host_mutations.iter().all(|mutation| match mutation {
+            HostMutationKind::ClearForeign { holder_id, .. } => {
+                !holder_id.ends_with("/minimize")
+            }
+            _ => true,
+        }),
+        "drifted holder must never be a mutation target: {:?}",
+        plan2.host_mutations
+    );
+    let outcome = fixture
+        .backend
+        .execute_apply(&plan2)
+        .expect("unrelated execute over drift");
+    assert!(outcome.host_writes > 0, "unrelated apply must still write");
+    assert_eq!(
+        fixture.fake.value(WM, "minimize"),
+        words(&["custom-drift"]),
+        "no host write over external drift"
+    );
+    assert!(
+        fixture
+            .fake
+            .set_calls()
+            .iter()
+            .all(|call| !call.starts_with(&format!("set {WM} minimize "))),
+        "drifted holder must not be written: {:?}",
+        fixture.fake.set_calls()
+    );
+    let persisted_after = parse_payload_opt(&fixture.fake.payload_scalar())
+        .expect("persisted after")
+        .expect("payload after")
+        .approvals
+        .into_iter()
+        .find(|approval| approval.holder == format!("{WM}/minimize"))
+        .expect("carried wm approval");
+    assert_eq!(
+        persisted_after, persisted_before,
+        "runtime approval must be the exact saved approval, not a reconstruction"
+    );
+
+    // A later KeepOs Apply that would release the still-approved
+    // chord stays blocked until an explicit Restore revokes it.
+    let keep = ShortcutSettings {
+        conflict_mode: ConflictMode::KeepOs,
+        ..default_intent()
+    };
+    let blocked = fixture
+        .backend
+        .plan_apply(&keep)
+        .expect("keep-os plan over drift");
+    assert!(
+        blocked
+            .blockers
+            .iter()
+            .any(|blocker| blocker.holder_label.contains("minimize")
+                && blocker.consequence.contains("Run Restore first")),
+        "blocked KeepOs must be restore-first: {:?}",
+        blocked.blockers
+    );
+    fixture.fake.clear_calls();
+    assert!(fixture.backend.execute_apply(&blocked).is_err());
+    assert!(fixture.fake.set_calls().is_empty());
+
+    // After Restore, the approval clears and the same KeepOs Apply
+    // proceeds without touching the externally drifted value.
+    let restore_plan = fixture.backend.plan_restore().expect("restore plan");
+    fixture
+        .backend
+        .execute_restore(&restore_plan)
+        .expect("restore");
+    assert!(fixture.fake.payload_scalar().contains("\"approvals\":[]"));
+    let keep_plan = fixture
+        .backend
+        .plan_apply(&keep)
+        .expect("keep-os plan after restore");
+    assert!(
+        !keep_plan
+            .blockers
+            .iter()
+            .any(|blocker| blocker.holder_label.contains("minimize")),
+        "KeepOs must proceed after restore: {:?}",
+        keep_plan.blockers
+    );
+    fixture
+        .backend
+        .execute_apply(&keep_plan)
+        .expect("keep-os execute after restore");
+    assert_eq!(fixture.fake.value(WM, "minimize"), words(&["custom-drift"]));
+}
+
+#[test]
+fn drift_blocker_guides_restore_before_apply() {
+    let fixture = fixture();
+    let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
+    fixture.backend.execute_apply(&plan).expect("execute");
+
+    // Return the holder to its actual original value, then add an
+    // external entry so the live drift blocker fires on a claim the
+    // default intent wants.
+    let original = ledger_entry(&fixture, &format!("{WM}/minimize"))
+        .expect("ledger entry")
+        .original()
+        .clone();
+    assert_eq!(original, words(&["<Super>h", "mystery-entry", "<Super>2"]));
+    let mut drifted = original.clone();
+    drifted.push("external-edit".to_owned());
+    fixture.fake.plant(
+        WM,
+        "minimize",
+        &drifted.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let drift_plan = fixture
+        .backend
+        .plan_apply(&default_intent())
+        .expect("claimed drift plan");
+    let drift_blocker = drift_plan
+        .blockers
+        .iter()
+        .find(|blocker| blocker.holder_label.contains("minimize"))
+        .expect("drift blocker");
+    assert!(
+        drift_blocker
+            .consequence
+            .contains("return the holder to its original value")
+            && drift_blocker
+                .consequence
+                .contains("then run Restore before Apply"),
+        "guidance must say return to original then Restore before Apply: {}",
+        drift_blocker.consequence
+    );
 }
 
 #[test]

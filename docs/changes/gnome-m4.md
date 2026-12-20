@@ -140,10 +140,12 @@ logos reproduce with `node scripts/generate-icon.mjs --symbolic`.
   emptied the ledger. Validate the same saved state for preview and execution.
   For uninstall, a missing or corrupt own state cannot suppress recovery of
   a valid foreign preimage ledger.
-- Do not discard approvals for unavailable stock holders. Keep the exact
-  approval when the new intent still asks for its strip, or require explicit
-  revocation. Restore retains unreadable ledger rows for a later attempt; an
-  unavailable holder is not authorised by the current preview.
+- Use the same saved-approval rule for unavailable stock holders and
+  externally drifted holders: carry the exact approval while Override OS
+  still claims every removed chord, or require explicit Restore to revoke it.
+  An unrecognisable approval cannot be released by Apply. Restore retains
+  unreadable ledger rows for a later attempt; an unavailable holder is not
+  authorised by the current preview.
 - Settle a crash-pending entry without rewriting the host when a fresh
   comparison shows its exact pending intended value.
 - Keep dev-staging ownership metadata out of the distributable autostart

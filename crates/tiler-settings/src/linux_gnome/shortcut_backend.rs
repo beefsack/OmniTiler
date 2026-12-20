@@ -312,6 +312,14 @@ fn compute_parts(
     let mut mutations = Vec::new();
     let mut blockers = Vec::new();
     let mut approvals = Vec::new();
+    // Holders whose saved approvals the live pass below can verify
+    // against the current value. Verified holders take the normal
+    // pass; every other saved approval (unavailable holder, or an
+    // externally drifted owned holder) falls back to the common
+    // carry-or-block path after the loop, so a malformed saved
+    // approval can never disappear silently.
+    let mut verified_keys: BTreeSet<String> = BTreeSet::new();
+    let mut drifted_keys: BTreeSet<String> = BTreeSet::new();
 
     for (holder, current) in inventory {
         let ledger_key = holder.ledger_key();
@@ -337,6 +345,11 @@ fn compute_parts(
         // A drifted entry must not mint a new approval from its
         // historical original.
         let carryover = entry.is_none() || entry_owned.contains(&current);
+        if carryover {
+            verified_keys.insert(ledger_key.clone());
+        } else {
+            drifted_keys.insert(ledger_key.clone());
+        }
 
         // Approvals describe the strip relative to the ledger original
         // (or the current value on first touch), so a repeat Apply that
@@ -443,10 +456,11 @@ fn compute_parts(
         // stripped state the entry owns, so it must not raise
         // restore-first by itself (the drift overwrite check below
         // still governs any new strip over a drifted chord). Saved
-        // approvals always count: they enforce one explicit Restore
-        // revocation before a release, including over a drifted
-        // entry and in the no-entry post-disable state.
-        let entry_owns_current = entry.is_none() || entry_owned.contains(&current);
+        // approvals count here only for verified holders: an approval
+        // on a drifted holder is omitted from this pass and handled
+        // by the common carry-or-block fallback below, so malformed
+        // saved approvals over drift cannot vanish silently.
+        let entry_owns_current = carryover;
         let mut owned_stripped: BTreeSet<PhysicalChord> = BTreeSet::new();
         if entry_owns_current && let Some(entry) = entry {
             let owned_value = entry
@@ -469,7 +483,7 @@ fn compute_parts(
             }
         }
         let mut approval_action: Option<ActionId> = None;
-        if let Some(list) = approvals_by_holder.get(&ledger_key) {
+        if carryover && let Some(list) = approvals_by_holder.get(&ledger_key) {
             for approval in list {
                 approval_action = Some(approval.action);
                 for text in &approval.removed {
@@ -532,7 +546,7 @@ fn compute_parts(
                         severity: ConflictSeverity::Blocker,
                         holder_label: holder_label(holder),
                         consequence: format!(
-                            "{} changed outside OmniTiler and OmniTiler will not overwrite it. Choose a different chord, or return the holder to its earlier value, then Apply again.",
+                            "{} changed outside OmniTiler and OmniTiler will not overwrite it. Choose a different chord, or return the holder to its original value, then run Restore before Apply.",
                             holder_label(holder)
                         ),
                         safe_fallback: None,
@@ -543,18 +557,17 @@ fn compute_parts(
         }
     }
 
-    // Approvals whose holder is absent from the live inventory (its
-    // stock schema is not available) cannot be checked against a
-    // current value. Never let such an approval disappear silently
-    // when a new payload is persisted: carry it verbatim while the
-    // new intent still binds every chord it removed under
-    // OverrideOs, otherwise block the release until an explicit
-    // Restore revokes it.
-    let inventory_keys: BTreeSet<String> =
-        inventory.keys().map(|holder| holder.ledger_key()).collect();
+    // Approvals whose holder the live pass could not verify (its
+    // stock schema is unavailable, or the holder drifted externally
+    // since the strip) cannot be checked against the current owned
+    // value. Never let such an approval disappear silently when a
+    // new payload is persisted: carry it verbatim while the new
+    // intent still binds every chord it removed under OverrideOs,
+    // otherwise block the release until an explicit Restore revokes
+    // it.
     let mut blocked_holders: BTreeSet<String> = BTreeSet::new();
     for approval in current_approvals {
-        if inventory_keys.contains(&approval.holder) {
+        if verified_keys.contains(&approval.holder) {
             continue;
         }
         let removed_physicals: Vec<PhysicalChord> = approval
@@ -578,9 +591,15 @@ fn compute_parts(
         let label = ForeignShortcutKey::parse_ledger_key(&approval.holder)
             .map(|holder| holder_label(&holder))
             .unwrap_or_else(|_| approval.holder.clone());
+        let drifted = drifted_keys.contains(&approval.holder);
         let Some(physical) = removed_physicals.first() else {
             return Err(invalid(format!(
-                "OmniTiler cannot check {label} in the live holder inventory and its saved approval records no recognisable chord, so it cannot be released here. Run Restore first, then Apply again."
+                "OmniTiler cannot release the saved approval for {label}{} because its saved approval records no recognisable chord. Run Restore first, then Apply again.",
+                if drifted {
+                    ", which changed outside OmniTiler"
+                } else {
+                    " in the live holder inventory"
+                }
             )));
         };
         let (action, chord) = (
@@ -595,9 +614,15 @@ fn compute_parts(
             chord,
             severity: ConflictSeverity::Blocker,
             holder_label: label.clone(),
-            consequence: format!(
-                "OmniTiler cannot check {label} in the live holder inventory, so its saved stripped binding will not be released silently. Run Restore first, then Apply again."
-            ),
+            consequence: if drifted {
+                format!(
+                    "{label} changed outside OmniTiler, so its saved stripped binding will not be released silently. Run Restore first, then Apply again."
+                )
+            } else {
+                format!(
+                    "OmniTiler cannot check {label} in the live holder inventory, so its saved stripped binding will not be released silently. Run Restore first, then Apply again."
+                )
+            },
             safe_fallback: None,
             settings_uri: None,
         });
@@ -1414,24 +1439,30 @@ impl ShortcutHostBackend for GnomeShortcutBackend {
         // the valid non-empty ledger decides, and approvals are
         // revoked only when the own payload is readable.
         let mut host_writes = 0;
+        let mut revoked = false;
         if let Ok(Some(persisted)) = self.load_persisted()
             && !persisted.approvals.is_empty()
         {
             self.write_payload_raw(&encode_payload(&persisted.intent, &[]))?;
             host_writes += 1;
+            revoked = true;
         }
         let outcome = locked
             .restore_all(&self.foreign_store, &self.env, &|| true)
             .map_err(ledger_backend)?;
         host_writes += outcome.restored.len();
+        let mut summary = format!(
+            "Restored {} host binding(s); preserved {} external edit(s).",
+            outcome.restored.len(),
+            outcome.preserved.len()
+        );
+        if revoked {
+            summary.push_str(" Saved shortcut approvals were revoked.");
+        }
         Ok(ApplyOutcome {
             applied_actions: outcome.restored.len() + outcome.already_restored.len(),
             host_writes,
-            summary: format!(
-                "Restored {} host binding(s); preserved {} external edit(s).",
-                outcome.restored.len(),
-                outcome.preserved.len()
-            ),
+            summary,
         })
     }
 }
