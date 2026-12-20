@@ -4,9 +4,9 @@ use crate::ids::NativeWorkspaceId;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
     ArrivalBracket, ArrivalLocation, FocusChange, FocusChanges, FocusDisposition, FocusFeedback,
-    FocusRequest, FrameSetter, NativeObservation, NativeOccupancy, NativeWorkspaceFact,
-    TransferKind, VisibilityReason, VisibilitySample, WindowFact, WorkspaceRef, WorldCommand,
-    WorldReplyV4, WorldReportV4,
+    FocusRequest, FrameSetter, MemberAttempt, MemberDisposition, NativeObservation,
+    NativeOccupancy, NativeWorkspaceFact, TransferKind, VisibilityReason, VisibilitySample,
+    WindowFact, WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::{accepted, fact, report_full, screen};
 
@@ -1009,5 +1009,445 @@ fn primary_only_static_flight_preserves_already_shown_follow() {
         }),
         "already-shown follow focus still completes: {:?}",
         settled.switch_settled
+    );
+}
+
+fn native_ref(output: &str, native: &str) -> WorkspaceRef {
+    WorkspaceRef::Native {
+        output: OutputId(output.to_owned()),
+        workspace: NativeWorkspaceId::parse(native).expect("native workspace id"),
+    }
+}
+
+fn accepted_member_attempt(
+    op: &str,
+    window: &str,
+    target_output: &str,
+    target_workspace: &str,
+    pre: WorkspaceRef,
+    post: WorkspaceRef,
+) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition: MemberDisposition::Called(FrameSetter::Accepted),
+        pre: Some(pre),
+        post: Some(post),
+        attempt_ms: 5,
+    }
+}
+
+/// Boot the canonical rig (primary A's shown workspace flipped to
+/// `native-a1`, so a directional send from B targets the workspace
+/// bound to `native-a1` while `native-a2` is the sibling an
+/// intermediate monitor landing is reported on) and issue a no-follow
+/// directional send of the B-focused `win-b` toward A. Returns the
+/// engine, the base report, the logical target, and the issued
+/// operation id.
+fn crossing_rig() -> (WorldEngine, WorldReportV4, String, String) {
+    let mut engine = engine();
+    let mut base = base_report();
+    base.native[0].current_native = Some("native-a1".to_owned());
+    base.windows[0].native_workspace =
+        crate::world_report::NativeWorkspaceFact::Value("native-a1".to_owned());
+    let first = accepted(&mut engine, &base);
+    let a1 = workspace_bound(&first, "out-a", "native-a1");
+    let mut send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            direction: Direction::Left,
+            follow: false,
+        },
+    );
+    send.focused_global = "win-b".to_owned();
+    send.foreground_known = true;
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-b");
+    assert_eq!(
+        (
+            transfer.target_output.0.as_str(),
+            transfer.target_workspace.as_str()
+        ),
+        ("out-a", a1.as_str()),
+        "the directional send targets A's shown workspace: {issued:?}"
+    );
+    let op = transfer.operation_id.clone();
+    (engine, base, a1, op)
+}
+
+fn retained_flight<'a>(
+    engine: &'a WorldEngine,
+    window: &str,
+) -> Option<&'a crate::world_engine::RetainedTransfer> {
+    engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|row| matches!(&row.target.kind, TransferKind::Window(id) if id.0 == window))
+}
+
+/// Report `win-b` on primary A at `native` (also A's proved active
+/// native workspace in this capture: the only home a monitor landing
+/// can produce), with the given sticky fact.
+fn crossing_capture(
+    base: &WorldReportV4,
+    seq: u64,
+    native: &str,
+    sticky: Option<bool>,
+) -> WorldReportV4 {
+    let mut report = report_at(base, seq);
+    report.windows[1].output = Some(OutputId("out-a".to_owned()));
+    report.windows[1].native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+    report.windows[1].sticky = sticky;
+    let a_row = report
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-a")
+        .expect("A native observation");
+    a_row.current_native = Some(native.to_owned());
+    a_row.current_known = true;
+    report
+}
+
+#[test]
+fn primary_only_crossing_continuation_after_intermediate_readback() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // The adapter's monitor move readback already saw the primary
+    // landing (the sticky read raced, so no workspace move followed).
+    // The capture homes win-b on A's active workspace, readable
+    // sticky false: the exact crossing flight continues unheld and
+    // re-publishes instead of latching held.
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(false));
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-a", "native-a2"),
+    )];
+    let continued = accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("crossing flight retained");
+    assert!(
+        !flight.target.held,
+        "an exact crossing intermediate landing continues unheld"
+    );
+    let published = window_transfer(&continued, "win-b");
+    assert!(
+        !published.held && published.target_workspace == a1,
+        "the workspace move re-dispatches toward the original target: {continued:?}"
+    );
+
+    // The follow-up workspace move lands win-b on the target and the
+    // flight settles on the exact accepted attempt.
+    let mut arrived = crossing_capture(&base, 4, "native-a1", Some(false));
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-a", "native-a2"),
+        native_ref("out-a", "native-a1"),
+    )];
+    let settled = accepted(&mut engine, &arrived);
+    assert!(
+        retained_flight(&engine, "win-b").is_none(),
+        "arrival settles the crossing flight"
+    );
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-b")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-a", a1.as_str()))
+    );
+}
+
+#[test]
+fn primary_only_crossing_continuation_after_async_readback() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // Async monitor update: the adapter readback still named the
+    // source when the attempt was recorded, but the next capture
+    // already homes the window at the primary intermediate landing.
+    // The honest source post must not read as a refusal or strand
+    // the flight held.
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(false));
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-b", "native-b1"),
+    )];
+    let continued = accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("crossing flight retained");
+    assert!(
+        !flight.target.held,
+        "an async crossing intermediate landing continues unheld"
+    );
+    assert!(
+        !window_transfer(&continued, "win-b").held,
+        "the workspace move re-dispatches toward the original target"
+    );
+
+    let mut arrived = crossing_capture(&base, 4, "native-a1", Some(false));
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-a", "native-a2"),
+        native_ref("out-a", "native-a1"),
+    )];
+    accepted(&mut engine, &arrived);
+    assert!(
+        retained_flight(&engine, "win-b").is_none(),
+        "arrival settles the async crossing flight"
+    );
+}
+
+#[test]
+fn primary_only_crossing_no_continuation_on_stale_role() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // B became the designated primary before the capture landed: the
+    // target output no longer owns selector authority, so the
+    // intermediate landing is not a pin-safe crossing continuation.
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(false));
+    mid.primary_output = Some(OutputId("out-b".to_owned()));
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-a", "native-a2"),
+    )];
+    accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("flight retained across the role edge");
+    assert!(
+        flight.target.held,
+        "a stale-role intermediate landing latches held, never continues"
+    );
+}
+
+#[test]
+fn primary_only_crossing_no_continuation_when_pinned() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // The window crossed pinned: readable sticky true on the primary
+    // forbids any workspace move, so the flight holds instead of
+    // continuing toward the non-active target.
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(true));
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-a", "native-a2"),
+    )];
+    accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("pinned crossing flight retained");
+    assert!(
+        flight.target.held,
+        "a pinned intermediate landing holds, never continues"
+    );
+}
+
+#[test]
+fn primary_only_crossing_no_continuation_for_unrelated_attempt() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // The correlated attempt did not originate at the retained source:
+    // it cannot prove this crossing, so the intermediate homing is
+    // ambiguous external evidence and latches the flight held.
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(false));
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-a", "native-a2"),
+        native_ref("out-a", "native-a2"),
+    )];
+    accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("flight retained");
+    assert!(
+        flight.target.held,
+        "unrelated attempt evidence latches held, never continues"
+    );
+
+    // The flight stays held on the next capture too (its staged
+    // attempt evidence persists): unrelated evidence never upgrades
+    // to a continuation re-dispatch.
+    let adopted = crossing_capture(&base, 4, "native-a2", Some(false));
+    accepted(&mut engine, &adopted);
+    let flight = retained_flight(&engine, "win-b").expect("flight retained");
+    assert!(
+        flight.target.held,
+        "unrelated evidence keeps the flight held, never continued"
+    );
+}
+
+#[test]
+fn primary_only_static_target_settles_on_monitor_move_attempt() {
+    let mut engine = engine();
+    let base = base_report();
+    let first = accepted(&mut engine, &base);
+    let b1 = workspace_bound(&first, "out-b", "native-b1");
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            direction: Direction::Right,
+            follow: false,
+        },
+    );
+    let issued = accepted(&mut engine, &send);
+    let op = window_transfer(&issued, "win-a").operation_id.clone();
+
+    // A monitor-only move is the whole actuation for a static target:
+    // its accepted attempt post naming the static home settles the
+    // flight on the next capture.
+    let mut arrived = report_at(&base, 3);
+    arrived.windows[0].output = Some(OutputId("out-b".to_owned()));
+    arrived.windows[0].native_workspace = NativeWorkspaceFact::Value("native-b1".to_owned());
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-a",
+        "out-b",
+        &b1,
+        native_ref("out-a", "native-a2"),
+        native_ref("out-b", "native-b1"),
+    )];
+    let settled = accepted(&mut engine, &arrived);
+    assert!(
+        retained_flight(&engine, "win-a").is_none(),
+        "the static-target flight settles on arrival"
+    );
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-b", b1.as_str()))
+    );
+}
+
+#[test]
+fn primary_only_crossing_continues_after_source_readback_wait() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // Async monitor update, first capture: the fact still homes win-b
+    // on B and the honest accepted readback names the source. The
+    // consumed monitor leg latches the flight held while waiting -
+    // it must not re-dispatch, and the retained attempt remains the
+    // exact correlation for a later capture.
+    let mut waiting = report_at(&base, 3);
+    waiting.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-b", "native-b1"),
+    )];
+    let held_reply = accepted(&mut engine, &waiting);
+    let flight = retained_flight(&engine, "win-b").expect("crossing flight retained");
+    assert!(
+        flight.target.held,
+        "a source readback while the monitor leg lands latches held"
+    );
+    assert!(
+        window_transfer(&held_reply, "win-b").held,
+        "the waiting flight publishes held so the monitor leg is not reissued"
+    );
+
+    // Later capture with no new attempt: the landing is observable at
+    // A's proved active workspace with readable sticky false. The
+    // retained attempt still correlates exactly, so the flight
+    // continues (latch cleared) instead of adopting the landing as
+    // external input; only the workspace leg re-dispatches (the
+    // retained source now names the intermediate home).
+    let mut mid = crossing_capture(&base, 4, "native-a2", Some(false));
+    mid.member_attempts = Vec::new();
+    let continued = accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("crossing flight retained");
+    assert!(
+        !flight.target.held,
+        "the waited crossing continues once the active landing proves"
+    );
+    let published = window_transfer(&continued, "win-b");
+    assert!(
+        !published.held && published.target_workspace == a1,
+        "only the workspace leg re-dispatches toward the original target: {continued:?}"
+    );
+
+    // The follow-up workspace move lands win-b on the target and the
+    // flight settles on its exact accepted attempt.
+    let mut arrived = crossing_capture(&base, 5, "native-a1", Some(false));
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-a", "native-a2"),
+        native_ref("out-a", "native-a1"),
+    )];
+    let settled = accepted(&mut engine, &arrived);
+    assert!(
+        retained_flight(&engine, "win-b").is_none(),
+        "arrival settles the waited crossing flight"
+    );
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-b")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-a", a1.as_str()))
+    );
+}
+
+#[test]
+fn primary_only_crossing_no_continuation_on_inactive_landing() {
+    let (mut engine, base, a1, op) = crossing_rig();
+
+    // The window sits on A's inactive sibling while A's proved active
+    // workspace is the target itself: no monitor landing produces
+    // that home, so even a source-origin accepted attempt whose post
+    // names the observed home cannot continue the flight.
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(false));
+    let a_row = mid
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-a")
+        .expect("A native observation");
+    a_row.current_native = Some("native-a1".to_owned());
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-a", "native-a2"),
+    )];
+    accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-b").expect("flight retained");
+    assert!(
+        flight.target.held,
+        "an inactive-workspace landing latches held, never continues"
     );
 }

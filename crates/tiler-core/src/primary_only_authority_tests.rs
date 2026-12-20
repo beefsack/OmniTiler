@@ -742,3 +742,424 @@ fn primary_only_authority_recovery_holds_one_report_without_stacking() {
     assert_eq!(trailing_count(&stable, "out-b"), 1);
     assert_eq!(ring(&stable, "out-a"), a_before);
 }
+
+fn null_sticky_boot() -> WorldReportV4 {
+    let mut report = boot_report();
+    for window in &mut report.windows {
+        window.sticky = None;
+    }
+    report
+}
+
+fn derived_hold(engine: &WorldEngine, window: &str) -> bool {
+    engine
+        .world
+        .staged
+        .derived
+        .get(&crate::directional::WindowId(window.to_owned()))
+        .expect("classified window")
+        .hold
+}
+
+fn has_member(engine: &WorldEngine, window: &str) -> bool {
+    engine
+        .logical_members_all()
+        .iter()
+        .any(|member| member.0 == window)
+}
+
+fn state_unknown_refusal(settlements: &[BatchDisposition]) -> bool {
+    settlements.iter().any(|entry| {
+        entry.disposition
+            == crate::world_report::CommandDisposition::Executed(Some(
+                crate::world_report::CommandResult::Rejected {
+                    kind: CommandRejectKind::StateUnknown,
+                },
+            ))
+    })
+}
+
+fn controlled_reply(reply: &WorldReplyV4, window: &str) -> bool {
+    reply.windows.iter().any(|row| {
+        row.lifetime.0 == window
+            && row.membership_authority == crate::world_report::ScopeAuthority::Controlled
+            && row.frame_authority == crate::world_report::ScopeAuthority::Controlled
+    })
+}
+
+#[test]
+fn primary_only_static_secondary_null_sticky_admits_but_primary_null_holds() {
+    let mut engine = primary_only_engine();
+    let reply = accepted(&mut engine, &null_sticky_boot());
+    assert!(
+        has_member(&engine, "win-b"),
+        "proved static secondary admits the unobservable-pin window to tiling"
+    );
+    assert!(
+        !controlled_reply(&reply, "win-a"),
+        "sticky:null on the proved primary still holds fail-closed"
+    );
+    let win_b = crate::directional::WindowId("win-b".to_owned());
+    let derived_b = &engine.world.staged.derived[&win_b];
+    assert!(
+        !derived_b.hold && !derived_b.sticky && !derived_b.floating,
+        "{derived_b:?}"
+    );
+    assert!(derived_hold(&engine, "win-a"));
+    // The wire fact stays null: admission never records sticky:false.
+    assert_eq!(
+        engine.world.staged.facts[&win_b].sticky, None,
+        "raw fact is preserved verbatim"
+    );
+    assert!(reply.windows.iter().any(|row| row.lifetime.0 == "win-b"));
+}
+
+#[test]
+fn primary_only_sticky_null_holds_without_proved_primary() {
+    // Undesignated across two live screens: no output relaxes.
+    let mut engine = primary_only_engine();
+    let mut undesignated = null_sticky_boot();
+    undesignated.primary_output = None;
+    let reply = accepted(&mut engine, &undesignated);
+    assert!(!controlled_reply(&reply, "win-b"));
+    assert!(derived_hold(&engine, "win-b"));
+    assert!(derived_hold(&engine, "win-a"));
+
+    // Held secondary screen: its sticky-null window never relaxes, while
+    // the proved primary's known-false window still tiles.
+    let mut engine = primary_only_engine();
+    let mut held_secondary = boot_report();
+    held_secondary.screens = vec![screen("out-a", 0)];
+    held_secondary.held_screens = vec![held_screen("out-b", 1)];
+    held_secondary.windows = vec![host_fact("win-a", "out-a", "native-a2", 8), {
+        let mut row = host_fact("win-b", "out-b", "native-b1", 1928);
+        row.sticky = None;
+        row
+    }];
+    held_secondary.native = vec![obs("out-a", &["native-a1", "native-a2"], "native-a2")];
+    held_secondary.action_outputs = vec![OutputId("out-a".to_owned())];
+    let reply = accepted(&mut engine, &held_secondary);
+    assert!(has_member(&engine, "win-a"));
+    assert!(!controlled_reply(&reply, "win-b"));
+    assert!(derived_hold(&engine, "win-b"));
+
+    // Held designated primary: the formerly static secondary is not
+    // promoted, so its sticky-null window still holds.
+    let mut engine = primary_only_engine();
+    let mut held_primary = boot_report();
+    held_primary.screens = vec![screen("out-b", 1920)];
+    held_primary.held_screens = vec![held_screen("out-a", 0)];
+    held_primary.windows = vec![{
+        let mut row = host_fact("win-b", "out-b", "native-b1", 1928);
+        row.sticky = None;
+        row
+    }];
+    held_primary.native = vec![obs("out-b", &["native-b1"], "native-b1")];
+    held_primary.action_outputs = vec![OutputId("out-b".to_owned())];
+    let reply = accepted(&mut engine, &held_primary);
+    assert!(!controlled_reply(&reply, "win-b"));
+    assert!(derived_hold(&engine, "win-b"));
+}
+
+#[test]
+fn primary_only_role_change_uses_incoming_primary_for_sticky_null() {
+    let mut engine = primary_only_engine();
+    let base = boot_report();
+    accepted(&mut engine, &base);
+    // B becomes primary on this capture while A was primary when staged.
+    // Reading the previous capture would relax B and hold A; the incoming
+    // report must do the opposite.
+    let mut role_change = report_at(&base, 2);
+    role_change.primary_output = Some(OutputId("out-b".to_owned()));
+    for window in &mut role_change.windows {
+        window.sticky = None;
+    }
+    accepted(&mut engine, &role_change);
+    assert!(
+        !derived_hold(&engine, "win-a"),
+        "new secondary A relaxes under the incoming primary B"
+    );
+    assert!(
+        derived_hold(&engine, "win-b"),
+        "new primary B holds fail-closed on this same capture"
+    );
+    for window in ["win-a", "win-b"] {
+        let id = crate::directional::WindowId(window.to_owned());
+        assert_eq!(engine.world.staged.facts[&id].sticky, None);
+    }
+}
+
+#[test]
+fn primary_only_static_secondary_sticky_commands_refuse_without_target() {
+    use crate::boundary::CoreCommand;
+    use crate::directional::{WindowId, WindowSubject};
+    use crate::world_report::StateProperty;
+
+    let mut engine = primary_only_engine();
+    let mut base = boot_report();
+    for window in &mut base.windows {
+        if window.window.0 == "win-b" {
+            window.sticky = None;
+        }
+    }
+    accepted(&mut engine, &base);
+    assert!(
+        has_member(&engine, "win-b"),
+        "ordinary secondary window tiles"
+    );
+
+    for (seq, command) in [
+        (
+            2,
+            WorldCommand::SetSticky {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+                value: true,
+            },
+        ),
+        (
+            3,
+            WorldCommand::ToggleSticky {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            },
+        ),
+    ] {
+        let report = command_report_at(&base, seq, command);
+        let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+        assert!(
+            state_unknown_refusal(&settlements),
+            "unobservable pin refuses sticky commands: {settlements:?}"
+        );
+        assert!(
+            !engine
+                .world
+                .settlement
+                .retained_states
+                .contains_key(&(WindowId("win-b".to_owned()), StateProperty::Sticky)),
+            "no sticky StateTarget is minted"
+        );
+        let row = reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-b")
+            .expect("secondary window still published");
+        assert!(
+            !row.state
+                .iter()
+                .any(|target| target.property == StateProperty::Sticky),
+            "no sticky target is published: {:?}",
+            row.state
+        );
+    }
+
+    // Ordinary ToggleFloat still works on the non-sticky secondary window.
+    let report = command_report_at(
+        &base,
+        4,
+        WorldCommand::Operation(CoreCommand::ToggleFloat {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            float_rect: None,
+        }),
+    );
+    let (_reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 4), None, "{settlements:?}");
+    assert!(
+        engine
+            .world
+            .layout
+            .is_exception_window_any(&WindowId("win-b".to_owned())),
+        "ordinary toggle floats the secondary window"
+    );
+}
+
+#[test]
+fn primary_only_retained_sticky_secondary_floats_without_reacquire_write() {
+    use crate::boundary::CoreCommand;
+    use crate::directional::{WindowId, WindowSubject};
+    use crate::intent_data::{IntentData, encode_intent_data};
+    use crate::world_report::{IntentRecord, StateProperty};
+
+    let mut engine = primary_only_engine();
+    let mut base = boot_report();
+    for window in &mut base.windows {
+        if window.window.0 == "win-b" {
+            window.sticky = None;
+            window.rect = Some(crate::world_v4_support_tests::rect(1928, 0, 200, 200));
+        }
+    }
+    base.intent_records = vec![IntentRecord {
+        win: WindowId("win-b".to_owned()),
+        data: encode_intent_data(&IntentData::new(Some(true), Some(false))),
+    }];
+    let reply = accepted(&mut engine, &base);
+    let win_b = WindowId("win-b".to_owned());
+    assert_eq!(
+        engine.world.intent.restored_sticky.get(&win_b),
+        Some(&false),
+        "semantic sticky intent is retained"
+    );
+    let derived_b = &engine.world.staged.derived[&win_b];
+    assert!(
+        derived_b.sticky && derived_b.floating && !derived_b.hold,
+        "retained intent classifies as the sticky float: {derived_b:?}"
+    );
+    assert!(
+        engine.world.layout.is_exception_window_any(&win_b),
+        "retained intent floats on the secondary"
+    );
+    assert_eq!(
+        engine.world.staged.facts[&win_b].sticky, None,
+        "wire fact stays null"
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_states
+            .contains_key(&(win_b.clone(), StateProperty::Sticky)),
+        "reacquirement mints no native sticky target while the pin is unobservable"
+    );
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("sticky float published");
+    assert!(
+        !row.state
+            .iter()
+            .any(|target| target.property == StateProperty::Sticky),
+        "no sticky target is published: {:?}",
+        row.state
+    );
+
+    // ToggleFloat on the retained-sticky subject refuses StateUnknown
+    // instead of clearing a pin core cannot observe.
+    let report = command_report_at(
+        &base,
+        2,
+        WorldCommand::Operation(CoreCommand::ToggleFloat {
+            window: WindowSubject::Window(win_b.clone()),
+            float_rect: None,
+        }),
+    );
+    let (_reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert!(
+        state_unknown_refusal(&settlements),
+        "retained sticky toggle-float refuses StateUnknown: {settlements:?}"
+    );
+    assert!(engine.world.intent.restored_sticky.contains_key(&win_b));
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_states
+            .contains_key(&(win_b, StateProperty::Sticky)),
+        "still no reacquisition write"
+    );
+}
+
+/// GNOME scoped static-secondary projection: singleton proxy order with
+/// unknown occupancy and current (observe.ts scoped branch).
+fn scoped_proxy_obs(output: &str, order: &[&str]) -> NativeObservation {
+    NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+        current_native: None,
+        occupancy: order
+            .iter()
+            .map(|native| NativeOccupancy {
+                native: (*native).to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: false,
+        detached_current: None,
+    }
+}
+
+#[test]
+fn primary_only_external_move_to_scoped_secondary_then_close_leaves_no_phantom() {
+    let mut engine = primary_only_engine();
+    // R1: both ordinary windows homed on the primary's active workspace.
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![
+            host_fact("win-a", "out-a", "native-a1", 8),
+            host_fact("win-b", "out-a", "native-a1", 200),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-a1", "native-a2"], "native-a1"),
+        scoped_proxy_obs("out-b", &[]),
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    base.action_foreground = Some(OutputId("out-a".to_owned()));
+    base.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    accepted(&mut engine, &base);
+    assert!(
+        has_member(&engine, "win-a") && has_member(&engine, "win-b"),
+        "R1 admits both on A"
+    );
+
+    // R2: both moved externally to the static secondary. Their native
+    // workspace is the primary-active proxy; B's scoped native row is
+    // that singleton with unknown occupancy/current, sticky unobservable.
+    let moved = |window: &str, x: i32| {
+        let mut row = host_fact(window, "out-b", "native-a1", x);
+        row.sticky = None;
+        row
+    };
+    let mut r2 = report_at(&base, 2);
+    r2.windows = vec![moved("win-a", 1928), moved("win-b", 2100)];
+    r2.native = vec![
+        obs("out-a", &["native-a1", "native-a2"], "native-a1"),
+        scoped_proxy_obs("out-b", &["native-a1"]),
+    ];
+    accepted(&mut engine, &r2);
+    assert!(
+        !derived_hold(&engine, "win-a") && !derived_hold(&engine, "win-b"),
+        "R2 admits both sticky:null on B"
+    );
+
+    // R3: win-b closes; only win-a remains, still on B.
+    let mut r3 = report_at(&base, 3);
+    r3.windows = vec![moved("win-a", 1928)];
+    r3.closed = vec![crate::directional::WindowId("win-b".to_owned())];
+    r3.native = r2.native.clone();
+    let reply = accepted(&mut engine, &r3);
+    let lifetimes: Vec<&str> = reply
+        .windows
+        .iter()
+        .map(|row| row.lifetime.0.as_str())
+        .collect();
+    assert_eq!(
+        lifetimes,
+        vec!["win-a"],
+        "only the active lifetime remains in the reply"
+    );
+    assert!(
+        engine
+            .world
+            .layout
+            .all_minimized_windows()
+            .filter(|window| window.0 == "win-b")
+            .count()
+            == 0,
+        "no stale restore slot survives for the closed lifetime"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .members
+            .get(&crate::directional::WindowId("win-a".to_owned()))
+            .map(|member| member.home.output.0.as_str()),
+        Some("out-b"),
+        "survivor is homed on the secondary, not a phantom primary home"
+    );
+}

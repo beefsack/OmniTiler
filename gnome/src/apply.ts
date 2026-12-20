@@ -2,8 +2,12 @@
 // Every setter is fenced by liveness, scope, authority, outcome, and
 // fresh pre-call rechecks. Native workspace writes (M2): member
 // transfers call move/change-workspace only when the target workspace
-// object and monitor are roster-proved, settling already-at-target or
-// refused-before-call on an exact live read otherwise; view changes
+// object and monitor are roster-proved; under workspaces-only-on-primary
+// they lead with move_to_monitor and call change_workspace only on a
+// fresh proved-primary sticky === false read (it unconditionally
+// unsticks otherwise), never on a static secondary target, settling
+// already-at-target or refused-before-call on an exact live read
+// otherwise; view changes
 // activate only on the authoritative output (in primary-only mode the
 // proved primary, never a static secondary) and otherwise hold
 // silently. Frame/state wire rows exist only for actual calls (no
@@ -27,7 +31,7 @@ import type {
     WorldViewAttempt,
     WorldCreationAttempt,
 } from "../../ts/world-client/src/index";
-import { compatActivateWorkspace, compatMaximize, compatMoveWindowToWorkspace, compatUnmaximize, readFrameRect } from "./compat";
+import { compatActivateWorkspace, compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, readFrameRect } from "./compat";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { windowLivenessOk, type ObservedWindowFact } from "./observe";
 
@@ -690,6 +694,13 @@ export function applyWorldReply(
         if (transfer.kind !== "window") {
             continue;
         }
+        // At-most-once: a held flight's native leg was already
+        // consumed or awaits proof; never reissue it while held. The
+        // flight stays retained core-side and re-dispatches unheld
+        // only when core clears the latch.
+        if (transfer.held === true) {
+            continue;
+        }
         const win = resolveLive(transfer.win);
         if (win === null) {
             continue;
@@ -767,13 +778,234 @@ export function applyWorldReply(
             });
             continue;
         }
-        let ok = false;
-        let threw = false;
+        // Legacy move off primary-only: the pin reads observable on
+        // every output there, but change_workspace still unsticks a
+        // user-pinned window, so the combined setter is guarded
+        // locally the same way: a proved pin (readable true before
+        // any call) refuses before the call; an unknown authorizing
+        // pin (null/absent) or an unreadable live pin holds silently
+        // (a stale reply from another mode never actuates); the
+        // monitor leg, when it can run, uses the separated helper
+        // and the live pin is re-read after it before any workspace
+        // change, since crossing outputs can change sticky reads.
+        let primaryOnly = true;
         try {
-            ok = compatMoveWindowToWorkspace(win, targetWs, targetMonitor);
+            primaryOnly = host.workspacesOnlyOnPrimary() === true;
         } catch (error) {
             void error;
-            threw = true;
+            // Unreadable authority fails closed to the primary-only
+            // reading; the post-move primary proof below then also
+            // fails closed to monitor moves only.
+            primaryOnly = true;
+        }
+        if (!primaryOnly) {
+            const observedSticky = observedByWin.get(transfer.win)?.alwaysOnAllWorkspaces;
+            let liveSticky: boolean | null = null;
+            try {
+                liveSticky = host.readLiveSticky(win);
+            } catch (error) {
+                void error;
+                liveSticky = null;
+            }
+            if (observedSticky === true || liveSticky === true) {
+                out.members.push({
+                    op: transfer.op,
+                    win: transfer.win,
+                    out: transfer.out,
+                    ws: transfer.ws,
+                    disposition: { kind: "refused-before-call" },
+                    pre: null,
+                    post: ref,
+                    attemptMs: host.nowMs(),
+                });
+                continue;
+            }
+            if (observedSticky !== false || liveSticky !== false) {
+                continue;
+            }
+            let ok = true;
+            let threw = false;
+            if (live.out !== transfer.out) {
+                try {
+                    ok = compatMoveWindowToMonitor(win, targetMonitor) && ok;
+                } catch (error) {
+                    void error;
+                    threw = true;
+                }
+                // A selector change revokes the all-outputs route.
+                // Otherwise crossing can still change the sticky read.
+                let midSticky: boolean | null = null;
+                try {
+                    if (!host.workspacesOnlyOnPrimary()) {
+                        midSticky = host.readLiveSticky(win);
+                    }
+                } catch (error) {
+                    void error;
+                    midSticky = null;
+                }
+                if (midSticky !== false) {
+                    let post: WorldMemberRef | null = null;
+                    try {
+                        const after = host.readLiveMembership(win);
+                        post = after === null ? null : memberRef(after.out, after.ws);
+                    } catch (error) {
+                        void error;
+                        post = null;
+                    }
+                    out.members.push({
+                        op: transfer.op,
+                        win: transfer.win,
+                        out: transfer.out,
+                        ws: transfer.ws,
+                        disposition: { kind: "called", setter: setterOf(ok, threw) },
+                        pre: ref,
+                        post,
+                        attemptMs: host.nowMs(),
+                    });
+                    continue;
+                }
+            }
+            try {
+                ok = compatChangeWindowWorkspace(win, targetWs) && ok;
+            } catch (error) {
+                void error;
+                threw = true;
+            }
+            let post: WorldMemberRef | null = null;
+            try {
+                const after = host.readLiveMembership(win);
+                post = after === null ? null : memberRef(after.out, after.ws);
+            } catch (error) {
+                void error;
+                post = null;
+            }
+            out.members.push({
+                op: transfer.op,
+                win: transfer.win,
+                out: transfer.out,
+                ws: transfer.ws,
+                disposition: { kind: "called", setter: setterOf(ok, threw) },
+                pre: ref,
+                post,
+                attemptMs: host.nowMs(),
+            });
+            continue;
+        }
+        // Primary-only pin safety: change_workspace unconditionally
+        // unsticks a user-pinned window, and the pin is unobservable
+        // while the window sits on a static secondary (sticky null).
+        // So the move leads with move_to_monitor only, and
+        // change_workspace runs solely once fresh live reads prove the
+        // window on the proved primary target with sticky === false
+        // (an unpinned window; unsticking it is a no-op). A static
+        // secondary target never takes change_workspace at all: the
+        // monitor move is the whole actuation there. The row emitted
+        // below reports exactly the calls made this turn and the live
+        // readback after them - an intermediate (primary, active)
+        // landing or a not-yet-crossed readback rides as the honest
+        // post, never a final receipt or a fake refusal.
+        // Pre-move primary proof classifies the target as issued: a
+        // target that was static when this turn began stays a
+        // monitor-only move this turn even if roles flip during the
+        // leg. The workspace leg additionally requires the fresh
+        // post-move proof below, since roles can also flip away
+        // while the leg lands.
+        let preMovePrimary: string | null = null;
+        try {
+            preMovePrimary = host.primaryOutputId();
+        } catch (error) {
+            void error;
+            preMovePrimary = null;
+        }
+        const targetWasProvedPrimary = preMovePrimary !== null && transfer.out === preMovePrimary;
+        let called = false;
+        let monitorLegCalled = false;
+        let ok = true;
+        let threw = false;
+        let mid: { out: string; ws: string } | null = live;
+        if (live.out !== transfer.out) {
+            try {
+                called = true;
+                monitorLegCalled = true;
+                ok = compatMoveWindowToMonitor(win, targetMonitor) && ok;
+            } catch (error) {
+                void error;
+                called = true;
+                monitorLegCalled = true;
+                threw = true;
+            }
+            try {
+                mid = host.readLiveMembership(win);
+            } catch (error) {
+                void error;
+                mid = null;
+            }
+        }
+        // Fresh primary proof after the monitor leg (or at decision
+        // time when no leg ran): change_workspace is licensed only
+        // when the target output is still the proved primary now.
+        let postMovePrimary: string | null = null;
+        try {
+            postMovePrimary = host.primaryOutputId();
+        } catch (error) {
+            void error;
+            postMovePrimary = null;
+        }
+        const targetStillProvedPrimary = postMovePrimary !== null && transfer.out === postMovePrimary;
+        let freshSticky: boolean | null = null;
+        const needsWorkspaceMove = targetWasProvedPrimary
+            && targetStillProvedPrimary
+            && mid !== null
+            && mid.out === transfer.out
+            && mid.ws !== targetNative;
+        if (needsWorkspaceMove) {
+            try {
+                freshSticky = host.readLiveSticky(win);
+            } catch (error) {
+                void error;
+                freshSticky = null;
+            }
+            // Same-primary workspace moves also require the
+            // authorizing capture to have proved the pin readable
+            // false (observed sticky === false): a stale reply or a
+            // capture taken under another mode never licenses the
+            // workspace leg on the live read alone. The accepted
+            // same-turn crossing is the exception - its monitor leg
+            // ran this turn, so the capture's secondary-side null is
+            // unobservable provenance, and the fresh post-move reads
+            // above are the proof.
+            const authorizingPinOk = monitorLegCalled
+                || observedByWin.get(transfer.win)?.alwaysOnAllWorkspaces === false;
+            if (freshSticky === false && authorizingPinOk) {
+                try {
+                    called = true;
+                    ok = compatChangeWindowWorkspace(win, targetWs) && ok;
+                } catch (error) {
+                    void error;
+                    called = true;
+                    threw = true;
+                }
+            }
+        }
+        if (!called) {
+            // No native call was pin-safe this turn. A proved pin on
+            // the primary (fresh sticky true, window already there)
+            // refuses before the call and settles the flight at the
+            // observed home with the pin intact; any other unreadable
+            // or mismatched read holds silently for the next capture.
+            if (needsWorkspaceMove && freshSticky === true) {
+                out.members.push({
+                    op: transfer.op,
+                    win: transfer.win,
+                    out: transfer.out,
+                    ws: transfer.ws,
+                    disposition: { kind: "refused-before-call" },
+                    pre: null,
+                    post: ref,
+                    attemptMs: host.nowMs(),
+                });
+            }
+            continue;
         }
         let post: WorldMemberRef | null = null;
         try {

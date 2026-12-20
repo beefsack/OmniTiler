@@ -48,16 +48,29 @@ impl WorldTransaction<'_> {
     /// unknown designation across multiple live screens, or any held screen
     /// beside the fallback) fails closed: no output owns selector authority.
     pub(crate) fn primary_only_authority_in(staged: &StagedReport) -> Option<&OutputId> {
-        if let Some(designated) = staged.observation.primary_output.as_ref()
-            && staged
-                .screens
-                .iter()
-                .any(|screen| screen.output == *designated)
+        Self::primary_only_authority_in_parts(
+            &staged.screens,
+            &staged.held_screens,
+            staged.observation.primary_output.as_ref(),
+        )
+    }
+
+    /// Same authority rule over one incoming report's lanes, before that
+    /// report replaces the staged capture. Classification must use the
+    /// incoming lanes: a role-change capture reclassifies under the new
+    /// primary, never the previous capture's.
+    pub(crate) fn primary_only_authority_in_parts<'a>(
+        screens: &'a [ScreenReport],
+        held_screens: &[HeldScreenRow],
+        primary_output: Option<&'a OutputId>,
+    ) -> Option<&'a OutputId> {
+        if let Some(designated) = primary_output
+            && screens.iter().any(|screen| screen.output == *designated)
         {
             return Some(designated);
         }
-        match staged.screens.as_slice() {
-            [only] if staged.held_screens.is_empty() => Some(&only.output),
+        match screens {
+            [only] if held_screens.is_empty() => Some(&only.output),
             _ => None,
         }
     }

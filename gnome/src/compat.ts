@@ -264,21 +264,27 @@ export function compatRemoveWorkspace(manager: WorkspaceManagerLike, ws: Workspa
     return true;
 }
 
-export function compatMoveWindowToWorkspace(win: WindowLike, ws: WorkspaceLike, monitorIndex: number | null): boolean {
-    if (typeof win.change_workspace !== "function") {
+// Monitor-only move: landing on the target output's
+// shown workspace with no workspace change. The GJS binding carries
+// no flags argument, so this is always the flags-0 form; the
+// USER_OP variant would route through change_workspace (and unstick)
+// when crossing onto the primary. Absent setter refuses (false)
+// instead of throwing; a throwing setter propagates.
+export function compatMoveWindowToMonitor(win: WindowLike, monitorIndex: number): boolean {
+    if (typeof win.move_to_monitor !== "function") {
         return false;
     }
-    if (monitorIndex !== null && Number.isSafeInteger(monitorIndex) && monitorIndex >= 0) {
-        let current: number | null = null;
-        try {
-            current = win.get_monitor();
-        } catch (error) {
-            void error;
-            current = null;
-        }
-        if (current !== monitorIndex && typeof win.move_to_monitor === "function") {
-            win.move_to_monitor(monitorIndex);
-        }
+    win.move_to_monitor(monitorIndex);
+    return true;
+}
+
+// Workspace-only move. Callers gate this on a proved pin-safe state:
+// change_workspace unconditionally unsticks a user-pinned window.
+// Absent setter refuses (false) instead of throwing; a throwing
+// setter propagates.
+export function compatChangeWindowWorkspace(win: WindowLike, ws: WorkspaceLike): boolean {
+    if (typeof win.change_workspace !== "function") {
+        return false;
     }
     win.change_workspace(ws);
     return true;

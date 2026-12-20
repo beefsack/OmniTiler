@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::directional::WindowId;
 use crate::session::DomainKey;
-use crate::world_attempts::{MemberAttemptDisposition, PropertyAttempt};
+use crate::world_attempts::{AttemptDisposition, MemberAttemptDisposition, PropertyAttempt};
 use crate::world_engine::RetainedTransfer;
 use crate::world_report::{TransferKind, WorkspaceRef, WorldCommand};
 
@@ -197,6 +197,20 @@ impl WorldTransaction<'_> {
                                 && (observed.output != retained.source_output
                                     || observed.workspace.0 != retained.source_workspace)))
                         && !predecessor_own_write(observed)
+                        // An exact crossing continuation (below) is own
+                        // move evidence, never an external home to adopt:
+                        // a flight held while its consumed monitor leg
+                        // was still landing keeps its correlation through
+                        // the retained attempt instead of being adopted
+                        // away at the intermediate primary landing.
+                        && !self.crossing_continuation(
+                            window,
+                            &retained,
+                            raw_member,
+                            &call_source,
+                            observed,
+                            raw_arrival_proves,
+                        )
                         && self.held_transfer_home_readable(window, observed, host_owned)
                     {
                         // Rebuilding domains without the retained flight
@@ -388,19 +402,49 @@ impl WorldTransaction<'_> {
                         if key == source_key && raw_arrival_proves {
                             self.latch_follow_from_member_arrival(&retained, raw_arrival_proves);
                         } else if key != source_key {
-                            // When the current homing exactly matches a
-                            // predecessor target backed by
-                            // possibly-executed own evidence, the latest
-                            // transfer is preserved: the window may
-                            // have been left there by our own earlier write,
-                            // so the location is not proven external
-                            // supersession. No raw historical correlation
-                            // falls through to the untouched external
-                            // supersession below. Unconsumed/no-raw evidence
-                            // keeps it unheld; ambiguous raw evidence latches
-                            // held so spent calls cannot reauthorize
-                            // actuation.
-                            if predecessor_own_write(&key) {
+                            // Strict PrimaryOnly crossing continuation: an
+                            // accepted monitor move out of a static
+                            // secondary lands the window on the primary's
+                            // active workspace before any workspace move is
+                            // pin-safe. When the exact crossing flight's
+                            // own attempt and the fresh capture prove that
+                            // intermediate landing (readable `sticky:
+                            // false` on the still-proved primary target),
+                            // the flight stays live so the next reply
+                            // re-dispatches the workspace move. A flight
+                            // held while waiting out an unconsumed
+                            // monitor leg (its readback still named the
+                            // source) continues the same way: the latch
+                            // clears here and only the workspace leg is
+                            // re-dispatched, never the monitor move. Any
+                            // doubt (stale roles, pinned or unreadable
+                            // sticky, unrelated attempt evidence) falls
+                            // through to the fences below.
+                            if self.crossing_continuation(
+                                window,
+                                &retained,
+                                raw_member,
+                                &call_source,
+                                &key,
+                                raw_arrival_proves,
+                            ) {
+                                retained.target.held = false;
+                                retained.source_output = key.output.clone();
+                                retained.source_workspace = key.workspace.0.clone();
+                                keep.push(retained);
+                            } else if predecessor_own_write(&key) {
+                                // When the current homing exactly matches a
+                                // predecessor target backed by
+                                // possibly-executed own evidence, the latest
+                                // transfer is preserved: the window may
+                                // have been left there by our own earlier write,
+                                // so the location is not proven external
+                                // supersession. No raw historical correlation
+                                // falls through to the untouched external
+                                // supersession below. Unconsumed/no-raw evidence
+                                // keeps it unheld; ambiguous raw evidence latches
+                                // held so spent calls cannot reauthorize
+                                // actuation.
                                 retained.source_output = key.output.clone();
                                 retained.source_workspace = key.workspace.0.clone();
                                 if ambiguous {
@@ -519,6 +563,130 @@ impl WorldTransaction<'_> {
         }
         self.world.settlement.retained = keep;
         self.settle_floats();
+    }
+
+    /// Whether one retained window flight is an exact PrimaryOnly
+    /// crossing continuation: host-owned primary-only scope, a
+    /// non-policy flight with no outstanding predecessors, and a
+    /// correlated accepted monitor-move attempt whose readable preimage
+    /// is exactly the retained static-secondary source. The fresh
+    /// capture must still prove the target output as primary, still
+    /// hold the source as a valid non-held screen, and home the window
+    /// on that primary's proved active native workspace with readable
+    /// `sticky: false` - a monitor landing goes to the active
+    /// workspace, so any other primary workspace is external input,
+    /// never this crossing. A genuinely unreadable attempt post
+    /// (`None`) is admissible; a present post that cannot translate or
+    /// names anywhere else is contradictory evidence and fails. The
+    /// flight may be held (latched while the consumed monitor leg was
+    /// still landing with its readback naming the source): the
+    /// retained attempt is the exact causal correlation, and the
+    /// caller clears the latch so only the workspace leg re-dispatches.
+    /// Stale roles fail closed here: a re-designated source or an
+    /// undesignated primary never continues.
+    fn crossing_continuation(
+        &self,
+        window: &WindowId,
+        retained: &RetainedTransfer,
+        attempt: Option<&crate::world_attempts::MemberAttemptEvidence>,
+        call_source: &Option<(crate::directional::OutputId, String)>,
+        observed: &DomainKey,
+        raw_arrival_proves: bool,
+    ) -> bool {
+        if !self.connection.primary_only_native_selector()
+            || retained.policy
+            || raw_arrival_proves
+            || !retained.member_predecessors.is_empty()
+            || retained.predecessor_overflowed
+        {
+            return false;
+        }
+        let Some(attempt) = attempt.filter(|attempt| {
+            attempt.disposition == MemberAttemptDisposition::Called(AttemptDisposition::Accepted)
+        }) else {
+            return false;
+        };
+        // Exact flight: the readable attempt preimage is the retained
+        // source, never the unreadable-pre fallback.
+        if call_source.as_ref().is_none_or(|(output, workspace)| {
+            output != &retained.source_output || workspace != &retained.source_workspace
+        }) {
+            return false;
+        }
+        let target_output = &retained.target.target_output;
+        // Fresh target authority: the incoming capture still proves
+        // this target output as the primary.
+        if Self::primary_only_authority_in(&self.world.staged) != Some(target_output)
+            || observed.output != *target_output
+        {
+            return false;
+        }
+        // Fresh source role: still a valid, non-held, distinct screen.
+        let source_output = &retained.source_output;
+        if *source_output == *target_output
+            || !self
+                .world
+                .staged
+                .screens
+                .iter()
+                .any(|screen| &screen.output == source_output)
+            || self
+                .world
+                .staged
+                .held_screens
+                .iter()
+                .any(|held| &held.output == source_output)
+        {
+            return false;
+        }
+        // The accepted call's readback names only where this crossing
+        // could have put the window by readback time. A genuinely
+        // unreadable post (`None`) carries no contradiction; a present
+        // post that cannot translate on its own output, or names
+        // anywhere else, is newer input, never this crossing.
+        if attempt.post.is_some() {
+            let Some(post) = self.effective_member_post(attempt, true) else {
+                return false;
+            };
+            if post != (source_output.clone(), retained.source_workspace.clone())
+                && post != (observed.output.clone(), observed.workspace.0.clone())
+            {
+                return false;
+            }
+        }
+        // The observed home must be the target primary's proved active
+        // native workspace in this capture: the only workspace a
+        // monitor landing can produce. An unknown or inactive current
+        // never continues.
+        let active_ok = self
+            .world
+            .staged
+            .observation
+            .native
+            .iter()
+            .find(|row| &row.output == target_output)
+            .is_some_and(|row| {
+                row.current_known
+                    && row.current_native.as_deref().is_some_and(|active| {
+                        self.world
+                            .staged
+                            .facts
+                            .get(window)
+                            .and_then(|fact| fact.native_workspace.as_deref())
+                            == Some(active)
+                            && self.native_logical(target_output, active).as_deref()
+                                == Some(observed.workspace.0.as_str())
+                    })
+            });
+        if !active_ok {
+            return false;
+        }
+        // Readable unpinned evidence on the proved primary: only then
+        // is the follow-up workspace move pin-safe to re-dispatch.
+        let fact_ok = self.world.staged.facts.get(window).is_some_and(|fact| {
+            fact.sticky == Some(false) && fact.output.as_ref() == Some(target_output)
+        });
+        fact_ok && self.held_transfer_home_readable(window, observed, true)
     }
 
     fn held_transfer_home_readable(

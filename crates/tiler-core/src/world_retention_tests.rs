@@ -641,6 +641,335 @@ fn retention_held_member_seals_proof() {
     assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
 }
 
+fn primary_only_caps() -> HostCapabilities {
+    HostCapabilities {
+        native_selector_scope: NativeSelectorScope::PrimaryOnly,
+        ..caps(false)
+    }
+}
+
+fn primary_fact(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+    let mut row = fact(window, output, x);
+    row.suppression_available = Some(true);
+    row.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+    row
+}
+
+fn primary_obs(output: &str, order: &[&str], current: &str) -> NativeObservation {
+    // Real wire shape: an empty current rides as `null` with
+    // `current_known: false` (the TS encoder's read-gap spelling),
+    // never an empty-string current.
+    NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+        current_native: if current.is_empty() {
+            None
+        } else {
+            Some(current.to_owned())
+        },
+        occupancy: order
+            .iter()
+            .map(|native| NativeOccupancy {
+                native: (*native).to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: !current.is_empty(),
+        detached_current: None,
+    }
+}
+
+/// Two-output primary-only capture mirroring the GNOME wire shape:
+/// out-a is the designated primary with the mutable roster
+/// `[native-a1, native-a2]`; out-b is a static secondary whose
+/// native row is the occupancy-derived projection of its windows'
+/// native spellings (the primary's active-workspace proxy), empty
+/// when it holds none.
+fn primary_only_report(
+    seq: u64,
+    adapter: &str,
+    generation: &str,
+    windows: Vec<WindowFact>,
+    a_current: &str,
+    b_order: &[&str],
+    focused: &str,
+) -> WorldReportV4 {
+    let mut report = report_full(
+        seq,
+        seq,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        windows,
+        vec![],
+        focused,
+        None,
+        None,
+    );
+    report.adapter_incarnation = adapter.to_owned();
+    report.core_generation = generation.to_owned();
+    report.primary_output = Some(OutputId("out-a".to_owned()));
+    report.action_foreground = Some(OutputId("out-a".to_owned()));
+    report.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    report.native = vec![
+        primary_obs("out-a", &["native-a1", "native-a2"], a_current),
+        primary_obs("out-b", b_order, b_order.first().copied().unwrap_or("")),
+    ];
+    report
+}
+
+/// Occupied-static-secondary boot: win-b rides out-b with the
+/// primary's current native spelling as its proxy and the
+/// unobservable secondary pin (`sticky: null`), exactly as the
+/// primary-only adapter reports it; the proof capture re-presents
+/// it under a changed proxy.
+fn boot_primary_only_occupied(capabilities: HostCapabilities) -> WorldEngine {
+    let mut engine = bound_engine(capabilities);
+    let mut secondary = primary_fact("win-b", "out-b", "native-a1", 1928);
+    secondary.sticky = None;
+    accepted(
+        &mut engine,
+        &primary_only_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![primary_fact("win-a", "out-a", "native-a1", 8), secondary],
+            "native-a1",
+            &["native-a1"],
+            "win-a",
+        ),
+    );
+    engine
+}
+
+/// The occupied-secondary proof shape: primary active workspace
+/// moved to native-a2 across lock (win-a itself stays homed on
+/// native-a1), so out-b's proxy spelling and native row changed,
+/// and win-b's pin is unobservable (`sticky: null`).
+fn occupied_secondary_proof(generation: &str) -> WorldReportV4 {
+    let mut secondary = primary_fact("win-b", "out-b", "native-a2", 1928);
+    secondary.sticky = None;
+    primary_only_report(
+        1,
+        "adapter-2",
+        generation,
+        vec![primary_fact("win-a", "out-a", "native-a1", 8), secondary],
+        "native-a2",
+        &["native-a2"],
+        "win-a",
+    )
+}
+
+#[test]
+fn retention_primary_only_occupied_secondary_proves_by_output_identity() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    assert_eq!(engine.logical_ring("out-b").len(), 1);
+    assert!(
+        engine
+            .logical_members_all()
+            .contains(&WindowId("win-b".to_owned()))
+    );
+    // The granted physical roster is the primary's order only.
+    assert_eq!(
+        engine.retention_status().native_roster,
+        Some(vec!["native-a1".to_owned(), "native-a2".to_owned()])
+    );
+
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    assert_eq!(
+        grant.native_roster,
+        vec!["native-a1".to_owned(), "native-a2".to_owned()]
+    );
+
+    let proof = occupied_secondary_proof(&grant.generation.clone());
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert_eq!(engine.logical_ring("out-b").len(), 1);
+    assert!(
+        engine
+            .logical_members_all()
+            .contains(&WindowId("win-b".to_owned()))
+    );
+}
+
+#[test]
+fn retention_primary_only_empty_secondary_rebinds_by_output_identity() {
+    let capabilities = primary_only_caps();
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &primary_only_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![primary_fact("win-a", "out-a", "native-a1", 8)],
+            "native-a1",
+            &[],
+            "win-a",
+        ),
+    );
+    assert_eq!(engine.logical_ring("out-b").len(), 1);
+
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+
+    // The secondary stays empty (native row still `[]`) while the
+    // primary's active workspace moved across lock.
+    let proof = primary_only_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![primary_fact("win-a", "out-a", "native-a1", 8)],
+        "native-a2",
+        &[],
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert_eq!(engine.logical_ring("out-b").len(), 1);
+}
+
+/// Boot occupied, suspend, and resume; present the occupied proof
+/// shape mutated by `mutate` and expect the sealed-slot refusal.
+fn assert_primary_only_proof_seals(mutate: impl FnOnce(&mut WorldReportV4)) {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = occupied_secondary_proof(&grant.generation.clone());
+    mutate(&mut proof);
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_primary_only_role_and_contradiction_failures_seal() {
+    // Primary re-designated to the secondary across lock.
+    assert_primary_only_proof_seals(|proof| {
+        proof.primary_output = Some(OutputId("out-b".to_owned()));
+    });
+    // Primary undesignated across two live outputs.
+    assert_primary_only_proof_seals(|proof| {
+        proof.primary_output = None;
+    });
+    // `sticky: true` for a member with no retained semantic sticky
+    // intent contradicts its retained home on the static secondary.
+    assert_primary_only_proof_seals(|proof| {
+        proof.windows[1].sticky = Some(true);
+    });
+    // A multi-workspace native row on the static secondary
+    // contradicts the single static shape.
+    assert_primary_only_proof_seals(|proof| {
+        proof.native[1].native_order = vec!["native-a2".to_owned(), "native-a1".to_owned()];
+        proof.native[1].occupancy = vec![
+            NativeOccupancy {
+                native: "native-a2".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "native-a1".to_owned(),
+                count: None,
+            },
+        ];
+    });
+    // The secondary member read on the primary output (role/output
+    // move) is not its retained home.
+    assert_primary_only_proof_seals(|proof| {
+        let mut moved = primary_fact("win-b", "out-a", "native-a1", 8);
+        moved.sticky = None;
+        proof.windows[1] = moved;
+    });
+    // A genuinely unreadable native workspace on the secondary is
+    // not proof by output identity: identity is ignored, readability
+    // is not.
+    assert_primary_only_proof_seals(|proof| {
+        proof.windows[1].native_workspace = NativeWorkspaceFact::Null;
+    });
+    // A surviving secondary member missing from a complete
+    // inventory (not reported closed) contradicts the retained home.
+    assert_primary_only_proof_seals(|proof| {
+        proof.windows.retain(|fact| fact.window.0 != "win-b");
+    });
+}
+
+#[test]
+fn retention_primary_only_semantic_sticky_member_admits_true_on_secondary() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    // Retained semantic sticky intent for the secondary member,
+    // present before suspend so the suspend-time rebind carries it
+    // into the frozen snapshot.
+    engine
+        .world
+        .intent
+        .restored_sticky
+        .insert(WindowId("win-b".to_owned()), true);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = occupied_secondary_proof(&grant.generation.clone());
+    proof.windows[1].sticky = Some(true);
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_primary_only_latest_unproved_staged_primary_refuses_resume() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    // An accepted incomplete, undesignated capture with bindings and
+    // homes unchanged: it never recaptures (the verified snapshot
+    // still names the older proved primary), so the suspend-time
+    // rebind must refuse on the latest staged authority alone.
+    let mut secondary = primary_fact("win-b", "out-b", "native-a1", 1928);
+    secondary.sticky = None;
+    let mut drift = primary_only_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![primary_fact("win-a", "out-a", "native-a1", 8), secondary],
+        "native-a1",
+        &["native-a1"],
+        "win-a",
+    );
+    drift.primary_output = None;
+    drift.inventory_complete = false;
+    accepted(&mut engine, &drift);
+
+    suspended_engine(&mut engine);
+    assert!(!engine.retention_resume_eligible());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
+fn retention_primary_only_former_primary_ring_seals_proof() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    // Former-primary shape (D5.2(i)): out-b became a static
+    // secondary while retaining a two-workspace ring. Shaped on the
+    // model before suspend so the rebind freezes it into the
+    // snapshot; output identity cannot prove homes on such a ring.
+    engine
+        .world
+        .workspace
+        .mapping
+        .get_mut("out-b")
+        .expect("secondary ring")
+        .push("logical-b2".to_owned());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = occupied_secondary_proof(&grant.generation.clone());
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
 #[test]
 fn retention_suspend_requires_ready_session() {
     let mut engine = bound_engine(caps(false));

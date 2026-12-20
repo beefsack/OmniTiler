@@ -176,6 +176,20 @@ impl WorldTransaction<'_> {
         if self.sticky_route() != StickyRoute::Native {
             return;
         }
+        // An unobservable native pin (including a proved PrimaryOnly
+        // static secondary, where `sticky: null` is ordinary) never
+        // mints a native target: semantic sticky intent stays retained
+        // without a write until the pin reads on a mutable output.
+        if self
+            .world
+            .staged
+            .facts
+            .get(window)
+            .and_then(|fact| fact.sticky)
+            .is_none()
+        {
+            return;
+        }
         if self
             .world
             .settlement

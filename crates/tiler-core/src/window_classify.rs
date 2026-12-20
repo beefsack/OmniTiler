@@ -117,6 +117,14 @@ pub struct ClassifyInput<'a> {
     /// Never an adapter fact projection: raw facts stay the sole public
     /// input and this carrier only proves the sticky float.
     pub semantic_sticky: bool,
+    /// Proved PrimaryOnly static-secondary output (positively proved
+    /// primary on the incoming report, this fact on a distinct valid
+    /// non-held screen): a `sticky: null` there means the native user
+    /// pin is unobservable, not unreadable sticky. Lifts only the
+    /// sticky-null hold below; it never grants sticky authority and
+    /// never rewrites the raw fact to `false`. Semantic sticky intent
+    /// still proves the sticky float through `semantic_sticky`.
+    pub sticky_unobservable_static_secondary: bool,
     /// Optional already-matched app-rule action (S3): `Exclude`
     /// refuses unconditionally; `Float` floats only an otherwise
     /// tiled eligible window after the refusal/hold gates and below
@@ -425,10 +433,17 @@ pub fn classify_window(input: ClassifyInput<'_>) -> ClassifiedWindow {
     // Sticky null holds with native support (the composed route
     // carries null as the ordinary value). Restored semantic sticky intent
     // is never native read completion, so it never lifts this hold; only
-    // `nativeSticky: false` raw null is the normal composed value. An
-    // unsupported non-null sticky never authorizes and fails closed here
-    // so even a grading bypass grants no sticky/float/tile authority.
-    if fact.sticky.is_none() && input.native_sticky_supported {
+    // `nativeSticky: false` raw null is the normal composed value. The
+    // one relaxation is a proved PrimaryOnly static secondary, where
+    // null is the ordinary unobservable-pin value: the caller proves
+    // that scope from the incoming report and this fact simply does not
+    // hold for sticky. An unsupported non-null sticky never authorizes
+    // and fails closed here so even a grading bypass grants no
+    // sticky/float/tile authority.
+    if fact.sticky.is_none()
+        && input.native_sticky_supported
+        && !input.sticky_unobservable_static_secondary
+    {
         hold = true;
     }
     if !input.native_sticky_supported && fact.sticky.is_some() {
@@ -613,6 +628,7 @@ mod tests {
             tile_override: false,
             explicit_float: false,
             semantic_sticky: false,
+            sticky_unobservable_static_secondary: false,
             app_rule_action,
             own_process_id: Some("test-own-pid"),
         };

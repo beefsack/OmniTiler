@@ -936,6 +936,254 @@ describe("apply fences", () => {
     });
 });
 
+describe("primary-only member pin safety", () => {
+    // Rig: o-A is the proved primary (monitor 0, active wa1, sibling
+    // wa2), o-B the static secondary (monitor 1, proxy wb1). The
+    // patched move_to_monitor models Mutter's landing: the shown
+    // (active/proxy) workspace of the destination output.
+    function crossingRig(opts: {
+        primaryOut?: string | null;
+        primaryOnly?: boolean;
+        stickyOnPrimary: boolean | null;
+        observedSticky?: boolean | null;
+        landing?: "mutter" | "async";
+        startMonitor: number;
+        startWorkspace: "wa1" | "wa2" | "wb1";
+    }) {
+        const wsA1 = new FakeWorkspace(0);
+        const wsA2 = new FakeWorkspace(1);
+        const wsB = new FakeWorkspace(2);
+        const byNative: Record<string, WorkspaceLike> = {
+            wa1: wsA1 as WorkspaceLike,
+            wa2: wsA2 as WorkspaceLike,
+            wb1: wsB as WorkspaceLike,
+        };
+        const nativeOf = new Map<WorkspaceLike, string>([
+            [wsA1 as WorkspaceLike, "wa1"],
+            [wsA2 as WorkspaceLike, "wa2"],
+            [wsB as WorkspaceLike, "wb1"],
+        ]);
+        const startWs = opts.startWorkspace === "wa2" ? wsA2 : opts.startWorkspace === "wb1" ? wsB : wsA1;
+        const win = new FakeWindow(90, "App", { x: 0, y: 0, width: 100, height: 100 }, startWs as WorkspaceLike);
+        win.monitor = opts.startMonitor;
+        if (opts.landing !== "async") {
+            win.move_to_monitor = (m: number): void => {
+                win.monitorCalls.push(m);
+                win.monitor = m;
+                win.workspace = (m === 1 ? wsB : win.workspace === wsA2 ? wsA2 : wsA1) as WorkspaceLike;
+            };
+        } else {
+            win.move_to_monitor = (m: number): void => {
+                win.monitorCalls.push(m);
+            };
+        }
+        const stickyState = { value: opts.stickyOnPrimary };
+        const host = applyHost({
+            windows: new Map<string, WindowLike>([["90", win]]),
+            focused: null,
+            scope: [],
+            primaryOut: opts.primaryOut === undefined ? "o-A" : opts.primaryOut,
+            primaryOnly: opts.primaryOnly !== false,
+            monitorIndexByOut: { "o-A": 0, "o-B": 1 },
+            workspaceObjects: byNative,
+            liveMembership: (w: WindowLike) => {
+                const ws = w.get_workspace();
+                const native = ws === null ? undefined : nativeOf.get(ws);
+                return native === undefined ? null : { out: w.get_monitor() === 0 ? "o-A" : "o-B", ws: native };
+            },
+            liveSticky: (w: WindowLike) => (opts.primaryOnly === false ? stickyState.value : w.get_monitor() === 0 ? stickyState.value : null),
+        });
+        const observed = new Map([["90", { ...observedFact("90", { x: 0, y: 0, w: 100, h: 100 }), alwaysOnAllWorkspaces: opts.observedSticky ?? null }]]);
+        const replyFor = (out: string, ws: string, held = false) => replyShell([], {
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-a2", out: "o-A", bind: "wa2", scope: { kind: "output", out: "o-A" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b1", out: "o-B", bind: "wb1", scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-x", kind: "window", win: "90", out, ws, follow: false, held, cmdSeq: null, parent: null }],
+        });
+        return { win, wsA1, wsA2, wsB, host, observed, replyFor, stickyState };
+    }
+
+    it("completes a sync unpinned secondary-to-non-active-primary send in one turn", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, [rig.wsA2]);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.pre, { kind: "native", out: "o-B", ws: "wb1" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa2" });
+    });
+
+    it("preserves the pin of a pinned secondary-to-primary send (no change_workspace)", () => {
+        const rig = crossingRig({ stickyOnPrimary: true, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        // Honest intermediate receipt: called, post is the primary
+        // active landing - never the target and never a refusal.
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("reports an async monitor landing honestly (source post, no refusal, no workspace move)", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, landing: "async", startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.pre, { kind: "native", out: "o-B", ws: "wb1" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("never calls change_workspace for a static secondary target", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [1]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("refuses before the call for an already-primary pinned window, preserving the pin", () => {
+        const rig = crossingRig({ stickyOnPrimary: true, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.members[0]?.pre, null);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("moves an already-primary unpinned window with change_workspace only", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, observedSticky: false, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, [rig.wsA2]);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa2" });
+    });
+
+    it("calls no change_workspace while the primary is undesignated", () => {
+        const rig = crossingRig({ primaryOut: null, stickyOnPrimary: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("needs no workspace move when the monitor landing is already the active target", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("survives a sticky readback race: holds the workspace move one turn, completes the next", () => {
+        const rig = crossingRig({ stickyOnPrimary: null, startMonitor: 1, startWorkspace: "wb1" });
+        const first = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.deepEqual(first.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+        // Next turn the fresh sticky read proves false on the primary
+        // and the new authorizing capture proved it readable false
+        // there: the workspace move completes without another
+        // monitor call.
+        rig.stickyState.value = false;
+        rig.observed.set("90", { ...observedFact("90", { x: 0, y: 0, w: 100, h: 100 }), alwaysOnAllWorkspaces: false });
+        const second = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, [rig.wsA2]);
+        assert.deepEqual(second.members[0]?.post, { kind: "native", out: "o-A", ws: "wa2" });
+    });
+
+    it("blocks the workspace leg when the primary flips inside the monitor call", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, startMonitor: 1, startWorkspace: "wb1" });
+        let primaryReads = 0;
+        const flippingHost = {
+            ...rig.host,
+            primaryOutputId: (): string | null => (primaryReads++ === 0 ? "o-A" : "o-B"),
+        };
+        const outcome = applyWorldReply(flippingHost, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        // The pre-move proof named o-A primary, but the post-move
+        // re-read flipped: change_workspace must not run this turn
+        // even though the fresh sticky read is independently false.
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("holds a same-primary move whose authorizing capture never proved readable false", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("stands down on a held transfer without reissuing the consumed monitor leg", () => {
+        const rig = crossingRig({ stickyOnPrimary: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2", true), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("keeps the legacy combined move off primary-only when both pins prove false", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, observedSticky: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, [rig.wsA2]);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa2" });
+    });
+
+    it("keeps an in-flight all-outputs move monitor-only if the selector changes", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, observedSticky: false, startMonitor: 1, startWorkspace: "wb1" });
+        const host = {
+            ...rig.host,
+            workspacesOnlyOnPrimary: () => rig.win.monitorCalls.length > 0,
+        };
+        const outcome = applyWorldReply(host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("refuses the legacy move before any call when the pin proves true", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: true, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.members[0]?.pre, null);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("holds the legacy move silently when the authorizing pin is unreadable null", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("holds the legacy move silently on a stale observation missing the window", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, observedSticky: false, startMonitor: 1, startWorkspace: "wb1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), new Map(), false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+});
+
 describe("capabilities and logging", () => {
     it("declares ProcessId unavailable and maps primary-only truthfully", () => {
         const caps = gnomeCapabilities(true, true);

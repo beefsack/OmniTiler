@@ -782,13 +782,12 @@ function proofSnapshotOf(snapshot: ObserveSnapshot): ObserveSnapshot {
 // either: never guess the lone row as the primary's.
 function proofPhysicalRoster(
     snapshot: ObserveSnapshot,
-    primaryIndex: unknown,
+    primary: string | undefined,
 ): readonly string[] | null {
     if (snapshot.native.length === 0) {
         return null;
     }
     if (snapshot.primaryOnly) {
-        const primary = primaryOutputId(snapshot.outputs, primaryIndex);
         if (primary === undefined) {
             return null;
         }
@@ -827,7 +826,8 @@ function proofRefusalReason(
     if (roster === null) {
         return "no-granted-roster";
     }
-    const physical = proofPhysicalRoster(snapshot, primaryIndex);
+    const primary = snapshot.primaryOnly ? primaryOutputId(snapshot.outputs, primaryIndex) : undefined;
+    const physical = proofPhysicalRoster(snapshot, primary);
     if (physical === null || physical.length !== roster.length
         || physical.some((id, index) => id !== roster[index])) {
         return "roster-mismatch";
@@ -844,10 +844,11 @@ function proofRefusalReason(
         if (row.nativeWs === null) {
             return "homeless-window";
         }
-        // Sticky provenance (true pin or the ambiguous primary-only
-        // secondary reading) and non-homable kinds cannot prove a
-        // retained home from this capture.
-        if (row.alwaysOnAllWorkspaces !== false) {
+        // On a static secondary, core proves the retained lifetime and
+        // checks its sticky intent against this capture. Only core can
+        // tell whether a readable true contradicts the retained member.
+        const staticSecondary = primary !== undefined && row.out !== primary;
+        if (!staticSecondary && row.alwaysOnAllWorkspaces !== false) {
             return "sticky-window";
         }
         if (PROOF_HOMABLE_TYPES[row.windowType] !== true) {

@@ -250,6 +250,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
             tile_override: false,
             explicit_float: false,
             semantic_sticky: false,
+            sticky_unobservable_static_secondary: false,
             app_rule_action: None,
             own_process_id: Some("test-own-pid"),
         });
@@ -271,6 +272,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -290,6 +292,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -306,6 +309,7 @@ fn pure_classify_bypass_grants_no_unsupported_authority() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });

@@ -687,6 +687,7 @@ export function applyHost(opts: {
     spentCreationOps?: readonly string[];
     liveFullscreen?: (win: WindowLike) => boolean | null;
     liveSticky?: (win: WindowLike) => boolean | null;
+    liveMembership?: (win: WindowLike) => { out: string; ws: string } | null;
     focusFollowsCursorProved?: () => boolean;
     rosterNativeIds?: () => string[] | null;
     createWorkspace?: () => WorkspaceLike | null;
@@ -701,6 +702,9 @@ export function applyHost(opts: {
         overviewVisible: (): boolean => opts.overview === true,
         readLiveFrame: (win: WindowLike) => readFrameRect(win),
         readLiveMembership: (win: WindowLike) => {
+            if (opts.liveMembership) {
+                return opts.liveMembership(win);
+            }
             const ws = win.get_workspace();
             return ws === null ? null : { out: "o0", ws: ids.idFor(ws) };
         },

@@ -425,13 +425,8 @@ function fixtureReportInput(closedWinB: boolean): WorldReportV4Input {
     };
 }
 
-// Primary-only two-output report with an ambiguous-sticky secondary
-// window: the secondary row rides with sticky null beside a sticky
-// primary window. Inventory stays complete (identity/home/roster
-// proved), so readiness must latch at the real broker evaluator while
-// the secondary row holds narrowly (no frame/state write) and the
-// primary window still tiles. If the validator required dropping the
-// nullable row, the capture would refuse instead of tiling primary.
+// Under primary-only, the secondary row carries the primary's
+// active-workspace proxy and sticky null, not a reported false pin.
 function ambiguousStickyReportInput(): WorldReportV4Input {
     const base = reportInput();
     const primaryWin = base.windows[0] as WorldReportV4Input["windows"][number];
@@ -452,12 +447,12 @@ function ambiguousStickyReportInput(): WorldReportV4Input {
             },
         ],
         windows: [
-            { ...primaryWin, onAllDesktops: true },
+            primaryWin,
             {
                 ...primaryWin,
                 win: "win-b",
                 out: "out-b",
-                nativeWsV4: "native-b",
+                rectV4: { ...primaryWin.rectV4, x: 1920 },
                 onAllDesktops: null,
                 title: "Secondary",
             },
@@ -466,9 +461,9 @@ function ambiguousStickyReportInput(): WorldReportV4Input {
             ...base.native,
             {
                 out: "out-b",
-                order: ["native-b"],
-                current: "native-b",
-                occupancy: [{ native: "native-b", count: 1 }],
+                order: ["native-a"],
+                current: "native-a",
+                occupancy: [{ native: "native-a", count: 1 }],
             },
         ],
         primary: "out-a",
@@ -695,7 +690,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
         }
     });
 
-    it("latches readiness with a null-sticky secondary held, primary still tiles", async () => {
+    it("tiles both the primary and the static secondary without writing the unobservable pin", async () => {
         const transport = BrokerEvalTransport.start();
         try {
             const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only" }));
@@ -718,11 +713,10 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             assert.ok(primary !== undefined && primary.frame_auth === "controlled" && primary.frame_hold === "", "primary window tiles");
             assert.ok(primary !== undefined && primary.frame !== null);
             const secondary = cap.value.reply.windows.find((w) => w.win === "win-b");
-            // No native write targets the held secondary: no
-            // controlled frame and no sticky state target.
-            assert.ok(secondary === undefined || secondary.frame_auth !== "controlled" || secondary.frame_hold !== "", "secondary holds narrowly");
-            assert.equal(cap.value.reply.transfers.some((t) => t.kind === "window" && t.win === "win-b"), false, "no transfer write for held secondary");
-            assert.equal((secondary?.state ?? []).some((s) => s.property === "sticky"), false, "no sticky write for ambiguous row");
+            assert.ok(secondary?.frame_auth === "controlled" && secondary.frame_hold === "", "secondary window tiles");
+            assert.ok(secondary.frame !== null && secondary.frame[0] >= 1920, "secondary frame stays on its output");
+            assert.equal(cap.value.reply.transfers.some((t) => t.kind === "window" && t.win === "win-b"), false, "no transfer needed for an existing secondary member");
+            assert.equal((secondary.state ?? []).some((s) => s.property === "sticky"), false, "no sticky write for ambiguous row");
         } finally {
             await transport.close();
         }

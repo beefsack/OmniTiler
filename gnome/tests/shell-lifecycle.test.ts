@@ -1076,6 +1076,85 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("GN5 resumes a static secondary whose workspace proxy changed while locked", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        const manager = new FakeManager(2);
+        const [first, second] = manager.workspaces as [FakeWorkspace, FakeWorkspace];
+        let active = first;
+        manager.get_active_workspace = () => active;
+        manager.get_active_workspace_index = () => active === first ? 0 : 1;
+        first.workAreas.set(1, { x: 1920, y: 0, width: 1280, height: 984 });
+        second.workAreas.set(1, { x: 1920, y: 0, width: 1280, height: 984 });
+        const winA = new FakeWindow(221, "App", { x: 0, y: 0, width: 200, height: 200 }, first);
+        const winB = new FakeWindow(222, "App", { x: 0, y: 0, width: 200, height: 200 }, second);
+        const winStatic = new FakeWindow(223, "App", { x: 1930, y: 50, width: 200, height: 200 }, first);
+        winStatic.monitor = 1;
+        winStatic.onAllWorkspaces = true;
+        winStatic.get_workspace = () => active;
+        const display = new FakeDisplay(manager, [winA, winB, winStatic], winA);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const connectors: Array<[string, string, string, string]> = [
+            ["HDMI-1", "ACME", "Mon", "S1"],
+            ["DP-1", "ACME", "MonTwo", "S2"],
+        ];
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig(connectors);
+            await drainPlannerToBroker(transport, replies);
+            const before = lastCaptureReply(replies);
+            assert.equal(before["ready"], true);
+            assert.ok(winStatic.moveCalls.length > 0, "secondary member never tiled");
+
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            active = second;
+            const segmentStart = replies.length;
+            const callsBeforeResume = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            ext.enable();
+            completeDisplayConfig(connectors);
+            await drainPlannerToBroker(transport, replies);
+
+            const segment = replies.slice(segmentStart);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            const proofCall = gjsFake.plannerCalls.slice(callsBeforeResume).find((call) => call.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "ambiguous secondary pin stopped the proof before submission");
+            const body: unknown = JSON.parse(proofCall.body);
+            assert.ok(body && typeof body === "object" && "report" in body);
+            const report = body.report;
+            assert.ok(report && typeof report === "object" && "windows" in report && Array.isArray(report.windows));
+            const row = report.windows.find((window: unknown) =>
+                window && typeof window === "object" && "win" in window && window.win === "223");
+            assert.ok(row && typeof row === "object" && "sticky" in row && "nativeWs" in row);
+            assert.equal(row.sticky, null);
+            assert.equal(row.nativeWs, "w1");
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false);
+            const resumed = lastCaptureReply(segment);
+            assert.equal(resumed["gen"], grant["gen"]);
+            assert.equal(resumed["ready"], true, JSON.stringify(resumed).slice(0, 600));
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
     it("GN5 B1: DisplayConfig resolving after resume bind parks the wake wait on proof commit and publishes held settings without a native event", async () => {
         gjsFake.reset();
         __resetMain();

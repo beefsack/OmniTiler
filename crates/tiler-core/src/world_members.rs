@@ -377,18 +377,39 @@ impl WorldTransaction<'_> {
 
     /// D23 option B: forget the restore slot on the first confirmed
     /// per-window minimized rehome (receipt-proven staged home differs
-    /// from a retained slot home). Unknown receipts, in-flight window
-    /// transfers, migrations, displaced sources, and closes never
-    /// confirm. Applied post-sweep, so same-turn minimize+rehome is
-    /// covered too. Revision-neutral.
-    pub(crate) fn confirmed_minimized_rehomes(&self) -> Vec<(DomainKey, WindowId)> {
+    /// from a retained slot home). The same confirmed-rehome cleanup
+    /// covers a live tiled/excepted external rehome: a window present
+    /// tiled or excepted at its receipt-proven destination retains no
+    /// restore slot on any other domain (the pair-convergence stale-slot
+    /// invariant), so a later close cannot resurrect the source slot as
+    /// a minimized row. Unknown receipts, held/excluded/hidden derived
+    /// rows, in-flight window transfers, migrations, displaced sources,
+    /// and closes never confirm; rightful minimized slots (the window
+    /// itself not live tiled/excepted) stay untouched. Applied
+    /// post-sweep, so same-turn move+rehome is covered too.
+    /// Revision-neutral.
+    pub(crate) fn confirmed_rehome_slot_forgets(&self) -> Vec<(DomainKey, WindowId)> {
         if !self.world.staged.observation.inventory_complete {
             return Vec::new();
         }
         let mut out = Vec::new();
         for (window, fact) in &self.world.staged.facts {
             if fact.minimized != Some(true) {
-                continue;
+                let live = self
+                    .world
+                    .staged
+                    .derived
+                    .get(window)
+                    .is_some_and(|derived| {
+                        !derived.hold
+                            && !derived.excluded
+                            && !derived.own_excluded
+                            && !derived.hidden
+                    })
+                    && self.world.layout.is_tiled_or_exception_any(window);
+                if !live {
+                    continue;
+                }
             }
             if self.world.staged.closes.contains(window) {
                 continue;

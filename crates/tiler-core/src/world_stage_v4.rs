@@ -43,6 +43,8 @@ impl WorldEngine {
         let input = StageClassificationInput {
             windows: &effective.windows,
             closed: &effective.closed,
+            screens: &effective.screens,
+            primary_output: effective.primary_output.as_ref(),
             held_screens: &effective.held_screens,
             held_windows: &effective.held_windows,
             held_native: &effective.held_native,

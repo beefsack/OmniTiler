@@ -318,6 +318,8 @@ impl WorldTransaction<'_> {
             let input = crate::world_classification::StageClassificationInput {
                 windows: &self.world.staged.effective_windows,
                 closed: &self.world.staged.observation.closed,
+                screens: &self.world.staged.screens,
+                primary_output: self.world.staged.observation.primary_output.as_ref(),
                 held_screens: &self.world.staged.held_screens,
                 held_windows: &self.world.staged.held_windows,
                 held_native: &self.world.staged.held_native,

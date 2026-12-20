@@ -591,7 +591,7 @@ impl WorldTransaction<'_> {
         for (key, window) in std::mem::take(&mut self.scratch.pending_forget) {
             self.world.layout.forget_minimized_slot(&key, &window);
         }
-        for (key, window) in self.confirmed_minimized_rehomes() {
+        for (key, window) in self.confirmed_rehome_slot_forgets() {
             self.world.layout.forget_minimized_slot(&key, &window);
         }
         self.world.command_result = None;

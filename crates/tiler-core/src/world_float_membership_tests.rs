@@ -870,6 +870,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -897,6 +898,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -928,6 +930,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
             tile_override: false,
             explicit_float: false,
             semantic_sticky: false,
+            sticky_unobservable_static_secondary: false,
             app_rule_action: None,
             own_process_id: Some("test-own-pid"),
         });
@@ -945,6 +948,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -964,6 +968,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: false,
         explicit_float: true,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -982,6 +987,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -1000,6 +1006,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: false,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });
@@ -1021,6 +1028,7 @@ fn classifier_known_float_survives_unreadable_hints_ordinary_holds() {
         tile_override: true,
         explicit_float: false,
         semantic_sticky: false,
+        sticky_unobservable_static_secondary: false,
         app_rule_action: None,
         own_process_id: Some("test-own-pid"),
     });

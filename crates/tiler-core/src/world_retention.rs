@@ -35,6 +35,7 @@ use crate::world_report::{
 };
 use crate::world_settlement_state::AbovePolicy;
 use crate::world_state::StateBindingMeta;
+use crate::world_transaction::WorldTransaction;
 
 /// Phase-blocked current-binding refusal kind.
 pub(crate) const KIND_LIFECYCLE_UNAVAILABLE: &str = "lifecycle-unavailable";
@@ -153,9 +154,21 @@ pub(crate) struct RetainedWorkspace {
 pub(crate) struct RetainedSnapshot {
     pub(crate) orders: BTreeMap<OutputId, Vec<String>>,
     pub(crate) physical_order: Vec<String>,
+    /// Proved primary output under the primary-only selector scope
+    /// (`None` for every other scope): proof requires the same proved
+    /// primary before and after lock, so a role change across
+    /// suspension fails closed instead of reinterpreting a former
+    /// primary's rings through the new designation.
+    pub(crate) primary_output: Option<OutputId>,
     pub(crate) native_map: BTreeMap<(String, String), String>,
     pub(crate) homes: BTreeMap<WindowId, DomainKey>,
     pub(crate) workspaces: Vec<RetainedWorkspace>,
+    /// Lifetimes carrying retained semantic sticky intent at capture
+    /// (or at the suspend-time rebind), populated only for
+    /// primary-only snapshots: on a proved static secondary an
+    /// admissible `sticky: true` proof row is exactly an
+    /// always-sticky surface, which only such a member may carry.
+    pub(crate) semantic_sticky: BTreeSet<WindowId>,
 }
 
 /// Frozen proof slot installed by a successful resume. The snapshot is
@@ -240,6 +253,32 @@ fn physical_order(
     }
 }
 
+/// Positively proved primary output of one report under the
+/// primary-only selector scope, delegating the authority rule to
+/// [`WorldTransaction::primary_only_authority_in_parts`] over the
+/// incoming report's lanes (never a previous capture's staged
+/// primary), with a held primary row proving nothing. Every
+/// ambiguous report (missing, held, or unknown designation across
+/// multiple screens) proves no primary. `None` for every other
+/// selector scope, where no single output owns native authority.
+fn proved_primary_output(caps: &HostCapabilities, report: &WorldReportV4) -> Option<OutputId> {
+    if caps.host_owned_selector_scope() != Some(NativeSelectorScope::PrimaryOnly) {
+        return None;
+    }
+    WorldTransaction::primary_only_authority_in_parts(
+        &report.screens,
+        &report.held_screens,
+        report.primary_output.as_ref(),
+    )
+    .filter(|primary| {
+        !report
+            .held_screens
+            .iter()
+            .any(|held| held.output == **primary)
+    })
+    .cloned()
+}
+
 /// Current retained member homes from the world model.
 fn snapshot_homes(world: &WorldState) -> BTreeMap<WindowId, DomainKey> {
     let mut homes: BTreeMap<WindowId, DomainKey> = BTreeMap::new();
@@ -322,6 +361,17 @@ fn capture_snapshot(
     if orders.len() != screen_outputs.len() {
         return None;
     }
+    // Under the primary-only scope only a report that positively
+    // proves its primary (designated valid screen, or the sole-screen
+    // fallback) may anchor a later proof: an undesignated multi-output
+    // capture could not tell a static secondary from a former primary
+    // after a role change across suspension.
+    let primary_output = proved_primary_output(caps, report);
+    if caps.host_owned_selector_scope() == Some(NativeSelectorScope::PrimaryOnly)
+        && primary_output.is_none()
+    {
+        return None;
+    }
     let physical = physical_order(caps, &orders, report.primary_output.as_ref())?;
     // Retained bindings must name natives inside the verified orders, and
     // every retained home must resolve to a verified binding; otherwise
@@ -344,12 +394,19 @@ fn capture_snapshot(
         bound_native.get(&(home.output.0.as_str(), home.workspace.0.as_str()))?;
     }
     let workspaces = snapshot_workspaces(world, &homes, default_tiled);
+    let semantic_sticky = if primary_output.is_some() {
+        world.intent.restored_sticky.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
     Some(RetainedSnapshot {
         orders,
         physical_order: physical,
+        primary_output,
         native_map,
         homes,
         workspaces,
+        semantic_sticky,
     })
 }
 
@@ -370,6 +427,30 @@ fn rebind_snapshot_to_world(
     world: &WorldState,
     default_tiled: bool,
 ) -> bool {
+    // Primary-only snapshots prove against the latest accepted
+    // staged capture, not the capture that froze the snapshot:
+    // incomplete or ambiguous reports since then never recapture
+    // (the verified projection still names the older proved
+    // primary), so a held, unproved, or changed latest staged
+    // authority fails this rebind and denies retained resume even
+    // when bindings and homes did not drift.
+    if snapshot.primary_output.is_some() {
+        let staged = &world.staged;
+        let latest = WorldTransaction::primary_only_authority_in_parts(
+            &staged.screens,
+            &staged.held_screens,
+            staged.observation.primary_output.as_ref(),
+        )
+        .filter(|primary| {
+            !staged
+                .held_screens
+                .iter()
+                .any(|held| held.output == **primary)
+        });
+        if latest != snapshot.primary_output.as_ref() {
+            return false;
+        }
+    }
     let mut verified_native: BTreeSet<(&str, &str)> = BTreeSet::new();
     for (output, order) in &snapshot.orders {
         for native in order {
@@ -396,6 +477,11 @@ fn rebind_snapshot_to_world(
     snapshot.native_map = native_map;
     snapshot.homes = homes;
     snapshot.workspaces = workspaces;
+    snapshot.semantic_sticky = if snapshot.primary_output.is_some() {
+        world.intent.restored_sticky.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
     true
 }
 
@@ -924,6 +1010,24 @@ impl WorldEngine {
     /// reported native orders express the whole proof; a fact that
     /// cannot name its native workspace is unreadable evidence and
     /// fails closed here rather than through any new lane.
+    ///
+    /// Primary-only exception (GN5 static-secondary proof): the same
+    /// proved primary must hold across lock, and a proved static
+    /// secondary whose retained ring is its single static workspace
+    /// proves members by exact stable ID plus output identity only.
+    /// The secondary's reported native order and each member's native
+    /// workspace spelling there are the primary's active-workspace
+    /// proxy, never home proof, so both are ignored as identity (a
+    /// multi-workspace native row on that output still contradicts
+    /// the static shape and fails closed). `sticky: null` there is
+    /// the ordinary unobservable pin and is admissible; `sticky:
+    /// true` for a member without retained semantic sticky intent
+    /// contradicts the retained home. An empty such secondary (no
+    /// retained homes at capture) rebinds by output identity with no
+    /// live anchor. A non-primary output whose retained ring is not
+    /// the single static workspace (a former primary) fails closed:
+    /// output identity alone cannot prove which logical workspace
+    /// holds a window there.
     fn verify_proof(&self, report: &WorldReportV4) -> Result<(), ()> {
         let proof = self.retention.proof.as_ref().ok_or(())?;
         let snapshot = &proof.snapshot;
@@ -965,6 +1069,38 @@ impl WorldEngine {
         {
             return Err(());
         }
+        // Same proved primary across lock (primary-only only): any
+        // primary change, or an undesignated/held primary on the
+        // proof capture, fails closed to a fresh handshake.
+        let primary_only =
+            caps.host_owned_selector_scope() == Some(NativeSelectorScope::PrimaryOnly);
+        if primary_only
+            && proved_primary_output(caps, report).as_ref() != snapshot.primary_output.as_ref()
+        {
+            return Err(());
+        }
+        // Proved single-workspace static secondaries: every
+        // non-primary output whose retained ring is exactly its one
+        // static workspace. A non-primary output with any other ring
+        // length (a former primary under D5.2(i)) can never prove by
+        // output identity and fails closed here.
+        let mut static_secondaries: BTreeSet<&OutputId> = BTreeSet::new();
+        if primary_only {
+            for output in snapshot.orders.keys() {
+                if snapshot.primary_output.as_ref() == Some(output) {
+                    continue;
+                }
+                let ring_len = snapshot
+                    .workspaces
+                    .iter()
+                    .filter(|workspace| &workspace.domain.output == output)
+                    .count();
+                if ring_len != 1 {
+                    return Err(());
+                }
+                static_secondaries.insert(output);
+            }
+        }
         let mut fresh_orders: BTreeMap<OutputId, Vec<String>> = BTreeMap::new();
         for row in &report.native {
             if !screen_outputs.contains(&row.output)
@@ -991,6 +1127,21 @@ impl WorldEngine {
             return Err(());
         }
         for (output, retained_order) in &snapshot.orders {
+            if static_secondaries.contains(output) {
+                // Never proof by the secondary's proxy roster: its
+                // fresh order is the primary's active-workspace
+                // projection (occupancy-derived, possibly empty), so
+                // only the static shape itself is checked - more
+                // than one distinct native row contradicts a single
+                // static workspace.
+                if fresh_orders
+                    .get(output)
+                    .is_some_and(|fresh| fresh.len() > 1)
+                {
+                    return Err(());
+                }
+                continue;
+            }
             if fresh_orders.get(output) != Some(retained_order) {
                 return Err(());
             }
@@ -1038,6 +1189,32 @@ impl WorldEngine {
             if fact.output.as_ref() != Some(&home.output) {
                 return Err(());
             }
+            if static_secondaries.contains(&home.output) {
+                // Output-identity proof only: exact stable ID (the
+                // index key, missing above) plus exact output (just
+                // checked). The native workspace spelling on a static
+                // secondary is the primary's active-workspace proxy
+                // and proves nothing about the home, but the fact
+                // must still name one readably and agree with this
+                // capture's own secondary row (an occupied row naming
+                // a different single native contradicts the fact),
+                // and `sticky: true` contradicts a member with no
+                // retained semantic sticky intent (`sticky: null` is
+                // the ordinary unobservable pin there and is
+                // admissible).
+                let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
+                if !fresh_orders
+                    .get(&home.output)
+                    .is_some_and(|order| order.iter().any(|native| native == fresh_native))
+                {
+                    return Err(());
+                }
+                if fact.sticky == Some(true) && !snapshot.semantic_sticky.contains(window) {
+                    return Err(());
+                }
+                anchored.insert(home.clone());
+                continue;
+            }
             let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
             // Indexed expected-native resolution, then an independent
             // ordinal recheck: the fact must name the expected granted
@@ -1071,8 +1248,23 @@ impl WorldEngine {
                 return Err(());
             }
         }
+        // Outputs carrying a retained home at capture: an empty
+        // static secondary is exactly one carrying none.
+        let home_outputs: BTreeSet<&OutputId> =
+            snapshot.homes.values().map(|home| &home.output).collect();
         for retained in &snapshot.workspaces {
-            if !anchored.contains(&retained.domain) && !retained.pristine {
+            if anchored.contains(&retained.domain) || retained.pristine {
+                continue;
+            }
+            // An empty single-workspace static secondary (the sole
+            // workspace is its selected view, so it is never
+            // `pristine`, and no live window can anchor it) rebinds
+            // by output identity alone. A secondary that held
+            // members at capture and lost them all proves nothing by
+            // identity: its workspace stays unanchored and fails.
+            let empty_static = static_secondaries.contains(&retained.domain.output)
+                && !home_outputs.contains(&retained.domain.output);
+            if !empty_static {
                 return Err(());
             }
         }

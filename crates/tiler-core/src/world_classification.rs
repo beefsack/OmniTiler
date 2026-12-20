@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::app_rules::AppRules;
-use crate::connection::{FactName, HostCapabilities};
+use crate::connection::{FactName, HostCapabilities, NativeSelectorScope};
 use crate::directional::{OutputId, WindowId};
 use crate::intent_data::IntentData;
 use crate::session::DomainKey;
@@ -18,7 +18,8 @@ use crate::world_layout::WorldLayout;
 use crate::world_members::MemberState;
 use crate::world_report::{
     AttemptLaneV4, AuthorityScope, HeldAttemptRow, HeldNativeRow, HeldScreenRow, HeldWindowRow,
-    PresentationRowV4, RowDiagnostic, RowDiagnosticLane, StateAttempt, StateProperty, WindowFact,
+    PresentationRowV4, RowDiagnostic, RowDiagnosticLane, ScreenReport, StateAttempt, StateProperty,
+    WindowFact,
 };
 use crate::world_state::{state_offroute_diagnostic_in, state_property_supported};
 
@@ -93,6 +94,12 @@ pub(crate) enum StateAttemptSource<'a> {
 pub(crate) struct StageClassificationInput<'a> {
     pub(crate) windows: &'a [WindowFact],
     pub(crate) closed: &'a [WindowId],
+    /// Incoming report's valid screens and host primary designation,
+    /// borrowed from the same capture as `windows`. Primary-only
+    /// sticky-null relaxation proves its primary from these lanes, never
+    /// from the previously staged capture.
+    pub(crate) screens: &'a [ScreenReport],
+    pub(crate) primary_output: Option<&'a OutputId>,
     pub(crate) held_screens: &'a [HeldScreenRow],
     pub(crate) held_windows: &'a [HeldWindowRow],
     pub(crate) held_native: &'a [HeldNativeRow],
@@ -268,6 +275,27 @@ pub(crate) fn classify_stage(
         .unwrap_or(&[]);
     let maximize_supported = state_property_supported(ctx.capabilities, StateProperty::Maximized);
     let native_sticky_supported = state_property_supported(ctx.capabilities, StateProperty::Sticky);
+    // Positively proved primary on the incoming report only: a missing,
+    // held, or unknown designation across multiple screens proves no
+    // primary, so no output relaxes `sticky: null`. A held primary row
+    // beside a valid screen row also proves nothing.
+    let proved_primary: Option<&OutputId> = if ctx.capabilities.is_some_and(|caps| {
+        caps.host_owned_selector_scope() == Some(NativeSelectorScope::PrimaryOnly)
+    }) {
+        crate::world_transaction::WorldTransaction::primary_only_authority_in_parts(
+            input.screens,
+            input.held_screens,
+            input.primary_output,
+        )
+        .filter(|primary| {
+            !input
+                .held_screens
+                .iter()
+                .any(|held| held.output == **primary)
+        })
+    } else {
+        None
+    };
 
     let mut excluded = BTreeSet::new();
     let mut fact_output = BTreeMap::new();
@@ -338,6 +366,18 @@ pub(crate) fn classify_stage(
             || ctx.pending_intent.get(&fact.window).is_some_and(|data| {
                 data.sticky_prior.is_some() && !ctx.intent_conflicts.contains(&fact.window)
             });
+        // `sticky: null` relaxes only on a distinct valid non-held
+        // secondary under the proved incoming primary. The primary
+        // itself, held outputs, and unproved-primary reports keep the
+        // fail-closed hold.
+        let sticky_unobservable_static_secondary = fact.sticky.is_none()
+            && proved_primary.is_some_and(|primary| {
+                fact.output.as_ref().is_some_and(|out| {
+                    out != primary
+                        && input.screens.iter().any(|screen| &screen.output == out)
+                        && !input.held_screens.iter().any(|held| &held.output == out)
+                })
+            });
         let mut classified = classify_window(ClassifyInput {
             fact,
             unavailable,
@@ -349,6 +389,7 @@ pub(crate) fn classify_stage(
             tile_override,
             explicit_float,
             semantic_sticky,
+            sticky_unobservable_static_secondary,
             app_rule_action,
             own_process_id: ctx.own_process_id,
         });
