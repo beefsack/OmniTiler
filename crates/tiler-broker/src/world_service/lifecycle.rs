@@ -150,6 +150,49 @@ impl WorldService {
         )
     }
 
+    /// Test-support evaluator seam: armed discovery entry without a
+    /// serving receipt. Gated by the repo's `test-support` feature
+    /// (the `tiler-core` pattern), so production builds expose no
+    /// unauthenticated arming entry; the only caller is the
+    /// development-only `broker_world_eval` example under its explicit
+    /// GNOME opt-in. Runs the armed fenced route with no fence and no
+    /// receipt order: sequential local evaluator lines cannot
+    /// supersede each other or race an owner transition, so neither
+    /// guard has anything to fence here. The broker still gates the
+    /// GN5 lifecycle arms on the selected GNOME host, so an armed
+    /// call on the default KDE service refuses them exactly as the
+    /// unarmed route does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn discover_armed_for_test(
+        &self,
+        request: &str,
+    ) -> std::result::Result<String, WorldServiceError> {
+        match self.discover_call_fenced_armed(request, None, true, None)? {
+            Some(call) => Ok(call.body),
+            None => Err(WorldServiceError::Unavailable(
+                "armed evaluator call fenced".to_owned(),
+            )),
+        }
+    }
+
+    /// Test-support evaluator seam: armed capture entry without a
+    /// serving receipt. See [`Self::discover_armed_for_test`] for the
+    /// gating and fence rationale; only an armed commit may land the
+    /// GN5 first-capture proof, which is what the evaluator's GNOME
+    /// mode exercises.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn evaluate_capture_armed_for_test(
+        &self,
+        envelope: &str,
+    ) -> std::result::Result<String, WorldServiceError> {
+        match self.evaluate_capture_call_fenced_armed(envelope, None, true)? {
+            Some(call) => Ok(call.body),
+            None => Err(WorldServiceError::Unavailable(
+                "armed evaluator call fenced".to_owned(),
+            )),
+        }
+    }
+
     /// Invalidate every registered in-flight issuer ticket. Caller must
     /// hold the backend lock: a committed lifecycle arm retiring all
     /// tickets in the same critical section means no pre-lifecycle
