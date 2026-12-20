@@ -52,7 +52,7 @@ export function __fireMutterChanged(signal: string): void {
 }
 
 class FakeSettingsImpl implements FakeSettings {
-    private nextHandlerId = 1;
+    private static nextHandlerId = 1;
     private readonly schemaId: string;
 
     constructor(params: { schema_id?: string; settings_schema?: unknown }) {
@@ -94,18 +94,21 @@ class FakeSettingsImpl implements FakeSettings {
     }
 
     connect(signal: string, callback: (...args: never[]) => void): number {
-        const id = this.nextHandlerId;
-        this.nextHandlerId += 1;
+        const id = FakeSettingsImpl.nextHandlerId++;
         if (this.schemaId === "org.gnome.mutter") {
             const list = mutterHandlers.get(signal) ?? [];
             list.push(callback);
             mutterHandlers.set(signal, list);
+        } else if (this.schemaId === "org.gnome.desktop.interface") {
+            gjsFake.interfaceSettingsSignals.set(id, signal);
         }
         return id;
     }
 
-    disconnect(_id: number): void {
-        // recording only
+    disconnect(id: number): void {
+        if (this.schemaId === "org.gnome.desktop.interface") {
+            gjsFake.interfaceSettingsSignals.delete(id);
+        }
     }
 }
 

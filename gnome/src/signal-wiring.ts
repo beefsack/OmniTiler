@@ -249,9 +249,9 @@ export function wireSignals(state: RuntimeState): void {
     }
     const interfaceSettings = state.interfaceSettings;
     if (interfaceSettings !== null) {
-        // System accent token (read-only): theme surfaces repaint
-        // through the same in-place restyle; configured colours
-        // underneath stay untouched.
+        // Shell repaints St token surfaces on accent changes. The
+        // adapter only restyles when token availability changes
+        // the resolved appearance.
         connectSafe(interfaceSettings as SignalTarget, "changed::accent-color", (): void => {
             if (state.disposed) {
                 return;

@@ -167,6 +167,7 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(display.handlers.has("window-entered-monitor"), true);
             assert.equal(display.handlers.has("window-left-monitor"), true);
             assert.equal(win.handlers.has("monitor-changed"), false);
+            assert.deepEqual([...gjsFake.interfaceSettingsSignals.values()], ["changed::accent-color"]);
             const created = new FakeWindow(53, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
             display.fire("window-created", display as never, created as never);
             assert.equal(created.handlerTotal() > 0, true);
@@ -177,6 +178,7 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             assert.equal(display.disconnectCount > 0, true);
             assert.equal(win.disconnectCount > 0, true);
+            assert.equal(gjsFake.interfaceSettingsSignals.size, 0);
             assert.equal(gjsFake.cancellables.some((c) => c.cancelled), true);
             const late = new FakeWindow(52, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
             (staleCreated as (...a: never[]) => void)(display as never, late as never);

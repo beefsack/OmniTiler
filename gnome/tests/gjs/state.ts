@@ -92,6 +92,7 @@ export const gjsFake = {
     settings: null as FakeSettings | null,
     mutterSchemaIds: [] as string[],
     interfaceAccentToken: "blue" as string,
+    interfaceSettingsSignals: new Map<number, string>(),
     // SettingsSchemaSource probe verdict for the interface
     // schema: present / absent schema / missing accent key /
     // probe API unavailable (get_default null).
@@ -152,6 +153,7 @@ export const gjsFake = {
         this.settings = null;
         this.mutterSchemaIds = [];
         this.interfaceAccentToken = "blue";
+        this.interfaceSettingsSignals.clear();
         this.interfaceSchemaProbe = "present";
         this.mutterBooleans = new Map<string, boolean>([
             ["workspaces-only-on-primary", false],

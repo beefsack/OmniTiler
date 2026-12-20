@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
     GnomeOverlayRenderer,
     type GnomeOverlayAcceptInput,
+    type GnomeOverlayAcceptResult,
     type GnomeOverlayHost,
     type GnomeOverlayKind,
     type LiveWindowJoin,
@@ -289,6 +290,7 @@ class FakeOverlayActor extends FakeActorBase implements NativeOverlayActorLike {
     pivotV: readonly [number, number] = [0, 0];
     style: string | null = null;
     styleCalls = 0;
+    styleThrows = false;
     hideCalls = 0;
     showCalls = 0;
     showThrows = false;
@@ -296,7 +298,11 @@ class FakeOverlayActor extends FakeActorBase implements NativeOverlayActorLike {
 
     set_style(style: string | null): void {
         this.styleCalls += 1;
+        if (this.styleThrows) {
+            throw new Error("style unreadable");
+        }
         this.style = style;
+        this.events.push(`style:${String(style)}`);
     }
 
     hide(): void {
@@ -371,6 +377,8 @@ interface Harness {
     kindStyles: Record<GnomeOverlayKind, string | null>;
     previewEnabled: boolean;
     overlayShowThrows: boolean;
+    kindStyleThrows: Record<GnomeOverlayKind, boolean>;
+    styleThrowsOnCreate: Record<GnomeOverlayKind, boolean>;
     underlayAccepted: boolean;
     currentHook: ((win: string) => LiveWindowJoin | null | undefined) | null;
     addWindow(
@@ -400,6 +408,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         } as Record<GnomeOverlayKind, string | null>,
         previewEnabled: options.previewEnabled ?? true,
         overlayShowThrows: false,
+        kindStyleThrows: { border: false, underlay: false, preview: false },
+        styleThrowsOnCreate: { border: false, underlay: false, preview: false },
         underlayAccepted: false,
         currentHook: null as Harness["currentHook"],
     };
@@ -409,6 +419,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         createWidget: (_kind: GnomeOverlayKind): NativeOverlayActorLike => {
             const actor = new FakeOverlayActor();
             actor.showThrows = state.overlayShowThrows;
+            actor.styleThrows = state.styleThrowsOnCreate[_kind];
             created[_kind].push(actor);
             return actor;
         },
@@ -442,7 +453,12 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         applyBorderStyle: (_actor: NativeOverlayActorLike, border: WorldPresentationBorder): void => {
             borderStyles.push({ width: border.width, radius: border.radius });
         },
-        kindStyle: (kind: GnomeOverlayKind): string | null => state.kindStyles[kind],
+        kindStyle: (kind: GnomeOverlayKind): string | null => {
+            if (state.kindStyleThrows[kind]) {
+                throw new Error("kind style unreadable");
+            }
+            return state.kindStyles[kind];
+        },
         previewEnabled: (): boolean => state.previewEnabled,
     };
     const harness: Harness = {
@@ -475,6 +491,18 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         },
         set overlayShowThrows(value: boolean) {
             state.overlayShowThrows = value;
+        },
+        get kindStyleThrows(): Record<GnomeOverlayKind, boolean> {
+            return state.kindStyleThrows;
+        },
+        set kindStyleThrows(value: Record<GnomeOverlayKind, boolean>) {
+            state.kindStyleThrows = value;
+        },
+        get styleThrowsOnCreate(): Record<GnomeOverlayKind, boolean> {
+            return state.styleThrowsOnCreate;
+        },
+        set styleThrowsOnCreate(value: Record<GnomeOverlayKind, boolean>) {
+            state.styleThrowsOnCreate = value;
         },
         get underlayAccepted(): boolean {
             return state.underlayAccepted;
@@ -1297,6 +1325,162 @@ describe("GnomeOverlayRenderer preview and restack", () => {
     });
 });
 
+const FIRST_KIND_STYLES = {
+    underlay: "background-color: rgba(1, 2, 3, 0.4);",
+    preview: "background-color: rgba(4, 5, 6, 0.25);",
+} as const;
+const SECOND_KIND_STYLES = {
+    underlay: "background-color: rgba(7, 8, 9, 0.4);",
+    preview: "background-color: rgba(10, 11, 12, 0.25);",
+} as const;
+
+function assertStyledBeforeShow(actor: FakeOverlayActor, style: string): void {
+    const marker = `style:${style}`;
+    const styleIndex = actor.events.lastIndexOf(marker);
+    const showIndex = actor.events.lastIndexOf("show");
+    assert.ok(styleIndex >= 0, `expected ${marker} in events: ${actor.events.join(", ")}`);
+    assert.ok(showIndex > styleIndex, `expected show after ${marker} in events: ${actor.events.join(", ")}`);
+    assert.equal(actor.style, style);
+}
+
+function assertSingleStyleWrite(actor: FakeOverlayActor, style: string): void {
+    const marker = `style:${style}`;
+    assert.equal(actor.events.filter((event) => event === marker).length, 1, `events: ${actor.events.join(", ")}`);
+}
+
+function makeStyleFixture(): { readonly harness: Harness; readonly input: GnomeOverlayAcceptInput } {
+    const harness = makeHarness({ kindStyles: { ...FIRST_KIND_STYLES } });
+    harness.underlayAccepted = true;
+    harness.addWindow("win-a", "out-1", FRAME_A);
+    harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+    const input = acceptInput(projection({ underlay: foundUnderlay(["win-a"], [90, 90, 900, 700]) }), validPreview());
+    return { harness, input };
+}
+
+function shownOf(kind: "underlay" | "preview", result: GnomeOverlayAcceptResult): boolean {
+    return kind === "underlay" ? result.underlayShown : result.previewShown;
+}
+
+function otherShownOf(kind: "underlay" | "preview", result: GnomeOverlayAcceptResult): boolean {
+    return kind === "underlay" ? result.previewShown : result.underlayShown;
+}
+
+function armStyleThrow(
+    harness: Harness,
+    kind: "underlay" | "preview",
+    mode: "kindStyle" | "set_style",
+    actor: FakeOverlayActor | null,
+    on: boolean,
+): void {
+    if (mode === "kindStyle") {
+        harness.kindStyleThrows[kind] = on;
+    } else if (actor !== null) {
+        actor.styleThrows = on;
+    }
+}
+
+// Shown fast path: a throwing style read/write on a covering
+// accept must fail this kind closed (hidden, old style kept),
+// never fall through to the full path and re-show unstyled
+// or stale. Recovery re-styles exactly once before show.
+function exerciseFastPathStyleThrow(kind: "underlay" | "preview", mode: "kindStyle" | "set_style"): void {
+    const { harness, input } = makeStyleFixture();
+    assert.equal(shownOf(kind, harness.renderer.accept(input)), true);
+    const actor = harness.overlay(kind);
+    assert.equal(actor.style, FIRST_KIND_STYLES[kind]);
+
+    harness.kindStyles = { border: null, underlay: SECOND_KIND_STYLES.underlay, preview: SECOND_KIND_STYLES.preview };
+    armStyleThrow(harness, kind, mode, actor, true);
+    const thrown = harness.renderer.accept(input);
+    assert.equal(shownOf(kind, thrown), false);
+    assert.equal(otherShownOf(kind, thrown), true);
+    assert.equal(actor.visibleFlag, false);
+    assert.equal(actor.style, FIRST_KIND_STYLES[kind]);
+
+    armStyleThrow(harness, kind, mode, actor, false);
+    const recovered = harness.renderer.accept(input);
+    assert.equal(shownOf(kind, recovered), true);
+    assertStyledBeforeShow(actor, SECOND_KIND_STYLES[kind]);
+    assertSingleStyleWrite(actor, SECOND_KIND_STYLES[kind]);
+}
+
+// First creation: the creation accept and a subsequent accept
+// both fail closed while the throw persists (no unstyled show
+// from the cached actor), then recover once styling succeeds.
+function exerciseFirstCreationStyleThrow(kind: "underlay" | "preview", mode: "kindStyle" | "set_style"): void {
+    const { harness, input } = makeStyleFixture();
+    if (mode === "kindStyle") {
+        harness.kindStyleThrows[kind] = true;
+    } else {
+        harness.styleThrowsOnCreate[kind] = true;
+    }
+    const first = harness.renderer.accept(input);
+    assert.equal(shownOf(kind, first), false);
+    assert.equal(otherShownOf(kind, first), true);
+    const actor = harness.overlay(kind);
+    assert.equal(actor.style, null);
+    assert.equal(actor.visibleFlag, false);
+
+    const again = harness.renderer.accept(input);
+    assert.equal(shownOf(kind, again), false);
+    assert.equal(actor.visibleFlag, false);
+    assert.equal(actor.style, null);
+
+    armStyleThrow(harness, kind, mode, actor, false);
+    const recovered = harness.renderer.accept(input);
+    assert.equal(shownOf(kind, recovered), true);
+    assertStyledBeforeShow(actor, FIRST_KIND_STYLES[kind]);
+    assertSingleStyleWrite(actor, FIRST_KIND_STYLES[kind]);
+}
+
+function exerciseHiddenReshow(route: "invalidate" | "hideRetired" | "preview-disable"): void {
+    const { harness, input } = makeStyleFixture();
+    const first = harness.renderer.accept(input);
+    assert.deepEqual([first.underlayShown, first.previewShown], [true, true]);
+    const underlay = harness.overlay("underlay");
+    const preview = harness.overlay("preview");
+    assert.equal(underlay.style, FIRST_KIND_STYLES.underlay);
+    assert.equal(preview.style, FIRST_KIND_STYLES.preview);
+
+    // Colour changes land while the preview (and, except on the
+    // preview-disable route, the underlay) is hidden: the next
+    // accept must restyle the cached actors before re-showing
+    // them, never paint the stale style. Preview disable retires
+    // only the preview lane, so its underlay is restyled in
+    // place by the next accept instead of re-shown.
+    switch (route) {
+        case "invalidate":
+            harness.renderer.invalidate();
+            break;
+        case "hideRetired":
+            // Fullscreen hide-only retirement.
+            harness.renderer.hideRetired(input, ["underlay", "preview"]);
+            break;
+        case "preview-disable":
+            harness.previewEnabled = false;
+            harness.renderer.restyle();
+            break;
+    }
+    const underlayHidden = route !== "preview-disable";
+    assert.equal(underlay.visibleFlag, !underlayHidden);
+    assert.equal(preview.visibleFlag, false);
+    harness.kindStyles = { border: null, underlay: SECOND_KIND_STYLES.underlay, preview: SECOND_KIND_STYLES.preview };
+    harness.previewEnabled = true;
+
+    const again = harness.renderer.accept(input);
+    assert.equal(again.underlayShown, true);
+    assert.equal(again.previewShown, true);
+    assert.equal(harness.created.underlay.length, 1);
+    assert.equal(harness.created.preview.length, 1);
+    if (underlayHidden) {
+        assertStyledBeforeShow(underlay, SECOND_KIND_STYLES.underlay);
+    }
+    assert.equal(underlay.style, SECOND_KIND_STYLES.underlay);
+    assertSingleStyleWrite(underlay, SECOND_KIND_STYLES.underlay);
+    assertStyledBeforeShow(preview, SECOND_KIND_STYLES.preview);
+    assertSingleStyleWrite(preview, SECOND_KIND_STYLES.preview);
+}
+
 describe("GnomeOverlayRenderer lifecycle", () => {
     it("strict-hides and fences on invalidate; restack cannot resurrect, fresh accept can", () => {
         const harness = makeHarness();
@@ -1455,6 +1639,44 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         assert.equal(border.style, null);
         assert.ok(harness.borderStyles.length > 0);
     });
+
+    it("re-shows cached underlay/preview with the current colour after invalidate()", () => {
+        exerciseHiddenReshow("invalidate");
+    });
+
+    it("re-shows cached underlay/preview with the current colour after fullscreen hideRetired()", () => {
+        exerciseHiddenReshow("hideRetired");
+    });
+
+    it("re-shows the cached preview with the current colour after preview disable", () => {
+        exerciseHiddenReshow("preview-disable");
+    });
+
+    it("covering accept with unchanged kind styles writes no style and stays shown", () => {
+        const { harness, input } = makeStyleFixture();
+        const first = harness.renderer.accept(input);
+        assert.deepEqual([first.underlayShown, first.previewShown], [true, true]);
+        const underlay = harness.overlay("underlay");
+        const preview = harness.overlay("preview");
+        const calls = [underlay.styleCalls, preview.styleCalls];
+
+        const again = harness.renderer.accept(input);
+        assert.deepEqual([again.underlayShown, again.previewShown], [true, true]);
+        assert.deepEqual([underlay.styleCalls, preview.styleCalls], calls);
+        assert.equal(underlay.style, FIRST_KIND_STYLES.underlay);
+        assert.equal(preview.style, FIRST_KIND_STYLES.preview);
+    });
+
+    for (const kind of ["underlay", "preview"] as const) {
+        for (const mode of ["kindStyle", "set_style"] as const) {
+            it(`style throw (${mode}) fails the shown ${kind} closed on fast-path fallthrough, then recovers`, () => {
+                exerciseFastPathStyleThrow(kind, mode);
+            });
+            it(`style throw (${mode}) fails the first-created ${kind} closed on creation and subsequent accept, then recovers`, () => {
+                exerciseFirstCreationStyleThrow(kind, mode);
+            });
+        }
+    }
 
     it("tears down every connection and actor on destroy and stays inert afterwards", () => {
         const harness = makeHarness();

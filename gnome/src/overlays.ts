@@ -879,19 +879,7 @@ export class GnomeOverlayRenderer {
         this.appliedRects[kind] = null;
         this.watchOverlayDestroy(kind, created);
         this.appliedKindStyles[kind] = null;
-        // Creation setter (underlay/preview only): the border
-        // actor's style is the full declaration from
-        // applyBorderStyle, applied by evaluateBorder; the raw
-        // border colour is never a stylesheet. A throwing host
-        // read or setter fails creation closed.
-        if (kind !== "border" && !this.applyKindStyle(kind, created)) {
-            try {
-                created.hide();
-            } catch (error) {
-                void error;
-            }
-            return null;
-        }
+        // Underlay/preview styling is gated by the evaluate full paths.
         return created;
     }
 
@@ -1371,6 +1359,9 @@ export class GnomeOverlayRenderer {
         if (actor === null) {
             return degrade(false);
         }
+        if (!this.applyKindStyle("underlay", actor)) {
+            return degrade(false);
+        }
         if (!this.applyRect("underlay", actor, underlay.outer)) {
             return degrade(false);
         }
@@ -1458,6 +1449,10 @@ export class GnomeOverlayRenderer {
         this.hideKind("preview");
         const actor = this.ensureActor("preview");
         if (actor === null) {
+            return false;
+        }
+        if (!this.applyKindStyle("preview", actor)) {
+            this.hideKind("preview");
             return false;
         }
         if (!this.applyRect("preview", actor, preview.rect)) {

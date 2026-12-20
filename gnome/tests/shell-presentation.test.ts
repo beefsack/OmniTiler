@@ -289,7 +289,7 @@ describe("extension enable/disable sequencing", () => {
             resolveGnomeAppearance(readers({ token: "blue" })),
         );
         // Malformed stored values fall back to ratified defaults;
-        // valid ARGB renders with three-decimal alpha.
+        // valid ARGB preserves the original alpha byte.
         const malformed = resolveGnomeAppearance(readers({
             token: null,
             strings: { "border-color": "red", "underlay-color": "#123", "drag-preview-color": "#402a82da" },

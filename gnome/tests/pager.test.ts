@@ -160,14 +160,15 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
-    it("setHighlightStyle repaints only the current row colour; unchanged is a no-op", () => {
+    it("setHighlightStyle repaints only the current row colour without retiring its activation proof", () => {
         enablePagerSurface();
-        const pager = new GnomeTopBarPager();
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = recordingPager(new Set([boundKey("HDMI-A-1", "ws-a")]), submitted);
         assert.equal(pager.attach(), true);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1", current: true }), ws({ id: "ws-b", label: "2" })] },
         ];
-        pager.update(rows, "rev-1");
+        pager.update(rows, "7");
         const menu = menuOf(pager);
         const current = menu.items[1] as PopupMenuItem;
         assert.equal(current.label.style, "font-weight: bold;");
@@ -177,14 +178,22 @@ describe("gnome top-bar pager", () => {
         assert.equal(menu.items[1], current);
         assert.equal(current.label.style, "font-weight: bold; color: #123456;");
         assert.equal((menu.items[2] as PopupMenuItem).label.style, null);
+        assert.deepEqual(submitted, []);
+        current.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-a",
+            rendererInput: { rev: "7", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-a" } },
+        }]);
         const afterFirst = [...menu.items];
-        pager.update(rows, "rev-1");
+        pager.update(rows, "7");
         for (let i = 0; i < afterFirst.length; i += 1) {
             assert.equal(menu.items[i], afterFirst[i]);
         }
         // Same colour again: no repaint churn, identity preserved.
         pager.setHighlightStyle("#123456");
-        pager.update(rows, "rev-1");
+        pager.update(rows, "7");
         for (let i = 0; i < afterFirst.length; i += 1) {
             assert.equal(menu.items[i], afterFirst[i]);
         }
@@ -193,7 +202,7 @@ describe("gnome top-bar pager", () => {
         pager.setHighlightStyle("-st-accent-color");
         assert.equal(menu.items[1], current);
         assert.equal(current.label.style, "font-weight: bold; color: -st-accent-color;");
-        pager.update(rows, "rev-1");
+        pager.update(rows, "7");
         assert.equal(menu.items[1], current);
         pager.dispose();
     });
