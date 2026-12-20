@@ -64,9 +64,14 @@ use tiler_settings::storage::{LoadedSettings, SettingsStoreError};
 #[cfg(target_os = "linux")]
 use tiler_settings::linux_gnome::GnomeSettingsError;
 
-/// Trailing debounce for slider `Slide`s before they save.
+/// Trailing debounce for slider `Slide`s before they save. 120 ms is
+/// long enough to coalesce a continuous drag into one trailing write
+/// (no backend/subprocess burst per tick) and short enough that the
+/// save still lands promptly after the drag settles.
 pub(crate) const SLIDE_DEBOUNCE: Duration = Duration::from_millis(120);
-/// How long the quiet inline "Saved" indicator stays visible.
+/// How long the quiet inline "Saved" indicator stays visible. 2 s is
+/// long enough to notice the confirmation and short enough that a
+/// stale indicator does not linger over later edits.
 pub(crate) const SAVED_TTL: Duration = Duration::from_secs(2);
 
 /// Catalog fields the GNOME backend stores but the current GNOME runtime
@@ -252,6 +257,12 @@ pub(crate) struct State {
     saved: bool,
     saved_generation: u64,
     saved_page: Option<SettingsPageId>,
+    /// Page the latest unconfirmed edit was made on, recorded at edit
+    /// time. A save started later (debounce expiry, release, or the
+    /// post-reconcile follow-up for queued edits) binds its "Saved"
+    /// and save-originated errors to this page, not to whichever page
+    /// is current when the save happens to start.
+    edit_origin_page: Option<SettingsPageId>,
     slide_generation: u64,
     debounce_pending: bool,
     save_generation: u64,
@@ -281,6 +292,7 @@ impl Default for State {
             saved: false,
             saved_generation: 0,
             saved_page: None,
+            edit_origin_page: None,
             slide_generation: 0,
             debounce_pending: false,
             save_generation: 0,
@@ -390,9 +402,9 @@ impl State {
     }
 
     /// Inline error for the current page, if any. Save-originated errors
-    /// are bound to the page the save started from; load and unsupported
-    /// errors are global. A retained hex correction for a field on this
-    /// page shows when no other error is present.
+    /// are bound to the page the saved edit was made on; load and
+    /// unsupported errors are global. A retained hex correction for a
+    /// field on this page shows when no other error is present.
     #[must_use]
     pub(crate) fn error(&self) -> Option<&str> {
         if let Some(error) = &self.error {
@@ -408,8 +420,8 @@ impl State {
             .map(|(_, text)| text.as_str())
     }
 
-    /// The quiet "Saved" indicator: visible only on the page its save
-    /// started from, and only until its TTL elapses.
+    /// The quiet "Saved" indicator: visible only on the page the saved
+    /// edit was made on, and only until its TTL elapses.
     #[must_use]
     pub(crate) fn saved_visible(&self) -> bool {
         self.saved && self.saved_page == Some(self.page)
@@ -545,6 +557,7 @@ impl State {
                 let normalized = normalize_hex(&text);
                 match self.draft.set(field, PortableValue::Text(normalized)) {
                     Ok(()) => {
+                        self.edit_origin_page = Some(self.page);
                         self.hex_drafts.remove(field);
                         self.hex_errors.remove(field);
                         if self
@@ -605,7 +618,7 @@ impl State {
         }
         if self.is_excluded(field) {
             self.error = Some(ErrorState {
-                text: format!("{field} cannot be changed in the GNOME settings app."),
+                text: format!("{field} cannot be changed on this desktop."),
                 page: field_page(field).or(Some(self.page)),
                 field: Some(field),
             });
@@ -613,6 +626,7 @@ impl State {
         }
         match self.draft.set(field, value) {
             Ok(()) => {
+                self.edit_origin_page = Some(self.page);
                 self.hex_drafts.remove(field);
                 self.hex_errors.remove(field);
                 if self
@@ -667,7 +681,7 @@ impl State {
         self.in_flight = Some(InFlight {
             save_id,
             draft: self.draft.clone(),
-            origin_page: self.page,
+            origin_page: self.edit_origin_page.unwrap_or(self.page),
         });
         effects.push(Effect::Save {
             save_id,
@@ -783,7 +797,9 @@ impl State {
                 });
             }
             LoadPurpose::Manual => {
-                // Keep the current draft; only the reload failed.
+                // Keep the current draft; only the reload failed. Clear
+                // any "Saved" so it cannot show alongside the error.
+                self.clear_saved();
                 self.error = Some(ErrorState {
                     text: format!("Could not reload settings: {message}"),
                     page: None,
@@ -792,25 +808,19 @@ impl State {
             }
             LoadPurpose::AfterSaveFailure => {
                 self.awaiting_reload = true;
-                let page = self
-                    .error
-                    .as_ref()
-                    .and_then(|error| error.page)
-                    .or(Some(self.page));
+                // Global, not bound to the save's origin page: this state
+                // locks editing on every page, so the explanation and the
+                // Reload recovery must be visible on every page too.
                 self.error = Some(ErrorState {
                     text: format!(
                         "The latest saved settings could not be reloaded ({message}); \
                          use Reload before making more changes."
                     ),
-                    page,
+                    page: None,
                     field: None,
                 });
             }
-            LoadPurpose::ReconcileAfterSave {
-                saved_draft,
-                origin_page,
-                ..
-            } => {
+            LoadPurpose::ReconcileAfterSave { saved_draft, .. } => {
                 // Verification itself failed, so nothing about the write
                 // is adopted: the last verified token/ordinary pair stays
                 // intact (the returned save token and the proposed draft
@@ -828,15 +838,17 @@ impl State {
                            settings could not be reread to verify it. \
                            Reload before making more changes."
                         .to_owned(),
-                    page: Some(origin_page),
+                    // Global like the after-failure arm above: this state
+                    // locks editing everywhere until a manual reload.
+                    page: None,
                     field: None,
                 });
             }
         }
         // A load failure during a pending close cancels the close (the
-        // error above stays visible on its origin page) instead of
-        // closing over an unverified state or looping reloads. A fresh
-        // close afterwards restarts the close flow from settled state.
+        // error above stays visible) instead of closing over an
+        // unverified state or looping reloads. A fresh close afterwards
+        // restarts the close flow from settled state.
         self.close_pending = false;
         Vec::new()
     }
@@ -974,11 +986,16 @@ impl State {
         });
 
         let mut effects = Vec::new();
-        if self.draft != *self.persisted.as_ref().expect("just set") {
+        let dirty = self.draft != *self.persisted.as_ref().expect("just set");
+        // A still-pending slider debounce defers the follow-up save: the
+        // readback must not fire a write mid-drag. The pending timer (or
+        // a release/edit/hex commit, which cancel the debounce) starts
+        // the save; "Saved" stays suppressed while the draft is dirty.
+        if dirty && !self.debounce_pending {
             self.try_start_save(&mut effects);
-        } else if self.close_pending {
+        } else if !dirty && self.close_pending {
             effects.push(Effect::CloseWindow);
-        } else {
+        } else if !dirty {
             self.saved_generation = self.saved_generation.wrapping_add(1);
             self.saved = true;
             self.saved_page = Some(origin_page);

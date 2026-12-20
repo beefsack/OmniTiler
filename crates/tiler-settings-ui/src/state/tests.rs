@@ -403,6 +403,57 @@ fn rapid_edits_during_flight_produce_one_followup_save() {
 }
 
 #[test]
+fn slide_during_save_flight_defers_followup_until_debounce_after_readback() {
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _, saved_draft) = the_save(&effects);
+
+    // The drag resumes while the first save is in flight.
+    let slid = state.apply(Message::Slide("gaps.inner", PortableValue::Int(14)));
+    let generation = debounce_gen(&slid);
+    assert!(the_save_opt(&slid).is_none(), "slide only arms the debounce");
+
+    state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(2),
+        },
+    });
+    // The matching readback lands before the debounce timer fires: it
+    // must neither save mid-drag nor claim "Saved" over the dirty draft.
+    let effects = reconcile(
+        &mut state,
+        saved_draft,
+        2,
+        &[("gaps.inner", PortableValue::Int(12))],
+    );
+    assert!(effects.is_empty(), "readback must not bypass the debounce");
+    assert!(!state.saved_visible());
+    assert_eq!(state.value("gaps.inner"), Some(PortableValue::Int(14)));
+
+    // The timer then starts exactly one follow-up save.
+    let effects = state.apply(Message::DebounceElapsed(generation));
+    let (follow_id, expected, draft) = the_save(&effects);
+    assert_eq!(expected, RevisionToken::json_v2(2));
+    assert_eq!(draft.get_int("gaps.inner"), Some(14));
+
+    let saved_draft = draft.clone();
+    state.apply(Message::SaveFinished {
+        save_id: follow_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(3),
+        },
+    });
+    reconcile(
+        &mut state,
+        saved_draft,
+        3,
+        &[("gaps.inner", PortableValue::Int(14))],
+    );
+    assert!(state.saved_visible(), "Saved once the follow-up reconciles");
+}
+
+#[test]
 fn external_change_after_successful_write_fails_closed() {
     let (mut state, saved_draft) = saved_with_queued_and_close();
     // External writer changed gaps.inner to 15 during/after the write:
@@ -498,6 +549,218 @@ fn save_error_is_not_shown_on_the_wrong_page() {
     assert_eq!(state.error(), None);
     state.apply(Message::Navigate(SettingsPageId::Tiling));
     assert!(state.error().is_some(), "guidance waits on the origin page");
+}
+
+#[test]
+fn awaiting_reload_load_failures_are_global_on_other_pages() {
+    // AfterSaveFailure reread fails after navigating away: the
+    // global-blocking error must explain the lock on the new page too.
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _, _) = the_save(&effects);
+    state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Conflict {
+            message: "changed elsewhere".to_owned(),
+        },
+    });
+    state.apply(Message::Navigate(SettingsPageId::Appearance));
+    assert_eq!(
+        state.error(),
+        None,
+        "the save guidance itself stays bound to the origin page"
+    );
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::AfterSaveFailure,
+        outcome: LoadOutcome::Failed("boom".to_owned()),
+    });
+    assert!(!state.can_edit());
+    assert!(
+        state
+            .error()
+            .is_some_and(|e| e.contains("could not be reloaded")),
+        "reload-recovery failure is global"
+    );
+    state.apply(Message::Navigate(SettingsPageId::System));
+    assert!(state.error().is_some(), "global on every page");
+
+    // ReconcileAfterSave readback fails after navigating away.
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _, saved_draft) = the_save(&effects);
+    state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(2),
+        },
+    });
+    state.apply(Message::Navigate(SettingsPageId::Appearance));
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::ReconcileAfterSave {
+            saved_draft,
+            saved_token: RevisionToken::json_v2(2),
+            origin_page: SettingsPageId::Tiling,
+        },
+        outcome: LoadOutcome::Failed("boom".to_owned()),
+    });
+    assert!(!state.can_edit());
+    assert!(
+        state
+            .error()
+            .is_some_and(|e| e.contains("could not be reread")),
+        "reconcile-failure error is global, not bound to the origin page"
+    );
+    state.apply(Message::Navigate(SettingsPageId::System));
+    assert!(state.error().is_some(), "global on every page");
+}
+
+#[test]
+fn save_origin_page_is_the_page_the_edit_was_made_on() {
+    // Navigating away mid-debounce must not move the eventual "Saved"
+    // to the new page.
+    let mut state = ready_state(&[]);
+    let slid = state.apply(Message::Slide("gaps.inner", PortableValue::Int(10)));
+    let generation = debounce_gen(&slid);
+    state.apply(Message::Navigate(SettingsPageId::Appearance));
+    let effects = state.apply(Message::DebounceElapsed(generation));
+    let (save_id, _, _) = the_save(&effects);
+
+    let effects = state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(2),
+        },
+    });
+    let purpose = match effects.as_slice() {
+        [Effect::Load(purpose)] => purpose.clone(),
+        other => panic!("expected reconcile load, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            purpose,
+            LoadPurpose::ReconcileAfterSave {
+                origin_page: SettingsPageId::Tiling,
+                ..
+            }
+        ),
+        "origin is the edit page, not the page current at save start"
+    );
+    state.apply(Message::LoadFinished {
+        purpose,
+        outcome: ready(2, &[("gaps.inner", PortableValue::Int(10))]),
+    });
+    assert!(!state.saved_visible(), "Saved waits on the edit page");
+    state.apply(Message::Navigate(SettingsPageId::Tiling));
+    assert!(state.saved_visible());
+}
+
+#[test]
+fn queued_edit_origin_page_survives_navigation_before_reconcile() {
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _, saved_draft) = the_save(&effects);
+
+    // A queued edit made on Appearance while the Tiling save flies...
+    state.apply(Message::Navigate(SettingsPageId::Appearance));
+    let effects = state.apply(Message::Edit(
+        "border.color",
+        PortableValue::Text("#112233".to_owned()),
+    ));
+    assert!(effects.is_empty(), "queued behind the in-flight save");
+    // ...then the user returns to Tiling before the save completes.
+    state.apply(Message::Navigate(SettingsPageId::Tiling));
+
+    state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(2),
+        },
+    });
+    let effects = reconcile(
+        &mut state,
+        saved_draft,
+        2,
+        &[("gaps.inner", PortableValue::Int(12))],
+    );
+    let (follow_id, expected, follow_draft) = the_save(&effects);
+    assert_eq!(expected, RevisionToken::json_v2(2));
+    assert_eq!(
+        follow_draft.get_text("border.color"),
+        Some("#112233".to_owned())
+    );
+
+    let effects = state.apply(Message::SaveFinished {
+        save_id: follow_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(3),
+        },
+    });
+    let purpose = match effects.as_slice() {
+        [Effect::Load(purpose)] => purpose.clone(),
+        other => panic!("expected reconcile load, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            purpose,
+            LoadPurpose::ReconcileAfterSave {
+                origin_page: SettingsPageId::Appearance,
+                ..
+            }
+        ),
+        "follow-up save keeps the queued edit's page"
+    );
+    state.apply(Message::LoadFinished {
+        purpose,
+        outcome: ready(
+            3,
+            &[
+                ("gaps.inner", PortableValue::Int(12)),
+                ("border.color", PortableValue::Text("#112233".to_owned())),
+            ],
+        ),
+    });
+    assert!(!state.saved_visible());
+    state.apply(Message::Navigate(SettingsPageId::Appearance));
+    assert!(state.saved_visible());
+}
+
+#[test]
+fn failed_manual_reload_clears_saved_indicator() {
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _, saved_draft) = the_save(&effects);
+    state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(2),
+        },
+    });
+    reconcile(
+        &mut state,
+        saved_draft,
+        2,
+        &[("gaps.inner", PortableValue::Int(12))],
+    );
+    assert!(state.saved_visible());
+
+    assert_eq!(
+        state.apply(Message::Reload),
+        vec![Effect::Load(LoadPurpose::Manual)]
+    );
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Manual,
+        outcome: LoadOutcome::Failed("boom".to_owned()),
+    });
+    assert!(
+        !state.saved_visible(),
+        "Saved must not show alongside the reload error"
+    );
+    assert!(state.error().is_some_and(|e| e.contains("boom")));
+    assert_eq!(
+        state.value("gaps.inner"),
+        Some(PortableValue::Int(12)),
+        "failed reload keeps the settled draft"
+    );
 }
 
 #[test]
@@ -799,7 +1062,10 @@ fn gnome_excluded_fields_are_hidden_and_rejected() {
     assert!(effects.is_empty(), "excluded edit must not save");
     assert_eq!(state.draft, state.persisted.clone().expect("persisted"));
     state.apply(Message::Navigate(SettingsPageId::Workspaces));
-    assert!(state.error().is_some_and(|e| e.contains("GNOME")));
+    assert!(
+        state.error().is_some_and(|e| e.contains("on this desktop")),
+        "excluded-field wording is host-neutral"
+    );
 
     let effects = state.apply(Message::Slide(
         "output.cursor-warp",
