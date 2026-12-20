@@ -3,8 +3,9 @@
 Connect the Wave 3 GNOME Shell adapter to the existing
 [GN5 lock lifecycle](../porting/world-contract.md#gnome-lock-lifecycle).
 Keep extension enables independent, retain only broker/core state allowed by
-GN5, and recover without polling. Settings, shortcut preimage restoration,
-and observability follow-ups are outside this change.
+GN5, and recover without polling. The second part adds GNOME Settings
+integration, extension preferences, and diagnostics. The shortcut backend
+and shortcut preimage restoration remain separate work.
 
 - Fence Shell activity on disable and recovery boundaries. Use exact Mutter
   lifetimes and the physical roster; if resume cannot be proved, explicitly
@@ -43,3 +44,35 @@ also need targeted tests because the evaluator serialises its input.
 - Sleep and hotplug give up the old generation before fetching current
   monitor facts. Planner restart binds a separate evaluator process.
   Physical recovery and the frequency of fallbacks remain open.
+
+## Settings, preferences and diagnostics
+
+- Keep the GNOME preferences in GSettings, with one Rust writer and GN3
+  schema discovery. Report an unavailable schema instead of substituting
+  another settings store.
+- Show status and current preferences read-only in the extension preferences
+  window, and launch the full Settings application only when its desktop
+  entry is installed. D6.1 keeps preference edits in Rust Settings. Use artwork
+  generated from the same logo source as the full application.
+- Mark extension journal messages with `[omnitiler]`; gate verbose output
+  with the live `debug-logging` preference. The Rust backend sends the
+  existing `SetLogLevel` call separately for broker logs. The RPC remains
+  in-memory and does not write compositor settings.
+- Export only extension records marked `[omnitiler]` from the exact
+  `org.gnome.Shell@wayland.service` and `org.gnome.Shell@user.service` user
+  units. The journal reader filters before the cap; the archive keeps the
+  prefix and projects only scrubbed structural fields.
+- Publish the existing v4 computational settings from GSettings on bind
+  and on changes. Keep workspace mode tied to the native Mutter scope and
+  leave unsupported cursor warp unauthorised.
+- Keep preferences, log-level changes and export behaviour in the
+  [real-session leg](../live-gnome-testing.md#real-session-m4-acceptance).
+  Installing the desktop entry and wiring the backend into the unified
+  Settings UI remain Track 2A work.
+
+Offline, the isolated GSettings fixture verified a schema read, write and
+native monitor notification. The real broker evaluator changed target
+geometry after one live gap settings publication without a rebind. Archive
+fixtures retain marked info, warning and debug events for both supported
+units and reject unmarked or unsafe messages. The canonical and symbolic
+logos reproduce with `node scripts/generate-icon.mjs --symbolic`.

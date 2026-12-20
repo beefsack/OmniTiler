@@ -4,6 +4,8 @@
 
 export interface FakeSettings {
     get_boolean(key: string): boolean;
+    get_int(key: string): number;
+    get_double(key: string): number;
     get_string(key: string): string;
     get_strv(key: string): string[];
     connect(signal: string, callback: (...args: never[]) => void): number;
@@ -135,6 +137,8 @@ export const gjsFake = {
     pagerButtonsCreated: 0,
     pagerSettingsDesktop: null as string | null,
     pagerSettingsUnixDesktop: null as string | null,
+    pagerSettingsLaunchResult: true,
+    prefsSettingValues: new Map<string, boolean | number>(),
     pagerSettingsProbes: [] as string[],
     pagerSettingsLaunches: [] as Array<{ id: string; uris: string[] }>,
     reset(): void {
@@ -177,6 +181,8 @@ export const gjsFake = {
         this.pagerButtonsCreated = 0;
         this.pagerSettingsDesktop = null;
         this.pagerSettingsUnixDesktop = null;
+        this.pagerSettingsLaunchResult = true;
+        this.prefsSettingValues = new Map<string, boolean | number>();
         this.pagerSettingsProbes = [];
         this.pagerSettingsLaunches = [];
     },

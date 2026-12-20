@@ -397,7 +397,10 @@ describe("GNOME shortcut catalog", () => {
         assert.equal(xml.includes("shortcut-conflict-mode"), false, "conflict-mode key belongs to the unimplemented backend mode");
         assert.ok(xml.includes('<key name="focus-follows-cursor" type="b">'));
         assert.ok(xml.includes("<default>false</default>"));
-        assert.equal(xml.includes("cursor-warp"), false, "no cursor-warp key may exist");
+        assert.ok(xml.includes('<key name="cursor-warp" type="b">'), "cursor-warp is a portable Settings key (false default; GNOME declares warp:false, so core refuses it as unsupported until the adapter wires it)");
+        assert.ok(xml.includes('<key name="gaps-inner" type="i">'));
+        assert.ok(xml.includes('<key name="border-width" type="d">'));
+        assert.ok(xml.includes('<key name="first-run-completed" type="b">'));
         for (const entry of GNOME_SHORTCUT_CATALOG) {
             assert.ok(xml.includes(`<key name="${entry.token}" type="as">`), entry.token);
             assert.ok(xml.includes(`<summary>${entry.label}</summary>`), entry.token);
@@ -886,7 +889,7 @@ describe("probe release failure and duplicate recovery", () => {
             fixture.display.throwOnUngrabAlways("<Super>h");
             fixture.binder.bindAll();
             assert.equal(lines.length, 1);
-            assert.match(lines[0] ?? "", /actionId=\d+/);
+            assert.match(lines[0] ?? "", /event=shortcut-probe-release-unknown idx=\d+/);
             assert.equal((lines[0] ?? "").includes("<Super>h"), false, "default warning must not log the chord");
             fixture.binder.setCapturePaused(true);
             assert.equal(lines.length, 1, "pause retry does not warn again");

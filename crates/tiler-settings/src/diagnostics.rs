@@ -103,7 +103,7 @@ pub mod cli;
 mod journal;
 mod world;
 
-use journal::{contains_title_tag, sanitize_fields};
+use journal::{contains_title_tag, sanitize_fields, sanitize_gnome_fields};
 
 /// Host platform token used by `manifest.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1148,14 +1148,29 @@ fn process_journal(
             summary.omitted = summary.omitted.saturating_add(1);
             continue;
         };
-        let Some(fields) = sanitize_fields(record.message.as_str(), scrubber, redactor) else {
+        let fields = if request.metadata.platform == Platform::LinuxGnome {
+            sanitize_gnome_fields(record.message.as_str(), scrubber, redactor)
+        } else {
+            sanitize_fields(record.message.as_str(), scrubber, redactor)
+        };
+        let Some(fields) = fields else {
             summary.omitted = summary.omitted.saturating_add(1);
             continue;
         };
-        let line = format!(
-            "{} | {selector} | {fields}\n",
-            format_utc_timestamp(timestamp),
-        );
+        // The GNOME lane keeps the `[omnitiler]` marker in the exported
+        // line so archived rows stay grep-filterable exactly like the
+        // producer rows in the journal.
+        let line = if request.metadata.platform == Platform::LinuxGnome {
+            format!(
+                "{} | [omnitiler] {selector} | {fields}\n",
+                format_utc_timestamp(timestamp),
+            )
+        } else {
+            format!(
+                "{} | {selector} | {fields}\n",
+                format_utc_timestamp(timestamp),
+            )
+        };
         let line = scrubber.scrub(&line);
         if line.len() > JOURNAL_MESSAGE_CAP_BYTES + 128
             || line

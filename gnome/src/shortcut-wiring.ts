@@ -39,13 +39,13 @@ function shortcutConstants(): GnomeShortcutConstants {
 export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder | null {
     const wm = Main.wm as Partial<GnomeShortcutBinderOptions["wm"]> | undefined;
     if (wm === undefined || typeof wm.addKeybinding !== "function" || typeof wm.removeKeybinding !== "function") {
-        state.log.warn("Main.wm keybinding surface unavailable; shortcuts unbound");
+        state.log.warn("event=wm-keybinding-surface-unavailable-shortcuts-unbound");
         return null;
     }
     const realWm = wm as GnomeShortcutBinderOptions["wm"];
     const settings = state.extensionSettings;
     if (settings === null) {
-        state.log.warn("extension settings unavailable; shortcuts unbound");
+        state.log.warn("event=extension-settings-unavailable-shortcuts-unbound");
         return null;
     }
     const binder = new GnomeShortcutBinder({
@@ -88,13 +88,13 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
         submitCommand: (command: WorldCommand, token: string): boolean =>
             submitInlineCommand(state, command, token),
         onFailed: (token: string): void => {
-            state.log.warn(`shortcut press failed token=${token}`);
+            state.log.warn(`event=shortcut-press-failed token=${token}`);
         },
         onRefused: (status): void => {
-            state.log.warn(`shortcut refused token=${status.token} status=${status.status}`);
+            state.log.warn(`event=shortcut-refused token=${status.token} status=${status.status}`);
         },
         onUngrabFailed: (actionId): void => {
-            state.log.warn(`shortcut ungrab failed actionId=${actionId}`);
+            state.log.warn(`event=shortcut-ungrab-failed idx=${actionId}`);
         },
         env: {
             toggleWorkspaceTilingTarget: () => resolveToggleWorkspaceTilingTarget(state),

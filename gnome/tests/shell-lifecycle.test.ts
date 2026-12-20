@@ -602,8 +602,8 @@ describe("extension enable/disable sequencing", () => {
             await flushMicrotasks();
             await acceptCapture();
             assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "WaitWorldWake").length, 2);
-            // Resume-first + handshake + baseline + focus-follows-cursor.
-            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 4);
+            // Resume-first + handshake + one complete snapshot.
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 3);
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -970,10 +970,10 @@ describe("extension enable/disable sequencing", () => {
             assert.deepEqual(grant["nativeRoster"], ["w1", "w2"]);
             const gen2 = grant["gen"] as string;
             assert.notEqual(gen2, gen1);
+            // One complete snapshot flight on the resumed generation.
             const settingsRevs = segment.filter((record) => record.reply["type"] === "settings-reply").map((record) => record.reply["rev"]);
-            assert.deepEqual(settingsRevs.slice(0, 2), [
+            assert.deepEqual(settingsRevs, [
                 String(BigInt(grant["settingsRev"] as string) + 1n),
-                String(BigInt(grant["settingsRev"] as string) + 2n),
             ]);
 
             // Raw proof request: commandless, empty closed, the
@@ -1799,6 +1799,235 @@ describe("extension enable/disable sequencing", () => {
             const ready = lastCaptureReply(replies);
             assert.equal(ready["ready"], true, `post-proof capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
             assert.equal(ready["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("live GSettings gaps change publishes one snapshot and retargets broker geometry without rebind or timer", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        // Honest computational settings over mutable stores: every
+        // getter answers from these maps and changed::key signals
+        // fire by hand, exactly like the real GSettings surface.
+        // border-width throws on read: the whole border/underlay
+        // group must omit (never guessed) while gaps still publish.
+        const boolValues = new Map<string, boolean>([
+            ["debug-logging", false],
+            ["focus-follows-cursor", false],
+            ["workspace-default-tiled", true],
+            ["border-enabled", true],
+            ["underlay-enabled", true],
+        ]);
+        const intValues = new Map<string, number>([["gaps-inner", 8], ["gaps-outer", 8]]);
+        const doubleValues = new Map<string, number>([
+            ["border-gap", 0],
+            ["border-radius", 6],
+            ["underlay-extension", -1],
+        ]);
+        const stringValues = new Map<string, string>([
+            ["move-same-axis", "group-with-neighbor"],
+            ["admission-born-maximized", "tile-on-launch"],
+            ["admission-fixed-size", "both-axes-fixed"],
+            ["migration-refill", "last-remaining-workspace"],
+            ["output-switch-target", "cursor-output"],
+            ["output-fresh-placement", "cursor-output-last-focused"],
+        ]);
+        const baseSettings = shortcutSettings();
+        const handlers = new Map<number, { readonly signal: string; readonly callback: () => void }>();
+        const disconnected: number[] = [];
+        let nextHandlerId = 0;
+        // Counts snapshot-getter reads only (the four typed
+        // getters below): ordinary captures on unchanged settings
+        // must not move it after binding.
+        let extensionReads = 0;
+        gjsFake.settings = {
+            get_boolean: (key: string): boolean => {
+                extensionReads += 1;
+                return boolValues.get(key) ?? false;
+            },
+            get_int: (key: string): number => {
+                extensionReads += 1;
+                const value = intValues.get(key);
+                if (value === undefined) {
+                    throw new Error(`fake settings: no int ${key}`);
+                }
+                return value;
+            },
+            get_double: (key: string): number => {
+                extensionReads += 1;
+                if (key === "border-width") {
+                    throw new Error("fake settings: border-width unreadable");
+                }
+                const value = doubleValues.get(key);
+                if (value === undefined) {
+                    throw new Error(`fake settings: no double ${key}`);
+                }
+                return value;
+            },
+            get_string: (key: string): string => {
+                extensionReads += 1;
+                const value = stringValues.get(key);
+                if (value === undefined) {
+                    throw new Error(`fake settings: no string ${key}`);
+                }
+                return value;
+            },
+            get_strv: (key: string): string[] => baseSettings.get_strv(key),
+            connect: (signal: string, callback: (...args: never[]) => void): number => {
+                nextHandlerId += 1;
+                handlers.set(nextHandlerId, { signal, callback: callback as () => void });
+                return nextHandlerId;
+            },
+            disconnect: (id: number): void => {
+                disconnected.push(id);
+                handlers.delete(id);
+            },
+        };
+        const fireChanged = (key: string): void => {
+            for (const handler of [...handlers.values()]) {
+                if (handler.signal === `changed::${key}`) {
+                    handler.callback();
+                }
+            }
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(301, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        const settingsBodies = (): Array<Record<string, unknown>> => gjsFake.plannerCalls
+            .filter((call) => call.method === "DiscoverWorld")
+            .map((call) => JSON.parse(call.body) as Record<string, unknown>)
+            .filter((body) => body["type"] === "settings");
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `boot capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            // Boot published the complete snapshot in one flight:
+            // schema gaps, the gate-derived shared mode (mutter
+            // workspaces-only-on-primary=false above), no warp, and
+            // no border group (border-width unreadable).
+            const bootSettings = settingsBodies();
+            assert.equal(bootSettings.length, 1, JSON.stringify(bootSettings).slice(0, 400));
+            const bootValues = bootSettings[0]?.["values"] as Record<string, unknown>;
+            assert.equal(bootValues["gap"], 8);
+            assert.equal(bootValues["outer"], 8);
+            assert.equal(bootValues["mode"], "shared");
+            assert.equal("cursorWarp" in bootValues, false);
+            assert.equal("borderWidth" in bootValues, false);
+            assert.deepEqual(win.rect, { x: 8, y: 8, width: 1904, height: 1024 });
+
+            // Ordinary native capture (structural focus event) on
+            // unchanged settings: the capture really runs against
+            // the real broker, but no snapshot getter is read -
+            // the cached snapshot keys equal with no dirty ticket.
+            const readsAfterBoot = extensionReads;
+            const capturesAfterBoot = replies.filter((record) => record.method === "DescribeWorld").length;
+            display.fire("notify::focus-window");
+            await drainPlannerToBroker(transport, replies);
+            assert.ok(
+                replies.filter((record) => record.method === "DescribeWorld").length > capturesAfterBoot,
+                "ordinary capture never reached the broker",
+            );
+            assert.equal(lastCaptureReply(replies)["gen"], gen1);
+            assert.equal(extensionReads, readsAfterBoot, "ordinary capture re-read extension GSettings");
+
+            // Live change: both gap keys move, both signals fire.
+            // One serialized snapshot flight must carry both new
+            // values to the real broker, whose next capture retargets
+            // the window to the new outer inset - same generation,
+            // no fresh handshake, no timer source anywhere.
+            const handshakesBefore = replies.filter((record) => record.reply["type"] === "handshake-reply").length;
+            intValues.set("gaps-outer", 24);
+            intValues.set("gaps-inner", 16);
+            fireChanged("gaps-outer");
+            fireChanged("gaps-inner");
+            await drainPlannerToBroker(transport, replies);
+            const liveSettings = settingsBodies();
+            assert.equal(liveSettings.length, bootSettings.length + 1, JSON.stringify(liveSettings).slice(0, 600));
+            const liveValues = liveSettings[liveSettings.length - 1]?.["values"] as Record<string, unknown>;
+            assert.equal(liveValues["gap"], 16);
+            assert.equal(liveValues["outer"], 24);
+            assert.equal(liveValues["mode"], "shared");
+            assert.equal(
+                Number(liveSettings[liveSettings.length - 1]?.["rev"]),
+                Number(bootSettings[0]?.["rev"]) + 1,
+            );
+            const afterReply = lastCaptureReply(replies);
+            assert.equal(afterReply["ready"], true, `live capture not ready: ${JSON.stringify(afterReply).slice(0, 400)}`);
+            assert.equal(afterReply["gen"], gen1, "settings change rebound the generation");
+            assert.equal(
+                replies.filter((record) => record.reply["type"] === "handshake-reply").length,
+                handshakesBefore,
+                "settings change caused a fresh handshake",
+            );
+            assert.deepEqual(win.rect, { x: 24, y: 24, width: 1872, height: 992 });
+            assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
+
+            // Edit while a settings flight is pending: the
+            // in-flight snapshot (outer 40) publishes first, the
+            // mid-flight edit (outer 48) re-dirties the ticket and
+            // publishes next - latest wins, in wire order, still
+            // the same generation, no spin.
+            const settingsBeforePending = settingsBodies().length;
+            intValues.set("gaps-outer", 40);
+            fireChanged("gaps-outer");
+            await flushMicrotasks();
+            const pending = pendingPlannerBody("DiscoverWorld");
+            assert.equal((pending["values"] as Record<string, unknown>)["outer"], 40);
+            intValues.set("gaps-outer", 48);
+            intValues.set("gaps-inner", 20);
+            fireChanged("gaps-outer");
+            fireChanged("gaps-inner");
+            await drainPlannerToBroker(transport, replies);
+            const allSettings = settingsBodies();
+            assert.equal(allSettings.length, settingsBeforePending + 2, JSON.stringify(allSettings).slice(0, 600));
+            assert.equal((allSettings[settingsBeforePending]?.["values"] as Record<string, unknown>)["outer"], 40);
+            const latestValues = allSettings[allSettings.length - 1]?.["values"] as Record<string, unknown>;
+            assert.equal(latestValues["outer"], 48);
+            assert.equal(latestValues["gap"], 20);
+            assert.equal(
+                Number(allSettings[allSettings.length - 1]?.["rev"]),
+                Number(allSettings[settingsBeforePending]?.["rev"]) + 1,
+            );
+            const pendingReply = lastCaptureReply(replies);
+            assert.equal(pendingReply["gen"], gen1);
+            assert.equal(pendingReply["ready"], true, `pending-edit capture not ready: ${JSON.stringify(pendingReply).slice(0, 400)}`);
+            assert.deepEqual(win.rect, { x: 48, y: 48, width: 1824, height: 944 });
+
+            // A host-local key never subscribed schedules nothing.
+            assert.equal([...handlers.values()].some((handler) => handler.signal === "changed::border-color"), false);
+            const callsBeforeLocal = gjsFake.plannerCalls.length;
+            fireChanged("border-color");
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsBeforeLocal);
+
+            // Disable disconnects the settings handlers: a later
+            // signal (handlers gone) publishes and captures nothing.
+            const gapsHandlerIds = [...handlers.entries()]
+                .filter(([, handler]) => handler.signal === "changed::gaps-outer")
+                .map(([id]) => id);
+            assert.ok(gapsHandlerIds.length > 0, "gaps-outer changed handler never connected");
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            for (const id of gapsHandlerIds) {
+                assert.ok(disconnected.includes(id), `gaps handler ${id} not disconnected at disable`);
+            }
+            const callsAfterDisable = gjsFake.plannerCalls.length;
+            intValues.set("gaps-outer", 40);
+            fireChanged("gaps-outer");
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAfterDisable);
         } finally {
             ext.disable();
             cleanGlobal(scope);

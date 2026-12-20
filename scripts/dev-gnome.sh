@@ -64,6 +64,11 @@ mkdir -p -- "$bundle/schemas"
 OMNITILER_SCOPE_CLASS="$scope" OMNITILER_GNOME_BUNDLE="$bundle/extension.js" \
   npm --prefix "$repo/gnome" run build
 cp -- "$repo/gnome/metadata.json" "$bundle/"
+# Preferences ship as plain readable ESM (EGO), never built/minified;
+# icons ride along for the prefs header and the pager button.
+cp -- "$repo/gnome/prefs.js" "$repo/gnome/settings-launcher.js" "$bundle/"
+mkdir -p -- "$bundle/icons"
+cp -- "$repo/assets/icons/omnitiler.svg" "$repo/assets/icons/omnitiler-symbolic.svg" "$bundle/icons/"
 cp -- "$repo/gnome/schemas/"*.gschema.xml "$bundle/schemas/"
 glib-compile-schemas --strict "$bundle/schemas"
 

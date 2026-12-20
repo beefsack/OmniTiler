@@ -5,6 +5,112 @@
       <default>false</default>
       <summary>Enable diagnostic logging</summary>
     </key>
+    <key name="gaps-inner" type="i">
+      <range min="0" max="64"/>
+      <default>8</default>
+      <summary>Inner gap</summary>
+    </key>
+    <key name="gaps-outer" type="i">
+      <range min="0" max="64"/>
+      <default>8</default>
+      <summary>Outer gap</summary>
+    </key>
+    <key name="workspace-default-tiled" type="b">
+      <default>true</default>
+      <summary>New workspaces start tiled</summary>
+    </key>
+    <key name="workspace-mode" type="s">
+      <default>'per-output-local'</default>
+      <summary>Workspace scope mode</summary>
+    </key>
+    <key name="move-same-axis" type="s">
+      <default>'group-with-neighbor'</default>
+      <summary>Same-axis move</summary>
+    </key>
+    <key name="admission-born-maximized" type="s">
+      <default>'tile-on-launch'</default>
+      <summary>Born-maximized admission</summary>
+    </key>
+    <key name="admission-fixed-size" type="s">
+      <default>'both-axes-fixed'</default>
+      <summary>Fixed-size admission</summary>
+    </key>
+    <key name="migration-refill" type="s">
+      <default>'last-remaining-workspace'</default>
+      <summary>Migration source refill</summary>
+    </key>
+    <key name="output-switch-target" type="s">
+      <default>'cursor-output'</default>
+      <summary>Workspace-switch target</summary>
+    </key>
+    <key name="output-fresh-placement" type="s">
+      <default>'cursor-output-last-focused'</default>
+      <summary>New-window placement</summary>
+    </key>
+    <key name="cursor-warp" type="b">
+      <default>false</default>
+      <summary>Cursor warp</summary>
+    </key>
+    <key name="border-enabled" type="b">
+      <default>true</default>
+      <summary>Active border enabled</summary>
+    </key>
+    <key name="border-width" type="d">
+      <range min="0.0" max="32.0"/>
+      <default>3.0</default>
+      <summary>Border width</summary>
+    </key>
+    <key name="border-gap" type="d">
+      <range min="0.0" max="64.0"/>
+      <default>0.0</default>
+      <summary>Border gap</summary>
+    </key>
+    <key name="border-radius" type="d">
+      <range min="0.0" max="64.0"/>
+      <default>6.0</default>
+      <summary>Border radius</summary>
+    </key>
+    <key name="border-color" type="s">
+      <default>'#2a82da'</default>
+      <summary>Border color</summary>
+    </key>
+    <key name="border-use-theme" type="b">
+      <default>true</default>
+      <summary>Use system theme accent</summary>
+    </key>
+    <key name="underlay-enabled" type="b">
+      <default>true</default>
+      <summary>Group underlay enabled</summary>
+    </key>
+    <key name="underlay-color" type="s">
+      <default>'#662a82da'</default>
+      <summary>Underlay color</summary>
+    </key>
+    <key name="underlay-extension" type="d">
+      <range min="-1.0" max="32.0"/>
+      <default>-1.0</default>
+      <summary>Underlay extension</summary>
+    </key>
+    <key name="drag-preview-enabled" type="b">
+      <default>true</default>
+      <summary>Drag preview enabled</summary>
+    </key>
+    <key name="drag-preview-color" type="s">
+      <default>'#402a82da'</default>
+      <summary>Drag preview color</summary>
+    </key>
+    <key name="pager-highlight-color" type="s">
+      <default>'#2a82da'</default>
+      <summary>Pager active window highlight color</summary>
+    </key>
+    <key name="pager-highlight-use-theme" type="b">
+      <default>true</default>
+      <summary>Use system accent for pager highlight</summary>
+    </key>
+    <key name="first-run-completed" type="b">
+      <default>false</default>
+      <summary>First run completed</summary>
+    </key>
     <key name="focus-follows-cursor" type="b">
       <default>false</default>
       <summary>Focus follows cursor</summary>

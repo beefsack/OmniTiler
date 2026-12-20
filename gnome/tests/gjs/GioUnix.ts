@@ -9,7 +9,7 @@ class FakeDesktopAppInfo {
 
     launch(uris: string[], _context: unknown): boolean {
         gjsFake.pagerSettingsLaunches.push({ id: this.id, uris: [...uris] });
-        return true;
+        return gjsFake.pagerSettingsLaunchResult;
     }
 }
 

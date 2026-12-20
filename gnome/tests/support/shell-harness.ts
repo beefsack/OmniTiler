@@ -59,10 +59,44 @@ export function cleanGlobal(scope: Record<string, unknown>): void {
     delete scope.workspace_manager;
 }
 
+// Schema-default computational reads shared by the settings
+// factories below, so complete-snapshot publications carry the
+// shipped defaults unless a test overrides a value.
+const SETTINGS_BOOL_DEFAULTS: Record<string, boolean> = {
+    "workspace-default-tiled": true,
+    "border-enabled": true,
+    "underlay-enabled": true,
+    "cursor-warp": false,
+    "focus-follows-cursor": false,
+};
+
+const SETTINGS_INT_DEFAULTS: Record<string, number> = {
+    "gaps-inner": 8,
+    "gaps-outer": 8,
+};
+
+const SETTINGS_DOUBLE_DEFAULTS: Record<string, number> = {
+    "border-width": 3,
+    "border-gap": 0,
+    "border-radius": 6,
+    "underlay-extension": -1,
+};
+
+const SETTINGS_STRING_DEFAULTS: Record<string, string> = {
+    "move-same-axis": "group-with-neighbor",
+    "admission-born-maximized": "tile-on-launch",
+    "admission-fixed-size": "both-axes-fixed",
+    "migration-refill": "last-remaining-workspace",
+    "output-switch-target": "cursor-output",
+    "output-fresh-placement": "cursor-output-last-focused",
+};
+
 export function fakeSettings(): import("gi://Gio").SettingsLike {
     return {
-        get_boolean: (k: string): boolean => k === "debug-logging",
-        get_string: (): string => "",
+        get_boolean: (k: string): boolean => k === "debug-logging" || SETTINGS_BOOL_DEFAULTS[k] === true,
+        get_int: (k: string): number => SETTINGS_INT_DEFAULTS[k] ?? 0,
+        get_double: (k: string): number => SETTINGS_DOUBLE_DEFAULTS[k] ?? 0,
+        get_string: (k: string): string => SETTINGS_STRING_DEFAULTS[k] ?? "",
         get_strv: (): string[] => [],
         connect: (): number => 1,
         disconnect: (): void => undefined,
@@ -84,8 +118,10 @@ export function shortcutSettings(
         values.set(key, chords);
     }
     return {
-        get_boolean: (k: string): boolean => booleans[k] ?? (k === "debug-logging"),
-        get_string: (): string => "",
+        get_boolean: (k: string): boolean => booleans[k] ?? (k === "debug-logging" || SETTINGS_BOOL_DEFAULTS[k] === true),
+        get_int: (k: string): number => SETTINGS_INT_DEFAULTS[k] ?? 0,
+        get_double: (k: string): number => SETTINGS_DOUBLE_DEFAULTS[k] ?? 0,
+        get_string: (k: string): string => SETTINGS_STRING_DEFAULTS[k] ?? "",
         get_strv: (k: string): string[] => values.get(k) ?? [],
         connect: (): number => 1,
         disconnect: (): void => undefined,
@@ -194,18 +230,21 @@ export async function acceptPlannerBind(expected?: boolean): Promise<void> {
     assert.equal(__completeNextPlannerCall(JSON.stringify({
         type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
     }), "DiscoverWorld"), true);
-    await acceptBaselineSettings();
-    await acceptPlannerSettings(expected);
+    // One complete snapshot flight carries every key, including
+    // focus-follows-cursor; `expected` pins that one field.
+    await acceptBaselineSettings("accepted", expected);
 }
 
-// Baseline readiness rides an empty settings publication (core
-// backfills catalog defaults); the optional
-// focus-follows-cursor key is published separately after it.
-export async function acceptBaselineSettings(status = "accepted"): Promise<void> {
+// The single complete settings publication: readiness latches on
+// its acceptance for the generation.
+export async function acceptBaselineSettings(status = "accepted", expectedFfc?: boolean): Promise<void> {
     await flushMicrotasks();
     const settings = pendingPlannerBody("DiscoverWorld");
     assert.equal(settings.type, "settings");
-    assert.deepEqual(settings.values, {});
+    assert.ok(settings.values !== null && typeof settings.values === "object", "settings values present");
+    if (expectedFfc !== undefined) {
+        assert.equal((settings.values as Record<string, unknown>)["focusFollowsCursor"], expectedFfc);
+    }
     assert.equal(__completeNextPlannerCall(JSON.stringify({
         type: "settings-reply", v: 4, adapter: settings.adapter, gen: settings.gen, req: settings.req,
         rev: settings.rev, status, diagnostics: [],
@@ -213,12 +252,15 @@ export async function acceptBaselineSettings(status = "accepted"): Promise<void>
     await flushMicrotasks();
 }
 
+// A live complete-snapshot publication (settings changed signal
+// or capture-start divergence), optionally pinning the
+// focus-follows-cursor field among its siblings.
 export async function acceptPlannerSettings(expected?: boolean): Promise<void> {
     await flushMicrotasks();
     const settings = pendingPlannerBody("DiscoverWorld");
     assert.equal(settings.type, "settings");
     if (expected !== undefined) {
-        assert.deepEqual(settings.values, { focusFollowsCursor: expected });
+        assert.equal((settings.values as Record<string, unknown>)["focusFollowsCursor"], expected);
     }
     assert.equal(__completeNextPlannerCall(JSON.stringify({
         type: "settings-reply", v: 4, adapter: settings.adapter, gen: settings.gen, req: settings.req,

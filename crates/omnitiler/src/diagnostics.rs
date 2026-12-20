@@ -38,6 +38,11 @@ const JOURNAL_FIELDS: &str = "--output-fields=__REALTIME_TIMESTAMP,MESSAGE,QT_CA
 const JOURNAL_MAX_RUNNER_LINES: &str = "20000";
 #[cfg(target_os = "linux")]
 const JOURNAL_MAX_RECORDS: usize = 2000;
+/// Marker-first journalctl filter for GNOME rows. The extension logger
+/// emits every diagnostic with this exact prefix. Anchored: the marker
+/// is the leading MESSAGE token, never an incidental later mention.
+#[cfg(target_os = "linux")]
+const GNOME_JOURNAL_GREP: &str = r"--grep=^\[omnitiler\]";
 /// Same 2 s budget as the D-Bus summary call.
 #[cfg(target_os = "linux")]
 const JOURNALCTL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -417,21 +422,26 @@ fn output_with_deadline(command: &mut Command, timeout: Duration) -> Option<Vec<
 }
 
 #[cfg(target_os = "linux")]
-fn collect_journal(kind: DesktopKind) -> Option<Vec<JournalRecord>> {
-    if !matches!(kind, DesktopKind::Kde | DesktopKind::Gnome) {
-        return None;
-    }
-    let mut command = Command::new("journalctl");
-    command.args([
-        "--user",
-        "--quiet",
-        "--no-pager",
-        "--output=json",
-        JOURNAL_FIELDS,
-        "--lines",
-        JOURNAL_MAX_RUNNER_LINES,
-    ]);
-    command.args(JOURNAL_LOOKBACK_ARGS);
+fn journalctl_args(kind: DesktopKind) -> Vec<String> {
+    // `--grep` with an ordinary `--lines` makes journalctl imply
+    // `--reverse` (newest first). The GNOME lane therefore caps at
+    // exactly the retained record count so the newest rows are the
+    // ones returned and the parser cap below is a no-op for them.
+    let lines_cap = if kind == DesktopKind::Gnome {
+        JOURNAL_MAX_RECORDS.to_string()
+    } else {
+        JOURNAL_MAX_RUNNER_LINES.to_owned()
+    };
+    let mut args = vec![
+        "--user".to_owned(),
+        "--quiet".to_owned(),
+        "--no-pager".to_owned(),
+        "--output=json".to_owned(),
+        JOURNAL_FIELDS.to_owned(),
+        "--lines".to_owned(),
+        lines_cap,
+    ];
+    args.extend(JOURNAL_LOOKBACK_ARGS.iter().map(|arg| (*arg).to_owned()));
     match kind {
         DesktopKind::Kde => {
             // KWin owns the native-effect and script diagnostics. Shared `js`
@@ -442,17 +452,42 @@ fn collect_journal(kind: DesktopKind) -> Option<Vec<JournalRecord>> {
             // expression, so the process filter bounds ingestion and the
             // exact category allowlist plus 2,000-record cap are applied after
             // parsing.
-            command.args([
-                "_COMM=kwin_wayland",
-                "_COMM=.kwin_wayland-w",
-                "_COMM=kwin_x11",
-            ]);
+            args.extend(
+                [
+                    "_COMM=kwin_wayland",
+                    "_COMM=.kwin_wayland-w",
+                    "_COMM=kwin_x11",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
         }
         DesktopKind::Gnome => {
-            command.args(["--unit", tiler_log::scrub::GNOME_SHELL_UNIT]);
+            // Exactly the two supported user units, never a unit pattern:
+            // the active journal's exact unit match is the discovery seam,
+            // because Shell may run as either template unit. `--user-unit`
+            // is spelled explicitly instead of relying on `--user` to
+            // translate `--unit`. The marker grep runs inside journalctl,
+            // before its line cap, so unrelated Shell rows cannot crowd
+            // marked OmniTiler rows out of the capture.
+            for unit in tiler_log::scrub::GNOME_SHELL_UNITS {
+                args.push("--user-unit".to_owned());
+                args.push(unit.to_owned());
+            }
+            args.push(GNOME_JOURNAL_GREP.to_owned());
         }
-        DesktopKind::Windows | DesktopKind::Macos => return None,
+        DesktopKind::Windows | DesktopKind::Macos => {}
     }
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn collect_journal(kind: DesktopKind) -> Option<Vec<JournalRecord>> {
+    if !matches!(kind, DesktopKind::Kde | DesktopKind::Gnome) {
+        return None;
+    }
+    let mut command = Command::new("journalctl");
+    command.args(journalctl_args(kind));
     let stdout = output_with_deadline(&mut command, JOURNALCTL_TIMEOUT)?;
     Some(parse_journal_records(&stdout, kind))
 }
@@ -521,7 +556,14 @@ fn parse_journal_records(bytes: &[u8], kind: DesktopKind) -> Vec<JournalRecord> 
         });
     }
     if records.len() > JOURNAL_MAX_RECORDS {
-        records.drain(..records.len() - JOURNAL_MAX_RECORDS);
+        if kind == DesktopKind::Gnome {
+            // GNOME `--grep` rows arrive newest-first (journalctl
+            // implies `--reverse`): keep the head, never the tail.
+            records.truncate(JOURNAL_MAX_RECORDS);
+        } else {
+            // KDE rows arrive oldest-first: keep the newest tail.
+            records.drain(..records.len() - JOURNAL_MAX_RECORDS);
+        }
     }
     records
 }
@@ -788,27 +830,174 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn gnome_journal_row(timestamp: u64, unit: Option<&str>, message: &str) -> Value {
+        let mut row = serde_json::json!({
+            "__REALTIME_TIMESTAMP": timestamp.to_string(),
+            "MESSAGE": message,
+        });
+        if let Some(unit) = unit {
+            row["_SYSTEMD_USER_UNIT"] = Value::String(unit.to_owned());
+        }
+        row
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn journal_parser_keeps_only_the_exact_gnome_unit() {
+    fn gnome_journalctl_args_use_both_exact_user_units_and_marker_before_the_line_cap() {
+        let args = journalctl_args(DesktopKind::Gnome);
+        let unit_values: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--user-unit")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            unit_values,
+            vec![
+                "org.gnome.Shell@wayland.service",
+                "org.gnome.Shell@user.service",
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "--unit"));
+        assert!(args.iter().any(|arg| arg == GNOME_JOURNAL_GREP));
+        // `--grep` implies `--reverse`, so the runner cap is exactly the
+        // retained record count: journalctl returns the newest rows.
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--lines" && pair[1] == JOURNAL_MAX_RECORDS.to_string())
+        );
+        assert!(!args.iter().any(|arg| arg.contains('*')));
+        // KDE keeps its wide runner cap and tail retention.
+        let kde_args = journalctl_args(DesktopKind::Kde);
+        assert!(
+            kde_args
+                .windows(2)
+                .any(|pair| pair[0] == "--lines" && pair[1] == JOURNAL_MAX_RUNNER_LINES)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_parser_keeps_only_exact_gnome_units_and_marked_rows() {
         let rows = vec![
+            gnome_journal_row(
+                1_800_000_000_000_000,
+                Some("org.gnome.Shell@wayland.service"),
+                "[omnitiler] ready ev=wayland",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_001,
+                Some("org.gnome.Shell@user.service"),
+                "[omnitiler] ready ev=user",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_002,
+                Some("org.gnome.Shell@x11.service"),
+                "[omnitiler] ready ev=x11",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_003,
+                Some("org.gnome.Shell@wayland.service"),
+                "unrelated shell noise ev=unmarked",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_004,
+                Some("org.gnome.Shell@user.service"),
+                "omnitiler without the exact marker ev=unmarked-user",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_005,
+                None,
+                "[omnitiler] ready ev=missing-unit",
+            ),
             serde_json::json!({
-                "__REALTIME_TIMESTAMP": "1800000000000000",
-                "MESSAGE": "[omnitiler] ready",
-                "_SYSTEMD_USER_UNIT": "org.gnome.Shell@wayland.service",
-            }),
-            serde_json::json!({
-                "__REALTIME_TIMESTAMP": "1800000000000000",
-                "MESSAGE": "[omnitiler] x11",
-                "_SYSTEMD_USER_UNIT": "org.gnome.Shell@x11.service",
+                "__REALTIME_TIMESTAMP": "1800000000000006",
+                "MESSAGE": "[omnitiler] fallback ev=systemd-unit",
+                "_SYSTEMD_UNIT": "org.gnome.Shell@user.service",
             }),
         ];
         let records = parse_journal_records(&journal_bytes(&rows), DesktopKind::Gnome);
-        assert_eq!(records.len(), 1);
+        let kept: Vec<(&str, Option<&str>)> = records
+            .iter()
+            .map(|record| (record.message.as_str(), record.unit.as_deref()))
+            .collect();
         assert_eq!(
-            records[0].unit.as_deref(),
-            Some("org.gnome.Shell@wayland.service")
+            kept,
+            vec![
+                (
+                    "[omnitiler] ready ev=wayland",
+                    Some("org.gnome.Shell@wayland.service"),
+                ),
+                (
+                    "[omnitiler] ready ev=user",
+                    Some("org.gnome.Shell@user.service"),
+                ),
+                (
+                    "[omnitiler] fallback ev=systemd-unit",
+                    Some("org.gnome.Shell@user.service"),
+                ),
+            ]
         );
-        assert_eq!(records[0].comm, None);
+        assert!(records.iter().all(|record| record.comm.is_none()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_journal_parser_keeps_newest_rows_under_newest_first_order() {
+        // Production order: `--grep` implies `--reverse`, so journalctl
+        // emits newest first and its `--lines` cap already selected the
+        // newest rows. Feed a small newest-first fixture just over the
+        // record cap (plus rogue rows interleaved): retention must keep
+        // the head (newest), never drain it like oldest-first KDE rows.
+        let base = 1_800_000_000_000_000u64;
+        let agent = |index: u64| {
+            gnome_journal_row(
+                base + index * 1_000_000,
+                if index.is_multiple_of(2) {
+                    Some("org.gnome.Shell@wayland.service")
+                } else {
+                    Some("org.gnome.Shell@user.service")
+                },
+                &format!("[omnitiler] event=marked idx={index}"),
+            )
+        };
+        let total = JOURNAL_MAX_RECORDS as u64 + 2;
+        let mut rows = Vec::with_capacity(total as usize + 2);
+        // Newest first (descending index), one trailing rogue row that
+        // the parser cap must not resurrect.
+        for index in (0..total).rev() {
+            rows.push(agent(index));
+        }
+        rows.push(gnome_journal_row(
+            base,
+            Some("org.gnome.Shell@wayland.service"),
+            "unrelated shell row",
+        ));
+        rows.push(gnome_journal_row(
+            base + 500_000,
+            Some("org.gnome.Shell@x11.service"),
+            "[omnitiler] event=marked idx=x11",
+        ));
+        let records = parse_journal_records(&journal_bytes(&rows), DesktopKind::Gnome);
+        assert_eq!(records.len(), JOURNAL_MAX_RECORDS);
+        // Head retention: newest row first, oldest admitted marked row
+        // last; the two oldest marked rows fell off the tail.
+        assert_eq!(
+            records[0].message,
+            format!("[omnitiler] event=marked idx={}", total - 1)
+        );
+        assert_eq!(
+            records[1].message,
+            format!("[omnitiler] event=marked idx={}", total - 2)
+        );
+        assert_eq!(
+            records[JOURNAL_MAX_RECORDS - 1].message,
+            "[omnitiler] event=marked idx=2"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.message.starts_with("[omnitiler] event=marked"))
+        );
     }
 
     #[cfg(target_os = "linux")]

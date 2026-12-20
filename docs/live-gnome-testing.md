@@ -421,6 +421,25 @@ available diagnostics don't distinguish the two, mark that part unverified.
    Restart the owned broker and check that a fresh bind restores tiling
    for the same live fixtures. Record the old and new owner evidence;
    do not restart Shell to induce an owner change.
+6. **Extension preferences.** Open OmniTiler's preferences from Extensions.
+   Confirm the status and logo render. Change a displayed preference in full
+   Settings and check its read-only value updates in the preferences window.
+   Confirm the workspace scope agrees with Mutter. Restore any changed
+   preference in full Settings.
+7. **Debug logging.** Select a repeatable fixture action that emits an
+   extension debug record. With debug off, verify the action emits no
+   debug record. Turn debug on, repeat the action without restarting Shell
+   or the broker, and check for `[omnitiler]` debug records. Turn debug off
+   and repeat once more; verify verbose output stops immediately.
+8. **Journal export.** Run `omnitiler diagnostics` (also test the full
+   Settings export when available). Check that the Shell journal in the
+   archive contains the marked fixture evidence from the active unit,
+   excludes unrelated Shell messages, and contains no unsanitised personal
+   data. Record which Shell unit was active.
+9. **Full Settings launcher.** With the application installed, activate
+   `Open Full OmniTiler Settings` and confirm the full application opens.
+   In a disposable setup without its desktop entry, verify the action is
+   unavailable and does not try to run a fallback command.
 
 Record separate pass, failure or unverified results; follow
 [Recovery and Teardown](#recovery-and-teardown).
@@ -435,10 +454,9 @@ Record separate pass, failure or unverified results; follow
   `--grep '\[omnitiler\]'`; keep a pre-start cursor so a leg's records stay
   bounded, and read unfiltered Shell records when chasing load errors or
   JavaScript exceptions. Read broker evidence from its own log output.
-- Diagnostics export limitation: the exporter (`crates/tiler-log/src/scrub.rs`,
-  `GNOME_SHELL_UNIT`) exports only records from
-  `org.gnome.Shell@wayland.service` carrying `[omnitiler]`; records under any
-  other unit name are excluded, whatever the journal itself shows.
+- Diagnostics export matches the exact `org.gnome.Shell@wayland.service` and
+  `org.gnome.Shell@user.service` user units, then retains only marked,
+  scrubbed OmniTiler records. It does not export the rest of the Shell journal.
 - Looking Glass (`Alt`+`F2`, then `lg`) runs arbitrary JavaScript in the live
   Shell process via its Evaluator. Prefer the read-only Windows/Extensions/
   Actors pages; evaluator writes to foreign windows, settings, or the hosting

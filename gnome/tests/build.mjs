@@ -11,6 +11,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const alias = new Map([
     ["gi://Gio", join(here, "gjs/Gio.ts")],
     ["gi://GioUnix", join(here, "gjs/GioUnix.ts")],
+    ["gi://Gtk?version=4.0", join(here, "gjs/Gtk.ts")],
+    ["gi://Adw?version=1", join(here, "gjs/Adw.ts")],
+    ["resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js", join(here, "gjs/extensionPrefs.ts")],
     ["gi://GLib", join(here, "gjs/GLib.ts")],
     ["gi://Meta", join(here, "gjs/Meta.ts")],
     ["gi://Mtk", join(here, "gjs/Mtk.ts")],

@@ -22,7 +22,6 @@ import type {
 import { incrementU64, isCanonicalU64, isOpaqueId } from "../../ts/world-client/src/index";
 import {
     GnomeOverlayRenderer,
-    type FoundUnderlay,
     type GnomeOverlayAcceptInput,
     type GnomeOverlayAcceptResult,
     type GnomeOverlayHost,
@@ -746,7 +745,7 @@ export class GnomePresentationAdapter {
             effectiveBorder = { ...presentation.border, visible: false };
         } else if (presentation.border.visible
             && !witnessReceiptMatches(this.pendingWitness, presentation.border.witness)) {
-            this.port.log.warn("presentation border witness receipt mismatch; border hidden");
+            this.port.log.warn("event=presentation-border-witness-mismatch-hidden");
             effectiveBorder = { ...presentation.border, visible: false };
         }
         const effectiveUnderlay: WorldPresentationUnderlay = structuralMismatch
@@ -757,7 +756,7 @@ export class GnomePresentationAdapter {
             ? presentation
             : { ...presentation, border: effectiveBorder, underlay: effectiveUnderlay };
         if (structuralMismatch) {
-            this.port.log.warn("presentation structurally fenced; all shapes hidden");
+            this.port.log.warn("event=presentation-structurally-fenced-hidden");
         }
         this.suspendedOutput = presentation.suspendedOutput;
         const preview = structuralMismatch ? null : this.validatePreview(reply.dragPreview);
@@ -772,7 +771,7 @@ export class GnomePresentationAdapter {
             });
         } catch (error) {
             void error;
-            this.port.log.warn("overlay accept failed");
+            this.port.log.warn("event=overlay-accept-failed");
             return null;
         }
         this.lastResult = result;
@@ -1039,9 +1038,8 @@ export class GnomePresentationAdapter {
         const local = result.underlay;
         if (local.status === "hidden" && local.reason === "unrepresentable" && !this.underlayDiagEpisode) {
             this.underlayDiagEpisode = true;
-            const found: FoundUnderlay = core;
             this.port.log.warn(
-                `group underlay unrepresentable stackingFailed=${result.underlayStackingFailed} baseRev=${found.baseRev}`,
+                `event=group-underlay-unrepresentable stackingFailed=${result.underlayStackingFailed}`,
             );
         }
     }

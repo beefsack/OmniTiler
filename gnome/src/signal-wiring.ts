@@ -14,6 +14,7 @@ import {
     applyCapturePauseLane,
     connectSafe,
     noteInvalid,
+    noteSettingsChanged,
     requestBind,
     retireAuthority,
     runCapture,
@@ -21,7 +22,7 @@ import {
     wireWindow,
     type SignalTarget,
 } from "./capture-loop";
-import { clearRetained, readExtensionBool, readWorkspaceGates, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
+import { EXTENSION_SETTINGS_KEYS, clearRetained, readExtensionBool, readWorkspaceGates, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 
@@ -164,7 +165,7 @@ export function wireSignals(state: RuntimeState): void {
         }, bag);
     }
     connectSafe(Main.overview as SignalTarget, "showing", (): void => {
-        state.log.debug("overview showing; deferring writes");
+        state.log.debug("event=overview-showing-writes-deferred");
         // Strict immediate hide + structural fence: a capture
         // derived before the overview must not re-arm shapes
         // when its reply lands during/after it. The pager is a
@@ -193,7 +194,7 @@ export function wireSignals(state: RuntimeState): void {
                 applyCapturePauseLane(state);
                 state.client?.reset("workspace-settings-changed");
                 if (readWorkspaceGates(state) === null) {
-                    state.log.warn("mutter workspace settings unreadable; withholding rebind");
+                    state.log.warn("event=workspace-settings-unreadable-rebind-withheld");
                     return;
                 }
                 requestBind(state);
@@ -202,20 +203,32 @@ export function wireSignals(state: RuntimeState): void {
     }
     const extSettings = state.extensionSettings;
     if (extSettings !== null) {
-        connectSafe(extSettings as SignalTarget, "changed::focus-follows-cursor", (): void => {
-            if (state.disposed) {
-                return;
-            }
-            const enabled = readExtensionBool(state, "focus-follows-cursor");
-            if (enabled !== state.focusFollowsCursor) {
-                state.focusFollowsCursor = enabled;
-                // Suspension first: enabling FFC under a
-                // fullscreen focus must land suspended, never
-                // briefly arming the motion filter.
-                updateFullscreenSuspension(state);
-                state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursorAccepted === true);
-                noteInvalid(state);
-            }
-        }, bag);
+        // Every computational key re-publishes the complete
+        // snapshot at the next capture: the handler only sets
+        // the dirty ticket (noteSettingsChanged), and the next
+        // flight reads fresh once and publishes iff diverged.
+        // Focus-follows-cursor additionally refreshes the
+        // desired-cache and tracker safety synchronously: the
+        // motion filter arms only on a core-accepted value, and
+        // disabling disarms it before any publication settles.
+        for (const key of EXTENSION_SETTINGS_KEYS) {
+            connectSafe(extSettings as SignalTarget, `changed::${key}`, (): void => {
+                if (state.disposed) {
+                    return;
+                }
+                if (key === "focus-follows-cursor") {
+                    const enabled = readExtensionBool(state, "focus-follows-cursor");
+                    if (enabled !== state.focusFollowsCursor) {
+                        state.focusFollowsCursor = enabled;
+                        // Suspension first: enabling FFC under a
+                        // fullscreen focus must land suspended, never
+                        // briefly arming the motion filter.
+                        updateFullscreenSuspension(state);
+                        state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursorAccepted === true);
+                    }
+                }
+                noteSettingsChanged(state);
+            }, bag);
+        }
     }
 }

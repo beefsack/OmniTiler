@@ -25,11 +25,13 @@ import {
     MUTTER_SCHEMA,
     clearRetained,
     createState,
+    disconnectDebugLoggingGate,
     gnomeCapabilities,
     gnomeIdentity,
     readExtensionBool,
     readWorkspaceGates,
     updateFullscreenSuspension,
+    wireDebugLoggingGate,
     type RuntimeState,
 } from "./runtime-state";
 import { boundLogicalWorkspaceId } from "./workspace-bindings";
@@ -68,21 +70,16 @@ export default class OmnitilerExtension extends Extension {
             void error;
             state.debugSettings = null;
         }
+        wireDebugLoggingGate(state);
         state.log = createOmnitilerLogger({
-            debugLogging: (): boolean => {
-                try {
-                    return state.debugSettings?.get_boolean("debug-logging") === true;
-                } catch (error) {
-                    void error;
-                    return false;
-                }
-            },
+            debugLogging: (): boolean => state.debugLoggingEnabled === true,
         });
         // Meta 51 leaves is_wayland_compositor explicitly undefined at
         // runtime; missing means the supported Wayland-only branch.
         const wayland = compatIsWaylandCompositor(Meta);
         if (!wayland) {
-            state.log.warn("Wayland compositor required; refusing to enable");
+            state.log.warn("event=wayland-required-enable-refused");
+            disconnectDebugLoggingGate(state);
             state.disposed = true;
             this._state = null;
             return;
@@ -98,7 +95,8 @@ export default class OmnitilerExtension extends Extension {
         // guessed static/dynamic or primary-only capability.
         const gates = readWorkspaceGates(state);
         if (gates === null) {
-            state.log.warn("mutter workspace settings unreadable; refusing to enable");
+            state.log.warn("event=workspace-settings-unreadable-enable-refused");
+            disconnectDebugLoggingGate(state);
             state.disposed = true;
             this._state = null;
             return;
@@ -106,12 +104,24 @@ export default class OmnitilerExtension extends Extension {
         const baked = readBakedScopeClass() ?? "";
         const normalized = normalizeScopeClassList(baked);
         if (normalized === null) {
-            state.log.warn("scope malformed; refusing to start");
+            state.log.warn("event=scope-malformed-start-refused");
+            disconnectDebugLoggingGate(state);
             state.disposed = true;
             this._state = null;
             return;
         }
         state.scope = normalized;
+        // Bundled symbolic icon for the pager button; absent dir
+        // keeps the pager's themed symbolic fallback.
+        let pagerIconPath: string | undefined;
+        try {
+            const dirPath = this.dir.get_path();
+            if (typeof dirPath === "string" && dirPath.length > 0) {
+                pagerIconPath = `${dirPath}/icons/omnitiler-symbolic.svg`;
+            }
+        } catch (error) {
+            void error;
+        }
         // The extension's own settings object serves shortcut strvs
         // and the focus-follows-cursor gate; no foreign settings
         // object is ever written or read for shortcuts.
@@ -141,6 +151,7 @@ export default class OmnitilerExtension extends Extension {
             // even if the replacement generation rebinds the same
             // logical id on the same output.
             generation: (): number => state.settingsGeneration,
+            ...(pagerIconPath !== undefined ? { iconPath: pagerIconPath } : {}),
         });
         let pagerReady = false;
         try {
@@ -171,7 +182,7 @@ export default class OmnitilerExtension extends Extension {
             state.transport = createGioDbusTransport({ gio: Gio, glib: GLib });
         } catch (error) {
             void error;
-            state.log.warn("planner client unavailable; extension inert");
+            state.log.warn("event=planner-client-unavailable");
             state.transport = null;
         }
         // Binder and capture-pause subscription BEFORE the client
@@ -190,7 +201,7 @@ export default class OmnitilerExtension extends Extension {
                     if (state.disposed) {
                         return;
                     }
-                    state.log.debug(`capture pause=${paused}`);
+                    state.log.debug(`event=capture-pause state=${paused ? "paused" : "running"}`);
                     setCapturePausedLane(state, paused);
                 });
             } catch (error) {
@@ -218,10 +229,10 @@ export default class OmnitilerExtension extends Extension {
                     // sent; bindAndPump is the single sequencer that
                     // captures and parks only after handshake+settings.
                     onBound: (): void => {
-                        state.log.info("planner bound");
+                        state.log.info("event=planner-bound");
                     },
                     onSessionLost: (): void => {
-                        state.log.warn("session lost");
+                        state.log.warn("event=session-lost");
                         // Shared local fence: waits stand down,
                         // retained lanes/commands discard, overlays
                         // hide, owned shortcuts release through the
@@ -243,7 +254,7 @@ export default class OmnitilerExtension extends Extension {
                 });
             } catch (error) {
                 void error;
-                state.log.warn("planner client unavailable; extension inert");
+                state.log.warn("event=planner-client-unavailable");
                 state.client = null;
             }
         }
@@ -274,11 +285,12 @@ export default class OmnitilerExtension extends Extension {
         if (state.transport !== null && state.transport.ready) {
             requestBind(state);
         }
-        state.log.info(`enabled scope=${state.scope.length === 0 ? "-" : state.scope.join(",")}`);
+        state.log.info(`event=enabled scope=${state.scope.length === 0 ? "unscoped" : "scoped"} count=${state.scope.length}`);
     }
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        disconnectDebugLoggingGate(state);
         // Logind first: cancelling a pending acquisition and
         // unsubscribing fences every stale callback before any
         // other teardown step can interleave.
@@ -353,7 +365,7 @@ export default class OmnitilerExtension extends Extension {
                 void state.client.lifecycleHint(lockState === true ? "suspend-for-lock" : "reset").then(
                     (): void => undefined,
                     (): void => {
-                        state.log.debug("lifecycle hint refused");
+                        state.log.debug("event=lifecycle-hint-refused");
                     },
                 );
             } catch (error) {
@@ -375,7 +387,7 @@ export default class OmnitilerExtension extends Extension {
                 void state.transport.restoreShortcutPreimage().then(
                     (): void => undefined,
                     (): void => {
-                        state.log.debug("shortcut preimage restore refused");
+                        state.log.debug("event=shortcut-preimage-restore-refused");
                     },
                 );
             } catch (error) {
@@ -394,7 +406,7 @@ export default class OmnitilerExtension extends Extension {
         state.liveRosterIds.clear();
         state.unmanagedIds.clear();
         state.lastEmittedIds = [];
-        state.log.info("disabled");
+        state.log.info("event=disabled");
     }
 
     disable(): void {

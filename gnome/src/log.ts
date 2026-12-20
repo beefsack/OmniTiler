@@ -14,6 +14,29 @@ export interface OmnitilerLoggerOptions {
     readonly emit?: (line: string) => void;
 }
 
+// A diagnostic row stays a single bounded journal line even when a caller
+// interpolates an unexpectedly long or multiline value. Keep 512 chars of
+// the message after the level prefix, then mark the truncation explicitly.
+const MAX_MESSAGE_CHARS = 512;
+const TRUNCATED_SUFFIX = " ...[truncated]";
+
+function boundedMessage(message: string): string {
+    let text: string;
+    try {
+        text = String(message);
+    } catch (error) {
+        void error;
+        return "unprintable diagnostic";
+    }
+    // Journal MESSAGE is one record; embedding a newline would break the
+    // one-row archive grammar and can hide the marker in later rows.
+    text = text.replace(/[\u0000-\u001f\u007f]+/gu, " ");
+    if (text.length > MAX_MESSAGE_CHARS) {
+        return `${text.slice(0, MAX_MESSAGE_CHARS)}${TRUNCATED_SUFFIX}`;
+    }
+    return text;
+}
+
 export function createOmnitilerLogger(options: OmnitilerLoggerOptions): OmnitilerLogger {
     const emit = options.emit ?? ((line: string): void => {
         const scope = globalThis as { console?: { log(message: string): void } };
@@ -27,16 +50,23 @@ export function createOmnitilerLogger(options: OmnitilerLoggerOptions): Omnitile
             return false;
         }
     };
+    const emitLine = (line: string): void => {
+        try {
+            emit(line);
+        } catch (error) {
+            void error;
+        }
+    };
     return {
         info(message: string): void {
-            emit(`[omnitiler] ${message}`);
+            emitLine(`[omnitiler] ${boundedMessage(message)}`);
         },
         warn(message: string): void {
-            emit(`[omnitiler] warn: ${message}`);
+            emitLine(`[omnitiler] warn: ${boundedMessage(message)}`);
         },
         debug(message: string): void {
             if (debugEnabled()) {
-                emit(`[omnitiler] debug: ${message}`);
+                emitLine(`[omnitiler] debug: ${boundedMessage(message)}`);
             }
         },
     };

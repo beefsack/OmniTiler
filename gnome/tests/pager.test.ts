@@ -14,6 +14,9 @@ import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/ind
 import { GnomeTopBarPager, gnomeTopBarPagerReady, type PagerWorkspaceSelectionEntry } from "../src/pager";
 import { gjsFake } from "./gjs/state";
 import { __setPagerSurfacePresent } from "./gjs/main";
+import { FakeFileIcon } from "./gjs/Gio";
+import { Button as PanelButton } from "./gjs/panelMenu";
+import { BoxLayout, Icon as StIcon } from "./gjs/St";
 import { PopupMenuItem } from "./gjs/popupMenu";
 import type { FakePopupMenu } from "./gjs/popupMenu";
 
@@ -293,6 +296,58 @@ describe("gnome top-bar pager", () => {
             { id: "com.omnitiler.Settings.desktop", uris: [] },
         ]);
         pager.dispose();
+    });
+
+    it("warns pager-settings-launch-failed when launch replies false", () => {
+        enablePagerSurface();
+        const warnings: string[] = [];
+        const pager = new GnomeTopBarPager({
+            logger: {
+                info: (): void => undefined,
+                warn: (message: string): void => {
+                    warnings.push(message);
+                },
+                debug: (): void => undefined,
+            },
+        });
+        assert.equal(pager.attach(), true);
+        gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
+        gjsFake.pagerSettingsLaunchResult = false;
+        pager.update([], "rev-1");
+        settingsItem(menuOf(pager)).__fireActivate();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, [
+            { id: "com.omnitiler.Settings.desktop", uris: [] },
+        ]);
+        assert.deepEqual(warnings, ["event=pager-settings-launch-failed"]);
+        pager.dispose();
+    });
+
+    it("paints the bundled symbolic icon from iconPath, else the themed fallback", () => {
+        const iconParamsOf = (candidate: GnomeTopBarPager): Record<string, unknown> => {
+            const holder = candidate as unknown as { button: PanelButton | null };
+            assert.ok(holder.button instanceof PanelButton, "pager button missing");
+            const box = holder.button.children[0];
+            assert.ok(box instanceof BoxLayout, "pager icon box missing");
+            const icon = box.children[0];
+            assert.ok(icon instanceof StIcon, "pager icon missing");
+            return icon.params;
+        };
+        enablePagerSurface();
+        const withIcon = new GnomeTopBarPager({ iconPath: "/ext/icons/omnitiler-symbolic.svg" });
+        assert.equal(withIcon.attach(), true);
+        const supplied = iconParamsOf(withIcon);
+        assert.ok(supplied["gicon"] instanceof FakeFileIcon);
+        assert.equal((supplied["gicon"] as FakeFileIcon).params.file.pathValue, "/ext/icons/omnitiler-symbolic.svg");
+        assert.equal(supplied["icon_name"], undefined);
+        assert.equal(supplied["style_class"], "system-status-icon");
+        withIcon.dispose();
+
+        const plain = new GnomeTopBarPager();
+        assert.equal(plain.attach(), true);
+        const fallback = iconParamsOf(plain);
+        assert.equal(fallback["icon_name"], "view-grid-symbolic");
+        assert.equal(fallback["gicon"], undefined);
+        plain.dispose();
     });
 
     it("dispose removes from the panel, destroys the button, and ends updates", () => {

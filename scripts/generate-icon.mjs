@@ -86,7 +86,7 @@ function iconGeometry(opts) {
   };
 }
 
-export function renderSvg(opts) {
+function renderIconSvg(opts, symbolic) {
   const { clip, panes } = iconGeometry(opts);
 
   const sizeAttrs = opts.outputSize
@@ -96,7 +96,7 @@ export function renderSvg(opts) {
   const paneRows = panes
     .map(
       (pane) =>
-        `    <rect x="${formatNumber(pane.x)}" y="${formatNumber(pane.y)}" width="${formatNumber(pane.width)}" height="${formatNumber(pane.height)}" fill="${pane.color}" rx="${opts.innerRadius}" />`,
+        `    <rect x="${formatNumber(pane.x)}" y="${formatNumber(pane.y)}" width="${formatNumber(pane.width)}" height="${formatNumber(pane.height)}" fill="${symbolic ? "currentColor" : pane.color}" rx="${opts.innerRadius}" />`,
     )
     .join("\n");
 
@@ -112,6 +112,16 @@ ${paneRows}
   </g>
 </svg>
 `;
+}
+
+export function renderSvg(opts) {
+  return renderIconSvg(opts, false);
+}
+
+// Symbolic variant of the same geometry: every pane takes
+// currentColor so the host theme tints the whole mark.
+export function renderSymbolicSvg(opts) {
+  return renderIconSvg(opts, true);
 }
 
 const ICO_SIZES = [16, 20, 24, 32, 48, 64, 128, 256];
@@ -318,6 +328,7 @@ function usage() {
     "  --windows-icons        Also emit omnitiler.ico (16/20/24/32/48/64/128/256; 32bpp BGRA with alpha mask),",
     "                         omnitiler-{16,20,24,32}.bgra and omnitiler-32.rgba (straight alpha, top-down)",
     "  --output-dir <path>    Directory for --windows-icons assets (default: assets/icons)",
+    "  --symbolic             Also emit omnitiler-symbolic.svg next to the output SVG (currentColor panes)",
     "  -h, --help             Show this help",
   ].join("\n");
 }
@@ -339,6 +350,7 @@ function main() {
       "color-rb": { type: "string" },
       output: { type: "string" },
       "windows-icons": { type: "boolean", default: false },
+      symbolic: { type: "boolean", default: false },
       "output-dir": { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -386,12 +398,19 @@ function main() {
       ? path.join(rasterDir, "omnitiler.svg")
       : DEFAULT_OUTPUT;
   const svg = renderSvg(opts);
+  const symbolicSvg = values.symbolic ? renderSymbolicSvg(opts) : null;
   // Build every asset before writing anything, so a raster-only failure
   // (e.g. an invalid color) cannot partially update the canonical SVG.
   const assets = windowsIcons ? buildWindowsIconAssets(opts) : [];
   mkdirSync(path.dirname(outputPath), { recursive: true });
   writeFileSync(outputPath, svg, "utf8");
   process.stdout.write(`Generated ${path.relative(process.cwd(), outputPath)}\n`);
+
+  if (symbolicSvg !== null) {
+    const symbolicPath = path.join(path.dirname(outputPath), "omnitiler-symbolic.svg");
+    writeFileSync(symbolicPath, symbolicSvg, "utf8");
+    process.stdout.write(`Generated ${path.relative(process.cwd(), symbolicPath)}\n`);
+  }
 
   if (windowsIcons) {
     mkdirSync(rasterDir, { recursive: true });

@@ -23,6 +23,14 @@ const TITLE_TAG_MARKERS: [&str; 8] = [
 /// Journal fields that are proven structural/trace values. Prose and any
 /// unknown field are dropped; title-like fields reject the whole record.
 const JOURNAL_SAFE_FIELD_KEYS: &[&str] = &[
+    "count",
+    "state",
+    "status",
+    "stackingFailed",
+    "token",
+    "total",
+    "scope",
+    "out",
     "app",
     "attempt",
     "attemptMs",
@@ -131,16 +139,50 @@ pub(super) fn sanitize_fields(
     scrubber: &Scrubber,
     redactor: Option<&AppRedactor>,
 ) -> Option<String> {
+    sanitize_fields_inner(message, scrubber, redactor, false)
+}
+
+/// GNOME lane projection: GJS `console.log` reaches the journal as the
+/// plain MESSAGE text (severity rides journal priority, not the text),
+/// so the only prose allowed is the exact leading marker token plus the
+/// logger's own `warn:`/`debug:` level token. Everything after that
+/// must be closed `key=value` fields led by `event=`.
+pub(super) fn sanitize_gnome_fields(
+    message: &str,
+    scrubber: &Scrubber,
+    redactor: Option<&AppRedactor>,
+) -> Option<String> {
+    sanitize_fields_inner(message, scrubber, redactor, true)
+}
+
+fn sanitize_fields_inner(
+    message: &str,
+    scrubber: &Scrubber,
+    redactor: Option<&AppRedactor>,
+    gnome: bool,
+) -> Option<String> {
+    let mut tokens = message.split_ascii_whitespace().peekable();
+    if gnome {
+        // Strip exactly the known leading marker (+ level token). Any
+        // other leading shape is not a producer row.
+        if tokens.next() != Some("[omnitiler]") {
+            return None;
+        }
+        if matches!(tokens.peek(), Some(&"warn:") | Some(&"debug:")) {
+            tokens.next();
+        }
+    }
     let mut fields = Vec::new();
-    for token in message.split_ascii_whitespace() {
+    for token in tokens {
         let Some((key, value)) = token.split_once('=') else {
             // Only known OmniTiler event prefixes may appear as prose. Any
             // other unstructured token rejects the record so a free-form
             // title cannot be split into a retained first word.
-            if token.starts_with("omnitiler:")
-                || token.starts_with("omnitiler.")
-                || token.contains("omnitiler-kwin")
-                || matches!(token, "[omnitiler]" | "[omnitiler-kwin]")
+            if !gnome
+                && (token.starts_with("omnitiler:")
+                    || token.starts_with("omnitiler.")
+                    || token.contains("omnitiler-kwin")
+                    || matches!(token, "[omnitiler]" | "[omnitiler-kwin]"))
             {
                 continue;
             }
@@ -173,8 +215,10 @@ pub(super) fn sanitize_fields(
         fields.push(format!("{key}={}", encode_log_value(&scrubbed)));
     }
     if fields.is_empty() {
-        None
-    } else {
-        Some(fields.join(" "))
+        return None;
     }
+    if gnome && !fields[0].starts_with("event=") {
+        return None;
+    }
+    Some(fields.join(" "))
 }

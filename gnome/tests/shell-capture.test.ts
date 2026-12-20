@@ -14,7 +14,7 @@ import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __vanishPlanner } from "./gjs/Gio";
 import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
-import { __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
+import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completePendingHandshake, drainPlannerCalls, fakeSettings, flushMicrotasks, grabEvent, installFakeGlobal, pendingPlannerBody, shortcutSettings } from "./support/shell-harness";
 
@@ -93,6 +93,92 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("debug-logging gate is signal-driven, cached, and disconnected at teardown", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans: Record<string, boolean> = { "debug-logging": false };
+        const gateHandlers = new Map<number, () => void>();
+        const disconnected: number[] = [];
+        let nextId = 0;
+        let debugReads = 0;
+        const originalConsoleLog = console.log;
+        const lines: string[] = [];
+        console.log = (...args: unknown[]): void => {
+            lines.push(args.map((arg) => String(arg)).join(" "));
+        };
+        const baseSettings = shortcutSettings({}, booleans);
+        gjsFake.settings = {
+            ...baseSettings,
+            get_boolean: (key: string): boolean => {
+                if (key === "debug-logging") {
+                    debugReads += 1;
+                }
+                return booleans[key] ?? false;
+            },
+            connect: (signal, handler) => {
+                if (signal === "changed::debug-logging") {
+                    nextId += 1;
+                    gateHandlers.set(nextId, () => { handler(); });
+                    return nextId;
+                }
+                return baseSettings.connect(signal, handler);
+            },
+            disconnect: (id) => {
+                disconnected.push(id);
+                gateHandlers.delete(id);
+                baseSettings.disconnect(id);
+            },
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(86, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const fireGate = (): void => {
+            for (const handler of [...gateHandlers.values()]) {
+                handler();
+            }
+        };
+        const overviewLine = (): boolean => lines.some((line) => line.includes("[omnitiler] debug: event=overview-showing-writes-deferred"));
+        try {
+            await bootParked(ext);
+            assert.equal(gateHandlers.size, 1, "exactly one instance gate handler must be connected");
+            const gateId = [...gateHandlers.keys()][0] as number;
+            const readsAfterBoot = debugReads;
+            __fireOverview("showing");
+            assert.equal(overviewLine(), false, `debug leaked while off: ${lines.join("|")}`);
+            assert.equal(debugReads, readsAfterBoot, "debug path polled GSettings");
+
+            booleans["debug-logging"] = true;
+            fireGate();
+            const readsAfterEnable = debugReads;
+            __fireOverview("showing");
+            assert.equal(overviewLine(), true, `debug missing while on: ${lines.join("|")}`);
+            assert.equal(debugReads, readsAfterEnable, "debug path polled GSettings after enable");
+
+            booleans["debug-logging"] = false;
+            fireGate();
+            lines.length = 0;
+            __fireOverview("showing");
+            assert.equal(overviewLine(), false, "debug stayed on after the signal turned it off");
+
+            ext.disable();
+            assert.ok(disconnected.includes(gateId), `gate not disconnected: ${disconnected.join(",")}`);
+            assert.equal(gateHandlers.size, 0, "teardown left a live gate handler");
+            booleans["debug-logging"] = true;
+            fireGate();
+            lines.length = 0;
+            __fireOverview("showing");
+            assert.equal(overviewLine(), false, "stale gate callback revived a debug line");
+        } finally {
+            console.log = originalConsoleLog;
+            ext.disable();
+            cleanGlobal(scope);
+            console.log = originalConsoleLog;
+        }
+    });
+
     it("publishes focus-follows-cursor before capture and stops motion wakes on a live disable", async () => {
         gjsFake.reset();
         __resetMain();
@@ -122,7 +208,11 @@ describe("extension enable/disable sequencing", () => {
                 .filter((call) => call.method === "DiscoverWorld")
                 .map((call) => JSON.parse(call.body) as { values?: Record<string, unknown> })
                 .find((body) => body.values !== undefined && "focusFollowsCursor" in body.values);
-            assert.deepEqual(ffcSettings?.values, { focusFollowsCursor: true });
+            // The bind flight is the complete snapshot in one
+            // message: FFC rides with the computational siblings.
+            assert.equal(ffcSettings?.values?.["focusFollowsCursor"], true);
+            assert.equal(ffcSettings?.values?.["gap"], 8);
+            assert.equal(ffcSettings?.values?.["borderWidth"], 3);
             assert.equal(__clutterFilterCount(), 1);
             __flushGlue();
             await flushMicrotasks();
@@ -159,7 +249,7 @@ describe("extension enable/disable sequencing", () => {
             await acceptCapture();
             const update = pendingPlannerBody("DiscoverWorld");
             assert.equal(update.adapter, body.adapter);
-            assert.equal(update.rev, "3");
+            assert.equal(update.rev, "2");
             await acceptPlannerSettings(false);
             await acceptCapture();
         } finally {
@@ -299,7 +389,7 @@ describe("extension enable/disable sequencing", () => {
             lines.push(args.map((arg) => String(arg)).join(" "));
         };
         const ungrabFailedLines = (): string[] =>
-            lines.filter((line) => line.includes("shortcut ungrab failed"));
+            lines.filter((line) => line.includes("event=shortcut-ungrab-failed"));
         const attemptsFor = (id: number): number =>
             display.ungrabAttempts.filter((attempt) => attempt === id).length;
         const resumeAndFlush = async (): Promise<void> => {
@@ -324,7 +414,7 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(gjsFake.wmAddLog.includes("focus-left"), false);
             assert.equal(display.ungrabAttempts.length, 0);
             assert.equal(
-                lines.some((line) => line.includes("shortcut refused token=focus-left status=refused-none")),
+                lines.some((line) => line.includes("event=shortcut-refused token=focus-left status=refused-none")),
                 true,
             );
             assert.deepEqual(ungrabFailedLines(), []);
@@ -347,7 +437,7 @@ describe("extension enable/disable sequencing", () => {
             assert.ok(probeId !== undefined, "release was attempted through the adapter");
             assert.equal(attemptsFor(probeId), 3, "unreadable result stays unknown through bounded retries");
             assert.deepEqual(ungrabFailedLines(), [
-                `[omnitiler] warn: shortcut ungrab failed actionId=${probeId}`,
+                `[omnitiler] warn: event=shortcut-ungrab-failed idx=${probeId}`,
             ]);
             assert.equal(lines.some((line) => line.includes("<Super>h")), false, "ungrab warning logs no chord");
 
@@ -361,7 +451,7 @@ describe("extension enable/disable sequencing", () => {
             assert.deepEqual(display.acceleratorChords, ["<Super>h"], "no fresh grab on the retained chord");
             assert.equal(gjsFake.wmAddLog.filter((name) => name === "focus-left").length, 1);
             assert.equal(
-                lines.some((line) => line.includes("shortcut refused token=focus-left status=refused-conflict")),
+                lines.some((line) => line.includes("event=shortcut-refused token=focus-left status=refused-conflict")),
                 true,
             );
 
@@ -550,7 +640,7 @@ describe("extension enable/disable sequencing", () => {
             lines.push(args.map((arg) => String(arg)).join(" "));
         };
         const overflowLines = (): number =>
-            lines.filter((line) => line.includes("gesture ingress overflow")).length;
+            lines.filter((line) => line.includes("event=gesture-ingress-overflow")).length;
         const fillPastBound = (): void => {
             for (let grab = 0; grab < 9; grab += 1) {
                 display.fire("grab-op-begin", display as never, win as never, 1 as never);
@@ -617,18 +707,21 @@ describe("extension enable/disable sequencing", () => {
             ext.enable();
             await flushMicrotasks();
             await completePendingHandshake();
-            await acceptBaselineSettings();
+            // The one bind publication is the complete snapshot:
+            // FFC rides with its computational siblings.
             const ffc = pendingPlannerBody("DiscoverWorld");
-            assert.deepEqual(ffc.values, { focusFollowsCursor: true });
+            assert.equal((ffc.values as Record<string, unknown>)["focusFollowsCursor"], true);
+            assert.equal((ffc.values as Record<string, unknown>)["gap"], 8);
             assert.equal(__completeNextPlannerCall(JSON.stringify({
                 type: "settings-reply", v: 4, adapter: ffc.adapter, gen: ffc.gen, req: ffc.req,
                 rev: ffc.rev, status: "accepted",
                 diagnostics: [{ key: "focusFollowsCursor", kind: "wrong-type" }],
             }), "DiscoverWorld"), true);
             await flushMicrotasks();
-            // Baseline accepted above, so capture proceeds in the
-            // same bind flight with the tracker disarmed: no
-            // filter installed, no cursor facts sampled.
+            // The snapshot accepted above (diagnostics keep the
+            // sibling values), so capture proceeds in the same
+            // bind flight with the tracker disarmed: no filter
+            // installed, no cursor facts sampled.
             const refusedReport = pendingPlannerBody("DescribeWorld").report as { cursor?: unknown; cursorHit?: unknown };
             assert.ok(refusedReport.cursor == null);
             assert.ok(refusedReport.cursorHit == null);
@@ -642,7 +735,8 @@ describe("extension enable/disable sequencing", () => {
             display.fire("notify::focus-window");
             await flushMicrotasks();
             const retry = pendingPlannerBody("DiscoverWorld");
-            assert.deepEqual(retry.values, { focusFollowsCursor: true });
+            assert.equal((retry.values as Record<string, unknown>)["focusFollowsCursor"], true);
+            assert.equal((retry.values as Record<string, unknown>)["gap"], 8);
             assert.equal(__completeNextPlannerCall(new Error("Timeout was reached"), "DiscoverWorld"), true);
             await flushMicrotasks();
             const retryReport = pendingPlannerBody("DescribeWorld").report as { cursor?: unknown };
@@ -661,7 +755,7 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("baseline settings refusal blocks capture in bounded attempts, then a later event recovers", async () => {
+    it("complete settings refusal blocks capture in bounded attempts, then a later event recovers", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -691,7 +785,7 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
 
             // The next native event re-arms one bounded sequence;
-            // with the baseline accepted, capture resumes.
+            // with the snapshot accepted, capture resumes.
             display.fire("notify::focus-window");
             await acceptPlannerBind();
             pendingPlannerBody("DescribeWorld");
@@ -718,9 +812,9 @@ describe("extension enable/disable sequencing", () => {
             ext.enable();
             await flushMicrotasks();
             await completePendingHandshake();
-            await acceptBaselineSettings();
             const ffc = pendingPlannerBody("DiscoverWorld");
-            assert.deepEqual(ffc.values, { focusFollowsCursor: true });
+            assert.equal((ffc.values as Record<string, unknown>)["focusFollowsCursor"], true);
+            assert.equal((ffc.values as Record<string, unknown>)["gap"], 8);
             // Owner vanishes mid-publication; the accepted reply
             // lands in a lost generation and must not capture.
             __vanishPlanner();

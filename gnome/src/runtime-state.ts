@@ -83,6 +83,12 @@ export interface RuntimeState {
     transport: GnomeDbusTransport | null;
     log: OmnitilerLogger;
     debugSettings: import("gi://Gio").SettingsLike | null;
+    // Signal-driven cache of the extension `debug-logging` gate.
+    // Connect-before-read at enable, refreshed only by that key's
+    // changed signal, disconnected at teardown: the logger never
+    // polls GSettings on a hot path.
+    debugLoggingEnabled: boolean;
+    debugLoggingSignalId: number | null;
     // The extension's own settings (same object as debugSettings):
     // shortcut strvs and the focus-follows-cursor gate read here,
     // never from foreign schemas.
@@ -92,10 +98,29 @@ export interface RuntimeState {
     focusFollowsCursor: boolean;
     focusFollowsCursorAccepted: boolean | null;
     // True when the current bind flight already attempted the
-    // optional focus-follows-cursor publication: the capture it
-    // immediately precedes must not retry the same divergence a
-    // second time (the next native event retries, once).
-    focusFollowsCursorAttemptedAtBind: boolean;
+    // complete settings publication: the capture it immediately
+    // precedes must not retry the same snapshot a second time
+    // (the next native event retries, once). A snapshot that
+    // changed after the bind read never matches the bind key, so
+    // a mid-bind GSettings change still publishes at that capture.
+    settingsAttemptedAtBind: boolean;
+    // Canonical key of the last whole-accepted complete settings
+    // snapshot for the current settings generation (null before
+    // the first acceptance, reset with every generation loss in
+    // clearRetained). A dirty snapshot keying equal to this - and
+    // whose focus-follows-cursor value the core accepted -
+    // publishes no flight at the next capture.
+    settingsSnapshotKey: string | null;
+    // Per-enable snapshot cache + dirty ticket: ordinary captures
+    // reuse the cached snapshot and read no extension GSettings at
+    // all. A computational changed signal (connect-before-read at
+    // wiring time, so delivery is proven before the first bind
+    // read) only sets the ticket; the next bind/capture flight
+    // reads fresh once and clears it, coalescing a burst of
+    // signals - and edits landing mid-flight - into that one
+    // latest read. Cleared with the cache on generation loss.
+    settingsSnapshot: GnomeSettingsSnapshot | null;
+    settingsDirty: boolean;
     // Once-per-episode overflow diagnostic latch (input.ts drops
     // rows fail-closed when its bounded inbox saturates).
     gestureOverflowLogged: boolean;
@@ -204,12 +229,17 @@ export function createState(): RuntimeState {
         transport: null,
         log: silentLogger,
         debugSettings: null,
+        debugLoggingEnabled: false,
+        debugLoggingSignalId: null,
         extensionSettings: null,
         mutterSettings: null,
         workspaceGates: null,
         focusFollowsCursor: false,
         focusFollowsCursorAccepted: null,
-        focusFollowsCursorAttemptedAtBind: false,
+        settingsAttemptedAtBind: false,
+        settingsSnapshotKey: null,
+        settingsSnapshot: null,
+        settingsDirty: true,
         gestureOverflowLogged: false,
         inputTracker: null,
         presentation: null,
@@ -278,7 +308,10 @@ export function clearRetained(state: RuntimeState): void {
     // retained by the tracker as a barrier only.
     state.inputTracker?.reset();
     state.gestureOverflowLogged = false;
-    state.focusFollowsCursorAttemptedAtBind = false;
+    state.settingsAttemptedAtBind = false;
+    state.settingsSnapshotKey = null;
+    state.settingsSnapshot = null;
+    state.settingsDirty = true;
     state.workspaceBindings.clear();
     state.workspaceBoundIdentities.clear();
     state.workspaceBindingsGeneration = -1;
@@ -332,6 +365,54 @@ export function readWorkspaceGates(state: RuntimeState): RuntimeState["workspace
     return primaryOnly === null || dynamic === null ? null : [primaryOnly, dynamic];
 }
 
+function readDebugLoggingSetting(settings: import("gi://Gio").SettingsLike | null): boolean {
+    try {
+        return settings?.get_boolean("debug-logging") === true;
+    } catch (error) {
+        void error;
+        return false;
+    }
+}
+
+// Connect before the initial read so a change racing enable is
+// neither missed nor overwritten by a stale snapshot: the signal
+// refreshes the cache, the read seeds it, and a synchronous signal
+// delivered during connect already landed before the seed read.
+export function wireDebugLoggingGate(state: RuntimeState): void {
+    const settings = state.debugSettings;
+    state.debugLoggingEnabled = false;
+    state.debugLoggingSignalId = null;
+    if (settings === null) {
+        return;
+    }
+    try {
+        state.debugLoggingSignalId = settings.connect("changed::debug-logging", (): void => {
+            if (!state.disposed) {
+                state.debugLoggingEnabled = readDebugLoggingSetting(settings);
+            }
+        });
+    } catch (error) {
+        void error;
+        state.debugLoggingSignalId = null;
+    }
+    state.debugLoggingEnabled = readDebugLoggingSetting(settings);
+}
+
+export function disconnectDebugLoggingGate(state: RuntimeState): void {
+    const settings = state.debugSettings;
+    const id = state.debugLoggingSignalId;
+    state.debugLoggingSignalId = null;
+    state.debugLoggingEnabled = false;
+    if (settings === null || id === null) {
+        return;
+    }
+    try {
+        settings.disconnect(id);
+    } catch (error) {
+        void error;
+    }
+}
+
 export function readExtensionBool(state: RuntimeState, key: string): boolean {
     try {
         return state.extensionSettings?.get_boolean(key) === true;
@@ -339,6 +420,181 @@ export function readExtensionBool(state: RuntimeState, key: string): boolean {
         void error;
         return false;
     }
+}
+
+// The extension computational keys whose changed signals re-publish
+// the v4 settings snapshot: every wire-sourced schema key below.
+// Host-local keys (appearance colours, drag-preview and pager
+// choices, debug-logging, first-run-completed, shortcuts) and the
+// freeform workspace-mode override never enter the snapshot, so
+// their changes schedule nothing; cursor-warp stays unsupported
+// (capability warp false) and is never sent. Subscription cleanup
+// rides signal-wiring's connectSafe bag, torn down at disable.
+export const EXTENSION_SETTINGS_KEYS: ReadonlyArray<string> = [
+    "gaps-inner",
+    "gaps-outer",
+    "workspace-default-tiled",
+    "move-same-axis",
+    "admission-born-maximized",
+    "admission-fixed-size",
+    "migration-refill",
+    "output-switch-target",
+    "output-fresh-placement",
+    "focus-follows-cursor",
+    "border-enabled",
+    "border-width",
+    "border-gap",
+    "border-radius",
+    "underlay-enabled",
+    "underlay-extension",
+];
+
+export interface GnomeSettingsSnapshot {
+    // Raw values in canonical wire order (the shared client orders
+    // again on encode). Only honestly read values ride: a missing
+    // settings object, a missing getter, a throw, or a wrong-typed
+    // read omits that key - never a guessed or clamped substitute -
+    // and the core keeps its last-good/default for the omission
+    // while valid siblings still apply.
+    readonly values: Array<readonly [string, unknown]>;
+    // Canonical content key of `values`, for change suppression.
+    readonly key: string;
+    // The focus-follows-cursor value actually sent, or null when
+    // the key was omitted (unreadable): the tracker may arm only
+    // on a non-null value the core accepted without a diagnostic.
+    readonly focusFollowsCursor: boolean | null;
+}
+
+function extensionBoolTri(state: RuntimeState, key: string): boolean | null {
+    const settings = state.extensionSettings;
+    if (settings === null || typeof settings.get_boolean !== "function") {
+        return null;
+    }
+    try {
+        const value = settings.get_boolean(key);
+        return value === true ? true : value === false ? false : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function extensionIntTri(state: RuntimeState, key: string): number | null {
+    const settings = state.extensionSettings;
+    if (settings === null || typeof settings.get_int !== "function") {
+        return null;
+    }
+    try {
+        const value = settings.get_int(key);
+        return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function extensionDoubleTri(state: RuntimeState, key: string): number | null {
+    const settings = state.extensionSettings;
+    if (settings === null || typeof settings.get_double !== "function") {
+        return null;
+    }
+    try {
+        const value = settings.get_double(key);
+        return typeof value === "number" && Number.isFinite(value) ? value : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function extensionStringTri(state: RuntimeState, key: string): string | null {
+    const settings = state.extensionSettings;
+    if (settings === null || typeof settings.get_string !== "function") {
+        return null;
+    }
+    try {
+        const value = settings.get_string(key);
+        return typeof value === "string" && value.length > 0 ? value : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+// One complete v4 computational snapshot, read fresh from the
+// extension GSettings at publication time (never from persisted
+// guesses). `mode` is the effective scope derived from the proven
+// Mutter gate - primary-only reads per-output-local, the shared
+// selector reads shared - never the freeform extension
+// workspace-mode key; an unreadable gate omits it and the core
+// still derives the effective mode from the declared capability.
+// The border/underlay presentation group rides only complete:
+// any unreadable member omits the whole group. cursorWarp is
+// omitted always (unsupported here, as on KDE).
+export function readGnomeSettingsSnapshot(state: RuntimeState): GnomeSettingsSnapshot {
+    const values: Array<readonly [string, unknown]> = [];
+    const gap = extensionIntTri(state, "gaps-inner");
+    if (gap !== null) {
+        values.push(["gap", gap]);
+    }
+    const outer = extensionIntTri(state, "gaps-outer");
+    if (outer !== null) {
+        values.push(["outer", outer]);
+    }
+    const defaultTiled = extensionBoolTri(state, "workspace-default-tiled");
+    if (defaultTiled !== null) {
+        values.push(["defaultTiled", defaultTiled]);
+    }
+    const gates = readWorkspaceGates(state);
+    if (gates !== null) {
+        values.push(["mode", gates[0] ? "per-output-local" : "shared"]);
+    }
+    const sameAxis = extensionStringTri(state, "move-same-axis");
+    if (sameAxis !== null) {
+        values.push(["sameAxis", sameAxis]);
+    }
+    const bornMaximized = extensionStringTri(state, "admission-born-maximized");
+    if (bornMaximized !== null) {
+        values.push(["bornMaximized", bornMaximized]);
+    }
+    const predicate = extensionStringTri(state, "admission-fixed-size");
+    if (predicate !== null) {
+        values.push(["predicate", predicate]);
+    }
+    const refill = extensionStringTri(state, "migration-refill");
+    if (refill !== null) {
+        values.push(["refill", refill]);
+    }
+    const switchTarget = extensionStringTri(state, "output-switch-target");
+    if (switchTarget !== null) {
+        values.push(["switchTarget", switchTarget]);
+    }
+    const freshPlacement = extensionStringTri(state, "output-fresh-placement");
+    if (freshPlacement !== null) {
+        values.push(["freshPlacement", freshPlacement]);
+    }
+    const focusFollowsCursor = extensionBoolTri(state, "focus-follows-cursor");
+    if (focusFollowsCursor !== null) {
+        values.push(["focusFollowsCursor", focusFollowsCursor]);
+    }
+    const borderEnabled = extensionBoolTri(state, "border-enabled");
+    const underlayEnabled = extensionBoolTri(state, "underlay-enabled");
+    const borderWidth = extensionDoubleTri(state, "border-width");
+    const borderGap = extensionDoubleTri(state, "border-gap");
+    const borderRadius = extensionDoubleTri(state, "border-radius");
+    const underlayExtension = extensionDoubleTri(state, "underlay-extension");
+    if (borderEnabled !== null && underlayEnabled !== null && borderWidth !== null
+        && borderGap !== null && borderRadius !== null && underlayExtension !== null) {
+        values.push(
+            ["borderEnabled", borderEnabled],
+            ["underlayEnabled", underlayEnabled],
+            ["borderWidth", borderWidth],
+            ["borderGap", borderGap],
+            ["borderRadius", borderRadius],
+            ["underlayExtension", underlayExtension],
+        );
+    }
+    return { values, key: JSON.stringify(values), focusFollowsCursor };
 }
 
 // Display time for the static-roster actuation calls (Meta GIR

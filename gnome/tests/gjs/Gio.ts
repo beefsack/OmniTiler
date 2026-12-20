@@ -70,6 +70,14 @@ class FakeSettingsImpl implements FakeSettings {
         return gjsFake.mutterBooleans.get(key) === true;
     }
 
+    get_int(_key: string): number {
+        return 0;
+    }
+
+    get_double(_key: string): number {
+        return 0;
+    }
+
     get_string(_key: string): string {
         return "";
     }
@@ -304,8 +312,24 @@ class FakeDesktopAppInfo {
 
     launch(uris: string[], _context: unknown): boolean {
         gjsFake.pagerSettingsLaunches.push({ id: this.id, uris: [...uris] });
-        return true;
+        return gjsFake.pagerSettingsLaunchResult;
     }
+}
+
+export class FakeFile {
+    constructor(readonly pathValue: string) {}
+
+    get_path(): string {
+        return this.pathValue;
+    }
+
+    static new_for_path(path: string): FakeFile {
+        return new FakeFile(path);
+    }
+}
+
+export class FakeFileIcon {
+    constructor(readonly params: { file: FakeFile }) {}
 }
 
 function fakeDesktopAppInfoNew(id: string): FakeDesktopAppInfo | null {
@@ -354,6 +378,8 @@ const GioDefault = {
         new_from_filename: fakeDesktopAppInfoNewFromFilename,
     }),
     AppLaunchContext: FakeAppLaunchContext,
+    File: FakeFile,
+    FileIcon: FakeFileIcon,
     Variant: FakeVariant,
     bus_watch_name(
         _busType: number,

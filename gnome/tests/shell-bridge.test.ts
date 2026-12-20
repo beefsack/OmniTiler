@@ -918,6 +918,25 @@ describe("capabilities and logging", () => {
         log.debug("now shown");
         assert.deepEqual(lines, ["[omnitiler] shown", "[omnitiler] debug: now shown"]);
     });
+
+    it("keeps every emitted line single-line, marked, and bounded", () => {
+        const lines: string[] = [];
+        const log = createOmnitilerLogger({ debugLogging: (): boolean => true, emit: (l: string): void => { lines.push(l); } });
+        log.info("first\nsecond\u0000third");
+        log.warn(`long ${"x".repeat(600)}`);
+        log.debug("debug\tvalue");
+        assert.equal(lines.length, 3);
+        assert.equal(lines[0], "[omnitiler] first second third");
+        assert.ok(lines[1]?.startsWith("[omnitiler] warn: long "));
+        assert.ok(lines[1]?.endsWith(" ...[truncated]"));
+        assert.ok((lines[1]?.length ?? 0) <= 560, `warn line unbounded: ${lines[1]?.length}`);
+        assert.equal(lines[2], "[omnitiler] debug: debug value");
+        for (const line of lines) {
+            assert.ok(line.startsWith("[omnitiler]"));
+            assert.ok(!line.includes("\n"));
+            assert.ok(!line.includes("\u0000"));
+        }
+    });
 });
 describe("DisplayConfig wire parsing", () => {
     it("joins monitors by connector at logical index 2, never by ordinal", () => {

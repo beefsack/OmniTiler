@@ -338,6 +338,121 @@ fn journal_lane_uses_allowlist_age_line_and_control_caps() {
 }
 
 #[test]
+fn gnome_journal_rows_use_both_exact_units_and_scrub_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut request = base_request(dir.path().to_path_buf());
+    request.metadata.platform = Platform::LinuxGnome;
+    request.metadata.compositor = "GNOME Shell 48 (Wayland)".to_owned();
+    let now = request.exported_at.unix_timestamp();
+    let record = |timestamp: i64, unit: Option<&str>, message: &str| JournalRecord {
+        timestamp_unix_seconds: timestamp,
+        category: None,
+        unit: unit.map(str::to_owned),
+        comm: None,
+        message: message.to_owned(),
+    };
+    // Production-format rows exactly as `gnome/src/log.ts` emits them:
+    // leading `[omnitiler]` marker, optional level token, then closed
+    // allowlisted fields led by `event=`.
+    request.compositor_journal = Some(vec![
+        record(
+            now - 5,
+            Some("org.gnome.Shell@wayland.service"),
+            "[omnitiler] event=enabled scope=unscoped count=0",
+        ),
+        record(
+            now - 6,
+            Some("org.gnome.Shell@user.service"),
+            "[omnitiler] warn: event=handshake-refused kind=transport",
+        ),
+        record(
+            now - 7,
+            Some("org.gnome.Shell@user.service"),
+            "[omnitiler] debug: event=capture-pause state=paused",
+        ),
+        record(
+            now - 8,
+            Some("org.gnome.Shell@wayland.service"),
+            "[omnitiler] event=bound gen=gen-1 reason=/home/alice/Secret.png",
+        ),
+        record(
+            now - 9,
+            Some("org.gnome.Shell@user.service"),
+            "[omnitiler] event=resume-proof-retired reason=https://example.com/private",
+        ),
+        // Rogue rows: wrong unit, unmarked, missing unit, prose-only
+        // producer shape, incidental (non-leading) marker, title tag.
+        record(
+            now - 10,
+            Some("org.gnome.Shell@x11.service"),
+            "[omnitiler] event=x11-only count=0",
+        ),
+        record(
+            now - 11,
+            Some("org.gnome.Shell@user.service"),
+            "unrelated shell row event=unmarked",
+        ),
+        record(now - 12, None, "[omnitiler] event=enabled count=0"),
+        record(
+            now - 13,
+            Some("org.gnome.Shell@user.service"),
+            "[omnitiler] planner bound",
+        ),
+        record(
+            now - 14,
+            Some("org.gnome.Shell@user.service"),
+            "shell notice [omnitiler] event=enabled count=0",
+        ),
+        record(
+            now - 15,
+            Some("org.gnome.Shell@user.service"),
+            "[omnitiler] event=rogue title=Secret.png",
+        ),
+    ]);
+    let built = build_archive(&request).expect("archive");
+    let journal = read_entry(&built.bytes, JOURNAL_ENTRY);
+    let lines: Vec<&str> = journal.lines().collect();
+    assert_eq!(lines.len(), 5, "journal: {journal}");
+    // The marker survives in the exported line, per exact unit.
+    assert!(
+        journal.contains(
+            "[omnitiler] org.gnome.Shell@wayland.service | event=enabled scope=unscoped count=0"
+        ),
+        "{journal}"
+    );
+    assert!(
+        journal.contains(
+            "[omnitiler] org.gnome.Shell@user.service | event=handshake-refused kind=transport"
+        ),
+        "{journal}"
+    );
+    assert!(
+        journal.contains("event=capture-pause state=paused"),
+        "{journal}"
+    );
+    assert!(
+        journal.contains("event=bound gen=gen-1 reason=<HOME-PATH>"),
+        "{journal}"
+    );
+    assert!(
+        journal.contains("event=resume-proof-retired reason=<URL>"),
+        "{journal}"
+    );
+    for leaked in [
+        "event=x11-only",
+        "event=unmarked",
+        "planner bound",
+        "shell notice",
+        "event=rogue",
+        "/home/alice",
+        "Secret.png",
+        "example.com",
+    ] {
+        assert!(!journal.contains(leaked), "leaked {leaked}: {journal}");
+    }
+}
+
+#[test]
 fn kde_js_journal_rows_require_wayland_comm_prefix_and_safe_fields() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut request = base_request(dir.path().to_path_buf());

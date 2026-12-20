@@ -364,6 +364,8 @@ declare module "gi://Shell" {
 declare module "gi://Gio" {
     export interface SettingsLike {
         get_boolean(key: string): boolean;
+        get_int(key: string): number;
+        get_double(key: string): number;
         get_string(key: string): string;
         get_strv(key: string): string[];
         connect(signal: string, callback: (...args: never[]) => void): number;
@@ -469,6 +471,20 @@ declare module "gi://Gio" {
     export class AppLaunchContext {}
     // --- end pager additions ---
 
+    // --- prefs/pager icon additions (delimited) ---
+    export interface FileLike {
+        get_path(): string | null;
+    }
+
+    export const File: {
+        new_for_path(path: string): FileLike;
+    };
+
+    export class FileIcon {
+        constructor(params: { file: FileLike });
+    }
+    // --- end prefs/pager icon additions ---
+
     export class Cancellable {
         cancel(): void;
         is_cancelled(): boolean;
@@ -499,6 +515,8 @@ declare module "gi://Gio" {
         Settings: typeof Settings;
         DesktopAppInfo: DesktopAppInfoLike;
         AppLaunchContext: typeof AppLaunchContext;
+        File: typeof File;
+        FileIcon: typeof FileIcon;
         bus_watch_name: typeof bus_watch_name;
         bus_unwatch_name: typeof bus_unwatch_name;
         BusNameWatcherFlags: typeof BusNameWatcherFlags;
@@ -614,6 +632,9 @@ declare module "resource:///org/gnome/shell/extensions/extension.js" {
     import type { SettingsLike } from "gi://Gio";
 
     export class Extension {
+        // Extension directory as a Gio.File; prefs.js and the
+        // pager's bundled icons resolve paths from it.
+        readonly dir: { get_path(): string | null };
         getSettings(schemaId?: string): SettingsLike;
         enable(): void;
         disable(): void;

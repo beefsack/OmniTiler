@@ -123,7 +123,7 @@ export function fetchDisplayConfig(state: RuntimeState): void {
     const finish = (config: DisplayConfigState): void => {
         state.displayConfigCancellable = null;
         state.displayConfig = config;
-        state.log.debug(`displayconfig ${config.kind}`);
+        state.log.debug(`event=displayconfig kind=${config.kind}`);
         noteInvalid(state);
     };
     try {

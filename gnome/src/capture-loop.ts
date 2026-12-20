@@ -26,8 +26,10 @@ import {
     constNumber,
     gnomeCapabilities,
     gnomeIdentity,
+    readGnomeSettingsSnapshot,
     readWorkspaceGates,
     updateFullscreenSuspension,
+    type GnomeSettingsSnapshot,
     type RuntimeState,
 } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
@@ -98,7 +100,7 @@ export function submitInlineCommand(state: RuntimeState, command: WorldInlineCom
     if (state.disposed || state.sleeping || recoveryDisplayBlocked(state)
         || state.commandQueue.length >= MAX_INLINE_COMMANDS
         || state.client?.awaitingProof === true) {
-        state.log.warn(`shortcut submission refused token=${token}`);
+        state.log.warn(`event=shortcut-submission-refused token=${token}`);
         return false;
     }
     state.commandQueue.push(command);
@@ -638,54 +640,97 @@ async function parkWaitWake(state: RuntimeState): Promise<void> {
     }
 }
 
-// Baseline settings readiness: core latches ready only after a
-// first accepted settings publication for the generation
-// (pre-settings reports answer pre-ready and authorize nothing).
-// The baseline rides alone - an empty values object the core
-// backfills from its catalog defaults - so its acceptance never
-// depends on the optional focus-follows-cursor key. Per-key
-// diagnostics on the baseline (missing defaults) are expected and
-// never fail the bind; transport, rejection, a non-accepted
-// status, or a lost generation do.
-async function publishBaselineSettings(
-    state: RuntimeState, client: GnomeWorldClient, generation: number,
-): Promise<boolean> {
-    const outcome = await client.settings([]);
-    if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
-        return false;
-    }
-    if (outcome.status !== "ok" || outcome.value.status !== "accepted") {
-        state.log.warn("baseline settings refused");
-        return false;
-    }
-    return true;
+type SettingsPublishOutcome = "accepted" | "refused" | "lost";
+
+// The only two snapshot reads in the extension: a fresh full read
+// (bind/resume flights, and captures after a changed signal set
+// the dirty ticket) that caches its result and clears the ticket,
+// and the cache read ordinary captures take - zero extension
+// GSettings getters and no canonicalisation work when unchanged.
+// Signals landing during a flight simply re-set the ticket, so
+// the next capture re-reads once and publishes the latest values
+// (never a spin: refusal retries ride the cache on the next
+// event until a signal dirties it again).
+function freshSettingsSnapshot(state: RuntimeState): GnomeSettingsSnapshot {
+    const snapshot = readGnomeSettingsSnapshot(state);
+    state.settingsSnapshot = snapshot;
+    state.settingsDirty = false;
+    return snapshot;
 }
 
-type FocusFollowsCursorPublishOutcome = "accepted" | "refused" | "lost";
+function currentSettingsSnapshot(state: RuntimeState): GnomeSettingsSnapshot {
+    if (state.settingsSnapshot === null || state.settingsDirty) {
+        return freshSettingsSnapshot(state);
+    }
+    return state.settingsSnapshot;
+}
 
-// The optional focus-follows-cursor publication, isolated from
-// baseline readiness: a per-key diagnostic, a whole-message
-// refusal, or a transport failure disarms the tracker (no filter,
-// no cursor facts) and reports "refused" - normal tiling proceeds
-// on the baseline. A lost generation/bound state mid-flight
-// reports "lost" instead, and callers must not capture under it.
-async function publishFocusFollowsCursor(
+// The one serialized complete-settings flight: a single wire
+// message carrying the whole computational snapshot read at send
+// time (see readGnomeSettingsSnapshot). Every caller already runs
+// inside the serialized bind flight or the capture lane, so no
+// second settings flight can overlap it. Core latches ready only
+// after a first accepted publication for the generation
+// (pre-settings reports answer pre-ready and authorize nothing);
+// per-key diagnostics on an accepted snapshot never fail the
+// bind - the core keeps last-good/default for those fields while
+// valid siblings apply. A whole-message refusal (transport,
+// rejection, non-accepted status) reports "refused" with the
+// tracker disarmed; callers at bind fail the bind on it, callers
+// at capture proceed under the last accepted settings and retry
+// on the next event (no timer). A lost generation/bound state
+// mid-flight reports "lost" instead, and callers must not
+// capture under it.
+// Focus-follows-cursor safety rides inside the same flight: the
+// tracker arms only on the sent FFC value the core accepted
+// without an FFC diagnostic, and only while that value is still
+// the desired cache - an omitted/unreadable key, a diagnostic, or
+// a refusal disarms it (no filter, no cursor facts) while normal
+// tiling proceeds on the accepted siblings.
+async function publishSettingsSnapshot(
     state: RuntimeState, client: GnomeWorldClient, generation: number,
-): Promise<FocusFollowsCursorPublishOutcome> {
-    const enabled = state.focusFollowsCursor;
-    const outcome = await client.settings([["focusFollowsCursor", enabled]]);
+    snapshot: GnomeSettingsSnapshot,
+): Promise<SettingsPublishOutcome> {
+    const outcome = await client.settings(snapshot.values);
     if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
         return "lost";
     }
-    if (outcome.status !== "ok" || outcome.value.status !== "accepted"
-        || outcome.value.diagnostics.some(({ key }) => key === "focusFollowsCursor")) {
-        state.log.warn("focus-follows-cursor settings refused");
+    if (outcome.status !== "ok" || outcome.value.status !== "accepted") {
+        state.log.warn("event=settings-refused");
         state.inputTracker?.setFocusFollowsCursor(false);
         return "refused";
     }
-    state.focusFollowsCursorAccepted = enabled;
-    state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursor);
+    state.settingsSnapshotKey = snapshot.key;
+    const ffc = snapshot.focusFollowsCursor;
+    if (ffc !== null && !outcome.value.diagnostics.some(({ key }) => key === "focusFollowsCursor")) {
+        state.focusFollowsCursorAccepted = ffc;
+        state.inputTracker?.setFocusFollowsCursor(ffc && state.focusFollowsCursor);
+    } else {
+        if (ffc !== null) {
+            state.log.warn("event=focus-follows-cursor-settings-refused");
+        }
+        state.inputTracker?.setFocusFollowsCursor(false);
+    }
     return "accepted";
+}
+
+// Live GSettings changed entry (signal-wiring): set the dirty
+// ticket and enter the existing invalid lane - no GSettings read
+// here, so a burst of signals coalesces into the one fresh read
+// the next capture/bind flight performs. That flight publishes
+// only when the read snapshot diverges from the accepted key (or
+// the cached focus-follows-cursor value is still unaccepted), so
+// an unchanged effective snapshot costs no flight. While
+// unbound/unaccepted noteInvalid re-arms the binder (fresh read
+// at bind); while sleeping or display-blocked it stands down
+// with the ticket set, and the wake/DisplayConfig rebind reads
+// fresh.
+export function noteSettingsChanged(state: RuntimeState): void {
+    if (state.disposed) {
+        return;
+    }
+    state.settingsDirty = true;
+    noteInvalid(state);
 }
 
 // GN5 first-capture proof: the surface the proof capture may
@@ -813,7 +858,7 @@ function proofRefusalReason(
 // refusals alike). The DisplayConfig-pending hold is not a sent
 // proof and never reaches here: it stays event-driven.
 function retireProofForFreshHandshake(state: RuntimeState, _client: GnomeWorldClient, reason: string): void {
-    state.log.warn(`resume proof retired reason=${reason}; fresh handshake`);
+    state.log.warn(`event=resume-proof-retired reason=${reason}`);
     retireAuthority(state, "resume-proof-retired");
     requestBind(state);
 }
@@ -824,14 +869,11 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
     // Handshaking here would abandon the proof slot, and the
     // client refuses it while the proof is pending.
     if (client.bound && client.awaitingProof) {
-        if (!(await publishBaselineSettings(state, client, generation))) {
+        state.settingsAttemptedAtBind = true;
+        if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state))) !== "accepted") {
             return false;
         }
-        state.focusFollowsCursorAttemptedAtBind = true;
-        if ((await publishFocusFollowsCursor(state, client, generation)) === "lost") {
-            return false;
-        }
-        state.log.info(`resumed gen=${client.generation} awaiting proof`);
+        state.log.info(`event=resumed gen=${client.generation} proof=awaiting`);
         return true;
     }
     // Stateless resume first, once per enable (the client latch
@@ -878,17 +920,14 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
                 }
                 if (seeded) {
                     state.resumeRoster = [...grant.nativeRoster];
-                    if (!(await publishBaselineSettings(state, client, generation))) {
+                    state.settingsAttemptedAtBind = true;
+                    if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state))) !== "accepted") {
                         return false;
                     }
-                    state.focusFollowsCursorAttemptedAtBind = true;
-                    if ((await publishFocusFollowsCursor(state, client, generation)) === "lost") {
-                        return false;
-                    }
-                    state.log.info(`resumed gen=${grant.gen} awaiting proof`);
+                    state.log.info(`event=resumed gen=${grant.gen} proof=awaiting`);
                     return true;
                 }
-                state.log.warn("resume grant roster mismatch; fresh handshake");
+                state.log.warn("event=resume-grant-roster-mismatch");
                 state.resumeRoster = null;
                 client.reset("resume-roster-mismatch");
             }
@@ -899,21 +938,20 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
         return false;
     }
     if (hs.status !== "ok" || hs.value.gen === null) {
-        state.log.warn(`handshake refused kind=${hs.status === "rejected" ? hs.kind : "transport"}`);
+        state.log.warn(`event=handshake-refused kind=${hs.status === "rejected" ? hs.kind.replace(/[^A-Za-z0-9._-]/gu, "-").slice(0, 64) : "transport"}`);
         return false;
     }
-    if (!(await publishBaselineSettings(state, client, generation))) {
+    // The complete snapshot accepted: readiness is latched for
+    // this generation (per-key diagnostics included; the core
+    // keeps last-good/default for refused fields). A refusal or a
+    // lost generation mid-publication fails the bind (never
+    // capture under it); the tracker stays disarmed until an FFC
+    // value accepts without a diagnostic.
+    state.settingsAttemptedAtBind = true;
+    if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state))) !== "accepted") {
         return false;
     }
-    // Baseline accepted: readiness is latched for this generation
-    // whatever the optional key does next. A lost generation
-    // mid-publication still fails the bind (never capture under
-    // it); a refusal binds with the tracker disarmed.
-    state.focusFollowsCursorAttemptedAtBind = true;
-    if ((await publishFocusFollowsCursor(state, client, generation)) === "lost") {
-        return false;
-    }
-    state.log.info(`bound gen=${hs.value.gen}`);
+    state.log.info(`event=bound gen=${hs.value.gen}`);
     return true;
 }
 
@@ -1004,7 +1042,7 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
         if (state.settingsAcceptedGeneration !== state.settingsGeneration) {
             applyCapturePauseLane(state);
         }
-        state.log.warn("bind exhausted; awaiting next event or planner appearance");
+        state.log.warn("event=bind-exhausted");
     }
 }
 
@@ -1050,42 +1088,40 @@ export async function runCapture(state: RuntimeState): Promise<void> {
     }
     const generation = state.settingsGeneration;
     let memberFollowupSpent = false;
-    // A bind flight that just attempted the optional publication
-    // counts as this run's one attempt: consume its marker here so
-    // the first post-bind capture never retries the same
-    // divergence twice. The next native event's run retries once,
-    // event-driven, with no timer.
-    const ffcAttemptedAtBind = state.focusFollowsCursorAttemptedAtBind;
-    state.focusFollowsCursorAttemptedAtBind = false;
-    let ffcPublishAttempted = ffcAttemptedAtBind;
+    // A bind flight that just attempted the complete publication
+    // counts as this run's one attempt for the snapshot it sent:
+    // consume its marker here so the first post-bind capture never
+    // retries the same divergence twice. The next native event's
+    // run retries once, event-driven, with no timer. A snapshot
+    // changed after the bind read keys differently from the bind
+    // acceptance and still publishes at this capture.
+    const settingsAttemptedAtBind = state.settingsAttemptedAtBind;
+    state.settingsAttemptedAtBind = false;
+    // Snapshot key already attempted in this run: the same key
+    // never retries within the run (a refusal rides to the next
+    // event, no spin), but a signal that re-dirties mid-flight
+    // changes the key and publishes latest before the next round.
+    let settingsAttemptedKey: string | null = null;
     state.captureInFlight = true;
     try {
         for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration; round += 1) {
-            if (!ffcPublishAttempted && !client.awaitingProof && state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
-                ffcPublishAttempted = true;
-                const outcome = await publishFocusFollowsCursor(state, client, generation);
-                if (outcome === "lost" || state.disposed || generation !== state.settingsGeneration || !client.bound) {
-                    // Never capture under a lost generation.
-                    break;
-                }
-                // "refused" proceeds: the tracker is disarmed and
-                // the baseline readiness stands, so ordinary
-                // tiling capture continues without the feature.
-            }
-            // Fresh tri-state gate validation before any projection:
-            // the selector mode captured below must be the proved
-            // bound mode. An unreadable or changed gate withholds
-            // this capture (no guessed report) and rebinds - an
-            // unreadable gate binds nothing until a later readable
-            // event, a changed gate redeclares capabilities first.
+            // Fresh tri-state gate validation before any projection
+            // or settings flight: the selector mode captured below
+            // must be the proved bound mode, and a snapshot reads
+            // its effective mode from these same gates. An
+            // unreadable or changed gate withholds this capture
+            // (no guessed report, no mode-less flight) and rebinds -
+            // an unreadable gate binds nothing until a later
+            // readable event, a changed gate redeclares
+            // capabilities first.
             const freshGates = readWorkspaceGates(state);
             const boundGates = state.workspaceGates;
             if (freshGates === null || boundGates === null
                 || freshGates[0] !== boundGates[0] || freshGates[1] !== boundGates[1]) {
                 if (freshGates === null) {
-                    state.log.debug("mutter workspace settings unreadable; capture withheld");
+                    state.log.debug("event=workspace-gates-unreadable-capture-withheld");
                 } else {
-                    state.log.warn("mutter workspace gates changed; capture withheld pending rebind");
+                    state.log.warn("event=workspace-gates-changed-capture-withheld");
                     // A proved change invalidates the old settings
                     // acceptance before the rebind flight, mirroring
                     // the workspace-settings change handler: no
@@ -1097,6 +1133,25 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 requestBind(state);
                 break;
             }
+            if (!client.awaitingProof) {
+                const snapshot = currentSettingsSnapshot(state);
+                const ffcDiverged = snapshot.focusFollowsCursor !== null
+                    && snapshot.focusFollowsCursor !== state.focusFollowsCursorAccepted;
+                const diverged = snapshot.key !== state.settingsSnapshotKey || ffcDiverged;
+                if (diverged && snapshot.key !== settingsAttemptedKey
+                    && !(settingsAttemptedAtBind && snapshot.key === state.settingsSnapshotKey)) {
+                    settingsAttemptedKey = snapshot.key;
+                    const outcome = await publishSettingsSnapshot(state, client, generation, snapshot);
+                    if (outcome === "lost" || state.disposed || generation !== state.settingsGeneration || !client.bound) {
+                        // Never capture under a lost generation.
+                        break;
+                    }
+                    // "refused" proceeds under the last accepted
+                    // settings: the tracker is disarmed and the
+                    // accepted readiness stands, so ordinary tiling
+                    // capture continues and the next event retries.
+                }
+            }
             // GN5 proof held (not refused) while the initial
             // DisplayConfig discovery is still in flight: sending
             // now would seal a valid resume on initialization
@@ -1104,19 +1159,19 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // capture via noteInvalid; queued commands and the
             // shortcut lane stay parked behind the proof gate.
             if (client.awaitingProof && state.displayConfig.kind === "pending") {
-                state.log.debug("resume proof held for displayconfig discovery");
+                state.log.debug("event=resume-proof-held-displayconfig-pending");
                 break;
             }
             // An enumeration error fails closed: the emptied index
             // must never be read as a positive "all closed" claim.
             if (!buildLiveIndex(state)) {
-                state.log.debug("window enumeration unreadable; capture held");
+                state.log.debug("event=window-enumeration-unreadable-capture-held");
                 break;
             }
             const presentationFence = state.presentation?.beginFence() ?? null;
             const snapshot = captureObservation(shellHost(state), state.scope, state.displayConfig);
             if (snapshot === null) {
-                state.log.debug("observe unreadable");
+                state.log.debug("event=observe-unreadable");
                 break;
             }
             state.lastObserved = snapshot;
@@ -1175,7 +1230,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 if (tracker.pendingOverflow) {
                     if (!state.gestureOverflowLogged) {
                         state.gestureOverflowLogged = true;
-                        state.log.warn("gesture ingress overflow; newest rows dropped fail-closed");
+                        state.log.warn("event=gesture-ingress-overflow");
                     }
                 } else {
                     state.gestureOverflowLogged = false;
@@ -1198,7 +1253,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             }
             const inner = buildReport(reportSnapshot, closed, delivered, primaryIndex, gestureExtras);
             if (inner === null) {
-                state.log.warn("report encode refused");
+                state.log.warn("event=report-encode-refused");
                 state.presentation?.invalidate();
                 break;
             }
@@ -1238,7 +1293,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 state.presentation?.invalidate();
                 if (inlineBatch.length > 0) {
                     state.commandQueue.splice(0, inlineBatch.length);
-                    state.log.warn(`inline batch failed n=${inlineBatch.length} kind=${outcome.kind}`);
+                    state.log.warn(`event=inline-batch-failed count=${inlineBatch.length} kind=${outcome.kind}`);
                 }
                 break;
             }
@@ -1281,11 +1336,11 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     }
                 }
                 if (failed > 0) {
-                    state.log.warn(`inline commands failed n=${failed}/${inlineBatch.length}`);
+                    state.log.warn(`event=inline-commands-failed count=${failed} total=${inlineBatch.length}`);
                 }
             }
             if (value.staleReply) {
-                state.log.debug("capture stale; re-observe fresh");
+                state.log.debug("event=capture-stale");
                 // No stale replay: the already-painted preview
                 // stays until a fresh covering reply re-presents
                 // it; writes and fences stay exactly as they were.
@@ -1316,7 +1371,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
         }
     } catch (error) {
         void error;
-        state.log.warn("capture failed");
+        state.log.warn("event=capture-failed");
     } finally {
         state.captureInFlight = false;
         if (state.capturePending && !state.disposed && !state.sleeping && !recoveryDisplayBlocked(state)
@@ -1333,7 +1388,7 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         const observedByWin = new Map(snapshot.windows.map((w) => [w.win, w] as const));
         const outcome = applyWorldReply(applyHost(state), reply, observedByWin, state.scope.length > 0);
         if (outcome.deferredOverview) {
-            state.log.debug("apply deferred for overview");
+            state.log.debug("event=apply-deferred-overview");
             return null;
         }
         mergeRetained(state, outcome);
@@ -1346,7 +1401,7 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         return outcome.members.length > 0 || outcome.creations.length > 0 ? "member-only" : null;
     } catch (error) {
         void error;
-        state.log.warn("apply failed");
+        state.log.warn("event=apply-failed");
         return null;
     }
 }

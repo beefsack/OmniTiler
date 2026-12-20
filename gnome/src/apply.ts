@@ -124,7 +124,7 @@ export function applyWorldReply(
     try {
         if (host.overviewVisible()) {
             out.deferredOverview = true;
-            log.debug("apply deferred: overview visible");
+            log.debug("event=apply-deferred-overview-visible");
             return out;
         }
     } catch (error) {
@@ -456,7 +456,7 @@ export function applyWorldReply(
                 // identical writes forever; the frame lane carries
                 // only actual calls, so no row is fabricated here.
                 if (liveNow.x === target[0] && liveNow.y === target[1] && liveNow.w === target[2] && liveNow.h === target[3]) {
-                    log.debug(`frame already-at-target ${row.win}`);
+                    log.debug(`event=frame-already-at-target win=${row.win}`);
                     veto = true;
                 }
                 let threw = false;
@@ -492,7 +492,7 @@ export function applyWorldReply(
                     });
                 }
             } else {
-                log.debug(`frame veto ${row.win}`);
+                log.debug(`event=frame-veto win=${row.win}`);
             }
         }
     }

@@ -20,7 +20,7 @@
 // installed; the menu is rebuilt only when the visible rows change.
 
 import Gio, { type AppInfoLike } from "gi://Gio";
-import GioUnix from "gi://GioUnix";
+import { launchSettingsApp, resolveSettingsAppInfo } from "../settings-launcher.js";
 import St from "gi://St";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
@@ -36,9 +36,6 @@ import {
 import { silentLogger, type OmnitilerLogger } from "./log";
 
 const PANEL_ROLE = "omnitiler-pager";
-// The one planned desktop identity for the settings app
-// (crates/tiler-settings-ui ships no .desktop entry yet).
-const SETTINGS_APP_ID = "com.omnitiler.Settings.desktop";
 const SETTINGS_LABEL = "OmniTiler Settings";
 const TRAILING_MARK = " (new)";
 
@@ -99,6 +96,10 @@ export interface GnomeTopBarPagerOptions {
     // if the new generation rebinds the same logical identity.
     // Absent provider means no host generation fence.
     readonly generation?: () => number;
+    // Bundled symbolic icon file (extension dir/icons). When the
+    // host supplies it, the panel button paints it via a file icon;
+    // absent or unusable, the themed symbolic fallback paints.
+    readonly iconPath?: string;
 }
 
 export class GnomeTopBarPager {
@@ -106,6 +107,7 @@ export class GnomeTopBarPager {
     private readonly workspaceBound: GnomeTopBarPagerOptions["workspaceBound"];
     private readonly onWorkspaceActivate: GnomeTopBarPagerOptions["onWorkspaceActivate"];
     private readonly generation: GnomeTopBarPagerOptions["generation"];
+    private readonly iconPath: string | undefined;
     private button: PanelMenu.PanelButtonLike | null = null;
     private fingerprint: string | null = null;
     // Retired-menu fence: bumped on every rebuild, clear and
@@ -120,6 +122,7 @@ export class GnomeTopBarPager {
         this.workspaceBound = options.workspaceBound;
         this.onWorkspaceActivate = options.onWorkspaceActivate;
         this.generation = options.generation;
+        this.iconPath = options.iconPath;
     }
 
     get ready(): boolean {
@@ -134,14 +137,27 @@ export class GnomeTopBarPager {
             return this.ready;
         }
         if (!gnomeTopBarPagerReady()) {
-            this.logger.warn("top-bar pager unavailable: panel menu surface missing");
+            this.logger.warn("event=pager-unavailable-panel-missing");
             return false;
         }
         let button: PanelMenu.PanelButtonLike | null = null;
         try {
             button = new PanelMenu.Button(0.5, "OmniTiler");
             const box = new St.BoxLayout({ style_class: "panel-status-menu-box" });
-            const icon = new St.Icon({ icon_name: "view-grid-symbolic", style_class: "system-status-icon" });
+            const iconParams: Record<string, unknown> = { style_class: "system-status-icon" };
+            let symbolicIcon = false;
+            if (this.iconPath !== undefined) {
+                try {
+                    iconParams["gicon"] = new Gio.FileIcon({ file: Gio.File.new_for_path(this.iconPath) });
+                    symbolicIcon = true;
+                } catch (error) {
+                    void error;
+                }
+            }
+            if (!symbolicIcon) {
+                iconParams["icon_name"] = "view-grid-symbolic";
+            }
+            const icon = new St.Icon(iconParams);
             box.add_child(icon);
             button.add_child(box);
             const menu = button.menu;
@@ -154,7 +170,8 @@ export class GnomeTopBarPager {
             this.appendSettingsEntry();
             return true;
         } catch (error) {
-            this.logger.warn(`top-bar pager attach failed: ${error instanceof Error ? error.message : String(error)}`);
+            void error;
+            this.logger.warn("event=pager-attach-failed");
             if (button !== null) {
                 this.removeFromParent(button);
                 try {
@@ -289,7 +306,8 @@ export class GnomeTopBarPager {
             }
             this.fingerprint = next;
         } catch (error) {
-            this.logger.warn(`top-bar pager update failed: ${error instanceof Error ? error.message : String(error)}`);
+            void error;
+            this.logger.warn("event=pager-update-failed");
         }
     }
 
@@ -354,7 +372,7 @@ export class GnomeTopBarPager {
             void error;
         }
         if (!accepted) {
-            this.logger.warn(`top-bar pager activation refused out=${out} ws=${wsId}`);
+            this.logger.warn(`event=pager-activation-refused out=${out} ws=${wsId}`);
         }
     }
 
@@ -430,28 +448,9 @@ export class GnomeTopBarPager {
     }
 
     private resolveSettingsInfo(): AppInfoLike | null {
-        // GioUnix first: Gio.DesktopAppInfo is deprecated in favour
-        // of the unix-specific namespace. Gio remains the fallback
-        // where the unix lookup resolves nothing.
-        try {
-            if (typeof GioUnix.DesktopAppInfo?.new === "function") {
-                const info = GioUnix.DesktopAppInfo.new(SETTINGS_APP_ID);
-                if (info !== null) {
-                    return info;
-                }
-            }
-        } catch (error) {
-            void error;
-        }
-        try {
-            if (typeof Gio.DesktopAppInfo?.new !== "function") {
-                return null;
-            }
-            return Gio.DesktopAppInfo.new(SETTINGS_APP_ID);
-        } catch (error) {
-            void error;
-            return null;
-        }
+        // Shared with prefs.js (settings-launcher.js): GioUnix
+        // first, Gio fallback, missing entry resolves null.
+        return resolveSettingsAppInfo();
     }
 
     private appendSettingsEntry(): void {
@@ -465,26 +464,17 @@ export class GnomeTopBarPager {
             // leading separator.
             menu.addMenuItem(this.buildSettingsItem());
         } catch (error) {
-            this.logger.warn(`top-bar pager settings entry failed: ${error instanceof Error ? error.message : String(error)}`);
+            void error;
+            this.logger.warn("event=pager-settings-entry-failed");
         }
     }
 
     private launchSettings(): void {
-        const info = this.resolveSettingsInfo();
-        if (info === null) {
-            this.logger.warn("top-bar pager settings unavailable: no installed settings app");
-            return;
-        }
-        try {
-            let context: unknown = null;
-            try {
-                context = new Gio.AppLaunchContext();
-            } catch (error) {
-                void error;
-            }
-            info.launch([], context);
-        } catch (error) {
-            this.logger.warn(`top-bar pager settings launch failed: ${error instanceof Error ? error.message : String(error)}`);
+        const outcome = launchSettingsApp();
+        if (outcome === "unavailable") {
+            this.logger.warn("event=pager-settings-unavailable");
+        } else if (outcome === "failed") {
+            this.logger.warn("event=pager-settings-launch-failed");
         }
     }
 }

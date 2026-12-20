@@ -50,10 +50,8 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 /// the same backend constructor over the same observed state, and never
 /// across backends. The payload is not exposed; callers must not order,
 /// serialize, or arithmetic on a token. JSON v2 tokens are minted by
-/// `storage` loads/saves; the KDE/GNOME constructors are reserved for those
-/// backends' future native implementations (no hashing or native storage
-/// happens here) and exist so the shared host-backend trait can name one
-/// token type across all hosts.
+/// `storage` loads/saves; the native constructors let each host backend
+/// supply its own digest without making hashing or storage part of this type.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RevisionToken {
     kind: RevisionTokenKind,
@@ -85,9 +83,8 @@ impl RevisionToken {
         }
     }
 
-    /// Token backed by a digest of the OmniTiler GSettings schema keys.
-    /// Reserved for the future GNOME backend; pass the backend's digest of
-    /// the schema keys as observed at load time.
+    /// Token backed by a digest of the OmniTiler GSettings schema keys
+    /// as observed at load time.
     #[must_use]
     pub fn gnome_schema_digest(digest: [u8; 32]) -> Self {
         Self {

@@ -1026,8 +1026,13 @@ fn app_alias(salt: &[u8], app_name: &str) -> String {
     format!("app-{:06x}", hasher.finish() & 0x00ff_ffff)
 }
 
-/// Exact GNOME Shell user unit approved for the compositor journal allowlist.
+/// Exact GNOME Shell user units approved for the compositor journal
+/// allowlist. Both units are explicit: no pattern or prefix broadening.
 pub const GNOME_SHELL_UNIT: &str = "org.gnome.Shell@wayland.service";
+/// The `org.gnome.Shell@user.service` variant used by some hosts.
+pub const GNOME_SHELL_USER_UNIT: &str = "org.gnome.Shell@user.service";
+/// Every exact GNOME Shell unit the journal allowlist admits.
+pub const GNOME_SHELL_UNITS: [&str; 2] = [GNOME_SHELL_UNIT, GNOME_SHELL_USER_UNIT];
 
 /// True when a KDE Qt logging category is OmniTiler-owned
 /// (`omnitiler.activeborder` or any other `omnitiler.*` category).
@@ -1057,16 +1062,18 @@ pub fn kde_journal_record_allowed(category: &str, comm: &str, message: &str) -> 
             && message.starts_with("omnitiler:"))
 }
 
-/// True only for the exact approved GNOME Shell unit.
+/// True only for one of the exact approved GNOME Shell units.
 #[must_use]
 pub fn gnome_unit_allowed(unit: &str) -> bool {
-    unit == GNOME_SHELL_UNIT
+    GNOME_SHELL_UNITS.contains(&unit)
 }
 
-/// True when a GNOME Shell extension message carries the `[omnitiler]` token.
+/// True when a GNOME Shell extension message starts with the exact
+/// `[omnitiler]` marker token. The marker must lead the MESSAGE (the
+/// logger's own prefix); an incidental later mention does not qualify.
 #[must_use]
 pub fn gnome_message_allowed(message: &str) -> bool {
-    message.contains("[omnitiler]")
+    message == "[omnitiler]" || message.starts_with("[omnitiler] ")
 }
 
 /// Membership test for one GNOME unit/message pair. Time windows and line
@@ -1922,18 +1929,33 @@ mod tests {
     }
 
     #[test]
-    fn gnome_journal_allowlist_uses_the_exact_unit_and_message_token() {
+    fn gnome_journal_allowlist_uses_the_exact_units_and_message_token() {
         assert!(gnome_unit_allowed("org.gnome.Shell@wayland.service"));
+        assert!(gnome_unit_allowed("org.gnome.Shell@user.service"));
         assert!(!gnome_unit_allowed("org.gnome.Shell@x11.service"));
+        assert!(!gnome_unit_allowed("org.gnome.Shell@wayland.servicex"));
+        assert!(!gnome_unit_allowed("org.gnome.Shell@*.service"));
+        assert!(!gnome_unit_allowed("gnome-shell.service"));
         assert!(gnome_message_allowed("[omnitiler] ready"));
+        assert!(gnome_message_allowed("[omnitiler]"));
+        assert!(!gnome_message_allowed("x [omnitiler] ready"));
+        assert!(!gnome_message_allowed("[omnitiler]ready"));
         assert!(!gnome_message_allowed("omnitiler ready"));
         assert!(gnome_journal_record_allowed(
             "org.gnome.Shell@wayland.service",
             "[omnitiler] ready"
         ));
+        assert!(gnome_journal_record_allowed(
+            "org.gnome.Shell@user.service",
+            "[omnitiler] warn: ready"
+        ));
         assert!(!gnome_journal_record_allowed(
-            "org.gnome.Shell@wayland.service",
+            "org.gnome.Shell@user.service",
             "unrelated"
+        ));
+        assert!(!gnome_journal_record_allowed(
+            "org.gnome.Shell@x11.service",
+            "[omnitiler] ready"
         ));
     }
 }
