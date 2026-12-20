@@ -18,7 +18,7 @@ fixture protocol and limits are in the
 | Broker D-Bus interface `com.omnitiler.Planner1` | Shared Linux broker; the extension connects asynchronously and watches for owner changes |
 | Diagnostics journal scrub for `[omnitiler]` on the exact Shell unit | The extension emits the marker; verbose extension diagnostics use its `debug-logging` schema key |
 | Fixture Wayland `app_id` `OmniTilerTestWindow` | Landed; see [Fixture-First](#fixture-first-live-tests) |
-| `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; native workspace commands, keybindings, overlays and lock lifecycle are later milestones |
+| `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; M2 workspace commands and keybindings, M3 overlays, and M4 lock and recovery are implemented; real-session acceptance is pending |
 | `just dev-gnome` | Build and stage a user-local install or start a separate devkit/nested instance |
 | Nested fixture iteration | Not verified: a GNOME 51.1 devkit preflight aborted in Mutter compositor startup before Shell owned its bus name or loaded an extension |
 | Real GNOME 48+ Wayland tiling, close and reflow | Pending the [real-session leg](#real-session-m1-acceptance) |
@@ -45,11 +45,11 @@ fixture protocol and limits are in the
   Anything that pre-existed is prior state to respect at teardown, not run
   property to replace.
 - Physical actions stay user-owned: log out/in (the normal Wayland reload
-  path), lock/unlock, chords, and observations. Agents do not perform or
-  synthesize them, and a user-owned relogin inside an approved leg is normal
-  procedure, not a violation. Fullscreen games and lock/unlock are legitimate
-  venues for the G1-G4 and M4 legs that name them; they are only out of scope
-  for legs that do not.
+  path), lock/unlock, sleep/wake, monitor hotplug, chords, and observations.
+  Agents do not perform or synthesise them, and a user-owned relogin inside
+  an approved leg is normal procedure, not a violation. Fullscreen games
+  and lock/unlock are legitimate venues for the G1-G4 and M4 legs that name
+  them; they are only out of scope for legs that do not.
 - Stop on a Shell crash-class surprise, repeated non-fixture actuation from
   filter failure, a real product/contract decision, or lost ownership.
 
@@ -371,6 +371,59 @@ affected build unless the stacking, Overview and scanout proof is restored.
 After the final disable, check that the pager and all owned overlay actors
 are gone, then use [Recovery and Teardown](#recovery-and-teardown). Record
 separate pass, failure or unverified results for each step.
+
+## Real-Session M4 Acceptance
+
+Use the [M1 fixture-only setup](#real-session-m1-acceptance) and a
+disposable real GNOME 48+ Wayland session. Use an owned broker, a private
+fixture server and two settled owned fixtures. Record joined native frames
+and stable sequences (`Meta.Window.get_stable_sequence()`) before and after
+each transition. Keep a Shell journal cursor and broker output. Do not
+infer resume versus fresh handshake from matching frames alone: if the
+available diagnostics don't distinguish the two, mark that part unverified.
+
+1. **Lock/unlock.** The user locks and unlocks without changing the
+   fixtures or monitor roster. Verify the extension is inactive on the
+   lock screen, its UI and bindings return only in the user session, and
+   the same two lifetimes recover. Verify a resumed rather than fresh
+   world from lifecycle evidence. Once unlocked, a fresh fixture event
+   should still produce normal tiling. Check that any retained pending
+   intent acts only with fresh facts and not from a pre-lock receipt;
+   if no eligible pending intent can be arranged or identified, record
+   that separately as unverified.
+   Repeat with an owned user-sticky fixture and compare with the
+   ordinary fixture run. Record the number of retained resumes and fresh
+   handshakes for each case, and the reported fallback reason when
+   available. On an existing secondary display in primary-only mode,
+   also run with an ordinary fixture on the secondary: Mutter can hide
+   user-sticky provenance there. If native readback or diagnostics cannot
+   establish the reason, record that limit.
+2. **Close while locked.** Repeat with one owned fixture closed through
+   the private fixture protocol while locked. Do not interact with the
+   lock screen or any foreign window. On unlock, verify the missing
+   lifetime is not resumed and the adapter takes a fresh handshake.
+   Check the survivor rejoins ordinary tiling and no stale target is
+   applied.
+3. **Sleep/wake.** The user sleeps and wakes the system with the owned
+   fixtures open, then unlocks if required. Check there are no stale
+   geometry, focus or workspace writes from the pre-sleep world and
+   that the first ordinary fixture change is handled after the fresh
+   bind. Record the sleep and lock transitions separately if both occur.
+4. **Monitor hotplug.** Using an expendable secondary display only,
+   the user disconnects and reconnects it. Compare fresh monitor and
+   fixture readbacks on each edge. During missing or ambiguous output
+   evidence, check the adapter does not act through the retired roster;
+   once the monitor state is readable, check ordinary fixture tiling
+   recovers. Do not change display configuration or use foreign windows.
+5. **Broker restart.** Stop only the owned planner service, leaving Shell
+   and the fixtures running. Verify OmniTiler leaves no live shortcuts
+   or overlays while the service is absent and makes no native writes.
+   Restart the owned broker and check that a fresh bind restores tiling
+   for the same live fixtures. Record the old and new owner evidence;
+   do not restart Shell to induce an owner change.
+
+Record separate pass, failure or unverified results; follow
+[Recovery and Teardown](#recovery-and-teardown).
 
 ## Diagnostics And Journal
 
