@@ -17,6 +17,7 @@
 // installed; the menu is rebuilt only when the visible rows change.
 
 import Gio, { type AppInfoLike } from "gi://Gio";
+import GioUnix from "gi://GioUnix";
 import St from "gi://St";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
@@ -188,7 +189,11 @@ export class GnomeTopBarPager {
                     menu.addMenuItem(item);
                 }
             }
-            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            // No leading separator on an empty pager: the settings
+            // separator only divides existing rows from the entry.
+            if (rows.length > 0) {
+                menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            }
             menu.addMenuItem(settingsItem);
             this.fingerprint = next;
         } catch (error) {
@@ -266,6 +271,19 @@ export class GnomeTopBarPager {
     }
 
     private resolveSettingsInfo(): AppInfoLike | null {
+        // GioUnix first: Gio.DesktopAppInfo is deprecated in favour
+        // of the unix-specific namespace. Gio remains the fallback
+        // where the unix lookup resolves nothing.
+        try {
+            if (typeof GioUnix.DesktopAppInfo?.new === "function") {
+                const info = GioUnix.DesktopAppInfo.new(SETTINGS_APP_ID);
+                if (info !== null) {
+                    return info;
+                }
+            }
+        } catch (error) {
+            void error;
+        }
         try {
             if (typeof Gio.DesktopAppInfo?.new !== "function") {
                 return null;
@@ -283,7 +301,9 @@ export class GnomeTopBarPager {
             return;
         }
         try {
-            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            // Both call sites (attach, clear) reach here with an
+            // empty menu, so the settings entry never takes a
+            // leading separator.
             menu.addMenuItem(this.buildSettingsItem());
         } catch (error) {
             this.logger.warn(`top-bar pager settings entry failed: ${error instanceof Error ? error.message : String(error)}`);

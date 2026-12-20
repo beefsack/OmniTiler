@@ -432,7 +432,16 @@ export function applyWorldReply(
                 if (fs !== false || observed.fullScreen) {
                     veto = true;
                 }
-                if (win.minimized === true || observed.minimized) {
+                // Same fence for minimized: an unreadable live
+                // read (throwing getter or non-boolean) vetoes
+                // only this row instead of aborting the reply.
+                let liveUnminimized = false;
+                try {
+                    liveUnminimized = win.minimized === false;
+                } catch (error) {
+                    void error;
+                }
+                if (!liveUnminimized || observed.minimized) {
                     veto = true;
                 }
                 if (liveNow.x !== observed.rect.x || liveNow.y !== observed.rect.y || liveNow.w !== observed.rect.w || liveNow.h !== observed.rect.h) {
@@ -612,8 +621,14 @@ export function applyWorldReply(
         if (dynamic || !inventoryOk) {
             continue;
         }
-        const referenced = reply.transfers.some((t) => t.out === ws.out && t.ws === ws.id)
-            || reply.windows.some((w) => w.out === ws.out && w.ws === ws.id);
+        // Under a shared roster every output row for this bind is
+        // the same native workspace: a transfer or window row
+        // referencing ANY of them references the removal target,
+        // not just the first exist:false row's output.
+        const referenced = reply.workspaces.some((row) =>
+            row.bind === ws.bind
+            && (reply.transfers.some((t) => t.out === row.out && t.ws === row.id)
+                || reply.windows.some((w) => w.out === row.out && w.ws === row.id)));
         if (referenced) {
             continue;
         }
@@ -859,4 +874,3 @@ export function applyWorldReply(
 export function frameRectOf(win: WindowLike): { x: number; y: number; w: number; h: number } | null {
     return readFrameRect(win);
 }
-

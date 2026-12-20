@@ -128,4 +128,3 @@ export function cmdMigrateDirectional(direction: string): WorldCommand | null {
 export function cmdFocus(win: string): WorldCommand {
     return { op: "focus", win };
 }
-

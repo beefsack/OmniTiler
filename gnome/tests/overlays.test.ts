@@ -289,6 +289,7 @@ class FakeOverlayActor extends FakeActorBase implements NativeOverlayActorLike {
     pivotV: readonly [number, number] = [0, 0];
     hideCalls = 0;
     showCalls = 0;
+    showThrows = false;
     destroyCalls = 0;
 
     hide(): void {
@@ -299,6 +300,9 @@ class FakeOverlayActor extends FakeActorBase implements NativeOverlayActorLike {
 
     show(): void {
         this.showCalls += 1;
+        if (this.showThrows) {
+            throw new Error("show unreadable");
+        }
         this.visibleFlag = true;
         this.events.push("show");
     }
@@ -355,6 +359,7 @@ interface Harness {
     readonly created: Record<GnomeOverlayKind, FakeOverlayActor[]>;
     readonly borderStyles: Array<{ width: number | null; radius: number | null }>;
     overview: boolean;
+    overlayShowThrows: boolean;
     underlayAccepted: boolean;
     currentHook: ((win: string) => LiveWindowJoin | null | undefined) | null;
     addWindow(
@@ -377,6 +382,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     const borderStyles: Array<{ width: number | null; radius: number | null }> = [];
     const state = {
         overview: false,
+        overlayShowThrows: false,
         underlayAccepted: false,
         currentHook: null as Harness["currentHook"],
     };
@@ -385,6 +391,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         windowGroup: group,
         createWidget: (_kind: GnomeOverlayKind): NativeOverlayActorLike => {
             const actor = new FakeOverlayActor();
+            actor.showThrows = state.overlayShowThrows;
             created[_kind].push(actor);
             return actor;
         },
@@ -431,6 +438,12 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         },
         set overview(value: boolean) {
             state.overview = value;
+        },
+        get overlayShowThrows(): boolean {
+            return state.overlayShowThrows;
+        },
+        set overlayShowThrows(value: boolean) {
+            state.overlayShowThrows = value;
         },
         get underlayAccepted(): boolean {
             return state.underlayAccepted;
@@ -1181,6 +1194,50 @@ describe("GnomeOverlayRenderer preview and restack", () => {
         assert.equal(fresh.borderShown, true);
         assert.equal(entry.window.handlerCount(), 3);
         assert.equal(entry.actor.handlerCount(), 8);
+    });
+
+    it("disconnects the border anchor when showing the border actor fails", () => {
+        const harness = makeHarness();
+        harness.overlayShowThrows = true;
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const result = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(result.borderShown, false);
+        assert.equal(harness.overlay("border").visibleFlag, false);
+        // The failed show routes through the same fail() cleanup as
+        // every other border failure: no anchor stays connected.
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+    });
+
+    it("hideRetired hides only named kinds and never clears the border terminal fence", () => {
+        const harness = makeHarness();
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        const input = acceptInput(projection({}), validPreview());
+        const shown = harness.renderer.accept(input);
+        assert.deepEqual([shown.borderShown, shown.previewShown], [true, true]);
+        const border = harness.overlay("border");
+        const preview = harness.overlay("preview");
+
+        // Terminal signal fences the border anchor internally.
+        entryA.window.emit("unmanaging");
+        assert.equal(border.visibleFlag, false);
+
+        // A hide-only retirement for the preview surface must not
+        // re-show the border or clear its fence, even though the
+        // retired input still carries the border as visible.
+        const retired = harness.renderer.hideRetired(acceptInput(projection({}), null), ["preview"]);
+        assert.equal(retired.previewShown, false);
+        assert.equal(preview.visibleFlag, false);
+        assert.equal(retired.borderShown, false);
+        assert.equal(border.visibleFlag, false);
+
+        const restacked = harness.renderer.restack();
+        assert.equal(restacked.borderShown, false);
+        assert.equal(border.visibleFlag, false);
+
+        // Only a fresh covering accept legitimately clears the fence.
+        assert.equal(harness.renderer.accept(input).borderShown, true);
     });
 
     it("hides promptly on subject visibility and parent changes without fencing restack", () => {

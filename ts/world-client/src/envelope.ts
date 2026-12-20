@@ -57,4 +57,3 @@ export function buildTakeRequest(client: string, gen: string, clientCmd: string)
 export function buildWaitRequest(adapter: string, gen: string, nonce: string, cursor: string): string {
     return `{"v":${WORLD_CONTRACT_VERSION},"gen":${JSON.stringify(gen)},"adapter":${JSON.stringify(adapter)},"nonce":${JSON.stringify(nonce)},"cursor":${JSON.stringify(cursor)}}`;
 }
-

@@ -806,20 +806,27 @@ describe("probe release failure and duplicate recovery", () => {
         fixture.binder.dispose();
     });
 
-    it("warns once when release stays unknown through dispose and a fresh binder recovers it", () => {
+    it("clears unknown probe releases on dispose after bounded retry and one warning; the next binder starts clean", () => {
         const fixture = makeBinder();
         fixture.display.throwOnUngrabAlways("<Super>h");
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "bound");
         const probeId = probeIdFor(fixture, "<Super>h");
         assert.deepEqual(fixture.ungrabFailed, [{ actionId: probeId, accelerator: "<Super>h" }]);
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 3, "bounded retries in the bind-pass release");
 
         fixture.binder.dispose();
         assert.equal(fixture.wm.actions.size, 0);
         assert.equal(fixture.display.grabs.size, 1, "a permanent unknown is not claimed released");
-        assert.equal(fixture.ungrabFailed.length, 1, "dispose retries warn no second time");
-        assert.equal(ungrabAttemptsFor(fixture, probeId), 6);
+        assert.equal(fixture.ungrabFailed.length, 1, "dispose retry warns no second time for the same id");
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 6, "dispose runs one final bounded retry pass");
 
+        // The disposed binder must not leak its retained id into
+        // the next binder on the same display (GN5: zero state
+        // surviving disable): no retry of the old id, no second
+        // warning, and once the native grab itself is gone the
+        // chord binds again instead of refusing from a stale
+        // registry entry.
         fixture.display.clearUngrabThrows();
         const secondFailed: Array<{ readonly actionId: number; readonly accelerator: string }> = [];
         const second = new GnomeShortcutBinder({
@@ -833,8 +840,17 @@ describe("probe release failure and duplicate recovery", () => {
             },
         });
         second.setCapturePaused(true);
-        assert.equal(fixture.display.grabs.size, 0, "the next binder retries the retained id");
+        assert.equal(ungrabAttemptsFor(fixture, probeId), 6, "the next binder never retries the disposed binder's id");
         assert.deepEqual(secondFailed, []);
+        assert.equal(fixture.display.grabs.size, 1, "the leaked native grab is left untouched and unclaimed");
+        fixture.display.grabs.delete(probeId);
+        fixture.display.applyNativeReload();
+        second.setCapturePaused(false);
+        assert.equal(
+            second.snapshotReport().entries.find((entry) => entry.token === "focus-left")?.status,
+            "bound",
+            "no stale registry entry refuses the fresh claim",
+        );
         second.dispose();
     });
 

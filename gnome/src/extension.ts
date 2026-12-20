@@ -150,6 +150,14 @@ interface RuntimeState {
     // (and every later rebind) for the whole enable.
     pagerReady: boolean;
     shortcutBinder: GnomeShortcutBinder | null;
+    // Broker-proved capture-pause lease state, as last delivered
+    // by the joining/transition unicast. Starts true (unproved,
+    // fail-closed) and is reset to true whenever lease proof is
+    // lost (session loss, planner appearance). The binder lane
+    // applies this AND-ed with current-generation settings
+    // acceptance, so a lease proof landing before the baseline
+    // accepts never puts live chords on an unaccepted bind.
+    brokerCapturePaused: boolean;
     unwatchCapturePause: (() => void) | null;
     commandQueue: WorldCommand[];
     clutterFilterId: number | null;
@@ -189,6 +197,15 @@ interface RuntimeState {
     bindQueued: boolean;
     settingsGeneration: number;
     settingsAcceptedGeneration: number;
+    // (out, nativeBind) -> core logical workspace id, published only
+    // from accepted WorldReply workspace rows and stamped with the
+    // settings generation that accepted them. A stamp mismatch (new
+    // generation or clear) fails the tiling-toggle resolver closed
+    // until a fresh accepted reply republishes; a broker-only
+    // pause retains the mapping (the lease gates capture, not
+    // world authority).
+    workspaceBindings: Map<string, string>;
+    workspaceBindingsGeneration: number;
     waitEpoch: number;
     disposed: boolean;
     lastObserved: ObserveSnapshot | null;
@@ -211,6 +228,7 @@ function createState(): RuntimeState {
         presentation: null,
         pagerReady: false,
         shortcutBinder: null,
+        brokerCapturePaused: true,
         unwatchCapturePause: null,
         commandQueue: [],
         clutterFilterId: null,
@@ -245,6 +263,8 @@ function createState(): RuntimeState {
         bindQueued: false,
         settingsGeneration: 0,
         settingsAcceptedGeneration: -1,
+        workspaceBindings: new Map<string, string>(),
+        workspaceBindingsGeneration: -1,
         waitEpoch: 0,
         disposed: false,
         lastObserved: null,
@@ -266,6 +286,8 @@ function clearRetained(state: RuntimeState): void {
     state.inputTracker?.reset();
     state.gestureOverflowLogged = false;
     state.focusFollowsCursorAttemptedAtBind = false;
+    state.workspaceBindings.clear();
+    state.workspaceBindingsGeneration = -1;
     // Generation loss: overlays strict-hide and the pager
     // projection clears with the retained lanes above.
     state.presentation?.dropGeneration();
@@ -414,11 +436,126 @@ function submitInlineCommand(state: RuntimeState, command: WorldCommand, token: 
     return true;
 }
 
-function setCapturePausedLane(state: RuntimeState, paused: boolean): void {
+// Effective binder pause: broker-proved lease pause OR the
+// current settings generation not yet accepted. Recomputed on
+// every lease delivery, bind acceptance, and bind exhaustion,
+// so an acceptance unpauses from the recorded lease proof and
+// an exhaustion re-pauses without losing that proof - the next
+// event-driven bind (noteInvalid) re-arms recovery, and its
+// acceptance unpauses again. No polling, no fresh unicast needed.
+function applyCapturePauseLane(state: RuntimeState): void {
+    const paused = state.brokerCapturePaused || state.settingsAcceptedGeneration !== state.settingsGeneration;
+    // The lane gates shortcut capture only; it does not drop world
+    // authority. In particular a broker-only pause/unpause retains
+    // the last accepted workspace mapping: unpause schedules no
+    // capture, so clearing here would leave the tiling toggle dead
+    // until an unrelated desktop event. Session loss clears the
+    // mapping in clearRetained, and the resolver's generation
+    // stamp/settings checks still fail closed across generations.
     try {
         state.shortcutBinder?.setCapturePaused(paused);
     } catch (error) {
         void error;
+    }
+}
+
+function setCapturePausedLane(state: RuntimeState, brokerPaused: boolean): void {
+    state.brokerCapturePaused = brokerPaused;
+    applyCapturePauseLane(state);
+}
+
+export interface WorkspaceBindingsState {
+    workspaceBindings: Map<string, string>;
+    workspaceBindingsGeneration: number;
+}
+
+export function workspaceBindingKey(out: string, nativeBind: string): string {
+    return `${out}\u0000${nativeBind}`;
+}
+
+// Publish the (out, nativeBind) -> logical-id snapshot from one
+// accepted WorldReply. The snapshot replaces the previous one
+// wholesale (reply rows are the full core mapping), rows without a
+// native bind or a live existence prove nothing, and a key claimed
+// by two different logical ids is dropped (ambiguous: fail closed
+// for that cell rather than last-wins). Callers invoke this only
+// for ready, non-stale replies in the current generation; failed,
+// unready, stale, or superseded replies never reach here.
+export function publishWorkspaceBindings(
+    state: WorkspaceBindingsState,
+    rows: readonly WorldReply["workspaces"][number][],
+    generation: number,
+): void {
+    const next = new Map<string, string>();
+    const conflicted = new Set<string>();
+    for (const row of rows) {
+        if (row.out === "" || row.bind === "" || row.id === "" || !row.exist) {
+            continue;
+        }
+        const key = workspaceBindingKey(row.out, row.bind);
+        if (conflicted.has(key)) {
+            continue;
+        }
+        const prior = next.get(key);
+        if (prior !== undefined && prior !== row.id) {
+            next.delete(key);
+            conflicted.add(key);
+            continue;
+        }
+        next.set(key, row.id);
+    }
+    state.workspaceBindings = next;
+    state.workspaceBindingsGeneration = generation;
+}
+
+// Press-time target for toggle-workspace-tiling: the focused
+// window's live membership when a window has focus, otherwise the
+// active-workspace view on the primary output (the empty-workspace
+// case). Both native reads are roster-proved by the apply host;
+// the returned scope is always the core logical id joined through
+// the accepted-reply binding snapshot, never a native id. Any
+// unproved fact - dead generation, unaccepted settings, paused
+// lane, unreadable focus, or an unbound native - fails closed.
+function resolveToggleWorkspaceTilingTarget(
+    state: RuntimeState,
+): { readonly out: string; readonly scope: string } | null {
+    try {
+        if (state.disposed
+            || state.workspaceBindingsGeneration !== state.settingsGeneration
+            || state.settingsAcceptedGeneration !== state.settingsGeneration
+            || state.client === null || !state.client.bound
+            || state.shortcutBinder?.isPaused === true) {
+            return null;
+        }
+        const logicalOf = (out: string, native: string): string | null => {
+            const logical = state.workspaceBindings.get(workspaceBindingKey(out, native));
+            return logical === undefined || logical === "" ? null : logical;
+        };
+        const host = applyHost(state);
+        const focus = global.display.get_focus_window();
+        if (focus !== null && focus !== undefined) {
+            if (!windowLivenessOk(focus)) {
+                return null;
+            }
+            if (state.scope.length > 0 && !windowMatchesScope(focus, state.scope)) {
+                return null;
+            }
+            const membership = host.readLiveMembership(focus);
+            if (membership === null) {
+                return null;
+            }
+            const scope = logicalOf(membership.out, membership.ws);
+            return scope === null ? null : { out: membership.out, scope };
+        }
+        const view = host.readLiveView();
+        if (view === null) {
+            return null;
+        }
+        const scope = logicalOf(view.out, view.ws);
+        return scope === null ? null : { out: view.out, scope };
+    } catch (error) {
+        void error;
+        return null;
     }
 }
 
@@ -605,22 +742,7 @@ function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder | null {
             state.log.warn(`shortcut ungrab failed actionId=${actionId}`);
         },
         env: {
-            toggleWorkspaceTilingTarget: () => {
-                try {
-                    const focus = global.display.get_focus_window();
-                    if (focus === null || focus === undefined || !windowLivenessOk(focus)) {
-                        return null;
-                    }
-                    if (state.scope.length > 0 && !windowMatchesScope(focus, state.scope)) {
-                        return null;
-                    }
-                    const membership = applyHost(state).readLiveMembership(focus);
-                    return membership === null ? null : { out: membership.out, scope: membership.ws };
-                } catch (error) {
-                    void error;
-                    return null;
-                }
-            },
+            toggleWorkspaceTilingTarget: () => resolveToggleWorkspaceTilingTarget(state),
             readResizeSignature: (): string | null => {
                 const snapshot = state.lastObserved;
                 if (snapshot === null) {
@@ -1477,6 +1599,10 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
                 return;
             }
             state.settingsAcceptedGeneration = generation;
+            // Baseline accepted for this generation: unpause from
+            // the recorded broker lease proof (if any) before the
+            // first capture, without waiting for a fresh unicast.
+            applyCapturePauseLane(state);
             await runCapture(state);
             void parkWaitWake(state);
             return;
@@ -1487,6 +1613,12 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
         }
     }
     if (!state.disposed) {
+        // Re-pause on exhaustion while the baseline remains
+        // unaccepted; the recorded lease proof is kept, so the
+        // next event-driven rebind unpauses on its acceptance.
+        if (state.settingsAcceptedGeneration !== state.settingsGeneration) {
+            applyCapturePauseLane(state);
+        }
         state.log.warn("bind exhausted; awaiting next event or planner appearance");
     }
 }
@@ -1572,6 +1704,7 @@ async function runCapture(state: RuntimeState): Promise<void> {
                     // capture may ride the stale bound mode while
                     // the new capabilities are still handshaking.
                     state.settingsGeneration += 1;
+                    applyCapturePauseLane(state);
                 }
                 requestBind(state);
                 break;
@@ -1711,6 +1844,12 @@ async function runCapture(state: RuntimeState): Promise<void> {
                 // it; writes and fences stay exactly as they were.
                 continue;
             }
+            // Accepted for bindings: ready, non-stale, and still in
+            // the captured generation (the loop guard above). This
+            // is the single publication point for logical ids; every
+            // failed, unready, stale, or superseded reply broke or
+            // continued before reaching it.
+            publishWorkspaceBindings(state, value.reply.workspaces, generation);
             const followup = applyOutcome(state, value.reply, snapshot);
             state.presentation?.acceptReply(value.reply);
             if (followup === "apply") {
@@ -2028,64 +2167,23 @@ export default class OmnitilerExtension extends Extension {
         state.workspaceGates = gates;
         state.focusFollowsCursor = readExtensionBool(state, "focus-follows-cursor");
         try {
-            const transport = createGioDbusTransport({ gio: Gio, glib: GLib });
-            state.transport = transport;
-            state.client = new GnomeWorldClient({
-                transport,
-                identity,
-                capabilities,
-                adapterIdProvider: (): string => {
-                    try {
-                        return GLib.uuid_string_random();
-                    } catch (error) {
-                        void error;
-                        state.adapterCounter += 1;
-                        return `gnome-${state.adapterCounter}`;
-                    }
-                },
-                // onBound fires inside handshake(), before settings are
-                // sent; bindAndPump is the single sequencer that
-                // captures and parks only after handshake+settings.
-                onBound: (): void => {
-                    state.log.info("planner bound");
-                },
-                onSessionLost: (): void => {
-                    state.waitEpoch += 1;
-                    state.waitParked = false;
-                    state.log.warn("session lost");
-                    clearRetained(state);
-                    state.focusFollowsCursorAccepted = null;
-                    state.inputTracker?.setFocusFollowsCursor(false);
-                    // Losing the owner loses lease proof: bindings
-                    // come down until the next owner's bootstrap
-                    // unicast re-proves the pause state.
-                    setCapturePausedLane(state, true);
-                },
-                onPlannerAppeared: (): void => {
-                    // Owner change invalidates any in-flight/current
-                    // settings acceptance; the serialized binder
-                    // rebinds under the new generation. Queued
-                    // commands and lease proof belong to the old
-                    // owner and never carry over.
-                    state.commandQueue = [];
-                    setCapturePausedLane(state, true);
-                    state.settingsGeneration += 1;
-                    requestBind(state);
-                },
-            });
+            state.transport = createGioDbusTransport({ gio: Gio, glib: GLib });
         } catch (error) {
             void error;
             state.log.warn("planner client unavailable; extension inert");
-            state.client = null;
+            state.transport = null;
         }
-        state.inputTracker = createInputTracker(state);
-        updateFullscreenSuspension(state);
+        // Binder and capture-pause subscription BEFORE the client
+        // is constructed: a watcher may deliver synchronously
+        // (appearance replay inside construction) before any
+        // handshake can start, and both the pause lane and the
+        // signal filter must already be live to receive it. The
+        // binder starts fail-closed paused; the subscription
+        // also installs the transport's exact-owner filter the
+        // moment an owner is vouched for, still before any
+        // appeared subscriber can send DiscoverWorld.
         state.shortcutBinder = createShortcutBinder(state);
         if (state.transport !== null) {
-            // Subscribe before the first handshake completes so the
-            // broker's joining unicast (sent before the handshake
-            // reply) is never missed; until it lands the lane stays
-            // fail-closed paused.
             try {
                 state.unwatchCapturePause = state.transport.watchCapturePause((paused: boolean): void => {
                     if (state.disposed) {
@@ -2099,10 +2197,73 @@ export default class OmnitilerExtension extends Extension {
                 state.unwatchCapturePause = null;
             }
         }
+        if (state.transport !== null) {
+            const transport = state.transport;
+            try {
+                state.client = new GnomeWorldClient({
+                    transport,
+                    identity,
+                    capabilities,
+                    adapterIdProvider: (): string => {
+                        try {
+                            return GLib.uuid_string_random();
+                        } catch (error) {
+                            void error;
+                            state.adapterCounter += 1;
+                            return `gnome-${state.adapterCounter}`;
+                        }
+                    },
+                    // onBound fires inside handshake(), before settings are
+                    // sent; bindAndPump is the single sequencer that
+                    // captures and parks only after handshake+settings.
+                    onBound: (): void => {
+                        state.log.info("planner bound");
+                    },
+                    onSessionLost: (): void => {
+                        state.waitEpoch += 1;
+                        state.waitParked = false;
+                        state.log.warn("session lost");
+                        clearRetained(state);
+                        state.focusFollowsCursorAccepted = null;
+                        state.inputTracker?.setFocusFollowsCursor(false);
+                        // Losing the owner loses lease proof: bindings
+                        // come down until the next owner's bootstrap
+                        // unicast re-proves the pause state.
+                        setCapturePausedLane(state, true);
+                    },
+                    onPlannerAppeared: (): void => {
+                        // Owner change invalidates any in-flight/current
+                        // settings acceptance; the serialized binder
+                        // rebinds under the new generation. Queued
+                        // commands and lease proof belong to the old
+                        // owner and never carry over.
+                        state.commandQueue = [];
+                        setCapturePausedLane(state, true);
+                        state.settingsGeneration += 1;
+                        requestBind(state);
+                    },
+                });
+            } catch (error) {
+                void error;
+                state.log.warn("planner client unavailable; extension inert");
+                state.client = null;
+            }
+        }
+        state.inputTracker = createInputTracker(state);
+        updateFullscreenSuspension(state);
         this.wireSignals(state);
         buildLiveIndex(state);
         fetchDisplayConfig(state);
-        requestBind(state);
+        // Defer the initial bind until the transport vouches for
+        // a planner owner: with no owner, onPlannerAppeared is
+        // the re-arm and no attempts burn against an absent
+        // planner. JS is single-threaded, so an appearance
+        // cannot slip between this check and the call; a
+        // synchronous replay during construction already landed
+        // above and leaves ready true here.
+        if (state.transport !== null && state.transport.ready) {
+            requestBind(state);
+        }
         state.log.info(`enabled scope=${state.scope.length === 0 ? "-" : state.scope.join(",")}`);
     }
 
@@ -2169,6 +2330,18 @@ export default class OmnitilerExtension extends Extension {
             }
             const win = args[1];
             if (win === undefined || win === null || typeof win !== "object") {
+                // No window arg while a grab is tracked: fail closed.
+                // grabEnd(null, null) cancels the tracker grab (or
+                // clears a stale barrier) and re-arms the FFC edge;
+                // the structural bump + gesture terminal fence any
+                // in-flight reply exactly like a named end.
+                if (state.inputTracker?.isGrabActive() === true) {
+                    state.inputTracker.grabEnd(null, null);
+                    state.grabWindow = null;
+                    state.grabUnmanaging = false;
+                    state.structuralCounter += 1;
+                    state.presentation?.noteGestureTerminal();
+                }
                 return;
             }
             // Mutter emits grab-op-end synchronously inside the
@@ -2192,6 +2365,9 @@ export default class OmnitilerExtension extends Extension {
                 state.grabWindow = null;
                 state.grabUnmanaging = false;
             }
+            // Fence any capture derived before the grab ended: its
+            // late reply must not repaint move-triggered shapes.
+            state.structuralCounter += 1;
             state.presentation?.noteGestureTerminal();
         }, bag);
         try {
@@ -2236,6 +2412,10 @@ export default class OmnitilerExtension extends Extension {
                     }
                     clearRetained(state);
                     state.settingsGeneration += 1;
+                    // New generation is unaccepted until the rebind
+                    // lands: keep the binder paused (lease proof is
+                    // preserved in brokerCapturePaused).
+                    applyCapturePauseLane(state);
                     state.client?.reset("workspace-settings-changed");
                     if (readWorkspaceGates(state) === null) {
                         state.log.warn("mutter workspace settings unreadable; withholding rebind");
@@ -2254,6 +2434,10 @@ export default class OmnitilerExtension extends Extension {
                 const enabled = readExtensionBool(state, "focus-follows-cursor");
                 if (enabled !== state.focusFollowsCursor) {
                     state.focusFollowsCursor = enabled;
+                    // Suspension first: enabling FFC under a
+                    // fullscreen focus must land suspended, never
+                    // briefly arming the motion filter.
+                    updateFullscreenSuspension(state);
                     state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursorAccepted === true);
                     noteInvalid(state);
                 }

@@ -945,4 +945,3 @@ export class GnomeWorldClient {
         this.unwatchOwner = null;
     }
 }
-

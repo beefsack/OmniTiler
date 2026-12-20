@@ -226,6 +226,7 @@ class FakeDesktopAppInfo {
 }
 
 function fakeDesktopAppInfoNew(id: string): FakeDesktopAppInfo | null {
+    gjsFake.pagerSettingsProbes.push("gio");
     return gjsFake.pagerSettingsDesktop === id ? new FakeDesktopAppInfo(id) : null;
 }
 

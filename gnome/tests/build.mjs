@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const alias = new Map([
     ["gi://Gio", join(here, "gjs/Gio.ts")],
+    ["gi://GioUnix", join(here, "gjs/GioUnix.ts")],
     ["gi://GLib", join(here, "gjs/GLib.ts")],
     ["gi://Meta", join(here, "gjs/Meta.ts")],
     ["gi://Mtk", join(here, "gjs/Mtk.ts")],

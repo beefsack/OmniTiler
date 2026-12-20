@@ -131,6 +131,41 @@ describe("shared producer GNOME-style host distinction", () => {
         assert.equal(buildSharedReport(gnomeInput({ cursorHit: "win-unknown" })), null, "unresolved cursorHit fails closed");
     });
 
+    it("rides a valid frame witness verbatim and fails closed on a malformed witness", () => {
+        const valid = {
+            win: "win-a", obs: "42", frame: [10, 40, 800, 600] as [number, number, number, number],
+            foreground: "win-a",
+        };
+        const json = buildSharedReport(gnomeInput({ witness: valid }));
+        assert.ok(json !== null, "valid witness report builds");
+        const presentation = (JSON.parse(json) as Record<string, unknown>)["presentation"] as Record<string, unknown>;
+        assert.deepEqual(presentation["witness"], valid, "valid witness rides verbatim");
+        assert.ok(buildSharedReport(gnomeInput({ witness: { ...valid, obs: "0" } })) !== null, "zero obs is canonical");
+        const malformed: Array<Record<string, unknown>> = [
+            { ...valid, obs: "007" },
+            { ...valid, obs: "18446744073709551616" },
+            { ...valid, obs: `42","foreground":"win-b` },
+            { ...valid, obs: 42 },
+            { ...valid, win: "" },
+            { ...valid, win: "not opaque!" },
+            { ...valid, foreground: "" },
+            { ...valid, foreground: "bad id" },
+            { ...valid, frame: [10, 40, 800] },
+            { ...valid, frame: [10, 40, 800, 600, 1] },
+            { ...valid, frame: [10.5, 40, 800, 600] },
+            { ...valid, frame: [10, 40, Number.NaN, 600] },
+            { ...valid, frame: null },
+            { ...valid, frame: "10,40,800,600" },
+        ];
+        for (const witness of malformed) {
+            assert.equal(
+                buildSharedReport(gnomeInput({ witness: witness as never })),
+                null,
+                `malformed witness fails closed: ${JSON.stringify(witness)}`,
+            );
+        }
+    });
+
     it("omits gestureIngress/primary when absent and rides explicit null ingress when supplied null", () => {
         const { gestureIngress: _ingress, primary: _primary, ...absent } = gnomeInput({ pointerActivity: null, warpSpent: null });
         const absentJson = buildSharedReport(absent);

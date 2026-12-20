@@ -102,6 +102,8 @@ export const gjsFake = {
     pagerPanelRemoves: [] as string[],
     pagerButtonsCreated: 0,
     pagerSettingsDesktop: null as string | null,
+    pagerSettingsUnixDesktop: null as string | null,
+    pagerSettingsProbes: [] as string[],
     pagerSettingsLaunches: [] as Array<{ id: string; uris: string[] }>,
     reset(): void {
         this.wayland = true;
@@ -138,6 +140,8 @@ export const gjsFake = {
         this.pagerPanelRemoves = [];
         this.pagerButtonsCreated = 0;
         this.pagerSettingsDesktop = null;
+        this.pagerSettingsUnixDesktop = null;
+        this.pagerSettingsProbes = [];
         this.pagerSettingsLaunches = [];
     },
 };

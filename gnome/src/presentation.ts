@@ -429,6 +429,7 @@ export interface BuildReportPresentationMaterial {
 // GnomeOverlayRenderer satisfies it; tests inject a recording fake).
 export interface OverlayRendererLike {
     accept(input: GnomeOverlayAcceptInput): GnomeOverlayAcceptResult;
+    hideRetired(input: GnomeOverlayAcceptInput, kinds: readonly GnomeOverlayKind[]): GnomeOverlayAcceptResult;
     restack(): GnomeOverlayAcceptResult;
     invalidate(): void;
     destroy(): void;
@@ -829,13 +830,16 @@ export class GnomePresentationAdapter {
     // retirement: a safety LOSS on a retained surface's output
     // (border subject, preview source OR domain, underlay home)
     // irreversibly revokes that shape from the retained input -
-    // the hide-only re-accept passes it hidden/absent and the
+    // the hide-only retirement passes it hidden/absent and the
     // retained copy is rewritten, so a later restack (even after
     // native exit) cannot resurrect it; only a fresh covering
     // reply re-arms. Unaffected outputs keep their paint. An exit
-    // (paintable again, no loss) does nothing here.
+    // (paintable again, no loss) does nothing here. Retirement
+    // never re-enters renderer.accept(): accept would clear the
+    // renderer's border terminal fence and could re-show a border
+    // the renderer already fenced internally on a terminal signal.
     handleFullscreenChanged(): GnomeOverlayAcceptResult | null {
-        if (this.disposed || this.lastPresentation === null || this.lastResult === null) {
+        if (this.disposed || this.lastPresentation === null) {
             return null;
         }
         const retained = this.lastPresentation;
@@ -868,7 +872,11 @@ export class GnomePresentationAdapter {
             }
         }
         const previewRaw = this.lastPreviewRaw;
-        const borderLoss = borderOut !== null && !paintable(borderOut);
+        // Fail closed: a visible border whose subject cannot be
+        // joined (unjoined, throwing, or subjectless) has no
+        // provable output coverage, so it retires exactly like an
+        // unpaintable one instead of staying up on stale state.
+        const borderLoss = retained.border.visible && (borderOut === null || !paintable(borderOut));
         const previewLoss = previewRaw !== null
             && (!paintable(previewRaw.domainOut) || !paintable(previewRaw.sourceOut));
         const underlayLoss = retained.underlay.status === "found"
@@ -876,11 +884,13 @@ export class GnomePresentationAdapter {
         if (!borderLoss && !previewLoss && !underlayLoss) {
             return null;
         }
-        const border = borderLoss || (retained.border.visible && !shown.borderShown)
+        const borderRetired = borderLoss || (retained.border.visible && shown?.borderShown !== true);
+        const underlayRetired = underlayLoss
+            || (retained.underlay.status === "found" && shown?.underlayShown !== true);
+        const border = borderRetired
             ? { ...retained.border, visible: false }
             : retained.border;
-        const underlay: WorldPresentationUnderlay = underlayLoss
-            || (retained.underlay.status === "found" && !shown.underlayShown)
+        const underlay: WorldPresentationUnderlay = underlayRetired
             ? { status: "hidden", reason: "suspended", baseRev: null }
             : retained.underlay;
         const presentation: WorldPresentation = border === retained.border && underlay === retained.underlay
@@ -890,17 +900,27 @@ export class GnomePresentationAdapter {
         if (previewLoss) {
             this.lastPreviewRaw = null;
         }
-        const preview = !previewLoss && shown.previewShown
+        const preview = !previewLoss && shown?.previewShown === true
             ? this.validatePreview(this.lastPreviewRaw)
             : null;
         this.suspendedOutput = retained.suspendedOutput;
+        const kinds: GnomeOverlayKind[] = [];
+        if (borderRetired) {
+            kinds.push("border");
+        }
+        if (underlayRetired) {
+            kinds.push("underlay");
+        }
+        if (previewLoss) {
+            kinds.push("preview");
+        }
         let result: GnomeOverlayAcceptResult;
         try {
-            result = this.renderer.accept({
+            result = this.renderer.hideRetired({
                 presentation,
                 preview,
                 suspendedOutput: retained.suspendedOutput,
-            });
+            }, kinds);
         } catch (error) {
             void error;
             return null;
@@ -918,9 +938,13 @@ export class GnomePresentationAdapter {
     // the already-painted preview stays until a fresh covering
     // reply, never a broad stale re-accept.)
     noteGestureTerminal(): void {
-        if (this.disposed || this.lastResult === null) {
+        if (this.disposed) {
             return;
         }
+        // Always invalidate, even when nothing was ever shown: a
+        // drag capture may be in flight (pending fence armed) while
+        // lastResult is null, and its late reply must not paint the
+        // stale move-triggered shapes after the grab ended.
         this.invalidate();
     }
 

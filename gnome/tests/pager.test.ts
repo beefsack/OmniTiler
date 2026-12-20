@@ -95,7 +95,7 @@ describe("gnome top-bar pager", () => {
                 out: "DP-1",
                 workspaces: [
                     ws({ id: "ws-c", ordinal: 1, label: "1" }),
-                    ws({ id: "ws-d", ordinal: 2, label: "2 (new)", trailing: true }),
+                    ws({ id: "ws-d", ordinal: 2, label: "2", trailing: true }),
                 ],
             },
         ];
@@ -108,7 +108,7 @@ describe("gnome top-bar pager", () => {
             "(separator)",
             "DP-1",
             "1",
-            "2 (new) (new)",
+            "2 (new)",
             "(separator)",
             "OmniTiler Settings (unavailable)",
         ]);
@@ -121,7 +121,7 @@ describe("gnome top-bar pager", () => {
         assert.equal(inactive.ornament, 0);
         assert.equal(inactive.label.style, null);
         const trailing = menu.items[6] as PopupMenuItem;
-        assert.equal(trailing.label.text, "2 (new) (new)");
+        assert.equal(trailing.label.text, "2 (new)");
         pager.dispose();
     });
 
@@ -190,7 +190,7 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "rev-1");
         pager.clear();
-        assert.deepEqual(labels(menuOf(pager)), ["(separator)", "OmniTiler Settings (unavailable)"]);
+        assert.deepEqual(labels(menuOf(pager)), ["OmniTiler Settings (unavailable)"]);
         pager.update(rows, "rev-1");
         assert.deepEqual(labels(menuOf(pager)), ["HDMI-A-1", "1", "(separator)", "OmniTiler Settings (unavailable)"]);
         pager.dispose();
@@ -211,6 +211,51 @@ describe("gnome top-bar pager", () => {
             [{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }],
             "rev-1",
         );
+        settingsItem(menuOf(pager)).__fireActivate();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, [
+            { id: "com.omnitiler.Settings.desktop", uris: [] },
+        ]);
+        pager.dispose();
+    });
+
+    it("renders no leading separator when there are no pager rows", () => {
+        enablePagerSurface();
+        const pager = new GnomeTopBarPager();
+        assert.equal(pager.attach(), true);
+        pager.update([], "rev-empty");
+        assert.deepEqual(labels(menuOf(pager)), ["OmniTiler Settings (unavailable)"]);
+        pager.dispose();
+    });
+
+    it("probes GioUnix before Gio for the settings launcher and falls back to Gio", () => {
+        enablePagerSurface();
+        const pager = new GnomeTopBarPager();
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
+        ];
+        // GioUnix present: resolved and launched through it first.
+        gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
+        pager.update(rows, "rev-1");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
+        gjsFake.pagerSettingsProbes.length = 0;
+        settingsItem(menuOf(pager)).__fireActivate();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, [
+            { id: "com.omnitiler.Settings.desktop", uris: [] },
+        ]);
+        assert.equal(gjsFake.pagerSettingsProbes[0], "gio-unix");
+        // GioUnix absent (null there): the Gio fallback still resolves
+        // and launches, probing GioUnix first.
+        gjsFake.pagerSettingsUnixDesktop = null;
+        gjsFake.pagerSettingsDesktop = "com.omnitiler.Settings.desktop";
+        gjsFake.pagerSettingsLaunches.length = 0;
+        gjsFake.pagerSettingsProbes.length = 0;
+        const changed: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed", current: true })] },
+        ];
+        pager.update(changed, "rev-2");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
+        assert.deepEqual(gjsFake.pagerSettingsProbes.slice(0, 2), ["gio-unix", "gio"]);
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
             { id: "com.omnitiler.Settings.desktop", uris: [] },

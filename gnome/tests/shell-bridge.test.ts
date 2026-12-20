@@ -7,6 +7,10 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { dirname, join, resolve } from "node:path";
 
 import Meta from "gi://Meta";
 import type { DisplayLike, Rectangle, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
@@ -34,6 +38,8 @@ import OmnitilerExtension, {
     mergeCreationAttempt,
     nextEmittedTracking,
     parseDisplayConfigMonitors,
+    publishWorkspaceBindings,
+    workspaceBindingKey,
     type CreationLaneState,
     type PendingCreationState,
 } from "../src/extension";
@@ -53,6 +59,7 @@ import type { ActiveGrabFacts } from "../src/input";
 import type {
     GnomeOverlayAcceptInput,
     GnomeOverlayAcceptResult,
+    GnomeOverlayKind,
     LiveWindowJoin,
 } from "../src/overlays";
 import type { GnomeTopBarPager } from "../src/pager";
@@ -64,6 +71,99 @@ import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireM
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
 import { __fireOverview, __pressWmAction, __resetMain, __setPagerSurfacePresent, __setSessionLocked, __setSessionLockUnreadable, layoutManager, overview, panel } from "./gjs/main";
+
+// Real-broker line transport for the toggle-workspace-tiling
+// integration tests below: planner calls recorded by the Gio fake
+// are forwarded verbatim to broker_world_eval and its replies are
+// completed back into the fake, so the full production enable ->
+// binder -> client -> broker route runs offline. Mirrors the
+// conformance harness transport; the eval seam has no wait route,
+// so WaitWorldWake calls are simply never forwarded.
+function brokerRepoRoot(): string {
+    let dir = resolve(process.cwd());
+    for (let depth = 0; depth < 5; depth += 1) {
+        if (existsSync(join(dir, "Cargo.toml"))) {
+            return dir;
+        }
+        dir = dirname(dir);
+    }
+    throw new Error("repo root not found");
+}
+
+class BrokerEvalTransport {
+    private readonly proc: ChildProcess;
+    private readonly waiters: Array<{ resolve: (reply: string) => void; reject: (error: Error) => void }> = [];
+    private dead: string | null = null;
+
+    private constructor(proc: ChildProcess) {
+        this.proc = proc;
+        const stdout = proc.stdout;
+        assert.ok(stdout !== null && stdout !== undefined);
+        createInterface({ input: stdout }).on("line", (line: string) => {
+            this.waiters.shift()?.resolve(line);
+        });
+        proc.on("error", (error) => this.failAll(error instanceof Error ? error : new Error(String(error))));
+        proc.on("close", (code, signal) => {
+            this.failAll(new Error(`broker_world_eval exited code=${String(code)} signal=${String(signal)}`));
+        });
+    }
+
+    static start(): BrokerEvalTransport {
+        return new BrokerEvalTransport(
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
+                cwd: brokerRepoRoot(),
+                stdio: ["pipe", "pipe", "pipe"],
+            }),
+        );
+    }
+
+    private failAll(error: Error): void {
+        if (this.dead === null) {
+            this.dead = error.message;
+        }
+        while (this.waiters.length > 0) {
+            this.waiters.shift()?.reject(error);
+        }
+    }
+
+    call(method: string, payload: string): Promise<string> {
+        if (this.dead !== null) {
+            return Promise.reject(new Error(this.dead));
+        }
+        const line = JSON.stringify({ method, body: payload });
+        const { promise, resolve, reject } = Promise.withResolvers<string>();
+        this.waiters.push({ resolve, reject });
+        this.proc.stdin?.write(`${line}\n`, (error) => {
+            if (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+            }
+        });
+        return promise;
+    }
+
+    async close(): Promise<void> {
+        try {
+            this.proc.stdin?.end();
+        } catch (error) {
+            void error;
+        }
+        // The process is a throwaway fixture and every forwarded
+        // call has been awaited by now, so the exit event (not a
+        // wall-clock wait) is the only signal close needs.
+        try {
+            this.proc.kill("SIGKILL");
+        } catch (error) {
+            void error;
+        }
+        const { promise, resolve } = Promise.withResolvers<void>();
+        if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+            resolve();
+        } else {
+            this.proc.once("exit", () => resolve());
+        }
+        await promise;
+    }
+}
 
 // MetaWindowActor fake mirroring the renderer joins: cached per
 // window (exact-identity joins), parent-group membership, signal
@@ -1397,6 +1497,65 @@ describe("apply fences", () => {
         }
     });
 
+    it("a throwing minimized getter vetoes only its own frame row; siblings still actuate", () => {
+        const manager = new FakeManager(1);
+        const bad = new FakeWindow(41, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        Object.defineProperty(bad, "minimized", {
+            configurable: true,
+            get(): boolean {
+                throw new Error("minimized unreadable");
+            },
+        });
+        const good = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["41", bad], ["42", good]]);
+        const frameRow = (win: string): WorldReply["windows"][number] => ({
+            win, out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        });
+        const reply = replyShell([frameRow("41"), frameRow("42")]);
+        const observed = new Map([
+            ["41", observedFact("41", { x: 0, y: 0, w: 100, h: 100 })],
+            ["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })],
+        ]);
+        const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
+        assert.equal(bad.moveCalls.length, 0, "unreadable minimized vetoes its own frame");
+        assert.equal(good.moveCalls.length, 1, "the sibling frame still actuates");
+        assert.deepEqual(outcome.frames.map((frame) => frame.win), ["42"]);
+    });
+
+    it("removal: an incoming transfer to any shared row vetoes removal of the bound workspace", () => {
+        const ws1 = new FakeWorkspace(1);
+        const removed: WorkspaceLike[] = [];
+        const rows: WorldReply["workspaces"] = [
+            { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+            { id: "ws-c", out: "o1", bind: "w1", scope: { kind: "output", out: "o1" }, order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+        ];
+        const host = applyHost({
+            windows: new Map(), focused: null, scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+            rosterNativeIds: (): string[] | null => ["w0", "w1"],
+            removeWorkspace: (ws: WorkspaceLike): boolean => {
+                removed.push(ws);
+                return true;
+            },
+        });
+        // Control: no incoming transfer on either shared row retires.
+        applyWorldReply(host, replyShell([], { workspaces: rows }), new Map(), false);
+        assert.deepEqual(removed, [ws1], "unreferenced shared workspace retires once");
+        removed.length = 0;
+        // The transfer targets only the second row sharing bind w1:
+        // checking just the first row would wrongly retire it.
+        applyWorldReply(host, replyShell([], {
+            workspaces: rows,
+            transfers: [{ op: "op-1", kind: "window", win: "36", out: "o1", ws: "ws-c", follow: false, held: false, cmdSeq: null, parent: null }],
+        }), new Map(), false);
+        assert.deepEqual(removed, [], "incoming transfer to a sibling row vetoes removal");
+    });
+
     it("skips a frame write already at target with no attempt row", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(37, "App", { x: 50, y: 50, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
@@ -1825,6 +1984,275 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(__completeNextPlannerCall(wire, "DescribeWorld"), true);
         await flushMicrotasks();
     }
+
+    // --- broker_world_eval integration (Blocking #4) ---
+    // Planner calls recorded by the Gio fake are forwarded to the
+    // real broker; replies (parsed) are collected for assertions.
+    // WaitWorldWake stays parked: the eval seam has no wait route.
+    interface BrokerReplyRecord {
+        readonly method: string;
+        readonly reply: Record<string, unknown>;
+    }
+
+    async function drainPlannerToBroker(
+        transport: BrokerEvalTransport,
+        replies: BrokerReplyRecord[],
+    ): Promise<void> {
+        for (let round = 0; round < 64; round += 1) {
+            await flushMicrotasks();
+            const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method !== "WaitWorldWake");
+            if (call === undefined) {
+                return;
+            }
+            const replyText = await transport.call(call.method, call.body);
+            let parsed: Record<string, unknown> = {};
+            try {
+                parsed = JSON.parse(replyText) as Record<string, unknown>;
+            } catch (error) {
+                void error;
+                parsed = {};
+            }
+            replies.push({ method: call.method, reply: parsed });
+            assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+        }
+        assert.fail("planner drain did not park on a wait");
+    }
+
+    function completeDisplayConfig(): void {
+        const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState" && call.callback);
+        assert.ok(config?.callback);
+        config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+    }
+
+    interface BrokerWorkspaceRow {
+        readonly id: string;
+        readonly out: string;
+        readonly bind: string;
+        readonly mode: string;
+    }
+
+    function lastCaptureReply(replies: readonly BrokerReplyRecord[]): Record<string, unknown> {
+        for (let index = replies.length - 1; index >= 0; index -= 1) {
+            if (replies[index]?.method === "DescribeWorld") {
+                return replies[index]?.reply ?? {};
+            }
+        }
+        assert.fail("no capture reply recorded");
+    }
+
+    function workspaceRows(reply: Record<string, unknown>): BrokerWorkspaceRow[] {
+        const rows = reply["workspaces"];
+        assert.ok(Array.isArray(rows), `capture reply carries no workspaces: ${JSON.stringify(reply).slice(0, 400)}`);
+        return rows as BrokerWorkspaceRow[];
+    }
+
+    function bindShortcutLane(): void {
+        __fireCapturePause(false);
+        __flushGlue();
+    }
+
+    // Presses toggle-workspace-tiling and returns the inline command
+    // riding the resulting capture, or undefined when the press
+    // failed closed before queueing anything.
+    async function pressToggleWorkspaceTiling(): Promise<Record<string, unknown> | undefined> {
+        assert.equal(__pressWmAction("toggle-workspace-tiling"), true);
+        __flushGlue();
+        await flushMicrotasks();
+        const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === "DescribeWorld");
+        if (call === undefined) {
+            return undefined;
+        }
+        const body = JSON.parse(call.body) as Record<string, unknown>;
+        const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+        return inline?.[0];
+    }
+
+    it("toggle-workspace-tiling resolves logical ids through broker_world_eval (focused and empty)", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(85, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const rows = workspaceRows(firstReply);
+            const rowW1 = rows.find((row) => row.bind === "w1");
+            const rowW0 = rows.find((row) => row.bind === "w0");
+            assert.ok(rowW1 !== undefined && rowW0 !== undefined, `native binds missing: ${JSON.stringify(rows)}`);
+            assert.notEqual(rowW1.id, "w1");
+            assert.notEqual(rowW0.id, "w0");
+            assert.equal(rowW1.mode, "tiled");
+            // Focused path: the press must name the core logical id
+            // bound to the focused window's native workspace, and
+            // the real broker must accept it (mode flips).
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), true);
+            const focused = await pressToggleWorkspaceTiling();
+            assert.deepEqual(focused, { op: "toggle-workspace-tiling", out: rowW1.out, ws: rowW1.id });
+            await drainPlannerToBroker(transport, replies);
+            const afterFocused = lastCaptureReply(replies);
+            const inlineFocused = afterFocused["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inlineFocused?.[0]?.["outcome"], "ready", JSON.stringify(inlineFocused));
+            assert.equal(workspaceRows(afterFocused).find((row) => row.id === rowW1.id)?.mode, "floating");
+            // Empty path: no focused window, so the active workspace
+            // (w0, on the primary output) is the fallback identity -
+            // never the previously focused window's workspace.
+            display.focus = null;
+            const empty = await pressToggleWorkspaceTiling();
+            assert.deepEqual(empty, { op: "toggle-workspace-tiling", out: rowW0.out, ws: rowW0.id });
+            await drainPlannerToBroker(transport, replies);
+            const afterEmpty = lastCaptureReply(replies);
+            const inlineEmpty = afterEmpty["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inlineEmpty?.[0]?.["outcome"], "ready", JSON.stringify(inlineEmpty));
+            assert.equal(workspaceRows(afterEmpty).find((row) => row.id === rowW0.id)?.mode, "floating");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("toggle-workspace-tiling fails closed until bindings publish, survives broker pause, and republishes after generation loss", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(86, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            // DisplayConfig never completed: the first capture is
+            // unaccepted (not ready), so no binding may publish and
+            // the press must fail closed with nothing queued.
+            await drainPlannerToBroker(transport, replies);
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), true);
+            assert.equal(await pressToggleWorkspaceTiling(), undefined);
+            // Completing DisplayConfig triggers a ready capture that
+            // publishes bindings; the same press now resolves.
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const readyReply = lastCaptureReply(replies);
+            assert.equal(readyReply["ready"], true, `capture not ready: ${JSON.stringify(readyReply).slice(0, 400)}`);
+            const rowW0 = workspaceRows(readyReply).find((row) => row.bind === "w0");
+            assert.ok(rowW0 !== undefined);
+            const afterReady = await pressToggleWorkspaceTiling();
+            assert.deepEqual(afterReady, { op: "toggle-workspace-tiling", out: rowW0.out, ws: rowW0.id });
+            await drainPlannerToBroker(transport, replies);
+            // Unbound native: a workspace the broker has not bound
+            // yet resolves to nothing (fail closed, no guessing).
+            const ws2 = new FakeWorkspace(2);
+            ws2.manager = manager;
+            manager.workspaces.push(ws2);
+            win.workspace = ws2;
+            assert.equal(await pressToggleWorkspaceTiling(), undefined);
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            const withW2 = workspaceRows(lastCaptureReply(replies)).find((row) => row.bind === "w2");
+            assert.ok(withW2 !== undefined, "new native workspace never bound by broker");
+            const bound = await pressToggleWorkspaceTiling();
+            assert.deepEqual(bound, { op: "toggle-workspace-tiling", out: withW2.out, ws: withW2.id });
+            await drainPlannerToBroker(transport, replies);
+            // Broker-only pause: the lease gates shortcut capture,
+            // not world authority. Losing it unbinds, but the last
+            // accepted mapping is retained, and unpause schedules
+            // no capture - so the very next press, with no focus or
+            // other desktop event in between, must resolve through
+            // the retained mapping and be accepted by the broker.
+            __fireCapturePause(true);
+            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), false);
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), true);
+            const afterUnpause = await pressToggleWorkspaceTiling();
+            assert.deepEqual(afterUnpause, { op: "toggle-workspace-tiling", out: withW2.out, ws: withW2.id });
+            await drainPlannerToBroker(transport, replies);
+            const afterUnpauseReply = lastCaptureReply(replies);
+            const inlineAfterUnpause = afterUnpauseReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inlineAfterUnpause?.[0]?.["outcome"], "ready", JSON.stringify(inlineAfterUnpause));
+            // Generation protection: planner loss pauses the lane
+            // and a rebind alone publishes nothing until its first
+            // accepted capture lands.
+            __vanishPlanner();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), false);
+            __appearPlanner(":1.99");
+            await flushMicrotasks();
+            bindShortcutLane();
+            await flushMicrotasks();
+            // The new generation is unaccepted until its rebind
+            // lands, so the binder stays paused even though the
+            // lease proof arrived: no live chord, no press.
+            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), false);
+            await drainPlannerToBroker(transport, replies);
+            bindShortcutLane();
+            await flushMicrotasks();
+            const rebound = await pressToggleWorkspaceTiling();
+            assert.notEqual(rebound, undefined);
+            assert.equal(rebound?.["op"], "toggle-workspace-tiling");
+            await drainPlannerToBroker(transport, replies);
+            const reboundReply = lastCaptureReply(replies);
+            const inlineRebound = reboundReply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inlineRebound?.[0]?.["outcome"], "ready", JSON.stringify(inlineRebound));
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("publishWorkspaceBindings replaces wholesale and drops unbound, dead, and conflicting rows", () => {
+        const state = { workspaceBindings: new Map<string, string>(), workspaceBindingsGeneration: -1 };
+        const row = (over: Partial<WorldReply["workspaces"][number]> = {}): WorldReply["workspaces"][number] => ({
+            id: "ws-1",
+            out: "o1",
+            bind: "w0",
+            scope: { kind: "output", out: "o1" },
+            order: 0,
+            mode: "tiled",
+            exist: true,
+            hold: "",
+            trailing: false,
+            ...over,
+        });
+        publishWorkspaceBindings(state, [
+            row(),
+            row({ bind: "" }),
+            row({ id: "ws-2", bind: "w1", exist: false }),
+            row({ id: "ws-3", out: "o2", bind: "w0" }),
+            row({ id: "" }),
+        ], 3);
+        assert.equal(state.workspaceBindingsGeneration, 3);
+        assert.equal(state.workspaceBindings.get(workspaceBindingKey("o1", "w0")), "ws-1");
+        assert.equal(state.workspaceBindings.get(workspaceBindingKey("o2", "w0")), "ws-3");
+        assert.equal(state.workspaceBindings.has(workspaceBindingKey("o1", "w1")), false);
+        assert.equal(state.workspaceBindings.size, 2);
+        // Wholesale replace: the next snapshot drops the old cells,
+        // and a key claimed by two logical ids fails closed.
+        publishWorkspaceBindings(state, [row(), row({ id: "ws-9" })], 4);
+        assert.equal(state.workspaceBindingsGeneration, 4);
+        assert.equal(state.workspaceBindings.size, 0);
+    });
 
     it("re-parks one wait on a bound native event after a timeout, without idle retries", async () => {
         gjsFake.reset();
@@ -2303,6 +2731,46 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("focus-follows-cursor enable applies fullscreen suspension before arming the filter", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": false };
+        const changeHandlers: Array<() => void> = [];
+        gjsFake.settings = {
+            ...shortcutSettings({}, booleans),
+            connect: (signal, handler) => {
+                if (signal === "changed::focus-follows-cursor") {
+                    changeHandlers.push(() => { handler(); });
+                }
+                return 1;
+            },
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            assert.equal(__clutterFilterCount(), 0);
+            booleans["focus-follows-cursor"] = true;
+            assert.equal(changeHandlers.length, 1);
+            changeHandlers[0]?.();
+            // The focused window is fullscreen: enabling FFC must
+            // land suspended, so no motion filter arms.
+            assert.equal(__clutterFilterCount(), 0);
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     it("lease gates shortcut binding; presses ride inline in order; failures retire", async () => {
         gjsFake.reset();
         __resetMain();
@@ -2461,8 +2929,7 @@ describe("extension enable/disable sequencing", () => {
             );
 
             // Recovery: a proved release resolves the retention and
-            // the chord binds again, also clearing the module
-            // registry for later tests in this file.
+            // the chord binds again within this binder instance.
             display.ungrabMode = "true";
             __fireCapturePause(true);
             assert.equal(attemptsFor(probeId), 10, "proved release resolves on the pause retry");
@@ -2479,6 +2946,84 @@ describe("extension enable/disable sequencing", () => {
             display.ungrabMode = "true";
             Reflect.deleteProperty(display, "ungrab_accelerator");
             console.log = originalLog;
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("capture-pause subscription precedes the handshake; binder unpauses only after baseline acceptance", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(95, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            ext.enable();
+            await flushMicrotasks();
+            // No planner at enable: the initial bind is deferred
+            // until the transport reports ready, so no handshake
+            // is burned against an absent owner.
+            assert.equal(gjsFake.plannerCalls.length, 0, "no bind attempt before planner appearance");
+            // Appearance is delivered synchronously by the fake
+            // watcher, mirroring the transport installing the
+            // capture-pause filter before appeared subscribers
+            // run: the handshake is already in flight in the
+            // same turn, with the pause subscription live.
+            __appearPlanner(":1.42");
+            assert.equal(pendingPlannerBody("DiscoverWorld").type, "handshake");
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmAddLog.length, 0, "baseline unaccepted: shortcuts stay paused despite the lease proof");
+            await acceptPlannerBind();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmAddLog.includes("focus-left"), true, "acceptance unpauses from the recorded lease proof, no new unicast needed");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("bind exhaustion re-pauses shortcuts and a native event re-arms recovery", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(96, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            // Exhaust the bounded bind: every handshake reply is
+            // malformed, so the baseline never accepts.
+            await drainPlannerCalls();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmAddLog.length, 0, "settings unaccepted after exhaustion: shortcuts stay paused");
+            assert.equal(gjsFake.wmBindings.has("focus-left"), false);
+            // Event-driven recovery survives the re-pause: the next
+            // native event re-arms one bounded bind, and the
+            // already-recorded lease proof unpauses on acceptance.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmAddLog.includes("focus-left"), true, "recovered bind unpauses shortcuts");
+            await acceptCapture();
+        } finally {
             ext.disable();
             cleanGlobal(scope);
         }
@@ -3020,6 +3565,13 @@ describe("extension enable/disable sequencing", () => {
             return this.result;
         }
 
+        readonly hideRetiredCalls: Array<{ input: GnomeOverlayAcceptInput; kinds: readonly GnomeOverlayKind[] }> = [];
+
+        hideRetired(input: GnomeOverlayAcceptInput, kinds: readonly GnomeOverlayKind[]): GnomeOverlayAcceptResult {
+            this.hideRetiredCalls.push({ input, kinds: [...kinds] });
+            return this.result;
+        }
+
         restackCount = 0;
 
         restack(): GnomeOverlayAcceptResult {
@@ -3044,6 +3596,7 @@ describe("extension enable/disable sequencing", () => {
         home: { out: string; ws: string } | null;
         paintable: ((out: string) => boolean) | null;
         joins: Map<string, LiveWindowJoin>;
+        currentThrows: boolean;
         tokens: Map<unknown, string>;
         group: unknown;
         warns: string[];
@@ -3071,6 +3624,7 @@ describe("extension enable/disable sequencing", () => {
             home: { out: "o-HDMI-1", ws: "w0" },
             paintable: null,
             joins: new Map(),
+            currentThrows: false,
             tokens: new Map(),
             group: null,
             warns: [],
@@ -3083,7 +3637,12 @@ describe("extension enable/disable sequencing", () => {
         } as unknown as ReturnType<typeof createOmnitilerLogger>;
         const port: PresentationAdapterPort = {
             windowGroup: (): unknown => state.group,
-            current: (win: string): LiveWindowJoin | null => state.joins.get(win) ?? null,
+            current: (win: string): LiveWindowJoin | null => {
+                if (state.currentThrows) {
+                    throw new Error("join unreadable");
+                }
+                return state.joins.get(win) ?? null;
+            },
             liveHome: (): { out: string; ws: string } | null => state.home,
             outputPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
             activeGrab: (): ActiveGrabFacts | null => state.grab,
@@ -3277,10 +3836,14 @@ describe("extension enable/disable sequencing", () => {
         // Exit-side signal (still paintable): no re-accept, no rearm.
         adapter.handleFullscreenChanged();
         assert.equal(renderer.accepts.length, acceptsAfterShow);
-        // Loss-side signal: hide-only re-accept runs.
+        assert.equal(renderer.hideRetiredCalls.length, 0);
+        // Loss-side signal: hide-only retirement runs, never accept.
         state.paintable = (out: string): boolean => out !== "o-HDMI-1";
         adapter.handleFullscreenChanged();
-        assert.equal(renderer.accepts.length, acceptsAfterShow + 1);
+        assert.equal(renderer.accepts.length, acceptsAfterShow);
+        assert.equal(renderer.hideRetiredCalls.length, 1);
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["border"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
         // A shape the renderer had not shown stays stripped on loss.
         const second = makeAdapterHarness();
         const material2 = second.adapter.deriveIngress(snap, [], second.adapter.beginFence());
@@ -3293,7 +3856,8 @@ describe("extension enable/disable sequencing", () => {
         second.adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material2.witness) }));
         second.state.paintable = (): boolean => false;
         second.adapter.handleFullscreenChanged();
-        assert.equal(second.renderer.accepts.at(-1)?.presentation.border.visible, false);
+        assert.equal(second.renderer.accepts.length, 1);
+        assert.equal(second.renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
     });
 
     it("M3: focus change before restack invalidates; delayed overview reply reveals nothing", () => {
@@ -3378,10 +3942,13 @@ describe("extension enable/disable sequencing", () => {
         }));
         assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
         // Source-only fullscreen loss retires border + preview.
+        const acceptsBeforeLoss = renderer.accepts.length;
         state.paintable = (out: string): boolean => out !== "o-SRC" && out !== row.out;
         adapter.handleFullscreenChanged();
-        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
-        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        assert.equal(renderer.accepts.length, acceptsBeforeLoss);
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["border", "preview"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.preview, null);
         const acceptsAfterLoss = renderer.accepts.length;
         // Native exit: no rearm from the fullscreen path or restack.
         state.paintable = null;
@@ -3394,7 +3961,105 @@ describe("extension enable/disable sequencing", () => {
         adapter.restack();
         assert.equal(renderer.restackCount, restacksBefore + 1);
         assert.equal(renderer.accepts.length, acceptsAfterLoss);
-        assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+    });
+
+    it("M3: gesture terminal fences a pending drag reply even when nothing was shown", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const row = snap.windows.find((w) => w.win === "71");
+        assert.ok(row !== undefined && row.nativeWs !== null);
+        state.home = { out: row.out, ws: row.nativeWs };
+        state.grab = grabFacts("move", "71");
+        // Nothing shown yet (lastResult null): a drag capture is
+        // derived, its reply is in flight, and the grab ends.
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const preview = {
+            id: "g1", rev: "1", domainOut: row.out, domainWs: snap.native[0]?.current ?? "",
+            sourceOut: row.out, sourceWs: row.nativeWs, rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: null, win: "71",
+        };
+        const found: WorldReply["presentation"]["underlay"] = {
+            status: "found", reason: "", baseRev: "r1", homeOut: row.out, homeWs: row.nativeWs,
+            group: "g", leaf: "l", win: "71", union: [0, 0, 10, 10], outer: [0, 0, 10, 10], members: [],
+        };
+        const invalidBefore = renderer.invalidateCount;
+        adapter.noteGestureTerminal();
+        assert.equal(renderer.invalidateCount, invalidBefore + 1);
+        adapter.acceptReply(replyShell([], {
+            presentation: { ...visibleBorderPresentation(material.witness), underlay: found },
+            dragPreview: preview,
+        }));
+        const last = renderer.accepts.at(-1);
+        assert.equal(last?.presentation.border.visible, false);
+        assert.equal(last?.presentation.underlay.status, "hidden");
+        assert.equal(last?.preview, null);
+    });
+
+    it("M3: fullscreen change fails closed when the border subject join is unprovable", () => {
+        for (const throwing of [false, true]) {
+            const { adapter, renderer, state } = makeAdapterHarness();
+            const manager = new FakeManager(1);
+            const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+            const snap = adapterSnapshot([win], win, manager);
+            const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+            assert.ok(material !== null && material.witness !== null);
+            state.joins.set("71", {
+                window: win as unknown as LiveWindowJoin["window"],
+                actor: {} as LiveWindowJoin["actor"],
+                out: "o-HDMI-1",
+            });
+            renderer.result = { ...renderer.result, borderShown: true };
+            adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+            const acceptsBefore = renderer.accepts.length;
+            // The subject no longer joins (or the join throws):
+            // coverage on its output cannot be proved, so the
+            // border retires fail-closed, hide-only, never accept.
+            if (throwing) {
+                state.currentThrows = true;
+            } else {
+                state.joins.delete("71");
+            }
+            adapter.handleFullscreenChanged();
+            assert.equal(renderer.accepts.length, acceptsBefore);
+            assert.equal(renderer.hideRetiredCalls.length, 1);
+            assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["border"]);
+            assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+        }
+    });
+
+    it("M3: fullscreen loss hides only that surface, never re-accepting shapes on another output", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        // Border subject lives on o-B; the found underlay home is o-A.
+        state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: "o-B",
+        });
+        const found: WorldReply["presentation"]["underlay"] = {
+            status: "found", reason: "", baseRev: "r1", homeOut: "o-A", homeWs: "w0",
+            group: "g", leaf: "l", win: "71", union: [0, 0, 10, 10], outer: [0, 0, 10, 10], members: [],
+        };
+        renderer.result = { ...renderer.result, borderShown: true, underlayShown: true };
+        adapter.acceptReply(replyShell([], {
+            presentation: { ...visibleBorderPresentation(material.witness), underlay: found },
+        }));
+        const acceptsBefore = renderer.accepts.length;
+        state.paintable = (out: string): boolean => out !== "o-A";
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsBefore);
+        assert.equal(renderer.hideRetiredCalls.length, 1);
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["underlay"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, true);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.underlay.status, "hidden");
     });
 
     it("M3: unrepresentable underlay diagnoses once per episode, transients stay quiet", () => {
@@ -3773,6 +4438,75 @@ describe("extension enable/disable sequencing", () => {
             await acceptCapture();
             await flushMicrotasks();
             assert.equal(preview.visible, false);
+        } finally {
+            ext.disable();
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3 lifecycle: grab-op-end without a window arg still terminates the grab fail-closed", async () => {
+        const { win, display, scope, ext, widgetsBefore } = m3Setup();
+        const grabEventLocal = (typeValue: number, button: number, keySymbol: number): Record<string, unknown> => ({
+            type: (): number => typeValue,
+            get_button: (): number => button,
+            get_key_symbol: (): number => keySymbol,
+            get_flags: (): number => 0,
+        });
+        const wakePreview = async (): Promise<{ id: string; out: string; ws: string }> => {
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            const started = pendingPlannerBody("DescribeWorld");
+            const sReport = started.report as {
+                gestureIngress?: { id?: string };
+                native?: Array<{ out: string; current: string }>;
+            };
+            const native0 = sReport.native?.[0];
+            assert.ok(native0 !== undefined, "native lane present");
+            const grabId = typeof sReport.gestureIngress?.id === "string" ? sReport.gestureIngress.id : "1";
+            await acceptCapture({
+                dragPreview: {
+                    id: grabId, rev: "1", domainOut: native0.out, domainWs: native0.current,
+                    sourceOut: native0.out, sourceWs: native0.current,
+                    rect: [300, 300, 200, 200], hover: null, win: "71",
+                },
+            });
+            await flushMicrotasks();
+            return { id: grabId, out: native0.out, ws: native0.current };
+        };
+        try {
+            await bootParked(ext);
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            win.fire("position-changed", win as never);
+            await wakePreview();
+            const preview = m3PreviewWidget(widgetsBefore);
+            assert.ok(preview !== undefined, "preview widget created");
+            assert.equal(preview.visible, true);
+            // Terminal signal with no window arg while the grab is
+            // active: fail-closed cancel, barrier cleared, preview
+            // hidden synchronously - never left armed.
+            gjsFake.currentEvent = grabEventLocal(7, 1, 0);
+            display.fire("grab-op-end", display as never);
+            gjsFake.currentEvent = null;
+            assert.equal(preview.visible, false);
+            // Settle the cancelled-terminal capture and any followup
+            // captures it queued, so the next wake is the fresh grab.
+            for (let round = 0; round < 4; round += 1) {
+                await flushMicrotasks();
+                __flushGlue();
+                await flushMicrotasks();
+                if (!gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                    break;
+                }
+                await acceptCapture();
+            }
+            assert.equal(preview.visible, false);
+            // The barrier cleared: a fresh grab begins and paints.
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            win.fire("position-changed", win as never);
+            await wakePreview();
+            assert.equal(preview.visible, true);
         } finally {
             ext.disable();
             delete scope.window_group;

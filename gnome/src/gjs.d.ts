@@ -474,6 +474,17 @@ declare module "gi://Gio" {
     export default GioDefault;
 }
 
+declare module "gi://GioUnix" {
+    import type { DesktopAppInfoLike } from "gi://Gio";
+
+    export const DesktopAppInfo: DesktopAppInfoLike;
+
+    const GioUnixDefault: {
+        DesktopAppInfo: DesktopAppInfoLike;
+    };
+    export default GioUnixDefault;
+}
+
 declare module "gi://GLib" {
     export function source_remove(id: number): void;
     export function uuid_string_random(): string;

@@ -365,12 +365,26 @@ function encodeV4Presentation(
     // Host-derived causal witness: exact same-capture {win,obs,frame,
     // foreground} join, or null when unproven. Unknown/mismatch suppresses
     // only witness/paint; tiling/report stay alive. Core eligibility owns
-    // every hide verdict; this never adds one.
-    const witnessJson = witness === null
-        ? "null"
-        : `{"win":${esc(witness.win)},"obs":"${witness.obs}",` +
-          `"frame":[${witness.frame[0]},${witness.frame[1]},${witness.frame[2]},${witness.frame[3]}],` +
-          `"foreground":${esc(witness.foreground)}}`;
+    // every hide verdict; this never adds one. A malformed witness (non-opaque
+    // ids, non-canonical obs, or a frame the tuple writer refuses) fails
+    // closed like every other field here: the whole presentation refuses.
+    let witnessJson = "null";
+    if (witness !== null) {
+        if (
+            typeof witness !== "object" || Array.isArray(witness) ||
+            !isOpaqueId(witness.win) || !isOpaqueId(witness.foreground) ||
+            !isCanonicalU64(witness.obs) ||
+            !Array.isArray(witness.frame) || witness.frame.length !== 4
+        ) {
+            return null;
+        }
+        const witnessFrame = encodeV4RectTuple(witness.frame);
+        if (witnessFrame === null) {
+            return null;
+        }
+        witnessJson = `{"win":${esc(witness.win)},"obs":${esc(witness.obs)},` +
+            `"frame":${witnessFrame},"foreground":${esc(witness.foreground)}}`;
+    }
     const foregroundOut = foregroundRow === null
         ? "null"
         : encodeV4NullableId(foregroundRow.out);
@@ -849,4 +863,3 @@ function encodeV4ReportFocusChanges(changes: FocusChanges | null, prefix: string
     }
     return prefix + focusChanges + suffix;
 }
-

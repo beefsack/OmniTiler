@@ -38,11 +38,13 @@
 // (48.0/51.1): true means released and false for a valid non-NONE
 // id means no external grab exists, so nothing is held. A throw
 // or non-boolean from the seam is unknown instead: the exact id
-// is retained module-scoped (below), fresh claims on its chord
-// are refused, and release is reattempted with bounded tries on
-// the bind/pause/dispose lifecycle, warning once per id; a
-// persistent unknown is never claimed forcibly reversible. A
-// conflict refuses the WHOLE action (addKeybinding reads the
+// is retained in this binder's registry (below), fresh claims
+// on its chord are refused, and release is reattempted with
+// bounded tries on the bind/pause/dispose lifecycle, warning
+// once per id; a persistent unknown is never claimed forcibly
+// reversible, and the registry itself is cleared unconditionally
+// on dispose (GN5: zero state surviving disable). A conflict
+// refuses the WHOLE action (addKeybinding reads the
 // original native strv, so partial registration requires
 // rewriting settings). A non-NONE action id alone is never treated
 // as the conflict test; bound requires probe pass AND id != NONE.
@@ -642,13 +644,12 @@ const PROBE_RELEASE_MAX_ATTEMPTS = 3;
 // Probe grabs whose release outcome is unknown because the seam
 // threw (or returned a non-boolean): the grab may or may not
 // still be held, unlike Mutter's own false (see the seam note).
-// Module-scoped, keyed by exact action id, because there is one
-// Meta.Display per shell process: ids a disposed binder could
-// not confirm are retried by the next binder instance on the
-// same display after a disable/re-enable cycle, and a false
-// from that display resolves stale ids. Fresh claims on a
-// retained accelerator are refused while its id is unresolved.
-const unknownProbeReleases = new Map<number, string>();
+// Instance-scoped, keyed by exact action id: a fresh claim on a
+// retained accelerator is refused while its id is unresolved
+// within this binder, and dispose clears the registry
+// unconditionally after its final bounded retry (GN5: zero
+// state surviving disable). A still-held native grab then
+// refuses the next binder's fresh probe with NONE on its own.
 
 interface ProbeCandidate {
     readonly token: string;
@@ -672,6 +673,7 @@ export class GnomeShortcutBinder {
     private scheduled = false;
     private readonly entriesByToken: ReadonlyMap<string, CatalogEntry>;
     private readonly boundIds = new Map<string, number>();
+    private readonly unknownProbeReleases = new Map<number, string>();
     private readonly claimedBy = new Map<string, string>();
     private readonly lastStatus = new Map<string, GnomeShortcutActionStatus>();
     private readonly changedIds: Array<{ readonly token: string; readonly id: number }> = [];
@@ -885,9 +887,12 @@ export class GnomeShortcutBinder {
         }
         this.changedIds.length = 0;
         this.unbindAll();
-        // Final bounded retry; ids still unknown stay in the
-        // module registry for the next binder on this display.
+        // Final bounded retry, then clear unconditionally: no
+        // registry state survives this binder (GN5), even when a
+        // release stays unknown (warned once, never claimed
+        // released).
         this.retryUnknownProbes();
+        this.unknownProbeReleases.clear();
     }
 
     private nextResizePress(direction: string, mode: string): number {
@@ -1053,7 +1058,7 @@ export class GnomeShortcutBinder {
     // True resolves, and Mutter false resolves too (no external
     // grab entry for a valid id means nothing is held). A throw
     // or a non-boolean return is unknown: the exact id stays in
-    // the module registry, blocking fresh claims on its chord,
+    // this binder's registry, blocking fresh claims on its chord,
     // and is warned about once per id.
     private releaseProbes(
         probes: readonly { readonly id: number; readonly accelerator: string }[],
@@ -1071,19 +1076,19 @@ export class GnomeShortcutBinder {
                 resolved = outcome === true || outcome === false;
             }
             if (resolved) {
-                unknownProbeReleases.delete(probe.id);
-            } else if (!unknownProbeReleases.has(probe.id)) {
-                unknownProbeReleases.set(probe.id, probe.accelerator);
+                this.unknownProbeReleases.delete(probe.id);
+            } else if (!this.unknownProbeReleases.has(probe.id)) {
+                this.unknownProbeReleases.set(probe.id, probe.accelerator);
                 this.warnUnknownProbe(probe.id, probe.accelerator);
             }
         }
     }
 
     private retryUnknownProbes(): void {
-        if (unknownProbeReleases.size === 0) {
+        if (this.unknownProbeReleases.size === 0) {
             return;
         }
-        const pending = [...unknownProbeReleases.entries()].map(([id, accelerator]) => ({ id, accelerator }));
+        const pending = [...this.unknownProbeReleases.entries()].map(([id, accelerator]) => ({ id, accelerator }));
         this.releaseProbes(pending);
     }
 
@@ -1147,7 +1152,7 @@ export class GnomeShortcutBinder {
         // No fresh claim on a chord whose probe release is still
         // unknown: the earlier grab may still be held natively.
         for (const chord of distinct) {
-            for (const accelerator of unknownProbeReleases.values()) {
+            for (const accelerator of this.unknownProbeReleases.values()) {
                 if (accelerator === chord) {
                     return this.record({ token, status: "refused-conflict" });
                 }

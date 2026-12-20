@@ -459,6 +459,36 @@ export class GnomeOverlayRenderer {
         return this.evaluateAll("accept");
     }
 
+    // Hide-only retirement (fullscreen loss): rewrite the retained
+    // input, strict-hide only the named kinds, and return the live
+    // shown state. Never evaluates or re-shows a surface, and never
+    // clears borderTerminalFence - only a fresh covering accept()
+    // may do that - so a border the renderer fenced internally on a
+    // terminal signal cannot be re-armed here.
+    hideRetired(input: GnomeOverlayAcceptInput, kinds: readonly GnomeOverlayKind[]): GnomeOverlayAcceptResult {
+        if (this.destroyedState) {
+            return this.result();
+        }
+        const suspended = input.suspendedOutput ?? suspendedOutputOf(input.presentation);
+        this.lastInput = { presentation: input.presentation, preview: input.preview, suspendedOutput: suspended };
+        for (const kind of kinds) {
+            if (kind === "border") {
+                this.disconnectAnchor();
+                this.hideKind("border");
+            } else if (kind === "underlay") {
+                const underlay = input.presentation.underlay;
+                this.effectiveUnderlay = underlay.status === "found"
+                    ? { status: "hidden", reason: "suspended", baseRev: underlay.baseRev }
+                    : underlay;
+                this.underlayStackingFailedState = false;
+                this.hideKind("underlay");
+            } else {
+                this.hideKind("preview");
+            }
+        }
+        return this.result();
+    }
+
     restack(): GnomeOverlayAcceptResult {
         if (this.destroyedState || this.lastInput === null) {
             this.hideAll();
@@ -1284,7 +1314,10 @@ export class GnomeOverlayRenderer {
         if (!this.connectAnchor(subjectJoin, border.subject)) {
             return fail();
         }
-        return this.showKind("border", actor);
+        if (!this.showKind("border", actor)) {
+            return fail();
+        }
+        return true;
     }
 
     // --- underlay ----------------------------------------------------
