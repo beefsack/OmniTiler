@@ -318,8 +318,11 @@ applies only to a Linux broker with GNOME selected and a continuously
 authenticated lease for the selected `org.gnome.Shell` owner. The broker owns
 the lease epoch; caller identity is not wire data. Lifecycle commits revalidate
 the owner epoch and binding at the same linearisation point as other authority
-commits. A valid discovery operation superseded in receive order refuses as
+commits.
+Commit-time owner-epoch revalidation applies to all armed Linux broker hosts; session-drop teardown (`drop_selected_owner_session`) and discovery-order supersession remain GNOME-only.
+A valid discovery operation superseded in receive order refuses as
 `request-superseded`; a stale hint remains fenced by its retiring binding.
+Only accepted binding-changing operations supersede; malformed, binding-stale and in-band-refused decodable operations never supersede an earlier receipt.
 A delayed hint or grant cannot replace a newer binding. Selected-name loss or
 replacement drops the affected session immediately, even when the same unique
 sender reacquires the name. This does not change KDE owner replacement or wait

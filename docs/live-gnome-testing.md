@@ -208,10 +208,14 @@ Physical input, setting changes and the relogin are user-owned.
    no other output or window is using its backing. On both Mutter versions,
    also toggle maximize for an owned fixture and verify its native state and
    restored frame, not just that the extension stayed loaded.
+   On GNOME 49+, verify the combined `set_unmaximize_flags(3)` and
+   `unmaximize()` path leaves the fixture unmaximised at its restored frame.
 3. **Shortcuts and capture pause.** Focus a fixture and press successive
    known workspace/focus chords (no synthetic keys). Check arrival in
    press order, including a shifted numbered send on an AZERTY layout if
    available. A native conflict is a refusal, not a successful binding.
+   If a probe release is unproved at the end of a bind pass, verify an
+   already-bound winner stays bound; do not force a native release failure.
    Record the refused action token and status from the journal (not the
    raw chord). For the pause diagnostics, enable `debug-logging` on the staged
    extension schema after saving its nullable preimage. Never reassign
@@ -297,6 +301,9 @@ following steps, physical interactions and visual observations are user-owned.
    detachment, lag or an orphaned outline as failures. Close the focused
    fixture and check that its outline disappears and never reattaches to
    the dead actor. Read native frames using the join in M1.
+   Repeat with `scale-monitor-framebuffer` and a fractional scale. Check the
+   border width, corner radius and outsets against the logical frame for
+   double scaling.
 2. **Underlay and Overview.** With an owned tiled group and its member
    focused, begin a native title-bar move. Require a visible underlay
    extending around the group and occluded by every visible member. Repeat

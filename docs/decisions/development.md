@@ -59,6 +59,7 @@
 - Why: reverses earlier tentative no-notice choice and ensures all four shipping 0.1 platforms include complete third-party attribution.
 - Assumes / revisit if: re-verify `cargo deny --locked` when adding new UI/broker crates (`iced`/`tiny-skia`).
 - Status: active, 2026-10-13; expanded to all 4 shipping targets 2026-12-02 (D7.1-D7.3); User 2026-12-05: `[package.metadata.omnitiler]` selection (including the `release-tool` anti-cheat exclusion), the held macOS root, and checksum-pinned `about.toml` clarifications of the Microsoft MIT text the `windows-*` crates ship.
+- Amendment (User 2026-12-20): When a published crate omits its licence text and a checksum-pinned upstream fetch would prevent offline regeneration, vendor only the authoritative upstream licence text verbatim, with URL, matching tag or commit, and SHA-256 in [provenance](../../third-party-licenses/PROVENANCE.md). Validate the vendored bytes offline and expand their paths only in a scratch `about.toml`; never substitute synthesised text.
 - Evidence: [licensing audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/licensing-audit-gate.md).
 
 ### Development environment tools

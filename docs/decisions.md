@@ -112,8 +112,10 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-17: User decision: amend [ordered core commands](decisions/commands.md#ordered-core-commands-and-latest-world-application) with snapshot-only `CurrentFocus` cuts, split-cut foreground refusal, isolated un-admitted cut drops and FIFO-position `Launch` boundaries; accept an entirely unseen foreground round-trip as a host limitation.
 - 2026-12-18: User decision: amend [Windows owner recovery](decisions/workspaces.md#windows-owner-workspace-storage-and-recovery) with ledger v5 and retained unconfirmed hide claims that standalone restore or a replacement owner can recover, without a long-lived watcher.
 - 2026-12-19: User decision: amend [Windows D4.2](decisions/windows.md#windows-async-window-positioning-swp_asyncwindowpos) to keep synchronous owner-thread settlement, accept the 0.1 release fixture baseline without changing the 16-33 ms target, and defer off-owner actuation past 0.1 under symptom-matched escalation.
+- 2026-12-19: User decision: [D5.1 Wave 3](decisions/engine.md#shared-linux-broker-tiler-broker) accepts `--host=<val>` alongside `--host <val>` and uses `not-compositor-owner` for selected-compositor ownership refusals.
 - 2026-12-19: User decision: amend [GN4](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01) with the required dynamic-roster capability, command refusals and complete-evidence retirement rules.
 - 2026-12-19: User decision: amend [GN5](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) with closed lifecycle arms, same-owner authority fencing, a field-by-field retention inventory and a commandless membership proof before resuming writes.
+- 2026-12-20: User decision: clarify [commit-time owner fencing](decisions/contract.md#fresh-handshake-and-wait-recovery) and [discovery supersession](porting/world-contract.md#gnome-lock-lifecycle), and ratify [narrow licence-text vendoring](decisions/development.md#third-party-notices).
 
 ## Tentative decisions
 

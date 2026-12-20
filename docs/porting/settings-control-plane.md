@@ -55,4 +55,6 @@ Use bus name `com.omnitiler.Planner`, object `/com/omnitiler/Planner`, interface
 
 For Begin, compare `client_pid` with `GetConnectionUnixProcessID` and bind the lease to the authenticated sender. PID verification assumes a shared PID namespace (as in the supported Linux packages). Linux capture is direct: there is no D-Bus recorded-key stream. GNOME's `CapturePauseChanged(b)` is a separate adapter signal.
 
+The GNOME client must subscribe to `CapturePauseChanged` before calling `DiscoverWorld`: the broker seeds the joining or resuming client's current pause state on that signal (User 2026-12-20).
+
 Map `invalid-argument` to `org.freedesktop.DBus.Error.InvalidArgs`; the other applicable errors are `com.omnitiler.Planner1.{Unauthorized,Unavailable,StaleLease,Busy,UnsupportedOperation,Internal}`. The [existing diagnostics contract](world-contract.md#linux-planner-diagnostics-control), including its exact signatures, authorization, errors, and sanitized v1 world-summary schema, remains unchanged.
