@@ -1274,6 +1274,45 @@ describe("primary-only member pin safety", () => {
         assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
     });
 
+    // Unreadable selector authority (null return or throw) must fail
+    // closed: with a readable proved primary, a non-primary transfer
+    // onto an unbound or unresolved target never issues the monitor
+    // leg, unlike the positively read true cases above.
+    it("holds an empty secondary silently when the selector read is unreadable", () => {
+        const rig = staticTargetRig({ bind: "", startMonitor: 0, startWorkspace: "wa1" });
+        const host = { ...rig.host, workspacesOnlyOnPrimary: (): boolean | null => null };
+        const outcome = applyWorldReply(host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("holds an empty secondary silently when the selector read throws", () => {
+        const rig = staticTargetRig({ bind: "", startMonitor: 0, startWorkspace: "wa1" });
+        const host = {
+            ...rig.host,
+            workspacesOnlyOnPrimary: (): boolean | null => {
+                throw new Error("selector unreadable");
+            },
+        };
+        const outcome = applyWorldReply(host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("refuses a pruned proxy before the call when the selector read is unreadable", () => {
+        const rig = staticTargetRig({ bind: "wb1", startMonitor: 0, startWorkspace: "wa1" });
+        const host = { ...rig.host, workspacesOnlyOnPrimary: (): boolean | null => null };
+        const outcome = applyWorldReply(host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.members[0]?.pre, null);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
     it("holds an empty bind silently while the primary is undesignated", () => {
         const rig = staticTargetRig({ bind: "", primaryOut: null, startMonitor: 0, startWorkspace: "wa1" });
         const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);

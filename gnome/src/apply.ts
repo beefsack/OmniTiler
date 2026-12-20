@@ -50,7 +50,11 @@ export interface ApplyHost {
     readonly resolveWorkspaceByNativeId: (nativeId: string) => WorkspaceLike | null;
     readonly readLiveView: () => { out: string; ws: string } | null;
     readonly primaryOutputId: () => string | null;
-    readonly workspacesOnlyOnPrimary: () => boolean;
+    // Tri-state selector read: null means unreadable. Callers treat
+    // null (and throws) as the restrictive primary-only reading at
+    // restrictive gates, and require a positive true to relax the
+    // empty-bind / unresolved-workspace gates for a static target.
+    readonly workspacesOnlyOnPrimary: () => boolean | null;
     readonly monitorIndexOfOut: (out: string) => number | null;
     readonly nativeDynamicRoster: () => boolean;
     readonly inventoryComplete: () => boolean;
@@ -539,7 +543,9 @@ export function applyWorldReply(
         }
         let staticTarget = false;
         try {
-            if (host.workspacesOnlyOnPrimary()) {
+            // Unreadable (null) reads as primary-only here, so a
+            // non-primary creation target is vetoed statically.
+            if (host.workspacesOnlyOnPrimary() !== false) {
                 const primaryOut = host.primaryOutputId();
                 staticTarget = primaryOut === null || desire.out !== primaryOut;
             }
@@ -714,14 +720,21 @@ export function applyWorldReply(
         // bind can be empty or name a pruned proxy. Without a proved
         // primary, the normal workspace gates still apply.
         let primaryOnly = true;
+        let provedPrimaryOnly = false;
         try {
-            primaryOnly = host.workspacesOnlyOnPrimary() === true;
+            const primaryOnlyRead = host.workspacesOnlyOnPrimary();
+            provedPrimaryOnly = primaryOnlyRead === true;
+            primaryOnly = primaryOnlyRead !== false;
         } catch (error) {
             void error;
             // Unreadable authority fails closed to the primary-only
-            // reading; the post-move primary proof below then also
-            // fails closed to monitor moves only.
+            // reading for pin preservation; the post-move primary
+            // proof below then also fails closed to monitor moves
+            // only. Only a positively read true proves the selector
+            // primary-only for the static-target gates below, so an
+            // unreadable read never relaxes them.
             primaryOnly = true;
+            provedPrimaryOnly = false;
         }
         let preMovePrimary: string | null = null;
         if (primaryOnly) {
@@ -732,7 +745,7 @@ export function applyWorldReply(
                 preMovePrimary = null;
             }
         }
-        const staticTarget = primaryOnly
+        const staticTarget = provedPrimaryOnly
             && preMovePrimary !== null
             && transfer.out !== preMovePrimary;
         if (targetNative === "" && !staticTarget) {
@@ -858,7 +871,7 @@ export function applyWorldReply(
                 placeWorkspace = ok && !threw;
                 if (placeWorkspace) {
                     try {
-                        placeWorkspace = !host.workspacesOnlyOnPrimary() && host.readLiveSticky(win) === false;
+                        placeWorkspace = host.workspacesOnlyOnPrimary() === false && host.readLiveSticky(win) === false;
                     } catch (error) {
                         void error;
                         placeWorkspace = false;
@@ -1035,7 +1048,9 @@ export function applyWorldReply(
         let primaryOnly = false;
         let primaryOut: string | null = null;
         try {
-            primaryOnly = host.workspacesOnlyOnPrimary() === true;
+            // Unreadable (null) reads as primary-only: only the
+            // proved primary output may activate the view.
+            primaryOnly = host.workspacesOnlyOnPrimary() !== false;
             primaryOut = host.primaryOutputId();
         } catch (error) {
             void error;

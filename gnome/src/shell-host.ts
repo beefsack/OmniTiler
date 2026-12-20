@@ -235,7 +235,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
                 return null;
             }
         },
-        workspacesOnlyOnPrimary: (): boolean => readMutterBool(state, "workspaces-only-on-primary"),
+        workspacesOnlyOnPrimary: (): boolean | null => readMutterBoolTri(state, "workspaces-only-on-primary"),
         monitorIndexOfOut: (out: string): number | null => state.outputs.find((o) => o.out === out)?.monitorIndex ?? null,
         nativeDynamicRoster: (): boolean => readMutterBool(state, "dynamic-workspaces"),
         inventoryComplete: (): boolean => state.lastObserved?.complete === true,
