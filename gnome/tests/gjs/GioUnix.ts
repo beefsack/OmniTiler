@@ -2,6 +2,8 @@
 // gjsFake.pagerSettingsProbes so pager ordering tests can prove
 // GioUnix-first resolution with Gio fallback. Presence is driven by
 // gjsFake.pagerSettingsUnixDesktop (null = not installed there).
+// pagerSettingsUnixMember false hides the DesktopAppInfo member;
+// pagerSettingsUnixThrows makes the lookup throw instead.
 import { gjsFake } from "./state";
 
 class FakeDesktopAppInfo {
@@ -13,15 +15,22 @@ class FakeDesktopAppInfo {
     }
 }
 
-function fakeDesktopAppInfoNew(id: string): FakeDesktopAppInfo | null {
-    gjsFake.pagerSettingsProbes.push("gio-unix");
-    return gjsFake.pagerSettingsUnixDesktop === id ? new FakeDesktopAppInfo(id) : null;
-}
+// Method form (not a detached function) so `this` stays the
+// DesktopAppInfo holder, as with the real GI constructor.
+const desktopAppInfo = {
+    new(id: string): FakeDesktopAppInfo | null {
+        gjsFake.pagerSettingsProbes.push("gio-unix");
+        if (gjsFake.pagerSettingsUnixThrows) {
+            throw new Error("gio-unix lookup failed");
+        }
+        return gjsFake.pagerSettingsUnixDesktop === id ? new FakeDesktopAppInfo(id) : null;
+    },
+};
 
 const GioUnixDefault = {
-    DesktopAppInfo: Object.assign(fakeDesktopAppInfoNew, {
-        new: fakeDesktopAppInfoNew,
-    }),
+    get DesktopAppInfo() {
+        return gjsFake.pagerSettingsUnixMember ? desktopAppInfo : undefined;
+    },
 };
 
 export default GioUnixDefault;

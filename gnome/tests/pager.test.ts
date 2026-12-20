@@ -288,7 +288,7 @@ describe("gnome top-bar pager", () => {
         assert.equal(unavailableAtAttach.label.text, "OmniTiler Settings (unavailable)");
         assert.equal(unavailableAtAttach.params?.["reactive"], false);
 
-        gjsFake.pagerSettingsDesktop = "com.omnitiler.Settings.desktop";
+        gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
         pager.update(
             [{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }],
             "rev-1",
@@ -309,7 +309,7 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
-    it("probes GioUnix before Gio for the settings launcher and falls back to Gio", () => {
+    it("probes GioUnix first for the settings launcher and only falls back to Gio when its member is missing", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
@@ -326,8 +326,9 @@ describe("gnome top-bar pager", () => {
             { id: "com.omnitiler.Settings.desktop", uris: [] },
         ]);
         assert.equal(gjsFake.pagerSettingsProbes[0], "gio-unix");
-        // GioUnix absent (null there): the Gio fallback still resolves
-        // and launches, probing GioUnix first.
+        // Entry absent everywhere: a null GioUnix reply is the
+        // answer. Gio is not probed (its DesktopAppInfo name warns
+        // on current GJS) even with an entry only Gio can see.
         gjsFake.pagerSettingsUnixDesktop = null;
         gjsFake.pagerSettingsDesktop = "com.omnitiler.Settings.desktop";
         gjsFake.pagerSettingsLaunches.length = 0;
@@ -336,12 +337,36 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed", current: true })] },
         ];
         pager.update(changed, "rev-2");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings (unavailable)");
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
+        // GioUnix member missing entirely: the Gio fallback resolves
+        // and launches instead.
+        gjsFake.pagerSettingsUnixMember = false;
+        gjsFake.pagerSettingsProbes.length = 0;
+        const renamed: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed again", current: true })] },
+        ];
+        pager.update(renamed, "rev-3");
         assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
-        assert.deepEqual(gjsFake.pagerSettingsProbes.slice(0, 2), ["gio-unix", "gio"]);
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
             { id: "com.omnitiler.Settings.desktop", uris: [] },
         ]);
+        pager.dispose();
+    });
+
+    it("stays unavailable without probing Gio when the GioUnix lookup throws", () => {
+        enablePagerSurface();
+        const pager = new GnomeTopBarPager();
+        assert.equal(pager.attach(), true);
+        gjsFake.pagerSettingsUnixThrows = true;
+        // attach() already probed once; scope to the update window.
+        gjsFake.pagerSettingsProbes.length = 0;
+        gjsFake.pagerSettingsDesktop = "com.omnitiler.Settings.desktop";
+        pager.update([], "rev-throw");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings (unavailable)");
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
         pager.dispose();
     });
 

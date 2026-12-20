@@ -143,6 +143,13 @@ export const gjsFake = {
     pagerButtonsCreated: 0,
     pagerSettingsDesktop: null as string | null,
     pagerSettingsUnixDesktop: null as string | null,
+    // When false the GioUnix fake exposes no DesktopAppInfo
+    // member: the launcher must then fall back to Gio instead of
+    // resolving null.
+    pagerSettingsUnixMember: true,
+    // When true the GioUnix DesktopAppInfo.new lookup throws: the
+    // launcher must resolve unavailable without probing Gio.
+    pagerSettingsUnixThrows: false,
     pagerSettingsLaunchResult: true,
     prefsSettingValues: new Map<string, boolean | number>(),
     pagerSettingsProbes: [] as string[],
@@ -190,6 +197,8 @@ export const gjsFake = {
         this.pagerButtonsCreated = 0;
         this.pagerSettingsDesktop = null;
         this.pagerSettingsUnixDesktop = null;
+        this.pagerSettingsUnixMember = true;
+        this.pagerSettingsUnixThrows = false;
         this.pagerSettingsLaunchResult = true;
         this.prefsSettingValues = new Map<string, boolean | number>();
         this.pagerSettingsProbes = [];

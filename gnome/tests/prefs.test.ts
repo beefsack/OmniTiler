@@ -126,8 +126,9 @@ describe("preferences window", () => {
         assert.equal(gjsFake.pagerSettingsProbes[0], "gio-unix");
     });
 
-    it("falls back to Gio and disables itself when launch replies false", () => {
+    it("falls back to Gio when the GioUnix member is missing and disables itself when launch replies false", () => {
         const window = setupWindow((): void => {
+            gjsFake.pagerSettingsUnixMember = false;
             gjsFake.pagerSettingsDesktop = SETTINGS_ID;
             gjsFake.pagerSettingsLaunchResult = false;
         });
@@ -135,10 +136,38 @@ describe("preferences window", () => {
         assert.equal(button.sensitive, true);
         gjsFake.pagerSettingsProbes.length = 0;
         button.__fireClicked();
-        assert.deepEqual(gjsFake.pagerSettingsProbes.slice(0, 2), ["gio-unix", "gio"]);
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [{ id: SETTINGS_ID, uris: [] }]);
         assert.equal(button.sensitive, false);
         assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Unavailable");
+    });
+
+    it("stays insensitive without probing Gio when GioUnix reports the entry absent", () => {
+        const window = setupWindow((): void => {
+            // An entry only the Gio fake can see must not resurrect
+            // the launcher: a null GioUnix reply means absent, and
+            // probing Gio would warn on current GJS.
+            gjsFake.pagerSettingsDesktop = SETTINGS_ID;
+        });
+        const button = openButton();
+        assert.equal(button.sensitive, false);
+        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Not installed");
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
+        button.__fireClicked();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
+    });
+
+    it("stays insensitive without probing Gio when the GioUnix lookup throws", () => {
+        const window = setupWindow((): void => {
+            gjsFake.pagerSettingsUnixThrows = true;
+            gjsFake.pagerSettingsDesktop = SETTINGS_ID;
+        });
+        const button = openButton();
+        assert.equal(button.sensitive, false);
+        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Not installed");
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
+        button.__fireClicked();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
     });
 
     it("tears down the watch and settings handlers when the window closes", () => {

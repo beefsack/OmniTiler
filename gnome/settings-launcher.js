@@ -12,18 +12,26 @@ import GioUnix from "gi://GioUnix";
 export const SETTINGS_APP_ID = "com.omnitiler.Settings.desktop";
 
 export function resolveSettingsAppInfo() {
-    // GioUnix first: Gio.DesktopAppInfo is deprecated in favour of
-    // the unix-specific namespace. Gio remains the fallback where
-    // the unix lookup resolves nothing.
+    // GioUnix first: Gio.DesktopAppInfo is deprecated and warns on
+    // current GJS. Both namespaces read the same desktop database,
+    // so Gio is only a fallback for a missing GioUnix member -
+    // a null or throwing GioUnix lookup already means unavailable.
+    let desktopAppInfo = null;
     try {
-        if (typeof GioUnix?.DesktopAppInfo?.new === "function") {
-            const info = GioUnix.DesktopAppInfo.new(SETTINGS_APP_ID);
-            if (info !== null && info !== undefined) {
-                return info;
-            }
-        }
+        desktopAppInfo = GioUnix?.DesktopAppInfo ?? null;
     } catch (error) {
         void error;
+        return null;
+    }
+    if (desktopAppInfo !== null) {
+        try {
+            if (typeof desktopAppInfo.new === "function") {
+                return desktopAppInfo.new(SETTINGS_APP_ID) ?? null;
+            }
+        } catch (error) {
+            void error;
+            return null;
+        }
     }
     try {
         if (typeof Gio?.DesktopAppInfo?.new !== "function") {
