@@ -1,0 +1,701 @@
+// Shared fakes for the shell-bridge test files: honest Meta shapes
+// mirroring the gnome/src/gjs.d.ts structural surface (canonical
+// decimal stable-sequence identity, boxed-rect returns, workspace
+// roster membership), plus the real-broker line transport the
+// toggle-workspace-tiling integration tests drive. No live Shell.
+
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { dirname, join, resolve } from "node:path";
+
+import type { DisplayLike, Rectangle, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
+import type { ApplyHost } from "../../src/apply";
+import { readFrameRect, readMaximized } from "../../src/compat";
+import { windowMatchesScope, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../../src/observe";
+import type { WorldReply } from "../../../ts/world-client/src/index";
+
+function brokerRepoRoot(): string {
+    let dir = resolve(process.cwd());
+    for (let depth = 0; depth < 5; depth += 1) {
+        if (existsSync(join(dir, "Cargo.toml"))) {
+            return dir;
+        }
+        dir = dirname(dir);
+    }
+    throw new Error("repo root not found");
+}
+
+export class BrokerEvalTransport {
+    private readonly proc: ChildProcess;
+    private readonly waiters: Array<{ resolve: (reply: string) => void; reject: (error: Error) => void }> = [];
+    private dead: string | null = null;
+
+    private constructor(proc: ChildProcess) {
+        this.proc = proc;
+        const stdout = proc.stdout;
+        assert.ok(stdout !== null && stdout !== undefined);
+        createInterface({ input: stdout }).on("line", (line: string) => {
+            this.waiters.shift()?.resolve(line);
+        });
+        proc.on("error", (error) => this.failAll(error instanceof Error ? error : new Error(String(error))));
+        proc.on("close", (code, signal) => {
+            this.failAll(new Error(`broker_world_eval exited code=${String(code)} signal=${String(signal)}`));
+        });
+    }
+
+    static start(): BrokerEvalTransport {
+        return new BrokerEvalTransport(
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
+                cwd: brokerRepoRoot(),
+                stdio: ["pipe", "pipe", "pipe"],
+            }),
+        );
+    }
+
+    private failAll(error: Error): void {
+        if (this.dead === null) {
+            this.dead = error.message;
+        }
+        while (this.waiters.length > 0) {
+            this.waiters.shift()?.reject(error);
+        }
+    }
+
+    call(method: string, payload: string): Promise<string> {
+        if (this.dead !== null) {
+            return Promise.reject(new Error(this.dead));
+        }
+        const line = JSON.stringify({ method, body: payload });
+        const { promise, resolve, reject } = Promise.withResolvers<string>();
+        this.waiters.push({ resolve, reject });
+        this.proc.stdin?.write(`${line}\n`, (error) => {
+            if (error) {
+                reject(error instanceof Error ? error : new Error(String(error)));
+            }
+        });
+        return promise;
+    }
+
+    async close(): Promise<void> {
+        try {
+            this.proc.stdin?.end();
+        } catch (error) {
+            void error;
+        }
+        // The process is a throwaway fixture and every forwarded
+        // call has been awaited by now, so the exit event (not a
+        // wall-clock wait) is the only signal close needs.
+        try {
+            this.proc.kill("SIGKILL");
+        } catch (error) {
+            void error;
+        }
+        const { promise, resolve } = Promise.withResolvers<void>();
+        if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+            resolve();
+        } else {
+            this.proc.once("exit", () => resolve());
+        }
+        await promise;
+    }
+}
+
+// MetaWindowActor fake mirroring the renderer joins: cached per
+// window (exact-identity joins), parent-group membership, signal
+// connect/disconnect, identity transform and frame-tracking
+// allocation, plus get_meta_window for wire-token walks.
+export class FakeWindowActor {
+    parent: unknown = null;
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    disconnectCount = 0;
+    private nextHandlerId = 1;
+
+    constructor(readonly window: FakeWindow) {}
+
+    is_destroyed(): boolean {
+        return this.window.destroyed;
+    }
+
+    get_meta_window(): FakeWindow {
+        return this.window;
+    }
+
+    get_parent(): unknown {
+        return this.parent;
+    }
+
+    get_translation(): readonly [number, number] {
+        return [0, 0];
+    }
+
+    get_scale(): readonly [number, number] {
+        return [1, 1];
+    }
+
+    get_pivot_point(): readonly [number, number] {
+        return [0, 0];
+    }
+
+    get_position(): readonly [number, number] {
+        return [this.window.rect.x, this.window.rect.y];
+    }
+
+    get_size(): readonly [number, number] {
+        return [this.window.rect.width, this.window.rect.height];
+    }
+
+    get_visible(): boolean {
+        return !this.window.destroyed;
+    }
+
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+
+    fire(signal: string): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb();
+        }
+    }
+
+    handlerCount(): number {
+        let total = 0;
+        for (const list of this.handlers.values()) {
+            total += list.length;
+        }
+        return total;
+    }
+}
+
+// Clutter window-group fake: one-parent child order with the
+// insert/remove surface the overlay renderer pins through.
+export class FakeWindowGroup {
+    readonly childrenArr: unknown[] = [];
+    private nextHandlerId = 1;
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+
+    get_children(): readonly unknown[] {
+        return [...this.childrenArr];
+    }
+
+    get_parent(): unknown {
+        return null;
+    }
+
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+
+    disconnect(id: number): void {
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+
+    private detach(child: unknown): void {
+        const index = this.childrenArr.indexOf(child);
+        if (index >= 0) {
+            this.childrenArr.splice(index, 1);
+        }
+        if (child !== null && typeof child === "object" && "parent" in child) {
+            (child as { parent: unknown }).parent = null;
+        }
+    }
+
+    private attach(child: unknown, index: number): void {
+        this.detach(child);
+        const at = Math.max(0, Math.min(index, this.childrenArr.length));
+        this.childrenArr.splice(at, 0, child);
+        if (child !== null && typeof child === "object" && "parent" in child) {
+            (child as { parent: unknown }).parent = this;
+        }
+    }
+
+    insert_child_above(child: unknown, sibling: unknown): void {
+        if (sibling === null || sibling === undefined) {
+            this.attach(child, this.childrenArr.length);
+            return;
+        }
+        const index = this.childrenArr.indexOf(sibling);
+        this.attach(child, index < 0 ? this.childrenArr.length : index + 1);
+    }
+
+    insert_child_below(child: unknown, sibling: unknown): void {
+        if (sibling === null || sibling === undefined) {
+            this.attach(child, 0);
+            return;
+        }
+        const index = this.childrenArr.indexOf(sibling);
+        this.attach(child, index < 0 ? 0 : index);
+    }
+
+    set_child_above_sibling(child: unknown, sibling: unknown): void {
+        this.insert_child_above(child, sibling);
+    }
+
+    set_child_below_sibling(child: unknown, sibling: unknown): void {
+        this.insert_child_below(child, sibling);
+    }
+
+    remove_child(child: unknown): void {
+        this.detach(child);
+    }
+}
+
+export class FakeWindow implements WindowLike {
+    stableSequence: number;
+    rect: { x: number; y: number; width: number; height: number };
+    minimized = false;
+    maximizedH = false;
+    maximizedV = false;
+    fullscreen = false;
+    private _above = false;
+    windowType = 0;
+    appId: string | null;
+    destroyed = false;
+    activated = false;
+    moveCalls: Array<[boolean, number, number, number, number]> = [];
+    unmaximizeFlags: number | null = null;
+    stickCalls = 0;
+    alwaysOnAll = false;
+    onAllWorkspaces = false;
+    workspaceCalls: WorkspaceLike[] = [];
+    monitorCalls: number[] = [];
+    workspace: WorkspaceLike | null;
+    manager: WorkspaceManagerLike | null = null;
+    monitor = 0;
+    transientForWin: WindowLike | null = null;
+
+    constructor(seq: number, appId: string | null, rect: { x: number; y: number; width: number; height: number }, workspace: WorkspaceLike | null) {
+        this.stableSequence = seq;
+        this.appId = appId;
+        this.rect = rect;
+        this.workspace = workspace;
+    }
+
+    get_stable_sequence(): number { return this.stableSequence; }
+    get_frame_rect(): Rectangle {
+        return { x: this.rect.x, y: this.rect.y, width: this.rect.width, height: this.rect.height };
+    }
+    move_resize_frame(userOp: boolean, x: number, y: number, w: number, h: number): void {
+        this.moveCalls.push([userOp, x, y, w, h]);
+        this.rect = { x, y, width: w, height: h };
+    }
+    get_window_type(): import("gi://Meta").WindowType { return this.windowType as import("gi://Meta").WindowType; }
+    is_hidden(): boolean { return false; }
+    allows_resize(): boolean { return true; }
+    get_title(): string { return "fake"; }
+    get_wm_class(): string | null { return this.appId; }
+    get_sandboxed_app_id(): string | null { return this.appId; }
+    get_workspace(): WorkspaceLike | null { return this.workspace; }
+    get_monitor(): number { return this.monitor; }
+    is_fullscreen(): boolean { return this.fullscreen; }
+    get_maximize_flags(): number {
+        return (this.maximizedH ? 1 : 0) | (this.maximizedV ? 2 : 0);
+    }
+    is_maximized(): boolean {
+        return this.maximizedH || this.maximizedV;
+    }
+    get maximized_horizontally(): boolean { return this.maximizedH; }
+    set maximized_horizontally(v: boolean) { this.maximizedH = v; }
+    get maximized_vertically(): boolean { return this.maximizedV; }
+    set maximized_vertically(v: boolean) { this.maximizedV = v; }
+    get above(): boolean { return this._above; }
+    set above(v: boolean) { this._above = v; }
+    get_transient_for(): WindowLike | null { return this.transientForWin; }
+    is_on_all_workspaces(): boolean { return this.onAllWorkspaces; }
+    is_always_on_all_workspaces(): boolean { return this.alwaysOnAll; }
+    change_workspace(ws: WorkspaceLike): void { this.workspace = ws; this.workspaceCalls.push(ws); }
+    move_to_monitor(monitor: number): void { this.monitor = monitor; this.monitorCalls.push(monitor); }
+    is_above(): boolean { return this._above; }
+    get_layer(): import("gi://Meta").StackLayer { return 2 as import("gi://Meta").StackLayer; }
+    get_pid(): number { return 0; }
+    actor: FakeWindowActor | null = null;
+
+    get_compositor_private(): import("gi://Meta").WindowActorLike | null {
+        if (this.destroyed) {
+            return null;
+        }
+        if (this.actor === null) {
+            this.actor = new FakeWindowActor(this);
+        }
+        return this.actor as unknown as import("gi://Meta").WindowActorLike;
+    }
+    maximize(_flags?: number): void { this.maximizedH = true; this.maximizedV = true; }
+    unmaximize(flags?: number): void { this.unmaximizeFlags = flags ?? 0; this.maximizedH = false; this.maximizedV = false; }
+    set_unmaximize_flags(flags: number): void { this.unmaximizeFlags = flags; }
+    make_fullscreen(): void { this.fullscreen = true; }
+    unmake_fullscreen(): void { this.fullscreen = false; }
+    stick(): void { this.stickCalls += 1; }
+    unstick(): void { this.stickCalls -= 1; }
+    activate(_time: number): void { this.activated = true; }
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    disconnectCount = 0;
+    private nextHandlerId = 1;
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+    handlerTotal(): number {
+        let total = 0;
+        for (const list of this.handlers.values()) {
+            total += list.length;
+        }
+        return total;
+    }
+    fire(signal: string, ...args: never[]): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb(...args);
+        }
+    }
+}
+
+export class FakeWorkspace implements WorkspaceLike {
+    idx: number;
+    activatedAt: number | null = null;
+    manager: FakeManager | null = null;
+    windows: WindowLike[] = [];
+    activate(time: number): void { this.activatedAt = time; }
+    constructor(idx: number) { this.idx = idx; }
+    index(): number { return this.idx; }
+    get_work_area_for_monitor(_m: number): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
+    get_work_area_all_monitors(): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
+    list_windows(): WindowLike[] { return this.windows; }
+    connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
+    disconnect(_id: number): void { /* fake */ }
+}
+
+export class FakeManager implements WorkspaceManagerLike {
+    workspaces: FakeWorkspace[] = [];
+    constructor(count: number) {
+        for (let i = 0; i < count; i += 1) {
+            const ws = new FakeWorkspace(i);
+            ws.manager = this;
+            this.workspaces.push(ws);
+        }
+    }
+    get_n_workspaces(): number { return this.workspaces.length; }
+    get_workspace_by_index(index: number): WorkspaceLike | null { return this.workspaces[index] ?? null; }
+    // M3: when true the roster read throws (unreadable roster must
+    // veto creation, never fabricate an empty before-roster).
+    throwOnGetWorkspaces = false;
+    get_workspaces(): WorkspaceLike[] {
+        if (this.throwOnGetWorkspaces) {
+            throw new Error("fake roster unreadable");
+        }
+        return this.workspaces;
+    }
+    get_active_workspace(): WorkspaceLike | null { return this.workspaces[0] ?? null; }
+    get_active_workspace_index(): number { return 0; }
+    appendedWorkspaces: FakeWorkspace[] = [];
+    removedWorkspaces: WorkspaceLike[] = [];
+    // H1: GIR arity recordings pin append(activate, timestamp) and
+    // remove(ws, timestamp) - a missing/shifted argument fails here.
+    appendCalls: Array<{ via: string; activate: boolean; timestamp: number }> = [];
+    removeCalls: Array<{ workspace: WorkspaceLike; timestamp: number }> = [];
+    throwOnAppend = false;
+    append_workspace(activate: boolean, timestamp: number): WorkspaceLike {
+        this.appendCalls.push({ via: "append_workspace", activate, timestamp });
+        if (this.throwOnAppend) {
+            throw new Error("fake append refused");
+        }
+        const ws = new FakeWorkspace(this.workspaces.length);
+        ws.manager = this;
+        this.workspaces.push(ws);
+        this.appendedWorkspaces.push(ws);
+        return ws;
+    }
+    append_new_workspace(activate: boolean, timestamp: number): WorkspaceLike {
+        this.appendCalls.push({ via: "append_new_workspace", activate, timestamp });
+        if (this.throwOnAppend) {
+            throw new Error("fake append refused");
+        }
+        const ws = new FakeWorkspace(this.workspaces.length);
+        ws.manager = this;
+        this.workspaces.push(ws);
+        this.appendedWorkspaces.push(ws);
+        return ws;
+    }
+    remove_workspace(workspace: WorkspaceLike, timestamp: number): void {
+        this.removeCalls.push({ workspace, timestamp });
+        const index = this.workspaces.indexOf(workspace as FakeWorkspace);
+        if (index >= 0) {
+            this.workspaces.splice(index, 1);
+        }
+        this.removedWorkspaces.push(workspace);
+    }
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    disconnectCount = 0;
+    private nextHandlerId = 1;
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+}
+
+export class FakeDisplay implements DisplayLike {
+    manager: FakeManager;
+    windows: FakeWindow[];
+    focus: FakeWindow | null;
+    constructor(manager: FakeManager, windows: FakeWindow[], focus: FakeWindow | null) {
+        this.manager = manager;
+        this.windows = windows;
+        this.focus = focus;
+    }
+    get_workspace_manager(): WorkspaceManagerLike { return this.manager; }
+    list_all_windows(): WindowLike[] { return this.windows; }
+    get_tab_list(_f: number, _w: WorkspaceLike | null): WindowLike[] { return this.windows; }
+    get_focus_window(): WindowLike | null { return this.focus; }
+    get_n_monitors(): number { return 1; }
+    get_monitor_geometry(_m: number): Rectangle { return { x: 0, y: 0, width: 1920, height: 1080 }; }
+    get_monitor_scale(_m: number): number { return 1; }
+    get_primary_monitor(): number { return 0; }
+    get_current_monitor(): number { return 0; }
+    get_current_time(): number { return 42; }
+    monitorFullscreen = false;
+    get_monitor_in_fullscreen(_m: number): boolean { void _m; return this.monitorFullscreen; }
+    // Shortcut conflict probe recordings: every probed chord in
+    // call order; ids start at 101, conflicts return 0 (NONE).
+    acceleratorChords: string[] = [];
+    acceleratorConflicts = new Set<string>();
+    // "nonboolean" makes ungrab_accelerator return an unreadable
+    // value the extension adapter must throw on (never coerce);
+    // every attempt is recorded so binder retries are observable.
+    ungrabMode: "true" | "nonboolean" = "true";
+    ungrabAttempts: number[] = [];
+    private nextAcceleratorId = 100;
+    grab_accelerator(chord: string, _flags?: number): number {
+        this.acceleratorChords.push(chord);
+        if (this.acceleratorConflicts.has(chord)) {
+            return 0;
+        }
+        this.nextAcceleratorId += 1;
+        return this.nextAcceleratorId;
+    }
+    ungrab_accelerator(_id: number): boolean {
+        this.ungrabAttempts.push(_id);
+        if (this.ungrabMode === "nonboolean") {
+            return undefined as unknown as boolean;
+        }
+        return true;
+    }
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    disconnectCount = 0;
+    private nextHandlerId = 1;
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+    fire(signal: string, ...args: never[]): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb(...args);
+        }
+    }
+}
+
+export function readyConfig(): DisplayConfigState {
+    return {
+        kind: "ready",
+        rows: [{
+            out: "o-HDMI-1",
+            connector: "HDMI-1",
+            manufacturer: "ACME",
+            model: "Mon",
+            serial: "S1",
+            full: null,
+            work: null,
+            scale: null,
+            monitorIndex: 0,
+        }],
+    };
+}
+
+export function shellHost(display: DisplayLike, ids: WorkspaceLifetimeIds = new WorkspaceLifetimeIds()): ShellHost {
+    return {
+        display,
+        layoutMonitors: [{}],
+        getOverviewVisible: (): boolean => false,
+        monitorForConnector: (): number => 0,
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => display.get_workspace_manager().get_workspaces(),
+        workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
+        workspacesOnlyOnPrimary: false,
+    };
+}
+
+export function replyShell(windows: WorldReply["windows"], extra: Partial<WorldReply> = {}): WorldReply {
+    return {
+        adapter: "adapter-1",
+        gen: "gen-1",
+        req: "req-1",
+        obs: "1",
+        rev: "1",
+        ready: true,
+        consumed: true,
+        scopes: [],
+        workspaces: [
+            { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+        ],
+        outputs: [{ out: "o0", view: "ws-a", mode: "tiled", hold: "" }],
+        windows,
+        transfers: [],
+        focusRequest: null,
+        dragPreview: null,
+        gestureSettled: null,
+        gestureAssoc: null,
+        gestureSettledAssoc: null,
+        operationSettled: [],
+        switchSettled: [],
+        diagnostics: [],
+        nativeCreations: [],
+        warpRequest: null,
+        intentDesired: [],
+        presentation: {
+            foreground: "",
+            border: { visible: false, reason: "no-target", subject: null, outsets: null, width: null, radius: null, witness: null },
+            underlay: { status: "hidden", reason: "idle", baseRev: null },
+            rev: "1",
+            suspendedOutput: null,
+            pager: [],
+        },
+        source: "src-1",
+        nativeInvalid: "0",
+        clock: "0",
+        ...extra,
+    } as WorldReply;
+}
+
+export function applyHost(opts: {
+    windows: Map<string, WindowLike>;
+    focused: string | null;
+    overview?: boolean;
+    scope: readonly string[];
+    workspaceIds?: WorkspaceLifetimeIds;
+    workspaceObjects?: Record<string, WorkspaceLike>;
+    liveView?: { out: string; ws: string } | null;
+    primaryOut?: string | null;
+    primaryOnly?: boolean;
+    monitorIndexByOut?: Record<string, number>;
+    dynamic?: boolean;
+    complete?: boolean;
+    spentCreationOps?: readonly string[];
+    liveFullscreen?: (win: WindowLike) => boolean | null;
+    liveSticky?: (win: WindowLike) => boolean | null;
+    focusFollowsCursorProved?: () => boolean;
+    rosterNativeIds?: () => string[] | null;
+    createWorkspace?: () => WorkspaceLike | null;
+    removeWorkspace?: (ws: WorkspaceLike) => boolean;
+    windowCount?: (ws: WorkspaceLike) => number | null;
+}): ApplyHost {
+    let frameSeq = 0;
+    const ids = opts.workspaceIds ?? new WorkspaceLifetimeIds();
+    return {
+        displayLastUserTime: (): number => 42,
+        isStillListed: (win: WindowLike): boolean => [...opts.windows.values()].includes(win),
+        overviewVisible: (): boolean => opts.overview === true,
+        readLiveFrame: (win: WindowLike) => readFrameRect(win),
+        readLiveMembership: (win: WindowLike) => {
+            const ws = win.get_workspace();
+            return ws === null ? null : { out: "o0", ws: ids.idFor(ws) };
+        },
+        readLiveFullscreen: (win: WindowLike): boolean | null => opts.liveFullscreen ? opts.liveFullscreen(win) : win.is_fullscreen(),
+        readLiveMaximized: (win: WindowLike): boolean | null => readMaximized(win),
+        readLiveSticky: (win: WindowLike): boolean | null => opts.liveSticky ? opts.liveSticky(win) : win.is_always_on_all_workspaces(),
+        resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null => opts.workspaceObjects?.[nativeId] ?? null,
+        readLiveView: (): { out: string; ws: string } | null => opts.liveView ?? null,
+        primaryOutputId: (): string | null => opts.primaryOut ?? null,
+        workspacesOnlyOnPrimary: (): boolean => opts.primaryOnly === true,
+        monitorIndexOfOut: (out: string): number | null => opts.monitorIndexByOut?.[out] ?? (out === "o0" ? 0 : null),
+        nativeDynamicRoster: (): boolean => opts.dynamic === true,
+        inventoryComplete: (): boolean => opts.complete !== false,
+        creationSpent: (op: string): boolean => opts.spentCreationOps?.includes(op) === true,
+        rosterNativeIds: (): string[] | null => opts.rosterNativeIds ? opts.rosterNativeIds() : null,
+        createNativeWorkspace: (): WorkspaceLike | null => opts.createWorkspace ? opts.createWorkspace() : null,
+        removeNativeWorkspace: (ws: WorkspaceLike): boolean => opts.removeWorkspace ? opts.removeWorkspace(ws) : false,
+        workspaceWindowCount: (ws: WorkspaceLike): number | null => {
+            if (opts.windowCount) {
+                return opts.windowCount(ws);
+            }
+            try {
+                return ws.list_windows().length;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        resolveWindow: (winId: string): WindowLike | null => opts.windows.get(winId) ?? null,
+        focusedWinId: (): string | null => opts.focused,
+        ...(opts.focusFollowsCursorProved === undefined
+            ? {}
+            : { focusFollowsCursorProved: opts.focusFollowsCursorProved }),
+        inScope: (winId: string): boolean => {
+            if (opts.scope.length === 0) {
+                return true;
+            }
+            const win = opts.windows.get(winId);
+            return win !== undefined && windowMatchesScope(win, opts.scope);
+        },
+        nowMs: (): string => "100",
+        nextFrameAttemptId: (): string => String(++frameSeq),
+    };
+}
+
+export function observedFact(win: string, rect: { x: number; y: number; w: number; h: number }, fullScreen = false): import("../../src/observe").ObservedWindowFact {
+    return {
+        win, out: "o0", rect, nativeWs: "w0",
+        minimized: false, hidden: false, fullScreen, maximized: false, maximizeFlags: 0,
+        alwaysOnAllWorkspaces: false, above: false, below: null,
+        modal: false, transient: false, transientFor: null, resizable: null,
+        hints: { minW: null, minH: null, maxW: null, maxH: null },
+        title: "t", appId: "App", windowType: "normal", wantsInput: true,
+    };
+}

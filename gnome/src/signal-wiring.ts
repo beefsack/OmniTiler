@@ -1,0 +1,212 @@
+// Display, workspace-manager, monitor, overview, and settings
+// signal wiring for one enable: every handler here only re-proves
+// live facts and enters the fences in capture-loop.ts (structural
+// hide, invalid watermark) or the grab state machine in input.ts.
+// Subscription ownership stays in RuntimeState.signalIds, torn
+// down in reverse order by extension.ts teardown.
+
+import Clutter from "gi://Clutter";
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
+import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
+import type { StageLike } from "gi://Clutter";
+import type { GnomeInputTracker } from "./input";
+import {
+    applyCapturePauseLane,
+    connectSafe,
+    noteInvalid,
+    requestBind,
+    runCapture,
+    structuralInvalid,
+    wireWindow,
+    type SignalTarget,
+} from "./capture-loop";
+import { clearRetained, readExtensionBool, readWorkspaceGates, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
+import { fetchDisplayConfig } from "./display-config";
+import { backendMonitorManager } from "./shell-host";
+
+declare const global: {
+    display: DisplayLike;
+    backend: BackendLike;
+    workspace_manager: WorkspaceManagerLike;
+    stage: StageLike | null;
+    window_group: unknown;
+    get_pointer(): [number, number];
+};
+
+export function wireSignals(state: RuntimeState): void {
+    const bag = state.signalIds;
+    // Focus/view/eligibility/membership changes hide retained
+    // presentation synchronously, then schedule fresh capture.
+    const onStructural = (): void => structuralInvalid(state);
+    const display = global.display as SignalTarget;
+    // GJS signal callbacks are emitter-first: the display is
+    // args[0] and the subject window (when present) is args[1].
+    const wireFromSignal = (...args: unknown[]): void => {
+        if (state.disposed) {
+            return;
+        }
+        const win = args[1] as WindowLike | undefined;
+        if (win !== undefined && win !== null && typeof win === "object") {
+            wireWindow(state, win);
+        }
+        onStructural();
+    };
+    connectSafe(display, "window-created", wireFromSignal, bag);
+    connectSafe(display, "window-entered-monitor", wireFromSignal, bag);
+    connectSafe(display, "window-left-monitor", wireFromSignal, bag);
+    connectSafe(display, "notify::focus-window", onStructural, bag);
+    connectSafe(display, "workareas-changed", onStructural, bag);
+    connectSafe(display, "restacked", (): void => {
+        if (state.disposed) {
+            return;
+        }
+        state.presentation?.restack();
+        noteInvalid(state);
+    }, bag);
+    connectSafe(display, "in-fullscreen-changed", (): void => {
+        if (state.disposed) {
+            return;
+        }
+        // No monitor argument on this signal: fence in-flight
+        // witnesses structurally, hide-only retire the covered
+        // output's shapes, then refresh core's suspension
+        // verdict. Unaffected outputs keep their paint.
+        state.structuralCounter += 1;
+        state.presentation?.handleFullscreenChanged();
+        noteInvalid(state);
+    }, bag);
+    connectSafe(display, "grab-op-begin", (...args: unknown[]): void => {
+        if (state.disposed) {
+            return;
+        }
+        const win = args[1];
+        if (win === undefined || win === null || typeof win !== "object") {
+            return;
+        }
+        wireWindow(state, win as WindowLike);
+        const begun = state.inputTracker?.grabBegin(win, Number(args[2])) === true;
+        if (begun) {
+            state.grabWindow = win as WindowLike;
+            state.grabUnmanaging = false;
+        }
+    }, bag);
+    connectSafe(display, "grab-op-end", (...args: unknown[]): void => {
+        if (state.disposed) {
+            return;
+        }
+        const win = args[1];
+        if (win === undefined || win === null || typeof win !== "object") {
+            // No window arg while a grab is tracked: fail closed.
+            // grabEnd(null, null) cancels the tracker grab (or
+            // clears a stale barrier) and re-arms the FFC edge;
+            // the structural bump + gesture terminal fence any
+            // in-flight reply exactly like a named end.
+            if (state.inputTracker?.isGrabActive() === true) {
+                state.inputTracker.grabEnd(null, null);
+                state.grabWindow = null;
+                state.grabUnmanaging = false;
+                state.structuralCounter += 1;
+                state.presentation?.noteGestureTerminal();
+            }
+            return;
+        }
+        // Mutter emits grab-op-end synchronously inside the
+        // dispatch that ends the grab, so the currently
+        // dispatched event is the terminal witness (null when
+        // none is dispatching -> tracker cancels fail-closed).
+        let currentEvent: unknown = null;
+        try {
+            currentEvent = !state.grabUnmanaging && typeof Clutter.get_current_event === "function"
+                ? Clutter.get_current_event()
+                : null;
+        } catch (error) {
+            void error;
+            currentEvent = null;
+        }
+        state.inputTracker?.grabEnd(
+            win,
+            currentEvent as Parameters<GnomeInputTracker["grabEnd"]>[1],
+        );
+        if (state.grabWindow === (win as WindowLike)) {
+            state.grabWindow = null;
+            state.grabUnmanaging = false;
+        }
+        // Fence any capture derived before the grab ended: its
+        // late reply must not repaint move-triggered shapes.
+        state.structuralCounter += 1;
+        state.presentation?.noteGestureTerminal();
+    }, bag);
+    try {
+        const manager = global.display.get_workspace_manager() as SignalTarget;
+        for (const signal of ["active-workspace-changed", "workspaces-reordered", "workspace-added", "workspace-removed", "notify::n-workspaces"]) {
+            connectSafe(manager, signal, onStructural, bag);
+        }
+    } catch (error) {
+        void error;
+    }
+    const monitorManager = backendMonitorManager();
+    if (monitorManager !== null) {
+        connectSafe(monitorManager, "monitors-changed", (): void => {
+            if (state.disposed) {
+                return;
+            }
+            fetchDisplayConfig(state);
+            onStructural();
+        }, bag);
+    }
+    connectSafe(Main.overview as SignalTarget, "showing", (): void => {
+        state.log.debug("overview showing; deferring writes");
+        // Strict immediate hide + structural fence: a capture
+        // derived before the overview must not re-arm shapes
+        // when its reply lands during/after it. The pager is a
+        // panel surface and keeps its projection. "hidden"
+        // re-captures below.
+        state.structuralCounter += 1;
+        state.presentation?.invalidate();
+    }, bag);
+    connectSafe(Main.overview as SignalTarget, "hidden", (): void => {
+        if (!state.disposed) {
+            void runCapture(state);
+        }
+    }, bag);
+    const settings = state.mutterSettings;
+    if (settings !== null) {
+        for (const key of ["changed::workspaces-only-on-primary", "changed::dynamic-workspaces"]) {
+            connectSafe(settings as SignalTarget, key, (): void => {
+                if (state.disposed) {
+                    return;
+                }
+                clearRetained(state);
+                state.settingsGeneration += 1;
+                // New generation is unaccepted until the rebind
+                // lands: keep the binder paused (lease proof is
+                // preserved in brokerCapturePaused).
+                applyCapturePauseLane(state);
+                state.client?.reset("workspace-settings-changed");
+                if (readWorkspaceGates(state) === null) {
+                    state.log.warn("mutter workspace settings unreadable; withholding rebind");
+                    return;
+                }
+                requestBind(state);
+            }, bag);
+        }
+    }
+    const extSettings = state.extensionSettings;
+    if (extSettings !== null) {
+        connectSafe(extSettings as SignalTarget, "changed::focus-follows-cursor", (): void => {
+            if (state.disposed) {
+                return;
+            }
+            const enabled = readExtensionBool(state, "focus-follows-cursor");
+            if (enabled !== state.focusFollowsCursor) {
+                state.focusFollowsCursor = enabled;
+                // Suspension first: enabling FFC under a
+                // fullscreen focus must land suspended, never
+                // briefly arming the motion filter.
+                updateFullscreenSuspension(state);
+                state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursorAccepted === true);
+                noteInvalid(state);
+            }
+        }, bag);
+    }
+}

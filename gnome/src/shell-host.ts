@@ -1,0 +1,377 @@
+// Shell host surfaces for observe/apply/presentation: monitor
+// probing, the observe host, live-window resolution, the apply
+// host, and the native presentation port. Thin closures over live
+// Shell state read at call time; the live index itself is rebuilt
+// per capture in capture-loop.ts (buildLiveIndex), and this module
+// only resolves winners from it.
+
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
+import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
+import type { StageLike } from "gi://Clutter";
+import {
+    appIdFor,
+    nativeStickyOf,
+    stableSequenceId,
+    windowLivenessOk,
+    windowMatchesScope,
+    workspaceLivenessOk,
+    type OutputIdentityRow,
+    type ShellHost,
+} from "./observe";
+import { compatAppendWorkspace, compatRemoveWorkspace, readFrameRect, readMaximized } from "./compat";
+import { primaryOutputId } from "./report";
+import { createNativePresentationPort, type PresentationAdapterPort } from "./presentation";
+import type { ActiveGrabFacts } from "./input";
+import type { ApplyHost } from "./apply";
+import { advanceCounter, displayTimeNow, readMutterBool, readMutterBoolTri, type RuntimeState } from "./runtime-state";
+
+declare const global: {
+    display: DisplayLike;
+    backend: BackendLike;
+    workspace_manager: WorkspaceManagerLike;
+    stage: StageLike | null;
+    window_group: unknown;
+    get_pointer(): [number, number];
+};
+
+export interface MonitorManagerProbe {
+    get_monitor_for_connector(connector: string): number;
+    connect(signal: string, callback: (...args: never[]) => void): number;
+    disconnect(id: number): void;
+}
+
+// The connector join lives on the backend monitor manager
+// (global.backend.get_monitor_manager()), never on the display.
+export function backendMonitorManager(): MonitorManagerProbe | null {
+    try {
+        const backend = global.backend as { get_monitor_manager?: unknown } | null;
+        if (backend === null || typeof backend !== "object" || typeof backend.get_monitor_manager !== "function") {
+            return null;
+        }
+        const manager = (backend.get_monitor_manager as () => unknown)() as MonitorManagerProbe | null;
+        if (manager === null || typeof manager !== "object" || typeof manager.get_monitor_for_connector !== "function") {
+            return null;
+        }
+        return manager;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export function monitorIndexForConnector(connector: string): number {
+    const manager = backendMonitorManager();
+    if (manager === null) {
+        return -1;
+    }
+    try {
+        const idx = manager.get_monitor_for_connector(connector);
+        return Number.isSafeInteger(idx) && idx >= 0 ? idx : -1;
+    } catch (error) {
+        void error;
+        return -1;
+    }
+}
+
+function layoutMonitors(): ReadonlyArray<unknown> {
+    try {
+        const monitors = Main.layoutManager.monitors;
+        return Array.isArray(monitors) ? monitors : [];
+    } catch (error) {
+        void error;
+        return [];
+    }
+}
+
+function enumeratedWorkspaces(): ReadonlyArray<WorkspaceLike> {
+    try {
+        const workspaces = global.display.get_workspace_manager().get_workspaces();
+        return Array.isArray(workspaces) ? workspaces : [];
+    } catch (error) {
+        void error;
+        return [];
+    }
+}
+
+export function shellHost(state: RuntimeState): ShellHost {
+    return {
+        display: global.display,
+        layoutMonitors: layoutMonitors(),
+        getOverviewVisible: (): boolean => {
+            try {
+                return Main.overview.visible === true;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
+        monitorForConnector: (connector: string): number => monitorIndexForConnector(connector),
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => enumeratedWorkspaces(),
+        workspaceIdOf: (ws: WorkspaceLike): string => state.workspaceIds.idFor(ws),
+        // Projection reuses the proved bound gates: runCapture
+        // validates a fresh tri-state read equals the bound pair
+        // before captureObservation may project, so the selector
+        // is never guessed here. Actuation reads in applyHost
+        // keep their own strict fresh reads and fallbacks.
+        workspacesOnlyOnPrimary: state.workspaceGates !== null
+            ? state.workspaceGates[0]
+            : readMutterBool(state, "workspaces-only-on-primary"),
+        log: state.log,
+    };
+}
+
+export function resolveWindowLive(state: RuntimeState, winId: string): WindowLike | null {
+    const win = state.liveIndex.get(winId);
+    if (win === undefined || !windowLivenessOk(win)) {
+        return null;
+    }
+    return win;
+}
+
+export function applyHost(state: RuntimeState): ApplyHost {
+    const host = shellHost(state);
+    return {
+        displayLastUserTime: (): number => {
+            try {
+                return global.display.get_current_time();
+            } catch (error) {
+                void error;
+                return 0;
+            }
+        },
+        isStillListed: (win: WindowLike): boolean => state.liveSet.has(win),
+        overviewVisible: (): boolean => host.getOverviewVisible(),
+        readLiveFrame: readFrameRect,
+        readLiveMembership: (win: WindowLike): { out: string; ws: string } | null => {
+            try {
+                const ws = win.get_workspace();
+                if (ws === null || ws === undefined) {
+                    return null;
+                }
+                if (!workspaceLivenessOk(ws, enumeratedWorkspaces())) {
+                    return null;
+                }
+                const monitor = win.get_monitor();
+                if (!Number.isSafeInteger(monitor) || monitor < 0) {
+                    return null;
+                }
+                const row = state.outputs.find((output) => output.monitorIndex === monitor);
+                if (row === undefined) {
+                    return null;
+                }
+                return { out: row.out, ws: state.workspaceIds.idFor(ws) };
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        readLiveFullscreen: (win: WindowLike): boolean | null => {
+            try {
+                const value = win.is_fullscreen();
+                return value === true ? true : value === false ? false : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        readLiveMaximized: (win: WindowLike): boolean | null => readMaximized(win),
+        readLiveSticky: (win: WindowLike): boolean | null => {
+            try {
+                const primaryOnly = readMutterBoolTri(state, "workspaces-only-on-primary");
+                if (primaryOnly === null) {
+                    return null;
+                }
+                if (!primaryOnly) {
+                    return nativeStickyOf(win, false, false);
+                }
+                const monitor = win.get_monitor();
+                const primary = global.display.get_primary_monitor();
+                if (!Number.isSafeInteger(monitor) || monitor < 0 || !Number.isSafeInteger(primary) || primary < 0) {
+                    return null;
+                }
+                return nativeStickyOf(win, true, monitor === primary);
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null => {
+            try {
+                for (const ws of enumeratedWorkspaces()) {
+                    if (state.workspaceIds.idFor(ws) === nativeId) {
+                        return ws;
+                    }
+                }
+                return null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        readLiveView: (): { out: string; ws: string } | null => {
+            try {
+                const manager = global.display.get_workspace_manager();
+                const active = manager.get_active_workspace();
+                if (active === null || active === undefined) {
+                    return null;
+                }
+                if (!workspaceLivenessOk(active, enumeratedWorkspaces())) {
+                    return null;
+                }
+                const idx = global.display.get_primary_monitor();
+                const out = primaryOutputId(state.outputs, idx);
+                if (out === undefined) {
+                    return null;
+                }
+                return { out, ws: state.workspaceIds.idFor(active) };
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        primaryOutputId: (): string | null => {
+            try {
+                return primaryOutputId(state.outputs, global.display.get_primary_monitor()) ?? null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        workspacesOnlyOnPrimary: (): boolean => readMutterBool(state, "workspaces-only-on-primary"),
+        monitorIndexOfOut: (out: string): number | null => state.outputs.find((o) => o.out === out)?.monitorIndex ?? null,
+        nativeDynamicRoster: (): boolean => readMutterBool(state, "dynamic-workspaces"),
+        inventoryComplete: (): boolean => state.lastObserved?.complete === true,
+        creationSpent: (op: string): boolean => state.creationSpent.has(op),
+        rosterNativeIds: (): string[] | null => {
+            // M3: read the manager roster directly - the enumerated
+            // helper masks failures as [], which would fabricate an
+            // empty `before` roster instead of vetoing the creation.
+            try {
+                const workspaces = global.display.get_workspace_manager().get_workspaces();
+                if (!Array.isArray(workspaces)) {
+                    return null;
+                }
+                return workspaces.map((ws) => state.workspaceIds.idFor(ws));
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        createNativeWorkspace: (): WorkspaceLike | null => {
+            const manager = global.display.get_workspace_manager();
+            if (manager === null || manager === undefined) {
+                return null;
+            }
+            return compatAppendWorkspace(manager, displayTimeNow());
+        },
+        removeNativeWorkspace: (ws: WorkspaceLike): boolean => {
+            const manager = global.display.get_workspace_manager();
+            if (manager === null || manager === undefined) {
+                return false;
+            }
+            return compatRemoveWorkspace(manager, ws, displayTimeNow());
+        },
+        workspaceWindowCount: (ws: WorkspaceLike): number | null => {
+            try {
+                const listed = ws.list_windows();
+                return Array.isArray(listed) ? listed.length : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        resolveWindow: (winId: string): WindowLike | null => resolveWindowLive(state, winId),
+        focusedWinId: (): string | null => {
+            try {
+                const focus = global.display.get_focus_window();
+                if (focus === null || focus === undefined || !windowLivenessOk(focus)) {
+                    return null;
+                }
+                return stableSequenceId(focus);
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        // Hover actuation license: desired on and accepted by
+        // core. Anything else (off, unproved, refused) fences
+        // retained hover requests in apply while ordinary focus
+        // and tiling actuation proceed.
+        focusFollowsCursorProved: (): boolean =>
+            state.focusFollowsCursor === true && state.focusFollowsCursorAccepted === true,
+        inScope: (winId: string): boolean => {
+            if (state.scope.length === 0) {
+                return true;
+            }
+            const win = resolveWindowLive(state, winId);
+            if (win === null) {
+                return false;
+            }
+            try {
+                const appId = appIdFor(win);
+                return appId !== null && state.scope.includes(appId);
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
+        nowMs: (): string => state.client?.brokerClock ?? "0",
+        nextFrameAttemptId: (): string => advanceCounter(state, "frame"),
+        log: state.log,
+    };
+}
+
+// Presentation adapter host ports: thin closures over live Shell
+// state read at call time (live index, held outputs, display
+// facts); the native probes and fences live in presentation.ts.
+export function createPresentationPort(state: RuntimeState): PresentationAdapterPort {
+    return createNativePresentationPort({
+        windowGroup: (): unknown => global.window_group,
+        stage: (): unknown => global.stage,
+        resolveWindow: (winId: string): unknown => resolveWindowLive(state, winId),
+        isUnmanaged: (win: unknown): boolean => state.unmanagedWindows.has(win as WindowLike),
+        inScope: (win: unknown): boolean =>
+            state.scope.length === 0 || windowMatchesScope(win as WindowLike, state.scope),
+        liveHome: (winId: string): { out: string; ws: string } | null => {
+            const win = resolveWindowLive(state, winId);
+            return win === null ? null : applyHost(state).readLiveMembership(win);
+        },
+        outputs: (): readonly OutputIdentityRow[] => state.outputs,
+        // M3-only tri-state proof read, deliberately not the M2
+        // `shellHost` boolean (which collapses unknown/throwing
+        // reads to false): only `visible === false` proves the
+        // Overview hidden, and this direct read also keeps the
+        // frame-callback paint gate off `shellHost` reconstruction
+        // (and its layout-monitor read) on every frame.
+        overviewVisible: (): boolean | null => {
+            try {
+                const visible: unknown = Main.overview.visible;
+                return visible === true ? true : visible === false ? false : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        monitorFullscreen: (monitorIndex: number): boolean | null => {
+            try {
+                const value: unknown = global.display.get_monitor_in_fullscreen(monitorIndex);
+                return typeof value === "boolean" ? value : null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
+        activeGrab: (): ActiveGrabFacts | null => state.inputTracker?.activeGrabFacts() ?? null,
+        focusedWindowObject: (): unknown => {
+            try {
+                return global.display.get_focus_window();
+            } catch (error) {
+                void error;
+                return undefined;
+            }
+        },
+        invalidWatermark: (): string => String(state.invalidCounter),
+        structuralWatermark: (): string => String(state.structuralCounter),
+        log: state.log,
+    });
+}

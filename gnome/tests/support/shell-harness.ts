@@ -1,0 +1,519 @@
+// Shared GJS-shim boot/planner harness for the extension test files
+// split out of shell-bridge.test.ts: fake globals and settings,
+// planner bind/capture acceptance, broker drain helpers, and the
+// M3 presentation-adapter fixtures.
+
+import assert from "node:assert/strict";
+
+import type { WorkspaceLike } from "gi://Meta";
+import OmnitilerExtension from "../../src/extension";
+import { createOmnitilerLogger } from "../../src/log";
+import { captureObservation, type ObserveSnapshot, type OutputIdentityRow } from "../../src/observe";
+import { GnomePresentationAdapter, type OverlayRendererLike, type PresentationAdapterPort } from "../../src/presentation";
+import { GNOME_SHORTCUT_CATALOG } from "../../src/shortcuts";
+import type { ActiveGrabFacts } from "../../src/input";
+import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
+import type { GnomeTopBarPager } from "../../src/pager";
+import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
+import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
+import { gjsFake } from "../gjs/state";
+import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause } from "../gjs/Gio";
+import { __flushGlue } from "../gjs/GLib";
+import { Widget as FakeStWidget } from "../gjs/St";
+import { __pressWmAction, __resetMain, layoutManager } from "../gjs/main";
+
+export function installFakeGlobal(display: FakeDisplay, manager: FakeManager): Record<string, unknown> {
+    const scope = globalThis as unknown as Record<string, unknown>;
+    const monitorManager = {
+        get_monitor_for_connector: (_c: string): number => 0,
+        get_monitors: (): unknown[] => [],
+        get_logical_monitors: (): unknown[] => [],
+        connect: (): number => 1,
+        disconnect: (): void => undefined,
+    };
+    const backend = {
+        get_monitor_manager: (): typeof monitorManager => monitorManager,
+        get_stage: (): unknown => null,
+    };
+    scope.display = display;
+    scope.backend = backend;
+    scope.workspace_manager = manager;
+    return scope;
+}
+
+export function cleanGlobal(scope: Record<string, unknown>): void {
+    delete scope.display;
+    delete scope.backend;
+    delete scope.workspace_manager;
+}
+
+export function fakeSettings(): import("gi://Gio").SettingsLike {
+    return {
+        get_boolean: (k: string): boolean => k === "debug-logging",
+        get_string: (): string => "",
+        get_strv: (): string[] => [],
+        connect: (): number => 1,
+        disconnect: (): void => undefined,
+    };
+}
+
+// Extension settings carrying the binder catalog defaults (an
+// empty strv means unbound-empty in the binder, never a default
+// chord), with per-test overrides.
+export function shortcutSettings(
+    overrides: Record<string, string[]> = {},
+    booleans: Record<string, boolean> = {},
+): import("gi://Gio").SettingsLike {
+    const values = new Map<string, string[]>();
+    for (const entry of GNOME_SHORTCUT_CATALOG) {
+        values.set(entry.token, [...entry.defaultAccelerators]);
+    }
+    for (const [key, chords] of Object.entries(overrides)) {
+        values.set(key, chords);
+    }
+    return {
+        get_boolean: (k: string): boolean => booleans[k] ?? (k === "debug-logging"),
+        get_string: (): string => "",
+        get_strv: (k: string): string[] => values.get(k) ?? [],
+        connect: (): number => 1,
+        disconnect: (): void => undefined,
+    };
+}
+
+export async function bootParked(ext: OmnitilerExtension): Promise<void> {
+    __appearPlanner(":1.42");
+    ext.enable();
+    await acceptPlannerBind();
+    await acceptCapture();
+    pendingPlannerBody("WaitWorldWake");
+}
+
+export function creationReply(): Partial<WorldReply> {
+    const base = replyShell([]);
+    return {
+        workspaces: [
+            ...base.workspaces,
+            { id: "ws-c", out: "o-HDMI-1", bind: "", scope: { kind: "output", out: "o-HDMI-1" }, order: 2, mode: "tiled", exist: true, hold: "", trailing: false },
+        ],
+        outputs: base.outputs,
+        nativeCreations: [{ op: "op-c1", ws: "ws-c", out: "o-HDMI-1" }],
+    };
+}
+
+export async function bootToCreation(ext: OmnitilerExtension): Promise<void> {
+    gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+    layoutManager.monitors = [{}];
+    __appearPlanner(":1.42");
+    ext.enable();
+    const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+    assert.ok(config?.callback);
+    config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+    await flushMicrotasks();
+    await acceptPlannerBind();
+}
+
+export async function flushMicrotasks(): Promise<void> {
+    for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+    }
+    const tick = Promise.withResolvers<void>();
+    setImmediate(tick.resolve);
+    await tick.promise;
+    for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+    }
+}
+
+export async function drainPlannerCalls(): Promise<void> {
+    for (let i = 0; i < 16; i += 1) {
+        await flushMicrotasks();
+        if (!__completeNextPlannerCall("not-a-reply")) {
+            return;
+        }
+    }
+    await flushMicrotasks();
+}
+
+export function pendingPlannerBody(method: string): Record<string, unknown> {
+    const call = gjsFake.plannerCalls.find((entry) => entry.method === method && !entry.completed);
+    assert.ok(call, `pending ${method}`);
+    return JSON.parse(call.body) as Record<string, unknown>;
+}
+
+export async function acceptPlannerBind(expected?: boolean): Promise<void> {
+    await flushMicrotasks();
+    const hs = pendingPlannerBody("DiscoverWorld");
+    assert.equal(hs.type, "handshake");
+    assert.equal(__completeNextPlannerCall(JSON.stringify({
+        type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
+    }), "DiscoverWorld"), true);
+    await acceptBaselineSettings();
+    await acceptPlannerSettings(expected);
+}
+
+// Baseline readiness rides an empty settings publication (core
+// backfills catalog defaults); the optional
+// focus-follows-cursor key is published separately after it.
+export async function acceptBaselineSettings(status = "accepted"): Promise<void> {
+    await flushMicrotasks();
+    const settings = pendingPlannerBody("DiscoverWorld");
+    assert.equal(settings.type, "settings");
+    assert.deepEqual(settings.values, {});
+    assert.equal(__completeNextPlannerCall(JSON.stringify({
+        type: "settings-reply", v: 4, adapter: settings.adapter, gen: settings.gen, req: settings.req,
+        rev: settings.rev, status, diagnostics: [],
+    }), "DiscoverWorld"), true);
+    await flushMicrotasks();
+}
+
+export async function acceptPlannerSettings(expected?: boolean): Promise<void> {
+    await flushMicrotasks();
+    const settings = pendingPlannerBody("DiscoverWorld");
+    assert.equal(settings.type, "settings");
+    if (expected !== undefined) {
+        assert.deepEqual(settings.values, { focusFollowsCursor: expected });
+    }
+    assert.equal(__completeNextPlannerCall(JSON.stringify({
+        type: "settings-reply", v: 4, adapter: settings.adapter, gen: settings.gen, req: settings.req,
+        rev: settings.rev, status: "accepted", diagnostics: [],
+    }), "DiscoverWorld"), true);
+    await flushMicrotasks();
+}
+
+export async function acceptCapture(extra: Partial<WorldReply> = {}): Promise<void> {
+    const capture = pendingPlannerBody("DescribeWorld");
+    const reply = replyShell([], { workspaces: [], outputs: [], ...extra });
+    const { suspendedOutput, ...presentation } = reply.presentation;
+    const wire = JSON.stringify({
+        ...reply,
+        presentation: suspendedOutput === null ? presentation : reply.presentation,
+        workspaces: reply.workspaces.map(({ trailing, ...row }) => trailing ? { ...row, trailing } : row),
+        transfers: reply.transfers.map((row) => ({ ...row, detachedDestination: null })),
+        v: 4, adapter: capture.adapter, gen: capture.gen, req: capture.source,
+        source: capture.source, nativeInvalid: capture.nativeInvalid,
+    });
+    assert.ok(parseWorldReply(wire), `invalid fake planner reply: ${wire}`);
+    assert.equal(__completeNextPlannerCall(wire, "DescribeWorld"), true);
+    await flushMicrotasks();
+}
+
+// --- broker_world_eval integration (Blocking #4) ---
+// Planner calls recorded by the Gio fake are forwarded to the
+// real broker; replies (parsed) are collected for assertions.
+// WaitWorldWake stays parked: the eval seam has no wait route.
+export interface BrokerReplyRecord {
+    readonly method: string;
+    readonly reply: Record<string, unknown>;
+}
+
+export async function drainPlannerToBroker(
+    transport: BrokerEvalTransport,
+    replies: BrokerReplyRecord[],
+): Promise<void> {
+    for (let round = 0; round < 64; round += 1) {
+        await flushMicrotasks();
+        const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method !== "WaitWorldWake");
+        if (call === undefined) {
+            return;
+        }
+        const replyText = await transport.call(call.method, call.body);
+        let parsed: Record<string, unknown> = {};
+        try {
+            parsed = JSON.parse(replyText) as Record<string, unknown>;
+        } catch (error) {
+            void error;
+            parsed = {};
+        }
+        replies.push({ method: call.method, reply: parsed });
+        assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+    }
+    assert.fail("planner drain did not park on a wait");
+}
+
+export function completeDisplayConfig(): void {
+    const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState" && call.callback);
+    assert.ok(config?.callback);
+    config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+}
+
+export interface BrokerWorkspaceRow {
+    readonly id: string;
+    readonly out: string;
+    readonly bind: string;
+    readonly mode: string;
+}
+
+export function lastCaptureReply(replies: readonly BrokerReplyRecord[]): Record<string, unknown> {
+    for (let index = replies.length - 1; index >= 0; index -= 1) {
+        if (replies[index]?.method === "DescribeWorld") {
+            return replies[index]?.reply ?? {};
+        }
+    }
+    assert.fail("no capture reply recorded");
+}
+
+export function workspaceRows(reply: Record<string, unknown>): BrokerWorkspaceRow[] {
+    const rows = reply["workspaces"];
+    assert.ok(Array.isArray(rows), `capture reply carries no workspaces: ${JSON.stringify(reply).slice(0, 400)}`);
+    return rows as BrokerWorkspaceRow[];
+}
+
+export function bindShortcutLane(): void {
+    __fireCapturePause(false);
+    __flushGlue();
+}
+
+// Presses toggle-workspace-tiling and returns the inline command
+// riding the resulting capture, or undefined when the press
+// failed closed before queueing anything.
+export async function pressToggleWorkspaceTiling(): Promise<Record<string, unknown> | undefined> {
+    assert.equal(__pressWmAction("toggle-workspace-tiling"), true);
+    __flushGlue();
+    await flushMicrotasks();
+    const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === "DescribeWorld");
+    if (call === undefined) {
+        return undefined;
+    }
+    const body = JSON.parse(call.body) as Record<string, unknown>;
+    const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+    return inline?.[0];
+}
+
+export function grabEvent(typeValue: number, button: number, keySymbol: number): Record<string, unknown> {
+    return {
+        type: (): number => typeValue,
+        get_button: (): number => button,
+        get_key_symbol: (): number => keySymbol,
+        get_flags: (): number => 0,
+    };
+}
+
+export function outputRow(out: string, monitorIndex: number | null, scale: number | null = 1): OutputIdentityRow {
+    return {
+        out,
+        connector: "HDMI-1",
+        manufacturer: "ACME",
+        model: "Mon",
+        serial: "S1",
+        full: { x: 0, y: 0, w: 1920, h: 1080 },
+        work: { x: 0, y: 0, w: 1920, h: 1040 },
+        scale,
+        monitorIndex,
+    };
+}
+
+export function snapshotWith(outputs: OutputIdentityRow[], primaryOnly: boolean, order: string[] = ["w0"]): ObserveSnapshot {
+    return {
+        windows: [],
+        native: [{ out: "o0", order, current: order[0] ?? "", occupancy: [] }],
+        focusedGlobal: "",
+        foregroundKnown: false,
+        complete: true,
+        workspaceCount: order.length,
+        primaryOnly,
+        displayConfig: { kind: "unavailable" },
+        outputs,
+    };
+}
+
+export const emptyRetained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
+
+// --- M3 presentation adapter (unit) ---
+
+export class FakeOverlayRenderer implements OverlayRendererLike {
+    readonly accepts: GnomeOverlayAcceptInput[] = [];
+    result: GnomeOverlayAcceptResult = {
+        borderShown: false,
+        underlayShown: false,
+        previewShown: false,
+        underlay: { status: "hidden", reason: "idle", baseRev: null },
+        underlayStackingFailed: false,
+    };
+    invalidateCount = 0;
+    destroyed = false;
+
+    accept(input: GnomeOverlayAcceptInput): GnomeOverlayAcceptResult {
+        this.accepts.push(input);
+        return this.result;
+    }
+
+    readonly hideRetiredCalls: Array<{ input: GnomeOverlayAcceptInput; kinds: readonly GnomeOverlayKind[] }> = [];
+
+    hideRetired(input: GnomeOverlayAcceptInput, kinds: readonly GnomeOverlayKind[]): GnomeOverlayAcceptResult {
+        this.hideRetiredCalls.push({ input, kinds: [...kinds] });
+        return this.result;
+    }
+
+    restackCount = 0;
+
+    restack(): GnomeOverlayAcceptResult {
+        this.restackCount += 1;
+        return this.result;
+    }
+
+    invalidate(): void {
+        this.invalidateCount += 1;
+    }
+
+    destroy(): void {
+        this.destroyed = true;
+    }
+}
+
+export interface AdapterHarnessState {
+    watermark: string;
+    structural: string;
+    grab: ActiveGrabFacts | null;
+    focused: string | null;
+    home: { out: string; ws: string } | null;
+    paintable: ((out: string) => boolean) | null;
+    joins: Map<string, LiveWindowJoin>;
+    currentThrows: boolean;
+    tokens: Map<unknown, string>;
+    group: unknown;
+    warns: string[];
+}
+
+export function makeAdapterHarness(): {
+    adapter: GnomePresentationAdapter;
+    renderer: FakeOverlayRenderer;
+    state: AdapterHarnessState;
+    pagerState: { updates: unknown[]; clears: number; disposed: boolean };
+} {
+    const renderer = new FakeOverlayRenderer();
+    const pagerState = { updates: [] as unknown[], clears: 0, disposed: false };
+    const pager = {
+        ready: true,
+        updatePresentation: (p: unknown): void => { pagerState.updates.push(p); },
+        clear: (): void => { pagerState.clears += 1; },
+        dispose: (): void => { pagerState.disposed = true; },
+    } as unknown as GnomeTopBarPager;
+    const state: AdapterHarnessState = {
+        watermark: "1",
+        structural: "0",
+        grab: null,
+        focused: "71",
+        home: { out: "o-HDMI-1", ws: "w0" },
+        paintable: null,
+        joins: new Map(),
+        currentThrows: false,
+        tokens: new Map(),
+        group: null,
+        warns: [],
+    };
+    const logger = {
+        debug: (): void => undefined,
+        info: (): void => undefined,
+        warn: (m: string): void => { state.warns.push(m); },
+        error: (): void => undefined,
+    } as unknown as ReturnType<typeof createOmnitilerLogger>;
+    const port: PresentationAdapterPort = {
+        windowGroup: (): unknown => state.group,
+        current: (win: string): LiveWindowJoin | null => {
+            if (state.currentThrows) {
+                throw new Error("join unreadable");
+            }
+            return state.joins.get(win) ?? null;
+        },
+        liveHome: (): { out: string; ws: string } | null => state.home,
+        outputPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
+        activeGrab: (): ActiveGrabFacts | null => state.grab,
+        focusedWindow: (): string | null => state.focused,
+        invalidWatermark: (): string => state.watermark,
+        structuralWatermark: (): string => state.structural,
+        tokenOfActor: (actor: unknown): string | null => state.tokens.get(actor) ?? null,
+        stage: (): unknown => null,
+        log: logger,
+    };
+    const adapter = new GnomePresentationAdapter(port, pager, {
+        createRenderer: (): OverlayRendererLike => renderer,
+    });
+    return { adapter, renderer, state, pagerState };
+}
+
+export function adapterSnapshot(windows: FakeWindow[], focus: FakeWindow | null, manager: FakeManager): ObserveSnapshot {
+    const display = new FakeDisplay(manager, windows, focus);
+    const snap = captureObservation(shellHost(display), [], readyConfig());
+    assert.ok(snap !== null);
+    return snap;
+}
+
+export function grabFacts(kind: "move" | "resize", token: string | null, stale = false, id = "g1"): ActiveGrabFacts {
+    return { id, token, kind, keyboard: false, stale };
+}
+
+export function visibleBorderPresentation(witness: { win: string; obs: string; frame: readonly [number, number, number, number]; foreground: string }): WorldReply["presentation"] {
+    const base = replyShell([]).presentation;
+    return {
+        ...base,
+        foreground: "71",
+        border: {
+            visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6,
+            witness: {
+                win: witness.win, obs: witness.obs, foreground: witness.foreground,
+                frame: [witness.frame[0], witness.frame[1], witness.frame[2], witness.frame[3]],
+            },
+        },
+        pager: [{
+            out: "o-HDMI-1",
+            workspaces: [{
+                id: "ws-a", ordinal: 0, label: "1", current: true, occupied: true,
+                containsFocused: true, trailing: false,
+                windows: [{ win: "71", frame: [10, 20, 200, 150] }],
+            }],
+        }],
+    };
+}
+
+// --- M3 lifecycle through enable() ---
+
+export function m3Setup(winSeq = 71): {
+    manager: FakeManager;
+    win: FakeWindow;
+    display: FakeDisplay;
+    scope: Record<string, unknown>;
+    group: FakeWindowGroup;
+    ext: OmnitilerExtension;
+    widgetsBefore: number;
+} {
+    gjsFake.reset();
+    __resetMain();
+    layoutManager.monitors = [{}];
+    gjsFake.settings = shortcutSettings();
+    const manager = new FakeManager(1);
+    const win = new FakeWindow(winSeq, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+    const display = new FakeDisplay(manager, [win], win);
+    const scope = installFakeGlobal(display, manager);
+    const group = new FakeWindowGroup();
+    const actor = win.get_compositor_private() as unknown as FakeWindowActor;
+    group.insert_child_above(actor, null);
+    scope.window_group = group;
+    const widgetsBefore = FakeStWidget.instances.length;
+    return { manager, win, display, scope, group, ext: new OmnitilerExtension(), widgetsBefore };
+}
+
+export function m3BorderWidget(widgetsBefore: number): FakeStWidget | undefined {
+    return FakeStWidget.instances.slice(widgetsBefore).find(
+        (w) => typeof w.style === "string" && w.style.includes("-st-accent-color"),
+    );
+}
+
+export function m3PreviewWidget(widgetsBefore: number): FakeStWidget | undefined {
+    return FakeStWidget.instances.slice(widgetsBefore).find(
+        (w) => typeof w.style === "string" && w.style.includes("0.30"),
+    );
+}
+
+export function m3ReportWitness(body: Record<string, unknown>): { win: string; obs: string; frame: [number, number, number, number]; foreground: string } {
+    const report = body.report as { presentation?: { witness?: unknown } };
+    const witness = report.presentation?.witness as { win: string; obs: string; frame: [number, number, number, number]; foreground: string } | null | undefined;
+    assert.ok(witness !== null && witness !== undefined, `report witness present: ${JSON.stringify(report.presentation)}`);
+    return witness;
+}
+
+export async function m3WakeAndCapture(ext: OmnitilerExtension): Promise<Record<string, unknown>> {
+    void ext;
+    await flushMicrotasks();
+    await flushMicrotasks();
+    return pendingPlannerBody("DescribeWorld");
+}

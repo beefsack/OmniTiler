@@ -1,0 +1,145 @@
+// Broker-gated shortcut binding construction: keybinding-handler
+// constants and the GnomeShortcutBinder wired to inline command
+// submission and press-time target resolution in capture-loop.ts.
+// The binder lane itself (pause/apply) is capture-loop state; this
+// module only constructs the binder once per enable.
+
+import GLib from "gi://GLib";
+import Meta from "gi://Meta";
+import Shell from "gi://Shell";
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
+import type { BackendLike, DisplayLike, WorkspaceManagerLike } from "gi://Meta";
+import type { StageLike } from "gi://Clutter";
+import type { WorldCommand } from "../../ts/world-client/src/index";
+import { GnomeShortcutBinder, type GnomeShortcutBinderOptions, type GnomeShortcutConstants } from "./shortcuts";
+import { resolveToggleWorkspaceTilingTarget, submitInlineCommand } from "./capture-loop";
+import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, type RuntimeState } from "./runtime-state";
+
+declare const global: {
+    display: DisplayLike;
+    backend: BackendLike;
+    workspace_manager: WorkspaceManagerLike;
+    stage: StageLike | null;
+    window_group: unknown;
+    get_pointer(): [number, number];
+};
+
+function shortcutConstants(): GnomeShortcutConstants {
+    const flags = Meta.KeyBindingFlags as { NONE?: unknown; IGNORE_AUTOREPEAT?: unknown } | undefined;
+    const actions = Meta.KeyBindingAction as { NONE?: unknown } | undefined;
+    const modes = Shell.ActionMode as { NORMAL?: unknown } | undefined;
+    return {
+        keyBindingFlagsNone: constNumber(flags?.NONE, 0),
+        keyBindingIgnoreAutorepeat: constNumber(flags?.IGNORE_AUTOREPEAT, 16),
+        actionModeNormal: constNumber(modes?.NORMAL, 1),
+        keyBindingActionNone: constNumber(actions?.NONE, 0),
+    };
+}
+
+export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder | null {
+    const wm = Main.wm as Partial<GnomeShortcutBinderOptions["wm"]> | undefined;
+    if (wm === undefined || typeof wm.addKeybinding !== "function" || typeof wm.removeKeybinding !== "function") {
+        state.log.warn("Main.wm keybinding surface unavailable; shortcuts unbound");
+        return null;
+    }
+    const realWm = wm as GnomeShortcutBinderOptions["wm"];
+    const settings = state.extensionSettings;
+    if (settings === null) {
+        state.log.warn("extension settings unavailable; shortcuts unbound");
+        return null;
+    }
+    const binder = new GnomeShortcutBinder({
+        wm: realWm,
+        settings,
+        display: {
+            grabAccelerator: (accelerator: string, flags: number): number => {
+                const display = global.display as { grab_accelerator?: unknown; ungrab_accelerator?: unknown };
+                if (typeof display.grab_accelerator !== "function") {
+                    throw new Error("grab_accelerator unavailable");
+                }
+                // Never acquire a grab whose release surface is
+                // absent: the failure is known before the grab,
+                // unlike afterwards, when it could be permanent.
+                if (typeof display.ungrab_accelerator !== "function") {
+                    throw new Error("ungrab_accelerator unavailable; refusing grab");
+                }
+                const grab = display.grab_accelerator as (a: string, f: number) => unknown;
+                const id = grab.call(global.display, accelerator, flags);
+                return typeof id === "number" && Number.isSafeInteger(id) && id >= 0 ? id : 0;
+            },
+            ungrabAccelerator: (actionId: number): boolean => {
+                // False is a proved answer (no external grab for a
+                // valid id); a missing surface, a throw, or a
+                // non-boolean result is unknown and propagates for
+                // the binder to retain and retry - never coerced.
+                const display = global.display as { ungrab_accelerator?: unknown };
+                if (typeof display.ungrab_accelerator !== "function") {
+                    throw new Error("ungrab_accelerator unavailable");
+                }
+                const ungrab = display.ungrab_accelerator as (a: number) => unknown;
+                const result = ungrab.call(global.display, actionId);
+                if (result !== true && result !== false) {
+                    throw new Error("ungrab_accelerator result unreadable");
+                }
+                return result;
+            },
+        },
+        constants: shortcutConstants(),
+        submitCommand: (command: WorldCommand, token: string): boolean =>
+            submitInlineCommand(state, command, token),
+        onFailed: (token: string): void => {
+            state.log.warn(`shortcut press failed token=${token}`);
+        },
+        onRefused: (status): void => {
+            state.log.warn(`shortcut refused token=${status.token} status=${status.status}`);
+        },
+        onUngrabFailed: (actionId): void => {
+            state.log.warn(`shortcut ungrab failed actionId=${actionId}`);
+        },
+        env: {
+            toggleWorkspaceTilingTarget: () => resolveToggleWorkspaceTilingTarget(state),
+            readResizeSignature: (): string | null => {
+                const snapshot = state.lastObserved;
+                if (snapshot === null) {
+                    return null;
+                }
+                const rows = snapshot.windows
+                    .map((w) => `${w.win}@${w.out}/${w.nativeWs ?? "-"}`)
+                    .join(",");
+                return `${snapshot.focusedGlobal}|${rows}`;
+            },
+        },
+        scheduleAfterNativeUpdate: (callback: () => void): (() => void) => {
+            let id: number | null = null;
+            try {
+                const scheduled = GLib.idle_add(MUTTER_PREFS_IDLE_PRIORITY, (): boolean => {
+                    id = null;
+                    callback();
+                    return false;
+                });
+                if (typeof scheduled === "number" && Number.isSafeInteger(scheduled)) {
+                    id = scheduled;
+                }
+            } catch (error) {
+                void error;
+            }
+            if (id === null) {
+                callback();
+                return (): void => undefined;
+            }
+            const scheduledId = id;
+            return (): void => {
+                try {
+                    GLib.source_remove(scheduledId);
+                } catch (error) {
+                    void error;
+                }
+            };
+        },
+    });
+    // The binder starts unpaused internally; sync it to the
+    // fail-closed lease lane until the broker bootstrap or a lease
+    // transition proves the actual pause state.
+    binder.setCapturePaused(true);
+    return binder;
+}
