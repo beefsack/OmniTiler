@@ -244,6 +244,18 @@ impl TrustedReceipt {
         Arc::new(move || self.still_current())
     }
 
+    /// Serving-cache identity plus receive position for lifecycle
+    /// shortcut fencing: the same ordered position
+    /// [`Self::ordering_token`] exposes to discovery supersession,
+    /// handed to the shortcut fence so admitted operations compare
+    /// by serving receipt order. `None` on the unarmed path.
+    pub(super) fn serving_position(&self) -> Option<(Arc<ServingAuth>, zbus::message::Sequence)> {
+        match (&self.auth, self.target) {
+            (Some(auth), Some(target)) => Some((Arc::clone(auth), target)),
+            _ => None,
+        }
+    }
+
     /// Receipt-position token for discovery supersession: the armed
     /// cache identity plus this request's receive position. `None` on
     /// the unarmed path, which carries no ordered position and never

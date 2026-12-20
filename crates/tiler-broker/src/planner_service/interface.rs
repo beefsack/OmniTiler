@@ -278,6 +278,21 @@ impl PlannerEndpoint {
         };
         let call = check_world_call(&self.log, route, result)?;
         log_world_call(&self.log, &call.summary);
+        // Fresh-handshake shortcut reapply (GNOME only): an accepted
+        // fresh handshake (never a resume grant or lock arm) reapplies
+        // previously approved foreign shortcut pairs through the
+        // receipt-fenced lifecycle shortcut dispatch, finishing before
+        // the capture-pause bootstrap below so the binder cannot
+        // register before reapply has run. A refused or failed
+        // reapply logs fixed tokens inside the dispatch and never
+        // changes this reply.
+        if self.world.host() == Host::Gnome
+            && call.summary.reason.is_none()
+            && call.summary.outcome == BrokerOutcome::Handshake
+            && !call.summary.resume_grant
+        {
+            super::shortcut_preimage::reapply_shortcuts_after_handshake(self, receipt).await;
+        }
         // Joining-compositor bootstrap (GN2): an accepted handshake or
         // resume grant unicasts the current pause state to this exact
         // sender, under the lease emission lock, before the reply is

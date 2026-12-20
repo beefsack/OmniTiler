@@ -24,13 +24,14 @@
 //! host-only `debug-logging` toggle; `focus-follows-cursor` is an ordinary
 //! catalog field and belongs to the bulk lane
 //! ([`SettingsHostBackend::save_ordinary`]). Host-OS mutations such as
-//! Mutter's `org.gnome.mutter workspaces-only-on-primary` belong to the
-//! deferred `ShortcutHostBackend` / host-field preview lane and are
-//! never written from here.
+//! Mutter's `org.gnome.mutter workspaces-only-on-primary` are never
+//! written here. Foreign shortcut edits have a separate explicit Apply
+//! and Restore lane.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
@@ -45,22 +46,31 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tiler_core::settings_catalog::{self as catalog, FieldDef, FieldType, SettingValue};
-use tiler_core::shortcuts::{ConflictReport, ResolvedKeymap, ShortcutHostCapabilities};
 
 use crate::daemon_control::{DBusDaemonControlClient, DaemonControlClient, DaemonControlError};
 use crate::host_backend::{
-    ActionStyle, ApplyOutcome, ApplyPlan, ExternalChange, ExternalChangeWatch, HealthCheckItem,
-    HealthRemediation, HealthSeverity, PlatformActionDescriptor, PlatformFieldDescriptor,
-    PlatformFieldKind, PlatformFieldValue, PlatformMutationPlan, PlatformMutationPreview,
-    PlatformSettingsSection, RestorePlan, SettingsBackendError, SettingsHostBackend,
-    ShortcutBackendError, ShortcutHostBackend, SnapshotToken,
+    ActionStyle, ExternalChange, ExternalChangeWatch, HealthCheckItem, HealthRemediation,
+    HealthSeverity, PlatformActionDescriptor, PlatformFieldDescriptor, PlatformFieldKind,
+    PlatformFieldValue, PlatformMutationPlan, PlatformMutationPreview, PlatformSettingsSection,
+    SettingsBackendError, SettingsHostBackend, ShortcutHostBackend, SnapshotToken,
 };
 use crate::schema_v2::{
     OrdinarySettingsDraft, PortableSettingsV2, PortableValue, RevisionToken, SettingsRefusal,
-    ShortcutSettings,
 };
 use crate::shortcuts::HostPlatform;
 use crate::storage::{LoadedSettings, SettingsLoadError, SettingsSource};
+
+mod gnome_shortcuts;
+mod shortcut_backend;
+mod shortcut_ledger;
+
+use shortcut_backend::GnomeShortcutBackend;
+pub use shortcut_backend::{ReapplyOutcome, reapply_shortcuts_at_fenced};
+use shortcut_ledger::GNOME_SHORTCUT_PREIMAGE_FILE;
+pub use shortcut_ledger::{
+    RecoverOutcome, gnome_shortcut_preimage_path, recover_orphaned_shortcuts,
+    restore_shortcuts_at_fenced,
+};
 
 pub const GNOME_SCHEMA_ID: &str = "org.gnome.shell.extensions.omnitiler";
 pub const GNOME_EXTENSION_UUID: &str = "omnitiler@omnitiler.com";
@@ -156,6 +166,21 @@ pub struct CommandOutput {
 /// scripted fake so the `gsettings` read/write sequences stay hermetic.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String>;
+
+    /// Run with per-child environment overrides. The default ignores
+    /// `env` (scripted fakes do not need a backend), so existing
+    /// runners keep working; [`ProcessRunner`] forwards every pair to
+    /// the child. Foreign-schema primitives use this to pin an
+    /// isolated backend without mutating this process's environment.
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, String> {
+        let _ = (program, args, env);
+        self.run(program, args)
+    }
 }
 
 struct ProcessChild {
@@ -184,8 +209,21 @@ pub struct ProcessRunner;
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String> {
-        let mut child = Command::new(program)
-            .args(args)
+        self.run_with_env(program, args, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, String> {
+        let mut command = Command::new(program);
+        command.args(args);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -328,6 +366,24 @@ pub struct GnomeEnv {
     pub config_dir: Option<PathBuf>,
 }
 
+fn config_dir_for(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    xdg_config_home
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|dir| !dir.is_empty())
+                .map(|dir| Path::new(dir).join(".config"))
+        })
+        .map(|dir| dir.join("omnitiler"))
+}
+
+fn config_dir_from_process() -> Option<PathBuf> {
+    config_dir_for(
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
 impl GnomeEnv {
     #[must_use]
     pub fn from_process() -> Self {
@@ -355,14 +411,7 @@ impl GnomeEnv {
                     PathBuf::from("/usr/share"),
                 ]
             });
-        let config_dir = env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(|value| PathBuf::from(value).join("omnitiler"))
-            .or_else(|| {
-                env::var_os("HOME")
-                    .filter(|value| !value.is_empty())
-                    .map(|home| PathBuf::from(home).join(".config").join("omnitiler"))
-            });
+        let config_dir = config_dir_from_process();
         Self {
             schemadir_override: override_dir,
             extension_schemas_dir: None,
@@ -638,6 +687,7 @@ fn plan_debug_toggle(id: &str, value: &PlatformFieldValue) -> Result<bool, Strin
 }
 
 /// The `gsettings` read/write seam over one resolved schema location.
+#[derive(Clone)]
 pub struct GnomeSettingsStore {
     runner: Arc<dyn CommandRunner>,
     program: String,
@@ -678,11 +728,19 @@ impl GnomeSettingsStore {
     }
 
     fn run(&self, tail: Vec<String>) -> Result<CommandOutput, GnomeSettingsError> {
+        self.run_with_env(tail, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        tail: Vec<String>,
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, GnomeSettingsError> {
         let args = self.args(tail);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = self
             .runner
-            .run(&self.program, &refs)
+            .run_with_env(&self.program, &refs, env)
             .map_err(|detail| GnomeSettingsError::CommandFailed { detail })?;
         if !output.success {
             let detail = {
@@ -726,6 +784,64 @@ impl GnomeSettingsStore {
             key.to_owned(),
         ])?;
         Ok(())
+    }
+
+    /// Read one `as` (string vector) key from an arbitrary schema and
+    /// decode it with [`gnome_shortcuts::parse_strv_value`]. The schema
+    /// id is caller-supplied (foreign schemas such as
+    /// `org.gnome.mutter` have no `--schemadir`); the resolved location
+    /// still controls `--schemadir` for our own schema. `env` carries
+    /// per-child backend isolation when a caller needs it.
+    pub fn get_strv(
+        &self,
+        schema_id: &str,
+        key: &str,
+        env: &[(String, String)],
+    ) -> Result<Vec<String>, GnomeSettingsError> {
+        let output = self.run_with_env(
+            vec!["get".to_owned(), schema_id.to_owned(), key.to_owned()],
+            env,
+        )?;
+        gnome_shortcuts::parse_strv_value(output.stdout.trim()).map_err(|error| {
+            GnomeSettingsError::InvalidValue {
+                detail: format!("{schema_id} {key}: {error}"),
+            }
+        })
+    }
+
+    /// Write one `as` key and read it back, refusing when the read-back
+    /// does not equal the requested entries. `gsettings set` can exit
+    /// successfully while the backend write fails, so a success exit
+    /// alone is not proof the value landed (same rule as the owned
+    /// scalar lane). The requested entries are handed back verbatim on
+    /// success through the read-back comparison; unknown entries the
+    /// caller preserved therefore survive exactly as written.
+    pub fn set_strv_verified(
+        &self,
+        schema_id: &str,
+        key: &str,
+        entries: &[String],
+        env: &[(String, String)],
+    ) -> Result<(), GnomeSettingsError> {
+        self.run_with_env(
+            vec![
+                "set".to_owned(),
+                schema_id.to_owned(),
+                key.to_owned(),
+                gnome_shortcuts::format_strv_value(entries),
+            ],
+            env,
+        )?;
+        let current = self.get_strv(schema_id, key, env)?;
+        if current.as_slice() == entries {
+            Ok(())
+        } else {
+            Err(GnomeSettingsError::CommandFailed {
+                detail: format!(
+                    "gsettings reported success but {schema_id} {key} did not take the written value"
+                ),
+            })
+        }
     }
 
     /// One `list-recursively` snapshot of the owned keys. Shortcut `strv`
@@ -787,7 +903,7 @@ pub struct GnomeSettingsBackend {
     env: GnomeEnv,
     location: SchemaLocation,
     monitor: MonitorHandle,
-    shortcuts: RefusingShortcutBackend,
+    shortcuts: GnomeShortcutBackend,
 }
 
 struct MonitorHandle {
@@ -870,70 +986,6 @@ impl DaemonControlClient for OfflineControl {
     }
     fn restore_shortcut_preimage(&self) -> Result<(), DaemonControlError> {
         Err(DaemonControlError::Transport)
-    }
-}
-
-/// Deferred shortcut lane: the GNOME `ShortcutHostBackend` (GN3 schema
-/// resolution, chord-to-GSettings reconciliation, preimage ledger) is Track
-/// 2A work owned by a separate slice. This backend refuses every shortcut
-/// operation explicitly instead of silently pretending to apply bindings.
-struct RefusingShortcutBackend;
-
-impl ShortcutHostBackend for RefusingShortcutBackend {
-    fn capabilities(&self) -> ShortcutHostCapabilities {
-        HostPlatform::Gnome.capabilities()
-    }
-    fn load_current(&self) -> Result<ShortcutSettings, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
-    }
-    fn probe_conflicts(
-        &self,
-        _resolved: &ResolvedKeymap,
-    ) -> Result<ConflictReport, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
-    }
-    fn plan_apply(&self, _state: &ShortcutSettings) -> Result<ApplyPlan, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
-    }
-    fn execute_apply(&self, _plan: &ApplyPlan) -> Result<ApplyOutcome, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
-    }
-    fn plan_restore(&self) -> Result<RestorePlan, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
-    }
-    fn execute_restore(&self, _plan: &RestorePlan) -> Result<ApplyOutcome, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
-    }
-    fn restore_all_for_uninstall(&self) -> Result<ApplyOutcome, ShortcutBackendError> {
-        Err(ShortcutBackendError::Backend(boxed(
-            GnomeSettingsError::UnsupportedField {
-                field_id: "shortcuts".to_owned(),
-            },
-        )))
     }
 }
 
@@ -1053,13 +1105,14 @@ impl GnomeSettingsBackend {
             Err(_) => Arc::new(OfflineControl),
         };
         let monitor = start_monitor(&store);
+        let shortcuts = Self::shortcuts_for(&store, &env);
         Ok(Self {
             store,
             control,
             env,
             location,
             monitor,
-            shortcuts: RefusingShortcutBackend,
+            shortcuts,
         })
     }
 
@@ -1072,14 +1125,23 @@ impl GnomeSettingsBackend {
     ) -> Result<Self, GnomeSettingsError> {
         store.probe()?;
         let location = store.location.clone();
+        let shortcuts = Self::shortcuts_for(&store, &env);
         Ok(Self {
             store,
             control,
             env,
             location,
             monitor: MonitorHandle::stopped(),
-            shortcuts: RefusingShortcutBackend,
+            shortcuts,
         })
+    }
+
+    fn shortcuts_for(store: &GnomeSettingsStore, env: &GnomeEnv) -> GnomeShortcutBackend {
+        let ledger_path = env
+            .config_dir
+            .as_ref()
+            .map(|dir| dir.join(GNOME_SHORTCUT_PREIMAGE_FILE));
+        GnomeShortcutBackend::new(store.clone(), ledger_path)
     }
 
     #[must_use]
@@ -1279,9 +1341,10 @@ impl SettingsHostBackend for GnomeSettingsBackend {
                     id: "restore-os-defaults".to_owned(),
                     label: "Restore OS defaults before uninstall".to_owned(),
                     style: ActionStyle::Destructive,
-                    enabled: false,
+                    enabled: self.env.config_dir.is_some(),
                     confirmation_preview: Some(
-                        "Shortcut preimage restoration is not available yet.".to_owned(),
+                        "Restore owned GNOME shortcut changes, leaving later edits alone."
+                            .to_owned(),
                     ),
                 }],
             }],
@@ -1387,6 +1450,13 @@ impl SettingsHostBackend for GnomeSettingsBackend {
     }
 
     fn run_platform_action(&self, action_id: &str) -> Result<String, SettingsBackendError> {
+        if action_id == "restore-os-defaults" {
+            return self
+                .shortcuts
+                .restore_all_for_uninstall()
+                .map(|outcome| outcome.summary)
+                .map_err(|error| Box::new(error) as SettingsBackendError);
+        }
         Err(boxed(GnomeSettingsError::UnsupportedField {
             field_id: action_id.to_owned(),
         }))
@@ -1963,5 +2033,210 @@ mod tests {
             noticed.expect("monitor must notice the fixture write"),
             ExternalChange::SettingsChanged
         );
+    }
+
+    #[test]
+    fn foreign_strv_round_trip_preserves_unknown_entries() {
+        // The fake stores raw text per (schema, key); get/set for the
+        // foreign schema must produce GVariant `as` text and read it
+        // back verbatim, including entries this codec does not know.
+        struct StrvFake {
+            values: StdMutex<BTreeMap<(String, String), String>>,
+            seen_env: StdMutex<Vec<(String, Vec<(String, String)>)>>,
+        }
+        impl CommandRunner for StrvFake {
+            fn run(&self, _program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+                self.run_with_env(_program, args, &[])
+            }
+            fn run_with_env(
+                &self,
+                _program: &str,
+                args: &[&str],
+                env: &[(String, String)],
+            ) -> Result<CommandOutput, String> {
+                let joined: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+                let tag = joined.first().cloned().unwrap_or_default();
+                self.seen_env
+                    .lock()
+                    .expect("lock")
+                    .push((tag, env.to_vec()));
+                if joined.iter().any(|a| a == "get") {
+                    let schema = joined[joined.len() - 2].clone();
+                    let key = joined.last().expect("key").clone();
+                    let value = self
+                        .values
+                        .lock()
+                        .expect("lock")
+                        .get(&(schema, key))
+                        .cloned()
+                        .unwrap_or_else(|| "[]".to_owned());
+                    return Ok(CommandOutput {
+                        success: true,
+                        stdout: format!("{value}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.iter().any(|a| a == "set") {
+                    let schema = joined[joined.len() - 3].clone();
+                    let key = joined[joined.len() - 2].clone();
+                    let value = joined.last().expect("value").clone();
+                    self.values
+                        .lock()
+                        .expect("lock")
+                        .insert((schema, key), value);
+                    return Ok(CommandOutput {
+                        success: true,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "unhandled".to_owned(),
+                })
+            }
+        }
+        let fake = Arc::new(StrvFake {
+            values: StdMutex::new(BTreeMap::from([(
+                (
+                    "org.gnome.mutter.keybindings".to_owned(),
+                    "switch-windows".to_owned(),
+                ),
+                "['<Alt>Tab', 'mystery-entry', '']".to_owned(),
+            )])),
+            seen_env: StdMutex::new(Vec::new()),
+        });
+        let store = GnomeSettingsStore::with_runner(
+            fake.clone(),
+            "gsettings",
+            SchemaLocation::SystemDefault,
+        );
+        let env = vec![("GSETTINGS_BACKEND".to_owned(), "keyfile".to_owned())];
+        let current = store
+            .get_strv("org.gnome.mutter.keybindings", "switch-windows", &env)
+            .expect("foreign read");
+        assert_eq!(current, vec!["<Alt>Tab", "mystery-entry", ""]);
+        // Rewrite with the known entry stripped, unknown entries kept.
+        let kept: Vec<String> = current
+            .iter()
+            .filter(|entry| entry.as_str() != "<Alt>Tab")
+            .cloned()
+            .collect();
+        store
+            .set_strv_verified(
+                "org.gnome.mutter.keybindings",
+                "switch-windows",
+                &kept,
+                &env,
+            )
+            .expect("verified write");
+        let stored = fake
+            .values
+            .lock()
+            .expect("lock")
+            .get(&(
+                "org.gnome.mutter.keybindings".to_owned(),
+                "switch-windows".to_owned(),
+            ))
+            .expect("stored")
+            .clone();
+        assert_eq!(stored, "['mystery-entry', '']");
+        assert_eq!(
+            store
+                .get_strv("org.gnome.mutter.keybindings", "switch-windows", &env)
+                .expect("read back"),
+            kept
+        );
+        // Per-child env reached every child.
+        assert!(
+            fake.seen_env
+                .lock()
+                .expect("lock")
+                .iter()
+                .all(|(_, seen)| seen == &env)
+        );
+        // Empty vector writes `[]`.
+        store
+            .set_strv_verified("org.gnome.mutter.keybindings", "switch-windows", &[], &env)
+            .expect("empty write");
+        assert_eq!(
+            store
+                .get_strv("org.gnome.mutter.keybindings", "switch-windows", &env)
+                .expect("empty read"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Compiled-fixture round-trip for the `as` seam: compiles the repo
+    /// schema into a temp dir and uses a per-child `keyfile` backend
+    /// under a temp `XDG_CONFIG_HOME`. Skips (does not fail) when the
+    /// host lacks `glib-compile-schemas`/`gsettings` or when
+    /// `GSETTINGS_BACKEND` is already set in this process, so no run
+    /// can touch foreign desktop state.
+    #[test]
+    fn compiled_fixture_strv_round_trip_isolated() {
+        if env::var_os("GSETTINGS_BACKEND").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let compile = Command::new("glib-compile-schemas")
+            .arg("--version")
+            .output();
+        let gsettings_ok = Command::new("gsettings")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if compile.is_err() || !gsettings_ok {
+            return;
+        }
+        let schema_dir = tempfile::tempdir().expect("schema tempdir");
+        let config_dir = tempfile::tempdir().expect("config tempdir");
+        let schema_xml = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../gnome/schemas/org.gnome.shell.extensions.omnitiler.gschema.xml");
+        fs::copy(
+            &schema_xml,
+            schema_dir
+                .path()
+                .join("org.gnome.shell.extensions.omnitiler.gschema.xml"),
+        )
+        .expect("copy schema xml");
+        let compiled = Command::new("glib-compile-schemas")
+            .arg(schema_dir.path())
+            .output()
+            .expect("compile schemas");
+        assert!(
+            compiled.status.success(),
+            "glib-compile-schemas failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let store = GnomeSettingsStore::with_runner(
+            Arc::new(ProcessRunner),
+            "gsettings",
+            SchemaLocation::Dir(schema_dir.path().to_path_buf()),
+        );
+        let env = vec![
+            ("GSETTINGS_BACKEND".to_owned(), "keyfile".to_owned()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                config_dir.path().to_string_lossy().into_owned(),
+            ),
+        ];
+        let defaults = store
+            .get_strv(GNOME_SCHEMA_ID, "focus-left", &env)
+            .expect("compiled default reads");
+        assert_eq!(defaults, vec!["<Super>h", "<Super>Left"]);
+        let authored = vec!["<Super>h".to_owned(), "weird'\\entry".to_owned()];
+        store
+            .set_strv_verified(GNOME_SCHEMA_ID, "focus-left", &authored, &env)
+            .expect("compiled write verifies");
+        assert_eq!(
+            store
+                .get_strv(GNOME_SCHEMA_ID, "focus-left", &env)
+                .expect("compiled read back"),
+            authored
+        );
+        store
+            .set_strv_verified(GNOME_SCHEMA_ID, "focus-left", &defaults, &env)
+            .expect("compiled restore");
     }
 }

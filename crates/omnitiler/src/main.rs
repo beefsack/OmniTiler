@@ -15,11 +15,27 @@ fn main() {
             }
             "tray" => Err("tray takes no arguments".to_owned()),
             "diagnostics" => omnitiler::diagnostics::run(rest),
+            "gnome-shortcuts-recover" if rest.is_empty() => recover_gnome_shortcuts(),
+            "gnome-shortcuts-recover" => {
+                Err("gnome-shortcuts-recover takes no arguments".to_owned())
+            }
             command => Err(format!("unknown command: {command}")),
         },
     };
     if let Err(error) = result {
         eprintln!("error: {error}");
         std::process::exit(1);
+    }
+}
+
+fn recover_gnome_shortcuts() -> Result<(), String> {
+    use tiler_settings::linux_gnome::{RecoverOutcome, recover_orphaned_shortcuts};
+
+    match recover_orphaned_shortcuts() {
+        Ok(RecoverOutcome::ExtensionStateUnknown) => {
+            Err("GNOME shortcut recovery could not verify the extension is disabled".to_owned())
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err("GNOME shortcut recovery could not complete".to_owned()),
     }
 }

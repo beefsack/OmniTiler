@@ -5,11 +5,27 @@ repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 uuid=omnitiler@omnitiler.com
 mode=
 scope=
+shortcut_recovery=
 die() { printf 'error: just dev-gnome: %s\n' "$*" >&2; exit 1; }
+autostart_name=omnitiler-gnome-shortcuts-recover.desktop
+autostart_template="$repo/packaging/autostart/$autostart_name"
+autostart_owner_tag='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh --live'
+staged_autostart_dest() {
+  printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$autostart_name"
+}
+remove_staged_autostart() {
+  local dest="$1" identity
+  [[ -f "$dest" && ! -L "$dest" ]] || return 1
+  identity="$(stat -c '%d:%i' -- "$dest")" || return 1
+  grep -Fxq -- "$autostart_owner_tag" "$dest" || return 1
+  [[ "$(stat -c '%d:%i' -- "$dest")" == "$identity" ]] || return 1
+  find -P -- "$(dirname -- "$dest")" -xdev -maxdepth 1 -type f -name "$autostart_name" -inum "${identity#*:}" -delete
+  [[ ! -e "$dest" && ! -L "$dest" ]]
+}
 while (( $# )); do
   case "$1" in
-    --live|--nested|--devkit)
-      [[ -z "$mode" ]] || die 'choose only one of --live, --nested and --devkit'
+    --live|--nested|--devkit|--live-remove-autostart)
+      [[ -z "$mode" ]] || die 'choose only one of --live, --nested, --devkit and --live-remove-autostart'
       mode="$1"
       ;;
     --scope-class)
@@ -17,11 +33,31 @@ while (( $# )); do
       scope="$2"
       shift
       ;;
-    *) die "unknown argument '$1' (expected --live, --nested, --devkit or --scope-class APP_ID)" ;;
+    --shortcut-recovery-autostart)
+      [[ -z "$shortcut_recovery" ]] || die 'duplicate --shortcut-recovery-autostart'
+      shortcut_recovery=1
+      ;;
+    *) die "unknown argument '$1' (expected --live, --nested, --devkit, --live-remove-autostart, --live --shortcut-recovery-autostart or --scope-class APP_ID)" ;;
   esac
   shift
 done
 mode="${mode:---live}"
+[[ -z "$shortcut_recovery" || "$mode" == --live ]] \
+  || die '--shortcut-recovery-autostart can only be combined with --live'
+
+if [[ "$mode" == --live-remove-autostart ]]; then
+  [[ -z "$scope" ]] || die '--scope-class cannot be combined with --live-remove-autostart'
+  autostart_dest="$(staged_autostart_dest)"
+  [[ ! -L "$autostart_dest" ]] || die "refusing to remove the symlink at $autostart_dest; leaving it alone"
+  if [[ ! -e "$autostart_dest" ]]; then
+    printf 'No staged GNOME autostart entry exists at %s; nothing removed.\n' "$autostart_dest"
+    exit 0
+  fi
+  remove_staged_autostart "$autostart_dest" \
+    || die "refusing to remove $autostart_dest: it is not a regular file tagged as staged by this script; leaving it alone"
+  printf 'Removed staged GNOME autostart entry %s\n' "$autostart_dest"
+  exit 0
+fi
 
 for tool in gnome-shell npm glib-compile-schemas; do
   command -v "$tool" >/dev/null || die "required tool is missing: $tool"
@@ -38,6 +74,22 @@ if [[ "$mode" == --live ]]; then
   known="$(gnome-extensions list)" || die 'could not read the running Shell extension list'
   if grep -Fxq -- "$uuid" <<< "$known"; then
     die 'the running Shell already knows this extension; refusing to shadow it'
+  fi
+  if [[ -n "$shortcut_recovery" ]]; then
+    autostart_dest="$(staged_autostart_dest)"
+    [[ ! -e "$autostart_dest" && ! -L "$autostart_dest" ]] \
+      || die "a GNOME autostart entry already exists at $autostart_dest; refusing to replace it (remove a staged entry with 'just dev-gnome --live-remove-autostart')"
+    [[ -f "$autostart_template" && ! -L "$autostart_template" ]] \
+      || die "staged autostart template is missing: $autostart_template"
+    grep -Fxq -- 'OnlyShowIn=GNOME;' "$autostart_template" \
+      || die "staged autostart template lacks OnlyShowIn=GNOME;: $autostart_template"
+    grep -Fxq -- "$autostart_owner_tag" "$autostart_template" \
+      || die "staged autostart template lacks its ownership tag: $autostart_template"
+    [[ "$(grep -c '^Exec=' "$autostart_template")" == 1 ]] \
+      || die "staged autostart template must contain exactly one Exec line: $autostart_template"
+    for tool in cargo jq; do
+      command -v "$tool" >/dev/null || die "required tool is missing: $tool (needed to build the planner binary staged in the GNOME autostart entry)"
+    done
   fi
 else
   [[ -n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]] || die 'nested iteration needs a parent Wayland display'
@@ -73,12 +125,54 @@ cp -- "$repo/gnome/schemas/"*.gschema.xml "$bundle/schemas/"
 glib-compile-schemas --strict "$bundle/schemas"
 
 if [[ "$mode" == --live ]]; then
+  planner_bin=
+  if [[ -n "$shortcut_recovery" ]]; then
+    # Opt-in only: an ordinary --live stages no login hook. The nested
+    # path resolves its planner as this worktree's cargo-built binary
+    # by absolute path, and a bare `omnitiler` is not reachable on the
+    # login PATH of a dev staging, so the staged entry bakes in that
+    # owned binary instead of the template's generic Exec. The binary
+    # is never run here: staging must not perform the recovery it
+    # schedules.
+    (cd -- "$repo" && cargo build --locked -p omnitiler --bin omnitiler) \
+      || die 'could not build the planner binary for the GNOME autostart entry'
+    target_dir="$(cargo metadata --manifest-path "$repo/Cargo.toml" --no-deps --locked --format-version 1 | jq -er .target_directory)" \
+      || die 'could not resolve the planner target directory for the GNOME autostart entry'
+    planner_bin="$target_dir/debug/omnitiler"
+    [[ -f "$planner_bin" && ! -L "$planner_bin" && -x "$planner_bin" ]] \
+      || die "built planner binary is not a regular executable: $planner_bin"
+    [[ "$planner_bin" =~ ^/[A-Za-z0-9._+/@-]+$ ]] \
+      || die "planner binary path cannot be written safely into a desktop entry: $planner_bin"
+  fi
   mkdir -p -- "$(dirname -- "$install")"
   mkdir -- "$install" || die 'could not reserve a new extension directory'
   partial="$install"
   cp -R -- "$bundle/." "$install/"
+  if [[ -n "$shortcut_recovery" ]]; then
+    autostart_dir="$(dirname -- "$autostart_dest")"
+    mkdir -p -- "$autostart_dir" || die 'could not create the user autostart directory'
+    staged_tmp="$(mktemp -- "$autostart_dir/.omnitiler-gnome-shortcuts-recover.XXXXXX")" \
+      || die 'could not create a temporary autostart entry'
+    chmod 644 -- "$staged_tmp" \
+      || { rm -f -- "$staged_tmp"; die 'could not set permissions on the temporary autostart entry'; }
+    sed "s|^Exec=.*|Exec=$planner_bin gnome-shortcuts-recover|" -- "$autostart_template" > "$staged_tmp" \
+      || { rm -f -- "$staged_tmp"; die 'could not render the GNOME autostart entry'; }
+    if ! grep -Fxq -- "$autostart_owner_tag" "$staged_tmp" \
+      || ! grep -Fxq -- 'OnlyShowIn=GNOME;' "$staged_tmp" \
+      || ! grep -Fxq -- "Exec=$planner_bin gnome-shortcuts-recover" "$staged_tmp"; then
+      rm -f -- "$staged_tmp"
+      die 'rendered GNOME autostart entry failed verification; refusing to stage it'
+    fi
+    ln -T -- "$staged_tmp" "$autostart_dest" \
+      || { rm -f -- "$staged_tmp"; die "a GNOME autostart entry already exists at $autostart_dest; refusing to replace it (remove a staged entry with 'just dev-gnome --live-remove-autostart')"; }
+    rm -f -- "$staged_tmp"
+  fi
   partial=
   printf 'Installed %s (not enabled). Log out/in to load it, then follow docs/live-gnome-testing.md.\n' "$uuid"
+  if [[ -n "$shortcut_recovery" ]]; then
+    printf 'Staged GNOME autostart shortcut recovery: %s\n' "$autostart_dest"
+    printf 'Remove the staged autostart entry with: just dev-gnome --live-remove-autostart\n'
+  fi
   exit
 fi
 

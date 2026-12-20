@@ -33,10 +33,11 @@ fixture protocol and limits are in the
   window-affecting step.
 - Preserve unrelated windows, applications, workspaces, displays, settings,
   and processes. No `sudo`, no system-path writes, no broad cleanup or
-  process-name kills, no display-configuration changes, and never close or
-  kill user windows. Do not write the user's stored tiler settings; the only
-  settings a leg may write are the targeted Mutter keys in
-  [Recovery](#recovery-and-teardown), with preimages.
+  process-name kills, no display-configuration changes, and never close
+  or kill user windows. Do not write the user's stored tiler settings. The
+  ordinary fixture legs allow only the targeted Mutter keys in
+  [Recovery](#recovery-and-teardown), with preimages. The optional M4 shortcut
+  recovery leg has its own separate authorisation and is user-owned.
 - Do not overwrite an existing extension install, and do not toggle a
   pre-existing live OmniTiler setup (enabled extension or running broker) by
   default. Record prior state first: install present, extension enabled or
@@ -233,16 +234,9 @@ Physical input, setting changes and the relogin are user-owned.
    lease. With no active recording, stop only the owned broker and check
    bindings come down until a fresh handshake proves the new owner's pause
    state. If no recording client is available, mark the lease legs unverified.
-   Disable the extension while unlocked and keep the owned broker running
-   for the shortcut restore request. The current broker can acknowledge
-   an empty ledger only; do not treat that acknowledgement as restoration.
-   Once the GNOME shortcut host backend lands, separately authorise a
-   conflict-recovery leg in a disposable login. Compare the targeted
-   foreign keys with their recorded preimages, check a later independent
-   edit is preserved, then re-enable and check only owned conflicts are
-   re-applied. Test orphan recovery in a fresh login with the extension
-   disabled, not by killing the user's Shell. Do not manually remove
-   foreign chords in the fixture leg.
+   An empty-ledger acknowledgement is not evidence that anything was
+   restored. Do not manually remove foreign chords in the fixture leg.
+   See the separately authorised M4 shortcut recovery leg below.
 4. **Drag.** Put two owned fixtures in adjacent tiles. Drag one across the
    other and release, then repeat between outputs with a fixture at the
    destination. Record the settled native frames, output and membership of
@@ -440,6 +434,30 @@ available diagnostics don't distinguish the two, mark that part unverified.
    `Open Full OmniTiler Settings` and confirm the full application opens.
    In a disposable setup without its desktop entry, verify the action is
    unavailable and does not try to run a fallback command.
+10. **Shortcut recovery.** This is a separate user-owned leg. It requires
+    explicit authorisation for foreign-setting writes in a disposable
+    GNOME login, not the user's regular desktop. Stage with
+    `just dev-gnome --live --shortcut-recovery-autostart` before logging
+    out and back in. Ordinary `--live` does not install the hook. If no
+    Settings client exposes the shortcut Apply API, leave these checks
+    unverified.
+    - Choose a non-reserved chord that shares a foreign binding with an
+      unrelated chord. Record the foreign key's effective and nullable
+      user values. Preview taking the chord and read back the foreign key
+      before Apply: nothing should change. Apply explicitly and check that
+      the unrelated chord remains in place.
+    - With the owned broker running, disable OmniTiler while unlocked.
+      Check that the foreign binding returns to its preimage. Re-enable
+      and check that the prior authorised strip is re-applied without a
+      new Apply. Repeat the disable check after making an independent
+      edit to that foreign key; neither disable nor subsequent re-enable
+      should overwrite the edit.
+    - On a separate run with an applied conflict and a non-empty ledger,
+      stop only the owned broker, then disable OmniTiler while unlocked.
+      Verify that the foreign binding is still stripped before logout.
+      Log in normally with OmniTiler disabled and check that the GNOME
+      autostart recovery restores the key without starting the planner.
+      Do not kill the user's Shell to simulate a fresh login.
 
 Record separate pass, failure or unverified results; follow
 [Recovery and Teardown](#recovery-and-teardown).
@@ -510,7 +528,11 @@ vendor overrides, not necessarily the schema default. Verify by comparing
    left running and reported, never killed by name.
 4. Dispose fixtures (`shutdown`), verify owned windows and socket are gone,
    and remove only the run directory and any extension install this run
-   created. A pre-existing install stays.
+   created. A pre-existing install stays. Run
+   `just dev-gnome --live-remove-autostart` to remove the owned recovery
+   entry before deleting the staged build. If ownership cannot be verified,
+   leave the entry alone and report it. If the build was already removed,
+   the stale entry cannot recover anything; it still needs teardown.
 5. Restore targeted settings as above and verify the restored
    `get_user_value` matches the preimage, `null` included.
 6. Respect prior state: return the extension to its pre-run state only if

@@ -4,8 +4,9 @@ Connect the Wave 3 GNOME Shell adapter to the existing
 [GN5 lock lifecycle](../porting/world-contract.md#gnome-lock-lifecycle).
 Keep extension enables independent, retain only broker/core state allowed by
 GN5, and recover without polling. The second part adds GNOME Settings
-integration, extension preferences, and diagnostics. The shortcut backend
-and shortcut preimage restoration remain separate work.
+integration, extension preferences, and diagnostics. The third part covers
+the Rust shortcut backend and shortcut preimage recovery. The staged
+preview and confirmation UI remains Track 2A.
 
 - Fence Shell activity on disable and recovery boundaries. Use exact Mutter
   lifetimes and the physical roster; if resume cannot be proved, explicitly
@@ -76,3 +77,55 @@ geometry after one live gap settings publication without a rebind. Archive
 fixtures retain marked info, warning and debug events for both supported
 units and reject unmarked or unsafe messages. The canonical and symbolic
 logos reproduce with `node scripts/generate-icon.mjs --symbolic`.
+
+## Shortcut reconciliation and recovery
+
+- Reuse GN3 discovery for the extension schema and resolve the desktop's
+  foreign shortcut holders without changing their values during preview.
+  Only explicit Apply persists the shortcut choice and authorises the
+  minimum chord removals. Use the durable ledger before each native write.
+- On unlocked disable, the existing selected-Shell-owner broker method
+  conditionally restores non-empty ledgers. On fresh enable, the broker
+  re-applies the saved authorisation, not newly discovered conflicts.
+  On GNOME login with the extension disabled, a GNOME-package-only
+  one-shot checks for orphaned preimages without starting the planner.
+- Isolated tests cover first-touch preimages, least-change stripping, drift,
+  stale previews and login recovery. On a private bus, the real Settings
+  Apply feeds the same ledger that broker restore consumes and a fresh
+  handshake re-applies the saved strip without a second Apply. The user-owned
+  [real-session leg](../live-gnome-testing.md#real-session-m4-acceptance)
+  needs separate authorisation for foreign-setting writes.
+
+### Decisions for external review
+
+- Persist authored shortcut intent and the exact approved foreign vectors in
+  one extension GSettings key, separate from the action arrays consumed by
+  Shell. Deriving the choice from those arrays loses intent; a second
+  settings store would violate GN3. Automatic re-apply uses those same
+  holder/value pairs, not a new conflict scan or a new S1 call.
+- Compare and strip only proven equivalent accelerators in stock GNOME
+  shortcut schemas. Unknown spellings, layout-dependent digit keysyms and
+  optional extension schemas are not stripped. Native registration can
+  still refuse an action when a conflict cannot be proved in Rust.
+- Use effective string vectors as preimages. This avoids inferring the
+  active GSettings backend from the environment or depending on dconf
+  directly. Restoring a vector that originally came from a default can
+  pin that default. A fresh comparison rejects observed external edits;
+  GSettings has no compare-and-set to exclude an unrelated writer between
+  that comparison and the write.
+- Require explicit Restore before an Apply that would stop claiming a
+  previously owned strip. Restoring an undisclosed vector during Apply would
+  hide a host mutation; leaving it stripped until disable would retain
+  ownership the new choice does not ask for.
+- Use a GNOME-only XDG autostart entry rather than a systemd-specific unit,
+  a resident planner or a broker startup check that never runs when the
+  extension stays disabled. The live dev installer stages the entry only
+  when explicitly requested; production installation belongs to the
+  GNOME package in Wave 4.
+  The staged entry points to the development build rather than assuming the
+  login PATH can find it. Teardown removes the owned entry independently of
+  the extension install.
+- Finish the approved re-apply before replying to the fresh handshake, so
+  Shell does not register against bindings about to change. The sweep runs
+  outside the world lock and yields to newer lifecycle requests. Slow
+  native reads can still outlast the Shell discovery deadline.

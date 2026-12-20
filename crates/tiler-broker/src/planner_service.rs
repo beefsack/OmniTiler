@@ -120,6 +120,32 @@ struct TestDiscoveryCommitGate {
     release_lock: Arc<async_lock::Mutex<()>>,
 }
 
+/// Test-only lifecycle shortcut backend: replaces the whole
+/// `tiler-settings` dispatch so broker fencing decisions (restore vs
+/// fresh-handshake reapply admission order, gate verdicts, bootstrap
+/// ordering) are provable without host GSettings state. Production
+/// dispatch never consults it.
+#[cfg(test)]
+type ShortcutBackendFn = Arc<
+    dyn Fn(
+            shortcut_preimage::ShortcutOpKind,
+            &std::path::Path,
+            &dyn Fn() -> bool,
+        ) -> Result<(), shortcut_preimage::ShortcutOpFailure>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+struct TestShortcutBackend(ShortcutBackendFn);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestShortcutBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestShortcutBackend(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PlannerEndpoint {
     /// World boundary: retained [`WorldService`] backend (fresh core
@@ -146,6 +172,13 @@ pub struct PlannerEndpoint {
     /// Cloned endpoints share one lease.
     capture_pause: Arc<capture_pause::CapturePause>,
     shortcut_preimage_path: Option<std::path::PathBuf>,
+    /// Receipt-order fence shared by the restore route and the
+    /// fresh-handshake reapply: admission order, watermark, and the
+    /// dispatch lock live on the worker thread, never on handlers.
+    /// Cloned endpoints share one fence.
+    shortcut_fence: Arc<shortcut_preimage::ShortcutOpFence>,
+    #[cfg(test)]
+    shortcut_backend: Arc<std::sync::Mutex<Option<Arc<TestShortcutBackend>>>>,
     /// Per-serving-connection ordered authorization cache. Remains `None`
     /// for endpoints attached directly to an object server (tests and other
     /// local seams): those cache nothing and query the bus live. The armed
@@ -195,10 +228,13 @@ impl PlannerEndpoint {
             preimage_lock: Arc::new(async_lock::Mutex::new(())),
             capture_pause: capture_pause::CapturePause::new(host),
             shortcut_preimage_path: if host == Host::Gnome {
-                shortcut_preimage::gnome_shortcut_preimage_path()
+                tiler_settings::linux_gnome::gnome_shortcut_preimage_path()
             } else {
                 None
             },
+            shortcut_fence: Arc::new(shortcut_preimage::ShortcutOpFence::new()),
+            #[cfg(test)]
+            shortcut_backend: Arc::new(std::sync::Mutex::new(None)),
             serving_auth: None,
             log: BrokerLog::default(),
             #[cfg(test)]
@@ -225,6 +261,31 @@ impl PlannerEndpoint {
     fn with_shortcut_preimage_path(mut self, path: std::path::PathBuf) -> Self {
         self.shortcut_preimage_path = Some(path);
         self
+    }
+
+    /// Test-only shortcut backend override (see
+    /// [`TestShortcutBackend`]): installed before serving, consulted
+    /// on the worker thread in place of the production dispatch.
+    #[cfg(test)]
+    #[must_use]
+    fn with_shortcut_backend_for_test(self, backend: ShortcutBackendFn) -> Self {
+        *self
+            .shortcut_backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(TestShortcutBackend(backend)));
+        self
+    }
+
+    #[cfg(test)]
+    pub(in crate::planner_service) fn shortcut_backend_override(
+        &self,
+    ) -> Option<ShortcutBackendFn> {
+        self.shortcut_backend
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|backend| Arc::clone(&backend.0))
     }
 
     /// Test seam: endpoint with the intent store rooted at a private

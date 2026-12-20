@@ -399,5 +399,9 @@
       <default>[]</default>
       <summary>Migrate workspace right</summary>
     </key>
+    <key name="shortcut-backend-state" type="s">
+      <default>''</default>
+      <summary>GNOME shortcut backend persisted intent and host-strip approvals (private structured payload)</summary>
+    </key>
   </schema>
 </schemalist>
