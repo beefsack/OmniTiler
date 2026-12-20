@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Focused hermetic checks for the GNOME autostart staging in
-# scripts/dev-gnome.sh: ordinary --live stages no autostart entry and
-# never builds the planner; only --live --shortcut-recovery-autostart
-# stages a collision-safe, ownership-tagged entry pointing at the
+# Focused hermetic checks for the GNOME autostart staging and the
+# marked-install restage in scripts/dev-gnome.sh: ordinary --live
+# stages a marked install with no autostart entry and never builds
+# the planner; only --live --shortcut-recovery-autostart stages a
+# collision-safe, ownership-tagged entry pointing at the
 # worktree-built planner binary, the flag is refused with every other
-# mode, --live-remove-autostart (unconditional) removes only that
+# mode (including --live-restage, which only replaces the extension
+# install), --live-remove-autostart (unconditional) removes only that
 # tagged regular file, and --nested/--devkit never touch the autostart
-# area. All tools that would launch a Shell, build the real bundle or
+# area.
+# --live stays non-overwriting; --live-restage replaces only a
+# non-symlink install this script staged and marked (exact marker
+# content, top-level metadata UUID parsed with jq, no symlink in the
+# gnome-shell/extensions path under the XDG data root), never
+# blessing an unmarked legacy install, never traversing a symlink,
+# using no-clobber renames, preserving the previous install (in a
+# reported backup) when a restore cannot happen, and never
+# commanding the running Shell.
+# All tools that would launch a Shell, build the real bundle or
 # run the planner are faked; the planner binary created by the fake
 # cargo build is never executed by the live path and exits immediately
 # when the nested path spawns it.
@@ -16,6 +27,9 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 AUTOSTART_NAME=omnitiler-gnome-shortcuts-recover.desktop
 OWNER_TAG='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh --live'
 UUID=omnitiler@omnitiler.com
+export UUID
+INSTALL_OWNER='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh'
+INSTALL_OWNER_FILE=.omnitiler-staged-owner
 WORK="$(mktemp -d)"
 PASS=0
 
@@ -65,10 +79,18 @@ esac
 EOF
 cat > "$FAKE_BIN/gnome-extensions" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "$DEV_GNOME_TEST_EXTENSIONS_LOG"
+if [[ -n "${DEV_GNOME_TEST_EXTENSIONS_LIST:-}" ]]; then
+  printf '%s\n' "$DEV_GNOME_TEST_EXTENSIONS_LIST"
+fi
 exit 0
 EOF
 cat > "$FAKE_BIN/npm" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${DEV_GNOME_TEST_BUNDLE_FAIL:-}" ]]; then
+  printf 'fake bundle build failure\n' >&2
+  exit 7
+fi
 printf 'fake extension bundle\n' > "$OMNITILER_GNOME_BUNDLE"
 # Race simulation: the bundle build runs after the live preflight, so
 # DEV_GNOME_TEST_RACE creates the autostart destination here, between
@@ -107,10 +129,79 @@ case "${1:-}" in
 esac
 EOF
 sed -i "s|__FAKE_TARGET__|$FAKE_TARGET|g" "$FAKE_BIN/cargo"
+REAL_JQ="$(type -a jq 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
+REAL_MV="$(type -a mv 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
+REAL_CP="$(type -a cp 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
 cat > "$FAKE_BIN/jq" <<'EOF'
 #!/usr/bin/env bash
-sed -n 's/.*"target_directory"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+if [[ -n "${DEV_GNOME_TEST_JQ_FAIL:-}" ]]; then
+  printf 'fake jq parse failure\n' >&2
+  exit 3
+fi
+if [[ "$*" == *"target_directory"* ]]; then
+  sed -n 's/.*"target_directory"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+  exit 0
+fi
+exec "__REAL_JQ__" "$@"
 EOF
+sed -i "s|__REAL_JQ__|$REAL_JQ|g" "$FAKE_BIN/jq"
+cat > "$FAKE_BIN/mv" <<'EOF'
+#!/usr/bin/env bash
+# Test-only race injection between the two restage renames: after the
+# previous install has been moved aside, DEV_GNOME_TEST_MV_RACE=foreign
+# creates a foreign directory at the install path. The target
+# directory follows XDG_DATA_HOME into the temp case root. The second
+# restage rename (staged bundle -> install) is recognised by its
+# -Tn flags, a restage-new source and a .../extensions/<uuid>
+# destination basename.
+if [[ "${DEV_GNOME_TEST_MV_RACE:-}" == @(foreign|backup) && ! -e "$DEV_GNOME_TEST_MV_RACE_MARKER" ]]; then
+  case " $* " in
+    *" -Tn "*) ;;
+    *) exec __REAL_MV__ "$@" ;;
+  esac
+  prev=
+  for arg in "$@"; do
+    if [[ "$prev" == -- && "$arg" == *".omnitiler-restage-new."* ]]; then
+      root="$(dirname -- "$arg")"
+      : > "$DEV_GNOME_TEST_MV_RACE_MARKER"
+      if [[ "$DEV_GNOME_TEST_MV_RACE" == backup ]]; then
+        for previous in "$root"/.omnitiler-restage-old.*/previous; do
+          "__REAL_MV__" -T -- "$previous" "$previous.saved"
+          mkdir -- "$previous"
+          printf 'foreign sentinel\n' > "$previous/foreign.txt"
+        done
+        exit 1
+      fi
+      mkdir -p -- "$root/$UUID"
+      printf 'foreign sentinel\n' > "$root/$UUID/foreign.txt"
+    fi
+    prev="$arg"
+  done
+fi
+exec __REAL_MV__ "$@"
+EOF
+cat > "$FAKE_BIN/cp" <<'EOF'
+#!/usr/bin/env bash
+# Test-only race injection: DEV_GNOME_TEST_CP_RACE=ancestor swaps the
+# gnome-shell ancestor for a symlink to a foreign tree after the
+# bundle copy, between preflight and staging. The restage must
+# recheck the path before creating anything under it and must not
+# delete the foreign tree by the stale ancestor path.
+if [[ "${DEV_GNOME_TEST_CP_RACE:-}" == ancestor ]]; then
+  root="$XDG_DATA_HOME/gnome-shell/extensions"
+  if [[ -d "$root" && ! -L "$XDG_DATA_HOME/gnome-shell" ]]; then
+    : > "$DEV_GNOME_TEST_CP_RACE_MARKER"
+    mkdir -p -- "$XDG_DATA_HOME/foreign-tree/extensions"
+    mv -- "$XDG_DATA_HOME/gnome-shell" "$XDG_DATA_HOME/real-gnome-shell"
+    cp -R -- "$XDG_DATA_HOME/real-gnome-shell/." "$XDG_DATA_HOME/foreign-tree/"
+    ln -s -- "$XDG_DATA_HOME/foreign-tree" "$XDG_DATA_HOME/gnome-shell"
+    printf 'foreign tree sentinel\n' > "$XDG_DATA_HOME/foreign-tree/extensions/$UUID/foreign.txt" 2>/dev/null || :
+  fi
+fi
+exec __REAL_CP__ "$@"
+EOF
+sed -i "s|__REAL_MV__|$REAL_MV|g" "$FAKE_BIN/mv"
+sed -i "s|__REAL_CP__|$REAL_CP|g" "$FAKE_BIN/cp"
 cat > "$FAKE_BIN/dbus-run-session" <<'EOF'
 #!/usr/bin/env bash
 while [[ "${1:-}" != -- ]]; do shift; done
@@ -123,7 +214,12 @@ cat > "$FAKE_BIN/gsettings" <<'EOF'
 exit 0
 EOF
 chmod +x "$FAKE_BIN"/*
-
+# The harness shell may define jq/mv/cp as builtin functions that
+# shadow PATH fakes in any child bash; run the script under test
+# with the real bash binary resolved before PATH games so the
+# fakes above are actually reached.
+REAL_BASH="$(type -a bash 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
+export REAL_BASH
 run_script() {
   local data="$1" config="$2" runtime="$3" display="$4"
   shift 4
@@ -137,7 +233,26 @@ run_script() {
     WAYLAND_DISPLAY="$display" \
     DEV_GNOME_TEST_RACE="${DEV_GNOME_TEST_RACE:-}" \
     DEV_GNOME_TEST_CARGO_FAIL="${DEV_GNOME_TEST_CARGO_FAIL:-}" \
-    bash "$REPO_ROOT/scripts/dev-gnome.sh" "$@"
+    DEV_GNOME_TEST_BUNDLE_FAIL="${DEV_GNOME_TEST_BUNDLE_FAIL:-}" \
+    DEV_GNOME_TEST_JQ_FAIL="${DEV_GNOME_TEST_JQ_FAIL:-}" \
+    DEV_GNOME_TEST_MV_RACE="${DEV_GNOME_TEST_MV_RACE:-}" \
+    DEV_GNOME_TEST_MV_RACE_MARKER="$WORK/mv-race.marker" \
+    DEV_GNOME_TEST_MV_LOG="$WORK/mv.log" \
+    DEV_GNOME_TEST_CP_RACE="${DEV_GNOME_TEST_CP_RACE:-}" \
+    DEV_GNOME_TEST_CP_RACE_MARKER="$WORK/cp-race.marker" \
+    DEV_GNOME_TEST_EXTENSIONS_LIST="${DEV_GNOME_TEST_EXTENSIONS_LIST:-}" \
+    DEV_GNOME_TEST_EXTENSIONS_LOG="$WORK/extensions.log" \
+    DEV_GNOME_TEST_HIDE_JQ="${DEV_GNOME_TEST_HIDE_JQ:-}" \
+    "$REAL_BASH" -c 'if [[ -n "${DEV_GNOME_TEST_HIDE_JQ:-}" ]]; then
+      # Hide only the fake jq (the script under test must not find
+      # jq in PATH for fresh --live); every other tool stays put.
+      NOJQ_BIN="$(mktemp -d)"
+      for tool in "$FAKE_BIN"/*; do
+        [[ "$(basename -- "$tool")" == jq ]] || ln -s -- "$tool" "$NOJQ_BIN/"
+      done
+      export PATH="$NOJQ_BIN:${PATH#"$FAKE_BIN:"}"
+    fi
+    exec "$REAL_BASH" "$1" "${@:2}"' _ "$REPO_ROOT/scripts/dev-gnome.sh" "$@"
 }
 
 OUT="$WORK/out.log"
@@ -150,6 +265,7 @@ invoke() {
 }
 
 fresh_case() {
+  rm -f -- "$WORK/mv-race.marker" "$WORK/cp-race.marker"
   CASE="$WORK/$1"
   DATA="$CASE/data"
   CONFIG="$CASE/config"
@@ -336,7 +452,7 @@ ok 'teardown refuses --scope-class without touching the entry'
 fresh_case mode-conflict
 invoke --live --live-remove-autostart
 [[ "$CODE" -eq 1 ]] || fail "conflicting modes exited $CODE, expected 1"
-assert_contains "$OUT" 'choose only one of --live, --nested, --devkit and --live-remove-autostart'
+assert_contains "$OUT" 'choose only one of --live, --live-restage, --nested, --devkit and --live-remove-autostart'
 ok 'conflicting modes are refused'
 
 # The recovery opt-in is refused with every mode except --live,
@@ -391,5 +507,310 @@ DISPLAY_VALUE=fake-display invoke --devkit
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "devkit exited $CODE"; }
 [[ ! -e "$DEST" && ! -e "$CONFIG/autostart" ]] || fail 'devkit touched the autostart area'
 ok 'devkit does not touch the autostart area'
+
+# --live stamps its install with the ownership marker naming the
+# expected UUID in non-symlink metadata, and stays non-overwriting:
+# a rerun still refuses any existing install.
+fresh_case live-marker
+DEV_GNOME_TEST_CARGO_FAIL=1
+invoke --live
+DEV_GNOME_TEST_CARGO_FAIL=
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live marker staging exited $CODE"; }
+assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
+assert_file_line "$INSTALL/metadata.json" '  "uuid": "omnitiler@omnitiler.com",'
+invoke --live
+[[ "$CODE" -eq 1 ]] || fail "live rerun over marked install exited $CODE, expected 1"
+assert_contains "$OUT" 'an extension install already exists; refusing to replace it'
+verify_live() {
+  [[ -f "$INSTALL/metadata.json" && ! -L "$INSTALL/metadata.json" ]] \
+    || fail "$1: metadata.json missing or a symlink"
+  grep -Eq -- '"uuid"[[:space:]]*:[[:space:]]*"omnitiler@omnitiler\.com"' "$INSTALL/metadata.json" \
+    || fail "$1: metadata.json does not name the expected UUID"
+  assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
+}
+verify_live 'fresh live'
+ok 'live stamps the install marker and still refuses to overwrite it'
+
+# Fresh --live must not require jq: the bundle is trusted repo
+# content and is only stamped with the exact marker line.
+fresh_case live-no-jq
+DEV_GNOME_TEST_CARGO_FAIL=1
+DEV_GNOME_TEST_HIDE_JQ=1
+invoke --live
+DEV_GNOME_TEST_HIDE_JQ=
+DEV_GNOME_TEST_CARGO_FAIL=
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live without jq exited $CODE"; }
+assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
+ok 'fresh live stages the marked install without jq'
+
+# --live-restage replaces a marked staged install, keeps the marker,
+# and never commands the running Shell (no gnome-extensions call).
+printf 'user edit\n' > "$INSTALL/extension.js"
+rm -f -- "$WORK/extensions.log"
+invoke --live-restage
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "restage exited $CODE"; }
+assert_contains "$OUT" 'Restaged omnitiler@omnitiler.com.'
+assert_contains "$OUT" 'did not reload the running Shell'
+verify_live 'restaged install'
+[[ "$(cat "$INSTALL/extension.js")" == 'fake extension bundle' ]] \
+  || fail 'restage did not replace the previous bundle content'
+[[ ! -e "$WORK/extensions.log" ]] \
+  || fail 'restage commanded the running Shell via gnome-extensions'
+[[ -z "$(find "$(dirname -- "$INSTALL")" -maxdepth 1 -name '.omnitiler-restage-*' -print -quit)" ]] \
+  || fail 'restage left staging or backup directories behind'
+ok 'live-restage replaces a marked install without commanding the Shell'
+
+# A legacy unmarked install (staged before marking existed) is never
+# blessed or replaced: restage refuses and changes nothing.
+fresh_case restage-legacy
+mkdir -p -- "$INSTALL"
+cp -- "$REPO_ROOT/gnome/metadata.json" "$INSTALL/"
+printf 'legacy bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "legacy restage exited $CODE, expected 1"
+assert_contains "$OUT" 'refusing to restage'
+assert_contains "$OUT" 'unmarked legacy install must be removed manually first'
+[[ "$(cat "$INSTALL/extension.js")" == 'legacy bundle' ]] \
+  || fail 'legacy restage modified the unmarked install'
+[[ ! -e "$INSTALL/$INSTALL_OWNER_FILE" ]] || fail 'legacy restage blessed the unmarked install with a marker'
+# And a fresh --live still refuses beside it.
+invoke --live
+[[ "$CODE" -eq 1 ]] || fail "live over legacy install exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'legacy bundle' ]] \
+  || fail 'live over legacy install modified it'
+ok 'restage and live refuse an unmarked legacy install without blessing it'
+
+# Wrong-UUID metadata is not ours even with a marker present.
+fresh_case restage-wrong-uuid
+mkdir -p -- "$INSTALL"
+printf '%s\n' "$INSTALL_OWNER" > "$INSTALL/$INSTALL_OWNER_FILE"
+printf '{"uuid":"other@example.com"}\n' > "$INSTALL/metadata.json"
+printf 'foreign bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "wrong-UUID restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'foreign bundle' ]] \
+  || fail 'wrong-UUID restage replaced a foreign install'
+ok 'restage refuses a marked install whose metadata names another UUID'
+
+# Symlinked metadata is never trusted, even when it resolves to a
+# tagged, correctly-UUIDed target.
+fresh_case restage-meta-symlink
+mkdir -p -- "$INSTALL"
+printf '%s\n' "$INSTALL_OWNER" > "$INSTALL/$INSTALL_OWNER_FILE"
+cp -- "$REPO_ROOT/gnome/metadata.json" "$CASE/real-metadata.json"
+ln -s -- "$CASE/real-metadata.json" "$INSTALL/metadata.json"
+printf 'sentinel bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "symlink-metadata restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'sentinel bundle' ]] \
+  || fail 'symlink-metadata restage replaced the install'
+ok 'restage refuses a symlinked metadata.json'
+
+# A symlinked install directory is refused and its target untouched.
+fresh_case restage-dir-symlink
+mkdir -p -- "$CASE/elsewhere"
+printf '%s\n' "$INSTALL_OWNER" > "$CASE/elsewhere/$INSTALL_OWNER_FILE"
+cp -- "$REPO_ROOT/gnome/metadata.json" "$CASE/elsewhere/"
+printf 'elsewhere bundle\n' > "$CASE/elsewhere/extension.js"
+mkdir -p -- "$(dirname -- "$INSTALL")"
+ln -s -- "$CASE/elsewhere" "$INSTALL"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "dir-symlink restage exited $CODE, expected 1"
+[[ -L "$INSTALL" && "$(readlink -- "$INSTALL")" == "$CASE/elsewhere" ]] \
+  || fail 'dir-symlink restage replaced the symlink'
+[[ "$(cat "$CASE/elsewhere/extension.js")" == 'elsewhere bundle' ]] \
+  || fail 'dir-symlink restage modified the symlink target'
+ok 'restage refuses a symlinked install directory and leaves its target alone'
+
+# A symlinked marker is not ownership.
+fresh_case restage-marker-symlink
+mkdir -p -- "$INSTALL"
+cp -- "$REPO_ROOT/gnome/metadata.json" "$INSTALL/"
+printf '%s\n' "$INSTALL_OWNER" > "$CASE/real-marker"
+ln -s -- "$CASE/real-marker" "$INSTALL/$INSTALL_OWNER_FILE"
+printf 'sentinel bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "marker-symlink restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'sentinel bundle' ]] \
+  || fail 'marker-symlink restage replaced the install'
+ok 'restage refuses a symlinked ownership marker'
+
+# A build failure preserves the previous marked install byte for byte
+# and leaves no staging directories behind.
+fresh_case restage-broken-build
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for broken-build restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+DEV_GNOME_TEST_BUNDLE_FAIL=1
+invoke --live-restage
+[[ "$CODE" -ne 0 ]] || fail "broken-build restage exited $CODE, expected failure"
+DEV_GNOME_TEST_BUNDLE_FAIL=
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'broken-build restage did not preserve the previous install'
+verify_live 'install after broken-build restage'
+[[ -z "$(find "$(dirname -- "$INSTALL")" -maxdepth 1 -name '.omnitiler-restage-*' -print -quit)" ]] \
+  || fail 'broken-build restage left staging or backup directories behind'
+ok 'restage preserves the previous install when the bundle build fails'
+
+# --live-restage never combines with the shortcut-recovery opt-in:
+# fresh --live keeps it, restage only replaces the extension.
+fresh_case restage-shortcut
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for restage-shortcut exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage --shortcut-recovery-autostart
+[[ "$CODE" -eq 1 ]] || fail "restage with opt-in exited $CODE, expected 1"
+assert_contains "$OUT" '--shortcut-recovery-autostart can only be combined with --live'
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'refused restage with opt-in modified the install'
+[[ ! -e "$DEST" ]] || fail 'refused restage with opt-in staged the autostart entry'
+ok 'live-restage refuses --shortcut-recovery-autostart and changes nothing'
+
+# A nested foreign UUID must not satisfy the top-level check: the
+# expected UUID appears only inside another object.
+fresh_case restage-nested-uuid
+mkdir -p -- "$INSTALL"
+printf '%s\n' "$INSTALL_OWNER" > "$INSTALL/$INSTALL_OWNER_FILE"
+printf '{"uuid":"other@example.com","other":{"uuid":"omnitiler@omnitiler.com"}}\n' > "$INSTALL/metadata.json"
+printf 'foreign bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "nested-UUID restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'foreign bundle' ]] \
+  || fail 'nested-UUID restage replaced a foreign install'
+ok 'restage refuses metadata whose expected UUID is only nested'
+
+# Two JSON documents (streaming parse bait) are refused: exactly
+# one top-level document may name our UUID.
+fresh_case restage-two-docs
+mkdir -p -- "$INSTALL"
+printf '%s\n' "$INSTALL_OWNER" > "$INSTALL/$INSTALL_OWNER_FILE"
+printf '{}\n{"uuid":"omnitiler@omnitiler.com"}\n' > "$INSTALL/metadata.json"
+printf 'foreign bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "two-document restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'foreign bundle' ]] \
+  || fail 'two-document restage replaced a foreign install'
+ok 'restage refuses metadata with more than one JSON document'
+
+# Marker content must be exact: an extra line is not ownership.
+fresh_case restage-marker-extra
+mkdir -p -- "$INSTALL"
+printf '%s\nextra line\n' "$INSTALL_OWNER" > "$INSTALL/$INSTALL_OWNER_FILE"
+cp -- "$REPO_ROOT/gnome/metadata.json" "$INSTALL/"
+printf 'sentinel bundle\n' > "$INSTALL/extension.js"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "extra-line marker restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'sentinel bundle' ]] \
+  || fail 'extra-line marker restage replaced the install'
+ok 'restage refuses a marker with extra content'
+
+# A symlink anywhere in the gnome-shell/extensions path under the
+# XDG data root is refused before touching anything.
+fresh_case restage-path-symlink
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for path-symlink restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+mv -- "$DATA/gnome-shell" "$CASE/real-gnome-shell"
+ln -s -- "$CASE/real-gnome-shell" "$DATA/gnome-shell"
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "path-symlink restage exited $CODE, expected 1"
+assert_contains "$OUT" 'refusing to restage through a symlinked path component'
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'path-symlink restage modified the install through the symlink'
+ok 'restage refuses a symlinked component in the extensions path'
+
+# Unparseable metadata (jq failure) is refused, never guessed.
+fresh_case restage-jq-fail
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for jq-fail restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+DEV_GNOME_TEST_JQ_FAIL=1
+invoke --live-restage
+DEV_GNOME_TEST_JQ_FAIL=
+[[ "$CODE" -eq 1 ]] || fail "jq-fail restage exited $CODE, expected 1"
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'jq-fail restage modified the install'
+ok 'restage refuses when metadata cannot be parsed with jq'
+
+# Race: a foreign directory appears at $install between moving the
+# previous install aside and installing the new bundle. The
+# no-clobber rename must not nest the staged bundle inside it, must
+# not touch it, and must preserve the previous install in a backup
+# whose location is reported.
+fresh_case restage-foreign-race
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for foreign-race restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+rm -f -- "$WORK/mv-race.marker" "$WORK/mv.log" "$WORK/cp-race.marker"
+DEV_GNOME_TEST_MV_RACE=foreign
+invoke --live-restage
+DEV_GNOME_TEST_MV_RACE=
+[[ "$CODE" -eq 1 ]] || fail "foreign-race restage exited $CODE, expected 1"
+[[ -e "$WORK/mv-race.marker" ]] || fail 'foreign-race injection never fired (test harness broken)'
+[[ -d "$INSTALL" && ! -L "$INSTALL" ]] || fail 'foreign-race restage removed the foreign directory'
+[[ "$(cat "$INSTALL/foreign.txt")" == 'foreign sentinel' ]] \
+  || fail 'foreign-race restage modified the foreign directory'
+[[ -z "$(find "$INSTALL" -name extension.js -print -quit)" ]] \
+  || fail 'foreign-race restage nested the staged bundle inside the foreign directory'
+assert_contains "$OUT" 'inspect the preserved backup directory'
+backup_path="$(find "$(dirname -- "$INSTALL")" -maxdepth 2 -path '*/.omnitiler-restage-old.*/previous' -print -quit)"
+assert_contains "$OUT" "$(dirname -- "$backup_path")"
+[[ -n "$backup_path" && -f "$backup_path/extension.js" ]] \
+  || fail 'foreign-race restage did not preserve the previous install in a reported backup'
+[[ "$(cat "$backup_path/extension.js")" == 'previous bundle' ]] \
+  || fail 'preserved backup does not hold the previous bundle'
+[[ -f "$backup_path/metadata.json" && ! -L "$backup_path/metadata.json" ]] \
+  || fail 'preserved backup metadata.json missing or a symlink'
+assert_file_line "$backup_path/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
+ok 'restage preserves the previous install aside when a foreign directory blocks the install path'
+
+fresh_case restage-backup-race
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for backup-race restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+DEV_GNOME_TEST_MV_RACE=backup
+invoke --live-restage
+DEV_GNOME_TEST_MV_RACE=
+[[ "$CODE" -eq 1 ]] || fail "backup-race restage exited $CODE, expected 1"
+[[ -e "$WORK/mv-race.marker" ]] || fail 'backup-race injection never fired'
+[[ ! -e "$INSTALL" && ! -L "$INSTALL" ]] || fail 'rollback installed a foreign backup'
+backup_path="$(find "$(dirname -- "$INSTALL")" -maxdepth 2 -path '*/.omnitiler-restage-old.*/previous' -print -quit)"
+[[ "$(cat "$backup_path/foreign.txt")" == 'foreign sentinel' ]] || fail 'rollback modified a foreign backup'
+[[ "$(cat "$backup_path.saved/extension.js")" == 'previous bundle' ]] || fail 'rollback removed the displaced previous install'
+ok 'restage does not restore a backup whose identity changed'
+
+# Race: the gnome-shell ancestor is swapped for a symlink after the
+# bundle copy. Restage must recheck the whole path before creating
+# anything under it, refuse, and cleanup must not delete the foreign
+# tree by the stale ancestor path.
+fresh_case restage-ancestor-race
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for ancestor-race restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+rm -f -- "$WORK/cp-race.marker"
+DEV_GNOME_TEST_CP_RACE=ancestor
+invoke --live-restage
+DEV_GNOME_TEST_CP_RACE=
+[[ "$CODE" -eq 1 ]] || fail "ancestor-race restage exited $CODE, expected 1"
+[[ -e "$WORK/cp-race.marker" ]] || fail 'ancestor-race injection never fired (test harness broken)'
+assert_contains "$OUT" 'refusing to restage through a symlinked path component'
+[[ -L "$DATA/gnome-shell" ]] || fail 'ancestor-race restage removed the foreign symlink'
+[[ "$(cat "$DATA/foreign-tree/extensions/$UUID/foreign.txt" 2>/dev/null)" == 'foreign tree sentinel' ]] \
+  || fail 'ancestor-race restage deleted or modified the foreign tree'
+[[ "$(cat "$DATA/real-gnome-shell/extensions/$UUID/extension.js")" == 'previous bundle' ]] \
+  || fail 'ancestor-race restage modified the previous install'
+[[ -z "$(find "$DATA/foreign-tree" -name '.omnitiler-restage-*' -print -quit)" ]] \
+  || fail 'ancestor-race restage created staging directories inside the foreign tree'
+ok 'restage rechecks the path before staging and never deletes by a stale ancestor path'
+
+# Conflicting modes and restage without any install are refused.
+fresh_case restage-conflict
+invoke --live --live-restage
+[[ "$CODE" -eq 1 ]] || fail "conflicting live modes exited $CODE, expected 1"
+assert_contains "$OUT" 'choose only one of --live, --live-restage, --nested, --devkit and --live-remove-autostart'
+invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "restage with no install exited $CODE, expected 1"
+assert_contains "$OUT" 'refusing to restage'
+ok 'conflicting modes and restage without an install are refused'
 
 printf 'dev-gnome autostart self-test: %d passed\n' "$PASS"

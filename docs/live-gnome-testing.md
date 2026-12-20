@@ -112,6 +112,13 @@ A disable/enable cycle is not proof new code loaded.
    ```
    This stages the compiled extension and schema in the user extension
    directory; it does not enable the extension or start the broker.
+
+   To replace a build previously staged and marked by this script, use
+   `just dev-gnome --live-restage --scope-class OmniTilerTestWindow`.
+   Restaging refuses unmarked or mismatched installs, leaves the shortcut
+   recovery autostart entry alone, and does not reload the running Shell.
+   Builds staged before the ownership marker was added must be removed
+   separately before a fresh `--live` install.
 2. Log out and back into GNOME Wayland. Confirm Shell sees the new
    UUID with `gnome-extensions info omnitiler@omnitiler.com`. Record the
    journal cursor, then start the owned broker in a separate terminal:
@@ -239,8 +246,9 @@ Physical input, setting changes and the relogin are user-owned.
 4. **Drag.** Put two owned fixtures in adjacent tiles. Drag one across the
    other and release, then repeat between outputs with a fixture at the
    destination. Record the settled native frames, output and membership of
-   both fixtures, not just the dragged window's pointer position. Repeat
-   the same drag, press Escape before releasing, and record whether
+   both fixtures. For the release point, use terminal `report.gestureIngress.cursor`;
+   general `report.cursor` is null during grabs. Repeat the same drag,
+   press Escape before releasing, and record whether
    Mutter delivered a cancellation the extension could observe; there
    must be no OmniTiler drop plan. Also check that closing only the owned
    dragged fixture cancels the drop without rearranging a destination tile.
