@@ -663,6 +663,9 @@ fn conditional_restore_preserves_external_edits_and_revokes_approvals() {
     );
 
     let restore_plan = fixture.backend.plan_restore().expect("restore plan");
+    assert!(restore_plan.entries.iter().any(|row| {
+        row.0.starts_with("Revoke saved shortcut approval for ") && row.0.contains("minimize")
+    }));
     assert!(
         restore_plan
             .preserved_external_edits
@@ -1645,6 +1648,9 @@ fn unreadable_missing_schema_holder_keeps_restore_reachable() {
         .backend
         .plan_restore()
         .expect("restore preview with one unreadable holder");
+    assert!(restore_plan.entries.iter().any(|row| {
+        row.0.starts_with("Revoke saved shortcut approval for ") && row.0.contains("minimize")
+    }));
     assert!(
         restore_plan
             .entries

@@ -1276,15 +1276,10 @@ impl ShortcutHostBackend for GnomeShortcutBackend {
                 }
             }
         }
-        // Approval-only state (for example after disable returned the
-        // holders to their originals and dropped the ledger entries):
-        // the preview must still offer the explicit Restore that
-        // revokes the saved approvals, with no foreign read needed.
+        // Revocation is independent of foreign writes and ledger cleanup.
+        // Show it even if the holder will be preserved or has no preimage.
         if let Some(persisted) = &persisted {
             for approval in &persisted.approvals {
-                if entries.contains_key(&approval.holder) {
-                    continue;
-                }
                 let holder = ForeignShortcutKey::parse_ledger_key(&approval.holder)
                     .map_err(|error| invalid(error.to_string()))?;
                 preview_entries.push(RestoreEntryPreview(format!(
