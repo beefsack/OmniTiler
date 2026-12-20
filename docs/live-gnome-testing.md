@@ -165,9 +165,8 @@ Physical input, setting changes and the relogin are user-owned.
    Across both modes test a user-sticky fixture and an otherwise ordinary
    fixture crossing the output boundary. On the primary and in all-output mode
    check that readable user sticky is preserved. Mutter's secondary policy can
-   mask user sticky. Verify an ambiguous secondary fixture is left alone, while
-   a readable primary fixture tiles after the rebind. This verifies a hold, not
-   secondary tiling or user-sticky parity.
+   mask user sticky. Verify the ordinary fixture tiles on the proved static
+   secondary without treating its masked pin as a readable sticky value.
    Do not force a `null` workspace; if observed, retain it as such and verify
    ordinary operation recovers on the next readable event.
    To record the joined workspace facts, substitute the exact titles from the

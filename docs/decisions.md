@@ -118,6 +118,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-20: User decision: clarify [commit-time owner fencing](decisions/contract.md#fresh-handshake-and-wait-recovery) and [discovery supersession](porting/world-contract.md#gnome-lock-lifecycle), and ratify [narrow licence-text vendoring](decisions/development.md#third-party-notices).
 - 2026-12-20: User decision (#37, option (a)): [optional per-command renderer proof](decisions/contract.md#linux-broker-inline-command-batches) for queued and inline commands enables proved GNOME pager selection.
 - 2026-12-20: User decision: [GNOME Above](decisions/gnome.md#gnome-above-support) stays read-only for 0.1; native writes are deferred.
+- 2026-12-20: User decision: [GNOME own-schema shortcut keys](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) use `omnitiler-<token>`; action tokens are unchanged.
 - 2026-12-20: User decision: admit `sticky:null` windows on proved `PrimaryOnly` static secondaries for tiling ([workspaces](decisions/workspaces.md#workspace-scope-vocabulary)), enforce pin-preserving secondary-to-primary moves on GNOME ([GNOME workspaces](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), and prove single-workspace static secondaries by output identity under GN5 ([GN5](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging), [contract](porting/world-contract.md#first-capture-proof)).
 
 ## Tentative decisions
