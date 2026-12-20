@@ -55,10 +55,12 @@ class FakeSettingsImpl implements FakeSettings {
     private nextHandlerId = 1;
     private readonly schemaId: string;
 
-    constructor(params: { schema_id: string }) {
-        this.schemaId = params.schema_id;
-        gjsFake.mutterSchemaIds.push(params.schema_id);
-        if (params.schema_id === "org.gnome.mutter") {
+    constructor(params: { schema_id?: string; settings_schema?: unknown }) {
+        // A verified-schema construction carries no id string;
+        // the only such caller probes the interface schema first.
+        this.schemaId = params.schema_id ?? "org.gnome.desktop.interface";
+        gjsFake.mutterSchemaIds.push(this.schemaId);
+        if (this.schemaId === "org.gnome.mutter") {
             mutterHandlers.clear();
         }
     }
@@ -78,7 +80,12 @@ class FakeSettingsImpl implements FakeSettings {
         return 0;
     }
 
-    get_string(_key: string): string {
+    get_string(key: string): string {
+        // The interface accent gate reads the symbolic token;
+        // the GNOME default is blue. Other schemas return empty.
+        if (this.schemaId === "org.gnome.desktop.interface" && key === "accent-color") {
+            return gjsFake.interfaceAccentToken;
+        }
         return "";
     }
 
@@ -373,6 +380,24 @@ const GioDefault = {
     },
     Cancellable: FakeCancellable,
     Settings: FakeSettingsImpl,
+    SettingsSchemaSource: {
+        get_default(): unknown {
+            if (gjsFake.interfaceSchemaProbe === "unavailable") {
+                return null;
+            }
+            return {
+                lookup: (id: string): unknown => {
+                    if (id !== "org.gnome.desktop.interface" || gjsFake.interfaceSchemaProbe === "absent") {
+                        return null;
+                    }
+                    return {
+                        has_key: (key: string): boolean =>
+                            !(gjsFake.interfaceSchemaProbe === "nokey" && key === "accent-color"),
+                    };
+                },
+            };
+        },
+    },
     DesktopAppInfo: Object.assign(fakeDesktopAppInfoNew, {
         new: fakeDesktopAppInfoNew,
         new_from_filename: fakeDesktopAppInfoNewFromFilename,

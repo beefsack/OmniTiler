@@ -160,6 +160,44 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
+    it("setHighlightStyle repaints only the current row colour; unchanged is a no-op", () => {
+        enablePagerSurface();
+        const pager = new GnomeTopBarPager();
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1", current: true }), ws({ id: "ws-b", label: "2" })] },
+        ];
+        pager.update(rows, "rev-1");
+        const menu = menuOf(pager);
+        const current = menu.items[1] as PopupMenuItem;
+        assert.equal(current.label.style, "font-weight: bold;");
+        pager.setHighlightStyle("#123456");
+        // Immediate in-place repaint: same item, same menu, no
+        // new reply/update needed, and no rebuild follows.
+        assert.equal(menu.items[1], current);
+        assert.equal(current.label.style, "font-weight: bold; color: #123456;");
+        assert.equal((menu.items[2] as PopupMenuItem).label.style, null);
+        const afterFirst = [...menu.items];
+        pager.update(rows, "rev-1");
+        for (let i = 0; i < afterFirst.length; i += 1) {
+            assert.equal(menu.items[i], afterFirst[i]);
+        }
+        // Same colour again: no repaint churn, identity preserved.
+        pager.setHighlightStyle("#123456");
+        pager.update(rows, "rev-1");
+        for (let i = 0; i < afterFirst.length; i += 1) {
+            assert.equal(menu.items[i], afterFirst[i]);
+        }
+        // Theme token passes through verbatim for St to resolve,
+        // again in place on the same item.
+        pager.setHighlightStyle("-st-accent-color");
+        assert.equal(menu.items[1], current);
+        assert.equal(current.label.style, "font-weight: bold; color: -st-accent-color;");
+        pager.update(rows, "rev-1");
+        assert.equal(menu.items[1], current);
+        pager.dispose();
+    });
+
     it("skips rebuild for identical visible rows even when the revision bumps", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();

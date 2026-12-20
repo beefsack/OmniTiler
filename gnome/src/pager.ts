@@ -26,6 +26,7 @@ import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import type { PopupMenuItemLike } from "resource:///org/gnome/shell/ui/popupMenu.js";
+import { pagerHighlightStyle } from "./appearance";
 import {
     isCanonicalU64,
     isOpaqueId,
@@ -116,6 +117,12 @@ export class GnomeTopBarPager {
     private menuGeneration = 0;
     private attached = false;
     private disposed = false;
+    private highlightColor: string | null = null;
+    // Label widgets of the currently rendered current rows, kept
+    // so a stored highlight change repaints them in place (same
+    // menu, same click generation) instead of waiting for the
+    // next reply-driven update. Reset on every rebuild/clear.
+    private currentRowLabels: Array<{ set_style?: (style: string | null) => void }> = [];
 
     constructor(options: GnomeTopBarPagerOptions = {}) {
         this.logger = options.logger ?? silentLogger;
@@ -186,6 +193,38 @@ export class GnomeTopBarPager {
         }
     }
 
+    // Host-local stored-colour push (border theme switch never
+    // reaches here): remember the resolved highlight and repaint
+    // the already-rendered current rows in place - same menu,
+    // same items, same activation generation; the fingerprint's
+    // highlight segment moves with the colour so the next update
+    // does not rebuild for this change alone. The pager is text
+    // rows only (no miniatures are painted), so the current-row
+    // highlight is the whole repaint surface. Runs only on
+    // stored-change signals, never per frame; when nothing is
+    // rendered yet the colour simply rides the next rebuild.
+    setHighlightStyle(color: string): void {
+        if (this.disposed || this.highlightColor === color) {
+            return;
+        }
+        this.highlightColor = color;
+        const style = `font-weight: bold; ${pagerHighlightStyle(color)}`;
+        for (const label of this.currentRowLabels) {
+            try {
+                if (typeof label.set_style === "function") {
+                    label.set_style(style);
+                }
+            } catch (error) {
+                void error;
+            }
+        }
+        if (this.fingerprint !== null) {
+            const lines = this.fingerprint.split("\n");
+            lines[1] = `highlight=${JSON.stringify(color)}`;
+            this.fingerprint = lines.join("\n");
+        }
+    }
+
     // Passive rendering: redraw only when what actually paints or
     // acts changes. The fingerprint covers the rendered fields
     // (output, workspace identity, label, current ornament,
@@ -209,7 +248,10 @@ export class GnomeTopBarPager {
         }
         const revValid = isCanonicalU64(rev);
         const renderGeneration = this.readGeneration();
-        const parts: string[] = [`gen=${renderGeneration}`];
+        const parts: string[] = [
+            `gen=${renderGeneration}`,
+            `highlight=${JSON.stringify(this.highlightColor ?? "")}`,
+        ];
         const plan: boolean[] = [];
         for (const output of rows) {
             parts.push(`out=${JSON.stringify(output.out)}`);
@@ -242,6 +284,7 @@ export class GnomeTopBarPager {
             // only after the replacement menu is fully built.
             this.menuGeneration += 1;
             this.fingerprint = null;
+            this.currentRowLabels = [];
             menu.removeAll();
             const pending: Array<{ readonly item: PopupMenuItemLike; readonly out: string; readonly wsId: string }> = [];
             const settingsItem = this.buildSettingsItem();
@@ -269,8 +312,12 @@ export class GnomeTopBarPager {
                     if (ws.current) {
                         try {
                             const styled = item.label ?? item.label_actor;
+                            const highlight = this.highlightColor !== null
+                                ? pagerHighlightStyle(this.highlightColor)
+                                : null;
                             if (styled !== null && styled !== undefined && typeof styled.set_style === "function") {
-                                styled.set_style("font-weight: bold;");
+                                styled.set_style(highlight !== null ? `font-weight: bold; ${highlight}` : "font-weight: bold;");
+                                this.currentRowLabels.push(styled);
                             }
                         } catch (error) {
                             void error;
@@ -399,6 +446,7 @@ export class GnomeTopBarPager {
             return;
         }
         this.menuGeneration += 1;
+        this.currentRowLabels = [];
         const menu = this.button.menu;
         if (menu === null) {
             this.fingerprint = null;
@@ -418,6 +466,7 @@ export class GnomeTopBarPager {
             return;
         }
         this.menuGeneration += 1;
+        this.currentRowLabels = [];
         this.disposed = true;
         this.attached = false;
         const button = this.button;

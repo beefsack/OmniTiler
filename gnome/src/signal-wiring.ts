@@ -22,7 +22,8 @@ import {
     wireWindow,
     type SignalTarget,
 } from "./capture-loop";
-import { EXTENSION_SETTINGS_KEYS, clearRetained, readExtensionBool, readWorkspaceGates, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
+import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
+import { EXTENSION_SETTINGS_KEYS, clearRetained, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 
@@ -230,5 +231,34 @@ export function wireSignals(state: RuntimeState): void {
                 noteSettingsChanged(state);
             }, bag);
         }
+        // Host-local appearance keys repaint resolved colours in
+        // place only: no snapshot, no capture, no bind. The shared
+        // handler re-resolves once per signal burst and restyles
+        // only when a resolved colour or the preview switch moved.
+        const onAppearanceChanged = (): void => {
+            if (state.disposed) {
+                return;
+            }
+            if (refreshStateAppearance(state)) {
+                state.presentation?.restyleAppearance();
+            }
+        };
+        for (const key of APPEARANCE_EXTENSION_KEYS) {
+            connectSafe(extSettings as SignalTarget, `changed::${key}`, onAppearanceChanged, bag);
+        }
+    }
+    const interfaceSettings = state.interfaceSettings;
+    if (interfaceSettings !== null) {
+        // System accent token (read-only): theme surfaces repaint
+        // through the same in-place restyle; configured colours
+        // underneath stay untouched.
+        connectSafe(interfaceSettings as SignalTarget, "changed::accent-color", (): void => {
+            if (state.disposed) {
+                return;
+            }
+            if (refreshStateAppearance(state)) {
+                state.presentation?.restyleAppearance();
+            }
+        }, bag);
     }
 }

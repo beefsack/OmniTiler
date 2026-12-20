@@ -287,10 +287,17 @@ class FakeOverlayActor extends FakeActorBase implements NativeOverlayActorLike {
     trans: readonly [number, number, number] = [0, 0, 0];
     scaleV: readonly [number, number] = [1, 1];
     pivotV: readonly [number, number] = [0, 0];
+    style: string | null = null;
+    styleCalls = 0;
     hideCalls = 0;
     showCalls = 0;
     showThrows = false;
     destroyCalls = 0;
+
+    set_style(style: string | null): void {
+        this.styleCalls += 1;
+        this.style = style;
+    }
 
     hide(): void {
         this.hideCalls += 1;
@@ -349,6 +356,8 @@ interface WindowEntry {
 
 interface HarnessOptions {
     readonly underlayMode?: "omit" | "flag" | "fn";
+    readonly kindStyles?: Partial<Record<GnomeOverlayKind, string | null>>;
+    readonly previewEnabled?: boolean;
 }
 
 interface Harness {
@@ -359,6 +368,8 @@ interface Harness {
     readonly created: Record<GnomeOverlayKind, FakeOverlayActor[]>;
     readonly borderStyles: Array<{ width: number | null; radius: number | null }>;
     overview: boolean;
+    kindStyles: Record<GnomeOverlayKind, string | null>;
+    previewEnabled: boolean;
     overlayShowThrows: boolean;
     underlayAccepted: boolean;
     currentHook: ((win: string) => LiveWindowJoin | null | undefined) | null;
@@ -382,6 +393,12 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     const borderStyles: Array<{ width: number | null; radius: number | null }> = [];
     const state = {
         overview: false,
+        kindStyles: {
+            border: options.kindStyles?.border ?? null,
+            underlay: options.kindStyles?.underlay ?? null,
+            preview: options.kindStyles?.preview ?? null,
+        } as Record<GnomeOverlayKind, string | null>,
+        previewEnabled: options.previewEnabled ?? true,
         overlayShowThrows: false,
         underlayAccepted: false,
         currentHook: null as Harness["currentHook"],
@@ -425,6 +442,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         applyBorderStyle: (_actor: NativeOverlayActorLike, border: WorldPresentationBorder): void => {
             borderStyles.push({ width: border.width, radius: border.radius });
         },
+        kindStyle: (kind: GnomeOverlayKind): string | null => state.kindStyles[kind],
+        previewEnabled: (): boolean => state.previewEnabled,
     };
     const harness: Harness = {
         renderer: new GnomeOverlayRenderer(host),
@@ -435,6 +454,18 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         borderStyles,
         get overview(): boolean {
             return state.overview;
+        },
+        get kindStyles(): Record<GnomeOverlayKind, string | null> {
+            return state.kindStyles;
+        },
+        set kindStyles(value: Record<GnomeOverlayKind, string | null>) {
+            state.kindStyles = value;
+        },
+        get previewEnabled(): boolean {
+            return state.previewEnabled;
+        },
+        set previewEnabled(value: boolean) {
+            state.previewEnabled = value;
         },
         set overview(value: boolean) {
             state.overview = value;
@@ -1318,6 +1349,111 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         assert.equal(harness.overlay("border").visibleFlag, false);
         entry.window.emit("position-changed");
         assert.equal(entry.window.handlerCount(), 0);
+    });
+
+    it("restyle repaints stored kind styles in place without a new accept", () => {
+        const harness = makeHarness({
+            kindStyles: {
+                underlay: "background-color: rgba(1, 2, 3, 0.4);",
+                preview: "background-color: rgba(4, 5, 6, 0.25);",
+            },
+        });
+        harness.underlayAccepted = true;
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
+        const accepted = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
+        assert.equal(accepted.underlayShown, true);
+        assert.equal(accepted.previewShown, true);
+        const underlay = harness.overlay("underlay");
+        const preview = harness.overlay("preview");
+        assert.equal(underlay.style, "background-color: rgba(1, 2, 3, 0.4);");
+        assert.equal(preview.style, "background-color: rgba(4, 5, 6, 0.25);");
+
+        harness.kindStyles = {
+            border: null,
+            underlay: "background-color: rgba(7, 8, 9, 0.4);",
+            preview: "background-color: rgba(10, 11, 12, 0.25);",
+        };
+        const restyled = harness.renderer.restyle();
+        assert.equal(restyled.underlayShown, true);
+        assert.equal(restyled.previewShown, true);
+        assert.equal(underlay.style, "background-color: rgba(7, 8, 9, 0.4);");
+        assert.equal(preview.style, "background-color: rgba(10, 11, 12, 0.25);");
+        assert.equal(underlay.visibleFlag, true);
+        assert.equal(preview.visibleFlag, true);
+
+        // Unchanged styles are not re-pushed.
+        const underlayCalls = underlay.styleCalls;
+        const previewCalls = preview.styleCalls;
+        harness.renderer.restyle();
+        assert.equal(underlay.styleCalls, underlayCalls);
+        assert.equal(preview.styleCalls, previewCalls);
+    });
+
+    it("previewEnabled gates at evaluate; paint-only restyle never shows; disable retires only the preview lane", () => {
+        const harness = makeHarness({ previewEnabled: false });
+        harness.underlayAccepted = true;
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
+        const input = acceptInput(projection({ underlay: found }), validPreview());
+        const accepted = harness.renderer.accept(input);
+        assert.equal(accepted.previewShown, false);
+        assert.equal(accepted.borderShown, true);
+        assert.equal(accepted.underlayShown, true);
+        assert.equal(harness.created.preview.length, 0);
+
+        // Paint-only restyle after re-enable must not show or
+        // allocate the preview: only a fresh accept can.
+        harness.previewEnabled = true;
+        const restyled = harness.renderer.restyle();
+        assert.equal(restyled.previewShown, false);
+        assert.equal(restyled.borderShown, true);
+        assert.equal(restyled.underlayShown, true);
+        assert.equal(harness.created.preview.length, 0);
+
+        const shown = harness.renderer.accept(input);
+        assert.equal(shown.previewShown, true);
+        assert.equal(harness.overlay("preview").visibleFlag, true);
+
+        // Disable: restyle retires only the preview; the valid
+        // border and underlay keep their paint untouched.
+        harness.previewEnabled = false;
+        const retired = harness.renderer.restyle();
+        assert.equal(retired.previewShown, false);
+        assert.equal(retired.borderShown, true);
+        assert.equal(retired.underlayShown, true);
+        assert.equal(harness.overlay("preview").visibleFlag, false);
+        assert.equal(harness.overlay("border").visibleFlag, true);
+        assert.equal(harness.overlay("underlay").visibleFlag, true);
+
+        // Re-enable + restyle and re-enable + restack both stay
+        // hidden: the retained preview was retired, so no path
+        // revives it without a fresh accepted preview.
+        harness.previewEnabled = true;
+        assert.equal(harness.renderer.restyle().previewShown, false);
+        const restacked = harness.renderer.restack();
+        assert.equal(restacked.previewShown, false);
+        assert.equal(restacked.borderShown, true);
+        assert.equal(restacked.underlayShown, true);
+        assert.equal(harness.overlay("preview").visibleFlag, false);
+
+        // A fresh accept carrying a preview re-arms the lane.
+        const rearmed = harness.renderer.accept(input);
+        assert.equal(rearmed.previewShown, true);
+        assert.equal(harness.overlay("preview").visibleFlag, true);
+    });
+
+    it("border actor never receives the raw border colour as its stylesheet", () => {
+        const harness = makeHarness({ kindStyles: { border: "#aabbcc" } });
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        const accepted = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(accepted.borderShown, true);
+        const border = harness.overlay("border");
+        // The bare colour is a style key only; the actor style
+        // comes solely from the full applyBorderStyle declaration.
+        assert.equal(border.styleCalls, 0);
+        assert.equal(border.style, null);
+        assert.ok(harness.borderStyles.length > 0);
     });
 
     it("tears down every connection and actor on destroy and stays inert afterwards", () => {

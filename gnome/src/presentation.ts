@@ -32,6 +32,12 @@ import {
     type NativeWindowGroupLike,
     type NativeWindowLike,
 } from "./overlays";
+import {
+    FALLBACK_APPEARANCE,
+    previewStyle,
+    underlayStyle,
+    type GnomeAppearance,
+} from "./appearance";
 import type { GnomeTopBarPager } from "./pager";
 import type { ActiveGrabFacts } from "./input";
 import { stableSequenceId, windowLivenessOk, type ObserveSnapshot } from "./observe";
@@ -47,14 +53,6 @@ import type { OmnitilerLogger } from "./log";
 // capture/restack) and never latch this gate off.
 export const UNDERLAY_LIVE_TRIAL_ENABLED = true;
 
-// Shared underlay fill (Qt `#AARRGGBB` 0x66/0x2a/0x82/0xda read as
-// CSS rgba(42, 130, 218, 0.4); CSS has no #AARRGGBB form) and
-// the GNOME Adwaita accent for border/preview paint. Core carries
-// border width/radius but no color lane, so paint color is the
-// host's own style choice, applied only through the St style string.
-const UNDERLAY_STYLE = "background-color: rgba(42, 130, 218, 0.4);";
-const PREVIEW_STYLE = "background-color: rgba(53, 132, 228, 0.30); border: 2px solid #3584e4;";
-const BORDER_COLOR = "-st-accent-color";
 
 // Bounds mirroring the core presentation lanes (KWin precedent):
 // stack order truncates at the core order cap, frames at the tighter
@@ -106,17 +104,14 @@ function setWidgetStyle(widget: StWidgetLike, style: string): void {
 // Lazy St factory for the renderer: a throw here is the honest
 // relief valve (renderer strict-hides that kind), never a guess.
 function createOverlayWidget(kind: GnomeOverlayKind): NativeOverlayActorLike {
+    void kind;
     const st = St as unknown as StModuleLike;
     if (typeof st.Widget !== "function") {
         throw new Error("St.Widget unavailable");
     }
-    const style = kind === "underlay" ? UNDERLAY_STYLE : kind === "preview" ? PREVIEW_STYLE : null;
-    // No constructor `style` bag: the setter below is the only
-    // style surface this factory relies on.
+    // No constructor `style` bag and no factory style: the
+    // renderer's host kindStyle setter is the only style surface.
     const widget = new st.Widget({ reactive: false });
-    if (style !== null) {
-        setWidgetStyle(widget, style);
-    }
     return widget as unknown as NativeOverlayActorLike;
 }
 
@@ -152,6 +147,7 @@ function applyBorderStyle(
     actor: NativeOverlayActorLike,
     border: WorldPresentation["border"],
     stage: unknown,
+    color: string,
 ): void {
     const widget = actor as unknown as StWidgetLike;
     const width = typeof border.width === "number" && border.width >= 0 ? border.width : 0;
@@ -159,7 +155,7 @@ function applyBorderStyle(
     const factor = themeScaleFactor(stage);
     setWidgetStyle(
         widget,
-        `border: ${cssPxFromActorUnits(width, factor)} solid ${BORDER_COLOR}; border-radius: ${cssPxFromActorUnits(radius, factor)}; background-color: rgba(0, 0, 0, 0);`,
+        `border: ${cssPxFromActorUnits(width, factor)} solid ${color}; border-radius: ${cssPxFromActorUnits(radius, factor)}; background-color: rgba(0, 0, 0, 0);`,
     );
 }
 
@@ -196,6 +192,11 @@ export interface PresentationAdapterPort {
     readonly tokenOfActor: (actor: unknown) => string | null;
     // Live Shell stage for St theme scale reads, or null.
     readonly stage: () => unknown;
+    // Stored-colour appearance, seeded before first paint and
+    // refreshed only by stored-change signals; read fresh at
+    // paint/restyle time. Always present: unreadable storage
+    // resolves to the single fallback tier in appearance.ts.
+    readonly appearance: () => GnomeAppearance;
     readonly log: OmnitilerLogger;
 }
 
@@ -221,6 +222,7 @@ export interface PresentationPortHost {
     readonly focusedWindowObject: () => unknown;
     readonly invalidWatermark: () => string;
     readonly structuralWatermark: () => string;
+    readonly appearance: () => GnomeAppearance;
     readonly log: OmnitilerLogger;
 }
 
@@ -415,6 +417,7 @@ export function createNativePresentationPort(host: PresentationPortHost): Presen
                 return null;
             }
         },
+        appearance: host.appearance,
         log: host.log,
     };
 }
@@ -430,6 +433,7 @@ export interface OverlayRendererLike {
     accept(input: GnomeOverlayAcceptInput): GnomeOverlayAcceptResult;
     hideRetired(input: GnomeOverlayAcceptInput, kinds: readonly GnomeOverlayKind[]): GnomeOverlayAcceptResult;
     restack(): GnomeOverlayAcceptResult;
+    restyle?(): GnomeOverlayAcceptResult;
     invalidate(): void;
     destroy(): void;
 }
@@ -591,6 +595,13 @@ export class GnomePresentationAdapter {
     private lastResult: GnomeOverlayAcceptResult | null = null;
     private suspendedOutput: string | null = null;
     private underlayDiagEpisode = false;
+    // Style strings memoised per resolved appearance object:
+    // the host returns the same object until a stored-change
+    // signal refreshes it, so accept/restack evaluations reuse
+    // the strings instead of rebuilding them per call.
+    private cachedAppearance: GnomeAppearance | null = null;
+    private cachedUnderlayStyle = "";
+    private cachedPreviewStyle = "";
 
     constructor(
         port: PresentationAdapterPort,
@@ -642,8 +653,24 @@ export class GnomePresentationAdapter {
                     void error;
                     stage = null;
                 }
-                applyBorderStyle(actor, border, stage);
+                applyBorderStyle(actor, border, stage, this.currentAppearance().colors.border);
             },
+            kindStyle: (kind: GnomeOverlayKind): string | null => {
+                const appearance = this.currentAppearance();
+                if (kind === "border") {
+                    return appearance.colors.border;
+                }
+                if (kind === "underlay" || kind === "preview") {
+                    if (this.cachedAppearance !== appearance) {
+                        this.cachedAppearance = appearance;
+                        this.cachedUnderlayStyle = underlayStyle(appearance.colors);
+                        this.cachedPreviewStyle = previewStyle(appearance.colors);
+                    }
+                    return kind === "underlay" ? this.cachedUnderlayStyle : this.cachedPreviewStyle;
+                }
+                return null;
+            },
+            previewEnabled: (): boolean => this.currentAppearance().dragPreviewEnabled,
         };
         this.renderer = options.createRenderer !== undefined
             ? options.createRenderer(host)
@@ -759,9 +786,15 @@ export class GnomePresentationAdapter {
             this.port.log.warn("event=presentation-structurally-fenced-hidden");
         }
         this.suspendedOutput = presentation.suspendedOutput;
-        const preview = structuralMismatch ? null : this.validatePreview(reply.dragPreview);
+        const previewEnabled = this.previewEnabled();
+        const preview = structuralMismatch || !previewEnabled
+            ? null
+            : this.validatePreview(reply.dragPreview);
         this.lastPresentation = adjusted;
-        this.lastPreviewRaw = structuralMismatch ? null : reply.dragPreview;
+        // A preview accepted while the switch is off is retired
+        // at the lane, never retained for a later re-enable:
+        // only a fresh accepted reply can arm one again.
+        this.lastPreviewRaw = structuralMismatch || !previewEnabled ? null : reply.dragPreview;
         let result: GnomeOverlayAcceptResult;
         try {
             result = this.renderer.accept({
@@ -780,6 +813,41 @@ export class GnomePresentationAdapter {
             this.projectPager(presentation);
         }
         return result;
+    }
+
+    // Stored appearance changed: repaint resolved colours in
+    // place from retained shapes (no fresh reply, no capture).
+    // Disabling the drag preview retires only the preview lane
+    // (renderer strict-hides it and drops its retained input;
+    // the raw copy drops here too) while border/underlay keep
+    // their valid paint; re-enabling never resurrects it
+    // without a fresh accepted reply.
+    restyleAppearance(): void {
+        if (this.disposed) {
+            return;
+        }
+        if (this.pager !== null) {
+            try {
+                this.pager.setHighlightStyle?.(this.currentAppearance().colors.pagerHighlight);
+            } catch (error) {
+                void error;
+            }
+        }
+        if (!this.previewEnabled()) {
+            this.lastPreviewRaw = null;
+        }
+        if (typeof this.renderer.restyle !== "function" || this.lastPresentation === null) {
+            return;
+        }
+        let result: GnomeOverlayAcceptResult;
+        try {
+            result = this.renderer.restyle();
+        } catch (error) {
+            void error;
+            return;
+        }
+        this.lastResult = result;
+        this.observeUnderlay(result, this.lastPresentation.underlay);
     }
 
     // Display 'restacked': re-pin/re-prove from the retained input.
@@ -1009,6 +1077,21 @@ export class GnomePresentationAdapter {
         this.lastResult = null;
         this.pendingWitness = null;
         this.suspendedOutput = null;
+    }
+
+    private currentAppearance(): GnomeAppearance {
+        try {
+            return this.port.appearance();
+        } catch (error) {
+            void error;
+            return FALLBACK_APPEARANCE;
+        }
+    }
+
+    private previewEnabled(): boolean {
+        // currentAppearance already absorbs a throwing port read
+        // into the fallback tier, so no second catch lives here.
+        return this.currentAppearance().dragPreviewEnabled === true;
     }
 
     private projectPager(presentation: WorldPresentation): void {

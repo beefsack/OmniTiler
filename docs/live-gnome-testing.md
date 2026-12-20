@@ -458,6 +458,21 @@ available diagnostics don't distinguish the two, mark that part unverified.
       Log in normally with OmniTiler disabled and check that the GNOME
       autostart recovery restores the key without starting the planner.
       Do not kill the user's Shell to simulate a fresh login.
+11. **Appearance.** In the disposable fixture-only login, the user records
+    and restores the original OmniTiler appearance and GNOME accent
+    settings. With the extension enabled, change the border and underlay
+    colours and verify each changes on the appropriate visible surface
+    without rebinding. Set different custom colours for the border and
+    current workspace label in the top-bar pager. Switch theme accent on
+    for one surface at a time, change the GNOME accent, and check only the
+    opted-in surface follows it. Open the menu before changing appearance;
+    check inactive rows stay unchanged and selection still works.
+    During an owned fixture drag with a valid preview, change the preview
+    colour, switch the preview off and back on, and verify no stale
+    preview after cancel or release. With fullscreen suppressing the
+    overlays, change the colours and check they stay hidden. Disable the
+    extension and verify no OmniTiler chrome remains; change the appearance
+    again while disabled and confirm a fresh enable uses the new values.
 
 Record separate pass, failure or unverified results; follow
 [Recovery and Teardown](#recovery-and-teardown).

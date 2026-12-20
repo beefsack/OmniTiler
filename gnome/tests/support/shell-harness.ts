@@ -12,6 +12,7 @@ import { captureObservation, type ObserveSnapshot, type OutputIdentityRow } from
 import { GnomePresentationAdapter, type OverlayRendererLike, type PresentationAdapterPort } from "../../src/presentation";
 import { GNOME_SHORTCUT_CATALOG } from "../../src/shortcuts";
 import type { ActiveGrabFacts } from "../../src/input";
+import { FALLBACK_APPEARANCE, type GnomeAppearance } from "../../src/appearance";
 import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
 import type { GnomeTopBarPager } from "../../src/pager";
 import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
@@ -68,6 +69,9 @@ const SETTINGS_BOOL_DEFAULTS: Record<string, boolean> = {
     "underlay-enabled": true,
     "cursor-warp": false,
     "focus-follows-cursor": false,
+    "border-use-theme": true,
+    "drag-preview-enabled": true,
+    "pager-highlight-use-theme": true,
 };
 
 const SETTINGS_INT_DEFAULTS: Record<string, number> = {
@@ -83,6 +87,10 @@ const SETTINGS_DOUBLE_DEFAULTS: Record<string, number> = {
 };
 
 const SETTINGS_STRING_DEFAULTS: Record<string, string> = {
+    "border-color": "#2a82da",
+    "underlay-color": "#662a82da",
+    "drag-preview-color": "#402a82da",
+    "pager-highlight-color": "#2a82da",
     "move-same-axis": "group-with-neighbor",
     "admission-born-maximized": "tile-on-launch",
     "admission-fixed-size": "both-axes-fixed",
@@ -456,6 +464,13 @@ export class FakeOverlayRenderer implements OverlayRendererLike {
         return this.result;
     }
 
+    restyleCount = 0;
+
+    restyle(): GnomeOverlayAcceptResult {
+        this.restyleCount += 1;
+        return this.result;
+    }
+
     invalidate(): void {
         this.invalidateCount += 1;
     }
@@ -466,6 +481,7 @@ export class FakeOverlayRenderer implements OverlayRendererLike {
 }
 
 export interface AdapterHarnessState {
+    appearance: GnomeAppearance | null;
     watermark: string;
     structural: string;
     grab: ActiveGrabFacts | null;
@@ -483,17 +499,24 @@ export function makeAdapterHarness(): {
     adapter: GnomePresentationAdapter;
     renderer: FakeOverlayRenderer;
     state: AdapterHarnessState;
-    pagerState: { updates: unknown[]; clears: number; disposed: boolean };
+    pagerState: { updates: unknown[]; clears: number; disposed: boolean; highlights: string[] };
 } {
     const renderer = new FakeOverlayRenderer();
-    const pagerState = { updates: [] as unknown[], clears: 0, disposed: false };
+    const pagerState = {
+        updates: [] as unknown[],
+        clears: 0,
+        disposed: false,
+        highlights: [] as string[],
+    };
     const pager = {
         ready: true,
         updatePresentation: (p: unknown): void => { pagerState.updates.push(p); },
+        setHighlightStyle: (color: string): void => { pagerState.highlights.push(color); },
         clear: (): void => { pagerState.clears += 1; },
         dispose: (): void => { pagerState.disposed = true; },
     } as unknown as GnomeTopBarPager;
     const state: AdapterHarnessState = {
+        appearance: null,
         watermark: "1",
         structural: "0",
         grab: null,
@@ -527,6 +550,7 @@ export function makeAdapterHarness(): {
         invalidWatermark: (): string => state.watermark,
         structuralWatermark: (): string => state.structural,
         tokenOfActor: (actor: unknown): string | null => state.tokens.get(actor) ?? null,
+        appearance: (): GnomeAppearance => state.appearance ?? FALLBACK_APPEARANCE,
         stage: (): unknown => null,
         log: logger,
     };
@@ -597,15 +621,17 @@ export function m3Setup(winSeq = 71): {
     return { manager, win, display, scope, group, ext: new OmnitilerExtension(), widgetsBefore };
 }
 
-export function m3BorderWidget(widgetsBefore: number): FakeStWidget | undefined {
+export function m3BorderWidget(widgetsBefore: number, needle = "-st-accent-color"): FakeStWidget | undefined {
     return FakeStWidget.instances.slice(widgetsBefore).find(
-        (w) => typeof w.style === "string" && w.style.includes("-st-accent-color"),
+        (w) => typeof w.style === "string" && w.style.includes(needle),
     );
 }
 
 export function m3PreviewWidget(widgetsBefore: number): FakeStWidget | undefined {
+    // Stored drag-preview default #402a82da renders with the
+    // unrounded alpha 64/255 in both fill and border.
     return FakeStWidget.instances.slice(widgetsBefore).find(
-        (w) => typeof w.style === "string" && w.style.includes("0.30"),
+        (w) => typeof w.style === "string" && w.style.includes("rgba(42, 130, 218, 0.25098039215686274)"),
     );
 }
 

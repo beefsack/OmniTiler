@@ -91,6 +91,11 @@ export const gjsFake = {
     waylandPresent: true,
     settings: null as FakeSettings | null,
     mutterSchemaIds: [] as string[],
+    interfaceAccentToken: "blue" as string,
+    // SettingsSchemaSource probe verdict for the interface
+    // schema: present / absent schema / missing accent key /
+    // probe API unavailable (get_default null).
+    interfaceSchemaProbe: "present" as "present" | "absent" | "nokey" | "unavailable",
     mutterBooleans: new Map<string, boolean>(),
     // When true, Mutter-schema boolean reads throw (unreadable
     // settings): the M1 withhold-authority path.
@@ -146,6 +151,8 @@ export const gjsFake = {
         this.waylandPresent = true;
         this.settings = null;
         this.mutterSchemaIds = [];
+        this.interfaceAccentToken = "blue";
+        this.interfaceSchemaProbe = "present";
         this.mutterBooleans = new Map<string, boolean>([
             ["workspaces-only-on-primary", false],
             ["dynamic-workspaces", true],

@@ -78,6 +78,15 @@ fixtures retain marked info, warning and debug events for both supported
 units and reject unmarked or unsafe messages. The canonical and symbolic
 logos reproduce with `node scripts/generate-icon.mjs --symbolic`.
 
+## Appearance preferences
+
+Apply stored border, underlay, drag preview and pager appearance in Shell
+on enable and on settings events. Offline actor and Shell-entry tests cover
+in-place repaint, independent theme switches, preview retirement and
+signal teardown. Leave native pixels and Shell signal delivery to the
+[real-session leg](../live-gnome-testing.md#real-session-m4-acceptance).
+The settings schema, Rust writer and world contract are unchanged.
+
 ## Shortcut reconciliation and recovery
 
 - Reuse GN3 discovery for the extension schema and resolve the desktop's
@@ -96,7 +105,27 @@ logos reproduce with `node scripts/generate-icon.mjs --symbolic`.
   [real-session leg](../live-gnome-testing.md#real-session-m4-acceptance)
   needs separate authorisation for foreign-setting writes.
 
-### Decisions for external review
+## Decisions for external review
+
+### Appearance
+
+- Use the Shell's native St accent for the border and existing current
+  workspace pager label, with independent theme switches. Read the
+  interface preference without writing it and only after proving its schema
+  and key exist. Otherwise, use the configured colour. Shell itself
+  refreshes St accent styles when the system changes. Keep the pager
+  text-only; no new miniature or selection policy.
+- Accept only the catalog hex forms before producing St styles. Preserve
+  each stored alpha byte through St's RGBA conversion. Keep schema
+  defaults as the paint fallback for malformed native values, without
+  changing storage or accepting arbitrary CSS.
+- Repaint only the retained, visible surfaces in place. Do not request a
+  new world, change a menu selection proof, or revisit visibility from a
+  style signal. Turning the drag preview off retires only its own lane;
+  turning it on waits for the next accepted preview rather than restoring
+  old geometry.
+
+### Shortcut implementation
 
 - Persist authored shortcut intent and the exact approved foreign vectors in
   one extension GSettings key, separate from the action arrays consumed by

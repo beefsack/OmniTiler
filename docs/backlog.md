@@ -88,7 +88,6 @@ all three ports pass offline and fixture suites with major responsiveness gains.
   - `[host: linux, gnome]` When GNOME shortcut Apply would release an owned foreign chord, surface the backend's Restore-first blocker, offer the existing explicit Restore preview and confirmation, then refresh the staged Apply preview.
   - `[host: all]` Wire the new OmniTiler logo (`assets/icons/omnitiler.svg` / `scripts/generate-icon.mjs`) into `omnitiler-settings` window chrome (`iced::window::icon`) and Linux `com.omnitiler.Settings.desktop`.
   - `[host: linux, gnome]` Wire the GNOME backend into the full Settings UI and ship `com.omnitiler.Settings.desktop`. Verify the GNOME preferences window launches the installed application, changes made in full Settings are reflected in the preferences window, and debug changes and diagnostics export work through the full UI.
-  - `[host: linux, gnome]` Apply stored GNOME appearance preferences for border and underlay colours, theme accent, drag-preview enable and colour, and pager highlight colour and theme accent in the Shell presentation adapter.
   - Wire thin host entry shims and delete legacy UIs (respecting cutover gates above):
     - `[host: linux, kde]` KDE (`S2`): direct safe-Rust `kwinrc` INI reads, decimal `QColor` `r,g,b[,a]` encoding, `kwriteconfig6` writes to `[Script-omnitiler-kwin]` and `[Effect-omnitiler-active-border]`, dual `/KWin reconfigure` + `/Effects reconfigureEffect("omnitiler-active-border")`; replace ~3,500-LOC C++ KCM UI + `tiler-kde-settings-exporter` (keeping a lightweight ~80-LOC offline drift test in `tiler-settings` for `main.xml` and `activeborderconfig.kcfg`) + legacy `kwin/contents/ui/config.ui` with ~80-LOC `KCModule` launcher + tray Settings spawn + `.desktop`.
     - `[host: linux, kde]` Before KDE Settings reuses the `kwinrc` reader, support KConfig group-level markers such as `[Windows][$i]` in cascaded reads so inherited immutable groups are interpreted correctly.
@@ -138,6 +137,7 @@ lock/unlock, and direct-scanout checks ([GNOME decisions](decisions/gnome.md),
   - `[host: gnome]` During live lock/unlock, confirm the unchanged governed inventory resumes and measure how often ambiguous membership takes the fresh-handshake path, including the user-sticky and primary-only secondary cases in the [M4 live leg](live-gnome-testing.md#real-session-m4-acceptance).
   - `[host: gnome]` During live lock/unlock, verify retained `intent.pending_intent` is not used without fresh facts on resume; `settlement.last_views` is cleared on suspend ([retention inventory](porting/lock-retention.md)).
   - `[host: gnome]` Close an owned fixture while locked and verify that the stateless re-enable cannot prove the missing lifetime closed and takes the explicit fresh-handshake path without resuming the retained world.
+  - `[host: gnome]` Verify live border, underlay, drag preview and pager colours, independent GNOME accent following, preview suppression and disable teardown in the [M4 appearance leg](live-gnome-testing.md#real-session-m4-acceptance).
 
 <a id="pending-live-checks"></a>
 <a id="multi-output-setup"></a>

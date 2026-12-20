@@ -6,10 +6,12 @@
 // or mutates this one state object.
 
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
+import type { SettingsLike } from "gi://Gio";
 import type { StageLike } from "gi://Clutter";
 import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry } from "../../ts/world-client/src/index";
 import { WorkspaceLifetimeIds, type DisplayConfigState, type ObserveSnapshot, type OutputIdentityRow } from "./observe";
 import { silentLogger, type OmnitilerLogger } from "./log";
+import { resolveGnomeAppearance, type GnomeAppearance } from "./appearance";
 import type { GnomeWorldClient } from "./world-client";
 import type { GnomeDbusTransport } from "./dbus-client";
 import type { GnomeInputTracker } from "./input";
@@ -94,6 +96,13 @@ export interface RuntimeState {
     // never from foreign schemas.
     extensionSettings: import("gi://Gio").SettingsLike | null;
     mutterSettings: import("gi://Gio").SettingsLike | null;
+    // Read-only `org.gnome.desktop.interface` for the accent
+    // token gate; never written by this adapter.
+    interfaceSettings: SettingsLike | null;
+    // Resolved host-local appearance, seeded before the first
+    // paint and refreshed only by stored appearance signals
+    // (never per frame, never into the v4 snapshot).
+    appearance: GnomeAppearance | null;
     workspaceGates: readonly [primaryOnly: boolean, dynamic: boolean] | null;
     focusFollowsCursor: boolean;
     focusFollowsCursorAccepted: boolean | null;
@@ -233,6 +242,8 @@ export function createState(): RuntimeState {
         debugLoggingSignalId: null,
         extensionSettings: null,
         mutterSettings: null,
+        interfaceSettings: null,
+        appearance: null,
         workspaceGates: null,
         focusFollowsCursor: false,
         focusFollowsCursorAccepted: null,
@@ -422,6 +433,60 @@ export function readExtensionBool(state: RuntimeState, key: string): boolean {
     }
 }
 
+export function extensionBoolTriIn(
+    settings: SettingsLike | null,
+    key: string,
+): boolean | null {
+    if (settings === null || typeof settings.get_boolean !== "function") {
+        return null;
+    }
+    try {
+        const value = settings.get_boolean(key);
+        return value === true ? true : value === false ? false : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export function extensionStringTriIn(
+    settings: SettingsLike | null,
+    key: string,
+): string | null {
+    if (settings === null || typeof settings.get_string !== "function") {
+        return null;
+    }
+    try {
+        const value = settings.get_string(key);
+        return typeof value === "string" && value.length > 0 ? value : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+export function resolveStateAppearance(state: RuntimeState): GnomeAppearance {
+    return resolveGnomeAppearance({
+        bool: (key: string): boolean | null => extensionBoolTriIn(state.extensionSettings, key),
+        string: (key: string): string | null => extensionStringTriIn(state.extensionSettings, key),
+        accentToken: (): string | null => extensionStringTriIn(state.interfaceSettings, "accent-color"),
+    });
+}
+
+export function refreshStateAppearance(state: RuntimeState): boolean {
+    const next = resolveStateAppearance(state);
+    if (state.appearance !== null
+        && state.appearance.dragPreviewEnabled === next.dragPreviewEnabled
+        && state.appearance.colors.border === next.colors.border
+        && state.appearance.colors.underlay === next.colors.underlay
+        && state.appearance.colors.preview === next.colors.preview
+        && state.appearance.colors.pagerHighlight === next.colors.pagerHighlight) {
+        return false;
+    }
+    state.appearance = next;
+    return true;
+}
+
 // The extension computational keys whose changed signals re-publish
 // the v4 settings snapshot: every wire-sourced schema key below.
 // Host-local keys (appearance colours, drag-preview and pager
@@ -466,17 +531,7 @@ export interface GnomeSettingsSnapshot {
 }
 
 function extensionBoolTri(state: RuntimeState, key: string): boolean | null {
-    const settings = state.extensionSettings;
-    if (settings === null || typeof settings.get_boolean !== "function") {
-        return null;
-    }
-    try {
-        const value = settings.get_boolean(key);
-        return value === true ? true : value === false ? false : null;
-    } catch (error) {
-        void error;
-        return null;
-    }
+    return extensionBoolTriIn(state.extensionSettings, key);
 }
 
 function extensionIntTri(state: RuntimeState, key: string): number | null {
@@ -508,17 +563,7 @@ function extensionDoubleTri(state: RuntimeState, key: string): number | null {
 }
 
 function extensionStringTri(state: RuntimeState, key: string): string | null {
-    const settings = state.extensionSettings;
-    if (settings === null || typeof settings.get_string !== "function") {
-        return null;
-    }
-    try {
-        const value = settings.get_string(key);
-        return typeof value === "string" && value.length > 0 ? value : null;
-    } catch (error) {
-        void error;
-        return null;
-    }
+    return extensionStringTriIn(state.extensionSettings, key);
 }
 
 // One complete v4 computational snapshot, read fresh from the

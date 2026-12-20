@@ -803,6 +803,32 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("unproven interface schema or accent key is never constructed or read", async () => {
+        for (const probe of ["absent", "nokey", "unavailable"] as const) {
+            gjsFake.reset();
+            __resetMain();
+            layoutManager.monitors = [{}];
+            gjsFake.settings = fakeSettings();
+            gjsFake.interfaceSchemaProbe = probe;
+            const manager = new FakeManager(1);
+            const win = new FakeWindow(83, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+            const display = new FakeDisplay(manager, [win], win);
+            const scope = installFakeGlobal(display, manager);
+            const ext = new OmnitilerExtension();
+            try {
+                await bootParked(ext);
+                assert.equal(
+                    gjsFake.mutterSchemaIds.includes("org.gnome.desktop.interface"),
+                    false,
+                    `${probe}: interface settings constructed despite failed probe`,
+                );
+            } finally {
+                ext.disable();
+                cleanGlobal(scope);
+            }
+        }
+    });
+
     it("unreadable Mutter gates withhold native-event rebind until the gates recover", async () => {
         gjsFake.reset();
         __resetMain();
@@ -2178,12 +2204,16 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(pendingReply["ready"], true, `pending-edit capture not ready: ${JSON.stringify(pendingReply).slice(0, 400)}`);
             assert.deepEqual(win.rect, { x: 48, y: 48, width: 1824, height: 944 });
 
-            // A host-local key never subscribed schedules nothing.
-            assert.equal([...handlers.values()].some((handler) => handler.signal === "changed::border-color"), false);
+            // A host-local appearance key repaints in place only:
+            // the handler exists, but it schedules no capture, no
+            // settings publication and no bind.
+            assert.equal([...handlers.values()].some((handler) => handler.signal === "changed::border-color"), true);
             const callsBeforeLocal = gjsFake.plannerCalls.length;
+            const settingsBeforeLocal = settingsBodies().length;
             fireChanged("border-color");
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.length, callsBeforeLocal);
+            assert.equal(settingsBodies().length, settingsBeforeLocal);
 
             // Disable disconnects the settings handlers: a later
             // signal (handlers gone) publishes and captures nothing.
@@ -2191,10 +2221,17 @@ describe("extension enable/disable sequencing", () => {
                 .filter(([, handler]) => handler.signal === "changed::gaps-outer")
                 .map(([id]) => id);
             assert.ok(gapsHandlerIds.length > 0, "gaps-outer changed handler never connected");
+            const borderHandlerIds = [...handlers.entries()]
+                .filter(([, handler]) => handler.signal === "changed::border-color")
+                .map(([id]) => id);
+            assert.ok(borderHandlerIds.length > 0, "border-color changed handler never connected");
             ext.disable();
             await drainPlannerToBroker(transport, replies);
             for (const id of gapsHandlerIds) {
                 assert.ok(disconnected.includes(id), `gaps handler ${id} not disconnected at disable`);
+            }
+            for (const id of borderHandlerIds) {
+                assert.ok(disconnected.includes(id), `border-color handler ${id} not disconnected at disable`);
             }
             const callsAfterDisable = gjsFake.plannerCalls.length;
             intValues.set("gaps-outer", 40);

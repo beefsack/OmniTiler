@@ -164,6 +164,16 @@ export interface GnomeOverlayHost {
     // integration). Omitted means unproven: fail closed.
     readonly acceptUnderlay?: boolean | ((underlay: FoundUnderlay) => boolean);
     readonly applyBorderStyle?: (actor: NativeOverlayActorLike, border: WorldPresentationBorder) => void;
+    // Stored-colour style for underlay/preview actors, read fresh
+    // at creation and on restyle(). Omitted means unstyled. For
+    // "border" this returns only the resolved border colour,
+    // used as the border style key; a border actor's own style
+    // is always the full declaration applied through
+    // applyBorderStyle, never this bare colour.
+    readonly kindStyle?: (kind: GnomeOverlayKind) => string | null;
+    // Drag-preview master switch, read live on every evaluation:
+    // false strict-hides the preview even when core carries one.
+    readonly previewEnabled?: () => boolean;
 }
 
 export interface GnomeOverlayAcceptInput {
@@ -260,6 +270,11 @@ export class GnomeOverlayRenderer {
     // accept() clears it. Frame-signal failures do not fence.
     private borderTerminalFence = false;
     private appliedBorderStyleKey: string | null = null;
+    private readonly appliedKindStyles: Record<GnomeOverlayKind, string | null> = {
+        border: null,
+        underlay: null,
+        preview: null,
+    };
     private destroyedState = false;
     private lastInput: AcceptedInput | null = null;
     private anchor: BorderAnchor | null = null;
@@ -307,6 +322,95 @@ export class GnomeOverlayRenderer {
             }
         }
         return this.result();
+    }
+
+    // Live appearance restyle: paint-only. Re-applies the current
+    // stored colours to the actors that are already shown; it
+    // never re-evaluates joins/geometry/stacking, never pins,
+    // proves or shows, and cannot make a hidden surface visible.
+    // The one structural act is preview retirement: with the
+    // preview switch off, the retained preview input drops and
+    // only the preview hides (border/underlay paint untouched),
+    // so re-enabling cannot resurrect it through restack - only
+    // a fresh accept() carrying a preview re-arms the lane.
+    // No-op on destroyed/idle renderers (nothing accepted yet).
+    // Runs only on stored-change signals, never per frame.
+    restyle(): GnomeOverlayAcceptResult {
+        if (this.destroyedState || this.lastInput === null) {
+            return this.result();
+        }
+        let previewSwitch = true;
+        try {
+            previewSwitch = this.host.previewEnabled?.() !== false;
+        } catch (error) {
+            void error;
+            previewSwitch = false;
+        }
+        if (!previewSwitch && this.lastInput.preview !== null) {
+            this.lastInput = { ...this.lastInput, preview: null };
+        }
+        if (!previewSwitch) {
+            this.hideKind("preview");
+        }
+        if (this.borderShownState) {
+            this.restyleBorderStyle();
+        }
+        if (this.underlayShownState) {
+            const existing = this.actors.underlay;
+            if (existing === null || !this.overlayAlive(existing) || !this.applyKindStyle("underlay", existing)) {
+                if (this.effectiveUnderlay.status === "found") {
+                    this.effectiveUnderlay = unrepresentableUnderlay(this.effectiveUnderlay);
+                }
+                this.hideKind("underlay");
+            }
+        }
+        if (previewSwitch && this.previewShownState) {
+            const existing = this.actors.preview;
+            if (existing === null || !this.overlayAlive(existing) || !this.applyKindStyle("preview", existing)) {
+                this.hideKind("preview");
+            }
+        }
+        return this.result();
+    }
+
+    // Border leg of the paint-only restyle: re-apply the full
+    // border declaration only when the resolved colour moved.
+    // A throwing colour read or style application fails this
+    // kind closed (anchor dropped, border hidden); other kinds
+    // are untouched. Reads retained shape fields only.
+    private restyleBorderStyle(): void {
+        const fail = (): void => {
+            this.disconnectAnchor();
+            this.hideKind("border");
+        };
+        const border = this.lastInput?.presentation.border;
+        const existing = this.actors.border;
+        if (border === undefined || !border.visible || border.subject === null
+            || border.width === null || border.radius === null || border.outsets === null
+            || existing === null || !this.overlayAlive(existing)) {
+            fail();
+            return;
+        }
+        let borderColor = "";
+        try {
+            borderColor = this.host.kindStyle?.("border") ?? "";
+        } catch (error) {
+            void error;
+            fail();
+            return;
+        }
+        const styleKey = `${border.subject}|${border.width}|${border.radius}|${border.outsets.join(",")}|${borderColor}`;
+        if (styleKey === this.appliedBorderStyleKey) {
+            return;
+        }
+        try {
+            this.host.applyBorderStyle?.(existing, border);
+        } catch (error) {
+            void error;
+            fail();
+            return;
+        }
+        this.appliedBorderStyleKey = styleKey;
     }
 
     restack(): GnomeOverlayAcceptResult {
@@ -367,6 +471,9 @@ export class GnomeOverlayRenderer {
         this.lastInput = null;
         this.borderTerminalFence = false;
         this.appliedBorderStyleKey = null;
+        this.appliedKindStyles.border = null;
+        this.appliedKindStyles.underlay = null;
+        this.appliedKindStyles.preview = null;
         for (const kind of OVERLAY_KINDS) {
             this.appliedRects[kind] = null;
             const actor = this.actors[kind];
@@ -771,7 +878,53 @@ export class GnomeOverlayRenderer {
         this.actors[kind] = created;
         this.appliedRects[kind] = null;
         this.watchOverlayDestroy(kind, created);
+        this.appliedKindStyles[kind] = null;
+        // Creation setter (underlay/preview only): the border
+        // actor's style is the full declaration from
+        // applyBorderStyle, applied by evaluateBorder; the raw
+        // border colour is never a stylesheet. A throwing host
+        // read or setter fails creation closed.
+        if (kind !== "border" && !this.applyKindStyle(kind, created)) {
+            try {
+                created.hide();
+            } catch (error) {
+                void error;
+            }
+            return null;
+        }
         return created;
+    }
+
+    // Apply the host's current stored-colour style when it differs
+    // from the last applied one. A throwing host read or setter
+    // fails the paint closed (hide) rather than guessing.
+    private applyKindStyle(kind: GnomeOverlayKind, actor: NativeOverlayActorLike): boolean {
+        let style: string | null = null;
+        try {
+            style = this.host.kindStyle?.(kind) ?? null;
+        } catch (error) {
+            void error;
+            return false;
+        }
+        if (style === this.appliedKindStyles[kind]) {
+            return true;
+        }
+        const widget = actor as unknown as {
+            set_style?(style: string | null): void;
+            style?: string | null;
+        };
+        try {
+            if (typeof widget.set_style === "function") {
+                widget.set_style(style);
+            } else {
+                widget.style = style;
+            }
+        } catch (error) {
+            void error;
+            return false;
+        }
+        this.appliedKindStyles[kind] = style;
+        return true;
     }
 
     private showKind(kind: GnomeOverlayKind, actor: NativeOverlayActorLike): boolean {
@@ -1026,7 +1179,14 @@ export class GnomeOverlayRenderer {
         if (frame === null) {
             return fail();
         }
-        const styleKey = `${border.subject}|${border.width}|${border.radius}|${border.outsets.join(",")}`;
+        let borderColor = "";
+        try {
+            borderColor = this.host.kindStyle?.("border") ?? "";
+        } catch (error) {
+            void error;
+            return fail();
+        }
+        const styleKey = `${border.subject}|${border.width}|${border.radius}|${border.outsets.join(",")}|${borderColor}`;
         // Stable fast path (accept or restack): same exact join,
         // order already proves - keep the live anchor connections
         // and actor, refresh geometry in place, no stack setter,
@@ -1196,6 +1356,7 @@ export class GnomeOverlayRenderer {
             if (
                 existing !== null &&
                 existingIndex !== undefined &&
+                this.applyKindStyle("underlay", existing) &&
                 this.proveBelowIn(existing, lowest.actor, children, indices) &&
                 visible.every((member) => existingIndex < member.index) &&
                 this.applyRect("underlay", existing, underlay.outer)
@@ -1239,6 +1400,23 @@ export class GnomeOverlayRenderer {
     // --- preview -----------------------------------------------------
 
     private evaluatePreview(input: AcceptedInput): boolean {
+        let previewSwitch = true;
+        try {
+            previewSwitch = this.host.previewEnabled?.() !== false;
+        } catch (error) {
+            void error;
+            previewSwitch = false;
+        }
+        if (!previewSwitch) {
+            // Retire the lane: drop the retained preview so a
+            // later re-enable + restack cannot resurrect it
+            // without a fresh accept carrying a new preview.
+            if (input.preview !== null) {
+                this.lastInput = { ...input, preview: null };
+            }
+            this.hideKind("preview");
+            return false;
+        }
         const preview = input.preview;
         if (preview === null || !previewProducerProven(preview)) {
             this.hideKind("preview");
@@ -1269,6 +1447,7 @@ export class GnomeOverlayRenderer {
             if (
                 existing !== null &&
                 this.overlayAlive(existing) &&
+                this.applyKindStyle("preview", existing) &&
                 this.proveAbove(existing, anchorJoin.actor) &&
                 this.applyRect("preview", existing, preview.rect)
             ) {

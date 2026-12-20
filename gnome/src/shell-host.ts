@@ -23,7 +23,8 @@ import { primaryOutputId } from "./report";
 import { createNativePresentationPort, type PresentationAdapterPort } from "./presentation";
 import type { ActiveGrabFacts } from "./input";
 import type { ApplyHost } from "./apply";
-import { advanceCounter, displayTimeNow, readMutterBool, readMutterBoolTri, type RuntimeState } from "./runtime-state";
+import { advanceCounter, displayTimeNow, readMutterBool, readMutterBoolTri, refreshStateAppearance, type RuntimeState } from "./runtime-state";
+import type { GnomeAppearance } from "./appearance";
 
 declare const global: {
     display: DisplayLike;
@@ -372,6 +373,15 @@ export function createPresentationPort(state: RuntimeState): PresentationAdapter
         },
         invalidWatermark: (): string => String(state.invalidCounter),
         structuralWatermark: (): string => String(state.structuralCounter),
+        // Seeded at enable and refreshed only by stored
+        // appearance signals; the null fallback re-seeds once
+        // for hosts constructed before seeding.
+        appearance: (): GnomeAppearance => {
+            if (state.appearance === null) {
+                refreshStateAppearance(state);
+            }
+            return state.appearance as GnomeAppearance;
+        },
         log: state.log,
     });
 }

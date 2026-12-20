@@ -455,7 +455,24 @@ declare module "gi://Gio" {
     };
 
     export const Settings: {
-        new (params: { schema_id: string }): SettingsLike;
+        new (params: { schema_id: string } | { settings_schema: SettingsSchemaLike }): SettingsLike;
+    };
+
+    // Schema presence probe: looking a schema up here is the
+    // safe way to learn it exists (and whether it holds a key)
+    // before constructing Gio.Settings or reading a key, since
+    // construction/reads against a missing schema or key can
+    // emit uncapturable GLib criticals instead of throwing.
+    export interface SettingsSchemaLike {
+        has_key(key: string): boolean;
+    }
+
+    export interface SettingsSchemaSourceLike {
+        lookup(schema_id: string, recursive: boolean): SettingsSchemaLike | null;
+    }
+
+    export const SettingsSchemaSource: {
+        get_default(): SettingsSchemaSourceLike | null;
     };
     // --- pager additions (delimited) ---
     export interface AppInfoLike {
@@ -513,6 +530,7 @@ declare module "gi://Gio" {
         DBus: typeof DBus;
         Cancellable: typeof Cancellable;
         Settings: typeof Settings;
+        SettingsSchemaSource: typeof SettingsSchemaSource;
         DesktopAppInfo: DesktopAppInfoLike;
         AppLaunchContext: typeof AppLaunchContext;
         File: typeof File;

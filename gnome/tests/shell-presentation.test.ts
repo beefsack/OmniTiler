@@ -12,6 +12,7 @@ import type { WorkspaceLike } from "gi://Meta";
 import { completePendingCreations, mergeCreationAttempt, type CreationLaneState, type PendingCreationState } from "../src/capture-loop";
 import type { LiveWindowJoin } from "../src/overlays";
 import { cssPxFromActorUnits, deriveHiddenWorkspace, deriveMoveWindow, derivePagerFrames, derivePagerOrder, themeScaleFactor } from "../src/presentation";
+import { resolveGnomeAppearance } from "../src/appearance";
 import { buildReport } from "../src/report";
 import { gnomeCapabilities } from "../src/runtime-state";
 import type { WorldReply } from "../../ts/world-client/src/index";
@@ -242,6 +243,144 @@ describe("extension enable/disable sequencing", () => {
         second.adapter.handleFullscreenChanged();
         assert.equal(second.renderer.accepts.length, 1);
         assert.equal(second.renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+    });
+
+    it("appearance: theme token wins only when readable; malformed falls to configured", () => {
+        const readers = (over: {
+            bools?: Record<string, boolean | null>;
+            strings?: Record<string, string | null>;
+            token?: string | null;
+        }) => ({
+            bool: (k: string): boolean | null => over.bools?.[k] ?? null,
+            string: (k: string): string | null => over.strings?.[k] ?? null,
+            accentToken: (): string | null => over.token ?? null,
+        });
+        // Theme on + readable token: St accent token on both theme
+        // surfaces, independent switches honoured.
+        const themed = resolveGnomeAppearance(readers({ token: "blue" }));
+        assert.equal(themed.colors.border, "-st-accent-color");
+        assert.equal(themed.colors.pagerHighlight, "-st-accent-color");
+        const borderOnly = resolveGnomeAppearance(readers({
+            token: "teal",
+            bools: { "pager-highlight-use-theme": false },
+            strings: { "pager-highlight-color": "#123456" },
+        }));
+        assert.equal(borderOnly.colors.border, "-st-accent-color");
+        assert.equal(borderOnly.colors.pagerHighlight, "#123456");
+        // Unreadable/empty token: configured colours win, never a
+        // guessed palette.
+        const configured = resolveGnomeAppearance(readers({
+            token: null,
+            strings: { "border-color": "#aabbcc", "pager-highlight-color": "#112233" },
+        }));
+        assert.equal(configured.colors.border, "#aabbcc");
+        assert.equal(configured.colors.pagerHighlight, "#112233");
+        const empty = resolveGnomeAppearance(readers({
+            token: "",
+            strings: { "border-color": "#aabbcc" },
+        }));
+        assert.equal(empty.colors.border, "#aabbcc");
+        // Same-mode token change (blue -> teal) resolves to the
+        // same token colours: no adapter repaint is pushed; the
+        // Shell re-resolves `-st-accent-color` itself (pinned
+        // st-settings/st-theme-context invalidation).
+        assert.deepEqual(
+            resolveGnomeAppearance(readers({ token: "teal" })),
+            resolveGnomeAppearance(readers({ token: "blue" })),
+        );
+        // Malformed stored values fall back to ratified defaults;
+        // valid ARGB renders with three-decimal alpha.
+        const malformed = resolveGnomeAppearance(readers({
+            token: null,
+            strings: { "border-color": "red", "underlay-color": "#123", "drag-preview-color": "#402a82da" },
+            bools: { "drag-preview-enabled": null },
+        }));
+        assert.equal(malformed.colors.border, "#2a82da");
+        assert.equal(malformed.colors.underlay, "rgba(42, 130, 218, 0.4)");
+        assert.equal(malformed.colors.preview, "rgba(42, 130, 218, 0.25098039215686274)");
+        // Low alpha round-trips exactly: St floors component*256
+        // back to a byte, so 0x0a must render as 10/255, not the
+        // three-decimal 0.039 (which floors to 9).
+        const lowAlpha = resolveGnomeAppearance(readers({
+            token: null,
+            strings: { "underlay-color": "#0a2a82da" },
+        }));
+        assert.equal(lowAlpha.colors.underlay, "rgba(42, 130, 218, 0.0392156862745098)");
+        assert.equal(malformed.dragPreviewEnabled, true);
+        const disabled = resolveGnomeAppearance(readers({
+            token: null,
+            bools: { "drag-preview-enabled": false },
+        }));
+        assert.equal(disabled.dragPreviewEnabled, false);
+    });
+
+    it("appearance: restyleAppearance pushes pager colour, hides disabled preview, restyles shapes", () => {
+        const { adapter, renderer, state, pagerState } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        state.appearance = {
+            colors: { border: "#111111", underlay: "rgba(1, 2, 3, 0.4)", preview: "rgba(4, 5, 6, 0.25)", pagerHighlight: "#222222" },
+            dragPreviewEnabled: true,
+        };
+        renderer.result = { ...renderer.result, borderShown: true, previewShown: true };
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        assert.equal(renderer.accepts.length, 1);
+        // Colour-only change: pager repaints, renderer restyles the
+        // retained shapes in place (no new accept).
+        state.appearance = {
+            colors: { border: "#333333", underlay: "rgba(1, 2, 3, 0.4)", preview: "rgba(4, 5, 6, 0.25)", pagerHighlight: "#444444" },
+            dragPreviewEnabled: true,
+        };
+        adapter.restyleAppearance();
+        assert.equal(renderer.accepts.length, 1);
+        assert.equal(renderer.restyleCount, 1);
+        assert.ok(pagerState.highlights.includes("#444444"));
+        // Disabling the preview while shown retires only that
+        // lane through the paint-only restyle: no full
+        // invalidate (border/underlay keep their paint), and the
+        // retained raw preview drops with it.
+        state.appearance = { ...state.appearance, dragPreviewEnabled: false };
+        const invalidBefore = renderer.invalidateCount;
+        const restyleBefore = renderer.restyleCount;
+        adapter.restyleAppearance();
+        assert.equal(renderer.invalidateCount, invalidBefore);
+        assert.equal(renderer.restyleCount, restyleBefore + 1);
+    });
+
+    it("appearance: unproven interface schema paints the configured border colour (observed)", async () => {
+        const { scope, ext, widgetsBefore } = m3Setup();
+        try {
+            gjsFake.interfaceSchemaProbe = "absent";
+            await bootParked(ext);
+            const configCall = gjsFake.dbusCalls.find((c) => c.methodName === "GetCurrentState");
+            assert.ok(configCall !== undefined && configCall.callback !== null, "display config call recorded");
+            configCall.callback(null, {
+                deep_unpack: (): unknown => [[], [[["HDMI-1", "ACME", "Mon", "ser"]]]],
+            });
+            const body = await m3WakeAndCapture(ext);
+            const witness = m3ReportWitness(body);
+            const base = replyShell([]).presentation;
+            await acceptCapture({
+                presentation: {
+                    ...base, foreground: "71",
+                    border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness },
+                },
+            });
+            await flushMicrotasks();
+            // No interface settings were constructed, so the theme
+            // gate stays closed and the configured default colour
+            // is what actually paints - never the accent token.
+            assert.equal(gjsFake.mutterSchemaIds.includes("org.gnome.desktop.interface"), false);
+            const border = m3BorderWidget(widgetsBefore, "#2a82da");
+            assert.ok(border !== undefined, "border widget painted with configured colour");
+            assert.equal(typeof border.style === "string" && border.style.includes("-st-accent-color"), false);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
     });
 
     it("M3: focus change before restack invalidates; delayed overview reply reveals nothing", () => {

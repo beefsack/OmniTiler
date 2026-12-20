@@ -30,6 +30,7 @@ import {
     gnomeIdentity,
     readExtensionBool,
     readWorkspaceGates,
+    refreshStateAppearance,
     updateFullscreenSuspension,
     wireDebugLoggingGate,
     type RuntimeState,
@@ -50,6 +51,7 @@ import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
 import { watchPrepareForSleep } from "./logind";
 import { wireSignals } from "./signal-wiring";
+import { INTERFACE_ACCENT_KEY, INTERFACE_ACCENT_SCHEMA } from "./appearance";
 
 export default class OmnitilerExtension extends Extension {
     private _state: RuntimeState | null = null;
@@ -126,6 +128,35 @@ export default class OmnitilerExtension extends Extension {
         // and the focus-follows-cursor gate; no foreign settings
         // object is ever written or read for shortcuts.
         state.extensionSettings = state.debugSettings;
+        // Read-only system accent gate for theme surfaces: the
+        // interface schema is probed for its symbolic token and
+        // never written. Absent/unreadable means configured
+        // colours win (conservative fallback). Construction is
+        // blocking-safe only after proof: GLib aborts (g_error)
+        // on an unprobed/missing schema, and key reads on a
+        // missing key emit uncapturable criticals, so settings
+        // are built solely from a schema object that Settings-
+        // SchemaSource lookup returned AND that proves it holds
+        // the accent key. No lookup, no has_key, or either
+        // throwing means no construction at all.
+        try {
+            const source = Gio.SettingsSchemaSource?.get_default?.() ?? null;
+            const schema = source !== null && typeof source.lookup === "function"
+                ? source.lookup(INTERFACE_ACCENT_SCHEMA, true)
+                : null;
+            if (schema !== null
+                && typeof schema.has_key === "function"
+                && schema.has_key(INTERFACE_ACCENT_KEY)) {
+                state.interfaceSettings = new Gio.Settings({ settings_schema: schema });
+            }
+        } catch (error) {
+            void error;
+            state.interfaceSettings = null;
+        }
+        // Seed the resolved host-local appearance before the
+        // pager/adapter exist so the first paint uses the stored
+        // values, not the defaults.
+        refreshStateAppearance(state);
         // Probe + attach the top-bar pager BEFORE the client is
         // constructed: the declared nonOverlayPager capability is
         // this attach verdict for the whole enable. Row activation
@@ -172,6 +203,13 @@ export default class OmnitilerExtension extends Extension {
                 void disposeError;
             }
             pagerReady = false;
+        }
+        if (state.presentation !== null) {
+            try {
+                state.presentation.restyleAppearance();
+            } catch (error) {
+                void error;
+            }
         }
         state.pagerReady = pagerReady;
         const identity = gnomeIdentity();
@@ -261,6 +299,14 @@ export default class OmnitilerExtension extends Extension {
         state.inputTracker = createInputTracker(state);
         updateFullscreenSuspension(state);
         wireSignals(state);
+        // Read-after-connect: the appearance handlers are live
+        // now, so re-resolve once to close the window between
+        // the enable-time seed and wiring; a stored change in
+        // that window is picked up here, and any later change
+        // arrives through the connected handlers.
+        if (refreshStateAppearance(state)) {
+            state.presentation?.restyleAppearance();
+        }
         // Owned logind PrepareForSleep subscription, live before
         // the initial bind can race a sleep edge. Async system-bus
         // acquisition only; failure is fail-open (no subscription,
