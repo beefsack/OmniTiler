@@ -20,7 +20,7 @@ fixture protocol and limits are in the
 | Fixture Wayland `app_id` `OmniTilerTestWindow` | Landed; see [Fixture-First](#fixture-first-live-tests) |
 | `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; M2 workspace commands and keybindings, M3 overlays, and M4 lock and recovery are implemented; real-session acceptance is pending |
 | `just dev-gnome` | Build and stage a user-local install or start a separate devkit/nested instance |
-| Nested fixture iteration | Not verified: a GNOME 51.1 devkit preflight aborted in Mutter compositor startup before Shell owned its bus name or loaded an extension |
+| Private fixture iteration | Verified with `--devkit` on GNOME 51.1: the extension was active and the owned planner bound. Dismiss the overview in the devkit viewer before spawning fixtures; the extension defers frame writes while it is visible. Two fixtures tiled without overlap, and closing one expanded the survivor. |
 | Real GNOME 48+ Wayland tiling, close and reflow | Pending the [real-session leg](#real-session-m1-acceptance) |
 
 ## Safety And Hygiene

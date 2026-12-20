@@ -178,16 +178,40 @@ fi
 cd -- "$repo"
 cargo build --locked -p omnitiler --bin omnitiler
 target="$(cargo metadata --no-deps --locked --format-version 1 | jq -er .target_directory)"
-display="${run##*/}"
+# Mutter creates the Wayland socket at $XDG_RUNTIME_DIR/<display>, where
+# <display> is the --wayland-display name (meta-wayland.c). Reusing the
+# run directory itself as that name therefore collides: bind() meets the
+# already-created directory. The child gets its own runtime dir and a
+# short noncolliding display name; the socket is then
+# $run/runtime/<name>. The parent display is captured as an absolute path
+# before the runtime changes, because a nested viewer needs it absolute
+# (meta-mdk.c) and a short name would resolve against the child runtime.
+parent_wayland_display="$WAYLAND_DISPLAY"
+case "$parent_wayland_display" in
+  /*) ;;
+  *) parent_wayland_display="$XDG_RUNTIME_DIR/$parent_wayland_display" ;;
+esac
+pipewire_runtime="${PIPEWIRE_RUNTIME_DIR:-$XDG_RUNTIME_DIR}"
+child_runtime="$run/runtime"
+mkdir -p -- "$child_runtime"
+chmod 700 -- "$child_runtime"
+display=wayland-omnitiler
 export XDG_DATA_HOME="$run/data" XDG_CONFIG_HOME="$run/config" XDG_STATE_HOME="$run/state" XDG_CACHE_HOME="$run/cache"
 export GSETTINGS_BACKEND=keyfile
+# Isolation exports sit above dbus-run-session so D-Bus-activated
+# services inherit them, like the XDG block. The devkit viewer needs
+# the absolute parent display (meta-mdk.c) and the parent PipeWire
+# runtime; both would otherwise resolve against the child runtime.
+export WAYLAND_DISPLAY="$parent_wayland_display"
+export XDG_RUNTIME_DIR="$child_runtime"
+export PIPEWIRE_RUNTIME_DIR="$pipewire_runtime"
 
 dbus-run-session -- bash -euo pipefail -c '
-  broker=$1 uuid=$2 mode=$3 display=$4
+  broker="$1" uuid="$2" mode="$3" display="$4"
   gsettings set org.gnome.shell enabled-extensions "[\"$uuid\"]"
   "$broker" planner-service --host gnome --debug &
   broker_pid=$!
   trap '\''if jobs -pr | grep -Fxq "$broker_pid"; then kill "$broker_pid"; fi; wait "$broker_pid" || :'\'' EXIT
-  printf "Nested fixture environment: DBUS_SESSION_BUS_ADDRESS=%q WAYLAND_DISPLAY=%q\n" "$DBUS_SESSION_BUS_ADDRESS" "$display"
+  printf "Nested fixture environment: DBUS_SESSION_BUS_ADDRESS=%q WAYLAND_DISPLAY=%q\n" "$DBUS_SESSION_BUS_ADDRESS" "$XDG_RUNTIME_DIR/$display"
   gnome-shell "$mode" --wayland --wayland-display "$display"
 ' bash "$target/debug/omnitiler" "$uuid" "$mode" "$display"
