@@ -1666,18 +1666,90 @@ fn proof_report(generation: &str) -> WorldReportV4 {
 
 #[test]
 fn retention_logical_history_names_empty_not_pristine() {
-    let capabilities = caps(false);
+    // A primary-only selector keeps the per-output mode (an
+    // all-outputs selector forces shared mode at settings time, whose
+    // select path rotates only the shared logical pair) while the
+    // single output still captures a retention snapshot.
+    let mut capabilities = caps(false);
+    capabilities.native_selector_scope = NativeSelectorScope::PrimaryOnly;
     let mut engine = boot_two_native(capabilities.clone());
     let ring = engine.logical_ring("out-a");
     assert_eq!(ring.len(), 2);
     // Logical-only provenance: an executed select away from the empty
     // rotated the per-output logical pair to name it, while no observed
     // pair does (the production recording entry point for that rotation).
-    engine
-        .world
-        .workspace
-        .history
-        .record_logical_change("out-a", &ring[1], &ring[0], &ring);
+    let mut select_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    select_report.command_seq = Some(2);
+    select_report.command = Some(WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[1].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &select_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "select to the empty must execute: {dispositions:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring[1]),
+        "logical view entered the empty"
+    );
+    let mut back_report = native_report(
+        3,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    back_report.command_seq = Some(3);
+    back_report.command = Some(WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[0].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &back_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "select back must execute: {dispositions:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring[0]),
+        "logical view returned to the first workspace"
+    );
+    accepted(
+        &mut engine,
+        &native_report(
+            4,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    // The confirming echo settles the back-select flight, so suspend
+    // sees no pending view transfer over the logical rotation.
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "back-select flight settled by the confirming echo"
+    );
     assert_eq!(
         engine
             .world
@@ -1725,16 +1797,95 @@ fn retention_shared_observed_history_names_empty_not_pristine() {
     assert_eq!(ring.len(), 2);
     // The shared observed pair alone names the empty: departing it was
     // proved observed, then the view returned to the first workspace.
-    engine
-        .world
-        .workspace
-        .history
-        .observe_shared(&ring, &ring[1]);
-    engine
-        .world
-        .workspace
-        .history
-        .observe_shared(&ring, &ring[0]);
+    // A redundant select to the first workspace mints a view flight
+    // that shields idle adoption, and an unknown-current report drops
+    // the last-view baseline so settlement holds that flight instead
+    // of adopting the observed departure: the two observed reports
+    // below rotate only the shared observed pair in convergence, out
+    // to the empty and back, with no logical rotation.
+    let mut select_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    select_report.command_seq = Some(2);
+    select_report.command = Some(WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[0].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &select_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "redundant select must execute: {dispositions:?}"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|transfer| {
+            matches!(transfer.target.kind, TransferKind::View)
+                && transfer.target.target_workspace == ring[0]
+        }),
+        "redundant select mints the shielding view flight"
+    );
+    let mut unknown_report = native_report(
+        3,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    unknown_report.native[0].current_native = None;
+    unknown_report.native[0].current_known = false;
+    accepted(&mut engine, &unknown_report);
+    assert!(
+        engine.world.settlement.last_views.is_empty(),
+        "unknown current drops the last-view baseline"
+    );
+    accepted(
+        &mut engine,
+        &native_report(
+            4,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-2",
+            "win-a",
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring[0]),
+        "shielded flight holds the retained view at the first workspace"
+    );
+    assert_eq!(
+        engine.world.workspace.history.shared_previous().as_deref(),
+        Some(ring[0].as_str()),
+        "observed departure recorded the first workspace as previous"
+    );
+    accepted(
+        &mut engine,
+        &native_report(
+            5,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "returning echo confirms the shielding flight"
+    );
     assert_eq!(
         engine.world.workspace.history.shared_previous().as_deref(),
         Some(ring[1].as_str()),
@@ -1833,12 +1984,32 @@ fn retention_toggled_tiled_empty_not_pristine_under_floating_default() {
     );
     // A per-workspace toggle away from the configured default is
     // write-affecting provenance even though the workspace is empty.
-    engine.world.workspace.tiling.insert(
-        crate::session::DomainKey {
-            output: OutputId("out-a".to_owned()),
-            workspace: WorkspaceId(ring[1].clone()),
-        },
-        TilingMode::Tiled,
+    let mut toggle_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    toggle_report.command_seq = Some(2);
+    toggle_report.command = Some(WorldCommand::ToggleWorkspaceTiling {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[1].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &toggle_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "tiling toggle must execute: {dispositions:?}"
+    );
+    assert_eq!(
+        tiling_of(&engine, &ring[1]),
+        Some(TilingMode::Tiled),
+        "empty toggled tiled under the floating default"
     );
 
     assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
