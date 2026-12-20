@@ -325,7 +325,7 @@ describe("gnome top-bar pager", () => {
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
             { id: "com.omnitiler.Settings.desktop", uris: [] },
         ]);
-        assert.equal(gjsFake.pagerSettingsProbes[0], "gio-unix");
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
         // Entry absent everywhere: a null GioUnix reply is the
         // answer. Gio is not probed (its DesktopAppInfo name warns
         // on current GJS) even with an entry only Gio can see.
@@ -348,7 +348,7 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(renamed, "rev-3");
         assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
-        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio", "gio"]);
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
             { id: "com.omnitiler.Settings.desktop", uris: [] },

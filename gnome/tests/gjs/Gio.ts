@@ -343,7 +343,6 @@ export class FakeFileIcon {
 }
 
 function fakeDesktopAppInfoNew(id: string): FakeDesktopAppInfo | null {
-    gjsFake.pagerSettingsProbes.push("gio");
     return gjsFake.pagerSettingsDesktop === id ? new FakeDesktopAppInfo(id) : null;
 }
 
@@ -401,10 +400,16 @@ const GioDefault = {
             };
         },
     },
-    DesktopAppInfo: Object.assign(fakeDesktopAppInfoNew, {
-        new: fakeDesktopAppInfoNew,
-        new_from_filename: fakeDesktopAppInfoNewFromFilename,
-    }),
+    // Member access, not the lookup, is the warn site on real GJS:
+    // record the probe here so tests prove the caller never reached
+    // for Gio.DesktopAppInfo at all.
+    get DesktopAppInfo() {
+        gjsFake.pagerSettingsProbes.push("gio");
+        return Object.assign(fakeDesktopAppInfoNew, {
+            new: fakeDesktopAppInfoNew,
+            new_from_filename: fakeDesktopAppInfoNewFromFilename,
+        });
+    },
     AppLaunchContext: FakeAppLaunchContext,
     File: FakeFile,
     FileIcon: FakeFileIcon,

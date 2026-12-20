@@ -76,7 +76,13 @@ export function readMaximizedFlags(win: WindowLike): MaximizeFlagsValue | null {
     }
     try {
         if (isFunction(win.is_maximized)) {
-            return win.is_maximized() ? 3 : 0;
+            const maximized = win.is_maximized();
+            if (maximized === true) {
+                return 3;
+            }
+            if (maximized === false) {
+                return 0;
+            }
         }
     } catch (error) {
         void error;

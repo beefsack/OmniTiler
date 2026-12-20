@@ -9,6 +9,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import Gio from "gi://Gio";
 import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
@@ -16,11 +17,14 @@ import { nextEmittedTracking } from "../src/capture-loop";
 import { compatUnmaximize, listWorkspaces, readMaximized, readMaximizedFlags } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
 import { createOmnitilerLogger } from "../src/log";
-import { captureObservation, normalizeScopeClassList } from "../src/observe";
+import { captureObservation, normalizeScopeClassList, outputIdForConnector } from "../src/observe";
 import { primaryOutputId } from "../src/report";
-import { gnomeCapabilities, gnomeIdentity } from "../src/runtime-state";
+import { gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
+import { applyHost as realApplyHost } from "../src/shell-host";
 import type { WorldAfterShown, WorldReply } from "../../ts/world-client/src/index";
-import { FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
+import { FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
+import { installFakeGlobal } from "./support/shell-harness";
+import { gjsFake } from "./gjs/state";
 
 describe("compat maximize branches", () => {
     it("reads modern and legacy maximized", () => {
@@ -42,9 +46,6 @@ describe("compat maximize branches", () => {
         const manager = new FakeManager(1);
         const halfH = new FakeWindow(4, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         halfH.maximizedH = true;
-        // FakeWindow.is_maximized() is H||V; override to real
-        // Mutter both-only so this red test models the live shell.
-        halfH.is_maximized = (): boolean => false;
         // Real Mutter: is_maximized() is flags == BOTH (3); a
         // horizontal-only window must still read maximized here,
         // matching flags !== 0 and the shipped maximizeMode.
@@ -53,10 +54,24 @@ describe("compat maximize branches", () => {
         assert.equal(readMaximized(halfH), true);
         const halfV = new FakeWindow(5, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         halfV.maximizedV = true;
+        halfV.is_maximized = (): boolean => false;
+        assert.equal(halfV.is_maximized(), false);
         assert.equal(readMaximizedFlags(halfV), 2);
         assert.equal(readMaximized(halfV), true);
         const plain = new FakeWindow(6, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         assert.equal(readMaximized(plain), false);
+    });
+
+    it("reads a non-boolean is_maximized as null, never truthy", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(7, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        Object.assign(win, {
+            get_maximize_flags: undefined,
+            get_maximized: undefined,
+            is_maximized: (): boolean => "yes" as unknown as boolean,
+        });
+        assert.equal(readMaximizedFlags(win), null);
+        assert.equal(readMaximized(win), null);
     });
 
     it("unmaximize uses 0-arg on modern shells", () => {
@@ -876,6 +891,58 @@ describe("apply fences", () => {
         }
     });
 
+    it("creation vetoes a non-primary target when the selector read is unreadable", () => {
+        // A creation desire onto a non-primary output under an
+        // unreadable (null) selector vetoes statically: the
+        // restrictive primary-only reading never appends a workspace
+        // onto an output whose authority is unproved.
+        let calls = 0;
+        const reply = replyShell([], {
+            outputs: [
+                { out: "o0", view: "ws-a", mode: "tiled", hold: "" },
+                { out: "o1", view: "", mode: "tiled", hold: "" },
+            ],
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-c", out: "o1", bind: "", scope: { kind: "output", out: "o1" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            nativeCreations: [{ op: "op-c1", ws: "ws-c", out: "o1" }],
+        });
+        const readable = applyHost({
+            windows: new Map(), focused: null, scope: [],
+            primaryOut: "o0",
+            monitorIndexByOut: { o0: 0, o1: 1 },
+            rosterNativeIds: (): string[] | null => ["w0"],
+            createWorkspace: (): WorkspaceLike | null => {
+                calls += 1;
+                return new FakeWorkspace(1);
+            },
+        });
+        // Control: the applyHost default reads the selector as
+        // false (all-outputs), so the append proceeds.
+        const control = applyWorldReply(readable, reply, new Map(), false);
+        assert.equal(calls, 1);
+        assert.equal(control.creations.length, 1);
+        calls = 0;
+        // The veto fires on exactly the unreadable read.
+        const host = {
+            ...applyHost({
+                windows: new Map(), focused: null, scope: [],
+                primaryOut: "o0",
+                monitorIndexByOut: { o0: 0, o1: 1 },
+                rosterNativeIds: (): string[] | null => ["w0"],
+                createWorkspace: (): WorkspaceLike | null => {
+                    calls += 1;
+                    return new FakeWorkspace(1);
+                },
+            }),
+            workspacesOnlyOnPrimary: (): boolean | null => null,
+        };
+        const vetoed = applyWorldReply(host, reply, new Map(), false);
+        assert.equal(calls, 0);
+        assert.deepEqual(vetoed.creations, []);
+    });
+
     it("removal: positive retire of an unoccupied exist:false workspace", () => {
         const ws1 = new FakeWorkspace(1);
         const removed: WorkspaceLike[] = [];
@@ -1443,6 +1510,28 @@ describe("primary-only member pin safety", () => {
         assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
     });
 
+    it("skips change_workspace when the post-move selector recheck reads null", () => {
+        // The pre-move reading is positively all-outputs (false), so
+        // the pin-safe combined move starts; the post-move recheck
+        // flipping to unreadable must veto the workspace leg and
+        // settle on the monitor leg alone, never change_workspace.
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, observedSticky: false, startMonitor: 1, startWorkspace: "wb1" });
+        let selectorReads = 0;
+        const host = {
+            ...rig.host,
+            workspacesOnlyOnPrimary: (): boolean | null => {
+                selectorReads += 1;
+                return selectorReads <= 1 ? false : null;
+            },
+        };
+        const outcome = applyWorldReply(host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
     it("holds an empty bind silently while the primary is undesignated", () => {
         const rig = staticTargetRig({ bind: "", primaryOut: null, startMonitor: 0, startWorkspace: "wa1" });
         const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
@@ -1570,35 +1659,67 @@ describe("follow send view actuation", () => {
             dispatched: new Set<string>(),
             activateCalls: 0,
         };
+        // Seed a real RuntimeState and drive it through the real
+        // shell-host applyHost: the production prune/mark/dispatch
+        // closures run against this rig's dispatched set, with the
+        // Shell seams (display, manager, roster, mutter settings)
+        // served by the existing fakes. The rig's "wa1"/"wa2"
+        // native ids are the workspace lifetime seed ids.
+        const manager = new FakeManager(2);
+        const managerWorkspaces = manager.workspaces;
+        managerWorkspaces[0] = wsA1;
+        managerWorkspaces[1] = wsA2;
+        wsA1.manager = manager;
+        wsA2.manager = manager;
+        const outA = outputIdForConnector("A", 0);
+        const outB = outputIdForConnector("B", 1);
+        assert.equal(outA, "o-A");
+        assert.equal(outB, "o-B");
+        const monitorManager = new FakeMonitorManager();
+        monitorManager.monitorIndices.set("A", 0);
+        monitorManager.monitorIndices.set("B", 1);
+        const runtime = createState();
+        runtime.outputs = [
+            { out: outA, connector: "A", manufacturer: null, model: null, serial: null, full: null, work: null, scale: null, monitorIndex: 0 },
+            { out: outB, connector: "B", manufacturer: null, model: null, serial: null, full: null, work: null, scale: null, monitorIndex: 1 },
+        ];
+        runtime.liveIndex.set("50", win);
+        runtime.liveSet.add(win);
+        if (win51 !== null) {
+            runtime.liveIndex.set("51", win51);
+            runtime.liveSet.add(win51);
+        }
+        runtime.scope = [];
+        runtime.workspaceIds.seed(wsA1 as WorkspaceLike, "wa1");
+        runtime.workspaceIds.seed(wsA2 as WorkspaceLike, "wa2");
+        runtime.viewDispatched = state.dispatched;
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        runtime.mutterSettings = opts.selectorNull === true
+            ? null
+            : new Gio.Settings({ schema_id: MUTTER_SCHEMA });
+        runtime.client = { brokerClock: "100" } as unknown as typeof runtime.client;
+        const display = new FakeDisplay(manager, [win, ...(win51 !== null ? [win51] : [])], null);
+        display.get_primary_monitor = (): number => 0;
+        display.get_current_time = (): number => 42;
+        const scope = installFakeGlobal(display, manager);
+        scope.backend = {
+            get_monitor_manager: (): FakeMonitorManager => monitorManager,
+            get_stage: (): unknown => null,
+        };
         const windows = new Map<string, WindowLike>([["50", win]]);
         if (win51 !== null) {
             windows.set("51", win51);
         }
-        const base = applyHost({
-            windows,
-            focused: null,
-            scope: [],
-            primaryOut: "o-A",
-            primaryOnly: true,
-            monitorIndexByOut: { "o-A": 0 },
-            workspaceObjects: { wa1: wsA1 as WorkspaceLike, wa2: wsA2 as WorkspaceLike },
-            liveView: { out: "o-A", ws: "wa1" },
-            liveMembership: (liveWin: WindowLike): { out: string; ws: string } | null => (liveWin === win51 ? state.membership51 : state.membership),
-        });
+        const production = realApplyHost(runtime);
         const host: ApplyHost = {
-            ...base,
+            ...production,
             overviewVisible: (): boolean => opts.overview === true,
-            workspacesOnlyOnPrimary: (): boolean | null => (opts.selectorNull === true ? null : true),
+            readLiveMembership: (liveWin: WindowLike): { out: string; ws: string } | null => (liveWin === win51 ? state.membership51 : state.membership),
             readLiveView: (): { out: string; ws: string } | null => state.view,
-            viewDispatched: (op: string): boolean => state.dispatched.has(op),
-            markViewDispatched: (op: string): void => { state.dispatched.add(op); },
-            pruneViewDispatched: (transfers, retainOp?: string): void => {
-                for (const op of state.dispatched) {
-                    if (op !== retainOp && !transfers.some((transfer) => transfer.op === op)) {
-                        state.dispatched.delete(op);
-                    }
-                }
-            },
+            resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null =>
+                nativeId === "wa1" ? (wsA1 as WorkspaceLike)
+                : nativeId === "wa2" ? (wsA2 as WorkspaceLike)
+                : production.resolveWorkspaceByNativeId(nativeId),
         };
         wsA2.activate = (time: number): void => {
             state.activateCalls += 1;
@@ -1608,9 +1729,11 @@ describe("follow send view actuation", () => {
             wsA2.activatedAt = time;
             state.view = { out: "o-A", ws: "wa2" };
         };
-        const observed = new Map([["50", { ...observedFact("50", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "w1" }]]);
+        manager.get_active_workspace = (): WorkspaceLike | null =>
+            (state.view?.ws === "wa2" ? (wsA2 as WorkspaceLike) : (wsA1 as WorkspaceLike));
+        const observed = new Map([["50", { ...observedFact("50", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "wa2" }]]);
         if (win51 !== null) {
-            observed.set("51", { ...observedFact("51", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "w1" });
+            observed.set("51", { ...observedFact("51", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "wa2" });
         }
         const moverRow: WorldReply["windows"][number] = {
             win: "50", out: "o-A", ws: "ws-a2", alloc: null, frame: null,
@@ -1717,6 +1840,30 @@ describe("follow send view actuation", () => {
         }
     });
 
+    it("defers the afterShown focus when the frozen member set is empty", () => {
+        // Receipt-predicate parity: zero frozen members prove
+        // nothing (core proves arrival only from member brackets),
+        // so the focus spends nothing even with matching scopes.
+        const rig = followRig({ viewAlreadyThere: true, afterShownMembers: [] });
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(rig.win.activated, false);
+    });
+
+    it("defers the afterShown focus when the frozen members omit the focus target", () => {
+        // Host-owned parity: member 51 is live and homed at the
+        // frozen target, so only the target-membership guard can
+        // defer: the frozen set proves everything except that it
+        // omits its own focus target (50).
+        const rig = followRig({ viewAlreadyThere: true, secondHomed: true });
+        const after = rig.reply.focusRequest?.afterShown;
+        assert.ok(after !== null && after !== undefined);
+        after.members = [{ win: "51", out: "o-A", ws: "ws-a2", frame: null }];
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(rig.win.activated, false);
+    });
+
     it("defers focus when the frozen frame does not match the live frame", () => {
         const rig = followRig({ viewAlreadyThere: true, memberFrame: [0, 0, 1, 1] });
         const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
@@ -1766,6 +1913,20 @@ describe("follow send view actuation", () => {
         const outcome = applyWorldReply(rig.host, settled, rig.observed, false);
         assert.equal(outcome.deferredOverview, true);
         assert.equal(rig.state.activateCalls, 0);
+        assert.equal(rig.state.dispatched.size, 0);
+    });
+
+    it("holds the follow view without activating when marking the dispatch throws", () => {
+        // Fail-closed like a throwing dispatch read: the spend-once
+        // guard did not record, so no native write may happen.
+        const rig = followRig();
+        const host: ApplyHost = {
+            ...rig.host,
+            markViewDispatched: (): void => { throw new Error("dispatch store unavailable"); },
+        };
+        const outcome = applyWorldReply(host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(outcome.views.length, 0);
         assert.equal(rig.state.dispatched.size, 0);
     });
 
@@ -1835,6 +1996,33 @@ describe("follow send view actuation", () => {
         const retired = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(rig.state.activateCalls, 2);
         assert.equal(retired.views.length, 0);
+    });
+
+    it("holds a secondary-output view silently when the selector read is unreadable", () => {
+        const rig = followRig({ selectorNull: true });
+        // Re-home the view transfer onto the secondary output: an
+        // unreadable selector reads restrictively, so the
+        // proved-primary gate vetoes the activation entirely. The
+        // wb1 object shares the rig activate counter, so a wrongly
+        // admitted gate WOULD record a call.
+        const wsB1 = new FakeWorkspace(5);
+        wsB1.activate = (): void => { rig.state.activateCalls += 1; };
+        rig.reply.workspaces.push({
+            id: "ws-b1", out: "o-B", bind: "wb1",
+            scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false,
+        });
+        const previousResolve = rig.host.resolveWorkspaceByNativeId;
+        const host: ApplyHost = {
+            ...rig.host,
+            resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null =>
+                nativeId === "wb1" ? (wsB1 as unknown as WorkspaceLike) : previousResolve(nativeId),
+        };
+        rig.reply.transfers = [{ op: "op-view-b", kind: "view", win: "", out: "o-B", ws: "ws-b1", follow: false, held: false, cmdSeq: null, parent: null }];
+        rig.reply.outputs = [{ out: "o-B", view: "ws-b1", mode: "tiled", hold: "" }];
+        rig.reply.focusRequest = null;
+        const outcome = applyWorldReply(host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(outcome.views.length, 0);
     });
 
     it("does not resurrect a still-published same-op non-follow flight from frozen facts", () => {

@@ -18,7 +18,6 @@
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import type {
-    FocusCalledReason,
     FrameSetter,
     WorldMemberRef,
     WorldReply,
@@ -38,11 +37,6 @@ function setterOf(ok: boolean, threw: boolean): FrameSetter {
 
 function memberRef(out: string, ws: string): WorldMemberRef {
     return { kind: "native", out, ws };
-}
-
-function readStateReason(property: string): FocusCalledReason {
-    void property;
-    return "";
 }
 
 export function applyWorldReply(
@@ -109,7 +103,7 @@ export function applyWorldReply(
         return listed ? win : null;
     };
 
-    const laneCtx: SelectionLaneContext = { host, reply, observedByWin, scopeActive, resolveLive, setterOf, readStateReason };
+    const laneCtx: SelectionLaneContext = { host, reply, observedByWin, resolveLive, setterOf };
     spendFocusRequest(laneCtx, out);
 
 

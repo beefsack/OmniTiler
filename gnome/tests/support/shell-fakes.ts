@@ -325,7 +325,7 @@ export class FakeWindow implements WindowLike {
         return (this.maximizedH ? 1 : 0) | (this.maximizedV ? 2 : 0);
     }
     is_maximized(): boolean {
-        return this.maximizedH || this.maximizedV;
+        return this.maximizedH && this.maximizedV;
     }
     get maximized_horizontally(): boolean { return this.maximizedH; }
     set maximized_horizontally(v: boolean) { this.maximizedH = v; }
@@ -750,6 +750,7 @@ export function applyHost(opts: {
         nextFrameAttemptId: (): string => String(++frameSeq),
     };
 }
+
 
 export function observedFact(win: string, rect: { x: number; y: number; w: number; h: number }, fullScreen = false): import("../../src/observe").ObservedWindowFact {
     return {

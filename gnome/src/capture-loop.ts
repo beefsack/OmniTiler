@@ -386,6 +386,7 @@ const STRUCTURAL_WINDOW_SIGNALS: Record<string, true> = {
     "notify::wm-class": true,
 };
 
+// No consumer needs title invalidation; omitting notify::title protects the G3 idle wake budget (<= 2.0/s).
 const WINDOW_SIGNALS: ReadonlyArray<string> = [
     "unmanaging",
     "unmanaged",

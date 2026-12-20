@@ -24,10 +24,8 @@ export interface SelectionLaneContext {
     readonly host: ApplyHost;
     readonly reply: WorldReply;
     readonly observedByWin: ReadonlyMap<string, ObservedWindowFact>;
-    readonly scopeActive: boolean;
     readonly resolveLive: (winId: string) => WindowLike | null;
     readonly setterOf: (ok: boolean, threw: boolean) => FrameSetter;
-    readonly readStateReason: (property: string) => FocusCalledReason;
 }
 
 
@@ -73,7 +71,7 @@ function postRetirementFollowCandidate(
     ctx: SelectionLaneContext,
     eligibleScope: (out: string, ws: string) => boolean,
 ): { op: string; out: string; ws: string } | null {
-    const { host, reply } = ctx;
+    const { reply } = ctx;
     const after = reply.focusRequest?.afterShown;
     if (after === null || after === undefined || after.op === "") {
         return null;
@@ -109,7 +107,6 @@ function postRetirementFollowCandidate(
     if (reply.transfers.some((t) => t.kind === "view" && t.out === view.out && t.ws === view.ws)) {
         return null;
     }
-    void host;
     return { op: after.op, out: view.out, ws: view.ws };
 }
 
@@ -176,7 +173,7 @@ function liveScopeShows(host: ApplyHost, out: string, native: string | null): bo
     return view.out === out && view.ws === native;
 }
 
-export function makeSelectionLane(ctx: SelectionLaneContext) {
+function makeSelectionLane(ctx: SelectionLaneContext) {
     const { host, reply } = ctx;
     // Genuine arrival brackets, KWin-shaped: core proves a spent
     // afterShown focus only from before/after visibility samples
@@ -293,9 +290,20 @@ export function makeSelectionLane(ctx: SelectionLaneContext) {
     // nothing (an echo still naming them is the expected lag).
     const checkSelectionReady = (
         after: WorldAfterShown,
+        targetId: string,
     ): { status: "proven" | "not-ready"; arrival: WorldArrivalBracket[] } => {
         const notReady = { status: "not-ready" as const, arrival: [] as WorldArrivalBracket[] };
         if (bracketObs === null || !isCanonicalU64(after.obs) || compareU64(reply.obs, after.obs) < 0) {
+            return notReady;
+        }
+        // Receipt-predicate parity with core's prove_selection_arrival
+        // and the host-owned target-membership invariant in feedback:
+        // zero frozen members prove nothing, and a frozen set that
+        // omits its own focus target never settles arrival-ready.
+        if (after.members.length === 0) {
+            return notReady;
+        }
+        if (!after.members.some((member) => member.win === targetId)) {
             return notReady;
         }
         const arrival: WorldArrivalBracket[] = [];
@@ -346,7 +354,7 @@ export function makeSelectionLane(ctx: SelectionLaneContext) {
         return { status: "proven", arrival };
     };
 
-    return { checkSelectionReady, sampleBracket };
+    return { checkSelectionReady };
 }
 
 export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome): void {
@@ -356,7 +364,7 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
     let provenArrival: WorldArrivalBracket[] = [];
     let focusDeferred = false;
     if (focusRequest !== null && focusRequest.afterShown !== null) {
-        const ready = lane.checkSelectionReady(focusRequest.afterShown);
+        const ready = lane.checkSelectionReady(focusRequest.afterShown, focusRequest.target);
         if (ready.status === "proven") {
             provenArrival = ready.arrival;
         } else {
@@ -460,13 +468,10 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
                     void error;
                     post = null;
                 }
-                if (!threw && !called) {
-                    noCallReason = "focus-native-refused";
-                }
             }
         }
         if (called) {
-            const reason: FocusCalledReason = setter === "refused" ? "native-refused" : ctx.readStateReason("");
+            const reason: FocusCalledReason = setter === "refused" ? "native-refused" : "";
             out.focusFeedback = {
                 id: focusRequest.id,
                 target: targetId,
@@ -501,12 +506,13 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
 
     // One shared dispatch for every view activation (follow,
     // post-retirement follow, standalone): sample the selector and
-    // the proved primary once, apply the proved-primary gate, arm
-    // the spend-once guard where the lane carries one, activate,
-    // and read back once. The selector sampled here labels both
-    // pre and post refs, so a mid-turn selector flip cannot split
-    // the pair. Callers own target resolution and fences; this
-    // helper owns only the native write and its row.
+    // the proved primary live at this dispatch point, apply the
+    // proved-primary gate, arm the spend-once guard where the lane
+    // carries one, activate, and read back once. The selector
+    // sampled here labels both pre and post refs, so a mid-turn
+    // selector flip cannot split the pair. Callers own target
+    // resolution and fences; this helper owns only the native
+    // write and its row.
     const dispatchView = (req: {
         op: string;
         out: string;
@@ -555,7 +561,9 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         // Marking is unconditional: a standalone dispatch records its
         // op so a lingering afterShown cannot re-activate it once the
         // flight retires and the user switches back, while the
-        // spend-once pre-check alone gates live-flight retries.
+        // spend-once pre-check alone gates live-flight retries. A
+        // throwing mark fails closed like a throwing dispatch read:
+        // the guard did not record, so the write must not happen.
         if (req.spendOnce) {
             let alreadyDispatched = false;
             try {
@@ -572,6 +580,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             host.markViewDispatched?.(req.op);
         } catch (error) {
             void error;
+            return false;
         }
         const preRef = viewRefFor(view, req.out, selector);
         let ok = false;
