@@ -1196,3 +1196,119 @@ fn queued_batch_proof_gates_only_its_own_entry() {
         settlements[2].disposition
     );
 }
+
+#[test]
+fn malformed_typed_renderer_proof_refuses_whole_batch() {
+    let (mut engine, view_a, _, _, rev_new) = seed_pair("gen-1");
+    let report = report(
+        "gen-1",
+        3,
+        screens_pair(),
+        facts_pair(),
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    let focus_b = || WorldCommand::Focus {
+        window: WindowSubject::Window(WindowId("win-b".to_owned())),
+    };
+    let proofed = |seq: u64, renderer_input: RendererInput| BatchedCommand {
+        seq,
+        command: focus_b(),
+        renderer_input: Some(renderer_input),
+    };
+    // Every field of the workspace and window target forms (plus the
+    // group id) with a malformed opaque id, each behind a valid
+    // proofless sibling. The direct report lane refuses these as
+    // `renderer-target-invalid`; the typed batch must refuse the whole
+    // batch the same way, before any sibling executes or the report
+    // is adopted. The last case also carries a duplicate sequence:
+    // malformed still wins over the order check.
+    let cases: Vec<(&str, Vec<BatchedCommand>)> = vec![
+        (
+            "workspace bad out",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(2, ws_input(rev_new, "bad out!", &view_a)),
+            ],
+        ),
+        (
+            "workspace bad ws",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(2, ws_input(rev_new, "out-a", "bad ws!")),
+            ],
+        ),
+        (
+            "window bad out",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(2, win_input(rev_new, "bad out!", &view_a, "win-b")),
+            ],
+        ),
+        (
+            "window bad ws",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(2, win_input(rev_new, "out-a", "bad ws!", "win-b")),
+            ],
+        ),
+        (
+            "window bad win",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(2, win_input(rev_new, "out-a", &view_a, "bad win!")),
+            ],
+        ),
+        (
+            "group bad group",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(
+                    2,
+                    grp_input(rev_new, "out-a", &view_a, &NodeId("bad group!".to_owned())),
+                ),
+            ],
+        ),
+        (
+            "window bad win duplicate seq",
+            vec![
+                BatchedCommand::new(1, focus_b()),
+                proofed(1, win_input(rev_new, "out-a", &view_a, "bad win!")),
+            ],
+        ),
+    ];
+    let rev_before = latest_published(&engine);
+    let members_before = domain_members(&engine, "out-a", &view_a);
+    let highwater_before = engine.world.command_highwater;
+    for (name, queued) in &cases {
+        let (outcome, settlements) = engine.handle_report(&report, queued);
+        assert_eq!(
+            outcome,
+            WorldOutcome::Rejected {
+                kind: "snapshot-invalid",
+                message: "renderer-target-invalid",
+            },
+            "{name} refuses the whole batch"
+        );
+        assert!(
+            settlements.is_empty(),
+            "{name} returns no per-command dispositions: {settlements:?}"
+        );
+        assert_eq!(
+            latest_published(&engine),
+            rev_before,
+            "{name} adopts nothing"
+        );
+        assert_eq!(
+            engine.world.command_highwater, highwater_before,
+            "{name} executes no sibling"
+        );
+        assert_eq!(
+            domain_members(&engine, "out-a", &view_a),
+            members_before,
+            "{name} spills no state change"
+        );
+    }
+}

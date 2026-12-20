@@ -19,10 +19,10 @@ use crate::world_report::{
     MAX_WORLD_FOCUS_FEEDBACK, MAX_WORLD_FRAMES, MAX_WORLD_MEMBER_ATTEMPTS, MAX_WORLD_NATIVE,
     MAX_WORLD_PROPERTY_ATTEMPTS, MAX_WORLD_SCREENS, MAX_WORLD_STATE_ATTEMPTS,
     MAX_WORLD_VIEW_ATTEMPTS, MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget,
-    RowDiagnosticKind, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WindowFact,
-    WorkspaceRef, WorldCommand, WorldReportV4, check_screen_structure, check_window_structure,
-    conflicting_window, gradable_screen, gradable_window, graded_held_row, graded_held_window_row,
-    hidden_window_id_violation, valid_command,
+    RendererInput, RowDiagnosticKind, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION,
+    WindowFact, WorkspaceRef, WorldCommand, WorldReportV4, check_screen_structure,
+    check_window_structure, conflicting_window, gradable_screen, gradable_window, graded_held_row,
+    graded_held_window_row, hidden_window_id_violation, valid_command,
 };
 
 /// V4 command admissibility: rejects unpromoted `CoreCommand` variants
@@ -42,9 +42,25 @@ pub fn valid_command_v4(command: &WorldCommand) -> bool {
     }
 }
 
+/// Opaque-id shape of a renderer proof target, shared by the direct
+/// report lane and the typed batch lane.
+fn valid_renderer_target(input: &RendererInput) -> bool {
+    match &input.target {
+        RenderTarget::Workspace { out, ws } => is_opaque_id(&out.0) && is_opaque_id(&ws.0),
+        RenderTarget::Window { out, ws, win } => {
+            is_opaque_id(&out.0) && is_opaque_id(&ws.0) && is_opaque_id(&win.0)
+        }
+        RenderTarget::Group { out, ws, group } => {
+            is_opaque_id(&out.0) && is_opaque_id(&ws.0) && is_opaque_id(&group.0)
+        }
+    }
+}
+
 /// Whole-batch v4 admissibility over the optional inline entry plus caller
 /// queue: enforces the 128-entry cap (including inline), uniform v4 command
-/// rules, and strict ascending sequence order without sorting.
+/// rules, typed renderer-proof opaque ids, and strict ascending sequence
+/// order without sorting. A malformed command or proof refuses before the
+/// order check for that entry.
 #[must_use]
 pub fn validate_batch_v4_reason(
     inline_seq: Option<u64>,
@@ -59,6 +75,11 @@ pub fn validate_batch_v4_reason(
     for entry in queued {
         if !valid_command_v4(&entry.command) {
             return Some("command-invalid");
+        }
+        if let Some(input) = entry.renderer_input.as_ref()
+            && !valid_renderer_target(input)
+        {
+            return Some("renderer-target-invalid");
         }
         if prev_seq.is_some_and(|prev| entry.seq <= prev) {
             return Some("command-order-invalid");
@@ -822,24 +843,10 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
             return Some("intent-data-invalid");
         }
     }
-    if let Some(input) = report.renderer_input.as_ref() {
-        match &input.target {
-            RenderTarget::Workspace { out, ws } => {
-                if !is_opaque_id(&out.0) || !is_opaque_id(&ws.0) {
-                    return Some("renderer-target-invalid");
-                }
-            }
-            RenderTarget::Window { out, ws, win } => {
-                if !is_opaque_id(&out.0) || !is_opaque_id(&ws.0) || !is_opaque_id(&win.0) {
-                    return Some("renderer-target-invalid");
-                }
-            }
-            RenderTarget::Group { out, ws, group } => {
-                if !is_opaque_id(&out.0) || !is_opaque_id(&ws.0) || !is_opaque_id(&group.0) {
-                    return Some("renderer-target-invalid");
-                }
-            }
-        }
+    if let Some(input) = report.renderer_input.as_ref()
+        && !valid_renderer_target(input)
+    {
+        return Some("renderer-target-invalid");
     }
     None
 }

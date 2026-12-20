@@ -1444,3 +1444,111 @@ fn inline_entry_proof_gates_only_its_entry_and_bad_proof_refuses_batch() {
         assert_eq!(broker.next_command_seq, next_seq, "{bad_proof}");
     }
 }
+
+#[test]
+fn proofed_command_reparks_on_failed_capture_then_drains_with_inline_proof() {
+    let (mut broker, adapter, generation) = bound_test_broker();
+    let seed_reply: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+            .expect("seed capture"),
+    )
+    .expect("seed reply JSON");
+    assert!(broker.engine.is_ready(), "seed must reach readiness");
+    let ws_id = seed_reply["workspaces"][0]["id"]
+        .as_str()
+        .expect("seed workspace id")
+        .to_owned();
+    let seed_rev = seed_reply["rev"].as_str().expect("seed rev").to_owned();
+
+    // Park one queued command whose proof is stale by revision alone:
+    // rev 999999999 is newer than any published revision, so the entry
+    // must refuse as stale-render-target whenever it finally drains,
+    // while its (otherwise valid) window row would pass.
+    let sender = ":1.42";
+    let queued_req = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\",\
+          \"command\":{{\"op\":\"focus\",\"win\":\"win-b\"}},\
+          \"rendererInput\":{{\"rev\":\"999999999\",\"target\":{{\"kind\":\"window\",\"out\":\"DP-1\",\"ws\":\"{ws_id}\",\"win\":\"win-a\"}}}}}}"
+    );
+    let queued: serde_json::Value =
+        serde_json::from_str(&broker.queue_command(sender, &queued_req).expect("queue proofed"))
+            .expect("queue reply JSON");
+    assert_eq!(queued["outcome"], "queued", "{queued}");
+    assert_eq!(broker.pending.len(), 1);
+
+    // Fail the next capture only after the queue has been drained, via
+    // the injected invalid reply: the prepare-callback validation refuses
+    // the candidate, so the drained batch can only survive by being
+    // reparked on the error path, proof carried.
+    broker.set_reply_fault_for_test(|reply| {
+        reply.warp_request = Some(tiler_core::world_report::WarpRequest {
+            id: "warp-overbound".to_owned(),
+            target: tiler_core::directional::WindowId("win-a".to_owned()),
+            revision: reply.state_revision,
+            output: tiler_core::directional::OutputId("out-a".to_owned()),
+            workspace: tiler_core::directional::WorkspaceId("ws-a".to_owned()),
+            point: (32769, 0),
+            pointer_baseline: Some(1),
+        });
+    });
+    let err = broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 2, "[]"))
+        .expect_err("injected invalid reply must fail the drain capture");
+    assert_eq!(err, BrokerError::InvalidReply("unknown-value"));
+    assert_eq!(broker.pending.len(), 1, "drained entry reparks on failure");
+    let proof = broker.pending[0]
+        .renderer_input
+        .clone()
+        .expect("proof retained on reparked entry");
+    assert_eq!(
+        proof,
+        tiler_core::world_report::RendererInput {
+            rev: 999_999_999,
+            target: tiler_core::world_report::RenderTarget::Window {
+                out: tiler_core::directional::OutputId("DP-1".to_owned()),
+                ws: tiler_core::directional::WorkspaceId(ws_id.clone()),
+                win: tiler_core::directional::WindowId("win-a".to_owned()),
+            },
+        },
+        "exact queued proof retained after repark"
+    );
+
+    // A fresh capture carrying one inline command drains the reparked
+    // queued entry together with the inline entry in a single batch.
+    // The inline proof is a second, distinct stale proof - current
+    // published revision but an unknown workspace row - on an otherwise
+    // valid focus command. Dropping either entry's proof lets that
+    // entry execute ready instead of refusing below, so both stale
+    // refusals must survive the mixed drain. (Swapping the two stale
+    // proofs is not outcome-observable: core maps every invalid proof
+    // to the single stale-render-target kind and neither settlement
+    // echoes the proof, so exact per-entry identity for the queued
+    // entry is asserted above at the repark, the only retained-seam.)
+    let env = with_inline_commands(
+        bound_capture_env(adapter, &generation, 3, "[]"),
+        &format!(
+            "[{{\"op\":\"focus\",\"win\":\"win-a\",\"rendererInput\":{{\"rev\":\"{seed_rev}\",\"target\":{{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"ws-missing\"}}}}}}]"
+        ),
+    );
+    let reply: serde_json::Value =
+        serde_json::from_str(&broker.dispatch_capture(&env).expect("final drain capture"))
+            .expect("final reply JSON");
+    assert_ne!(reply["outcome"], "rejected", "{reply}");
+    let inline_results = reply["inlineResults"]
+        .as_array()
+        .expect("inline result positional");
+    assert_eq!(inline_results.len(), 1);
+    assert_eq!(inline_results[0]["outcome"], "failed", "{reply}");
+    assert_eq!(inline_results[0]["kind"], "stale-render-target", "{reply}");
+    assert!(broker.pending.is_empty(), "final capture drains reparked queue");
+
+    let take_req = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\"}}"
+    );
+    let taken: serde_json::Value =
+        serde_json::from_str(&broker.take_result(sender, &take_req).expect("take queued"))
+            .expect("take JSON");
+    assert_eq!(taken["outcome"], "failed", "{taken}");
+    assert_eq!(taken["kind"], "stale-render-target", "{taken}");
+}
