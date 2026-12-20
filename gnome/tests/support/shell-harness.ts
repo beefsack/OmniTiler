@@ -15,30 +15,42 @@ import type { ActiveGrabFacts } from "../../src/input";
 import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
 import type { GnomeTopBarPager } from "../../src/pager";
 import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
-import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
+import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
 import { gjsFake } from "../gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause } from "../gjs/Gio";
 import { __flushGlue } from "../gjs/GLib";
 import { Widget as FakeStWidget } from "../gjs/St";
 import { __pressWmAction, __resetMain, layoutManager } from "../gjs/main";
 
+let currentMonitorManager: FakeMonitorManager | null = null;
+
 export function installFakeGlobal(display: FakeDisplay, manager: FakeManager): Record<string, unknown> {
     const scope = globalThis as unknown as Record<string, unknown>;
-    const monitorManager = {
-        get_monitor_for_connector: (_c: string): number => 0,
-        get_monitors: (): unknown[] => [],
-        get_logical_monitors: (): unknown[] => [],
-        connect: (): number => 1,
-        disconnect: (): void => undefined,
-    };
+    const monitorManager = new FakeMonitorManager();
+    currentMonitorManager = monitorManager;
     const backend = {
-        get_monitor_manager: (): typeof monitorManager => monitorManager,
+        get_monitor_manager: (): FakeMonitorManager => monitorManager,
         get_stage: (): unknown => null,
     };
     scope.display = display;
     scope.backend = backend;
     scope.workspace_manager = manager;
     return scope;
+}
+
+// Fire the backend monitor manager's monitors-changed signal (the
+// production hotplug seam) on the instance installFakeGlobal wired.
+export function fireMonitorsChanged(): void {
+    assert.ok(currentMonitorManager !== null, "no fake monitor manager installed");
+    currentMonitorManager.fire("monitors-changed");
+}
+
+// Join a DisplayConfig connector to its backend monitor index (the
+// monitorIndexForConnector seam), so a changed topology factually
+// carries a second output instead of collapsing onto index 0.
+export function setMonitorConnectorIndex(connector: string, index: number): void {
+    assert.ok(currentMonitorManager !== null, "no fake monitor manager installed");
+    currentMonitorManager.monitorIndices.set(connector, index);
 }
 
 export function cleanGlobal(scope: Record<string, unknown>): void {
@@ -140,8 +152,43 @@ export function pendingPlannerBody(method: string): Record<string, unknown> {
     return JSON.parse(call.body) as Record<string, unknown>;
 }
 
-export async function acceptPlannerBind(expected?: boolean): Promise<void> {
+// Resume-first bind: the first DiscoverWorld of an enable may
+// carry the GN5 resume arm, which a fake (never suspended)
+// planner refuses with the five-key setup refusal; the adapter
+// then handshakes explicitly in the same flight. Returns false
+// when the pending call is already the handshake (rebinds after
+// a sent resume never re-send it).
+export async function refusePendingResume(): Promise<boolean> {
     await flushMicrotasks();
+    const pending = gjsFake.plannerCalls.find((entry) => entry.method === "DiscoverWorld" && !entry.completed);
+    if (pending === undefined) {
+        return false;
+    }
+    const body = JSON.parse(pending.body) as Record<string, unknown>;
+    if (body["type"] !== "resume") {
+        return false;
+    }
+    assert.equal(__completeNextPlannerCall(JSON.stringify({
+        v: 4, outcome: "rejected", kind: "resume-unavailable", message: "resume unavailable", gen: "",
+    }), "DiscoverWorld"), true);
+    await flushMicrotasks();
+    return true;
+}
+
+// Complete only the handshake leg of a bind (refusing a pending
+// resume first), for tests that drive the settings legs by hand.
+export async function completePendingHandshake(gen = "gen-1"): Promise<void> {
+    await refusePendingResume();
+    const hs = pendingPlannerBody("DiscoverWorld");
+    assert.equal(hs.type, "handshake");
+    assert.equal(__completeNextPlannerCall(JSON.stringify({
+        type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen, ready: false, kind: "",
+    }), "DiscoverWorld"), true);
+    await flushMicrotasks();
+}
+
+export async function acceptPlannerBind(expected?: boolean): Promise<void> {
+    await refusePendingResume();
     const hs = pendingPlannerBody("DiscoverWorld");
     assert.equal(hs.type, "handshake");
     assert.equal(__completeNextPlannerCall(JSON.stringify({
@@ -200,7 +247,11 @@ export async function acceptCapture(extra: Partial<WorldReply> = {}): Promise<vo
 // --- broker_world_eval integration (Blocking #4) ---
 // Planner calls recorded by the Gio fake are forwarded to the
 // real broker; replies (parsed) are collected for assertions.
-// WaitWorldWake stays parked: the eval seam has no wait route.
+// Forwarding is sequential in recorded order, so a GNOME-mode
+// transport (`BrokerEvalTransport.start({ gnome: true })`) commits
+// lifecycle DiscoverWorld arms in exactly the order the shell
+// issued them. WaitWorldWake stays parked: the eval seam has no
+// wait route in either mode.
 export interface BrokerReplyRecord {
     readonly method: string;
     readonly reply: Record<string, unknown>;
@@ -230,10 +281,22 @@ export async function drainPlannerToBroker(
     assert.fail("planner drain did not park on a wait");
 }
 
-export function completeDisplayConfig(): void {
-    const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState" && call.callback);
+// Fail the latest DisplayConfig fetch (the callback resolves with
+// an error, exactly like a refused/timed-out GetCurrentState).
+export function failDisplayConfig(): void {
+    const config = [...gjsFake.dbusCalls].reverse().find((call) => call.methodName === "GetCurrentState" && call.callback);
     assert.ok(config?.callback);
-    config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+    config.callback(null, new Error("fake GetCurrentState failed"));
+}
+
+export function completeDisplayConfig(
+    monitors: ReadonlyArray<readonly [string, string, string, string]> = [["HDMI-1", "ACME", "Mon", "S1"]],
+): void {
+    // Latest fetch wins: later enables append their own call and
+    // earlier callbacks belong to disposed states.
+    const config = [...gjsFake.dbusCalls].reverse().find((call) => call.methodName === "GetCurrentState" && call.callback);
+    assert.ok(config?.callback);
+    config.callback(null, [0, monitors.map((spec) => [spec])]);
 }
 
 export interface BrokerWorkspaceRow {

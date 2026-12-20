@@ -15,13 +15,14 @@ import {
     connectSafe,
     noteInvalid,
     requestBind,
+    retireAuthority,
     runCapture,
     structuralInvalid,
     wireWindow,
     type SignalTarget,
 } from "./capture-loop";
 import { clearRetained, readExtensionBool, readWorkspaceGates, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
-import { fetchDisplayConfig } from "./display-config";
+import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 
 declare const global: {
@@ -150,8 +151,16 @@ export function wireSignals(state: RuntimeState): void {
             if (state.disposed) {
                 return;
             }
-            fetchDisplayConfig(state);
-            onStructural();
+            // Monitor hotplug is a confirmed disruptive edge: the
+            // old roster's authority retires synchronously (no
+            // capture may apply through it), then a fresh positive
+            // DisplayConfig gates the owed fresh handshake.
+            // While sleeping the fetch waits for the wake edge;
+            // duplicates coalesce through the fetch epoch.
+            retireAuthority(state, "monitors-changed", { awaitFreshDisplayConfig: true });
+            if (!state.sleeping) {
+                beginRecoveryDisplayConfig(state);
+            }
         }, bag);
     }
     connectSafe(Main.overview as SignalTarget, "showing", (): void => {

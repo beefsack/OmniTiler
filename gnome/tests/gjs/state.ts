@@ -51,6 +51,29 @@ export interface RecordedPlannerCall {
     completed: boolean;
 }
 
+export interface RecordedLogindSub {
+    id: number;
+    sender: string;
+    interfaceName: string;
+    memberName: string;
+    objectPath: string;
+    callback: (
+        connection: unknown,
+        senderName: string,
+        objectPath: string,
+        interfaceName: string,
+        memberName: string,
+        parameters: unknown,
+    ) => void;
+}
+
+export interface RecordedLogindWatch {
+    id: number;
+    name: string;
+    appeared: (connection: unknown, name: string, owner: string) => void;
+    vanished: (connection: unknown, name: string) => void;
+}
+
 export interface RecordedDbusCall {
     busName: string;
     objectPath: string;
@@ -71,6 +94,15 @@ export const gjsFake = {
     // settings): the M1 withhold-authority path.
     mutterBooleansThrow: false,
     dbusCalls: [] as RecordedDbusCall[],
+    // Async system-bus acquisitions + owned logind signal
+    // subscriptions recorded through the fake Gio surface.
+    logindBusGets: [] as Array<{ busType: number; cancellable: { cancelled: boolean } | null }>,
+    logindSubs: [] as RecordedLogindSub[],
+    // Current unique logind owner on the fake system bus (the
+    // ":1.x" a real Gio signal callback would report), plus the
+    // bus_watch_name_on_connection registrations against it.
+    logindOwner: ":1.7" as string | null,
+    logindWatches: [] as RecordedLogindWatch[],
     watches: [] as RecordedWatch[],
     watchCounter: 0,
     plannerCalls: [] as RecordedPlannerCall[],
@@ -116,6 +148,10 @@ export const gjsFake = {
         ]);
         this.mutterBooleansThrow = false;
         this.dbusCalls = [];
+        this.logindBusGets = [];
+        this.logindSubs = [];
+        this.logindOwner = ":1.7";
+        this.logindWatches = [];
         this.watches = [];
         this.watchCounter = 0;
         this.plannerCalls = [];

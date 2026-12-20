@@ -7,16 +7,103 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import Meta from "gi://Meta";
 import type { WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../src/extension";
 import { boundLogicalWorkspaceId, publishWorkspaceBindings, workspaceBindingKey } from "../src/workspace-bindings";
 import type { WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
-import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __vanishPlanner } from "./gjs/Gio";
+import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __setLogindOwner, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
-import { __resetMain, __setPagerSurfacePresent, layoutManager, panel } from "./gjs/main";
+import { __resetMain, __setPagerSurfacePresent, __setSessionLocked, layoutManager, panel } from "./gjs/main";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, replyShell } from "./support/shell-fakes";
-import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, fakeSettings, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
+import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
+
+// GN5 armed boot-to-suspend shared by the resume-refusal and
+// proof-seal fallback cases below: ready gen1 under the real
+// broker, locked disable, suspend acked, extension disabled.
+// Each case applies its causal mutation while locked, then
+// re-enables and asserts the genuine broker outcome (never a
+// stubbed core verdict).
+interface Gn5SuspendedBoot {
+    readonly ext: OmnitilerExtension;
+    readonly display: FakeDisplay;
+    readonly manager: FakeManager;
+    readonly winA: FakeWindow;
+    readonly winB: FakeWindow;
+    readonly transport: BrokerEvalTransport;
+    readonly replies: BrokerReplyRecord[];
+    readonly gen1: string;
+    readonly scope: Record<string, unknown>;
+}
+
+async function gn5BootSuspended(): Promise<Gn5SuspendedBoot> {
+    gjsFake.reset();
+    __resetMain();
+    layoutManager.monitors = [{}];
+    gjsFake.settings = shortcutSettings();
+    const manager = new FakeManager(2);
+    const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+    const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+    const display = new FakeDisplay(manager, [winA, winB], winA);
+    const scope = installFakeGlobal(display, manager);
+    const ext = new OmnitilerExtension();
+    const transport = BrokerEvalTransport.start({ gnome: true });
+    const replies: BrokerReplyRecord[] = [];
+    __appearPlanner(":1.42");
+    ext.enable();
+    completeDisplayConfig();
+    await drainPlannerToBroker(transport, replies);
+    const firstReply = lastCaptureReply(replies);
+    assert.equal(firstReply["ready"], true, `boot capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+    const gen1 = firstReply["gen"] as string;
+    __setSessionLocked(true);
+    ext.disable();
+    await drainPlannerToBroker(transport, replies);
+    const ack = replies.find((record) => record.reply["type"] === "lifecycle-reply");
+    assert.ok(ack !== undefined && ack.reply["gen"] === gen1, "suspend hint not acked");
+    return { ext, display, manager, winA, winB, transport, replies, gen1, scope };
+}
+
+async function gn5Reenable(boot: Gn5SuspendedBoot): Promise<{
+    readonly segment: BrokerReplyRecord[];
+    readonly calls: Array<{ readonly method: string; readonly body: string; readonly completed: boolean }>;
+}> {
+    const segmentStart = boot.replies.length;
+    const callsBeforeResume = gjsFake.plannerCalls.length;
+    __setSessionLocked(false);
+    boot.ext.enable();
+    completeDisplayConfig();
+    await drainPlannerToBroker(boot.transport, boot.replies);
+    return {
+        segment: boot.replies.slice(segmentStart),
+        calls: gjsFake.plannerCalls.slice(callsBeforeResume),
+    };
+}
+
+function gn5HandshakeReply(segment: readonly BrokerReplyRecord[]): Record<string, unknown> {
+    const reply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+    assert.ok(reply !== undefined, `no handshake reply: ${JSON.stringify(segment).slice(0, 600)}`);
+    return reply;
+}
+
+async function gn5Cleanup(boot: Gn5SuspendedBoot): Promise<void> {
+    boot.ext.disable();
+    cleanGlobal(boot.scope);
+    await boot.transport.close();
+}
+
+function gn5CallIndex(
+    calls: ReadonlyArray<{ readonly method: string; readonly body: string }>,
+    type: string,
+): number {
+    return calls.findIndex((call) => {
+        if (call.method !== "DiscoverWorld") {
+            return false;
+        }
+        return (JSON.parse(call.body) as Record<string, unknown>)["type"] === type;
+    });
+}
 
 describe("extension enable/disable sequencing", () => {
     it("non-Wayland enable connects nothing and calls no D-Bus", () => {
@@ -515,7 +602,8 @@ describe("extension enable/disable sequencing", () => {
             await flushMicrotasks();
             await acceptCapture();
             assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "WaitWorldWake").length, 2);
-            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 3);
+            // Resume-first + handshake + baseline + focus-follows-cursor.
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 4);
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -801,6 +889,920 @@ describe("extension enable/disable sequencing", () => {
         } finally {
             ext.disable();
             cleanGlobal(scope);
+        }
+    });
+
+    it("GN5 armed evaluator: locked disable suspends and re-enable proves a settled resume", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(3);
+        const winA = new FakeWindow(201, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const winMin = new FakeWindow(202, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[2] as WorkspaceLike);
+        winMin.minimized = true;
+        const winDesk = new FakeWindow(203, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        winDesk.windowType = Meta.WindowType.DESKTOP;
+        const display = new FakeDisplay(manager, [winA, winMin, winDesk], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            assert.ok(workspaceRows(firstReply).some((row) => row.bind === "w0"));
+            assert.ok(workspaceRows(firstReply).some((row) => row.bind === "w1"));
+            assert.ok(workspaceRows(firstReply).some((row) => row.bind === "w2"));
+            // Retire the first workspace before locking so the
+            // granted roster is non-default ([w1, w2]): ordinal
+            // seeding, not fresh w-minting, must carry the proof.
+            const ws0 = manager.workspaces[0] as WorkspaceLike;
+            manager.workspaces.splice(0, 1);
+            manager.fire("workspace-removed", manager as never, ws0 as never);
+            await drainPlannerToBroker(transport, replies);
+            const afterRemoval = lastCaptureReply(replies);
+            assert.equal(afterRemoval["ready"], true, `removal capture not ready: ${JSON.stringify(afterRemoval).slice(0, 400)}`);
+            const bindsAfterRemoval = workspaceRows(afterRemoval).map((row) => row.bind);
+            assert.equal(bindsAfterRemoval.includes("w0"), false, JSON.stringify(bindsAfterRemoval));
+            assert.equal(bindsAfterRemoval.includes("w1"), true);
+            assert.equal(bindsAfterRemoval.includes("w2"), true);
+
+            const callsBeforeLock = gjsFake.plannerCalls.length;
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            const hintCall = gjsFake.plannerCalls.slice(callsBeforeLock).find((call) => call.method === "DiscoverWorld");
+            assert.ok(hintCall !== undefined, "locked disable issued no lifecycle hint");
+            const hintBody = JSON.parse(hintCall.body) as Record<string, unknown>;
+            assert.equal(hintBody.type, "suspend-for-lock");
+            assert.equal(hintBody.gen, gen1);
+            assert.equal(typeof hintBody.adapter, "string");
+            const ack = replies.find((record) => record.reply["type"] === "lifecycle-reply");
+            assert.ok(ack !== undefined, "broker never acked the suspend hint");
+            assert.equal(ack.reply["gen"], gen1);
+            assert.equal(gjsFake.plannerCalls.slice(callsBeforeLock).some((call) => call.method === "RestoreShortcutPreimage"), false);
+
+            // Re-enable: resume grants and settings land, but the
+            // proof capture is withheld while the initial
+            // DisplayConfig discovery is still pending.
+            const segmentStart = replies.length;
+            const callsBeforeResume = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            ext.enable();
+            await drainPlannerToBroker(transport, replies);
+            const withheldSegment = replies.slice(segmentStart);
+            assert.ok(withheldSegment.some((record) => record.reply["type"] === "resume-reply"), JSON.stringify(withheldSegment).slice(0, 400));
+            assert.equal(gjsFake.plannerCalls.slice(callsBeforeResume).some((call) => call.method === "DescribeWorld"), false,
+                "proof capture sent before DisplayConfig settled");
+
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 400));
+            assert.equal(grant["ready"], false);
+            assert.deepEqual(grant["nativeRoster"], ["w1", "w2"]);
+            const gen2 = grant["gen"] as string;
+            assert.notEqual(gen2, gen1);
+            const settingsRevs = segment.filter((record) => record.reply["type"] === "settings-reply").map((record) => record.reply["rev"]);
+            assert.deepEqual(settingsRevs.slice(0, 2), [
+                String(BigInt(grant["settingsRev"] as string) + 1n),
+                String(BigInt(grant["settingsRev"] as string) + 2n),
+            ]);
+
+            // Raw proof request: commandless, empty closed, the
+            // minimised homed fixture rides, Desktop is skipped.
+            const proofCall = gjsFake.plannerCalls.slice(callsBeforeResume).find((call) => call.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "no proof capture issued");
+            const proofBody = JSON.parse(proofCall.body) as Record<string, unknown>;
+            const report = proofBody["report"] as Record<string, unknown>;
+            const proofWindows = report["windows"] as Array<Record<string, unknown>>;
+            assert.deepEqual(proofWindows.map((row) => row["win"]).sort(), ["201", "202"]);
+            assert.deepEqual(report["closed"], []);
+            assert.equal(report["gesture"], false);
+            assert.equal(report["gestureIngress"], undefined);
+            assert.equal(report["cursor"], null);
+            assert.deepEqual(report["propertyAttempts"], []);
+            assert.deepEqual(report["focusFeedback"], []);
+            assert.deepEqual(report["intentRecords"], []);
+            assert.equal(proofBody["inlineCommands"], undefined);
+            assert.ok(BigInt(proofBody["sourceSeq"] as string) > BigInt(grant["sourceFloor"] as string));
+            const proofReply = segment.find((record) => record.method === "DescribeWorld")?.reply;
+            assert.ok(proofReply !== undefined);
+            assert.equal(proofReply["ready"], true, `proof refused: ${JSON.stringify(proofReply).slice(0, 600)}`);
+            assert.equal(proofReply["gen"], gen2);
+            const proofBinds = workspaceRows(proofReply).map((row) => row.bind);
+            assert.equal(proofBinds.includes("w1"), true, JSON.stringify(proofBinds));
+            assert.equal(proofBinds.includes("w2"), true, JSON.stringify(proofBinds));
+            assert.equal(proofBinds.includes("w0"), false);
+
+            // Normal capture is unchanged: the Desktop surface
+            // rides again outside the proof.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            const normalReply = lastCaptureReply(replies);
+            assert.equal(normalReply["ready"], true, `normal capture not ready: ${JSON.stringify(normalReply).slice(0, 400)}`);
+            const normalCall = [...gjsFake.plannerCalls].reverse().find((call) => call.method === "DescribeWorld");
+            assert.ok(normalCall !== undefined);
+            const normalReport = (JSON.parse(normalCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
+            const normalWins = ((normalReport["windows"] as Array<Record<string, unknown>>).map((row) => row["win"]));
+            assert.equal(normalWins.includes("203"), true, JSON.stringify(normalWins));
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: lock-time close seals the proof with empty closed and handshakes fresh", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            const ack = replies.find((record) => record.reply["type"] === "lifecycle-reply");
+            assert.ok(ack !== undefined && ack.reply["gen"] === gen1, "suspend hint not acked");
+
+            // Close the homed window during the lock: the fresh
+            // enable has no emitted-id history, so the proof must
+            // ride with empty `closed` and be refused by core.
+            display.windows.splice(display.windows.indexOf(winB), 1);
+            const segmentStart = replies.length;
+            const callsBeforeResume = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 400));
+            assert.deepEqual(grant["nativeRoster"], ["w0", "w1"]);
+            const calls = gjsFake.plannerCalls.slice(callsBeforeResume);
+            const proofIndex = calls.findIndex((call) => call.method === "DescribeWorld");
+            assert.ok(proofIndex >= 0, "no proof capture issued");
+            const proofBody = JSON.parse(calls[proofIndex]?.body ?? "") as Record<string, unknown>;
+            const report = proofBody["report"] as Record<string, unknown>;
+            assert.deepEqual(report["closed"], [], "proof fabricated a close it cannot prove");
+            assert.deepEqual(((report["windows"] as Array<Record<string, unknown>>).map((row) => row["win"])), ["211"]);
+            const proofReply = segment.find((record) => record.method === "DescribeWorld")?.reply;
+            assert.ok(proofReply !== undefined);
+            assert.equal(proofReply["kind"], "resume-proof-failed", JSON.stringify(proofReply).slice(0, 600));
+            // Explicit fresh handshake follows the seal in the
+            // same drain, under a new generation, and its first
+            // capture settles ready.
+            const handshakeIndex = calls.findIndex((call) => {
+                if (call.method !== "DiscoverWorld") {
+                    return false;
+                }
+                return (JSON.parse(call.body) as Record<string, unknown>)["type"] === "handshake";
+            });
+            assert.ok(handshakeIndex > proofIndex, "no explicit handshake after the sealed proof");
+            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined);
+            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            const finalReply = lastCaptureReply(replies);
+            assert.equal(finalReply["ready"], true, `fresh-handshake capture not ready: ${JSON.stringify(finalReply).slice(0, 400)}`);
+            assert.equal(finalReply["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: PrepareForSleep stands down while asleep and handshakes fresh on wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        const displayConfigFetches = (): number =>
+            gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            // One owned async system-bus acquisition + subscription
+            // per enable, and no synthetic bootstrap wake fetch.
+            assert.equal(gjsFake.logindBusGets.length, 1);
+            assert.equal(gjsFake.logindSubs.length, 1);
+            assert.equal(gjsFake.logindSubs[0]?.sender, "org.freedesktop.login1");
+            assert.equal(gjsFake.logindSubs[0]?.memberName, "PrepareForSleep");
+            assert.equal(displayConfigFetches(), 1, "bootstrap issued a synthetic wake fetch");
+            bindShortcutLane();
+            const wmRemovesAtBind = gjsFake.wmRemoveLog.length;
+
+            // Sender authentication is by current UNIQUE owner
+            // (real Gio never delivers the well-known name): a
+            // wrong unique sender and a stale unique sender while
+            // the owner is unknown both fail closed - no fence, no
+            // consumption, nothing moves.
+            const callsBeforeAuth = gjsFake.plannerCalls.length;
+            __firePrepareForSleep(true, ":1.999");
+            assert.equal(gjsFake.wmRemoveLog.length, wmRemovesAtBind,
+                "sleep edge from a wrong unique sender fenced authority");
+            __setLogindOwner(null);
+            __firePrepareForSleep(true, ":1.7");
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmRemoveLog.length, wmRemovesAtBind,
+                "sleep edge while logind owner unknown fenced authority");
+            assert.equal(gjsFake.plannerCalls.length, callsBeforeAuth);
+            __setLogindOwner(":1.7");
+
+            // Sleep start fences synchronously: owned shortcuts
+            // release before any await, then nothing moves.
+            const callsAtSleep = gjsFake.plannerCalls.length;
+            __firePrepareForSleep(true);
+            assert.ok(gjsFake.wmRemoveLog.length > wmRemovesAtBind,
+                "sleep start did not synchronously release owned shortcuts");
+            await flushMicrotasks();
+            __flushGlue();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            __flushGlue();
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "planner traffic moved while asleep (bind/capture/wait/settings)");
+            // Duplicate sleep edges coalesce inertly.
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep);
+
+            // The world moves during sleep: winB closes.
+            display.windows.splice(display.windows.indexOf(winB), 1);
+
+            // Wake starts a fresh DisplayConfig fetch; until it
+            // positively completes, still no planner traffic. The
+            // owner rotates during sleep: the previous unique
+            // sender is stale and its wake is inert, only the
+            // current owner's wake recovers.
+            const fetchesAtWake = displayConfigFetches();
+            __setLogindOwner(":1.8");
+            __firePrepareForSleep(false, ":1.7");
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake,
+                "wake from a superseded unique owner started recovery");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep);
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake + 1, "wake did not fetch fresh DisplayConfig");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "bind/capture issued before positive DisplayConfig on wake");
+            // Duplicate wakes coalesce: no second fetch, no bind.
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake + 1);
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep);
+
+            const segmentStart = replies.length;
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "wake replayed a resume instead of a fresh handshake");
+            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined, JSON.stringify(segment).slice(0, 400));
+            const gen2 = handshakeReply["gen"] as string;
+            assert.notEqual(gen2, gen1);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["gen"], gen2);
+            assert.equal(ready["ready"], true, `wake capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            // Fresh evidence only: the window closed during sleep
+            // is absent from the first post-wake capture.
+            const wakeCall = [...gjsFake.plannerCalls].reverse().find((call) => call.method === "DescribeWorld" && call.completed);
+            assert.ok(wakeCall !== undefined);
+            const wakeReport = (JSON.parse(wakeCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
+            const wakeWins = (wakeReport["windows"] as Array<Record<string, unknown>>).map((row) => row["win"]);
+            assert.deepEqual(wakeWins, ["211"], JSON.stringify(wakeWins));
+
+            // Sleep crosses a locked disable: no logind or adapter
+            // state survives, stale signals stay inert, and the
+            // re-enable subscribes afresh onto a fresh handshake.
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsBeforeDisable = gjsFake.plannerCalls.length;
+            __setSessionLocked(true);
+            ext.disable();
+            await flushMicrotasks();
+            assert.equal(gjsFake.logindSubs.length, 0, "logind subscription survived disable");
+            assert.equal(gjsFake.logindWatches.length, 0, "logind owner watch survived disable");
+            assert.equal(gjsFake.plannerCalls.slice(callsBeforeDisable).some((call) => call.method === "DiscoverWorld"), false,
+                "locked disable during sleep sent a lifecycle hint for the retired generation");
+            const callsAfterDisable = gjsFake.plannerCalls.length;
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAfterDisable, "stale wake after disable moved state");
+
+            const reenableStart = replies.length;
+            __setSessionLocked(false);
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(gjsFake.logindSubs.length, 1, "re-enable did not subscribe logind afresh");
+            assert.equal(gjsFake.logindWatches.length, 1, "re-enable did not rewatch the logind owner");
+            const reenableSegment = replies.slice(reenableStart);
+            const reHandshakes = reenableSegment.filter((record) => record.reply["type"] === "handshake-reply");
+            assert.equal(reHandshakes.length, 1, JSON.stringify(reenableSegment).slice(0, 400));
+            assert.notEqual(reHandshakes[0]?.reply["gen"], gen2);
+            const reReady = lastCaptureReply(replies);
+            assert.equal(reReady["ready"], true, `re-enable capture not ready: ${JSON.stringify(reReady).slice(0, 400)}`);
+            assert.equal(reReady["gen"], reHandshakes[0]?.reply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: first authenticated wake with no preceding sleep edge recovers exactly once", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        const displayConfigFetches = (): number =>
+            gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            bindShortcutLane();
+            const wmRemovesAtBind = gjsFake.wmRemoveLog.length;
+            const callsAtWake = gjsFake.plannerCalls.length;
+            const fetchesAtWake = displayConfigFetches();
+
+            // Enable landed between the logind edges: no true was
+            // ever seen in this enable. A wake from a wrong unique
+            // sender is no evidence at all - it fences nothing and
+            // consumes nothing.
+            __firePrepareForSleep(false, ":1.999");
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake,
+                "unauthenticated first wake started a recovery fetch");
+            assert.equal(gjsFake.wmRemoveLog.length, wmRemovesAtBind,
+                "unauthenticated first wake released shortcuts");
+            assert.equal(gjsFake.plannerCalls.length, callsAtWake);
+
+            // The current owner's first wake retires bound
+            // authority synchronously (shortcuts release now) and
+            // owes a fresh handshake gated on positive config.
+            __firePrepareForSleep(false);
+            assert.ok(gjsFake.wmRemoveLog.length > wmRemovesAtBind,
+                "first authenticated wake did not synchronously release shortcuts");
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake + 1);
+            assert.equal(gjsFake.plannerCalls.length, callsAtWake,
+                "bind/capture issued before positive DisplayConfig on first wake");
+
+            // Duplicates coalesce until the next true: no second
+            // fetch, no bind, still event-driven on the first.
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake + 1,
+                "duplicate first wake started a second recovery fetch");
+            assert.equal(gjsFake.plannerCalls.length, callsAtWake);
+
+            const segmentStart = replies.length;
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "first wake replayed a resume instead of a fresh handshake");
+            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined, JSON.stringify(segment).slice(0, 400));
+            assert.notEqual(handshakeReply["gen"], gen1);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true, `first-wake capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: monitor hotplug retires old authority and handshakes onto the actual roster", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            assert.deepEqual(workspaceRows(firstReply).map((row) => row.bind).sort(), ["w0", "w1"]);
+            assert.deepEqual(
+                (firstReply["outputs"] as Array<Record<string, unknown>>).map((row) => row["out"]),
+                ["o-HDMI-1"],
+                "boot topology is not the single HDMI-1 output",
+            );
+
+            // Hotplug retires synchronously: while the fresh
+            // DisplayConfig is pending (and after it fails), no
+            // bind or capture may apply through the old roster
+            // and no window setter may move.
+            const callsAtHotplug = gjsFake.plannerCalls.length;
+            const moveCallsAtHotplug = winA.moveCalls.length + winB.moveCalls.length;
+            const displayConfigFetches = (): number =>
+                gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+            const fetchesAtHotplug = displayConfigFetches();
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            __flushGlue();
+            assert.equal(gjsFake.plannerCalls.length, callsAtHotplug,
+                "planner traffic moved while hotplug DisplayConfig pending");
+            assert.equal(winA.moveCalls.length + winB.moveCalls.length, moveCallsAtHotplug,
+                "window setter moved while hotplug DisplayConfig pending");
+            assert.equal(displayConfigFetches(), fetchesAtHotplug + 1,
+                "hotplug did not start exactly one recovery fetch");
+            failDisplayConfig();
+            await flushMicrotasks();
+            // The failed finish must not self-retry: still no bind,
+            // no setter, and no second fetch until a genuine
+            // structural event re-arms recovery.
+            assert.equal(gjsFake.plannerCalls.length, callsAtHotplug,
+                "failed DisplayConfig released a bind/capture via the old roster");
+            assert.equal(winA.moveCalls.length + winB.moveCalls.length, moveCallsAtHotplug,
+                "window setter moved after failed DisplayConfig");
+            assert.equal(displayConfigFetches(), fetchesAtHotplug + 1,
+                "failed DisplayConfig finish self-triggered a retry fetch");
+
+            // Transient failure recovery: the next genuine
+            // structural event (no second hotplug) re-arms exactly
+            // one bounded fetch; further structural events while
+            // it is pending coalesce onto it, with still no calls
+            // or setters until the current config completes.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtHotplug + 2,
+                "structural event did not re-arm one recovery fetch after transient failure");
+            assert.equal(gjsFake.plannerCalls.length, callsAtHotplug,
+                "planner traffic moved while re-armed DisplayConfig pending");
+            assert.equal(winA.moveCalls.length + winB.moveCalls.length, moveCallsAtHotplug,
+                "window setter moved while re-armed DisplayConfig pending");
+            display.fire("notify::focus-window");
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            __flushGlue();
+            assert.equal(displayConfigFetches(), fetchesAtHotplug + 2,
+                "structural events while a fetch is pending started extra fetches");
+            assert.equal(gjsFake.plannerCalls.length, callsAtHotplug,
+                "planner traffic moved while coalesced DisplayConfig pending");
+
+            // The actual roster gains a third workspace.
+            manager.workspaces.push(new FakeWorkspace(2));
+            // Real topology change alongside the roster change: a
+            // second output joins (layout monitors, the
+            // connector-to-index join, per-monitor geometry and
+            // work area, winB physically on monitor 1) instead of
+            // the same single monitor under a workspace signal.
+            layoutManager.monitors = [{}, {}];
+            display.monitorGeometries = [
+                { x: 0, y: 0, width: 1920, height: 1080 },
+                { x: 1920, y: 0, width: 1280, height: 1024 },
+            ];
+            setMonitorConnectorIndex("HDMI-1", 0);
+            setMonitorConnectorIndex("DP-1", 1);
+            (manager.workspaces[0] as FakeWorkspace).workAreas.set(1, { x: 1920, y: 0, width: 1280, height: 984 });
+            winB.monitor = 1;
+            const segmentStart = replies.length;
+            completeDisplayConfig([
+                ["HDMI-1", "ACME", "Mon", "S1"],
+                ["DP-1", "ACME", "MonTwo", "S2"],
+            ]);
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "hotplug replayed a resume instead of a fresh handshake");
+            const handshakes = segment.filter((record) => record.reply["type"] === "handshake-reply");
+            assert.equal(handshakes.length, 1, `coalesced recovery produced ${handshakes.length} handshakes`);
+            const gen2 = handshakes[0]?.reply["gen"] as string;
+            assert.notEqual(gen2, gen1);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true, `hotplug capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], gen2);
+            assert.deepEqual([...new Set(workspaceRows(ready).map((row) => row.bind))].sort(), ["w0", "w1", "w2"],
+                "fresh handshake did not bind the actual post-hotplug roster");
+            assert.deepEqual(
+                (ready["outputs"] as Array<Record<string, unknown>>).map((row) => row["out"]).sort(),
+                ["o-DP-1", "o-HDMI-1"],
+                "fresh handshake did not bind the actual two-output topology",
+            );
+            const hotplugCall = [...gjsFake.plannerCalls].reverse()
+                .find((call) => call.method === "DescribeWorld" && call.completed);
+            assert.ok(hotplugCall !== undefined);
+            const hotplugReport = (JSON.parse(hotplugCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
+            const hotplugScreens = hotplugReport["screens"] as Array<Record<string, unknown>>;
+            assert.equal(hotplugScreens.length, 2, JSON.stringify(hotplugScreens));
+            const dpScreen = hotplugScreens.find((row) => row["out"] === "o-DP-1");
+            assert.ok(dpScreen !== undefined, JSON.stringify(hotplugScreens));
+            assert.deepEqual(dpScreen["full"], [1920, 0, 1280, 1024]);
+            assert.deepEqual(dpScreen["work"], [1920, 0, 1280, 984]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: planner restart rebinds under a genuinely new process owner with no writes while ownerless", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        let transport: BrokerEvalTransport | null = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            bindShortcutLane();
+            const wmRemovesAtBind = gjsFake.wmRemoveLog.length;
+            const moveCallsAtBind = winA.moveCalls.length;
+
+            // Owner vanish: local authority fences (shortcuts
+            // release), and native events while ownerless issue
+            // no planner call and no window write at all.
+            const callsAtVanish = gjsFake.plannerCalls.length;
+            __vanishPlanner();
+            assert.ok(gjsFake.wmRemoveLog.length > wmRemovesAtBind,
+                "owner vanish did not release owned shortcuts");
+            await flushMicrotasks();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAtVanish,
+                "planner traffic issued while ownerless");
+            assert.equal(winA.moveCalls.length, moveCallsAtBind, "window write landed while ownerless");
+
+            // Genuinely separate broker process + unique owner:
+            // the armed handshake replays under the new owner.
+            await transport.close();
+            transport = BrokerEvalTransport.start({ gnome: true });
+            const replies2: BrokerReplyRecord[] = [];
+            __appearPlanner(":1.99");
+            await drainPlannerToBroker(transport, replies2);
+            assert.equal(replies2.some((record) => record.reply["type"] === "resume-reply"), false,
+                JSON.stringify(replies2).slice(0, 400));
+            const handshakeReply = replies2.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined, JSON.stringify(replies2).slice(0, 400));
+            assert.notEqual(handshakeReply["gen"], gen1);
+            const ready = lastCaptureReply(replies2);
+            assert.equal(ready["ready"], true, `restart capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport?.close();
+        }
+    });
+
+    it("GN5 armed evaluator: count-mismatched resume refuses resume-unavailable and handshakes fresh", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            // Causal count mismatch: a third physical workspace
+            // appears during the lock, so the resume count (the
+            // live roster length) no longer matches the suspended
+            // snapshot's two-workspace roster.
+            boot.manager.workspaces.push(new FakeWorkspace(2));
+            const { segment, calls } = await gn5Reenable(boot);
+            const refused = segment.find((record) => record.reply["kind"] === "resume-unavailable")?.reply;
+            assert.ok(refused !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.equal(refused["gen"], "");
+            const resumeIndex = gn5CallIndex(calls, "resume");
+            const handshakeIndex = gn5CallIndex(calls, "handshake");
+            assert.ok(resumeIndex >= 0 && handshakeIndex > resumeIndex,
+                "count refusal did not fall through to an explicit handshake in the same flight");
+            const handshakeReply = gn5HandshakeReply(segment);
+            assert.notEqual(handshakeReply["gen"], boot.gen1);
+            const ready = lastCaptureReply(boot.replies);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+            assert.equal(ready["ready"], true, `post-refusal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.deepEqual(workspaceRows(ready).map((row) => row.bind).sort(), ["w0", "w1", "w2"]);
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
+    it("GN5 armed evaluator: capability-mismatched resume refuses resume-unavailable and handshakes fresh", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            // Causal capability mismatch: flip the dynamic-
+            // workspaces Mutter gate during the lock so the
+            // resume declaration (nativeDynamicRoster:false)
+            // differs from the bound gen1 declaration (true).
+            const boundHandshake = gjsFake.plannerCalls.find((call) => {
+                if (call.method !== "DiscoverWorld") {
+                    return false;
+                }
+                return (JSON.parse(call.body) as Record<string, unknown>)["type"] === "handshake";
+            });
+            assert.ok(boundHandshake !== undefined);
+            const boundCaps = (JSON.parse(boundHandshake.body) as Record<string, unknown>)["capabilities"] as Record<string, unknown>;
+            assert.equal(boundCaps["nativeDynamicRoster"], true);
+            gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+            const { segment, calls } = await gn5Reenable(boot);
+            const resumeIndex = gn5CallIndex(calls, "resume");
+            assert.ok(resumeIndex >= 0, "resume was never sent");
+            const resumeCaps = (JSON.parse(calls[resumeIndex]?.body ?? "") as Record<string, unknown>)["capabilities"] as Record<string, unknown>;
+            assert.equal(resumeCaps["nativeDynamicRoster"], false,
+                "resume did not carry the flipped capability declaration");
+            const refused = segment.find((record) => record.reply["kind"] === "resume-unavailable")?.reply;
+            assert.ok(refused !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.equal(refused["gen"], "");
+            const handshakeIndex = gn5CallIndex(calls, "handshake");
+            assert.ok(handshakeIndex > resumeIndex,
+                "capability refusal did not fall through to an explicit handshake in the same flight");
+            const handshakeReply = gn5HandshakeReply(segment);
+            assert.notEqual(handshakeReply["gen"], boot.gen1);
+            const ready = lastCaptureReply(boot.replies);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+            assert.equal(ready["ready"], true, `post-refusal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            // Static-roster mode (the flipped gate) carries a
+            // trailing non-existent row; the bound live roster is
+            // still exactly the two physical workspaces.
+            const liveBinds = (ready["workspaces"] as Array<Record<string, unknown>>)
+                .filter((row) => row["exist"] === true && row["trailing"] !== true)
+                .map((row) => row["bind"] as string)
+                .sort();
+            assert.deepEqual(liveBinds, ["w0", "w1"]);
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
+    it("GN5 armed evaluator: a window born during lock seals the proof and handshakes fresh", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            // Born during suspension: no retained home exists for
+            // the new window, so the sent proof must seal at core.
+            const winBorn = new FakeWindow(213, "App", { x: 0, y: 0, width: 200, height: 200 }, boot.manager.workspaces[0] as WorkspaceLike);
+            boot.display.windows.push(winBorn);
+            const { segment, calls } = await gn5Reenable(boot);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            const proofCall = calls.find((call) => call.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "proof capture was never sent");
+            const proofReport = (JSON.parse(proofCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
+            assert.deepEqual(
+                (proofReport["windows"] as Array<Record<string, unknown>>).map((row) => row["win"]).sort(),
+                ["211", "212", "213"],
+            );
+            const proofReply = segment.find((record) => record.method === "DescribeWorld")?.reply;
+            assert.ok(proofReply !== undefined);
+            assert.equal(proofReply["kind"], "resume-proof-failed", JSON.stringify(proofReply).slice(0, 600));
+            const handshakeReply = gn5HandshakeReply(segment);
+            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            const ready = lastCaptureReply(boot.replies);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+            assert.equal(ready["ready"], true, `post-seal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
+    it("GN5 armed evaluator: a member moved during lock seals the proof on home mismatch and handshakes fresh", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            // Membership mismatch: winB's retained home is
+            // workspace 1, but fresh facts place it on
+            // workspace 0 -- the sent proof must seal at core.
+            boot.winB.workspace = boot.manager.workspaces[0] as WorkspaceLike;
+            const { segment, calls } = await gn5Reenable(boot);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            const proofCall = calls.find((call) => call.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "proof capture was never sent");
+            const proofReport = (JSON.parse(proofCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
+            const moved = (proofReport["windows"] as Array<Record<string, unknown>>)
+                .find((row) => row["win"] === "212");
+            assert.ok(moved !== undefined, JSON.stringify(proofReport["windows"]));
+            assert.equal(moved["nativeWs"], "w0", "proof did not ride the moved member's fresh home");
+            const proofReply = segment.find((record) => record.method === "DescribeWorld")?.reply;
+            assert.ok(proofReply !== undefined);
+            assert.equal(proofReply["kind"], "resume-proof-failed", JSON.stringify(proofReply).slice(0, 600));
+            const handshakeReply = gn5HandshakeReply(segment);
+            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            const ready = lastCaptureReply(boot.replies);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+            assert.equal(ready["ready"], true, `post-seal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
+    it("GN5 armed evaluator: a sticky member refuses the proof locally without sending and handshakes fresh", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            // Sticky ambiguity causal case: winA becomes
+            // always-on-all-workspaces during the lock, which the
+            // Shell refuses locally before anything is sent (a
+            // sticky row cannot prove a retained home here).
+            boot.winA.alwaysOnAll = true;
+            const { segment, calls } = await gn5Reenable(boot);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            const handshakeIndex = gn5CallIndex(calls, "handshake");
+            assert.ok(handshakeIndex >= 0, "no explicit handshake after the local proof refusal");
+            assert.equal(
+                calls.slice(0, handshakeIndex).some((call) => call.method === "DescribeWorld"),
+                false,
+                "sticky proof was sent instead of refused locally",
+            );
+            assert.equal(
+                segment.some((record) => record.reply["kind"] === "resume-proof-failed"),
+                false,
+                "local refusal fabricated a core seal for a proof never sent",
+            );
+            const handshakeReply = gn5HandshakeReply(segment);
+            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            const ready = lastCaptureReply(boot.replies);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+            assert.equal(ready["ready"], true, `post-refusal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
+    it("GN5 armed evaluator: a dropped genuine resume grant is never replayed and handshakes fresh", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            const segmentStart = boot.replies.length;
+            const callsAtSegmentStart = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            boot.ext.enable();
+            completeDisplayConfig();
+            let resumeCall: { readonly method: string; readonly body: string } | undefined;
+            for (let round = 0; round < 16 && resumeCall === undefined; round += 1) {
+                await flushMicrotasks();
+                resumeCall = gjsFake.plannerCalls.find((entry) => !entry.completed
+                    && entry.method === "DiscoverWorld"
+                    && (JSON.parse(entry.body) as Record<string, unknown>)["type"] === "resume");
+            }
+            assert.ok(resumeCall !== undefined, "resume was never sent");
+            // Forward the genuine resume to the real broker (the
+            // grant is minted there), then drop it in transport:
+            // the client sees unusable bytes and must handshake
+            // explicitly -- the test never replays the resume.
+            const grantText = await boot.transport.call(resumeCall.method, resumeCall.body);
+            const grant = JSON.parse(grantText) as Record<string, unknown>;
+            assert.equal(grant["type"], "resume-reply", grantText.slice(0, 400));
+            assert.notEqual(grant["gen"], boot.gen1);
+            assert.equal(__completeNextPlannerCall("not-a-reply", "DiscoverWorld"), true);
+            await flushMicrotasks();
+            await drainPlannerToBroker(boot.transport, boot.replies);
+            const segment = boot.replies.slice(segmentStart);
+            const resumeCalls = gjsFake.plannerCalls.slice(callsAtSegmentStart).filter((call) => call.method === "DiscoverWorld"
+                && (JSON.parse(call.body) as Record<string, unknown>)["type"] === "resume");
+            assert.equal(resumeCalls.length, 1, "the dropped grant was replayed");
+            const handshakeReply = gn5HandshakeReply(segment);
+            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            const ready = lastCaptureReply(boot.replies);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+            assert.equal(ready["ready"], true, `post-drop capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
+    it("GN5 armed evaluator: a sent proof returned unusable malformed retires to an explicit fresh handshake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            assert.ok(replies.some((record) => record.reply["type"] === "lifecycle-reply" && record.reply["gen"] === gen1));
+
+            // Re-enable and forward only up to the sent proof,
+            // then answer it with unusable bytes.
+            const segmentStart = replies.length;
+            __setSessionLocked(false);
+            ext.enable();
+            completeDisplayConfig();
+            for (let round = 0; round < 16; round += 1) {
+                await flushMicrotasks();
+                const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method !== "WaitWorldWake");
+                assert.ok(call !== undefined, "no pending planner call before the proof");
+                if (call.method === "DescribeWorld") {
+                    break;
+                }
+                const replyText = await transport.call(call.method, call.body);
+                replies.push({ method: call.method, reply: JSON.parse(replyText) as Record<string, unknown> });
+                assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+            }
+            const proofCall = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "resume proof was never sent");
+            const grant = replies.slice(segmentStart).find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(replies.slice(segmentStart)).slice(0, 400));
+
+            assert.equal(__completeNextPlannerCall("not-a-reply", "DescribeWorld"), true);
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.filter((record) => record.reply["type"] === "resume-reply").length, 1,
+                "malformed proof triggered a second resume instead of a fresh handshake");
+            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined,
+                `no explicit fresh handshake after malformed proof: ${JSON.stringify(segment).slice(0, 600)}`);
+            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            assert.notEqual(handshakeReply["gen"], gen1);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true, `post-proof capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
         }
     });
 });

@@ -177,6 +177,15 @@ export interface GnomeDbusTransport {
     // the classified kind. No owner means no call is issued at all:
     // the broker is never auto-started for a restore.
     restoreShortcutPreimage(): Promise<void>;
+    // GN5 lifecycle hint (`DiscoverWorld`, "(s)" payload): async,
+    // directed at the watcher-pinned unique planner owner with
+    // NO_AUTO_START and a null (never self-cancelled) cancellable.
+    // Untracked: cancelInFlight()/dispose() never cancel it, so a
+    // hint fired during teardown still settles on its reply.
+    // Resolves with the raw reply string (correlation is the
+    // caller's job); broker/D-Bus refusals reject with the
+    // classified kind. No owner means no call is issued at all.
+    sendLifecycleHint(payload: string): Promise<string>;
     // Exact-owner `CapturePauseChanged(bool)` subscription. The
     // signal filter pins the watcher-vouched unique planner owner
     // (never the well-known name), is (re)installed synchronously
@@ -588,6 +597,77 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
     // the client subscribes or calls.
     ensureWatcher(service);
 
+    // Shared untracked call shape (restore + GN5 lifecycle hint):
+    // watcher-pinned unique owner, NO_AUTO_START, null cancellable
+    // (never a self-cancelled handle, never in `inFlight`, so
+    // cancelInFlight/dispose cannot cancel it), single Gio timeout.
+    // No owner means no call is issued at all.
+    const callUntracked = (
+        method: string,
+        makeParameters: (glib: GlibModuleLike) => unknown,
+        unpackReply: (finished: unknown) => string,
+    ): Promise<string> => {
+        const { promise, resolve, reject } = promiseResolvers<string>();
+        if (disposed) {
+            reject(new GnomeTransportError("unavailable", "service unavailable"));
+            return promise;
+        }
+        const watcher = ensureWatcher(service);
+        const mods = resolveModules();
+        const owner = watcher?.owner ?? null;
+        const conn = watcher?.connection ?? null;
+        if (mods === null || owner === null || conn === null) {
+            reject(new GnomeTransportError("unavailable", "service unavailable"));
+            return promise;
+        }
+        let settled = false;
+        const finish = (reply: string): void => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            resolve(reply);
+        };
+        const fail = (error: GnomeTransportError): void => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            reject(error);
+        };
+        try {
+            const parameters = makeParameters(mods.glib);
+            conn.call(
+                owner,
+                objectPath,
+                interfaceName,
+                method,
+                parameters,
+                null,
+                mods.gio.DBusCallFlags.NO_AUTO_START,
+                PLANNER_CALL_TIMEOUT_MS,
+                null,
+                (_connection: unknown, result: unknown) => {
+                    if (settled) {
+                        return;
+                    }
+                    try {
+                        finish(unpackReply(conn.call_finish(result)));
+                    } catch (error) {
+                        if (error instanceof GnomeTransportError) {
+                            fail(error);
+                        } else {
+                            fail(classifyGioError(error));
+                        }
+                    }
+                },
+            );
+        } catch (error) {
+            fail(classifyGioError(error));
+        }
+        return promise;
+    };
+
     const transport: GnomeDbusTransport = {
         get currentOwner(): string | null {
             if (disposed) {
@@ -674,74 +754,24 @@ export function createGioDbusTransport(options: GioDbusTransportOptions = {}): G
             return promise;
         },
         restoreShortcutPreimage(): Promise<void> {
-            const { promise, resolve, reject } = promiseResolvers<void>();
-            if (disposed) {
-                reject(new GnomeTransportError("unavailable", "service unavailable"));
-                return promise;
+            // Never auto-start the broker for a restore: without a
+            // watcher-vouched owner there is nobody trusted to ask,
+            // and no call is issued (callUntracked guarantees it).
+            return callUntracked(
+                PLANNER_RESTORE_METHOD,
+                (glib) => new glib.Variant("()", []),
+                () => "",
+            ).then(() => undefined);
+        },
+        sendLifecycleHint(payload: string): Promise<string> {
+            if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
+                return Promise.reject(new GnomeTransportError("oversized", "request exceeds size bound"));
             }
-            const watcher = ensureWatcher(service);
-            const mods = resolveModules();
-            const owner = watcher?.owner ?? null;
-            const conn = watcher?.connection ?? null;
-            if (mods === null || owner === null || conn === null) {
-                // Never auto-start the broker for a restore: without
-                // a watcher-vouched owner there is nobody trusted to
-                // ask, and no call is issued.
-                reject(new GnomeTransportError("unavailable", "service unavailable"));
-                return promise;
-            }
-            let settled = false;
-            const finish = (): void => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                resolve();
-            };
-            const fail = (error: GnomeTransportError): void => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                reject(error);
-            };
-            try {
-                const parameters = new mods.glib.Variant("()", []);
-                // Null cancellable by design: fire-and-forget async
-                // with NO_AUTO_START, never a self-cancelled handle
-                // (the GN5 lifecycle-hint shape). The call cannot be
-                // cancelled in flight; it settles on reply/error or
-                // the single Gio timeout.
-                conn.call(
-                    owner,
-                    objectPath,
-                    interfaceName,
-                    PLANNER_RESTORE_METHOD,
-                    parameters,
-                    null,
-                    mods.gio.DBusCallFlags.NO_AUTO_START,
-                    PLANNER_CALL_TIMEOUT_MS,
-                    null,
-                    (_connection: unknown, result: unknown) => {
-                        if (settled) {
-                            return;
-                        }
-                        try {
-                            conn.call_finish(result);
-                            finish();
-                        } catch (error) {
-                            if (error instanceof GnomeTransportError) {
-                                fail(error);
-                            } else {
-                                fail(classifyGioError(error));
-                            }
-                        }
-                    },
-                );
-            } catch (error) {
-                fail(classifyGioError(error));
-            }
-            return promise;
+            return callUntracked(
+                PLANNER_DISCOVER_METHOD,
+                (glib) => new glib.Variant("(s)", [payload]),
+                (finished) => unpackStringResult(finished as GlibVariantLike),
+            );
         },
         watchCapturePause(onChanged: (paused: boolean) => void): () => void {
             if (disposed) {

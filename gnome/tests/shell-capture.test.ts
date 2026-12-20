@@ -16,7 +16,7 @@ import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
-import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, drainPlannerCalls, fakeSettings, flushMicrotasks, grabEvent, installFakeGlobal, pendingPlannerBody, shortcutSettings } from "./support/shell-harness";
+import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completePendingHandshake, drainPlannerCalls, fakeSettings, flushMicrotasks, grabEvent, installFakeGlobal, pendingPlannerBody, shortcutSettings } from "./support/shell-harness";
 
 describe("extension enable/disable sequencing", () => {
     it("grab lifecycle rides started then released gesture rows", async () => {
@@ -408,10 +408,10 @@ describe("extension enable/disable sequencing", () => {
             // Appearance is delivered synchronously by the fake
             // watcher, mirroring the transport installing the
             // capture-pause filter before appeared subscribers
-            // run: the handshake is already in flight in the
-            // same turn, with the pause subscription live.
+            // run: the resume-first bind is already in flight in
+            // the same turn, with the pause subscription live.
             __appearPlanner(":1.42");
-            assert.equal(pendingPlannerBody("DiscoverWorld").type, "handshake");
+            assert.equal(pendingPlannerBody("DiscoverWorld").type, "resume");
             __fireCapturePause(false);
             __flushGlue();
             await flushMicrotasks();
@@ -616,10 +616,7 @@ describe("extension enable/disable sequencing", () => {
             __appearPlanner(":1.42");
             ext.enable();
             await flushMicrotasks();
-            const hs = pendingPlannerBody("DiscoverWorld");
-            assert.equal(__completeNextPlannerCall(JSON.stringify({
-                type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
-            }), "DiscoverWorld"), true);
+            await completePendingHandshake();
             await acceptBaselineSettings();
             const ffc = pendingPlannerBody("DiscoverWorld");
             assert.deepEqual(ffc.values, { focusFollowsCursor: true });
@@ -675,13 +672,7 @@ describe("extension enable/disable sequencing", () => {
         const scope = installFakeGlobal(display, manager);
         const ext = new OmnitilerExtension();
         const completeHandshake = async (): Promise<void> => {
-            await flushMicrotasks();
-            const hs = pendingPlannerBody("DiscoverWorld");
-            assert.equal(hs.type, "handshake");
-            assert.equal(__completeNextPlannerCall(JSON.stringify({
-                type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
-            }), "DiscoverWorld"), true);
-            await flushMicrotasks();
+            await completePendingHandshake();
         };
         try {
             __appearPlanner(":1.42");
@@ -694,7 +685,9 @@ describe("extension enable/disable sequencing", () => {
             // Bounded exhaustion: no capture was ever issued and
             // no self-retry is queued behind a timer.
             assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length, 0);
-            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 6);
+            // Resume-first adds one send to the first attempt only:
+            // resume + 3x(handshake+settings) = 7, never a re-send.
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length, 7);
             assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
 
             // The next native event re-arms one bounded sequence;
@@ -724,10 +717,7 @@ describe("extension enable/disable sequencing", () => {
             __appearPlanner(":1.42");
             ext.enable();
             await flushMicrotasks();
-            const hs = pendingPlannerBody("DiscoverWorld");
-            assert.equal(__completeNextPlannerCall(JSON.stringify({
-                type: "handshake-reply", v: 4, adapter: hs.adapter, req: hs.req, gen: "gen-1", ready: false, kind: "",
-            }), "DiscoverWorld"), true);
+            await completePendingHandshake();
             await acceptBaselineSettings();
             const ffc = pendingPlannerBody("DiscoverWorld");
             assert.deepEqual(ffc.values, { focusFollowsCursor: true });
@@ -834,6 +824,14 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.some((call) => call.method === "RestoreShortcutPreimage"), true);
+            const hint = gjsFake.plannerCalls
+                .filter((call) => call.method === "DiscoverWorld")
+                .map((call) => JSON.parse(call.body) as Record<string, unknown>)
+                .find((body) => body.type === "reset");
+            assert.ok(hint !== undefined, "unlocked disable sends the reset hint");
+            assert.equal(hint.gen, "gen-1");
+            assert.equal(typeof hint.adapter, "string");
+            assert.equal(typeof hint.req, "string");
         } finally {
             cleanGlobal(scope);
         }
@@ -854,6 +852,14 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.some((call) => call.method === "RestoreShortcutPreimage"), false);
+            const hint = gjsFake.plannerCalls
+                .filter((call) => call.method === "DiscoverWorld")
+                .map((call) => JSON.parse(call.body) as Record<string, unknown>)
+                .find((body) => body.type === "suspend-for-lock");
+            assert.ok(hint !== undefined, "locked disable sends the suspend hint");
+            assert.equal(hint.gen, "gen-1");
+            assert.equal(typeof hint.adapter, "string");
+            assert.equal(typeof hint.req, "string");
         } finally {
             cleanGlobal(scope);
         }
@@ -874,6 +880,12 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.some((call) => call.method === "RestoreShortcutPreimage"), false);
+            const hint = gjsFake.plannerCalls
+                .filter((call) => call.method === "DiscoverWorld")
+                .map((call) => JSON.parse(call.body) as Record<string, unknown>)
+                .find((body) => body.type === "reset");
+            assert.ok(hint !== undefined, "unreadable lock state resets, never suspends");
+            assert.equal(hint.gen, "gen-1");
         } finally {
             cleanGlobal(scope);
         }
@@ -894,6 +906,12 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.some((call) => call.method === "RestoreShortcutPreimage"), false);
+            const hint = gjsFake.plannerCalls
+                .filter((call) => call.method === "DiscoverWorld")
+                .map((call) => JSON.parse(call.body) as Record<string, unknown>)
+                .find((body) => body.type === "reset");
+            assert.ok(hint !== undefined, "unknown lock state resets, never suspends");
+            assert.equal(hint.gen, "gen-1");
         } finally {
             cleanGlobal(scope);
         }

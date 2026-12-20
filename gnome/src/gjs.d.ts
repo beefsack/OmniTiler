@@ -403,6 +403,23 @@ declare module "gi://Gio" {
             ...user_data: unknown[]
         ): void;
         call_finish(res: unknown): unknown;
+        signal_subscribe?(
+            sender: string,
+            interfaceName: string,
+            memberName: string,
+            objectPath: string,
+            arg0: string | null,
+            flags: number,
+            callback: (
+                connection: unknown,
+                senderName: string,
+                objectPath: string,
+                interfaceName: string,
+                memberName: string,
+                parameters: unknown,
+            ) => void,
+        ): number;
+        signal_unsubscribe?(subscriptionId: number): void;
     }
 
     export const DBus: {
@@ -416,9 +433,15 @@ declare module "gi://Gio" {
         unwatch_name(id: number): void;
     };
 
-    export const BusType: { SESSION: number };
+    export const BusType: { SESSION: number; SYSTEM: number };
     export const DBusCallFlags: { NONE: number; NO_AUTO_START: number };
     export function bus_get_sync(busType: number, cancellable: unknown): unknown;
+    export function bus_get(
+        busType: number,
+        cancellable: CancellableLike | null,
+        callback: (sourceObject: unknown, res: unknown) => void,
+    ): void;
+    export function bus_get_finish(res: unknown): DBusConnectionLike;
     export const Variant: {
         new (type: string, value: unknown): unknown;
         parse(
@@ -459,6 +482,14 @@ declare module "gi://Gio" {
         vanishedCallback: (connection: unknown, name: string) => void,
     ): number;
     export function bus_unwatch_name(id: number): void;
+    export const BusNameWatcherFlags: { NONE: number; ALLOW_REPLACEMENT: number; REPLACE: number };
+    export function bus_watch_name_on_connection(
+        connection: DBusConnectionLike,
+        name: string,
+        flags: number,
+        appearedCallback: (connection: unknown, name: string, owner: string) => void,
+        vanishedCallback: (connection: unknown, name: string) => void,
+    ): number;
 
     const GioDefault: {
         BusType: typeof BusType;
@@ -470,6 +501,10 @@ declare module "gi://Gio" {
         AppLaunchContext: typeof AppLaunchContext;
         bus_watch_name: typeof bus_watch_name;
         bus_unwatch_name: typeof bus_unwatch_name;
+        BusNameWatcherFlags: typeof BusNameWatcherFlags;
+        bus_watch_name_on_connection: typeof bus_watch_name_on_connection;
+        bus_get: typeof bus_get;
+        bus_get_finish: typeof bus_get_finish;
     };
     export default GioDefault;
 }

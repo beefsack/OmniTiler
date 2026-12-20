@@ -95,6 +95,12 @@ class BrokerEvalTransport implements GnomeDbusTransport {
         return Promise.reject(new Error("conformance stub: restore unsupported"));
     }
 
+    // The GN5 hint rides DiscoverWorld like every discovery arm;
+    // forward it verbatim so an armed evaluator can answer it.
+    sendLifecycleHint(payload: string): Promise<string> {
+        return this.call("DiscoverWorld", payload);
+    }
+
     cancelInFlight(): void {
         // No in-flight Gio calls exist on this seam.
     }

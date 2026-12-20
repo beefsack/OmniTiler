@@ -84,6 +84,22 @@ export function parseDisplayConfigMonitors(
     }
 }
 
+// Fresh positive DisplayConfig for a disruptive-edge recovery
+// (wake, monitor hotplug): the held result is discarded back to
+// pending first, so a stale ready can never authorize the fresh
+// handshake, then the current state is fetched. The finish
+// (ready or unavailable) re-arms through noteInvalid, which
+// clears the recovery debt only on a positive ready result.
+// While sleeping no fetch starts: wake calls this on its edge.
+export function beginRecoveryDisplayConfig(state: RuntimeState): void {
+    state.displayConfig = { kind: "pending" };
+    state.awaitingRecoveryDisplayConfig = true;
+    if (state.disposed || state.sleeping) {
+        return;
+    }
+    fetchDisplayConfig(state);
+}
+
 export function fetchDisplayConfig(state: RuntimeState): void {
     if (state.disposed) {
         return;

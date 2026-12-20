@@ -36,6 +36,7 @@ import { boundLogicalWorkspaceId } from "./workspace-bindings";
 import {
     buildLiveIndex,
     cancelCaptureWake,
+    fenceLocalAuthority,
     requestBind,
     setCapturePausedLane,
     submitPagerWorkspaceSelection,
@@ -45,6 +46,7 @@ import { createPresentationPort } from "./shell-host";
 import { createInputTracker, removeClutterFilter } from "./grab-input";
 import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
+import { watchPrepareForSleep } from "./logind";
 import { wireSignals } from "./signal-wiring";
 
 export default class OmnitilerExtension extends Extension {
@@ -219,16 +221,13 @@ export default class OmnitilerExtension extends Extension {
                         state.log.info("planner bound");
                     },
                     onSessionLost: (): void => {
-                        state.waitEpoch += 1;
-                        state.waitParked = false;
                         state.log.warn("session lost");
-                        clearRetained(state);
-                        state.focusFollowsCursorAccepted = null;
-                        state.inputTracker?.setFocusFollowsCursor(false);
-                        // Losing the owner loses lease proof: bindings
-                        // come down until the next owner's bootstrap
-                        // unicast re-proves the pause state.
-                        setCapturePausedLane(state, true);
+                        // Shared local fence: waits stand down,
+                        // retained lanes/commands discard, overlays
+                        // hide, owned shortcuts release through the
+                        // pause, and lease proof is dropped until
+                        // the next owner's bootstrap re-proves it.
+                        fenceLocalAuthority(state);
                     },
                     onPlannerAppeared: (): void => {
                         // Owner change invalidates any in-flight/current
@@ -251,6 +250,18 @@ export default class OmnitilerExtension extends Extension {
         state.inputTracker = createInputTracker(state);
         updateFullscreenSuspension(state);
         wireSignals(state);
+        // Owned logind PrepareForSleep subscription, live before
+        // the initial bind can race a sleep edge. Async system-bus
+        // acquisition only; failure is fail-open (no subscription,
+        // extension otherwise unchanged). Teardown unsubscribes
+        // first, so a sleep crossing a lock disable leaves no
+        // adapter state behind and re-enable subscribes afresh.
+        try {
+            state.unwatchPrepareForSleep = watchPrepareForSleep(state);
+        } catch (error) {
+            void error;
+            state.unwatchPrepareForSleep = null;
+        }
         buildLiveIndex(state);
         fetchDisplayConfig(state);
         // Defer the initial bind until the transport vouches for
@@ -268,6 +279,16 @@ export default class OmnitilerExtension extends Extension {
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        // Logind first: cancelling a pending acquisition and
+        // unsubscribing fences every stale callback before any
+        // other teardown step can interleave.
+        try {
+            state.unwatchPrepareForSleep?.();
+        } catch (error) {
+            void error;
+        }
+        state.unwatchPrepareForSleep = null;
+        state.sleeping = false;
         state.displayConfigEpoch += 1;
         try {
             state.displayConfigCancellable?.cancel();
@@ -310,6 +331,35 @@ export default class OmnitilerExtension extends Extension {
         state.unwatchCapturePause = null;
         state.grabWindow = null;
         state.grabUnmanaging = false;
+        // GN5 lifecycle hint, fired after local fencing (signals,
+        // binder, tracker and presentation are down) but before
+        // client disposal, which would null the bound generation
+        // the hint must name: strict `isLocked === true` suspends
+        // for retained resume, anything else (false, unreadable,
+        // non-boolean) resets. Fire-and-forget: local authority
+        // is already retired above and never waits on the reply;
+        // the client snapshots adapter/generation synchronously
+        // and sends only while bound.
+        let lockState: boolean | null = null;
+        try {
+            const locked = Main.sessionMode?.isLocked;
+            lockState = locked === true ? true : locked === false ? false : null;
+        } catch (error) {
+            void error;
+            lockState = null;
+        }
+        if (state.client !== null) {
+            try {
+                void state.client.lifecycleHint(lockState === true ? "suspend-for-lock" : "reset").then(
+                    (): void => undefined,
+                    (): void => {
+                        state.log.debug("lifecycle hint refused");
+                    },
+                );
+            } catch (error) {
+                void error;
+            }
+        }
         // Positively-unlocked disable asks the broker to restore
         // recorded shortcut preimages (GN2): fire-and-forget only,
         // because Shell disable() is synchronous; the transport
@@ -319,13 +369,7 @@ export default class OmnitilerExtension extends Extension {
         // `isLocked === false` permits the restore, so a throwing
         // or non-boolean lock read fails closed. Requested before
         // client dispose, which disposes the transport underneath.
-        let unlocked = false;
-        try {
-            unlocked = Main.sessionMode?.isLocked === false;
-        } catch (error) {
-            void error;
-            unlocked = false;
-        }
+        const unlocked = lockState === false;
         if (unlocked && state.transport !== null) {
             try {
                 void state.transport.restoreShortcutPreimage().then(

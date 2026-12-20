@@ -216,6 +216,89 @@ const fakeSession = {
     },
 };
 
+// Fake system-bus connection for the logind PrepareForSleep
+// watcher: subscriptions record against the fake state and
+// __firePrepareForSleep delivers `(b)` payloads exactly like the
+// real Gio signal surface. bus_get itself is async (microtask),
+// mirroring the production cancellable acquisition.
+const fakeSystemConnection = {
+    signal_subscribe(
+        sender: string,
+        interfaceName: string,
+        memberName: string,
+        objectPath: string,
+        _arg0: string | null,
+        _flags: number,
+        callback: RecordedPauseSub["callback"],
+    ): number {
+        const id = gjsFake.logindSubs.length + 1;
+        gjsFake.logindSubs.push({ id, sender, interfaceName, memberName, objectPath, callback });
+        return id;
+    },
+    signal_unsubscribe(id: number): void {
+        const at = gjsFake.logindSubs.findIndex((sub) => sub.id === id);
+        if (at >= 0) {
+            gjsFake.logindSubs.splice(at, 1);
+        }
+    },
+};
+
+// Real Gio signal_subscribe callbacks receive the sender's UNIQUE
+// name, never the well-known subscription filter. Deliveries here
+// therefore default to the current fake unique owner; tests pass
+// an explicit sender for wrong/stale-unique cases, and a null
+// owner (unknown) fails authentication in production.
+export function __firePrepareForSleep(asleep: boolean, sender?: string): void {
+    const senderName = sender ?? gjsFake.logindOwner ?? "";
+    for (const sub of [...gjsFake.logindSubs]) {
+        if (sub.memberName !== "PrepareForSleep") {
+            continue;
+        }
+        sub.callback(
+            fakeSystemConnection,
+            senderName,
+            sub.objectPath,
+            sub.interfaceName,
+            sub.memberName,
+            new FakeVariant("(b)", [asleep]),
+        );
+    }
+}
+
+// Move the fake system-bus logind owner: a new unique name fires
+// appeared on every registered owner watch, null fires vanished.
+export function __setLogindOwner(owner: string | null): void {
+    gjsFake.logindOwner = owner;
+    for (const watch of [...gjsFake.logindWatches]) {
+        if (owner === null) {
+            watch.vanished(fakeSystemConnection, watch.name);
+        } else {
+            watch.appeared(fakeSystemConnection, watch.name, owner);
+        }
+    }
+}
+
+function recordLogindWatch(
+    name: string,
+    appeared: (connection: unknown, name: string, owner: string) => void,
+    vanished: (connection: unknown, name: string) => void,
+): number {
+    // Shared counter with bus_watch_name: real watch IDs come from
+    // one namespace and bus_unwatch_name releases either kind.
+    gjsFake.watchCounter += 1;
+    const id = gjsFake.watchCounter;
+    gjsFake.logindWatches.push({ id, name, appeared, vanished });
+    if (gjsFake.logindOwner !== null) {
+        const owner = gjsFake.logindOwner;
+        queueMicrotask((): void => {
+            if (gjsFake.logindWatches.some((watch) => watch.id === id)) {
+                appeared(fakeSystemConnection, name, owner);
+            }
+        });
+    }
+    return id;
+}
+
 class FakeDesktopAppInfo {
     constructor(private readonly id: string) {}
 
@@ -248,7 +331,7 @@ class FakeVariant {
 }
 
 const GioDefault = {
-    BusType: { SESSION: 0 },
+    BusType: { SESSION: 0, SYSTEM: 1 },
     DBusCallFlags: { NONE: 0, NO_AUTO_START: 1 },
     DBus: {
         session: fakeSession,
@@ -282,10 +365,43 @@ const GioDefault = {
         return recordWatch(name, appeared, vanished);
     },
     bus_unwatch_name(id: number): void {
+        // One real namespace: this releases bus_watch_name watches
+        // and bus_watch_name_on_connection watches alike.
         gjsFake.watches = gjsFake.watches.filter((w) => w.id !== id);
+        gjsFake.logindWatches = gjsFake.logindWatches.filter((watch) => watch.id !== id);
     },
     bus_get_sync(_busType: number, _cancellable: unknown): unknown {
         return fakeSession;
+    },
+    bus_get(
+        busType: number,
+        cancellable: { cancelled: boolean } | null,
+        callback: (sourceObject: unknown, res: unknown) => void,
+    ): void {
+        gjsFake.logindBusGets.push({ busType, cancellable });
+        queueMicrotask((): void => {
+            if (cancellable?.cancelled === true) {
+                callback(null, new Error("bus_get cancelled"));
+            } else {
+                callback(null, fakeSystemConnection);
+            }
+        });
+    },
+    bus_get_finish(res: unknown): unknown {
+        if (res instanceof Error) {
+            throw res;
+        }
+        return res;
+    },
+    BusNameWatcherFlags: { NONE: 0, ALLOW_REPLACEMENT: 1, REPLACE: 2 },
+    bus_watch_name_on_connection(
+        _connection: unknown,
+        name: string,
+        _flags: number,
+        appeared: (connection: unknown, name: string, owner: string) => void,
+        vanished: (connection: unknown, name: string) => void,
+    ): number {
+        return recordLogindWatch(name, appeared, vanished);
     },
     DBusProxy: class {
         call_async(

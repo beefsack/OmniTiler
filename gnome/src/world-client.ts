@@ -12,6 +12,8 @@
 import {
     buildCaptureEnvelope,
     buildHandshakeRequest,
+    buildLifecycleHint,
+    buildResumeRequest,
     buildSettingsRequest,
     buildWaitRequest,
     compareU64,
@@ -24,6 +26,10 @@ import {
     isWorldWaitReply,
     MAX_INLINE_COMMANDS,
     parseHandshakeReply,
+    parseLifecycleBoundError,
+    parseLifecycleReply,
+    parseLifecycleSetupError,
+    parseResumeReply,
     parseSettingsReply,
     parseSetupError,
     parseWorldReply,
@@ -33,6 +39,10 @@ import {
     type ConnectionError,
     type HandshakeReply,
     type HostCapabilities,
+    type LifecycleHintKind,
+    type LifecycleReply,
+    type LifecycleSetupError,
+    type ResumeReply,
     type SettingsReply,
     type WorldInlineCommandEntry,
     type WorldReply,
@@ -66,6 +76,21 @@ export type GnomeClientTransportKind =
 export type GnomeClientOutcome<T> =
     | { readonly status: "ok"; readonly value: T }
     | { readonly status: "rejected"; readonly kind: string; readonly message: string; readonly gen: string }
+    | { readonly status: "transport"; readonly kind: GnomeClientTransportKind; readonly message: string };
+
+// GN5 resume outcomes, spelled so the bind sequencer never has to
+// guess: `ok` adopts the grant (awaiting-proof until the first
+// correlated accepted capture commits); `refused` is the broker's
+// definite setup refusal (nothing adopted, handshake next);
+// `lost` means a resume request WAS sent but no usable grant was
+// adopted (timeout, malformed or uncorrelated reply, superseded
+// flight) - a lost grant has no replay, so the caller must
+// handshake explicitly and never retry resume; `transport` means
+// nothing was sent (local gate), so a later event may retry.
+export type GnomeResumeOutcome =
+    | { readonly status: "ok"; readonly value: ResumeReply }
+    | { readonly status: "refused"; readonly kind: LifecycleSetupError["kind"]; readonly message: string; readonly gen: string }
+    | { readonly status: "lost"; readonly kind: string; readonly message: string }
     | { readonly status: "transport"; readonly kind: GnomeClientTransportKind; readonly message: string };
 
 export interface GnomeCaptureOutcome {
@@ -232,6 +257,24 @@ export class GnomeWorldClient {
     private unwatchPlanner: (() => void) | null = null;
     private unwatchOwner: (() => void) | null = null;
     private sessionLostNotified = false;
+    // Selected `org.gnome.Shell` owner: latest non-duplicate
+    // appearance (`trustedOwner`) and the owner pinned at the
+    // current bind when one was known then (`boundTrustedOwner`).
+    // Direct replacement (#22) or loss of the pinned owner while
+    // bound retires the session exactly like a vanish.
+    private trustedOwner: string | null = null;
+    private boundTrustedOwner: string | null = null;
+    // GN5 proof gate: true from resume adoption until the first
+    // correlated accepted capture commits. While true, waits and
+    // inline-carrying captures refuse locally and handshake refuses
+    // to abandon the slot; settings (the freshness release) and
+    // the commandless proof capture itself stay legal.
+    private proofPending = false;
+    // Local resume gate: set once a resume request is actually
+    // SENT (never by a pre-send local refusal), never cleared for
+    // this client instance. A sent resume is never retried - a
+    // refusal or a lost grant goes to an explicit handshake.
+    private resumeSent = false;
 
     constructor(options: GnomeWorldClientOptions) {
         this.transport = options.transport;
@@ -267,6 +310,20 @@ export class GnomeWorldClient {
 
     get plannerAppeared(): boolean {
         return this.plannerPresent;
+    }
+
+    // True while a resumed generation awaits its first-capture
+    // proof commit. The shell must send settings then a
+    // commandless capture; no wait may park until the proof lands.
+    get awaitingProof(): boolean {
+        return this.proofPending;
+    }
+
+    // True once a resume request has actually been sent by this
+    // client instance. Bind retries must handshake from here,
+    // never re-send resume.
+    get resumeAttempted(): boolean {
+        return this.resumeSent;
     }
 
     private watchBusNames(): void {
@@ -305,11 +362,29 @@ export class GnomeWorldClient {
         );
         this.unwatchOwner = this.transport.watchName(
             PLANNER_TRUSTED_OWNER,
-            (_owner) => {
-                // Owner appearance alone never binds; the shell
-                // re-handshakes on planner appearance.
+            (owner) => {
+                // Owner appearance alone never binds. Same-owner
+                // re-announcement is inert; a different owner while
+                // bound to a pinned trusted owner is a direct
+                // replacement (#22): retire the session and fence
+                // in-flight work now, with no vanish edge owed and
+                // no rebind callback (recovery stays event-driven,
+                // no idle retry). A first appearance after a bind
+                // that pinned no trusted owner (initial watch
+                // ordering race) is adopted as the bound owner.
+                if (owner === this.trustedOwner) {
+                    return;
+                }
+                const pinned = this.boundTrustedOwner;
+                this.trustedOwner = owner;
+                if (this.gen !== null && pinned !== null && owner !== pinned) {
+                    this.reset("trusted-owner-replaced");
+                } else if (this.gen !== null && pinned === null) {
+                    this.boundTrustedOwner = owner;
+                }
             },
             () => {
+                this.trustedOwner = null;
                 if (this.gen !== null) {
                     this.reset("owner-vanished");
                 }
@@ -347,6 +422,8 @@ export class GnomeWorldClient {
         const wasBound = this.gen !== null;
         this.gen = null;
         this.boundOwner = null;
+        this.boundTrustedOwner = null;
+        this.proofPending = false;
         try {
             this.transport.cancelInFlight();
         } catch (error) {
@@ -430,6 +507,39 @@ export class GnomeWorldClient {
         return reply.inlineResults === undefined || reply.inlineResults.length !== sentInlineCount;
     }
 
+    // GN5 bound lifecycle refusals on the capture lane, parsed with
+    // the strict lifecycle bound codec (duplicate scan, closed
+    // kinds). Non-null only for lifecycle kinds: a correlated
+    // resume-proof-failed seals the session locally (reset, like
+    // generation-mismatch); a correlated lifecycle-unavailable
+    // leaves the proof slot open and advances the broker position
+    // like any correlated bound refusal; lifecycle-shaped but
+    // strict-malformed or uncorrelated refusals move nothing.
+    private lifecycleBoundOutcome(
+        text: string,
+        kind: string,
+        gen: string,
+        source: string,
+    ): GnomeClientOutcome<never> | null {
+        if (kind !== "resume-proof-failed" && kind !== "lifecycle-unavailable") {
+            return null;
+        }
+        const bound = parseLifecycleBoundError(text);
+        if (bound === null || bound.gen !== gen || bound.source !== source) {
+            return localTransport("malformed", "lifecycle bound refusal malformed");
+        }
+        if (bound.kind === "resume-proof-failed") {
+            this.reset("resume-proof-failed");
+            return { status: "rejected", kind: bound.kind, message: bound.message, gen: bound.gen };
+        }
+        this.clearCaptureReplay();
+        if (compareU64(bound.nativeInvalid, this.floor) > 0) {
+            this.floor = bound.nativeInvalid;
+        }
+        this.clock = bound.clock;
+        return { status: "rejected", kind: bound.kind, message: bound.message, gen: bound.gen };
+    }
+
     private beginFlight(): object {
         const token: object = {};
         this.captureFlightToken = token;
@@ -458,9 +568,26 @@ export class GnomeWorldClient {
         return null;
     }
 
+    // Trusted-owner fence for bind flights (handshake/resume) that
+    // start unbound: a replacement while bound resets (epoch
+    // fence), but mid-flight there is no session to reset, so the
+    // flight itself must refuse. A null snapshot means no trusted
+    // owner had been seen at send time; the first appearance
+    // during the flight is adopted at commit, not fenced.
+    private trustedChangedSince(trustedAtSend: string | null): boolean {
+        return trustedAtSend !== null && this.trustedOwner !== trustedAtSend;
+    }
+
     async handshake(): Promise<GnomeClientOutcome<HandshakeReply>> {
         if (this.disposed) {
             return localTransport("unavailable", "client disposed");
+        }
+        if (this.proofPending) {
+            // Never abandon a resumed proof slot with a handshake:
+            // the slot commits on the accepted capture or seals on
+            // its bound refusal (which resets), and only then may
+            // the caller handshake explicitly.
+            return localTransport("busy", "awaiting resume proof");
         }
         if (!checkGnomeProcessIdDeclarations(this.identity, this.capabilities)) {
             return localTransport("malformed", "processId declaration mismatch");
@@ -475,6 +602,7 @@ export class GnomeWorldClient {
             return localTransport("malformed", "handshake request refused");
         }
         const epoch = this.epoch;
+        const trustedAtSend = this.trustedOwner;
         let text: string;
         try {
             text = await this.transportCall(PLANNER_DISCOVER_METHOD, payload, this.callTimeoutMs);
@@ -487,6 +615,9 @@ export class GnomeWorldClient {
         const ownerFailure = this.ownerFenceFailure(owner);
         if (ownerFailure !== null) {
             return ownerFailure;
+        }
+        if (this.trustedChangedSince(trustedAtSend)) {
+            return localTransport("superseded", "trusted owner changed");
         }
         const setupError = parseSetupError(text);
         if (setupError !== null) {
@@ -510,6 +641,8 @@ export class GnomeWorldClient {
         }
         this.gen = reply.gen;
         this.boundOwner = owner;
+        this.boundTrustedOwner = this.trustedOwner;
+        this.proofPending = false;
         this.clock = null;
         this.settingsRev = "0";
         this.sourceSeq = "0";
@@ -521,6 +654,158 @@ export class GnomeWorldClient {
             this.onBound?.();
         } catch (error) {
             void error;
+        }
+        return { status: "ok", value: reply };
+    }
+
+    /**
+     * GN5 retained-session resume from this (new enable) lifetime.
+     * Sends the closed resume arm on DiscoverWorld under this
+     * lifetime's fresh adapter; on a correlated grant it adopts
+     * the new generation at the granted floors (source/settings/
+     * clock) with a fresh epoch and enters awaiting-proof. Sends
+     * nothing while bound, awaiting proof, unowned, or after any
+     * earlier sent resume: a refusal or a lost grant is terminal
+     * for resume here and the caller handshakes explicitly.
+     */
+    async resume(workspaceCount: number): Promise<GnomeResumeOutcome> {
+        if (this.disposed) {
+            return { status: "transport", kind: "unavailable", message: "client disposed" };
+        }
+        if (this.proofPending) {
+            return { status: "transport", kind: "busy", message: "awaiting resume proof" };
+        }
+        if (this.gen !== null) {
+            return { status: "transport", kind: "busy", message: "already bound" };
+        }
+        if (this.resumeSent) {
+            return { status: "lost", kind: "resume-already-attempted", message: "resume already attempted; handshake explicitly" };
+        }
+        if (!checkGnomeProcessIdDeclarations(this.identity, this.capabilities)) {
+            return { status: "transport", kind: "malformed", message: "processId declaration mismatch" };
+        }
+        const owner = this.transport.currentOwner;
+        if (owner === null) {
+            return { status: "transport", kind: "unavailable", message: "planner not present" };
+        }
+        const req = this.nextRequestId("resume");
+        const payload = buildResumeRequest(this.adapter, req, this.identity, this.capabilities, workspaceCount);
+        if (payload === null) {
+            return { status: "transport", kind: "malformed", message: "resume request refused" };
+        }
+        const epoch = this.epoch;
+        const trustedAtSend = this.trustedOwner;
+        // The request is sent from here: latch the local gate even
+        // if the reply is lost, so no retry can re-send resume.
+        this.resumeSent = true;
+        let text: string;
+        try {
+            text = await this.transportCall(PLANNER_DISCOVER_METHOD, payload, this.callTimeoutMs);
+        } catch (error) {
+            const failure = error instanceof GnomeTransportError
+                ? error
+                : new GnomeTransportError("unavailable", "service unavailable");
+            return {
+                status: "lost",
+                kind: failure.kind === "not-ready" ? "unavailable" : failure.kind,
+                message: failure.message,
+            };
+        }
+        if (this.disposed || epoch !== this.epoch) {
+            return { status: "lost", kind: "superseded", message: "session superseded" };
+        }
+        const ownerFailure = this.ownerFenceFailure(owner);
+        if (ownerFailure !== null) {
+            return { status: "lost", kind: "superseded", message: "planner owner changed" };
+        }
+        if (this.trustedChangedSince(trustedAtSend)) {
+            return { status: "lost", kind: "superseded", message: "trusted owner changed" };
+        }
+        const setupError = parseLifecycleSetupError(text);
+        if (setupError !== null) {
+            return { status: "refused", kind: setupError.kind, message: setupError.message, gen: setupError.gen };
+        }
+        const reply = parseResumeReply(text);
+        if (reply === null) {
+            return { status: "lost", kind: "malformed", message: "resume reply malformed" };
+        }
+        if (reply.adapter !== this.adapter || reply.req !== req) {
+            return { status: "lost", kind: "malformed", message: "resume reply correlation mismatch" };
+        }
+        // Fresh epoch: anything captured before adoption (waits,
+        // flights, replay) is fenced by the bump below plus the
+        // cleared lanes. The adapter stays the requesting one -
+        // the broker bound the grant to it.
+        this.epoch += 1;
+        this.gen = reply.gen;
+        this.boundOwner = owner;
+        this.boundTrustedOwner = this.trustedOwner;
+        this.settingsRev = reply.settingsRev;
+        this.sourceSeq = reply.sourceFloor;
+        this.clock = reply.clock;
+        this.floor = "0";
+        this.waitCursor = "0";
+        this.pendingWait = null;
+        this.captureFlight = false;
+        this.captureFlightToken = null;
+        this.clearCaptureReplay();
+        this.proofPending = true;
+        this.sessionLostNotified = false;
+        try {
+            this.onBound?.();
+        } catch (error) {
+            void error;
+        }
+        return { status: "ok", value: reply };
+    }
+
+    /**
+     * GN5 lifecycle hint for the retiring binding (teardown):
+     * snapshots adapter/generation/owner synchronously, sends the
+     * closed hint arm untracked (null cancellable, no auto-start)
+     * and validates the acknowledgement purely against that
+     * snapshot. Never mutates session state: the caller retires
+     * locally without waiting, and dispose/reset racing the reply
+     * cannot fence or resurrect anything. Unbound (or owner
+     * changed) sends nothing.
+     */
+    async lifecycleHint(kind: LifecycleHintKind): Promise<GnomeClientOutcome<LifecycleReply>> {
+        if (this.disposed) {
+            return localTransport("unavailable", "client disposed");
+        }
+        const gen = this.gen;
+        if (gen === null) {
+            return localTransport("not-bound", "no bound generation");
+        }
+        if (this.boundOwner === null || this.transport.currentOwner !== this.boundOwner) {
+            return localTransport("superseded", "planner owner changed");
+        }
+        const adapter = this.adapter;
+        const req = this.nextRequestId("hint");
+        const payload = buildLifecycleHint(kind, adapter, req, gen);
+        if (payload === null) {
+            return localTransport("malformed", "lifecycle hint refused");
+        }
+        let text: string;
+        try {
+            text = await this.transport.sendLifecycleHint(payload);
+        } catch (error) {
+            return transportOutcome(
+                error instanceof GnomeTransportError
+                    ? error
+                    : new GnomeTransportError("unavailable", "service unavailable"),
+            );
+        }
+        const setupError = parseSetupError(text);
+        if (setupError !== null) {
+            return rejectedOutcome(setupError);
+        }
+        const reply = parseLifecycleReply(text);
+        if (reply === null) {
+            return localTransport("malformed", "lifecycle reply malformed");
+        }
+        if (reply.adapter !== adapter || reply.req !== req || reply.gen !== gen) {
+            return localTransport("malformed", "lifecycle reply correlation mismatch");
         }
         return { status: "ok", value: reply };
     }
@@ -619,6 +904,12 @@ export class GnomeWorldClient {
         if (this.captureFlight) {
             return localTransport("busy", "capture already in flight");
         }
+        if (this.proofPending && opts?.inlineCommands !== undefined && opts.inlineCommands.length > 0) {
+            // The proof capture is commandless by construction;
+            // refuse locally so no source is consumed and the
+            // slot stays open for the commandless capture.
+            return localTransport("malformed", "proof capture must be commandless");
+        }
         const watermark = opts?.nativeInvalid ?? this.floor;
         if (!isCanonicalU64(watermark)) {
             return localTransport("malformed", "nativeInvalid watermark malformed");
@@ -684,6 +975,10 @@ export class GnomeWorldClient {
             return localTransport("malformed", "capture reply malformed");
         }
         if (isWorldRejection(parsed)) {
+            const lifecycleOutcome = this.lifecycleBoundOutcome(text, parsed.kind, gen, source);
+            if (lifecycleOutcome !== null) {
+                return lifecycleOutcome;
+            }
             const outcome = rejectionOf(parsed);
             if (parsed.kind === "generation-mismatch") {
                 this.reset("capture-generation-mismatch");
@@ -730,6 +1025,9 @@ export class GnomeWorldClient {
         }
         this.clock = reply.clock;
         this.clearCaptureReplay();
+        // Safe commit: every fence above passed on the correlated
+        // accepted capture, so a pending proof gate now opens.
+        this.proofPending = false;
         return {
             status: "ok",
             value: { reply, clock: reply.clock, exactBytes: envelope, staleReply: staleAtReceive },
@@ -756,6 +1054,9 @@ export class GnomeWorldClient {
         }
         if (bytes === null || source === null || watermark === null || this.captureFlight) {
             return localTransport("malformed", "no transport-lost capture to resend");
+        }
+        if (this.proofPending && sentInlineCount > 0) {
+            return localTransport("malformed", "proof capture must be commandless");
         }
         const owner = this.ownerAtSend();
         if (owner === null) {
@@ -786,6 +1087,10 @@ export class GnomeWorldClient {
             return localTransport("malformed", "capture reply malformed");
         }
         if (isWorldRejection(parsed)) {
+            const lifecycleOutcome = this.lifecycleBoundOutcome(text, parsed.kind, gen, source);
+            if (lifecycleOutcome !== null) {
+                return lifecycleOutcome;
+            }
             if (parsed.kind === "generation-mismatch") {
                 this.reset("capture-generation-mismatch");
             } else if (parsed.gen === gen && parsed.source === source) {
@@ -828,6 +1133,7 @@ export class GnomeWorldClient {
         }
         this.clock = reply.clock;
         this.clearCaptureReplay();
+        this.proofPending = false;
         return {
             status: "ok",
             value: { reply, clock: reply.clock, exactBytes: bytes, staleReply: staleAtReceive },
@@ -852,6 +1158,11 @@ export class GnomeWorldClient {
         const gen = this.gen;
         if (gen === null) {
             return localTransport("not-bound", "no bound generation");
+        }
+        if (this.proofPending) {
+            // No parked wait implies active authority before the
+            // proof commits; the shell parks only after capture.
+            return localTransport("busy", "awaiting resume proof");
         }
         if (this.pendingWait !== null) {
             return localTransport("busy", "wait already parked");
@@ -923,6 +1234,8 @@ export class GnomeWorldClient {
         this.epoch += 1;
         this.gen = null;
         this.boundOwner = null;
+        this.boundTrustedOwner = null;
+        this.proofPending = false;
         this.pendingWait = null;
         this.captureFlight = false;
         this.captureFlightToken = null;

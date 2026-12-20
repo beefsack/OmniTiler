@@ -30,6 +30,7 @@ import {
     updateFullscreenSuspension,
     type RuntimeState,
 } from "./runtime-state";
+import { beginRecoveryDisplayConfig } from "./display-config";
 import type { GnomeWorldClient } from "./world-client";
 import type { PendingGestureIngress } from "./input";
 import type { PagerWorkspaceSelectionEntry } from "./pager";
@@ -49,7 +50,7 @@ declare const global: {
 // No timeout source exists anywhere in this lane, so idle hosts
 // perform zero stage motion and zero writes.
 export function scheduleCaptureWake(state: RuntimeState): void {
-    if (state.disposed || state.captureWakeId !== null) {
+    if (state.disposed || state.sleeping || state.captureWakeId !== null) {
         return;
     }
     try {
@@ -89,7 +90,14 @@ export function cancelCaptureWake(state: RuntimeState): void {
 // (disposed, queue at the shared inline cap) is reported to the
 // binder, which fails the press closed through onFailed.
 export function submitInlineCommand(state: RuntimeState, command: WorldInlineCommandEntry, token: string): boolean {
-    if (state.disposed || state.commandQueue.length >= MAX_INLINE_COMMANDS) {
+    // Unverified until the GN5 proof commits: a press landing
+    // while awaiting proof fails closed here and never queues
+    // into the proof (or a later) capture. Sleeping and
+    // DisplayConfig-pending recovery fence commands the same way:
+    // nothing queues into a dead generation or across a wake.
+    if (state.disposed || state.sleeping || recoveryDisplayBlocked(state)
+        || state.commandQueue.length >= MAX_INLINE_COMMANDS
+        || state.client?.awaitingProof === true) {
         state.log.warn(`shortcut submission refused token=${token}`);
         return false;
     }
@@ -106,7 +114,11 @@ export function submitInlineCommand(state: RuntimeState, command: WorldInlineCom
 // event-driven bind (noteInvalid) re-arms recovery, and its
 // acceptance unpauses again. No polling, no fresh unicast needed.
 export function applyCapturePauseLane(state: RuntimeState): void {
-    const paused = state.brokerCapturePaused || state.settingsAcceptedGeneration !== state.settingsGeneration;
+    // Awaiting the GN5 first-capture proof pauses the lane too:
+    // shortcuts stay dead from resume adoption until the proof
+    // capture commits, whatever the lease proof says.
+    const paused = state.brokerCapturePaused || state.settingsAcceptedGeneration !== state.settingsGeneration
+        || state.client?.awaitingProof === true;
     // The lane gates shortcut capture only; it does not drop world
     // authority. In particular a broker-only pause/unpause retains
     // the last accepted workspace mapping: unpause schedules no
@@ -126,6 +138,85 @@ export function setCapturePausedLane(state: RuntimeState, brokerPaused: boolean)
     applyCapturePauseLane(state);
 }
 
+// True while a disruptive-edge recovery still owes a positive
+// current DisplayConfig: pending or failed results must never
+// bind, capture, wait or carry commands via the old roster.
+export function recoveryDisplayBlocked(state: RuntimeState): boolean {
+    return state.awaitingRecoveryDisplayConfig && state.displayConfig.kind !== "ready";
+}
+
+// The synchronous local fence for a lost/dead generation: parked
+// waits stand down, retained lanes and queued commands are
+// discarded, overlays strict-hide via clearRetained, the owned
+// shortcut lane is released through the fail-closed pause, and
+// lease proof is dropped. Shared by session loss (extension
+// onSessionLost) and every disruptive-edge retirement below.
+export function fenceLocalAuthority(state: RuntimeState): void {
+    state.waitEpoch += 1;
+    state.waitParked = false;
+    // A lost bound owner invalidates the granted resume roster
+    // with everything else lifetime-bound.
+    state.resumeRoster = null;
+    clearRetained(state);
+    state.focusFollowsCursorAccepted = null;
+    try {
+        state.inputTracker?.setFocusFollowsCursor(false);
+    } catch (error) {
+        void error;
+    }
+    setCapturePausedLane(state, true);
+}
+
+// Synchronous retirement of old-generation authority on a
+// confirmed disruptive edge (logind sleep start, monitor
+// hotplug, a dead resume proof): the capture wake and any
+// pending round are cancelled, the client session is reset
+// (which cancels in-flight captures/waits/settings/handshakes
+// and fences their replies by epoch, and fires the shared
+// session-lost local fence), local old-generation facts are
+// discarded, and the settings generation advances so no stale
+// acceptance can publish. With `awaitFreshDisplayConfig` the
+// held DisplayConfig is also discarded (in-flight fetch
+// cancelled, kind back to pending): recovery may only proceed
+// on a fresh positive fetch. The next successful bind is owed
+// as an explicit fresh handshake, never a resume replay.
+// Never requests a bind itself: while sleeping nothing may
+// bind, and the DisplayConfig finish (or wake) re-arms through
+// noteInvalid with the existing bounded retry budget.
+export function retireAuthority(
+    state: RuntimeState,
+    reason: string,
+    opts?: { readonly awaitFreshDisplayConfig?: boolean },
+): void {
+    cancelCaptureWake(state);
+    state.capturePending = false;
+    state.structuralCounter += 1;
+    state.resumeRoster = null;
+    state.freshHandshakeRequired = true;
+    if (opts?.awaitFreshDisplayConfig === true) {
+        state.displayConfigEpoch += 1;
+        try {
+            state.displayConfigCancellable?.cancel();
+        } catch (error) {
+            void error;
+        }
+        state.displayConfigCancellable = null;
+        state.displayConfig = { kind: "pending" };
+        state.awaitingRecoveryDisplayConfig = true;
+    }
+    try {
+        state.client?.reset(reason);
+    } catch (error) {
+        void error;
+    }
+    // reset() fires the session-lost fence only when a session
+    // was bound; an unbound retirement still owes the same local
+    // discard, synchronously.
+    fenceLocalAuthority(state);
+    state.settingsGeneration += 1;
+    applyCapturePauseLane(state);
+}
+
 // Pager activation sink: re-prove the captured proof (never
 // retarget it), then enter the same bounded FIFO shortcuts use.
 // Dead generation, unaccepted settings, an unbound capture lane,
@@ -136,7 +227,7 @@ export function setCapturePausedLane(state: RuntimeState, brokerPaused: boolean)
 export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerWorkspaceSelectionEntry): boolean {
     try {
         if (state.disposed
-            || state.client === null || !state.client.bound
+            || state.client === null || !state.client.bound || state.client.awaitingProof
             || state.workspaceBindingsGeneration !== state.settingsGeneration
             || state.settingsAcceptedGeneration !== state.settingsGeneration) {
             return false;
@@ -513,7 +604,8 @@ function mergeRetained(state: RuntimeState, outcome: ReturnType<typeof applyWorl
 
 async function parkWaitWake(state: RuntimeState): Promise<void> {
     const client = state.client;
-    if (client === null || !client.bound || state.waitParked || state.disposed
+    if (client === null || !client.bound || state.waitParked || state.disposed || state.sleeping
+        || recoveryDisplayBlocked(state)
         || state.settingsAcceptedGeneration !== state.settingsGeneration) {
         return;
     }
@@ -596,7 +688,212 @@ async function publishFocusFollowsCursor(
     return "accepted";
 }
 
+// GN5 first-capture proof: the surface the proof capture may
+// ride. Genuinely ungoverned Desktop/Dock surfaces are hard
+// excluded (core never homes them, so their facts would read as
+// births); every other row rides verbatim, including windows
+// currently ineligible for tiling (minimised, fullscreen,
+// dialog and kin) whose retained homes the proof must verify.
+// Occupancy counts recount over the filtered rows so the report
+// stays internally exact; normal captures never take this path.
+function proofSnapshotOf(snapshot: ObserveSnapshot): ObserveSnapshot {
+    const windows = snapshot.windows.filter((row) => row.windowType !== "desktop" && row.windowType !== "dock");
+    if (windows.length === snapshot.windows.length) {
+        return snapshot;
+    }
+    const counts = new Map<string, number>();
+    for (const w of windows) {
+        if (w.nativeWs !== null) {
+            const key = `${w.out} ${w.nativeWs}`;
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+    }
+    const native = snapshot.native.map((row) => ({
+        ...row,
+        occupancy: row.occupancy.map((cell) => cell.count === null
+            ? cell
+            : { native: cell.native, count: counts.get(`${row.out} ${cell.native}`) ?? 0 }),
+    }));
+    const focusKept = snapshot.focusedGlobal === ""
+        || windows.some((w) => w.win === snapshot.focusedGlobal);
+    return {
+        ...snapshot,
+        windows,
+        native,
+        focusedGlobal: focusKept ? snapshot.focusedGlobal : "",
+        foregroundKnown: focusKept ? snapshot.foregroundKnown : false,
+    };
+}
+
+// The counted-once physical roster of one snapshot: the primary
+// output's order under primary-only, the shared order under
+// all-outputs. Contradictory per-output orders prove nothing.
+function proofPhysicalRoster(
+    snapshot: ObserveSnapshot,
+    primaryIndex: unknown,
+): readonly string[] | null {
+    if (snapshot.native.length === 0) {
+        return null;
+    }
+    if (snapshot.primaryOnly) {
+        const primary = primaryOutputId(snapshot.outputs, primaryIndex);
+        const row = primary !== undefined
+            ? snapshot.native.find((n) => n.out === primary)
+            : snapshot.native.length === 1 ? snapshot.native[0] : undefined;
+        return row?.order ?? null;
+    }
+    const first = snapshot.native[0]?.order ?? null;
+    if (first === null || snapshot.native.some((n) => n.order.length !== first.length
+        || n.order.some((id, index) => id !== first[index]))) {
+        return null;
+    }
+    return first;
+}
+
+// Local proof admissibility, checked before anything is sent:
+// a refusal here never consumes the proof slot and never omits
+// a held row by guessing - it retires the resumed binding and
+// rebinds by explicit fresh handshake (the caller path). Home
+// verification itself stays core's: a complete, exact-roster,
+// unambiguous inventory always rides as the proof, even when
+// core will seal it (a lock-time close with empty `closed`).
+const PROOF_HOMABLE_TYPES: Record<string, true> = { normal: true, dialog: true, utility: true, splash: true };
+
+function proofRefusalReason(
+    state: RuntimeState,
+    snapshot: ObserveSnapshot,
+    primaryIndex: unknown,
+): string | null {
+    if (snapshot.displayConfig.kind !== "ready") {
+        return "displayconfig-unavailable";
+    }
+    if (!snapshot.complete) {
+        return "incomplete-inventory";
+    }
+    const roster = state.resumeRoster;
+    if (roster === null) {
+        return "no-granted-roster";
+    }
+    const physical = proofPhysicalRoster(snapshot, primaryIndex);
+    if (physical === null || physical.length !== roster.length
+        || physical.some((id, index) => id !== roster[index])) {
+        return "roster-mismatch";
+    }
+    const seen = new Set<string>();
+    for (const row of snapshot.windows) {
+        if (row.windowType === "desktop" || row.windowType === "dock") {
+            continue;
+        }
+        if (seen.has(row.win)) {
+            return "duplicate-window-id";
+        }
+        seen.add(row.win);
+        if (row.nativeWs === null) {
+            return "homeless-window";
+        }
+        // Sticky provenance (true pin or the ambiguous primary-only
+        // secondary reading) and non-homable kinds cannot prove a
+        // retained home from this capture.
+        if (row.alwaysOnAllWorkspaces !== false) {
+            return "sticky-window";
+        }
+        if (PROOF_HOMABLE_TYPES[row.windowType] !== true) {
+            return "ambiguous-window-kind";
+        }
+    }
+    return null;
+}
+
+// Proof retirement, shared by the local admissibility refusal
+// (nothing sent) and every non-ok outcome of a SENT proof: the
+// resumed binding is retired through the common disruptive-edge
+// fence and rebound by explicit fresh handshake, so a sent
+// proof can never leave the client awaiting proof indefinitely
+// (transport loss, malformed or uncorrelated replies, and bound
+// refusals alike). The DisplayConfig-pending hold is not a sent
+// proof and never reaches here: it stays event-driven.
+function retireProofForFreshHandshake(state: RuntimeState, _client: GnomeWorldClient, reason: string): void {
+    state.log.warn(`resume proof retired reason=${reason}; fresh handshake`);
+    retireAuthority(state, "resume-proof-retired");
+    requestBind(state);
+}
+
 async function bindClient(state: RuntimeState, client: GnomeWorldClient, generation: number): Promise<boolean> {
+    // A resumed session whose settings leg failed mid-flight is
+    // still bound awaiting proof: retry the settings legs only.
+    // Handshaking here would abandon the proof slot, and the
+    // client refuses it while the proof is pending.
+    if (client.bound && client.awaitingProof) {
+        if (!(await publishBaselineSettings(state, client, generation))) {
+            return false;
+        }
+        state.focusFollowsCursorAttemptedAtBind = true;
+        if ((await publishFocusFollowsCursor(state, client, generation)) === "lost") {
+            return false;
+        }
+        state.log.info(`resumed gen=${client.generation} awaiting proof`);
+        return true;
+    }
+    // Stateless resume first, once per enable (the client latch
+    // arms only when a resume is actually sent), except after a
+    // disruptive-edge retirement: wake/hotplug/proof recovery
+    // always binds by explicit fresh handshake under the current
+    // owner, never a resume replay. Every sent refusal or lost
+    // grant falls through to the explicit fresh handshake in
+    // this same flight; a nothing-sent refusal (no owner yet)
+    // handshakes into the same local fence.
+    if (!client.resumeAttempted && !state.freshHandshakeRequired) {
+        let workspaceCount = 0;
+        try {
+            workspaceCount = shellHost(state).currentWorkspaces().length;
+        } catch (error) {
+            void error;
+            workspaceCount = 0;
+        }
+        if (workspaceCount >= 1 && workspaceCount <= 256) {
+            const resumed = await client.resume(workspaceCount);
+            if (state.disposed || generation !== state.settingsGeneration) {
+                return false;
+            }
+            if (resumed.status === "ok") {
+                const grant = resumed.value;
+                // Seed the fresh per-enable workspace handles by
+                // ordinal from the live roster, then recheck the
+                // count: a roster that moved under the grant
+                // abandons the slot locally for a fresh handshake
+                // in this flight, never a fabricated mapping.
+                let seeded = true;
+                try {
+                    const live = shellHost(state).currentWorkspaces();
+                    seeded = live.length === grant.nativeRoster.length;
+                    for (let index = 0; seeded && index < live.length; index += 1) {
+                        const ws = live[index];
+                        const want = grant.nativeRoster[index];
+                        seeded = ws !== undefined && want !== undefined
+                            && state.workspaceIds.seed(ws, want) === want;
+                    }
+                } catch (error) {
+                    void error;
+                    seeded = false;
+                }
+                if (seeded) {
+                    state.resumeRoster = [...grant.nativeRoster];
+                    if (!(await publishBaselineSettings(state, client, generation))) {
+                        return false;
+                    }
+                    state.focusFollowsCursorAttemptedAtBind = true;
+                    if ((await publishFocusFollowsCursor(state, client, generation)) === "lost") {
+                        return false;
+                    }
+                    state.log.info(`resumed gen=${grant.gen} awaiting proof`);
+                    return true;
+                }
+                state.log.warn("resume grant roster mismatch; fresh handshake");
+                state.resumeRoster = null;
+                client.reset("resume-roster-mismatch");
+            }
+        }
+    }
     const hs = await client.handshake();
     if (state.disposed || generation !== state.settingsGeneration) {
         return false;
@@ -627,7 +924,10 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
 // queued follow-up drains only when the finished flight left the
 // settings generation unaccepted or the client unbound.
 export function requestBind(state: RuntimeState): void {
-    if (state.disposed || state.client === null) {
+    // No bind while sleeping, and none while a disruptive-edge
+    // recovery still owes a positive current DisplayConfig: the
+    // wake/DisplayConfig finish re-arms through noteInvalid.
+    if (state.disposed || state.client === null || state.sleeping || recoveryDisplayBlocked(state)) {
         return;
     }
     if (state.bindInFlight) {
@@ -658,7 +958,7 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
     if (client === null) {
         return;
     }
-    for (let attempt = 0; attempt < MAX_BIND_ATTEMPTS && !state.disposed; attempt += 1) {
+    for (let attempt = 0; attempt < MAX_BIND_ATTEMPTS && !state.disposed && !state.sleeping; attempt += 1) {
         const gates = readWorkspaceGates(state);
         if (gates === null) {
             return;
@@ -680,6 +980,10 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
                 return;
             }
             state.settingsAcceptedGeneration = generation;
+            // The owed fresh handshake has landed: ordinary binds
+            // may resume-first again (the client's sent-resume
+            // latch still applies within this enable).
+            state.freshHandshakeRequired = false;
             // Baseline accepted for this generation: unpause from
             // the recorded broker lease proof (if any) before the
             // first capture, without waiting for a fresh unicast.
@@ -733,8 +1037,11 @@ export function nextEmittedTracking(
 export async function runCapture(state: RuntimeState): Promise<void> {
     const client = state.client;
     // Never capture before the current settings generation was
-    // accepted by a completed handshake+settings flight.
-    if (client === null || state.captureInFlight || state.disposed || !client.bound
+    // accepted by a completed handshake+settings flight, while
+    // sleeping, or while a disruptive-edge recovery still owes
+    // a positive current DisplayConfig.
+    if (client === null || state.captureInFlight || state.disposed || state.sleeping
+        || recoveryDisplayBlocked(state) || !client.bound
         || state.settingsAcceptedGeneration !== state.settingsGeneration) {
         if (state.captureInFlight) {
             state.capturePending = true;
@@ -754,7 +1061,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
     state.captureInFlight = true;
     try {
         for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration; round += 1) {
-            if (!ffcPublishAttempted && state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
+            if (!ffcPublishAttempted && !client.awaitingProof && state.focusFollowsCursor !== state.focusFollowsCursorAccepted) {
                 ffcPublishAttempted = true;
                 const outcome = await publishFocusFollowsCursor(state, client, generation);
                 if (outcome === "lost" || state.disposed || generation !== state.settingsGeneration || !client.bound) {
@@ -788,6 +1095,16 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     applyCapturePauseLane(state);
                 }
                 requestBind(state);
+                break;
+            }
+            // GN5 proof held (not refused) while the initial
+            // DisplayConfig discovery is still in flight: sending
+            // now would seal a valid resume on initialization
+            // churn. The discovery finish event re-arms this
+            // capture via noteInvalid; queued commands and the
+            // shortcut lane stay parked behind the proof gate.
+            if (client.awaitingProof && state.displayConfig.kind === "pending") {
+                state.log.debug("resume proof held for displayconfig discovery");
                 break;
             }
             // An enumeration error fails closed: the emptied index
@@ -826,16 +1143,35 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             } catch (error) {
                 void error;
             }
+            // GN5 proof capture: locally admissible or an explicit
+            // fresh handshake without sending. When admissible it
+            // rides commandless below (no retained attempts,
+            // gesture, cursor, presentation or inline lanes) over
+            // the Desktop/Dock-filtered snapshot; `closed` stays
+            // exactly as tracking derives it (empty on a fresh
+            // enable - a lock-time close is never fabricated).
+            const proofCapture = client.awaitingProof;
+            let reportSnapshot = snapshot;
+            if (proofCapture) {
+                const refusal = proofRefusalReason(state, snapshot, primaryIndex);
+                if (refusal !== null) {
+                    retireProofForFreshHandshake(state, client, refusal);
+                    break;
+                }
+                reportSnapshot = proofSnapshotOf(snapshot);
+            }
             completePendingCreations(state, snapshot, primaryIndex);
-            const delivered = snapshotRetained(state);
+            const delivered: RetainedAttempts = proofCapture
+                ? { frames: [], members: [], views: [], states: [], creations: [], focus: [] }
+                : snapshotRetained(state);
             // Gesture lane: the tracker FIFO head rides this capture
             // and is acked only on a ready reply (below); cursor
             // facts are sampled fresh at capture time, never cached
             // from motion events.
             const tracker = state.inputTracker;
-            const pendingGesture: PendingGestureIngress | null = tracker?.pendingIngress() ?? null;
+            const pendingGesture: PendingGestureIngress | null = proofCapture ? null : tracker?.pendingIngress() ?? null;
             let gestureExtras: BuildReportExtras | undefined;
-            if (tracker !== null) {
+            if (!proofCapture && tracker !== null) {
                 if (tracker.pendingOverflow) {
                     if (!state.gestureOverflowLogged) {
                         state.gestureOverflowLogged = true;
@@ -854,13 +1190,13 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     cursorHit: facts.cursorHit !== "" ? facts.cursorHit : null,
                 };
             }
-            const presentationMaterial = state.presentation !== null && presentationFence !== null
+            const presentationMaterial = !proofCapture && state.presentation !== null && presentationFence !== null
                 ? state.presentation.deriveIngress(snapshot, closed, presentationFence)
                 : null;
             if (presentationMaterial !== null) {
                 gestureExtras = { ...(gestureExtras ?? {}), presentation: presentationMaterial };
             }
-            const inner = buildReport(snapshot, closed, delivered, primaryIndex, gestureExtras);
+            const inner = buildReport(reportSnapshot, closed, delivered, primaryIndex, gestureExtras);
             if (inner === null) {
                 state.log.warn("report encode refused");
                 state.presentation?.invalidate();
@@ -868,7 +1204,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             }
             // A pre-ready reply has not run the batch. A failed or
             // unproved result cannot be retried under a fresh source.
-            const inlineBatch = state.commandQueue.slice(0, MAX_INLINE_COMMANDS);
+            const inlineBatch = proofCapture ? [] : state.commandQueue.slice(0, MAX_INLINE_COMMANDS);
             let outcome = await client.capture(inner, {
                 nativeInvalid: String(state.invalidCounter),
                 ...(inlineBatch.length > 0 ? { inlineCommands: inlineBatch } : {}),
@@ -883,6 +1219,22 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 }
             }
             if (outcome.status !== "ok") {
+                // A SENT proof that returns any non-ok unusable
+                // outcome (bound seal or refusal, transport loss
+                // after the exact replay, malformed/uncorrelated
+                // reply, superseded session) must never remain
+                // awaiting proof: retire the resumed binding and
+                // bind again by explicit fresh handshake, once,
+                // under a bumped settings generation. This is
+                // distinct from the DisplayConfig-pending hold
+                // above, which never sent and stays event-driven.
+                if (proofCapture) {
+                    retireProofForFreshHandshake(
+                        state, client,
+                        outcome.status === "rejected" ? outcome.kind : outcome.kind,
+                    );
+                    break;
+                }
                 state.presentation?.invalidate();
                 if (inlineBatch.length > 0) {
                     state.commandQueue.splice(0, inlineBatch.length);
@@ -891,10 +1243,24 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 break;
             }
             if (!outcome.value.reply.ready) {
+                // A proof answered pre-ready proved nothing: retire
+                // it exactly like a non-ok sent proof instead of
+                // stranding the resumed generation half-open.
+                if (proofCapture) {
+                    retireProofForFreshHandshake(state, client, "proof-pre-ready");
+                    break;
+                }
                 state.presentation?.invalidate();
                 break;
             }
             const value = outcome.value;
+            if (proofCapture) {
+                // Proof committed on this correlated accepted
+                // capture: active authority (bindings, writes,
+                // shortcuts) opens from here, never before.
+                state.resumeRoster = null;
+                applyCapturePauseLane(state);
+            }
             retireDelivered(state, delivered);
             acceptReport();
             if (pendingGesture !== null) {
@@ -953,7 +1319,8 @@ export async function runCapture(state: RuntimeState): Promise<void> {
         state.log.warn("capture failed");
     } finally {
         state.captureInFlight = false;
-        if (state.capturePending && !state.disposed && state.client !== null && state.client.bound
+        if (state.capturePending && !state.disposed && !state.sleeping && !recoveryDisplayBlocked(state)
+            && state.client !== null && state.client.bound
             && state.settingsAcceptedGeneration === state.settingsGeneration) {
             state.capturePending = false;
             void runCapture(state);
@@ -997,11 +1364,35 @@ export function structuralInvalid(state: RuntimeState): void {
     } catch (error) {
         void error;
     }
-    noteInvalid(state);
+    noteInvalid(state, { structural: true });
 }
 
-export function noteInvalid(state: RuntimeState): void {
-    if (state.disposed) {
+export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: boolean }): void {
+    if (state.disposed || state.sleeping) {
+        return;
+    }
+    // A positive current DisplayConfig completes a
+    // disruptive-edge recovery: clear the debt before re-arming
+    // so the fresh handshake may bind. Pending results stay
+    // blocked and coalesce onto the in-flight fetch (epoch).
+    if (state.awaitingRecoveryDisplayConfig && state.displayConfig.kind === "ready") {
+        state.awaitingRecoveryDisplayConfig = false;
+    }
+    if (recoveryDisplayBlocked(state)) {
+        // A transiently failed recovery fetch must not wedge
+        // until the next disruptive edge: the next genuine
+        // structural event re-arms exactly one bounded fetch
+        // while the config is unavailable and none is active.
+        // Ordinary invalidations (motion/geometry, and the
+        // DisplayConfig finish itself, which arrives here
+        // without the structural mark) never re-arm, so there
+        // is no self-triggered or frame-frequency retry pump
+        // and no idle timer - recovery stays event-driven
+        // with the fresh-handshake debt intact throughout.
+        if (opts?.structural === true && state.displayConfig.kind === "unavailable"
+            && state.displayConfigCancellable === null) {
+            beginRecoveryDisplayConfig(state);
+        }
         return;
     }
     updateFullscreenSuspension(state);

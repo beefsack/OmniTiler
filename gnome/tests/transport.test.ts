@@ -18,6 +18,7 @@ import {
 } from "../../ts/world-client/src/index";
 import {
     PLANNER_CAPTURE_PAUSE_SIGNAL,
+    PLANNER_DISCOVER_METHOD,
     PLANNER_RESTORE_METHOD,
     PLANNER_SERVICE,
     GnomeTransportError,
@@ -174,13 +175,17 @@ class FakeConnection implements GioDbusConnectionLike {
             : (variant.deep_unpack() as [string])[0] as string;
         if (this.delayReply) {
             this.pending = { method: methodName, body, callback };
-            const fake = cancellable as FakeCancellable;
-            fake.onCancel = () => {
-                if (this.pending?.callback === callback) {
-                    this.pending = null;
-                    callback(this, { error: "The operation was cancelled" });
-                }
-            };
+            // Untracked calls carry a null cancellable: nothing to
+            // wire, and cancelInFlight must not settle them.
+            if (cancellable !== null && cancellable !== undefined) {
+                const fake = cancellable as FakeCancellable;
+                fake.onCancel = () => {
+                    if (this.pending?.callback === callback) {
+                        this.pending = null;
+                        callback(this, { error: "The operation was cancelled" });
+                    }
+                };
+            }
             return;
         }
         if (methodName === PLANNER_RESTORE_METHOD) {
@@ -443,6 +448,30 @@ function fakeBroker(opts?: { readonly inlineMode?: "match" | "short" | "absent" 
                     diagnostics: [],
                 });
             }
+            if (body["type"] === "suspend-for-lock" || body["type"] === "reset") {
+                return JSON.stringify({
+                    type: "lifecycle-reply",
+                    v: 4,
+                    adapter: body["adapter"],
+                    req: body["req"],
+                    gen: body["gen"],
+                });
+            }
+            if (body["type"] === "resume") {
+                counter += 1;
+                return JSON.stringify({
+                    type: "resume-reply",
+                    v: 4,
+                    adapter: body["adapter"],
+                    req: body["req"],
+                    gen: "w-resumed-1",
+                    ready: false,
+                    sourceFloor: "7",
+                    clock: "9",
+                    settingsRev: "3",
+                    nativeRoster: ["native-a", "native-b"],
+                });
+            }
             return JSON.stringify({ v: 4, outcome: "rejected", kind: "malformed", message: "malformed", gen: "" });
         }
         if (method === "DescribeWorld") {
@@ -573,6 +602,10 @@ class StubTransport implements GnomeDbusTransport {
     }
 
     restoreShortcutPreimage(): Promise<void> {
+        return Promise.reject(new GnomeTransportError("unavailable", "service unavailable"));
+    }
+
+    sendLifecycleHint(): Promise<string> {
         return Promise.reject(new GnomeTransportError("unavailable", "service unavailable"));
     }
 
@@ -1288,5 +1321,549 @@ describe("inline batch capture fencing", () => {
             "nothing was sent for the refused batch",
         );
         client.dispose();
+    });
+});
+
+describe("lifecycle hint transport", () => {
+    it("issues one NO_AUTO_START (s) call to the pinned owner with no cancellable", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        const payload = JSON.stringify({ type: "suspend-for-lock", v: 4, adapter: "a-1", req: "hint-1", gen: "w-test-1" });
+        const reply = await transport.sendLifecycleHint(payload);
+        assert.equal(JSON.parse(reply).type, "lifecycle-reply");
+        assert.equal(connection.lastMethod, PLANNER_DISCOVER_METHOD);
+        assert.equal(connection.lastBusName, ":1.42");
+        assert.equal(connection.lastFlags, 1, "NO_AUTO_START");
+        assert.equal(connection.lastParametersFormat, "(s)");
+        assert.equal(connection.lastCancellable as unknown, null, "no self-cancelled cancellable");
+        transport.dispose();
+    });
+
+    it("refuses without an owner and sends nothing", async () => {
+        const connection = new FakeConnection();
+        connection.handler = () => "{}";
+        const gio = new FakeGio(connection);
+        const transport = createGioDbusTransport({ gio, glib: FAKE_GLIB });
+        await assert.rejects(
+            transport.sendLifecycleHint("{}"),
+            (error: unknown) => error instanceof GnomeTransportError && error.kind === "unavailable",
+        );
+        assert.equal(connection.lastMethod, "", "never auto-starts for a hint");
+        transport.dispose();
+    });
+
+    it("refuses an oversized hint locally without sending", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        await assert.rejects(
+            transport.sendLifecycleHint("x".repeat(4 * 1024 * 1024 + 1)),
+            (error: unknown) => error instanceof GnomeTransportError && error.kind === "oversized",
+        );
+        assert.equal(connection.lastMethod, "");
+        transport.dispose();
+    });
+
+    it("is untracked: cancelInFlight and dispose cannot cancel it", async () => {
+        const { gio, transport } = fakeBroker();
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const payload = JSON.stringify({ type: "reset", v: 4, adapter: "a-1", req: "hint-2", gen: "w-test-1" });
+        const pending = transport.sendLifecycleHint(payload);
+        transport.cancelInFlight();
+        transport.dispose();
+        connection.delayReply = false;
+        connection.flushPending();
+        const reply = await pending;
+        assert.equal(JSON.parse(reply).type, "lifecycle-reply", "teardown hint survives disposal");
+    });
+});
+
+describe("gnome lifecycle client: resume, proof gate, hint", () => {
+    function lifecycleClient(): {
+        gio: FakeGio;
+        client: GnomeWorldClient;
+        lost: () => number;
+    } {
+        const { gio, transport } = fakeBroker();
+        let lost = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onSessionLost: () => {
+                lost += 1;
+            },
+        });
+        return { gio, client, lost: () => lost };
+    }
+
+    function lifecycleBoundRejection(kind: string, gen: string, source: string, clock = "9"): string {
+        return JSON.stringify({
+            v: 4,
+            outcome: "rejected",
+            kind,
+            message: kind,
+            gen,
+            source,
+            nativeInvalid: "0",
+            clock,
+            gestureAssoc: null,
+            gestureSettledAssoc: null,
+        });
+    }
+
+    function setupRefusal(kind: string, gen: string): string {
+        return JSON.stringify({ v: 4, outcome: "rejected", kind, message: kind, gen });
+    }
+
+    it("adopts a correlated grant at the granted floors and gates until proof commits", async () => {
+        const { gio, client } = lifecycleClient();
+        const grant = await client.resume(2);
+        assert.equal(grant.status, "ok", JSON.stringify(grant));
+        if (grant.status === "ok") {
+            assert.equal(grant.value.gen, "w-resumed-1");
+            assert.equal(grant.value.ready, false);
+            assert.deepEqual([...grant.value.nativeRoster], ["native-a", "native-b"]);
+        }
+        assert.equal(client.bound, true);
+        assert.equal(client.awaitingProof, true);
+        assert.equal(client.resumeAttempted, true);
+        assert.equal(client.brokerClock, "9", "clock seeds from the grant, never local time");
+        // Gate: handshake, wait, and inline captures refuse locally.
+        const hs = await client.handshake();
+        assert.equal(hs.status, "transport");
+        if (hs.status === "transport") {
+            assert.equal(hs.kind, "busy");
+        }
+        const wait = await client.waitWake();
+        assert.equal(wait.status, "transport");
+        if (wait.status === "transport") {
+            assert.equal(wait.kind, "busy");
+        }
+        const cmd = cmdToggleMaximize("win-a");
+        assert.ok(cmd !== null);
+        const describesBefore = gio.calls.filter((call) => call.method === "DescribeWorld").length;
+        const inlineCap = await client.capture(innerReport(), { inlineCommands: [cmd] });
+        assert.equal(inlineCap.status, "transport");
+        if (inlineCap.status === "transport") {
+            assert.equal(inlineCap.kind, "malformed", "proof capture must be commandless");
+        }
+        assert.equal(
+            gio.calls.filter((call) => call.method === "DescribeWorld").length,
+            describesBefore,
+            "gated calls send nothing and consume no source",
+        );
+        assert.equal(gio.calls.filter((call) => call.method === "WaitWorldWake").length, 0);
+        // Settings stay legal pre-proof and ride floor+1.
+        const st = await client.settings([["gap", 8]]);
+        assert.equal(st.status, "ok", JSON.stringify(st));
+        const settingsPayload = JSON.parse(
+            [...gio.calls].reverse().find((call) => {
+                const body = JSON.parse(call.payload) as Record<string, unknown>;
+                return call.method === "DiscoverWorld" && body["type"] === "settings";
+            })?.payload as string,
+        ) as Record<string, unknown>;
+        assert.equal(settingsPayload["rev"], "4", "settings rev rides grant floor + 1");
+        assert.equal(client.awaitingProof, true, "settings acknowledgement never releases the gate");
+        // The commandless proof capture commits the gate.
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "ok", JSON.stringify(cap));
+        const describePayload = JSON.parse(
+            [...gio.calls].reverse().find((call) => call.method === "DescribeWorld")?.payload as string,
+        ) as Record<string, unknown>;
+        assert.equal(describePayload["gen"], "w-resumed-1");
+        assert.equal(describePayload["sourceSeq"], "8", "source seq rides grant floor + 1");
+        assert.equal(client.awaitingProof, false, "correlated accepted capture commits proof");
+        assert.equal((await client.waitWake()).status, "ok", "waits park again after proof");
+        client.dispose();
+    });
+
+    it("surfaces resume-unavailable as refused and latches resume to explicit handshake", async () => {
+        const { gio, client } = lifecycleClient();
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            const body = JSON.parse(payload) as Record<string, unknown>;
+            if (method === "DiscoverWorld" && body["type"] === "resume") {
+                return setupRefusal("resume-unavailable", "");
+            }
+            return original(method, payload);
+        };
+        const refused = await client.resume(2);
+        assert.equal(refused.status, "refused", JSON.stringify(refused));
+        if (refused.status === "refused") {
+            assert.equal(refused.kind, "resume-unavailable");
+            assert.equal(refused.gen, "");
+        }
+        assert.equal(client.bound, false);
+        assert.equal(client.awaitingProof, false);
+        assert.equal(client.resumeAttempted, true);
+        const resumesBefore = gio.calls.filter((call) => JSON.parse(call.payload).type === "resume").length;
+        const retry = await client.resume(2);
+        assert.equal(retry.status, "lost");
+        if (retry.status === "lost") {
+            assert.equal(retry.kind, "resume-already-attempted");
+        }
+        assert.equal(
+            gio.calls.filter((call) => JSON.parse(call.payload).type === "resume").length,
+            resumesBefore,
+            "a sent resume is never re-sent",
+        );
+        connection.handler = original;
+        assert.equal((await client.handshake()).status, "ok", "explicit handshake follows refusal");
+        client.dispose();
+    });
+
+    it("reports a malformed grant reply as a lost grant needing explicit handshake", async () => {
+        const { gio, client } = lifecycleClient();
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            const body = JSON.parse(payload) as Record<string, unknown>;
+            if (method === "DiscoverWorld" && body["type"] === "resume") {
+                return "{}";
+            }
+            return original(method, payload);
+        };
+        const lostGrant = await client.resume(2);
+        assert.equal(lostGrant.status, "lost", JSON.stringify(lostGrant));
+        if (lostGrant.status === "lost") {
+            assert.equal(lostGrant.kind, "malformed");
+        }
+        assert.equal(client.bound, false, "nothing is adopted from an unusable reply");
+        assert.equal(client.awaitingProof, false);
+        connection.handler = original;
+        assert.equal((await client.handshake()).status, "ok");
+        client.dispose();
+    });
+
+    it("reports a timed-out resume as lost and never retries it", async () => {
+        const { gio, client } = lifecycleClient();
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.resume(2);
+        connection.delayReply = false;
+        connection.failPending("Gio.DBusError: timed out");
+        const lostGrant = await pending;
+        assert.equal(lostGrant.status, "lost", JSON.stringify(lostGrant));
+        if (lostGrant.status === "lost") {
+            assert.equal(lostGrant.kind, "timeout");
+        }
+        assert.equal(client.bound, false);
+        assert.equal((await client.handshake()).status, "ok");
+        client.dispose();
+    });
+
+    it("refuses unusable resume counts locally without sending or latching", async () => {
+        const { gio, client } = lifecycleClient();
+        for (const count of [0, 257, 1.5]) {
+            const refused = await client.resume(count);
+            assert.equal(refused.status, "transport", String(count));
+            if (refused.status === "transport") {
+                assert.equal(refused.kind, "malformed");
+            }
+        }
+        assert.equal(gio.calls.length, 0, "local refusals send nothing");
+        assert.equal(client.resumeAttempted, false, "pre-send refusals never latch the gate");
+        assert.equal((await client.resume(2)).status, "ok", "a well-formed retry still sends");
+        client.dispose();
+    });
+
+    it("refuses resume while bound without sending or latching", async () => {
+        const { gio, client } = lifecycleClient();
+        assert.equal((await client.handshake()).status, "ok");
+        const callsBefore = gio.calls.length;
+        const refused = await client.resume(2);
+        assert.equal(refused.status, "transport");
+        if (refused.status === "transport") {
+            assert.equal(refused.kind, "busy");
+        }
+        assert.equal(gio.calls.length, callsBefore);
+        assert.equal(client.resumeAttempted, false);
+        client.reset("test-reset");
+        assert.equal((await client.resume(2)).status, "ok", "bound refusal consumed nothing");
+        client.dispose();
+    });
+
+    it("seals the session on a correlated resume-proof-failed bound refusal", async () => {
+        const { gio, client, lost } = lifecycleClient();
+        assert.equal((await client.resume(2)).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            if (method === "DescribeWorld") {
+                const body = JSON.parse(payload) as Record<string, unknown>;
+                return lifecycleBoundRejection("resume-proof-failed", body["gen"] as string, body["source"] as string);
+            }
+            return original(method, payload);
+        };
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "rejected", JSON.stringify(cap));
+        if (cap.status === "rejected") {
+            assert.equal(cap.kind, "resume-proof-failed");
+            assert.equal(cap.gen, "w-resumed-1");
+        }
+        assert.equal(client.bound, false, "sealed proof retires the session locally");
+        assert.equal(client.awaitingProof, false);
+        assert.equal(lost(), 1);
+        connection.handler = original;
+        assert.equal((await client.handshake()).status, "ok", "explicit handshake recovers");
+        client.dispose();
+    });
+
+    it("keeps the proof slot open on a correlated lifecycle-unavailable bound refusal", async () => {
+        const { gio, client, lost } = lifecycleClient();
+        assert.equal((await client.resume(2)).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            if (method === "DescribeWorld") {
+                const body = JSON.parse(payload) as Record<string, unknown>;
+                return lifecycleBoundRejection("lifecycle-unavailable", body["gen"] as string, body["source"] as string, "10");
+            }
+            return original(method, payload);
+        };
+        const cap = await client.capture(innerReport());
+        assert.equal(cap.status, "rejected", JSON.stringify(cap));
+        if (cap.status === "rejected") {
+            assert.equal(cap.kind, "lifecycle-unavailable");
+        }
+        assert.equal(client.bound, true, "phase-blocked refusal consumes nothing");
+        assert.equal(client.awaitingProof, true, "the proof slot stays open");
+        assert.equal(client.brokerClock, "10", "correlated refusal still advances broker position");
+        assert.equal(lost(), 0);
+        connection.handler = original;
+        assert.equal((await client.capture(innerReport())).status, "ok");
+        assert.equal(client.awaitingProof, false);
+        client.dispose();
+    });
+
+    it("moves nothing on strict-malformed or uncorrelated lifecycle bound refusals", async () => {
+        const variants: Array<(gen: string, source: string) => string> = [
+            (gen, source) => JSON.stringify({
+                v: 4, outcome: "rejected", kind: "resume-proof-failed", message: "x",
+                gen, source, nativeInvalid: "0", clock: "10",
+                gestureAssoc: "bogus", gestureSettledAssoc: null,
+            }),
+            (gen, _source) => lifecycleBoundRejection("resume-proof-failed", gen, "src-other", "10"),
+        ];
+        for (const variant of variants) {
+            const { gio, client, lost } = lifecycleClient();
+            assert.equal((await client.resume(2)).status, "ok");
+            const connection = FakeConnection.of(gio);
+            const original = connection.handler;
+            assert.ok(original !== null);
+            connection.handler = (method: string, payload: string): string => {
+                if (method === "DescribeWorld") {
+                    const body = JSON.parse(payload) as Record<string, unknown>;
+                    return variant(body["gen"] as string, body["source"] as string);
+                }
+                return original(method, payload);
+            };
+            const cap = await client.capture(innerReport());
+            assert.equal(cap.status, "transport", JSON.stringify(cap));
+            if (cap.status === "transport") {
+                assert.equal(cap.kind, "malformed");
+            }
+            assert.equal(client.bound, true);
+            assert.equal(client.awaitingProof, true, "unproven refusals never commit or seal");
+            assert.equal(client.brokerClock, "9", "no clock advance from an unproven refusal");
+            assert.equal(lost(), 0);
+            client.dispose();
+        }
+    });
+
+    it("sends a correlated hint for the retiring binding and stays pure", async () => {
+        const { gio, client } = lifecycleClient();
+        assert.equal((await client.handshake()).status, "ok");
+        const hint = await client.lifecycleHint("suspend-for-lock");
+        assert.equal(hint.status, "ok", JSON.stringify(hint));
+        if (hint.status === "ok") {
+            assert.equal(hint.value.gen, "w-test-1");
+            assert.equal(hint.value.adapter, "gnome-test-adapter");
+        }
+        const sent = JSON.parse([...gio.calls].reverse()[0]?.payload as string) as Record<string, unknown>;
+        assert.equal(sent["type"], "suspend-for-lock");
+        assert.equal(sent["gen"], "w-test-1");
+        assert.equal(client.bound, true, "hint settle mutates no session state");
+        assert.equal((await client.lifecycleHint("reset")).status, "ok");
+        client.dispose();
+    });
+
+    it("sends no hint while unbound", async () => {
+        const { gio, client } = lifecycleClient();
+        const hint = await client.lifecycleHint("suspend-for-lock");
+        assert.equal(hint.status, "transport");
+        if (hint.status === "transport") {
+            assert.equal(hint.kind, "not-bound");
+        }
+        assert.equal(gio.calls.length, 0);
+        client.dispose();
+    });
+
+    it("surfaces a hint setup refusal without touching the session", async () => {
+        const { gio, client } = lifecycleClient();
+        assert.equal((await client.handshake()).status, "ok");
+        const connection = FakeConnection.of(gio);
+        const original = connection.handler;
+        assert.ok(original !== null);
+        connection.handler = (method: string, payload: string): string => {
+            const body = JSON.parse(payload) as Record<string, unknown>;
+            if (method === "DiscoverWorld" && (body["type"] === "suspend-for-lock" || body["type"] === "reset")) {
+                return setupRefusal("lifecycle-unavailable", body["gen"] as string);
+            }
+            return original(method, payload);
+        };
+        const hint = await client.lifecycleHint("suspend-for-lock");
+        assert.equal(hint.status, "rejected", JSON.stringify(hint));
+        if (hint.status === "rejected") {
+            assert.equal(hint.kind, "lifecycle-unavailable");
+        }
+        assert.equal(client.bound, true);
+        client.dispose();
+    });
+
+    it("completes a teardown hint after dispose (untracked)", async () => {
+        const { gio, client } = lifecycleClient();
+        assert.equal((await client.handshake()).status, "ok");
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.lifecycleHint("suspend-for-lock");
+        client.dispose();
+        connection.delayReply = false;
+        connection.flushPending();
+        const hint = await pending;
+        assert.equal(hint.status, "ok", JSON.stringify(hint));
+    });
+});
+
+describe("trusted Shell owner replacement", () => {
+    const SHELL = "org.gnome.Shell";
+
+    function trustedClient(): {
+        gio: FakeGio;
+        client: GnomeWorldClient;
+        lost: () => number;
+        appeared: () => number;
+    } {
+        const { gio, transport } = fakeBroker();
+        let lost = 0;
+        let appeared = 0;
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onSessionLost: () => {
+                lost += 1;
+            },
+            onPlannerAppeared: () => {
+                appeared += 1;
+            },
+        });
+        return { gio, client, lost: () => lost, appeared: () => appeared };
+    }
+
+    it("direct replacement fences in-flight capture and the current session", async () => {
+        const { gio, client, lost, appeared } = trustedClient();
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal((await client.settings([["gap", 8]])).status, "ok");
+        const appearedAtBind = appeared();
+        const connection = FakeConnection.of(gio);
+        connection.delayReply = true;
+        const pending = client.capture(innerReport());
+        // First trusted owner seen after the bind: adopted, inert.
+        gio.appear(SHELL, ":1.shell-a");
+        assert.equal(client.bound, true);
+        // Direct replacement with no vanish edge: retire now.
+        gio.appear(SHELL, ":1.shell-b");
+        connection.delayReply = false;
+        const outcome = await pending;
+        assert.equal(outcome.status, "transport", JSON.stringify(outcome));
+        if (outcome.status === "transport") {
+            assert.equal(outcome.kind, "superseded", "in-flight capture is fenced");
+        }
+        assert.equal(client.bound, false, "current session retires with no vanish owed");
+        assert.equal(lost(), 1);
+        assert.equal(appeared(), appearedAtBind, "trusted replacement fires no planner rebind (no idle retry)");
+        assert.equal((await client.handshake()).status, "ok", "recovery binds fresh on the next event");
+        client.dispose();
+    });
+
+    it("adopts the first post-bind trusted owner and ignores its duplicates", async () => {
+        const { gio, client, lost } = trustedClient();
+        assert.equal((await client.handshake()).status, "ok");
+        gio.appear(SHELL, ":1.shell-a");
+        assert.equal(client.bound, true, "initial watch ordering race adopts, never resets");
+        gio.appear(SHELL, ":1.shell-a");
+        assert.equal(client.bound, true);
+        assert.equal(lost(), 0);
+        gio.appear(SHELL, ":1.shell-b");
+        assert.equal(client.bound, false);
+        assert.equal(lost(), 1);
+        assert.equal((await client.handshake()).status, "ok");
+        gio.appear(SHELL, ":1.shell-b");
+        assert.equal(client.bound, true, "the new pinned owner is inert to duplicates");
+        gio.appear(SHELL, ":1.shell-a");
+        assert.equal(client.bound, false, "reacquiring the old owner still resets");
+        assert.equal(lost(), 2);
+        client.dispose();
+    });
+
+    it("pins the latest trusted owner seen while unbound at the next bind", async () => {
+        const { gio, client, lost } = trustedClient();
+        gio.appear(SHELL, ":1.shell-a");
+        gio.appear(SHELL, ":1.shell-b");
+        assert.equal((await client.handshake()).status, "ok");
+        gio.appear(SHELL, ":1.shell-b");
+        assert.equal(client.bound, true);
+        gio.appear(SHELL, ":1.shell-a");
+        assert.equal(client.bound, false);
+        assert.equal(lost(), 1);
+        client.dispose();
+    });
+
+    it("fences a handshake flight replaced mid-flight, but adopts a first appearance", async () => {
+        // Replacement during flight: adoption refused.
+        {
+            const { gio, client } = trustedClient();
+            gio.appear(SHELL, ":1.shell-a");
+            const connection = FakeConnection.of(gio);
+            connection.delayReply = true;
+            const pending = client.handshake();
+            gio.appear(SHELL, ":1.shell-b");
+            connection.delayReply = false;
+            connection.flushPending();
+            const outcome = await pending;
+            assert.equal(outcome.status, "transport", JSON.stringify(outcome));
+            if (outcome.status === "transport") {
+                assert.equal(outcome.kind, "superseded");
+            }
+            assert.equal(client.bound, false);
+            client.dispose();
+        }
+        // First appearance during flight: adoption proceeds.
+        {
+            const { gio, client, lost } = trustedClient();
+            const connection = FakeConnection.of(gio);
+            connection.delayReply = true;
+            const pending = client.handshake();
+            gio.appear(SHELL, ":1.shell-a");
+            connection.delayReply = false;
+            connection.flushPending();
+            assert.equal((await pending).status, "ok");
+            assert.equal(client.bound, true);
+            gio.appear(SHELL, ":1.shell-b");
+            assert.equal(client.bound, false);
+            assert.equal(lost(), 1);
+            client.dispose();
+        }
     });
 });

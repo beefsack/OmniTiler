@@ -81,6 +81,7 @@ export interface OutputIdentityRow {
 // the enable state.
 export class WorkspaceLifetimeIds {
     private readonly ids = new WeakMap<object, string>();
+    private readonly used = new Set<string>();
     private counter = -1;
 
     idFor(ws: WorkspaceLike): string {
@@ -88,9 +89,36 @@ export class WorkspaceLifetimeIds {
         if (existing !== undefined) {
             return existing;
         }
-        this.counter += 1;
-        const id = `w${this.counter}`;
+        // Collision-free minting: never reuse an id already taken
+        // (seeded grant ids can sit ahead of this enable's counter).
+        let id = "";
+        do {
+            this.counter += 1;
+            id = `w${this.counter}`;
+        } while (this.used.has(id));
         this.ids.set(ws, id);
+        this.used.add(id);
+        return id;
+    }
+
+    // GN5 ordinal seeding: bind a live workspace object to the
+    // granted native token at its roster ordinal. An object already
+    // minted keeps its id (the caller compares and fails closed on
+    // a mismatch rather than renaming a proved lifetime).
+    seed(ws: WorkspaceLike, id: string): string {
+        const existing = this.ids.get(ws);
+        if (existing !== undefined) {
+            return existing;
+        }
+        this.ids.set(ws, id);
+        this.used.add(id);
+        const match = /^w(\d+)$/.exec(id);
+        if (match !== null) {
+            const n = Number(match[1]);
+            if (Number.isSafeInteger(n) && n > this.counter) {
+                this.counter = n;
+            }
+        }
         return id;
     }
 }

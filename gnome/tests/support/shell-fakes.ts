@@ -45,9 +45,20 @@ export class BrokerEvalTransport {
         });
     }
 
-    static start(): BrokerEvalTransport {
+    // Default start is the historical evaluator mode every existing
+    // caller uses (KDE host, unarmed routes). `{ gnome: true }` opts
+    // this one process into the evaluator's explicit `--host gnome`
+    // mode: GN5 lifecycle arms and the first-capture proof then run
+    // through the real broker in-process. Calls stay strictly
+    // sequential (see `call`), so recorded planner-call order is the
+    // broker commit order in both modes.
+    static start(options: { readonly gnome?: boolean } = {}): BrokerEvalTransport {
+        const args = ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"];
+        if (options.gnome === true) {
+            args.push("--", "--host", "gnome");
+        }
         return new BrokerEvalTransport(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
+            spawn("cargo", args, {
                 cwd: brokerRepoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -387,7 +398,8 @@ export class FakeWorkspace implements WorkspaceLike {
     activate(time: number): void { this.activatedAt = time; }
     constructor(idx: number) { this.idx = idx; }
     index(): number { return this.idx; }
-    get_work_area_for_monitor(_m: number): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
+    readonly workAreas = new Map<number, Rectangle>();
+    get_work_area_for_monitor(m: number): Rectangle { return this.workAreas.get(m) ?? { x: 0, y: 0, width: 1920, height: 1040 }; }
     get_work_area_all_monitors(): Rectangle { return { x: 0, y: 0, width: 1920, height: 1040 }; }
     list_windows(): WindowLike[] { return this.windows; }
     connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
@@ -470,6 +482,49 @@ export class FakeManager implements WorkspaceManagerLike {
             this.handlers.set(signal, list.filter((h) => h.id !== id));
         }
     }
+    fire(signal: string, ...args: never[]): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb(...args);
+        }
+    }
+}
+
+// Backend monitor-manager fake: connector join plus a fireable
+// monitors-changed signal (the hotplug seam signal-wiring owns).
+export class FakeMonitorManager {
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    disconnectCount = 0;
+    private nextHandlerId = 1;
+
+    readonly monitorIndices = new Map<string, number>();
+    get_monitor_for_connector(connector: string): number {
+        return this.monitorIndices.get(connector) ?? 0;
+    }
+    get_monitors(): unknown[] {
+        return [];
+    }
+    get_logical_monitors(): unknown[] {
+        return [];
+    }
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+    fire(signal: string, ...args: never[]): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb(...args);
+        }
+    }
 }
 
 export class FakeDisplay implements DisplayLike {
@@ -485,8 +540,9 @@ export class FakeDisplay implements DisplayLike {
     list_all_windows(): WindowLike[] { return this.windows; }
     get_tab_list(_f: number, _w: WorkspaceLike | null): WindowLike[] { return this.windows; }
     get_focus_window(): WindowLike | null { return this.focus; }
-    get_n_monitors(): number { return 1; }
-    get_monitor_geometry(_m: number): Rectangle { return { x: 0, y: 0, width: 1920, height: 1080 }; }
+    monitorGeometries: Rectangle[] = [{ x: 0, y: 0, width: 1920, height: 1080 }];
+    get_n_monitors(): number { return this.monitorGeometries.length; }
+    get_monitor_geometry(m: number): Rectangle { return this.monitorGeometries[m] ?? this.monitorGeometries[0] ?? { x: 0, y: 0, width: 1920, height: 1080 }; }
     get_monitor_scale(_m: number): number { return 1; }
     get_primary_monitor(): number { return 0; }
     get_current_monitor(): number { return 0; }

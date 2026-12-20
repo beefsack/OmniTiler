@@ -170,6 +170,32 @@ export interface RuntimeState {
     waitEpoch: number;
     disposed: boolean;
     lastObserved: ObserveSnapshot | null;
+    // Granted native roster tokens of the in-flight GN5 resume
+    // proof (ordinal seed order), or null when no proof is open.
+    // Set only on a correlated grant, cleared when the proof
+    // commits or is refused; never cleared by clearRetained,
+    // which also runs between settings retries of the same proof.
+    resumeRoster: readonly string[] | null;
+    // True between a confirmed logind PrepareForSleep(true) and
+    // its matching false: no bind, capture, wait, settings or
+    // command may move while sleeping.
+    sleeping: boolean;
+    // Owned logind PrepareForSleep subscription teardown (per
+    // enable); null when not subscribed. Cancelled/unsubscribed
+    // first in teardown so no stale callback can fire afterwards.
+    unwatchPrepareForSleep: (() => void) | null;
+    // Disruptive-edge recovery (sleep start, monitor hotplug):
+    // old authority is retired and a fresh handshake is owed, but
+    // only after a positive current DisplayConfig fetch. While
+    // true with a non-ready config every recovery entry refuses
+    // (pending/failed never apply via the old roster); the fetch
+    // finish with kind ready clears it through noteInvalid.
+    awaitingRecoveryDisplayConfig: boolean;
+    // The next successful bind must be an explicit fresh
+    // handshake, never a GN5 resume replay. Set by every
+    // disruptive-edge retirement, cleared only when a bind for
+    // the current settings generation is accepted.
+    freshHandshakeRequired: boolean;
 }
 
 export function createState(): RuntimeState {
@@ -230,6 +256,11 @@ export function createState(): RuntimeState {
         waitEpoch: 0,
         disposed: false,
         lastObserved: null,
+        resumeRoster: null,
+        sleeping: false,
+        unwatchPrepareForSleep: null,
+        awaitingRecoveryDisplayConfig: false,
+        freshHandshakeRequired: false,
     };
 }
 
