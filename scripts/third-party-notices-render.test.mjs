@@ -107,8 +107,9 @@ function blocksByText(output) {
   return blocks;
 }
 
-test("same SPDX id with distinct texts stays separate and lossless across root-targets", () => {
+test("same SPDX id with distinct texts stays separate and lossless across root-targets", (t) => {
   const fx = fixture();
+  t.after(() => fs.rmSync(fx.dir, { recursive: true, force: true }));
   const output = runRender(fx);
   const blocks = blocksByText(output);
 
@@ -142,7 +143,8 @@ test("same SPDX id with distinct texts stays separate and lossless across root-t
   );
 });
 
-test("an expected crate with no harvested license fails rendering", () => {
+test("an expected crate with no harvested license fails rendering", (t) => {
   const fx = fixture(["registry+https://example.invalid#ghost@9.9.9"]);
+  t.after(() => fs.rmSync(fx.dir, { recursive: true, force: true }));
   assert.throws(() => runRender(fx), /expected crates without a rendered license/);
 });

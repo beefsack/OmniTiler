@@ -37,7 +37,10 @@
 # checksum, and any vendored crate present in the shipping closure must be
 # at its approved locked version - cargo-about clarify entries have no
 # version field and would otherwise apply a vendored text silently to an
-# unverified newer release. Nothing is written to the cargo cache. (The
+# unverified newer release. The crate sections referencing the placeholder
+# are also cross-checked one-to-one against VENDORED_LICENSE_CRATES
+# (scripts/vendored-about-parity.mjs) before generation. Nothing is written
+# to the cargo cache. (The
 # texts here are upstream files, not this project's own LICENSES/ texts.)
 #
 # Scratch lives under $TMPDIR (plain mktemp); callers that want an isolated
@@ -57,9 +60,18 @@ NOTICES_FILE="$REPO_ROOT/THIRD-PARTY-NOTICES"
 ABOUT_CONFIG="$REPO_ROOT/about.toml"
 HELPER="$SCRIPT_DIR/workspace-crates.mjs"
 RENDERER="$SCRIPT_DIR/third-party-notices-render.mjs"
+PARITY_HELPER="$SCRIPT_DIR/vendored-about-parity.mjs"
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/third-party-notices.XXXXXX")"
-trap 'rm -rf -- "$SCRATCH"' EXIT
+cleanup_scratch() {
+  rm -rf -- "$SCRATCH"
+}
+trap cleanup_scratch EXIT
+# Abort through EXIT after cleanup so no scratch state survives a signal;
+# exit codes are the conventional 128+signal.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export CARGO_TARGET_DIR="$SCRATCH/cargo-target"
 
 ROOTS_FILE="$SCRATCH/roots.tsv"
@@ -110,6 +122,7 @@ require_tools() {
   [[ -f "$ABOUT_CONFIG" ]] || die "cargo-about config missing: $ABOUT_CONFIG"
   [[ -f "$HELPER" ]] || die "workspace metadata helper missing: $HELPER"
   [[ -f "$RENDERER" ]] || die "notices renderer missing: $RENDERER"
+  [[ -f "$PARITY_HELPER" ]] || die "vendored-about parity helper missing: $PARITY_HELPER"
 }
 
 fetch_sources() {
@@ -243,6 +256,13 @@ check_vendored_license_versions() {
 }
 
 prepare_about_config() {
+  # Parity gate: the [crate.clarify] sections referencing the placeholder
+  # must match VENDORED_LICENSE_CRATES one-to-one (missing, extra and
+  # duplicate sections all fail), so neither list can drift from the other.
+  printf '%s\n' "${VENDORED_LICENSE_CRATES[@]}" > "$SCRATCH/vendored-crates.txt" \
+    || die "could not stage vendored crate list for parity check; refusing"
+  node "$PARITY_HELPER" "$ABOUT_CONFIG" "$SCRATCH/vendored-crates.txt" "$VENDORED_LICENSE_PLACEHOLDER" \
+    || die "about.toml vendored-license sections do not match VENDORED_LICENSE_CRATES; refusing"
   # Explicit checksum gate: on a checksum mismatch cargo-about only warns
   # and falls back to synthesized text, so verify the vendored files here
   # and fail closed before any generation.
@@ -444,9 +464,8 @@ case "$cmd" in
     render_notices "$SCRATCH/notices"
     append_supplemental "$SCRATCH/notices"
     mv -- "$SCRATCH/notices" "$NOTICES_FILE"
-    trap - EXIT
-    rm -rf -- "$SCRATCH"
     echo "regenerated: $NOTICES_FILE"
+    # EXIT trap performs the single scratch cleanup on exit.
     ;;
   check)
     require_tools

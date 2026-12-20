@@ -451,8 +451,10 @@ impl NativePreimageStore {
 
     /// Replace with the full preimage snapshot (empty clears). Subjects
     /// normalize; duplicates, over-count, out-of-range modes, bad
-    /// memberships, both-true stacking, and all-null slots reject before
-    /// touching disk, as does a record in the other host's shape.
+    /// memberships, and all-null slots reject before touching disk, as
+    /// does a record in the other host's shape. Both-true stacking is
+    /// stored as-is (a genuine native read under forced rules; storing
+    /// facts grants no acquisition permission).
     /// Filesystem failures retain local preimages.
     pub(crate) fn write_preimages(
         &self,

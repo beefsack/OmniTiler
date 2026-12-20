@@ -298,21 +298,22 @@ impl CapturePause {
                     return Err(CapturePauseError::Busy);
                 }
                 existing => {
-                    // Fresh-arm `true` keys on liveness: an
-                    // expired-but-unreaped lease left the adapter
-                    // paused, so reclaiming it still owes the `true`
-                    // transition unless the bootstrap reaped it first
-                    // and broadcast the release. Presence alone is not
-                    // liveness for the `true`. Rollback `false` keys
-                    // on presence instead: this arm replaced the
-                    // generation and woke the predecessor's watcher,
-                    // and clearing the slot on spawn failure leaves
-                    // that watcher with a mismatched generation or no
-                    // lease, so it can never emit the release itself -
-                    // whenever any predecessor left the adapter paused,
-                    // the rollback must broadcast it.
+                    // Reaching this arm means no live lease stands:
+                    // a live same-sender lease renewed above and any
+                    // other live lease was refused as busy. So a
+                    // predecessor here left the adapter paused (an
+                    // expired-but-unreaped lease the bootstrap has not
+                    // reaped yet) or none stands, and either way the
+                    // fresh arm owes the `true` transition. Rollback
+                    // `false` keys on presence instead: this arm
+                    // replaced the generation and woke the
+                    // predecessor's watcher, and clearing the slot on
+                    // spawn failure leaves that watcher with a
+                    // mismatched generation or no lease, so it can
+                    // never emit the release itself - whenever any
+                    // predecessor left the adapter paused, the
+                    // rollback must broadcast it.
                     let had_existing = existing.is_some();
-                    let was_live = existing.is_some_and(|lease| lease.live_at(now));
                     let generation = state.next_generation;
                     state.next_generation = state.next_generation.checked_add(1).unwrap_or(1);
                     state.lease = Some(Lease {
@@ -324,7 +325,7 @@ impl CapturePause {
                     self.expiry_changed.notify_all();
                     Arm::Fresh {
                         generation,
-                        emit_true: !was_live,
+                        emit_true: true,
                         emit_false_on_rollback: had_existing,
                     }
                 }

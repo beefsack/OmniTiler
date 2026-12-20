@@ -32,7 +32,7 @@
         fileset = pkgs.lib.fileset.unions [
           ./LICENSE
           ./LICENSES
-          # Generated union third-party notice (both shipping Rust roots).
+          # Generated union third-party notice (all shipping Rust roots).
           ./THIRD-PARTY-NOTICES
           ./Cargo.toml
           ./Cargo.lock

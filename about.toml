@@ -6,8 +6,9 @@
 #
 # Scope: UNION of the normal dependencies of every shipping Rust root
 # (product crates with [package.metadata.omnitiler] targets), for exactly the
-# targets declared there, locked Cargo.lock, default features, offline (local
-# license files only, no ClearlyDefined lookups).
+# targets declared there, locked Cargo.lock, features exactly as declared
+# in the locked manifests, offline (local license files only, no
+# ClearlyDefined lookups).
 #
 # License priority is MIT first on purpose: every dual-licensed
 # MIT-or-Apache-2.0 crate in this closure ships a harvested MIT license file

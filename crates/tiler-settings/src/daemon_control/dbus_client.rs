@@ -55,10 +55,13 @@ impl DBusDaemonControlClient {
 
     /// Prepare a lazily connecting client for an explicit bus address
     /// (production callers use [`Self::connect_default`]; private-bus
-    /// tests pass the fixture address). Only `unix:` transports are
-    /// accepted; anything else is `InvalidArgument` before any I/O.
+    /// tests pass the fixture address). Only addresses whose every
+    /// `;`-separated entry is a `unix:` transport are accepted (the
+    /// same check [`local_session_bus_address`] applies to the
+    /// configured address); anything else is `InvalidArgument` before
+    /// any I/O.
     pub fn connect_at(address: &str) -> Result<Self, DaemonControlError> {
-        if address.is_empty() || !address.starts_with("unix:") {
+        if !is_unix_session_address(address) {
             return Err(DaemonControlError::InvalidArgument);
         }
         Ok(Self {
@@ -267,26 +270,31 @@ fn map_dbus_error(error: &zbus::Error) -> DaemonControlError {
     }
 }
 
+/// Exact shape of a usable local session-bus address: at least one
+/// `;`-separated entry and every non-empty entry a `unix:` transport.
+/// Shared by address resolution and `connect_at` so an explicit address
+/// is held to precisely the transports an environment-configured one is.
+fn is_unix_session_address(address: &str) -> bool {
+    let mut saw_transport = false;
+    for entry in address.split(';') {
+        if entry.is_empty() {
+            continue;
+        }
+        if !entry.starts_with("unix:") {
+            return false;
+        }
+        saw_transport = true;
+    }
+    saw_transport
+}
+
 /// Only a configured Unix session bus is contacted. `zbus` would
 /// otherwise honor a TCP address or an autolaunch policy; the control
 /// client must stay on the local session bus.
 fn local_session_bus_address() -> Option<String> {
     if let Some(value) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
         let value = value.to_str()?;
-        if value.is_empty() {
-            return None;
-        }
-        let mut saw_transport = false;
-        for entry in value.split(';') {
-            if entry.is_empty() {
-                continue;
-            }
-            if !entry.starts_with("unix:") {
-                return None;
-            }
-            saw_transport = true;
-        }
-        return saw_transport.then(|| value.to_owned());
+        return is_unix_session_address(value).then(|| value.to_owned());
     }
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
     if !runtime.starts_with('/') {
@@ -844,6 +852,32 @@ mod tests {
             DBusDaemonControlClient::connect_at("").map(|_| ()),
             Err(DaemonControlError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn connect_at_holds_every_entry_to_unix() {
+        // Construction only (no I/O): an all-unix multi-entry address
+        // is accepted exactly as address resolution would accept it.
+        assert!(is_unix_session_address("unix:path=/a;unix:path=/b"));
+        assert!(DBusDaemonControlClient::connect_at("unix:path=/a;unix:path=/b").is_ok());
+        // One non-unix entry anywhere refuses the whole address, as
+        // does an address with no transport entry at all.
+        for address in [
+            "unix:path=/a;tcp:host=127.0.0.1,port=9",
+            "tcp:host=127.0.0.1,port=9;unix:path=/a",
+            "",
+            ";",
+        ] {
+            assert!(
+                !is_unix_session_address(address),
+                "accepted non-unix session address: {address:?}"
+            );
+            assert_eq!(
+                DBusDaemonControlClient::connect_at(address).map(|_| ()),
+                Err(DaemonControlError::InvalidArgument),
+                "connect_at accepted: {address:?}"
+            );
+        }
     }
 
     #[test]
