@@ -1916,6 +1916,7 @@ dependencies = [
  "tiler-settings",
  "time",
  "zbus",
+ "zip",
 ]
 
 [[package]]

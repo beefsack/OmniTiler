@@ -555,15 +555,15 @@ fn parse_journal_records(bytes: &[u8], kind: DesktopKind) -> Vec<JournalRecord> 
             message: message.to_owned(),
         });
     }
-    if records.len() > JOURNAL_MAX_RECORDS {
-        if kind == DesktopKind::Gnome {
-            // GNOME `--grep` rows arrive newest-first (journalctl
-            // implies `--reverse`): keep the head, never the tail.
-            records.truncate(JOURNAL_MAX_RECORDS);
-        } else {
-            // KDE rows arrive oldest-first: keep the newest tail.
-            records.drain(..records.len() - JOURNAL_MAX_RECORDS);
-        }
+    if kind == DesktopKind::Gnome {
+        // GNOME `--grep` rows arrive newest-first (journalctl implies
+        // `--reverse`): keep the head (newest), never the tail, then
+        // reverse so callers always see chronological order.
+        records.truncate(JOURNAL_MAX_RECORDS);
+        records.reverse();
+    } else if records.len() > JOURNAL_MAX_RECORDS {
+        // KDE rows arrive oldest-first: keep the newest tail.
+        records.drain(..records.len() - JOURNAL_MAX_RECORDS);
     }
     records
 }
@@ -878,26 +878,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn journal_parser_keeps_only_exact_gnome_units_and_marked_rows() {
+        // Production order is newest first (`--grep` implies `--reverse`);
+        // the parser returns chronological order like the KDE lane.
         let rows = vec![
+            serde_json::json!({
+                "__REALTIME_TIMESTAMP": "1800000000000006",
+                "MESSAGE": "[omnitiler] fallback ev=systemd-unit",
+                "_SYSTEMD_UNIT": "org.gnome.Shell@user.service",
+            }),
             gnome_journal_row(
-                1_800_000_000_000_000,
-                Some("org.gnome.Shell@wayland.service"),
-                "[omnitiler] ready ev=wayland",
-            ),
-            gnome_journal_row(
-                1_800_000_000_000_001,
-                Some("org.gnome.Shell@user.service"),
-                "[omnitiler] ready ev=user",
-            ),
-            gnome_journal_row(
-                1_800_000_000_000_002,
-                Some("org.gnome.Shell@x11.service"),
-                "[omnitiler] ready ev=x11",
-            ),
-            gnome_journal_row(
-                1_800_000_000_000_003,
-                Some("org.gnome.Shell@wayland.service"),
-                "unrelated shell noise ev=unmarked",
+                1_800_000_000_000_005,
+                None,
+                "[omnitiler] ready ev=missing-unit",
             ),
             gnome_journal_row(
                 1_800_000_000_000_004,
@@ -905,15 +897,25 @@ mod tests {
                 "omnitiler without the exact marker ev=unmarked-user",
             ),
             gnome_journal_row(
-                1_800_000_000_000_005,
-                None,
-                "[omnitiler] ready ev=missing-unit",
+                1_800_000_000_000_003,
+                Some("org.gnome.Shell@wayland.service"),
+                "unrelated shell noise ev=unmarked",
             ),
-            serde_json::json!({
-                "__REALTIME_TIMESTAMP": "1800000000000006",
-                "MESSAGE": "[omnitiler] fallback ev=systemd-unit",
-                "_SYSTEMD_UNIT": "org.gnome.Shell@user.service",
-            }),
+            gnome_journal_row(
+                1_800_000_000_000_002,
+                Some("org.gnome.Shell@x11.service"),
+                "[omnitiler] ready ev=x11",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_001,
+                Some("org.gnome.Shell@user.service"),
+                "[omnitiler] ready ev=user",
+            ),
+            gnome_journal_row(
+                1_800_000_000_000_000,
+                Some("org.gnome.Shell@wayland.service"),
+                "[omnitiler] ready ev=wayland",
+            ),
         ];
         let records = parse_journal_records(&journal_bytes(&rows), DesktopKind::Gnome);
         let kept: Vec<(&str, Option<&str>)> = records
@@ -942,12 +944,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn gnome_journal_parser_keeps_newest_rows_under_newest_first_order() {
+    fn gnome_journal_parser_keeps_newest_rows_in_chronological_order() {
         // Production order: `--grep` implies `--reverse`, so journalctl
         // emits newest first and its `--lines` cap already selected the
         // newest rows. Feed a small newest-first fixture just over the
         // record cap (plus rogue rows interleaved): retention must keep
-        // the head (newest), never drain it like oldest-first KDE rows.
+        // the head (newest), never drain it like oldest-first KDE rows,
+        // and the returned records are reversed to chronological order.
         let base = 1_800_000_000_000_000u64;
         let agent = |index: u64| {
             gnome_journal_row(
@@ -979,24 +982,25 @@ mod tests {
         ));
         let records = parse_journal_records(&journal_bytes(&rows), DesktopKind::Gnome);
         assert_eq!(records.len(), JOURNAL_MAX_RECORDS);
-        // Head retention: newest row first, oldest admitted marked row
-        // last; the two oldest marked rows fell off the tail.
-        assert_eq!(
-            records[0].message,
-            format!("[omnitiler] event=marked idx={}", total - 1)
-        );
-        assert_eq!(
-            records[1].message,
-            format!("[omnitiler] event=marked idx={}", total - 2)
-        );
+        // Head retention, reversed to chronological: the oldest admitted
+        // marked row first, newest row last; the two oldest marked rows
+        // fell off the newest-first tail before the reverse.
+        assert_eq!(records[0].message, "[omnitiler] event=marked idx=2");
+        assert_eq!(records[1].message, "[omnitiler] event=marked idx=3");
         assert_eq!(
             records[JOURNAL_MAX_RECORDS - 1].message,
-            "[omnitiler] event=marked idx=2"
+            format!("[omnitiler] event=marked idx={}", total - 1)
         );
         assert!(
             records
                 .iter()
                 .all(|record| record.message.starts_with("[omnitiler] event=marked"))
+        );
+        assert!(
+            records
+                .windows(2)
+                .all(|pair| { pair[0].timestamp_unix_seconds <= pair[1].timestamp_unix_seconds }),
+            "records are chronological after the reverse"
         );
     }
 
@@ -1048,6 +1052,105 @@ mod tests {
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "timed-out child {pid} was not killed and reaped"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_parser_to_export_byte_cap_keeps_newest_records() {
+        use std::io::Read as _;
+
+        // End to end: newest-first journalctl rows through the parser and
+        // the archive builder. The parser retains the newest
+        // `JOURNAL_MAX_RECORDS`; the builder's byte cap then drops the
+        // oldest of those, so the archived journal ends at the newest
+        // record and never reaches back to the parser-retained floor.
+        const BASE_SECS: i64 = 1_800_000_000;
+        const TOTAL: u64 = JOURNAL_MAX_RECORDS as u64 + 40;
+        let pad = "x".repeat(220);
+        let mut rows = Vec::with_capacity(TOTAL as usize);
+        for index in (0..TOTAL).rev() {
+            rows.push(gnome_journal_row(
+                ((BASE_SECS + (index / 3) as i64) as u64) * 1_000_000,
+                if index.is_multiple_of(2) {
+                    Some("org.gnome.Shell@wayland.service")
+                } else {
+                    Some("org.gnome.Shell@user.service")
+                },
+                &format!("[omnitiler] event=marked idx={index} token={pad}"),
+            ));
+        }
+        let records = parse_journal_records(&journal_bytes(&rows), DesktopKind::Gnome);
+        assert_eq!(records.len(), JOURNAL_MAX_RECORDS);
+        let request = export::ExportRequest {
+            exported_at: time::OffsetDateTime::from_unix_timestamp(BASE_SECS + 700)
+                .expect("export time"),
+            metadata: export::ExportMetadata {
+                omnitiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+                git_commit: None,
+                build_profile: build_profile(),
+                platform: platform(DesktopKind::Gnome),
+                os_version: "test-os".to_owned(),
+                compositor: "GNOME Shell".to_owned(),
+                displays: Vec::new(),
+                daemon_reachable: false,
+                active_log_level: None,
+                redact_apps: false,
+            },
+            identity: export::ScrubIdentity::default(),
+            log_dir: None,
+            health_snapshot: None,
+            settings_effective: None,
+            world_state_summary: None,
+            compositor_journal: Some(records),
+            app_names: Vec::new(),
+        };
+        let built = export::build_archive(&request).expect("archive builds");
+        let journal_file = built
+            .files
+            .iter()
+            .find(|file| file.path == "logs/compositor-journal.txt")
+            .expect("journal entry archived");
+        assert!(
+            journal_file.bytes <= export::JOURNAL_MAX_BYTES as u64,
+            "byte cap engaged: {} bytes",
+            journal_file.bytes
+        );
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(built.bytes)).expect("archive reopens");
+        let mut entry = archive
+            .by_name("logs/compositor-journal.txt")
+            .expect("journal entry readable");
+        let mut text = String::new();
+        entry.read_to_string(&mut text).expect("journal text");
+        let indices: Vec<u64> = text
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix("idx="))
+            .filter_map(|value| value.parse::<u64>().ok())
+            .collect();
+        assert!(!indices.is_empty(), "journal rows archived");
+        assert!(
+            indices.len() > 1_000,
+            "cap drops only the surplus: {} rows",
+            indices.len()
+        );
+        assert_eq!(
+            *indices.last().expect("newest row"),
+            TOTAL - 1,
+            "newest record kept"
+        );
+        let parser_floor = TOTAL - JOURNAL_MAX_RECORDS as u64;
+        assert!(
+            !indices.contains(&parser_floor),
+            "oldest parser-retained record {parser_floor} dropped by the byte cap"
+        );
+        assert!(
+            *indices.first().expect("oldest archived row") > parser_floor,
+            "archived rows start after the byte-cap cut"
+        );
+        assert!(
+            indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "archived rows are chronological"
         );
     }
 }

@@ -21,5 +21,8 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["system", "fs", "event", "pipe"] }
 
+[dev-dependencies]
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
+
 [lints]
 workspace = true
