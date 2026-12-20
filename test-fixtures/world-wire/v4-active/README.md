@@ -156,3 +156,18 @@ conformance target.
   re-recording uses `UPDATE_INTENT_RETAINED_FIXTURE=1` with the full permitted
   Rust suite; its producer validates the same transition and byte-count oracles
   before writing.
+- Renderer proof (`scenarios/renderer-proof.json`): host-neutral broker-lane
+  conformance for the optional per-command `rendererInput` proof on both the
+  inline and queued command lanes. Each lane carries three entries with
+  distinct actions: a valid publication proof, no proof, and a
+  future-revision proof (`999999999`, deliberately unattainable). Live proof
+  references (publication presentation revision, window home `out`/`ws`)
+  resolve from the latest actually published broker reply, never from
+  invented state; frozen files are untouched. Reproduction route:
+  `kwin/tests/world-renderer-proof-conformance.test.ts` drives the case
+  through the shared TS request builders (`buildQueueRequest`,
+  `encodeInlineCommands`, capture/handshake/settings builders) and the
+  genuine Rust `broker_world_eval` lane, asserting the stale proof refuses
+  only its own entry/position (`stale-render-target`) while the valid and
+  proofless entries perform their writes (maximize result, retained
+  `focusRequest`). Broker conformance only; no native behavior is claimed.

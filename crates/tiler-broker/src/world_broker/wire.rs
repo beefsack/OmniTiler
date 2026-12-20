@@ -9,7 +9,7 @@ use serde_json::Map;
 
 use tiler_core::world_report_v4_checks::valid_command_v4;
 use tiler_protocol::world_protocol::{
-    decode_command_value_v4, encode_error, is_valid_adapter_id, is_valid_request_id,
+    decode_inline_entry_v4, encode_error, is_valid_adapter_id, is_valid_request_id,
 };
 
 use super::WorldBroker;
@@ -90,6 +90,18 @@ pub(super) struct ParsedCapture {
     pub(super) inline_commands: Option<serde_json::Value>,
 }
 
+/// Strict-parsed queue request: serving generation binding, opaque
+/// client, canonical per-client command id, the object command, and the
+/// optional sibling renderer proof value.
+#[derive(Debug)]
+pub(super) struct ParsedQueueRequest {
+    pub(super) generation: String,
+    pub(super) client: String,
+    pub(super) client_cmd: u64,
+    pub(super) command: serde_json::Value,
+    pub(super) proof: Option<serde_json::Value>,
+}
+
 /// Generation id alphabet (lowercase/digit/dash, bounded): mirrors the core
 /// gate so the broker can bind generations without touching the engine.
 fn is_generation_token(text: &str) -> bool {
@@ -142,7 +154,7 @@ pub(super) fn compact_json_exceeds_limit(
 pub(super) fn decode_inline_commands(
     raw: Option<&serde_json::Value>,
     parked: usize,
-) -> Result<Vec<tiler_core::world_report::WorldCommand>, (&'static str, &'static str)> {
+) -> Result<Vec<tiler_core::world_report::BatchedCommand>, (&'static str, &'static str)> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
@@ -155,15 +167,19 @@ pub(super) fn decode_inline_commands(
     } else {
         Vec::with_capacity(items.len())
     };
-    for item in items {
-        let Ok(command) = decode_command_value_v4(item) else {
+    for (index, item) in items.iter().enumerate() {
+        // Sequence placeholder: the capture assigns the real staged range
+        // after capacity and binding gates; proof and command ride
+        // verbatim, never synthesised.
+        let seq = u64::try_from(index).unwrap_or(u64::MAX);
+        let Ok(entry) = decode_inline_entry_v4(seq, item) else {
             return Err(("snapshot-invalid", "command-invalid"));
         };
-        if !valid_command_v4(&command) {
+        if !valid_command_v4(&entry.command) {
             return Err(("snapshot-invalid", "command-invalid"));
         }
         if !over_capacity {
-            commands.push(command);
+            commands.push(entry);
         }
     }
     if over_capacity {
@@ -271,27 +287,34 @@ pub(super) fn parse_capture_envelope(envelope: &str) -> Result<ParsedCapture, Ca
     })
 }
 
-/// Strict queue-request parse: exact keys, v4, serving generation binding,
+/// Strict queue-request parse: exact keys (plus optional sibling
+/// `rendererInput` proof), v4, serving generation binding,
 /// opaque client, canonical per-client command id, object command.
 pub(super) fn parse_queue_request(
     request: &str,
-) -> Result<(String, String, u64, serde_json::Value), (&'static str, &'static str)> {
+) -> Result<ParsedQueueRequest, (&'static str, &'static str)> {
     let value = tiler_protocol::connection_protocol::parse_strict_json(request)
         .map_err(|_| ("malformed", "request is malformed"))?;
-    let map = value
-        .as_object()
-        .ok_or(("malformed", "request is malformed"))?;
-    if map.len() != 5
+    let mut map = match value {
+        serde_json::Value::Object(map) => map,
+        _ => return Err(("malformed", "request is malformed")),
+    };
+    let has_proof = map.contains_key("rendererInput");
+    if map.len() != 5 + usize::from(has_proof)
         || !map.contains_key("v")
         || !map.contains_key("gen")
         || !map.contains_key("client")
         || !map.contains_key("clientCmd")
         || !map.contains_key("command")
     {
-        if map
-            .keys()
-            .any(|k| k != "v" && k != "gen" && k != "client" && k != "clientCmd" && k != "command")
-        {
+        if map.keys().any(|k| {
+            k != "v"
+                && k != "gen"
+                && k != "client"
+                && k != "clientCmd"
+                && k != "command"
+                && k != "rendererInput"
+        }) {
             return Err(("unknown-field", "request contains an unknown field"));
         }
         return Err(("malformed", "request is malformed"));
@@ -315,18 +338,21 @@ pub(super) fn parse_queue_request(
         .filter(|s| is_canonical_u64(s))
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or(("unknown-value", "request contains an unknown value"))?;
+    let generation = generation.to_owned();
+    let client = client.to_owned();
     let command = map
-        .get("command")
+        .remove("command")
         .ok_or(("malformed", "request is malformed"))?;
     if !command.is_object() {
         return Err(("unknown-value", "request contains an unknown value"));
     }
-    Ok((
-        generation.to_owned(),
-        client.to_owned(),
+    Ok(ParsedQueueRequest {
+        generation,
+        client,
         client_cmd,
-        command.clone(),
-    ))
+        command,
+        proof: map.remove("rendererInput"),
+    })
 }
 
 /// Strict take-request parse: exact keys, v4, serving generation binding,

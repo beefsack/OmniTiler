@@ -15,12 +15,12 @@ use crate::gesture::GestureSettled;
 use crate::world_engine::{RetainedNativeCreation, RetainedTransfer, WorldEngine};
 use crate::world_publish_v4::PublishEnvelopeV4;
 use crate::world_report::{
-    AuthorityScope, FocusRequestCause, HoldReason, NativeObservation, NativeOccupancy,
-    OneShotEffect, OperationEvent, OperationKind, OperationOutcome, PresentationIngressV4,
-    PresentationPagerFrameV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind,
-    RowDiagnosticLane, ScopeAuthority, ScreenReport, SwitchEvent, SwitchFocus, SwitchOutcome,
-    TransferKind, TransferTarget, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4,
-    WorldReportV4,
+    AuthorityScope, BatchedCommand, FocusRequestCause, HoldReason, NativeObservation,
+    NativeOccupancy, OneShotEffect, OperationEvent, OperationKind, OperationOutcome,
+    PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4, RowDiagnostic,
+    RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScreenReport, SwitchEvent, SwitchFocus,
+    SwitchOutcome, TransferKind, TransferTarget, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
+    WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{
@@ -2501,7 +2501,7 @@ fn toggle_maximize_and_toggle_sticky_reserve_float_slots_explicit_and_implicit()
     assert_eq!(
         engine
             .world
-            .operation_settle_slot_count(Some(&max_new), &[(1, sticky_new)]),
+            .operation_settle_slot_count(Some(&max_new), &[BatchedCommand::new(1, sticky_new)]),
         3
     );
 
@@ -2515,7 +2515,7 @@ fn toggle_maximize_and_toggle_sticky_reserve_float_slots_explicit_and_implicit()
     assert_eq!(
         engine
             .world
-            .operation_settle_slot_count(Some(&imp_max), &[(1, imp_sticky)]),
+            .operation_settle_slot_count(Some(&imp_max), &[BatchedCommand::new(1, imp_sticky)]),
         3
     );
 
@@ -2530,9 +2530,13 @@ fn toggle_maximize_and_toggle_sticky_reserve_float_slots_explicit_and_implicit()
         direction: crate::directional::Direction::Right,
     };
     assert_eq!(
-        engine
-            .world
-            .operation_settle_slot_count(Some(&no_focus), &[(1, no_focus.clone()), (2, cur_focus)]),
+        engine.world.operation_settle_slot_count(
+            Some(&no_focus),
+            &[
+                BatchedCommand::new(1, no_focus.clone()),
+                BatchedCommand::new(2, cur_focus)
+            ]
+        ),
         5
     );
 }

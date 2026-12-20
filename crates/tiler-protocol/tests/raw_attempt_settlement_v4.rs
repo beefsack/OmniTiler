@@ -25,6 +25,7 @@
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use tiler_core::world_report::BatchedCommand;
 
 use tiler_core::world_engine::WorldEngine;
 use tiler_protocol::connection_protocol::{
@@ -2165,7 +2166,7 @@ fn window_state_preserves_exact_issuing_settlement_rejections() {
                             match (decoded.report.command_seq, decoded.report.command.take()) {
                                 (Some(seq), Some(cmd)) => {
                                     decoded.report.command_seq = None;
-                                    vec![(seq, cmd)]
+                                    vec![BatchedCommand::new(seq, cmd)]
                                 }
                                 (None, None) => Vec::new(),
                                 other => panic!("{sid}: unexpected command/seq pair {other:?}"),

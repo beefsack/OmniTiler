@@ -27,7 +27,7 @@ use tiler_core::world_engine::{
     FutureReserveGateFacts, PreflightGateFacts, PreparedCandidate, ReplayResidualToken,
     RetainedResidual, TransitionResult, WakePrecheckCandidate, WorldEngine,
 };
-use tiler_core::world_report::{WorldCommand, WorldReplyV4, WorldReportV4};
+use tiler_core::world_report::{BatchedCommand, WorldReplyV4, WorldReportV4};
 
 /// Scoped checked protocol admission gate over borrowed typed reports and
 /// replies.
@@ -104,7 +104,7 @@ impl<'a> ProtocolAdmissionGate<'a> {
         &self,
         engine: &mut WorldEngine,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
         self.dispatch_with_prepare_and_diagnostics(engine, report, queued, None, prepare)
@@ -120,7 +120,7 @@ impl<'a> ProtocolAdmissionGate<'a> {
         &self,
         engine: &mut WorldEngine,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         diagnostics: Option<&mut dyn DiagnosticSink>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
@@ -198,7 +198,7 @@ impl<'a> ProtocolAdmissionGate<'a> {
 pub fn handle_report_checked_with_diagnostics(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
     diagnostics: Option<&mut dyn DiagnosticSink>,
 ) -> TransitionResult {
     let gate = ProtocolAdmissionGate::new();
@@ -219,7 +219,7 @@ pub fn handle_report_checked_with_diagnostics(
 pub fn handle_report_checked(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> TransitionResult {
     handle_report_checked_with_diagnostics(engine, report, queued, None)
 }
@@ -230,7 +230,7 @@ pub fn handle_report_checked(
 pub fn handle_report_decoded_checked(
     engine: &mut WorldEngine,
     decoded: &DecodedReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> TransitionResult {
     let gate = ProtocolAdmissionGate::with_residual(decoded.residual.as_ref());
     gate.dispatch_with_prepare(engine, &decoded.report, queued, |_| {
@@ -996,9 +996,9 @@ mod tests {
 
         let base_bytes = count_reply_v4(&base_reply()).expect("base reply counts");
 
-        let mut queued: Vec<(u64, WorldCommand)> = (1..=100u64)
+        let mut queued: Vec<BatchedCommand> = (1..=100u64)
             .map(|n| {
-                (
+                BatchedCommand::new(
                     n,
                     WorldCommand::Operation(CoreCommand::ToggleFloat {
                         window: tiler_core::directional::WindowSubject::Window(WindowId(format!(
@@ -1011,7 +1011,7 @@ mod tests {
             })
             .collect();
         for n in 101..=128u64 {
-            queued.push((
+            queued.push(BatchedCommand::new(
                 n,
                 WorldCommand::Operation(CoreCommand::ToggleFloat {
                     window: tiler_core::directional::WindowSubject::CurrentFocus,
@@ -1036,7 +1036,7 @@ mod tests {
             "batch_bound={batch_bound} < exact_section_delta={exact_section_delta}"
         );
 
-        let single_explicit = vec![(
+        let single_explicit = vec![BatchedCommand::new(
             1,
             WorldCommand::Operation(CoreCommand::ToggleFloat {
                 window: tiler_core::directional::WindowSubject::Window(WindowId(
@@ -1045,9 +1045,9 @@ mod tests {
                 float_rect: None,
             }),
         )];
-        let repeated_explicit: Vec<(u64, WorldCommand)> = (1..=100u64)
+        let repeated_explicit: Vec<BatchedCommand> = (1..=100u64)
             .map(|n| {
-                (
+                BatchedCommand::new(
                     n,
                     WorldCommand::Operation(CoreCommand::ToggleFloat {
                         window: tiler_core::directional::WindowSubject::Window(WindowId(
@@ -1065,7 +1065,7 @@ mod tests {
         );
 
         let non_saves = vec![
-            (
+            BatchedCommand::new(
                 1,
                 WorldCommand::Focus {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(
@@ -1073,7 +1073,7 @@ mod tests {
                     )),
                 },
             ),
-            (
+            BatchedCommand::new(
                 2,
                 WorldCommand::Focus {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(
@@ -1088,7 +1088,7 @@ mod tests {
         // and ProtocolAdmissionGate::check_preflight flips Allow -> Refuse at the
         // exact preflight boundary.
         let distinct_two = vec![
-            (
+            BatchedCommand::new(
                 1,
                 WorldCommand::Operation(CoreCommand::ToggleFloat {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(
@@ -1097,7 +1097,7 @@ mod tests {
                     float_rect: None,
                 }),
             ),
-            (
+            BatchedCommand::new(
                 2,
                 WorldCommand::Operation(CoreCommand::ToggleFloat {
                     window: tiler_core::directional::WindowSubject::Window(WindowId(

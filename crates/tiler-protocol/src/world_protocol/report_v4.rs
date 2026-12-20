@@ -8,8 +8,8 @@ use tiler_core::connection::HostCapabilities;
 use tiler_core::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
 use tiler_core::ids::{MAX_CORRELATION_LEN, MAX_GENERATION_LEN};
 use tiler_core::world_report::{
-    AttemptLaneV4, FocusDirectionalSubject, IntentRecord, MAX_INTENT_RECORDS, WorldCommand,
-    WorldReportV4, check_screen_structure,
+    AttemptLaneV4, BatchedCommand, FocusDirectionalSubject, IntentRecord, MAX_INTENT_RECORDS,
+    RendererInput, WorldCommand, WorldReportV4, check_screen_structure,
 };
 
 use super::error::{
@@ -191,6 +191,46 @@ pub(crate) fn decode_implicit_command_v4(
 /// canonical focus.
 pub fn decode_command_value_v4(value: &serde_json::Value) -> Result<WorldCommand> {
     decode_command_v4(value)
+}
+
+/// Decode one broker inline entry: the flat v4 command object with an
+/// optional embedded `"rendererInput"` proof key. Absent proof is proofless;
+/// a present proof must be a valid [`RendererInput`] object (null refuses,
+/// as do malformed or extra-keyed proofs). The proof key never reaches the
+/// closed command decoder: it is validated here and stripped, so every
+/// other key keeps its existing vocabulary. The bare report-lane command
+/// stays closed and never accepts this key.
+pub fn decode_inline_entry_v4(seq: u64, value: &serde_json::Value) -> Result<BatchedCommand> {
+    let map = as_object(value)?;
+    let proof = match map.get("rendererInput") {
+        None => None,
+        Some(proof) => Some(decode_renderer_input(proof)?),
+    };
+    let command = if proof.is_some() {
+        let mut stripped = map.clone();
+        stripped.remove("rendererInput");
+        decode_command_v4(&serde_json::Value::Object(stripped))?
+    } else {
+        decode_command_v4(value)?
+    };
+    Ok(BatchedCommand {
+        seq,
+        command,
+        renderer_input: proof,
+    })
+}
+
+/// Decode the optional proof half of one queued command envelope: the
+/// envelope carries `"rendererInput"` alongside `"command"`, never inside
+/// the command payload. Absent proof is proofless; a present proof must be
+/// a valid [`RendererInput`] object (null refuses).
+pub fn decode_queue_entry_proof_v4(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<RendererInput>> {
+    match value {
+        None => Ok(None),
+        Some(proof) => Ok(Some(decode_renderer_input(proof)?)),
+    }
 }
 
 /// Staged v4 command decode: every v3 direct world-command arm except the

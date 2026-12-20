@@ -17,8 +17,8 @@ use crate::world_commands::SelectionTarget;
 use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_members::MemberState;
 use crate::world_report::{
-    AuthorityScope, CommandDisposition, DetachedDestination, DetachedRef, FrameSetter,
-    HeldNativeRow, HeldScreenRow, HeldWindowRow, NativeObservation, NativeOccupancy,
+    AuthorityScope, BatchedCommand, CommandDisposition, DetachedDestination, DetachedRef,
+    FrameSetter, HeldNativeRow, HeldScreenRow, HeldWindowRow, NativeObservation, NativeOccupancy,
     NativeWorkspaceFact, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, TransferKind,
     ViewAttempt, ViewRef, WindowFact, WorldCommand, WorldReportV4,
 };
@@ -2720,7 +2720,10 @@ fn single_batch_select_round_trip_mints_no_selection_for_the_redundant_return() 
         vec![fact("win-1", "out-a", 0)],
         vec![native_row("out-a", &["n-1", "n-2"], "n-1")],
     );
-    let queued = [(10, select("out-a", "ws-2")), (11, select("out-a", "ws-1"))];
+    let queued = [
+        BatchedCommand::new(10, select("out-a", "ws-2")),
+        BatchedCommand::new(11, select("out-a", "ws-1")),
+    ];
     let (outcome, settlements, scratch) = engine.handle_report_with_scratch(&report, &queued);
     let reply = match outcome {
         WorldOutcome::Accepted(reply) => reply,
@@ -3072,8 +3075,8 @@ fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
     // flight; the second already reads the exact detached home, so it
     // supersedes the only planned flight before publication.
     let queued = [
-        (10, select("out-a", "ws-away")),
-        (11, select("out-a", "ws-home")),
+        BatchedCommand::new(10, select("out-a", "ws-away")),
+        BatchedCommand::new(11, select("out-a", "ws-home")),
     ];
     let (outcome, settlements, scratch) = engine.handle_report_with_scratch(&report, &queued);
     let reply = match outcome {

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tiler_core::boundary::CoreCommand;
 use tiler_core::world_report::{
-    FocusChange, FocusChanges, MAX_NATIVE_PER_OUTPUT, NativeWorkspaceFact, WorldCommand,
-    WorldReportV4, is_intent_save_command_v4,
+    BatchedCommand, FocusChange, FocusChanges, MAX_NATIVE_PER_OUTPUT, NativeWorkspaceFact,
+    WorldCommand, WorldReportV4, is_intent_save_command_v4,
 };
 
 use crate::world_admission_rows::{
@@ -437,11 +437,12 @@ pub fn max_intent_save_bound_v4(report: &WorldReportV4) -> usize {
 }
 
 #[must_use]
-pub fn max_intent_save_batch_bound_v4(queued: &[(u64, WorldCommand)]) -> usize {
+pub fn max_intent_save_batch_bound_v4(queued: &[BatchedCommand]) -> usize {
     use tiler_core::directional::WindowSubject;
     let mut distinct: BTreeSet<&str> = BTreeSet::new();
     let mut implicit: usize = 0;
-    for (_, command) in queued {
+    for entry in queued {
+        let command = &entry.command;
         if !is_intent_save_command_v4(command) {
             continue;
         }

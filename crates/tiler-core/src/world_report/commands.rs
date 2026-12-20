@@ -577,3 +577,46 @@ pub struct BatchDisposition {
     pub seq: u64,
     pub disposition: CommandDisposition,
 }
+
+/// One queued batch entry: sequence, command, and the optional renderer
+/// proof carried with it. `None` proof is the proofless behaviour: the
+/// core batch validator skips proof validation for the entry (the
+/// command still runs) and no proof is ever synthesised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedCommand {
+    pub seq: u64,
+    pub command: WorldCommand,
+    pub renderer_input: Option<crate::world_report::RendererInput>,
+}
+
+impl BatchedCommand {
+    /// Proofless batch entry: the common typed-caller shape.
+    #[must_use]
+    pub fn new(seq: u64, command: WorldCommand) -> Self {
+        Self {
+            seq,
+            command,
+            renderer_input: None,
+        }
+    }
+
+    /// Proof-carrying batch entry.
+    #[must_use]
+    pub fn with_proof(
+        seq: u64,
+        command: WorldCommand,
+        renderer_input: crate::world_report::RendererInput,
+    ) -> Self {
+        Self {
+            seq,
+            command,
+            renderer_input: Some(renderer_input),
+        }
+    }
+}
+
+impl From<(u64, WorldCommand)> for BatchedCommand {
+    fn from((seq, command): (u64, WorldCommand)) -> Self {
+        Self::new(seq, command)
+    }
+}

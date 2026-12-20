@@ -25,7 +25,7 @@ mod report_v4;
 mod validation;
 
 pub use commands::{
-    BatchDisposition, CommandDisposition, CommandRejectKind, CommandResult,
+    BatchDisposition, BatchedCommand, CommandDisposition, CommandRejectKind, CommandResult,
     FocusDirectionalSubject, MAX_BATCH_COMMANDS, OperationEvent, OperationKind, OperationOutcome,
     ReportIncorporation, SendSource, SwitchEvent, SwitchFocus, SwitchOutcome, WorldCommand,
 };

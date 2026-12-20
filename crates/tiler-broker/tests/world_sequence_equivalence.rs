@@ -25,10 +25,10 @@ use tiler_core::geometry::Rect;
 use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
-    ActivationPolicy, CommandDisposition, CommandRejectKind, CommandResult, NativeWorkspaceFact,
-    OutputIdentity, PresentationIngressV4, PresentationRowV4, ReportIncorporation, ScopeAuthority,
-    ScreenReport, StateProperty, VisibilityFact, WORLD_CONTRACT_VERSION, WindowFact, WindowType,
-    WorldCommand, WorldReplyV4, WorldReportV4,
+    ActivationPolicy, BatchedCommand, CommandDisposition, CommandRejectKind, CommandResult,
+    NativeWorkspaceFact, OutputIdentity, PresentationIngressV4, PresentationRowV4,
+    ReportIncorporation, ScopeAuthority, ScreenReport, StateProperty, VisibilityFact,
+    WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use tiler_protocol::world_admission::handle_report_checked;
 
@@ -760,10 +760,10 @@ fn take_to_semantic(v: &serde_json::Value) -> SemanticOutcome {
 
 fn run_typed_combined(cmds: &[WorldCommand]) -> SemanticWorld {
     let (mut engine, generation) = setup_typed_engine();
-    let batch: Vec<(u64, WorldCommand)> = cmds
+    let batch: Vec<BatchedCommand> = cmds
         .iter()
         .enumerate()
-        .map(|(i, c)| ((i as u64) + 1, c.clone()))
+        .map(|(i, c)| BatchedCommand::new((i as u64) + 1, c.clone()))
         .collect();
     let report = typed_report(&generation, 2, "win-a");
     let tr = handle_report_checked(&mut engine, &report, &batch);
@@ -811,7 +811,11 @@ fn run_typed_split(
         assert!(report.state_attempts.is_empty());
         assert_eq!(report.focused_global, "win-a");
 
-        let tr = handle_report_checked(&mut engine, &report, &[((i as u64) + 1, cmd.clone())]);
+        let tr = handle_report_checked(
+            &mut engine,
+            &report,
+            &[BatchedCommand::new((i as u64) + 1, cmd.clone())],
+        );
         assert_eq!(tr.incorporation, ReportIncorporation::Incorporated);
         let reply = match tr.outcome {
             WorldOutcome::Accepted(reply) => reply,

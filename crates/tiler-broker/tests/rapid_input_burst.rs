@@ -8,6 +8,7 @@
 //! subjects and the empty `focus-directional` no-focus keep their meanings.
 
 use tiler_broker::world_service::WorldService;
+use tiler_core::world_report::BatchedCommand;
 
 const SENDER_A: &str = ":1.42";
 const ADAPTER: &str = "kwin-actuator-1";
@@ -938,7 +939,7 @@ fn rapid_input_batch_saves_canonical_bytes_fit_reserve() {
     let blank = encode_reply_v4(&emptied).expect("empty-writes reply encodes");
     let rows_bytes = full.len().saturating_sub(blank.len());
     let queued = vec![
-        (
+        BatchedCommand::new(
             2u64,
             WorldCommand::Operation(CoreCommand::ToggleFloat {
                 window: tiler_core::directional::WindowSubject::Window(
@@ -947,7 +948,7 @@ fn rapid_input_batch_saves_canonical_bytes_fit_reserve() {
                 float_rect: None,
             }),
         ),
-        (
+        BatchedCommand::new(
             3u64,
             WorldCommand::Operation(CoreCommand::ToggleFloat {
                 window: tiler_core::directional::WindowSubject::CurrentFocus,

@@ -17,9 +17,10 @@ use crate::ids::{CorrelationId, OwnerId};
 use crate::intent_data::IntentData;
 use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, CommandResult, IntentDesire, NativeObservation,
-    NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4, PresentationRowV4, SendSource,
-    TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, CommandResult, IntentDesire,
+    NativeObservation, NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4,
+    PresentationRowV4, SendSource, TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
+    WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{command_was_rejected, fact, screen};
@@ -138,7 +139,7 @@ fn issue_for(report: &WorldReportV4) -> EventIssue {
 fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report_v4_batched(report, &issue_for(report), queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -303,7 +304,7 @@ fn rapid_input_implicit_maximize_resolves_from_logical_cursor() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(3, windows(), "win-a"),
-        &[(2, implicit_maximize())],
+        &[BatchedCommand::new(2, implicit_maximize())],
     );
     assert_accepted(&settlements, "implicit maximize at retained focus");
     assert_eq!(settlements.len(), 1, "one queued command settles once");
@@ -341,7 +342,7 @@ fn rapid_input_explicit_maximize_keeps_settled_native_gate() {
     let (_reply, settlements) = run_batched(
         &mut engine,
         &observe(3, windows(), "win-a"),
-        &[(
+        &[BatchedCommand::new(
             2,
             WorldCommand::ToggleMaximize {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
@@ -368,7 +369,7 @@ fn rapid_input_implicit_without_canonical_focus_rejects() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(2, windows(), ""),
-        &[(1, implicit_maximize())],
+        &[BatchedCommand::new(1, implicit_maximize())],
     );
     assert!(
         focus_effects(&reply).is_empty(),
@@ -406,9 +407,9 @@ fn rapid_input_burst_applies_fifo_single_revision() {
         &mut engine,
         &observe(2, windows(), "win-a"),
         &[
-            (1, focus_cmd("win-b")),
-            (2, focus_cmd("win-c")),
-            (3, implicit_maximize()),
+            BatchedCommand::new(1, focus_cmd("win-b")),
+            BatchedCommand::new(2, focus_cmd("win-c")),
+            BatchedCommand::new(3, implicit_maximize()),
         ],
     );
     assert_accepted(&settlements, "burst batch accepts");
@@ -457,7 +458,7 @@ fn rapid_input_batch_focus_supersedes_admission_focus() {
             ],
             "win-a",
         ),
-        &[(1, focus_cmd("win-b"))],
+        &[BatchedCommand::new(1, focus_cmd("win-b"))],
     );
     assert!(reply.focus_request.is_some());
     assert_accepted(&settlements, "batch with newcomer accepts");
@@ -481,7 +482,7 @@ fn rapid_input_mixed_100_action_burst_single_capture() {
     let before = engine
         .handle_report_v4_for_test(&observe(1, windows(), "win-a"))
         .expect("admission observes");
-    let mut queued: Vec<(u64, WorldCommand)> = Vec::new();
+    let mut queued: Vec<BatchedCommand> = Vec::new();
     for n in 1..=90u64 {
         let command = match n % 5 {
             1 => focus_cmd("win-a"),
@@ -495,7 +496,7 @@ fn rapid_input_mixed_100_action_burst_single_capture() {
             }),
             _ => focus_cmd("win-b"),
         };
-        queued.push((n, command));
+        queued.push(BatchedCommand::new(n, command));
     }
     // Tail keeps parity even (maximize off, win-c ends the cycles tiled)
     // and re-establishes plain tiled focus before the move/resize finish.
@@ -513,9 +514,9 @@ fn rapid_input_mixed_100_action_burst_single_capture() {
         (94, "win-a"),
         (95, "win-b"),
     ] {
-        queued.push((n, focus_cmd(window)));
+        queued.push(BatchedCommand::new(n, focus_cmd(window)));
     }
-    queued.push((
+    queued.push(BatchedCommand::new(
         96,
         WorldCommand::MoveDirectional {
             window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
@@ -523,21 +524,24 @@ fn rapid_input_mixed_100_action_burst_single_capture() {
             same_axis: SameAxisMove::GroupWithNeighbor,
         },
     ));
-    queued.push((
+    queued.push(BatchedCommand::new(
         97,
         WorldCommand::Operation(CoreCommand::ToggleFloat {
             window: crate::directional::WindowSubject::Window(WindowId("win-c".to_owned())),
             float_rect: None,
         }),
     ));
-    queued.push((
+    queued.push(BatchedCommand::new(
         98,
         WorldCommand::Focus {
             window: crate::directional::WindowSubject::CurrentFocus,
         },
     ));
-    queued.push((99, focus_cmd("win-b")));
-    queued.push((100, implicit_resize_dir("up", "inwards")));
+    queued.push(BatchedCommand::new(99, focus_cmd("win-b")));
+    queued.push(BatchedCommand::new(
+        100,
+        implicit_resize_dir("up", "inwards"),
+    ));
     let (reply, settlements) = run_batched(&mut engine, &observe(2, windows(), "win-a"), &queued);
     assert_eq!(settlements.len(), 100, "every action settles exactly once");
     for (index, settlement) in settlements.iter().enumerate() {
@@ -579,7 +583,7 @@ fn rapid_input_mixed_burst_preserves_explicit_subjects_and_close() {
             None,
             vec!["win-c"],
         ),
-        &[(1, focus_cmd("win-b"))],
+        &[BatchedCommand::new(1, focus_cmd("win-b"))],
     );
     assert_accepted(&settlements, "burst command with close evidence executes");
     assert_eq!(settlements.len(), 1);
@@ -605,9 +609,9 @@ fn rapid_input_mixed_burst_preserves_explicit_subjects_and_close() {
             "win-a",
         ),
         &[
-            (2, focus_cmd("win-a")),
-            (3, focus_cmd("win-c")),
-            (4, implicit_maximize()),
+            BatchedCommand::new(2, focus_cmd("win-a")),
+            BatchedCommand::new(3, focus_cmd("win-c")),
+            BatchedCommand::new(4, implicit_maximize()),
         ],
     );
     assert!(second.focus_request.is_some());
@@ -643,7 +647,10 @@ fn rapid_input_native_empty_batch_focus_establishes_implicit_subject() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(2, windows(), ""),
-        &[(1, focus_cmd("win-b")), (2, implicit_move_dir("right"))],
+        &[
+            BatchedCommand::new(1, focus_cmd("win-b")),
+            BatchedCommand::new(2, implicit_move_dir("right")),
+        ],
     );
     assert!(reply.focus_request.is_some());
     assert_accepted(&settlements, "batch focus plus implicit move accepts");
@@ -675,7 +682,10 @@ fn rapid_input_operation_focus_prefers_batch_command_over_empty_native() {
     let (_reply, settlements) = run_batched(
         &mut engine,
         &observe(2, windows(), ""),
-        &[(1, focus_cmd("win-b")), (2, implicit_move_dir("right"))],
+        &[
+            BatchedCommand::new(1, focus_cmd("win-b")),
+            BatchedCommand::new(2, implicit_move_dir("right")),
+        ],
     );
     assert_accepted(&settlements, "batch accepts");
     assert_ready_settlement(&settlements[1]);
@@ -705,14 +715,14 @@ fn rapid_input_genuine_focus_loss_clears_implicit_subject() {
     let (_focused, first) = run_batched(
         &mut engine,
         &observe(2, windows(), "win-a"),
-        &[(1, focus_cmd("win-b"))],
+        &[BatchedCommand::new(1, focus_cmd("win-b"))],
     );
     assert_accepted(&first, "focus win-b executes");
     assert_ready_settlement(&first[0]);
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(3, windows(), ""),
-        &[(2, implicit_maximize())],
+        &[BatchedCommand::new(2, implicit_maximize())],
     );
     assert_eq!(settlements.len(), 1, "the command settles once");
     assert!(
@@ -740,14 +750,14 @@ fn rapid_input_empty_focus_directional_stays_no_focus() {
         &mut engine,
         &observe(2, windows(), "win-a"),
         &[
-            (
+            BatchedCommand::new(
                 1,
                 WorldCommand::FocusDirectional {
                     window: crate::world_report::FocusDirectionalSubject::NoFocus,
                     direction: crate::directional::Direction::Right,
                 },
             ),
-            (2, focus_cmd("win-b")),
+            BatchedCommand::new(2, focus_cmd("win-b")),
         ],
     );
     assert!(reply.focus_request.is_some());
@@ -795,15 +805,15 @@ fn rapid_input_batch_refusal_keeps_rollback_and_command_saves() {
         &mut engine,
         &observe(2, windows(), "win-a"),
         &[
-            (
+            BatchedCommand::new(
                 1,
                 WorldCommand::SetSticky {
                     window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
                     value: true,
                 },
             ),
-            (2, focus_cmd("win-zz")),
-            (3, focus_cmd("win-b")),
+            BatchedCommand::new(2, focus_cmd("win-zz")),
+            BatchedCommand::new(3, focus_cmd("win-b")),
         ],
     );
     assert_eq!(settlements.len(), 3);
@@ -842,7 +852,11 @@ fn rapid_input_pre_ready_batch_reparks_then_drains() {
     let mut early = observe(1, windows(), "win-a");
     early.inventory_complete = false;
     let revision_before = engine.state_revision();
-    match engine.handle_report_v4_batched(&early, &issue_for(&early), &[(1, focus_cmd("win-b"))]) {
+    match engine.handle_report_v4_batched(
+        &early,
+        &issue_for(&early),
+        &[BatchedCommand::new(1, focus_cmd("win-b"))],
+    ) {
         (V4RunOutcome::Accepted(reply), settlements) => {
             assert!(!reply.ready, "bootstrap carries no authority");
             assert_eq!(
@@ -864,7 +878,7 @@ fn rapid_input_pre_ready_batch_reparks_then_drains() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(2, windows(), "win-a"),
-        &[(1, focus_cmd("win-b"))],
+        &[BatchedCommand::new(1, focus_cmd("win-b"))],
     );
     assert_accepted(
         &settlements,
@@ -922,7 +936,7 @@ fn rapid_input_host_native_batch_joins_evidence_once() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &host_report(2, windows(), "win-a"),
-        &[(1, focus_cmd("win-b"))],
+        &[BatchedCommand::new(1, focus_cmd("win-b"))],
     );
     assert_accepted(
         &settlements,
@@ -974,8 +988,8 @@ fn rapid_input_two_implicit_focus_directionals_resolve_sequentially() {
         &mut engine,
         &observe(4, windows(), "win-b"),
         &[
-            (2, implicit_focus_dir("right")),
-            (3, implicit_focus_dir("left")),
+            BatchedCommand::new(2, implicit_focus_dir("right")),
+            BatchedCommand::new(3, implicit_focus_dir("left")),
         ],
     );
     assert_eq!(
@@ -1028,8 +1042,8 @@ fn rapid_input_implicit_focus_then_move_uses_post_prior_subject() {
         &mut engine,
         &observe(3, windows(), "win-a"),
         &[
-            (2, implicit_focus_dir("left")),
-            (3, implicit_move_dir("right")),
+            BatchedCommand::new(2, implicit_focus_dir("left")),
+            BatchedCommand::new(3, implicit_move_dir("right")),
         ],
     );
     assert_eq!(settlements.len(), 2, "both commands settle exactly once");
@@ -1069,10 +1083,10 @@ fn rapid_input_alternating_implicit_directional_burst_resolves_sequentially() {
         &caught_settlements,
         "native fact catches up to the pre-batch focus",
     );
-    let mut queued: Vec<(u64, WorldCommand)> = Vec::new();
+    let mut queued: Vec<BatchedCommand> = Vec::new();
     for n in 2..=11u64 {
         let direction = if n % 2 == 0 { "right" } else { "left" };
-        queued.push((n, implicit_focus_dir(direction)));
+        queued.push(BatchedCommand::new(n, implicit_focus_dir(direction)));
     }
     let (reply, settlements) = run_batched(&mut engine, &observe(4, windows(), "win-b"), &queued);
     assert!(reply.focus_request.is_some());
@@ -1177,7 +1191,10 @@ fn rapid_input_implicit_float_intermediate_save_publishes() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-b"),
-        &[(2, implicit_toggle_float()), (3, focus_cmd("win-a"))],
+        &[
+            BatchedCommand::new(2, implicit_toggle_float()),
+            BatchedCommand::new(3, focus_cmd("win-a")),
+        ],
     );
     assert_eq!(settlements.len(), 2, "both commands settle exactly once");
     assert_eq!(settlements[0].seq, 2, "settlements stay FIFO");
@@ -1205,8 +1222,8 @@ fn rapid_input_mixed_implicit_explicit_float_batch_keeps_both_saves() {
         &mut engine,
         &observe(4, windows(), "win-b"),
         &[
-            (2, implicit_toggle_float()),
-            (3, explicit_toggle_float("win-a")),
+            BatchedCommand::new(2, implicit_toggle_float()),
+            BatchedCommand::new(3, explicit_toggle_float("win-a")),
         ],
     );
     assert_eq!(settlements.len(), 2, "both commands settle exactly once");
@@ -1265,9 +1282,9 @@ fn rapid_input_implicit_sticky_batch_keeps_command_and_rollback_saves() {
         &mut engine,
         &observe(2, windows(), "win-a"),
         &[
-            (1, implicit_set_sticky(true)),
-            (2, focus_cmd("win-zz")),
-            (3, focus_cmd("win-b")),
+            BatchedCommand::new(1, implicit_set_sticky(true)),
+            BatchedCommand::new(2, focus_cmd("win-zz")),
+            BatchedCommand::new(3, focus_cmd("win-b")),
         ],
     );
     assert_eq!(settlements.len(), 3);
@@ -1317,7 +1334,7 @@ fn rapid_input_single_implicit_float_batch_publishes_resolved_save() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-b"),
-        &[(2, implicit_toggle_float())],
+        &[BatchedCommand::new(2, implicit_toggle_float())],
     );
     assert_eq!(
         settlements.len(),
@@ -1378,7 +1395,7 @@ fn rapid_input_implicit_fixed_tile_unfloat_records_tile_save() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-a"),
-        &[(2, implicit_toggle_float())],
+        &[BatchedCommand::new(2, implicit_toggle_float())],
     );
     assert_eq!(
         settlements.len(),
@@ -1460,8 +1477,11 @@ fn rapid_input_implicit_send_freezes_pre_observation_retained_home() {
         Some((850, 10)),
         vec!["out-b", "out-a"],
     );
-    let (reply, settlements) =
-        run_batched(&mut engine, &capture, &[(2, implicit_send_numbered_home())]);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &capture,
+        &[BatchedCommand::new(2, implicit_send_numbered_home())],
+    );
     assert_eq!(settlements.len(), 1, "the send settles exactly once");
     assert_ready_settlement(&settlements[0]);
     assert_accepted(&settlements, "implicit send at retained home accepts");
@@ -1510,8 +1530,11 @@ fn rapid_input_implicit_send_later_command_uses_post_prior_home() {
         Some((10, 10)),
         vec!["out-a", "out-b"],
     );
-    let (_focused, first_settlements) =
-        run_batched(&mut engine, &capture, &[(2, focus_cmd("win-b"))]);
+    let (_focused, first_settlements) = run_batched(
+        &mut engine,
+        &capture,
+        &[BatchedCommand::new(2, focus_cmd("win-b"))],
+    );
     assert_accepted(&first_settlements, "setup focus win-b executes");
     assert_eq!(first_settlements.len(), 1);
     assert_ready_settlement(&first_settlements[0]);
@@ -1554,8 +1577,11 @@ fn rapid_input_implicit_send_first_command_uses_post_native_subject() {
         Some((10, 10)),
         vec!["out-a", "out-b"],
     );
-    let (reply, settlements) =
-        run_batched(&mut engine, &capture, &[(2, implicit_send_numbered_home())]);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &capture,
+        &[BatchedCommand::new(2, implicit_send_numbered_home())],
+    );
     assert_eq!(settlements.len(), 1, "the send settles exactly once");
     assert_ready_settlement(&settlements[0]);
     assert_accepted(
@@ -1601,8 +1627,11 @@ fn rapid_input_implicit_send_same_report_rehome_refuses() {
         Some((850, 10)),
         vec!["out-b", "out-a"],
     );
-    let (reply, settlements) =
-        run_batched(&mut engine, &capture, &[(2, implicit_send_numbered_home())]);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &capture,
+        &[BatchedCommand::new(2, implicit_send_numbered_home())],
+    );
     assert_eq!(settlements.len(), 1, "the send settles exactly once");
     assert!(
         matches!(settlements[0].disposition, CommandDisposition::Refused(_)),
@@ -1643,7 +1672,10 @@ fn rapid_input_implicit_send_after_same_focus_batch_command_commits() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &capture,
-        &[(2, focus_cmd("win-b")), (3, implicit_send_numbered_home())],
+        &[
+            BatchedCommand::new(2, focus_cmd("win-b")),
+            BatchedCommand::new(3, implicit_send_numbered_home()),
+        ],
     );
     assert_eq!(settlements.len(), 2, "both commands settle exactly once");
     assert_ready_settlement(&settlements[0]);
@@ -1681,7 +1713,7 @@ fn rapid_input_batched_preflight_sees_effective_queued_and_refuses_before_mutati
 
     struct LocalBatchedPreflightGate {
         refuse_preflight: Cell<bool>,
-        observed_queued: RefCell<Vec<(u64, WorldCommand)>>,
+        observed_queued: RefCell<Vec<BatchedCommand>>,
     }
 
     impl CoreAdmissionGate for LocalBatchedPreflightGate {
@@ -1722,8 +1754,8 @@ fn rapid_input_batched_preflight_sees_effective_queued_and_refuses_before_mutati
         .expect("admission observes");
     let capture = observe(2, windows(), "win-a");
     let queued = vec![
-        (1, explicit_toggle_float("win-a")),
-        (2, explicit_toggle_float("win-b")),
+        BatchedCommand::new(1, explicit_toggle_float("win-a")),
+        BatchedCommand::new(2, explicit_toggle_float("win-b")),
     ];
     let revision_before = eng.state_revision();
     let highwater_before = eng.world.command_highwater;
@@ -1814,7 +1846,7 @@ fn rapid_input_batch_rowcap_leaves_batch_unsettled() {
         );
     }
     assert_eq!(eng.world.intent.intent_desired.len(), MAX_INTENT_DESIRED);
-    let queued = vec![(
+    let queued = vec![BatchedCommand::new(
         1,
         WorldCommand::Operation(CoreCommand::ToggleFloat {
             window: crate::directional::WindowSubject::Window(crate::directional::WindowId(
@@ -1932,7 +1964,7 @@ fn rapid_input_capture_boundary_stale_native_keeps_implicit_subject() {
     let (reversal, reversal_settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-b"),
-        &[(4, implicit_focus_dir("right"))],
+        &[BatchedCommand::new(4, implicit_focus_dir("right"))],
     );
     assert!(reversal.focus_request.is_some());
     assert_eq!(
@@ -1963,7 +1995,10 @@ fn rapid_input_capture_boundary_stale_native_keeps_implicit_subject() {
     let (_stale_reply, stale_settlements) = run_batched(
         &mut engine,
         &observe(5, windows(), "win-b"),
-        &[(5, implicit_resize_press0("left", "outwards"))],
+        &[BatchedCommand::new(
+            5,
+            implicit_resize_press0("left", "outwards"),
+        )],
     );
     assert_eq!(stale_settlements.len(), 1, "stale leg settles exactly once");
     assert_ready_settlement(&stale_settlements[0]);
@@ -1982,7 +2017,7 @@ fn rapid_input_capture_boundary_stale_native_keeps_implicit_subject() {
     let (explicit_reply, explicit_settlements) = run_batched(
         &mut engine,
         &observe(6, windows(), "win-b"),
-        &[(6, focus_cmd("win-a"))],
+        &[BatchedCommand::new(6, focus_cmd("win-a"))],
     );
     assert!(explicit_reply.focus_request.is_some());
     assert_eq!(
@@ -1997,7 +2032,10 @@ fn rapid_input_capture_boundary_stale_native_keeps_implicit_subject() {
     let (_fresh_reply, fresh_settlements) = run_batched(
         &mut engine,
         &observe(7, windows(), "win-a"),
-        &[(7, implicit_resize_press0("left", "outwards"))],
+        &[BatchedCommand::new(
+            7,
+            implicit_resize_press0("left", "outwards"),
+        )],
     );
     assert_eq!(fresh_settlements.len(), 1, "fresh leg settles exactly once");
     assert_ready_settlement(&fresh_settlements[0]);
@@ -2023,7 +2061,7 @@ fn rapid_input_start_floating_unfloat_then_refloat_retains_moved_frame() {
     let (float_reply, float_settlements) = run_batched(
         &mut engine,
         &observe(2, initial(), "win-a"),
-        &[(1, implicit_toggle_float())],
+        &[BatchedCommand::new(1, implicit_toggle_float())],
     );
     assert_accepted(&float_settlements, "initial float accepts");
     let centered_rect = float_reply
@@ -2056,7 +2094,10 @@ fn rapid_input_start_floating_unfloat_then_refloat_retains_moved_frame() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(5, moved_windows(), "win-a"),
-        &[(2, unfloat_with_moved), (3, implicit_toggle_float())],
+        &[
+            BatchedCommand::new(2, unfloat_with_moved),
+            BatchedCommand::new(3, implicit_toggle_float()),
+        ],
     );
     assert_eq!(settlements.len(), 2, "both toggles settle exactly once");
     assert_ready_settlement(&settlements[0]);
@@ -2123,7 +2164,10 @@ fn rapid_input_tiled_float_then_unfloat_ends_tiled() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-b"),
-        &[(2, implicit_toggle_float()), (3, implicit_toggle_float())],
+        &[
+            BatchedCommand::new(2, implicit_toggle_float()),
+            BatchedCommand::new(3, implicit_toggle_float()),
+        ],
     );
     assert_eq!(settlements.len(), 2, "both toggles settle exactly once");
     assert_ready_settlement(&settlements[0]);
@@ -2161,7 +2205,7 @@ fn rapid_input_single_command_float_and_unfloat_batches_unchanged() {
     let (float_reply, float_settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-b"),
-        &[(2, implicit_toggle_float())],
+        &[BatchedCommand::new(2, implicit_toggle_float())],
     );
     assert_accepted(&float_settlements, "single float batch accepts");
     let row_b = float_reply
@@ -2187,7 +2231,7 @@ fn rapid_input_single_command_float_and_unfloat_batches_unchanged() {
     let (unfloat_reply, unfloat_settlements) = run_batched(
         &mut engine,
         &observe(6, moved_windows(), "win-b"),
-        &[(3, implicit_toggle_float())],
+        &[BatchedCommand::new(3, implicit_toggle_float())],
     );
     assert_accepted(&unfloat_settlements, "single unfloat batch accepts");
     let row_b_after = unfloat_reply
@@ -2280,7 +2324,7 @@ fn cut_float_frame_comes_from_resolved_subject_until_its_float_state_changes() {
         let (_, setup) = run_batched(
             &mut engine,
             &observe(2, cut_frame_roster(), "win-b"),
-            &[(1, with_frame(retained))],
+            &[BatchedCommand::new(1, with_frame(retained))],
         );
         assert_accepted(&setup, "initial float");
         let foreground = if fullscreen { "win-b" } else { "win-a" };
@@ -2309,7 +2353,7 @@ fn cut_float_frame_comes_from_resolved_subject_until_its_float_state_changes() {
             .chain(toggles)
             .chain(std::iter::once(implicit_toggle_float()))
             .zip(2..)
-            .map(|(command, seq)| (seq, command))
+            .map(|(command, seq)| BatchedCommand::new(seq, command))
             .collect();
         let (reply, settled) = run_batched(&mut engine, &cut, &batch);
         assert_accepted(&settled, case);
@@ -2346,9 +2390,9 @@ fn cut_tiled_frame_becomes_first_float_geometry_in_place() {
         &mut engine,
         &cut,
         &[
-            (1, implicit_toggle_float()),
-            (2, implicit_toggle_float()),
-            (3, implicit_toggle_float()),
+            BatchedCommand::new(1, implicit_toggle_float()),
+            BatchedCommand::new(2, implicit_toggle_float()),
+            BatchedCommand::new(3, implicit_toggle_float()),
         ],
     );
     assert_accepted(&settled, "float, unfloat, re-float");
@@ -2382,7 +2426,7 @@ fn rectless_refloat_restores_placement_instead_of_new_observed_tile_frame() {
     let (_, floated) = run_batched(
         &mut engine,
         &observe(2, cut_frame_roster(), "win-a"),
-        &[(1, implicit_toggle_float())],
+        &[BatchedCommand::new(1, implicit_toggle_float())],
     );
     assert_accepted(&floated, "first float");
     assert_eq!(floated[0].disposition, expected);
@@ -2391,7 +2435,7 @@ fn rectless_refloat_restores_placement_instead_of_new_observed_tile_frame() {
     let (unfloat_reply, unfloated) = run_batched(
         &mut engine,
         &observe(4, cut_frame_roster(), "win-a"),
-        &[(2, implicit_toggle_float())],
+        &[BatchedCommand::new(2, implicit_toggle_float())],
     );
     assert_accepted(&unfloated, "unfloat");
     let tiled = unfloat_reply
@@ -2407,7 +2451,7 @@ fn rectless_refloat_restores_placement_instead_of_new_observed_tile_frame() {
     let (reply, refloated) = run_batched(
         &mut engine,
         &observe(5, windows, "win-a"),
-        &[(3, implicit_toggle_float())],
+        &[BatchedCommand::new(3, implicit_toggle_float())],
     );
     assert_accepted(&refloated, "re-float after observing the new tile frame");
     assert_eq!(refloated[0].disposition, expected);
@@ -2488,7 +2532,11 @@ fn rapid_input_right_three_times_lands_on_fourth_desktop() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &rapid_host_select_report(2, "n0"),
-        &[(1, relative()), (2, relative()), (3, relative())],
+        &[
+            BatchedCommand::new(1, relative()),
+            BatchedCommand::new(2, relative()),
+            BatchedCommand::new(3, relative()),
+        ],
     );
     assert_eq!(settlements.len(), 3, "every press settles exactly once");
     assert_eq!(
@@ -2563,7 +2611,11 @@ fn rapid_input_numbered_two_three_four_lands_on_fourth_desktop() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &rapid_host_select_report(2, "n0"),
-        &[(1, numbered(2)), (2, numbered(3)), (3, numbered(4))],
+        &[
+            BatchedCommand::new(1, numbered(2)),
+            BatchedCommand::new(2, numbered(3)),
+            BatchedCommand::new(3, numbered(4)),
+        ],
     );
     assert_eq!(settlements.len(), 3, "every press settles exactly once");
     assert_eq!(

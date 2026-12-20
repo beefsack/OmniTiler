@@ -8,7 +8,7 @@ use super::{
 use tiler_core::connection::SettingsDiagnosticKind;
 use tiler_core::directional::{WindowSubject, WorkspaceId};
 use tiler_core::world_engine::WorldOutcome;
-use tiler_core::world_report::{SendSource, TransferKind, WorldReplyV4};
+use tiler_core::world_report::{BatchedCommand, SendSource, TransferKind, WorldReplyV4};
 use tiler_core::world_roster::{
     NativeHome, RosterFeedback, RosterReadback, RosterSlot, RosterStepFeedback, RosterStepStatus,
     SharedRosterPlan,
@@ -891,7 +891,10 @@ fn two_output_selectors_share_one_plan_without_moving_members() {
     let result = engine
         .handle_report_with_gate_and_prepare(
             &reference_capture(2, false),
-            &[(1, select(DP)), (2, select(HDMI))],
+            &[
+                BatchedCommand::new(1, select(DP)),
+                BatchedCommand::new(2, select(HDMI)),
+            ],
             &TestGate,
             |_| Ok::<(), std::convert::Infallible>(()),
         )

@@ -260,7 +260,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=22 entries. |
 | | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
-| | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS declares true; KDE and Windows declare false. |
+| | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS and GNOME (when the top-bar pager is mounted) declare true; KDE and Windows declare false. |
 
 - `maximize` selects native actuation, not command availability: true uses the
   existing native overlay; false permits core-composed maximize through available
@@ -1249,10 +1249,12 @@ that step's ordered proof and requiring the exact planned ID for removal.
   bursts. An outstanding capture or filing acknowledgement still fences the
   next command capture to preserve ordering.
 
-- The queued transport's command envelope remains
-  `{"v":4,"gen":G,"client":C,"clientCmd":"N","command":{...}}`.
-  The subject distinction belongs to the command's `win`, not a second queue
-  envelope field. Existing explicit command bytes remain unchanged.
+- The queued transport's command envelope is
+  `{"v":4,"gen":G,"client":C,"clientCmd":"N","command":{...}}`, with optional
+  `rendererInput` alongside `command` for a [rendered target](#presentation-and-renderer-input).
+  When supplied it must be a `RendererInput` object, not null. Omit it for
+  ordinary commands; existing command bytes remain unchanged. The broker
+  carries the proof with its command and does not synthesise or restamp it.
 - Queueing parks each command in FIFO order and fires the existing wake. For
   KDE shortcut ingress, KWin takes a native cut as it handles the shortcut,
   before filing. Commands may share an unsent cut only with continuous
@@ -1305,9 +1307,13 @@ the outer v4 capture envelope:
 
 - Only the authenticated same-UID owner of the selected compositor name
   can call `DescribeWorld`. The array carries existing [v4 command objects](#worldcommand-payloads),
-  not queue envelopes or producer command counters. Null and non-arrays
-  refuse. Omitting the field or sending `[]` preserves the existing reply
-  shape and encoding; there is no version bump. KWin sends shortcut
+  not queue envelopes or producer command counters. Each entry may add
+  `rendererInput` to that same object; it must be a `RendererInput` object,
+  not null. Omission leaves that entry unproved as before. The broker keeps
+  the proof paired with the command and does not synthesise or restamp it.
+  Null and non-array `inlineCommands` refuse. Omitting the array or sending
+  `[]` preserves the existing reply shape and encoding. There is no version
+  bump. KWin sends shortcut
   segments inline; external senders keep the queue lane. An irrecoverable
   inline cut the broker never admitted drops alone without generation
   reset ([KDE rapid input](../decisions/commands.md#kde-rapid-input)).

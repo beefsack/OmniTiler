@@ -9,9 +9,9 @@ use crate::ids::{CorrelationId, OwnerId};
 use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_report::{
-    BorderHideReasonV4, PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4,
-    RowDiagnosticKind, RowDiagnosticLane, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact,
-    WindowType, WorldReplyV4, WorldReportV4,
+    BatchedCommand, BorderHideReasonV4, PresentationIngressV4, PresentationPagerFrameV4,
+    PresentationRowV4, RowDiagnosticKind, RowDiagnosticLane, ScreenReport, WORLD_CONTRACT_VERSION,
+    WindowFact, WindowType, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, report_full as report_full_v4, screen};
@@ -1912,7 +1912,7 @@ fn edge_output_unrepresentable_underlay_hides_without_blocking_ready_or_neighbor
     let transition = engine
         .handle_report_with_gate_and_prepare(
             &third,
-            &[(1, cmd)],
+            &[BatchedCommand::new(1, cmd)],
             &crate::world_admit_v4::StructuralCoreAdmissionGate,
             |_| Ok::<(), std::convert::Infallible>(()),
         )

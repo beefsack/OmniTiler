@@ -1394,3 +1394,53 @@ fn unit_p_bound_and_projection_error_classification_vs_oversize() {
         .collect();
     assert_eq!(ws_ids3, vec!["ws-1", "ws-2", "ws-3"]);
 }
+
+#[test]
+fn inline_entry_proof_gates_only_its_entry_and_bad_proof_refuses_batch() {
+    let (mut broker, adapter, generation) = bound_test_broker();
+    broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+        .expect("seed capture");
+    assert!(broker.engine.is_ready(), "seed must reach readiness");
+
+    // A future-revision proof refuses only its own inline entry
+    // positionally; the proofless sibling still executes.
+    let env = with_inline_commands(
+        bound_capture_env(adapter, &generation, 2, "[]"),
+        r#"[{"op":"focus","win":"win-b","rendererInput":{"rev":"999999999","target":{"kind":"window","out":"DP-1","ws":"ws-a","win":"win-a"}}},{"op":"focus","win":"win-a"}]"#,
+    );
+    let reply: serde_json::Value =
+        serde_json::from_str(&broker.dispatch_capture(&env).expect("proofed inline capture"))
+            .expect("inline reply JSON");
+    assert_ne!(reply["outcome"], "rejected", "{reply}");
+    let results = reply["inlineResults"]
+        .as_array()
+        .expect("nonempty inline array yields positional results");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["outcome"], "failed");
+    assert_eq!(results[0]["kind"], "stale-render-target");
+    assert_eq!(results[1]["outcome"], "ready");
+
+    // Null and extra-keyed proofs are ingress-shape refusals: the whole
+    // batch refuses in band and no sequence is consumed. The refused
+    // source is not remembered, so the second refusal reuses it.
+    let next_seq = broker.next_command_seq;
+    for bad_proof in [
+        "null",
+        "{\"rev\":\"1\",\"target\":{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"ws-a\"},\"bogus\":1}",
+    ] {
+        let env = with_inline_commands(
+            bound_capture_env(adapter, &generation, 3, "[]"),
+            &format!(
+                "[{{\"op\":\"focus\",\"win\":\"win-a\",\"rendererInput\":{bad_proof}}}]"
+            ),
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&broker.dispatch_capture(&env).expect("in-band refusal"))
+                .expect("refusal JSON");
+        assert_eq!(reply["outcome"], "rejected", "{bad_proof}");
+        assert_eq!(reply["kind"], "snapshot-invalid", "{bad_proof}");
+        assert_eq!(reply["message"], "command-invalid", "{bad_proof}");
+        assert_eq!(broker.next_command_seq, next_seq, "{bad_proof}");
+    }
+}

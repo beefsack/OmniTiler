@@ -29,9 +29,10 @@ use tiler_core::geometry::Rect;
 use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
-    ActivationPolicy, BatchDisposition, CommandDisposition, NativeObservation, NativeOccupancy,
-    NativeWorkspaceFact, OutputIdentity, PresentationIngressV4, PresentationRowV4, ScreenReport,
-    VisibilityFact, WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand, WorldReportV4,
+    ActivationPolicy, BatchDisposition, BatchedCommand, CommandDisposition, NativeObservation,
+    NativeOccupancy, NativeWorkspaceFact, OutputIdentity, PresentationIngressV4, PresentationRowV4,
+    ScreenReport, VisibilityFact, WORLD_CONTRACT_VERSION, WindowFact, WindowType, WorldCommand,
+    WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -594,7 +595,7 @@ fn call_hint(
 fn call_command(
     engine: &mut WorldEngine,
     r: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> (f64, WorldReply, Vec<BatchDisposition>) {
     let before = engine.state_revision();
     let start = Instant::now();

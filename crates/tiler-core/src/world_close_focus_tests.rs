@@ -12,9 +12,10 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_close_focus::PendingFocus;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    AfterShown, AfterShownMember, BatchDisposition, CommandDisposition, FocusFeedback,
-    FocusRequestCause, OneShotEffect, PresentationIngressV4, PresentationRowV4, ScreenReport,
-    VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    AfterShown, AfterShownMember, BatchDisposition, BatchedCommand, CommandDisposition,
+    FocusFeedback, FocusRequestCause, OneShotEffect, PresentationIngressV4, PresentationRowV4,
+    ScreenReport, VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_selection::{FrozenArrivalMember, RetainedSelection};
@@ -1673,10 +1674,11 @@ fn same_report_close_beats_hover_cursor_follows_winner() {
         window: crate::directional::WindowSubject::CurrentFocus,
         float_rect: None,
     });
-    let (reply, settlements) = match engine.handle_report(&follow, &[(5, toggle)]) {
-        (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
-        (other, _) => panic!("expected accepted batch, got {other:?}"),
-    };
+    let (reply, settlements) =
+        match engine.handle_report(&follow, &[BatchedCommand::new(5, toggle)]) {
+            (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
+            (other, _) => panic!("expected accepted batch, got {other:?}"),
+        };
     assert_eq!(settlements.len(), 1);
     assert!(
         !command_was_rejected(&settlements[0].disposition),
@@ -1749,7 +1751,7 @@ fn ineligible_same_domain_sticky_fallback_mints_no_request() {
 fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> (crate::world_report::WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report(report, queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -1866,7 +1868,7 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     let (after_focus, focus_settlements) = run_batched(
         &mut engine,
         &report(6, survivors.clone(), vec![], "win-c", true, None, None),
-        &[(9, implicit_focus_dir("left"))],
+        &[BatchedCommand::new(9, implicit_focus_dir("left"))],
     );
     assert_eq!(focus_settlements.len(), 1);
     assert!(
@@ -1891,7 +1893,7 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     let (after_move, move_settlements) = run_batched(
         &mut moved_engine,
         &report(4, survivors.clone(), vec![], "win-c", true, None, None),
-        &[(9, implicit_move_dir("left"))],
+        &[BatchedCommand::new(9, implicit_move_dir("left"))],
     );
     assert_eq!(move_settlements.len(), 1);
     assert!(

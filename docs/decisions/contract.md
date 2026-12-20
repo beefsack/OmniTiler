@@ -39,7 +39,8 @@
 ### Linux broker inline command batches
 - Decision: [Optional v4 inline batches](../porting/world-contract.md#linux-broker-inline-command-batches) let the trusted actuator send ordered keypresses with one capture and receive positional outcomes in the same reply. Parked FIFO commands run first. A valid pre-ready capture still incorporates bootstrap intent; every inline entry returns `not-run` and is neither executed nor queued. The combined 128-entry limit refuses the whole capture as `queue-full`; invalid inline input refuses in-band and never rotates the generation. Neither refusal drains the FIFO.
 - Why: one round trip for actuator keypresses without sacrificing bootstrap evidence, exposing external requester outcomes, or risking partial batch execution on admission failure.
-- Status: active, User 2026-12-04 (D5.1); host adoption is separate.
+- Renderer proof (User 2026-12-20, #37 option (a)): inline and queued commands may carry their own `rendererInput` so a GNOME pager click reaches the same core target validation as other pagers. No dedicated command or unproved fallback.
+- Status: active, User 2026-12-04 (D5.1); optional per-command renderer proof approved 2026-12-20. Host adoption is separate.
 
 ### Detached fullscreen return
 - Decision: a standalone explicit selection may switch to the exact detached physical surface of a grounded fullscreen lifetime with a retained home on that output. The home stays logical; born fullscreen windows acquire no invented home. A redundant exact selection has no native or focus work. A swap-plan view never gets this override.

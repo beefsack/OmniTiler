@@ -18,12 +18,12 @@ use crate::world_engine::{
 };
 use crate::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, AttemptLaneV4, AuthorityScope, BatchDisposition,
-    CommandDisposition, CommandRejectKind, CommandResult, FocusRequest, FocusRequestCause,
-    HeldAttemptRow, HeldWindowRow, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS,
-    MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, PresentationIngressV4, PresentationRowV4, RowDiagnostic,
-    RowDiagnosticKind, RowDiagnosticLane, ScreenReport, SendSource, WORLD_CONTRACT_VERSION,
-    WarpRequest, WindowFact, WorldCommand, WorldReportV4, validate_after_shown_reason,
-    validate_focus_request_reason,
+    BatchedCommand, CommandDisposition, CommandRejectKind, CommandResult, FocusRequest,
+    FocusRequestCause, HeldAttemptRow, HeldWindowRow, IntentDesire, MAX_FOCUS_DEPARTING,
+    MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, PresentationIngressV4,
+    PresentationRowV4, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScreenReport,
+    SendSource, WORLD_CONTRACT_VERSION, WarpRequest, WindowFact, WorldCommand, WorldReportV4,
+    validate_after_shown_reason, validate_focus_request_reason,
 };
 use crate::world_report_v4_checks::{graded_effective_v4, report_digest_v4};
 use crate::world_run_v4::V4RunOutcome;
@@ -3703,13 +3703,13 @@ fn f4_pre_inspection_not_admitted_distinguishes_preflight_invalid_batch_and_repl
     assert_eq!(engine.world.command_highwater, None);
 
     let queued = [
-        (
+        BatchedCommand::new(
             1,
             WorldCommand::Focus {
                 window: WindowSubject::Window(WindowId("win-b".to_owned())),
             },
         ),
-        (
+        BatchedCommand::new(
             2,
             WorldCommand::ToggleMaximize {
                 window: WindowSubject::CurrentFocus,
@@ -3721,7 +3721,7 @@ fn f4_pre_inspection_not_admitted_distinguishes_preflight_invalid_batch_and_repl
     let mut prepare_calls = 0usize;
     let assert_not_admitted = |engine: &mut WorldEngine,
                                report: &WorldReportV4,
-                               batch: &[(u64, WorldCommand)],
+                               batch: &[BatchedCommand],
                                kind: &'static str,
                                message: &'static str,
                                prepare_calls: &mut usize| {
@@ -3877,13 +3877,13 @@ fn f4_pre_inspection_not_admitted_distinguishes_preflight_invalid_batch_and_repl
     let mut r3 = observe(3, facts_pair(), "win-a");
     r3.request_seq = 4;
     let next_queued = [
-        (
+        BatchedCommand::new(
             3,
             WorldCommand::Focus {
                 window: WindowSubject::Window(WindowId("win-a".to_owned())),
             },
         ),
-        (
+        BatchedCommand::new(
             4,
             WorldCommand::ToggleMaximize {
                 window: WindowSubject::CurrentFocus,

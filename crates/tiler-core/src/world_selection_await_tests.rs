@@ -22,11 +22,11 @@ use crate::session::DomainKey;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    ArrivalBracket, ArrivalLocation, AuthorityScope, FocusFeedback, FrameSetter, HeldScreenRow,
-    HeldWindowRow, LastWritePath, MemberAttempt, OneShotEffect, PresentationRowV4, RowDiagnostic,
-    RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, SwitchFocus, SwitchOutcome, ViewRef,
-    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample, WORLD_CONTRACT_VERSION,
-    WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
+    ArrivalBracket, ArrivalLocation, AuthorityScope, BatchedCommand, FocusFeedback, FrameSetter,
+    HeldScreenRow, HeldWindowRow, LastWritePath, MemberAttempt, OneShotEffect, PresentationRowV4,
+    RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, SwitchFocus,
+    SwitchOutcome, ViewRef, VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
+    WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
 use crate::world_v4_support_tests::{accepted_with_scratch, empty_ingress};
 
@@ -1823,14 +1823,14 @@ fn same_batch_select_then_previous_to_focused_home_leaves_no_stale_focus_request
     staged.focused_global = "w0".to_owned();
     staged.foreground_known = true;
     let queued = [
-        (
+        BatchedCommand::new(
             3,
             WorldCommand::SelectWorkspace {
                 output: OutputId("out-a".to_owned()),
                 workspace: crate::directional::WorkspaceId(away.clone()),
             },
         ),
-        (
+        BatchedCommand::new(
             4,
             WorldCommand::SelectPrevious {
                 output: Some(OutputId("out-a".to_owned())),

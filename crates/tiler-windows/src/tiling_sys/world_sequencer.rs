@@ -75,9 +75,10 @@ use tiler_core::connection::{RawSettingValue, SettingsReply, SettingsStatus};
 use tiler_core::ids::{GenerationId, OwnerId};
 use tiler_core::world_engine::{WorldEngine, WorldOutcome};
 use tiler_core::world_report::{
-    BatchDisposition, CommandDisposition, CommandResult, FocusFeedback, FocusRequest, FrameAttempt,
-    FrameWitness, MemberAttempt, PresentationRowV4, RendererInput, StateAttempt, StateProperty,
-    VisibilityAttempt, WORLD_CONTRACT_VERSION, WorldCommand, WorldReplyV4, WorldReportV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, CommandResult, FocusFeedback,
+    FocusRequest, FrameAttempt, FrameWitness, MemberAttempt, PresentationRowV4, RendererInput,
+    StateAttempt, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WorldCommand,
+    WorldReplyV4, WorldReportV4,
 };
 
 /// One outstanding sequenced report: the exact facts the core incorporation
@@ -96,10 +97,10 @@ struct SequencerFlight {
     /// one for a single command, one per cut entry for a batched cut.
     command_seqs: Vec<u64>,
     /// Queued cut entries beyond the inline command, exactly as
-    /// dispatched (sequence, command pairs in FIFO order). Delivery
+    /// dispatched (batch entries in FIFO order). Delivery
     /// passes them to the checked prepared ingress; the report itself
     /// carries only the inline pair under its proof rules.
-    queued_commands: Vec<(u64, WorldCommand)>,
+    queued_commands: Vec<BatchedCommand>,
     request_id: String,
     delivered_closed: Vec<(String, PendingClosed)>,
     delivered_frames: Vec<FrameAttempt>,
@@ -774,8 +775,13 @@ impl WorldSequencer {
         } else {
             Some(commands.remove(0))
         };
-        let queued_commands: Vec<(u64, WorldCommand)> =
-            command_seqs.iter().skip(1).copied().zip(commands).collect();
+        let queued_commands: Vec<BatchedCommand> = command_seqs
+            .iter()
+            .skip(1)
+            .copied()
+            .zip(commands)
+            .map(|(seq, command)| BatchedCommand::new(seq, command))
+            .collect();
         let captured = capture_world(inputs, observed, retained, areas, foreground_hwnd);
         // Attempts for explicitly closed lifetimes never ride: the core
         // prunes them on the close itself.
@@ -878,8 +884,8 @@ impl WorldSequencer {
             match bound_seq.and_then(|seq| {
                 queued
                     .iter()
-                    .find(|(queued_seq, cmd)| *queued_seq == seq && Self::selects_workspace(cmd))
-                    .map(|(queued_seq, cmd)| (Some(cmd), Some(*queued_seq)))
+                    .find(|entry| entry.seq == seq && Self::selects_workspace(&entry.command))
+                    .map(|entry| (Some(&entry.command), Some(entry.seq)))
             }) {
                 Some((cmd, seq)) => (cmd.cloned(), seq),
                 None => (report.command.clone(), report.command_seq),

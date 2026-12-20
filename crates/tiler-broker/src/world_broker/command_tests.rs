@@ -327,6 +327,7 @@ fn command_consumed_close_reconciles_pinned_settled_assoc_and_reparks_batch() {
             &serde_json::json!({"op":"select-numbered","out":null,"index":1}),
         )
         .expect("valid command"),
+        renderer_input: None,
         suppress_orphan_result: false,
     };
     let mut drained = VecDeque::new();
@@ -990,4 +991,78 @@ fn b6_strict_ingress_rejects_duplicates_and_preserves_precedence() {
     .expect("json");
     assert_eq!(read_rep["outcome"], "presentation");
     assert_eq!(read_rep["rev"], "1");
+}
+
+#[test]
+fn queued_entry_proof_parks_carried_and_stale_proof_refuses_on_drain() {
+    let (mut broker, adapter, generation) = bound_test_broker();
+    broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 1, "[]"))
+        .expect("seed capture");
+    assert!(broker.engine.is_ready(), "seed must reach readiness");
+    let sender = ":1.42";
+    let queue = |broker: &mut WorldBroker, client_cmd: &str, body: &str| {
+        let req = format!(
+            "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"{client_cmd}\",{body}}}"
+        );
+        broker.queue_command(sender, &req)
+    };
+
+    // Malformed sibling proofs and a proof inside the command payload
+    // refuse at park time; nothing parks.
+    for (client_cmd, body) in [
+        (
+            "1",
+            "\"command\":{\"op\":\"focus\",\"win\":\"win-b\"},\"rendererInput\":null",
+        ),
+        (
+            "2",
+            "\"command\":{\"op\":\"focus\",\"win\":\"win-b\"},\"rendererInput\":{\"rev\":\"1\",\"target\":{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"ws-a\"},\"bogus\":1}",
+        ),
+        (
+            "3",
+            "\"command\":{\"op\":\"focus\",\"win\":\"win-b\",\"rendererInput\":{\"rev\":\"1\",\"target\":{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"ws-a\"}}}",
+        ),
+    ] {
+        let refused: serde_json::Value =
+            serde_json::from_str(&queue(&mut broker, client_cmd, body).expect("in-band refusal"))
+                .expect("refusal JSON");
+        assert_eq!(refused["outcome"], "rejected", "bad queued proof refuses: {body}");
+        assert_eq!(refused["kind"], "snapshot-invalid", "{body}");
+        assert_eq!(refused["message"], "command-invalid", "{body}");
+        assert!(broker.pending.is_empty(), "nothing parks: {body}");
+    }
+
+    // A valid-shaped sibling proof parks carried on the queued entry.
+    let parked: serde_json::Value = serde_json::from_str(
+        &queue(
+            &mut broker,
+            "4",
+            "\"command\":{\"op\":\"focus\",\"win\":\"win-b\"},\"rendererInput\":{\"rev\":\"999999999\",\"target\":{\"kind\":\"window\",\"out\":\"DP-1\",\"ws\":\"ws-a\",\"win\":\"win-a\"}}",
+        )
+        .expect("valid queued proof parks"),
+    )
+    .expect("queue reply JSON");
+    assert_eq!(parked["outcome"], "queued");
+    assert_eq!(broker.pending.len(), 1);
+    let proof = broker.pending[0]
+        .renderer_input
+        .clone()
+        .expect("proof carried on queued entry");
+    assert_eq!(proof.rev, 999_999_999);
+
+    // The next capture drains the parked queue; the future-revision proof
+    // refuses in core and the requester take reports exactly that.
+    broker
+        .dispatch_capture(&bound_capture_env(adapter, &generation, 2, "[]"))
+        .expect("drain capture");
+    assert!(broker.pending.is_empty(), "capture drains parked queue");
+    let take_req = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"4\"}}"
+    );
+    let taken: serde_json::Value =
+        serde_json::from_str(&broker.take_result(sender, &take_req).expect("take"))
+            .expect("take JSON");
+    assert_eq!(taken["outcome"], "failed");
+    assert_eq!(taken["kind"], "stale-render-target");
 }

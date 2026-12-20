@@ -116,6 +116,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-19: User decision: amend [GN4](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01) with the required dynamic-roster capability, command refusals and complete-evidence retirement rules.
 - 2026-12-19: User decision: amend [GN5](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) with closed lifecycle arms, same-owner authority fencing, a field-by-field retention inventory and a commandless membership proof before resuming writes.
 - 2026-12-20: User decision: clarify [commit-time owner fencing](decisions/contract.md#fresh-handshake-and-wait-recovery) and [discovery supersession](porting/world-contract.md#gnome-lock-lifecycle), and ratify [narrow licence-text vendoring](decisions/development.md#third-party-notices).
+- 2026-12-20: User decision (#37, option (a)): [optional per-command renderer proof](decisions/contract.md#linux-broker-inline-command-batches) for queued and inline commands enables proved GNOME pager selection.
 
 ## Tentative decisions
 

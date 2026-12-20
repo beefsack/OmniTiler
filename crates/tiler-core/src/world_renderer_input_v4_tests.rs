@@ -20,14 +20,15 @@
 
 use std::collections::BTreeSet;
 
-use crate::directional::{Node, NodeId, OutputId, WindowId, WorkspaceId};
+use crate::directional::{Node, NodeId, OutputId, WindowId, WindowSubject, WorkspaceId};
 use crate::geometry::Rect;
 use crate::session::DomainKey;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, PresentationIngressV4, PresentationRowV4, RenderTarget, RendererInput,
-    ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    BatchedCommand, CommandDisposition, CommandRejectKind, PresentationIngressV4,
+    PresentationRowV4, RenderTarget, RendererInput, ScreenReport, WORLD_CONTRACT_VERSION,
+    WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1135,5 +1136,63 @@ fn generation_reset_leftover_rev_refuses() {
     assert_eq!(
         check(&engine, Some(&ws_input(rev_new, "out-a", &view_a)), rev_new),
         None
+    );
+}
+
+#[test]
+fn queued_batch_proof_gates_only_its_own_entry() {
+    let (mut engine, view_a, _, _, rev_new) = seed_pair("gen-1");
+    assert_eq!(latest_published(&engine), rev_new);
+    let report = report(
+        "gen-1",
+        3,
+        screens_pair(),
+        facts_pair(),
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    let focus_b = || WorldCommand::Focus {
+        window: WindowSubject::Window(WindowId("win-b".to_owned())),
+    };
+    // Entry 1 carries a future-revision proof (stale before any row
+    // check); entry 2 is proofless; entry 3 carries a currently-valid
+    // window proof. Only entry 1 refuses, and the batch continues.
+    let queued = vec![
+        BatchedCommand {
+            seq: 1,
+            command: focus_b(),
+            renderer_input: Some(ws_input(rev_new + 1, "out-a", &view_a)),
+        },
+        BatchedCommand::new(2, focus_b()),
+        BatchedCommand {
+            seq: 3,
+            command: focus_b(),
+            renderer_input: Some(win_input(rev_new, "out-a", &view_a, "win-b")),
+        },
+    ];
+    let (outcome, settlements) = engine.handle_report(&report, &queued);
+    assert!(
+        matches!(outcome, WorldOutcome::Accepted(_)),
+        "batch accepts around the refused entry: {outcome:?}"
+    );
+    assert_eq!(settlements.len(), 3);
+    assert_eq!(settlements[0].seq, 1);
+    assert_eq!(
+        settlements[0].disposition,
+        CommandDisposition::Refused(CommandRejectKind::StaleRenderTarget)
+    );
+    assert_eq!(settlements[1].seq, 2);
+    assert!(
+        matches!(settlements[1].disposition, CommandDisposition::Executed(_)),
+        "proofless entry executes unchanged: {:?}",
+        settlements[1].disposition
+    );
+    assert_eq!(settlements[2].seq, 3);
+    assert!(
+        matches!(settlements[2].disposition, CommandDisposition::Executed(_)),
+        "validly proofed entry executes: {:?}",
+        settlements[2].disposition
     );
 }

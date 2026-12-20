@@ -1,0 +1,270 @@
+{
+  "format": "world-wire-v4-renderer-proof-conformance",
+  "id": "renderer-proof",
+  "about": "Host-neutral broker-lane conformance for the optional per-command rendererInput proof (Decision #37): inline and queued entries each carry a valid publication proof, no proof, or a future-revision proof, with a distinct action per position so exact attribution is observable. Executed by kwin/tests/world-renderer-proof-conformance.test.ts through the shared TS request builders and the genuine Rust broker_world_eval lane. This is broker conformance evidence only, never native behavior evidence. Live references resolve from the latest actually published broker reply before filing, never invented: rev \"publication\" is that reply's presentation revision, and a window target's out/ws are that reply's core-assigned home row for the window. A stale rev is the deliberately unattainable future revision \"999999999\" so the refusal cannot depend on run-incidental counters.",
+  "adapter": "adapter-proof",
+  "client": "proof-client",
+  "handshake": {
+    "req": "hs-proof-1",
+    "identity": {
+      "appId": null,
+      "executable": "/usr/bin/omnitiler-proof",
+      "processId": "pid-proof-1"
+    },
+    "capabilities": {
+      "hostOwned": false,
+      "equalCount": false,
+      "sharedNativeRoster": false,
+      "birthClear": false,
+      "nativeSelectorScope": "per-output",
+      "windowSuppression": false,
+      "maximize": true,
+      "fullscreen": true,
+      "nativeSticky": true,
+      "above": false,
+      "warp": false,
+      "tiledFloatTransfer": false,
+      "unavailableFacts": [],
+      "detachedFullscreenView": false,
+      "nonOverlayPager": false,
+      "nativeDynamicRoster": false
+    }
+  },
+  "settings": {
+    "req": "set-proof-1",
+    "rev": "1",
+    "values": {}
+  },
+  "report": {
+    "screens": [
+      {
+        "out": "out-a",
+        "full": [0, 0, 1920, 1080],
+        "work": [0, 0, 1920, 1040],
+        "complete": true,
+        "scale": 1,
+        "identity": {
+          "manufacturer": null,
+          "model": null,
+          "serial": null,
+          "connector": null
+        }
+      }
+    ],
+    "windows": [
+      {
+        "win": "win-a",
+        "out": "out-a",
+        "rect": [0, 0, 200, 200],
+        "fullscreen": false,
+        "maximized": false,
+        "sticky": false,
+        "minimized": false,
+        "hints": { "minW": null, "minH": null, "maxW": null, "maxH": null },
+        "hostHidden": false,
+        "privileged": false,
+        "managed": true,
+        "acceptsInput": true,
+        "activationInhibited": false,
+        "toolWindow": false,
+        "owned": false,
+        "transient": false,
+        "modal": false,
+        "resizable": true,
+        "above": false,
+        "below": false,
+        "owner": null,
+        "parent": null,
+        "role": null,
+        "appId": null,
+        "executable": null,
+        "processId": "pid-foreign-1",
+        "class": "Synthetic",
+        "title": null,
+        "type": "normal",
+        "activationPolicy": "regular",
+        "layer": 0,
+        "shellSurface": false,
+        "fullscreenOwner": null,
+        "fullscreenExitable": null,
+        "suppressionAvailable": null,
+        "visibility": { "visible": true, "suppressionOwned": null },
+        "detachedSurface": null
+      },
+      {
+        "win": "win-b",
+        "out": "out-a",
+        "rect": [210, 0, 200, 200],
+        "fullscreen": false,
+        "maximized": false,
+        "sticky": false,
+        "minimized": false,
+        "hints": { "minW": null, "minH": null, "maxW": null, "maxH": null },
+        "hostHidden": false,
+        "privileged": false,
+        "managed": true,
+        "acceptsInput": true,
+        "activationInhibited": false,
+        "toolWindow": false,
+        "owned": false,
+        "transient": false,
+        "modal": false,
+        "resizable": true,
+        "above": false,
+        "below": false,
+        "owner": null,
+        "parent": null,
+        "role": null,
+        "appId": null,
+        "executable": null,
+        "processId": "pid-foreign-1",
+        "class": "Synthetic",
+        "title": null,
+        "type": "normal",
+        "activationPolicy": "regular",
+        "layer": 0,
+        "shellSurface": false,
+        "fullscreenOwner": null,
+        "fullscreenExitable": null,
+        "suppressionAvailable": null,
+        "visibility": { "visible": true, "suppressionOwned": null },
+        "detachedSurface": null
+      },
+      {
+        "win": "win-c",
+        "out": "out-a",
+        "rect": [420, 0, 200, 200],
+        "fullscreen": false,
+        "maximized": false,
+        "sticky": false,
+        "minimized": false,
+        "hints": { "minW": null, "minH": null, "maxW": null, "maxH": null },
+        "hostHidden": false,
+        "privileged": false,
+        "managed": true,
+        "acceptsInput": true,
+        "activationInhibited": false,
+        "toolWindow": false,
+        "owned": false,
+        "transient": false,
+        "modal": false,
+        "resizable": true,
+        "above": false,
+        "below": false,
+        "owner": null,
+        "parent": null,
+        "role": null,
+        "appId": null,
+        "executable": null,
+        "processId": "pid-foreign-1",
+        "class": "Synthetic",
+        "title": null,
+        "type": "normal",
+        "activationPolicy": "regular",
+        "layer": 0,
+        "shellSurface": false,
+        "fullscreenOwner": null,
+        "fullscreenExitable": null,
+        "suppressionAvailable": null,
+        "visibility": { "visible": true, "suppressionOwned": null },
+        "detachedSurface": null
+      }
+    ],
+    "closed": [],
+    "native": [],
+    "focused": "win-a",
+    "foregroundKnown": true,
+    "complete": true,
+    "gesture": false,
+    "cursor": null,
+    "pointerActivity": null,
+    "warpSpent": null,
+    "actionForeground": null,
+    "actionCached": null,
+    "actionOutputs": ["out-a"],
+    "presentation": {
+      "foreground": "",
+      "minimized": false,
+      "maximized": false,
+      "fullscreen": false,
+      "hostHidden": false,
+      "hiddenWorkspace": false,
+      "frame": null,
+      "chordHeld": false,
+      "moveWindow": "",
+      "pagerOrder": ["win-a", "win-b", "win-c"],
+      "pagerFrames": [
+        { "win": "win-a", "live": [0, 0, 200, 200] },
+        { "win": "win-b", "live": [210, 0, 200, 200] },
+        { "win": "win-c", "live": [420, 0, 200, 200] }
+      ],
+      "witness": null,
+      "foregroundOut": null
+    },
+    "intentRecords": [],
+    "propertyAttempts": [],
+    "focusFeedback": [],
+    "focusChanges": null,
+    "rendererInput": null,
+    "gestureIngress": null,
+    "nativeGesture": null,
+    "cursorWindow": null,
+    "nativeInvalidWitness": null
+  },
+  "inline": [
+    {
+      "command": { "op": "focus", "win": "win-b" },
+      "proof": {
+        "rev": "publication",
+        "target": { "kind": "window", "win": "win-b" }
+      },
+      "expect": { "outcome": "ready", "result": null }
+    },
+    {
+      "command": { "op": "toggle-maximize", "win": { "currentFocus": true } },
+      "expect": {
+        "outcome": "ready",
+        "result": { "op": "maximize", "win": "win-b", "maximized": true }
+      }
+    },
+    {
+      "command": { "op": "focus", "win": "win-c" },
+      "proof": {
+        "rev": "999999999",
+        "target": { "kind": "window", "win": "win-c" }
+      },
+      "expect": { "outcome": "failed", "kind": "stale-render-target" }
+    }
+  ],
+  "inlineExpect": { "focusTarget": "win-b" },
+  "queued": [
+    {
+      "clientCmd": "1",
+      "command": { "op": "focus", "win": "win-a" },
+      "proof": {
+        "rev": "publication",
+        "target": { "kind": "window", "win": "win-a" }
+      },
+      "expect": { "outcome": "ready", "result": null }
+    },
+    {
+      "clientCmd": "2",
+      "command": { "op": "toggle-maximize", "win": { "currentFocus": true } },
+      "expect": {
+        "outcome": "ready",
+        "result": { "op": "maximize", "win": "win-a", "maximized": true }
+      }
+    },
+    {
+      "clientCmd": "3",
+      "command": { "op": "focus", "win": "win-c" },
+      "proof": {
+        "rev": "999999999",
+        "target": { "kind": "window", "win": "win-c" }
+      },
+      "expect": { "outcome": "failed", "kind": "stale-render-target" }
+    }
+  ],
+  "queuedExpect": { "focusTarget": "win-a" },
+  "chainNote": "Per lane the valid-proof focus runs first and the proofless toggle-maximize(currentFocus) second: its maximize result naming the valid entry's window proves both accepted entries executed in order, and the reply focusRequest (cause explicit-command) names that same window. The stale-proof focus on win-c runs last, so the retained focusRequest target (win-b inline, win-a queued) proves the refused entry performed no write."
+}

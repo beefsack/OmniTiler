@@ -5161,3 +5161,82 @@ fn held_native_and_attempt_replay_residual_and_order_len_cap() {
         other => panic!("expected request-reused on attempt residual diff, got {other:?}"),
     }
 }
+
+#[test]
+fn inline_and_queue_entry_proof_decode() {
+    use tiler_core::directional::{OutputId, WindowId, WorkspaceId};
+    use tiler_core::world_report::{RenderTarget, RendererInput};
+    use tiler_protocol::world_protocol::{
+        decode_command_value_v4, decode_inline_entry_v4, decode_queue_entry_proof_v4,
+    };
+
+    let valid = serde_json::json!({
+        "rev": "7",
+        "target": {"kind": "window", "out": "out-a", "ws": "ws-a", "win": "win-a"}
+    });
+    let proof = RendererInput {
+        rev: 7,
+        target: RenderTarget::Window {
+            out: OutputId("out-a".to_owned()),
+            ws: WorkspaceId("ws-a".to_owned()),
+            win: WindowId("win-a".to_owned()),
+        },
+    };
+    let bare = serde_json::json!({"op": "focus", "win": "win-a"});
+
+    // Absent proof is proofless on both lanes.
+    let entry = decode_inline_entry_v4(3, &bare).expect("proofless inline decodes");
+    assert_eq!(entry.seq, 3);
+    assert_eq!(entry.renderer_input, None);
+    assert_eq!(
+        decode_queue_entry_proof_v4(None).expect("absent queue proof"),
+        None
+    );
+
+    // Embedded inline proof decodes and never reaches the closed command
+    // vocabulary: the command equals the bare decode.
+    let mut with_proof = bare.clone();
+    with_proof["rendererInput"] = valid.clone();
+    let entry = decode_inline_entry_v4(4, &with_proof).expect("proofed inline decodes");
+    assert_eq!(entry.renderer_input, Some(proof.clone()));
+    assert_eq!(
+        entry.command,
+        decode_command_value_v4(&bare).expect("bare command decodes")
+    );
+    assert_eq!(
+        decode_queue_entry_proof_v4(Some(&valid)).expect("queue proof decodes"),
+        Some(proof)
+    );
+
+    // The bare lane stays closed: the same embedded-key object refuses.
+    assert!(decode_command_value_v4(&with_proof).is_err());
+
+    // Null and malformed proofs refuse whole on both lanes.
+    let extra_key = serde_json::json!({
+        "rev": "7",
+        "target": {"kind": "workspace", "out": "out-a", "ws": "ws-a"},
+        "bogus": 1
+    });
+    for bad in [
+        serde_json::Value::Null,
+        extra_key.clone(),
+        serde_json::json!({"rev": 7, "target": {"kind": "workspace", "out": "out-a", "ws": "ws-a"}}),
+        serde_json::json!({"rev": "7"}),
+    ] {
+        let mut object = bare.clone();
+        object["rendererInput"] = bad.clone();
+        assert!(
+            decode_inline_entry_v4(5, &object).is_err(),
+            "inline proof refuses: {bad}"
+        );
+        assert!(
+            decode_queue_entry_proof_v4(Some(&bad)).is_err(),
+            "queue proof refuses: {bad}"
+        );
+    }
+
+    // A valid proof does not widen the closed command vocabulary.
+    let mut unknown_key = with_proof;
+    unknown_key["bogus"] = serde_json::json!(1);
+    assert!(decode_inline_entry_v4(6, &unknown_key).is_err());
+}

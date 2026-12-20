@@ -44,6 +44,26 @@ export type WorldCommand =
     | { op: "send-directional"; win: string | { currentFocus: true }; direction: string; follow: boolean }
     | { op: "migrate-directional"; direction: string };
 
+// Additive v4 broker command proof: an optional `rendererInput` lane
+// beside `command` on the queue envelope, or trailing on one flat
+// inline command entry. Omission is the pre-proof behavior; a present
+// proof is exact (`rev` plus `target` only, no null) with opaque ids.
+export type WorldRendererInputTarget =
+    | { kind: "workspace"; out: string; ws: string }
+    | { kind: "window"; out: string; ws: string; win: string }
+    | { kind: "group"; out: string; ws: string; group: string };
+
+export interface WorldRendererInput {
+    rev: string;
+    target: WorldRendererInputTarget;
+}
+
+// One flat inline command entry: the plain v4 command object, or the
+// same object with a trailing `rendererInput` proof.
+export type WorldInlineCommandEntry =
+    | WorldCommand
+    | (WorldCommand & { rendererInput: WorldRendererInput });
+
 export type WorldAuthorityScope =
     | { kind: "output"; out: string }
     | { kind: "workspace"; out: string; ws: string };

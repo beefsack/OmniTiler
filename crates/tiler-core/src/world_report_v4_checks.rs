@@ -12,15 +12,15 @@ use crate::bounds::{is_opaque_id, valid_carried_point, valid_carried_rect};
 use crate::connection::FactName;
 use crate::geometry::Rect;
 use crate::world_report::{
-    ArrivalLocation, AttemptLaneV4, AuthorityScope, HeldAttemptRow, MAX_ARRIVAL_BRACKETS_TOTAL,
-    MAX_BATCH_COMMANDS, MAX_IDENTITY_TEXT_BYTES, MAX_INTENT_RECORDS, MAX_METADATA_TEXT_BYTES,
-    MAX_NATIVE_OCCUPANTS_PER_DESKTOP, MAX_NATIVE_PER_OUTPUT, MAX_PRESENTATION_ORDER,
-    MAX_WORLD_CLOSED, MAX_WORLD_CREATION_ATTEMPTS, MAX_WORLD_FACTS, MAX_WORLD_FOCUS_FEEDBACK,
-    MAX_WORLD_FRAMES, MAX_WORLD_MEMBER_ATTEMPTS, MAX_WORLD_NATIVE, MAX_WORLD_PROPERTY_ATTEMPTS,
-    MAX_WORLD_SCREENS, MAX_WORLD_STATE_ATTEMPTS, MAX_WORLD_VIEW_ATTEMPTS,
-    MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget, RowDiagnosticKind,
-    StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef,
-    WorldCommand, WorldReportV4, check_screen_structure, check_window_structure,
+    ArrivalLocation, AttemptLaneV4, AuthorityScope, BatchedCommand, HeldAttemptRow,
+    MAX_ARRIVAL_BRACKETS_TOTAL, MAX_BATCH_COMMANDS, MAX_IDENTITY_TEXT_BYTES, MAX_INTENT_RECORDS,
+    MAX_METADATA_TEXT_BYTES, MAX_NATIVE_OCCUPANTS_PER_DESKTOP, MAX_NATIVE_PER_OUTPUT,
+    MAX_PRESENTATION_ORDER, MAX_WORLD_CLOSED, MAX_WORLD_CREATION_ATTEMPTS, MAX_WORLD_FACTS,
+    MAX_WORLD_FOCUS_FEEDBACK, MAX_WORLD_FRAMES, MAX_WORLD_MEMBER_ATTEMPTS, MAX_WORLD_NATIVE,
+    MAX_WORLD_PROPERTY_ATTEMPTS, MAX_WORLD_SCREENS, MAX_WORLD_STATE_ATTEMPTS,
+    MAX_WORLD_VIEW_ATTEMPTS, MAX_WORLD_VISIBILITY_ATTEMPTS, PresentationRowV4, RenderTarget,
+    RowDiagnosticKind, StateProperty, VisibilityAttempt, WORLD_CONTRACT_VERSION, WindowFact,
+    WorkspaceRef, WorldCommand, WorldReportV4, check_screen_structure, check_window_structure,
     conflicting_window, gradable_screen, gradable_window, graded_held_row, graded_held_window_row,
     hidden_window_id_violation, valid_command,
 };
@@ -49,21 +49,21 @@ pub fn valid_command_v4(command: &WorldCommand) -> bool {
 pub fn validate_batch_v4_reason(
     inline_seq: Option<u64>,
     has_inline: bool,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> Option<&'static str> {
     let total = usize::from(has_inline).saturating_add(queued.len());
     if total > MAX_BATCH_COMMANDS {
         return Some("section-over-cap");
     }
     let mut prev_seq = inline_seq;
-    for (seq, command) in queued {
-        if !valid_command_v4(command) {
+    for entry in queued {
+        if !valid_command_v4(&entry.command) {
             return Some("command-invalid");
         }
-        if prev_seq.is_some_and(|prev| *seq <= prev) {
+        if prev_seq.is_some_and(|prev| entry.seq <= prev) {
             return Some("command-order-invalid");
         }
-        prev_seq = Some(*seq);
+        prev_seq = Some(entry.seq);
     }
     None
 }

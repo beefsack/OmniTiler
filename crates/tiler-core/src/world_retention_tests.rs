@@ -10,9 +10,9 @@ use crate::connection::{
 use crate::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, FrameSetter, HeldWindowRow, NativeObservation,
-    NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, StateAttempt, StateProperty,
-    TilingMode, TransferKind, WindowFact, WorldCommand, WorldReportV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, FrameSetter, HeldWindowRow,
+    NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, StateAttempt,
+    StateProperty, TilingMode, TransferKind, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_retention::{ResumeGrant, ResumeRequest, RetentionPhase, SuspendRequest};
 use crate::world_v4_support_tests::{
@@ -302,7 +302,7 @@ fn retention_stable_pass_pristine_empty_and_gates() {
     // stays open.
     let (outcome, dispositions) = engine.handle_report(
         &proof,
-        &[(
+        &[BatchedCommand::new(
             7,
             WorldCommand::Focus {
                 window: WindowSubject::Window(WindowId("win-a".to_owned())),

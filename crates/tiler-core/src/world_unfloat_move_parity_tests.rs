@@ -11,8 +11,8 @@ use crate::directional::{Direction, SameAxisMove, WindowId, WindowSubject};
 use crate::intent_data::{IntentData, encode_intent_data};
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, IntentRecord, WindowFact, WorldCommand, WorldReplyV4,
-    WorldReportV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, IntentRecord, WindowFact, WorldCommand,
+    WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{desire, fact, outcome_str, report_full, screen};
@@ -63,7 +63,7 @@ fn report(
 fn accepted(
     engine: &mut WorldEngine,
     rep: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report(rep, queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -171,7 +171,7 @@ fn unfloat_then_move_same_batch_matches_split_geometry() {
     let (combined_reply, combined_settlements) = accepted(
         &mut combined_engine,
         &report(2, pair(false), Some(11), Some(toggle()), Some(true)),
-        &[(12, move_a(Direction::Left))],
+        &[BatchedCommand::new(12, move_a(Direction::Left))],
     );
     assert!(
         matches!(

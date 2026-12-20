@@ -11,12 +11,16 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
     buildCaptureEnvelope,
+    buildQueueRequest,
+    encodeInlineCommands,
     isCoreWorldReply,
     isWorldPresentationReply,
     parseDiscoveryReply,
     parseWorldReply,
 } from "../../ts/world-client/src/index";
-import type { WorldInlineResult, WorldReply } from "../../ts/world-client/src/index";
+import type {
+    WorldCommand, WorldInlineCommandEntry, WorldInlineResult, WorldRendererInput, WorldReply,
+} from "../../ts/world-client/src/index";
 
 // Honest v4 disabled presentation (mirrors the strict core presentation
 // shape): hidden border/underlay, empty pager, canonical revision.
@@ -240,5 +244,168 @@ describe("world inline command codec", () => {
             null,
             "the presentation projection never carries inlineResults",
         );
+    });
+
+    it("encodes each rendererInput target arm canonically and refuses malformed proofs fail-closed", () => {
+        const encodeProofOnEntry = (proof: unknown): string | null =>
+            encodeInlineCommands([{ op: "focus", win: "win-1", rendererInput: proof } as unknown as WorldInlineCommandEntry]);
+        const valid: Array<[unknown, string]> = [
+            [
+                { rev: "7", target: { kind: "workspace", out: "out-1", ws: "ws-1" } },
+                '{"rev":"7","target":{"kind":"workspace","out":"out-1","ws":"ws-1"}}',
+            ],
+            [
+                { rev: "0", target: { kind: "window", out: "out-1", ws: "ws-1", win: "win-1" } },
+                '{"rev":"0","target":{"kind":"window","out":"out-1","ws":"ws-1","win":"win-1"}}',
+            ],
+            [
+                { rev: "18446744073709551615", target: { kind: "group", out: "out-1", ws: "ws-1", group: "grp-1" } },
+                '{"rev":"18446744073709551615","target":{"kind":"group","out":"out-1","ws":"ws-1","group":"grp-1"}}',
+            ],
+            // Input key order never leaks: the canonical arm is rebuilt.
+            [
+                { target: { ws: "ws-1", win: "win-1", kind: "window", out: "out-1" }, rev: "7" },
+                '{"rev":"7","target":{"kind":"window","out":"out-1","ws":"ws-1","win":"win-1"}}',
+            ],
+        ];
+        for (const [proof, expected] of valid) {
+            assert.equal(
+                encodeProofOnEntry(proof),
+                `[{"op":"focus","win":"win-1","rendererInput":${expected}}]`,
+            );
+        }
+        const maxId = "g".repeat(128);
+        assert.equal(
+            encodeProofOnEntry({ rev: "1", target: { kind: "group", out: "o", ws: "w", group: maxId } }),
+            `[{"op":"focus","win":"win-1","rendererInput":{"rev":"1","target":{"kind":"group","out":"o","ws":"w","group":"${maxId}"}}}]`,
+            "a 128-char opaque id is still in bounds",
+        );
+
+        const workspace = { kind: "workspace", out: "out-1", ws: "ws-1" };
+        const invalid: unknown[] = [
+            null,
+            undefined,
+            [],
+            "7",
+            7,
+            { rev: "7" },
+            { target: workspace },
+            { rev: "7", target: workspace, extra: true },
+            { rev: 7, target: workspace },
+            { rev: "", target: workspace },
+            { rev: "00", target: workspace },
+            { rev: "01", target: workspace },
+            { rev: "-1", target: workspace },
+            { rev: " 7", target: workspace },
+            { rev: "18446744073709551616", target: workspace },
+            { rev: "7", target: null },
+            { rev: "7", target: [] },
+            { rev: "7", target: { kind: "output", out: "out-1" } },
+            { rev: "7", target: { kind: "workspace", out: "out-1" } },
+            { rev: "7", target: { ...workspace, win: "win-1" } },
+            { rev: "7", target: { kind: "window", out: "out-1", ws: "ws-1" } },
+            { rev: "7", target: { kind: "window", out: "out-1", ws: "ws-1", group: "grp-1" } },
+            { rev: "7", target: { kind: "group", out: "out-1", ws: "ws-1", win: "win-1" } },
+            { rev: "7", target: { kind: "workspace", out: "", ws: "ws-1" } },
+            { rev: "7", target: { kind: "workspace", out: "has space", ws: "ws-1" } },
+            { rev: "7", target: { kind: "workspace", out: "out/1", ws: "ws-1" } },
+            { rev: "7", target: { kind: "workspace", out: 7, ws: "ws-1" } },
+            { rev: "7", target: { kind: "workspace", out: "out-1", ws: null } },
+            { rev: "7", target: { kind: "window", out: "out-1", ws: "ws-1", win: "w".repeat(129) } },
+        ];
+        for (const proof of invalid) {
+            assert.equal(encodeProofOnEntry(proof), null, `malformed proof must refuse the entry: ${JSON.stringify(proof)}`);
+        }
+    });
+
+    it("keeps proofless inline encoding byte-identical and trails a valid proof on its entry", () => {
+        const proofless: WorldInlineCommandEntry[] = [
+            { op: "focus", win: "win-b" },
+            { op: "toggle-maximize", win: { currentFocus: true } },
+        ];
+        assert.equal(
+            encodeInlineCommands(proofless),
+            '[{"op":"focus","win":"win-b"},{"op":"toggle-maximize","win":{"currentFocus":true}}]',
+            "proofless entries keep the caller-serialized bytes exactly",
+        );
+        assert.equal(encodeInlineCommands([]), "[]");
+
+        const proven: WorldInlineCommandEntry[] = [
+            {
+                op: "focus",
+                win: "win-b",
+                rendererInput: { rev: "7", target: { kind: "window", out: "out-1", ws: "ws-1", win: "win-b" } },
+            },
+            { op: "toggle-maximize", win: { currentFocus: true } },
+        ];
+        const provenJson =
+            '[{"op":"focus","win":"win-b","rendererInput":{"rev":"7","target":{"kind":"window","out":"out-1","ws":"ws-1","win":"win-b"}}},' +
+            '{"op":"toggle-maximize","win":{"currentFocus":true}}]';
+        assert.equal(encodeInlineCommands(proven), provenJson, "the proof trails its flat command object; siblings stay proofless");
+
+        const inner = '{"screens":[]}';
+        const prooflessInline = encodeInlineCommands(proofless);
+        assert.ok(prooflessInline !== null, "a proofless batch always encodes");
+        assert.equal(
+            buildCaptureEnvelope("a-1", "gen-1", "src-1", "1", "4", inner, prooflessInline),
+            buildCaptureEnvelope("a-1", "gen-1", "src-1", "1", "4", inner, JSON.stringify(proofless)),
+            "the checked encoder output retains the proofless capture bytes",
+        );
+        const provenInline = encodeInlineCommands(proven);
+        assert.ok(provenInline !== null, "a valid proven batch encodes");
+        assert.equal(
+            buildCaptureEnvelope("a-1", "gen-1", "src-1", "1", "4", inner, provenInline),
+            '{"v":4,"adapter":"a-1","gen":"gen-1","source":"src-1","sourceSeq":"1","nativeInvalid":"4",' +
+                `"report":${inner},"inlineCommands":${provenJson}}`,
+            "the checked encoder output rides the raw inline lane unchanged",
+        );
+    });
+
+    it("refuses any present-but-invalid inline proof instead of encoding or omitting it", () => {
+        const target = { kind: "workspace", out: "out-1", ws: "ws-1" } as const;
+        const badBatches: unknown[] = [
+            [{ op: "focus", win: "win-b", rendererInput: null }],
+            [{ op: "focus", win: "win-b", rendererInput: undefined }],
+            [{ op: "focus", win: "win-b", rendererInput: { rev: "07", target } }],
+            [{ op: "focus", win: "win-b", rendererInput: { rev: "7", target: { ...target, win: "win-b" } } }],
+            [{ op: "focus", win: "win-b", rendererInput: { rev: "7", target } }, { op: "focus", win: "win-b", rendererInput: null }],
+            [null],
+            [[]],
+            "not-an-array",
+        ];
+        for (const batch of badBatches) {
+            const entries = batch as WorldInlineCommandEntry[];
+            assert.equal(encodeInlineCommands(entries), null, `invalid batch must refuse: ${JSON.stringify(batch)}`);
+        }
+    });
+
+    it("keeps proofless queue requests byte-identical and trails a valid proof after command", () => {
+        const command: WorldCommand = { op: "focus", win: "win-b" };
+        const expected =
+            '{"v":4,"gen":"gen-1","client":"cli-1","clientCmd":"cmd-1","command":{"op":"focus","win":"win-b"}}';
+        const prooflessQueue: string = buildQueueRequest("cli-1", "gen-1", "cmd-1", command);
+        assert.equal(prooflessQueue, expected, "the four-argument form retains the pre-proof bytes exactly");
+
+        const proof: WorldRendererInput = { rev: "7", target: { kind: "group", out: "out-1", ws: "ws-1", group: "grp-1" } };
+        assert.equal(
+            buildQueueRequest("cli-1", "gen-1", "cmd-1", command, proof),
+            '{"v":4,"gen":"gen-1","client":"cli-1","clientCmd":"cmd-1","command":{"op":"focus","win":"win-b"},' +
+                '"rendererInput":{"rev":"7","target":{"kind":"group","out":"out-1","ws":"ws-1","group":"grp-1"}}}',
+            "the proof rides alongside command as the trailing field",
+        );
+
+        const badProofs: unknown[] = [
+            null,
+            { rev: "7" },
+            { rev: "7", target: { kind: "workspace", out: "out-1", ws: "ws-1" }, extra: true },
+            { rev: "7", target: { kind: "window", out: "out-1", ws: "ws-1" } },
+        ];
+        for (const bad of badProofs) {
+            assert.equal(
+                buildQueueRequest("cli-1", "gen-1", "cmd-1", command, bad as WorldRendererInput),
+                null,
+                `a present-but-invalid proof must refuse, never downgrade: ${JSON.stringify(bad)}`,
+            );
+        }
     });
 });

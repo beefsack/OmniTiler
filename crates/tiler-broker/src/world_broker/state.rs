@@ -68,6 +68,9 @@ pub(super) struct QueuedCommand {
     pub(super) client_cmd: String,
     pub(super) global_seq: u64,
     pub(super) command: tiler_core::world_report::WorldCommand,
+    /// Optional renderer proof carried alongside the command on the
+    /// queue envelope; `None` is proofless, never synthesised.
+    pub(super) renderer_input: Option<tiler_core::world_report::RendererInput>,
     pub(super) suppress_orphan_result: bool,
 }
 
@@ -271,6 +274,7 @@ impl WorldBroker {
             client_cmd: client_cmd.to_owned(),
             global_seq,
             command,
+            renderer_input: None,
             suppress_orphan_result: false,
         });
     }
@@ -291,6 +295,7 @@ impl WorldBroker {
             client_cmd: client_cmd.to_owned(),
             global_seq,
             command,
+            renderer_input: None,
             suppress_orphan_result: false,
         });
     }

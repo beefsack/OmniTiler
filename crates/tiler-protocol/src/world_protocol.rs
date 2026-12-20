@@ -100,8 +100,8 @@ pub use presentation::{
 };
 pub use reply_v4::{DecodedReplyV4, decode_reply_v4, decode_reply_v4_for_host};
 pub use report_v4::{
-    decode_command_value_v4, decode_report_v4, decode_report_v4_for_host, decode_report_v4_map,
-    decode_report_v4_map_with_context,
+    decode_command_value_v4, decode_inline_entry_v4, decode_queue_entry_proof_v4, decode_report_v4,
+    decode_report_v4_for_host, decode_report_v4_map, decode_report_v4_map_with_context,
 };
 pub use request::{
     CreationReceiptWire, CursorHitWire, DecodedReportV4, GestureIngressWire, ReportWireOptionals,

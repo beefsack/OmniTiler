@@ -12307,6 +12307,27 @@
         }
       ],
       "open": []
+    },
+    {
+      "id": "renderer-proof",
+      "file": "scenarios/renderer-proof.json",
+      "steps": 7,
+      "rules": [
+        {
+          "contract": "../../../docs/porting/world-contract.md#presentation-and-renderer-input",
+          "steps": [
+            "inline",
+            "queue"
+          ]
+        },
+        {
+          "contract": "../../../docs/porting/world-contract.md#linux-broker-inline-command-batches",
+          "steps": [
+            "inline"
+          ]
+        }
+      ],
+      "open": []
     }
   ],
   "frozenSource": "../v4 (read-only history; unchanged vectors referenced by relative path)",

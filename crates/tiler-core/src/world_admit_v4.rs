@@ -42,9 +42,9 @@ use crate::world_engine::{
 use crate::world_presentation::{GroupHideReason, PresentationUnderlay};
 use crate::world_reply_validation::validate_reply_v4;
 use crate::world_report::{
-    AttemptLaneV4, BatchDisposition, BorderPresentationV4, CommandDisposition, ReportIncorporation,
-    WORLD_CONTRACT_VERSION, WorldCommand, WorldPresentationV4, WorldReplyV4, WorldReportV4,
-    validate_focus_request_reason, validate_intent_desired_reason,
+    AttemptLaneV4, BatchDisposition, BatchedCommand, BorderPresentationV4, CommandDisposition,
+    ReportIncorporation, WORLD_CONTRACT_VERSION, WorldCommand, WorldPresentationV4, WorldReplyV4,
+    WorldReportV4, validate_focus_request_reason, validate_intent_desired_reason,
 };
 use crate::world_report_v4_checks::{
     graded_effective_v4_for_connection, report_digest_v4, validate_batch_v4_reason,
@@ -102,7 +102,7 @@ pub enum ExactInnerDecision {
 #[derive(Debug, Clone, Copy)]
 pub struct PreflightGateFacts<'a> {
     pub effective_command: Option<&'a WorldCommand>,
-    pub effective_queued: &'a [(u64, WorldCommand)],
+    pub effective_queued: &'a [BatchedCommand],
     pub retained_settlement_count: usize,
     pub domain_count: usize,
     pub screen_count: usize,
@@ -277,7 +277,7 @@ fn usable_initial_observation_v4(report: &WorldReportV4) -> bool {
 
 pub(crate) fn not_run_dispositions(
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> Vec<BatchDisposition> {
     let mut out = Vec::with_capacity(usize::from(report.command.is_some()) + queued.len());
     if report.command.is_some()
@@ -288,9 +288,9 @@ pub(crate) fn not_run_dispositions(
             disposition: CommandDisposition::NotRun,
         });
     }
-    for (seq, _) in queued {
+    for entry in queued {
         out.push(BatchDisposition {
-            seq: *seq,
+            seq: entry.seq,
             disposition: CommandDisposition::NotRun,
         });
     }
@@ -333,7 +333,7 @@ impl WorldEngine {
         &mut self,
         report: &WorldReportV4,
         issue: &EventIssue,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
     ) -> (V4RunOutcome, Vec<BatchDisposition>) {
         let result = self
             .handle_report_v4_batched_with_gate_and_prepare(
@@ -353,7 +353,7 @@ impl WorldEngine {
         &mut self,
         report: &WorldReportV4,
         issue: &EventIssue,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         diagnostics: &mut dyn DiagnosticSink,
     ) -> (V4RunOutcome, Vec<BatchDisposition>) {
         let mut scratch = TransactionScratch::default();
@@ -380,7 +380,7 @@ impl WorldEngine {
         &mut self,
         report: &WorldReportV4,
         issue: &EventIssue,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
@@ -402,7 +402,7 @@ impl WorldEngine {
         &mut self,
         report: &WorldReportV4,
         issue: &EventIssue,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         feedback: Option<&RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
@@ -621,17 +621,17 @@ impl WorldEngine {
         } else {
             report.command.as_ref()
         };
-        let fresh_queued: Vec<(u64, WorldCommand)> = queued
+        let fresh_queued: Vec<BatchedCommand> = queued
             .iter()
-            .filter(|(seq, _)| {
+            .filter(|entry| {
                 !self
                     .world
                     .command_highwater
-                    .is_some_and(|mark| *seq <= mark)
+                    .is_some_and(|mark| entry.seq <= mark)
             })
             .cloned()
             .collect();
-        let effective_queued: &[(u64, WorldCommand)] = &fresh_queued;
+        let effective_queued: &[BatchedCommand] = &fresh_queued;
         // Conservative pre-mutation reply bound: no observation convergence,
         // slot cleanup, or command mutation runs when the worst-case reply
         // cannot fit. All v4 bounds ride here, including the retained

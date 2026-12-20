@@ -40,8 +40,8 @@ use crate::world_engine::{
 use crate::world_gesture::GestureOutcome;
 use crate::world_publish_v4::PublishEnvelopeV4;
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, CommandRejectKind, CommandResult, EffectKind, HoldReason,
-    TilingMode, TransferKind, WorldCommand, WorldReplyV4, WorldReportV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, CommandRejectKind, CommandResult,
+    EffectKind, HoldReason, TilingMode, TransferKind, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 #[cfg(test)]
 use crate::world_report_v4_checks::graded_effective_v4_for_connection;
@@ -131,7 +131,7 @@ impl WorldTransaction<'_> {
         consumed: bool,
         issuing_revision: u64,
         predecessor: Option<u64>,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         roster_feedback: Option<&crate::world_roster::RosterFeedback>,
     ) -> (V4RunOutcome, Vec<BatchDisposition>, TransactionScratch) {
         let graded = graded_effective_v4_for_connection(self.connection, report);
@@ -155,8 +155,8 @@ impl WorldTransaction<'_> {
     /// publication is emitted for the batch (command outcomes ride
     /// `Vec<BatchDisposition>`, not `WorldReplyV4`). The inline report command
     /// (when present) runs first; queued commands follow in FIFO order.
-    /// Renderer validation applies to the inline command only: queued commands
-    /// never carried render proof. Returns the single run outcome plus one
+    /// Renderer validation applies per entry: the inline command carries the
+    /// report proof and each queued entry carries its own optional proof. Returns the single run outcome plus one
     /// per-command disposition aligned with the executed commands (inline
     /// `report.command` first if present, then `queued`). A
     /// creation-exhausted command discards the whole staged candidate with
@@ -176,7 +176,7 @@ impl WorldTransaction<'_> {
         consumed: bool,
         issuing_revision: u64,
         predecessor: Option<u64>,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         roster_feedback: Option<&crate::world_roster::RosterFeedback>,
     ) -> (V4RunOutcome, Vec<BatchDisposition>, TransactionScratch) {
         let (outcome, dispositions) = self.run_accepted_v4_batched_inner(
@@ -201,7 +201,7 @@ impl WorldTransaction<'_> {
         consumed: bool,
         issuing_revision: u64,
         predecessor: Option<u64>,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         roster_feedback: Option<&crate::world_roster::RosterFeedback>,
     ) -> (V4RunOutcome, Vec<BatchDisposition>) {
         // Admitted-candidate precondition without implementing admission:
@@ -249,7 +249,7 @@ impl WorldTransaction<'_> {
             && report.focus_changes.is_some()
             && queued
                 .iter()
-                .any(|(_, command)| is_implicit_float_without_frame(command))
+                .any(|entry| is_implicit_float_without_frame(&entry.command))
         {
             cut_float_frames.extend(effective.windows.iter().filter_map(|fact| {
                 let rect = fact.rect?;
@@ -279,7 +279,7 @@ impl WorldTransaction<'_> {
             .command
             .as_ref()
             .into_iter()
-            .chain(queued.iter().map(|(_, command)| command))
+            .chain(queued.iter().map(|entry| &entry.command))
             .any(is_float_without_frame)
         {
             first_float_frames.extend(effective.windows.iter().filter_map(|fact| {
@@ -309,7 +309,7 @@ impl WorldTransaction<'_> {
         let first_command = report
             .command
             .as_ref()
-            .or_else(|| queued.first().map(|(_, command)| command));
+            .or_else(|| queued.first().map(|entry| &entry.command));
         let (mut frozen_send_source, frozen_migration_source) =
             self.freeze_command_sources(first_command, &source_routing);
         // Pre-observation retained homes plus the pre-observation action
@@ -662,9 +662,9 @@ impl WorldTransaction<'_> {
             );
         }
         // Batch command list: the inline report command (when present)
-        // runs first, then every parked command in FIFO order. The inline
-        // entry carries its renderer proof; queued entries carry None. Stale
-        // inline (`consumed`) records `AlreadyConsumed` and does not suppress
+        // runs first, then every parked command in FIFO order. Each
+        // entry carries its own optional renderer proof. Stale inline
+        // (`consumed`) records `AlreadyConsumed` and does not suppress
         // fresh queued work.
         let inline_entry = report.command.as_ref().map(|command| OrderedBatchEntry {
             seq: report.command_seq.expect("admitted v4 pair"),
@@ -672,14 +672,15 @@ impl WorldTransaction<'_> {
             renderer_input: report.renderer_input.as_ref(),
             already_consumed: consumed,
         });
-        let commands = inline_entry
-            .into_iter()
-            .chain(queued.iter().map(|(seq, command)| OrderedBatchEntry {
-                seq: *seq,
-                command,
-                renderer_input: None,
-                already_consumed: false,
-            }));
+        let commands =
+            inline_entry
+                .into_iter()
+                .chain(queued.iter().map(|entry| OrderedBatchEntry {
+                    seq: entry.seq,
+                    command: &entry.command,
+                    renderer_input: entry.renderer_input.as_ref(),
+                    already_consumed: false,
+                }));
         let mut dispositions: Vec<BatchDisposition> = Vec::new();
         // Baseline for in-batch focus resolution: post-observation session
         // state, before the first command runs. Observations applied once
@@ -966,7 +967,7 @@ impl WorldTransaction<'_> {
         let published_command = last_bookkeeping.as_deref().or_else(|| {
             queued
                 .last()
-                .map(|(_, command)| command)
+                .map(|entry| &entry.command)
                 .or(report.command.as_ref())
         });
         // Winner pass before publication: the final focus decision

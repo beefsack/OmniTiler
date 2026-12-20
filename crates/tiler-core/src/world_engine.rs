@@ -56,8 +56,8 @@ use crate::world_connection_state::WorldConnectionState;
 use crate::world_diagnostics::DiagnosticSink;
 use crate::world_layout::WorldLayout;
 use crate::world_report::{
-    AuthorityScope, CommandResult, HoldReason, ScopeAuthority, ScopeStatus, TilingMode,
-    TransferKind, TransferTarget, WindowDesire, WorkspaceDesire, WorldCommand, WorldReplyV4,
+    AuthorityScope, BatchedCommand, CommandResult, HoldReason, ScopeAuthority, ScopeStatus,
+    TilingMode, TransferKind, TransferTarget, WindowDesire, WorkspaceDesire, WorldReplyV4,
     WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
@@ -1048,7 +1048,7 @@ impl WorldEngine {
     pub fn handle_report(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
     ) -> (V4RunOutcome, Vec<crate::world_report::BatchDisposition>) {
         self.handle_report_with_prepare(report, queued, |_| Ok::<(), std::convert::Infallible>(()))
             .unwrap_or_else(|e| match e {})
@@ -1063,7 +1063,7 @@ impl WorldEngine {
     pub fn handle_report_with_diagnostics(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         diagnostics: &mut dyn DiagnosticSink,
     ) -> (V4RunOutcome, Vec<crate::world_report::BatchDisposition>) {
         let result = self
@@ -1085,7 +1085,7 @@ impl WorldEngine {
     pub fn handle_report_with_prepare<E>(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<(V4RunOutcome, Vec<crate::world_report::BatchDisposition>), E> {
         let result = self.handle_report_with_gate_and_prepare(
@@ -1103,7 +1103,7 @@ impl WorldEngine {
     pub fn handle_report_with_gate_and_prepare<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
     ) -> Result<TransitionResult, E> {
@@ -1122,7 +1122,7 @@ impl WorldEngine {
     >(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         diagnostics: Option<&mut dyn DiagnosticSink>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
@@ -1145,7 +1145,7 @@ impl WorldEngine {
     pub fn handle_report_with_roster_feedback_and_prepare<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         feedback: &crate::world_roster::RosterFeedback,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
@@ -1163,7 +1163,7 @@ impl WorldEngine {
     >(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         feedback: &crate::world_roster::RosterFeedback,
         diagnostics: Option<&mut dyn DiagnosticSink>,
@@ -1185,7 +1185,7 @@ impl WorldEngine {
     >(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         feedback: Option<&crate::world_roster::RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
@@ -1207,7 +1207,7 @@ impl WorldEngine {
     fn handle_report_with_optional_roster_feedback_into<E, G: CoreAdmissionGate + ?Sized>(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         gate: &G,
         feedback: Option<&crate::world_roster::RosterFeedback>,
         prepare: impl FnOnce(PreparedCandidate<'_>) -> Result<(), E>,
@@ -1293,7 +1293,7 @@ impl WorldEngine {
     pub(crate) fn handle_report_with_scratch(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
     ) -> (
         V4RunOutcome,
         Vec<crate::world_report::BatchDisposition>,
@@ -1319,7 +1319,7 @@ impl WorldEngine {
     pub(crate) fn handle_report_with_scratch_with_diagnostics(
         &mut self,
         report: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
         diagnostics: &mut dyn DiagnosticSink,
     ) -> (
         V4RunOutcome,
@@ -1489,7 +1489,7 @@ impl WorldState {
     pub(crate) fn intent_desired_new_rows(
         &self,
         inline: Option<&crate::world_report::WorldCommand>,
-        queued: &[(u64, crate::world_report::WorldCommand)],
+        queued: &[BatchedCommand],
     ) -> usize {
         use crate::world_report::is_intent_save_command_v4;
         use std::collections::BTreeSet;
@@ -1524,7 +1524,8 @@ impl WorldState {
                 }
             }
         }
-        for (_, command) in queued {
+        for entry in queued {
+            let command = &entry.command;
             if !is_intent_save_command_v4(command) {
                 continue;
             }

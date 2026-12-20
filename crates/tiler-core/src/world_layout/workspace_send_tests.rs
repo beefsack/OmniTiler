@@ -25,7 +25,7 @@ use crate::session::{DomainKey, ExceptionFlags, ObservedWindow, OutputDomain, Re
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::WorldEngine;
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, CommandRejectKind, PresentationIngressV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, CommandRejectKind, PresentationIngressV4,
     PresentationRowV4, WORLD_CONTRACT_VERSION, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
@@ -446,7 +446,7 @@ fn refusals_fail_closed() {
     );
     let (_, settlements_same) = engine.handle_report(
         &probe_same,
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::Send {
                 window: crate::directional::WindowSubject::Window(win("win-1")),
@@ -469,7 +469,7 @@ fn refusals_fail_closed() {
     );
     let (_, settlements_win) = engine.handle_report(
         &probe_win,
-        &[(
+        &[BatchedCommand::new(
             2,
             WorldCommand::Send {
                 window: crate::directional::WindowSubject::Window(win("win-zzz")),
@@ -533,7 +533,7 @@ fn refusals_fail_closed() {
     );
     let (_, settlements) = engine.handle_report(
         &probe,
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::Send {
                 window: crate::directional::WindowSubject::Window(win("win-1")),
@@ -868,7 +868,7 @@ fn output_send_scope_refusals_keep_ops_distinct() {
     );
     let (_, settlements_same) = engine.handle_report(
         &probe_same,
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::Send {
                 window: crate::directional::WindowSubject::Window(win("win-1")),
@@ -891,7 +891,7 @@ fn output_send_scope_refusals_keep_ops_distinct() {
     );
     let (_, settlements_dir) = engine.handle_report(
         &probe_dir,
-        &[(
+        &[BatchedCommand::new(
             2,
             WorldCommand::SendDirectional {
                 window: crate::directional::WindowSubject::Window(win("win-1")),
@@ -930,7 +930,7 @@ fn output_send_scope_refusals_keep_ops_distinct() {
     );
     let (_, settlements) = engine.handle_report(
         &probe,
-        &[(
+        &[BatchedCommand::new(
             3,
             WorldCommand::Send {
                 window: crate::directional::WindowSubject::Window(win("win-1")),
@@ -989,7 +989,7 @@ fn output_send_refuses_sticky_but_carries_intentional_floats() {
     );
     let (_, settlements_sticky) = engine.handle_report(
         &probe_sticky,
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::Send {
                 window: crate::directional::WindowSubject::Window(win("win-s")),

@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use tiler_protocol::world_protocol::{WORLD_MAX_REQUEST_BYTES, decode_command_value_v4};
+use tiler_protocol::world_protocol::{
+    WORLD_MAX_REQUEST_BYTES, decode_command_value_v4, decode_queue_entry_proof_v4,
+};
 
 use super::WorldBroker;
 use super::state::{
@@ -18,7 +20,7 @@ use super::summary::{
     BrokerCall, BrokerCallSummary, BrokerOutcome, BrokerReason, BrokerRoute, BrokerSignalKind,
 };
 use super::wire::{
-    encode_result_value, parse_queue_request, parse_take_request, queue_reply,
+    ParsedQueueRequest, encode_result_value, parse_queue_request, parse_take_request, queue_reply,
     take_duplicate_reply, take_pending_reply, take_settlement_reply,
 };
 
@@ -207,12 +209,19 @@ impl WorldBroker {
                 ));
             }
         };
-        let (generation, client, client_cmd, command_value) = match parse_queue_request(request) {
+        let parsed = match parse_queue_request(request) {
             Ok(parsed) => parsed,
             Err((kind, message)) => {
                 return Ok(self.route_error_call(BrokerRoute::Queue, kind, message));
             }
         };
+        let ParsedQueueRequest {
+            generation,
+            client,
+            client_cmd,
+            command: command_value,
+            proof: proof_value,
+        } = parsed;
         if generation != self.generation() {
             return Ok(self.route_error_call(
                 BrokerRoute::Queue,
@@ -228,6 +237,13 @@ impl WorldBroker {
             ));
         }
         let Ok(command) = decode_command_value_v4(&command_value) else {
+            return Ok(self.route_error_call(
+                BrokerRoute::Queue,
+                "snapshot-invalid",
+                "command-invalid",
+            ));
+        };
+        let Ok(renderer_input) = decode_queue_entry_proof_v4(proof_value.as_ref()) else {
             return Ok(self.route_error_call(
                 BrokerRoute::Queue,
                 "snapshot-invalid",
@@ -278,6 +294,7 @@ impl WorldBroker {
             client: client.clone(),
             client_cmd: client_cmd_text.clone(),
             global_seq,
+            renderer_input,
             command,
             suppress_orphan_result: false,
         });

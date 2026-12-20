@@ -12,7 +12,9 @@ use crate::seed::EngineWindow;
 use crate::session::DomainKey;
 use crate::world_attempts::{PropertyAttempt, clear_accepted, clear_refused};
 use crate::world_engine::{RetainedFloat, WorldEngine, WorldState};
-use crate::world_report::{OperationEvent, OperationOutcome, StateProperty, WorldCommand};
+use crate::world_report::{
+    BatchedCommand, OperationEvent, OperationOutcome, StateProperty, WorldCommand,
+};
 use crate::world_state::{ClearProvenance, StateBindingMeta};
 use crate::world_transaction::WorldTransaction;
 
@@ -25,7 +27,7 @@ impl WorldState {
     pub(crate) fn operation_settle_slot_count(
         &self,
         command: Option<&WorldCommand>,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
     ) -> usize {
         use crate::boundary::CoreCommand;
         use crate::world_report::OperationKind;
@@ -53,7 +55,7 @@ impl WorldState {
         }
         let mut implicit_slots = 0usize;
         let mut no_focus_directional = false;
-        for cmd in command.into_iter().chain(queued.iter().map(|(_, c)| c)) {
+        for cmd in command.into_iter().chain(queued.iter().map(|e| &e.command)) {
             match cmd {
                 WorldCommand::FocusDirectional {
                     window: crate::world_report::FocusDirectionalSubject::CurrentFocus,

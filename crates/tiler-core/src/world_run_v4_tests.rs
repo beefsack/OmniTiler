@@ -11,12 +11,12 @@ use crate::ids::{CorrelationId, OwnerId};
 use crate::intent_data::{IntentData, encode_intent_data};
 use crate::world_engine::{EventIssue, WorldEngine};
 use crate::world_report::{
-    AttemptOutcome, AuthorityScope, BatchDisposition, CommandDisposition, CommandRejectKind,
-    CommandResult, FrameAttempt, FrameSetter, HeldPresentationRow, HeldWindowRow, IntentRecord,
-    NativeObservation, NativeOccupancy, NativeWorkspaceFact, PresentationIngressV4,
-    PresentationPagerFrameV4, PresentationRowV4, RenderTarget, RendererInput, RowDiagnosticKind,
-    ScopeAuthority, ScreenReport, SendSource, StateAttempt, StateProperty, WORLD_CONTRACT_VERSION,
-    WindowFact, WorldCommand, WorldReportV4,
+    AttemptOutcome, AuthorityScope, BatchDisposition, BatchedCommand, CommandDisposition,
+    CommandRejectKind, CommandResult, FrameAttempt, FrameSetter, HeldPresentationRow,
+    HeldWindowRow, IntentRecord, NativeObservation, NativeOccupancy, NativeWorkspaceFact,
+    PresentationIngressV4, PresentationPagerFrameV4, PresentationRowV4, RenderTarget,
+    RendererInput, RowDiagnosticKind, ScopeAuthority, ScreenReport, SendSource, StateAttempt,
+    StateProperty, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_v4_support_tests::{fact, float_fact, screen};
@@ -2556,7 +2556,7 @@ fn q1b_inline_and_queued_commands_report_execution_and_replay_dispositions() {
         None,
         Vec::new(),
     );
-    let queued = [(
+    let queued = [BatchedCommand::new(
         2,
         WorldCommand::Operation(CoreCommand::ToggleFloat {
             window: crate::directional::WindowSubject::Window(crate::directional::WindowId(
@@ -2675,7 +2675,7 @@ fn unfloat_then_resize_same_batch_matches_split_geometry() {
     fn accepted(
         engine: &mut WorldEngine,
         rep: &WorldReportV4,
-        queued: &[(u64, WorldCommand)],
+        queued: &[BatchedCommand],
     ) -> (crate::world_report::WorldReplyV4, Vec<BatchDisposition>) {
         match engine.handle_report(rep, queued) {
             (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -2758,7 +2758,7 @@ fn unfloat_then_resize_same_batch_matches_split_geometry() {
     let (combined_reply, combined_settlements) = accepted(
         &mut combined_engine,
         &combined_rep,
-        &[(12, resize("win-a"))],
+        &[BatchedCommand::new(12, resize("win-a"))],
     );
     assert!(
         matches!(
@@ -3102,7 +3102,7 @@ fn restage_classification_preserves_native_echo_across_same_batch_command() {
             float_rect: None,
         }),
     );
-    let queued = [(
+    let queued = [BatchedCommand::new(
         3,
         WorldCommand::SetSticky {
             window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
@@ -3166,7 +3166,9 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
         None,
         Vec::new(),
     );
-    let q127: Vec<(u64, WorldCommand)> = (2..=128).map(|s| (s, focus_a())).collect();
+    let q127: Vec<BatchedCommand> = (2..=128)
+        .map(|s| BatchedCommand::new(s, focus_a()))
+        .collect();
     let res128 = eng
         .handle_report_with_gate_and_prepare(&r128, &q127, &gate, |_| {
             Ok::<(), std::convert::Infallible>(())
@@ -3186,7 +3188,9 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
     r128.request_seq = 3;
     r128.request_id = "req-3".to_owned();
     r128.command_seq = Some(129);
-    let q128: Vec<(u64, WorldCommand)> = (130..=257).map(|s| (s, focus_a())).collect();
+    let q128: Vec<BatchedCommand> = (130..=257)
+        .map(|s| BatchedCommand::new(s, focus_a()))
+        .collect();
     let res129 = eng
         .handle_report_with_gate_and_prepare(&r128, &q128, &gate, |_| {
             Ok::<(), std::convert::Infallible>(())
@@ -3213,28 +3217,28 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
     type BadBatch = (
         Option<u64>,
         Option<WorldCommand>,
-        Vec<(u64, WorldCommand)>,
+        Vec<BatchedCommand>,
         &'static str,
     );
     let bad_batches: Vec<BadBatch> = vec![
         (
             Some(200),
             Some(focus_a()),
-            vec![(199, focus_a())],
+            vec![BatchedCommand::new(199, focus_a())],
             "command-order-invalid",
         ),
         (
             Some(200),
             Some(focus_a()),
-            vec![(200, focus_a())],
+            vec![BatchedCommand::new(200, focus_a())],
             "command-order-invalid",
         ),
         (
             None,
             None,
             vec![
-                (201, focus_a()),
-                (
+                BatchedCommand::new(201, focus_a()),
+                BatchedCommand::new(
                     202,
                     WorldCommand::Focus {
                         window: WindowSubject::Window(WindowId("".to_owned())),
@@ -3246,7 +3250,7 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
         (
             Some(200),
             Some(focus_a()),
-            vec![(
+            vec![BatchedCommand::new(
                 201,
                 WorldCommand::Operation(CoreCommand::Move {
                     window: WindowId("win-a".to_owned()),
@@ -3311,9 +3315,12 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
         Vec::new(),
     );
     let stale_res = eng
-        .handle_report_with_gate_and_prepare(&stale_inline, &[(129, focus_a())], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &stale_inline,
+            &[BatchedCommand::new(129, focus_a())],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert!(
         matches!(stale_res.outcome, V4RunOutcome::CommandConsumed(_)),
@@ -3355,9 +3362,12 @@ fn ac1_ordered_inline_plus_queue_cap_128_and_whole_batch_refusal() {
         Vec::new(),
     );
     let fifo_res = eng
-        .handle_report_with_gate_and_prepare(&inline_fifo, &[(131, focus_a())], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &inline_fifo,
+            &[BatchedCommand::new(131, focus_a())],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert!(matches!(fifo_res.outcome, V4RunOutcome::Accepted(_)));
     assert_eq!(fifo_res.incorporation, ReportIncorporation::Incorporated);
@@ -3407,9 +3417,12 @@ fn ac1_first_entry_queued_frozen_migration_source_vintage() {
 
     let mut eng_unbootstrapped = engine();
     let res_unbootstrapped = eng_unbootstrapped
-        .handle_report_with_gate_and_prepare(&r1, &[(1, migrate_right.clone())], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &r1,
+            &[BatchedCommand::new(1, migrate_right.clone())],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert!(matches!(
         res_unbootstrapped.outcome,
@@ -3441,9 +3454,12 @@ fn ac1_first_entry_queued_frozen_migration_source_vintage() {
 
     let mut eng_first = eng_unbootstrapped.clone();
     let res_first = eng_first
-        .handle_report_with_gate_and_prepare(&r2, &[(2, migrate_right.clone())], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &r2,
+            &[BatchedCommand::new(2, migrate_right.clone())],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert!(matches!(res_first.outcome, V4RunOutcome::Accepted(_)));
     assert_eq!(res_first.dispositions.len(), 1);
@@ -3461,19 +3477,19 @@ fn ac1_first_entry_queued_frozen_migration_source_vintage() {
         .handle_report_with_gate_and_prepare(
             &r2,
             &[
-                (
+                BatchedCommand::new(
                     1,
                     WorldCommand::Focus {
                         window: WindowSubject::Window(WindowId("win-missing".to_owned())),
                     },
                 ),
-                (
+                BatchedCommand::new(
                     2,
                     WorldCommand::Focus {
                         window: WindowSubject::Window(WindowId("win-missing".to_owned())),
                     },
                 ),
-                (3, migrate_right),
+                BatchedCommand::new(3, migrate_right),
             ],
             &gate,
             |_| Ok::<(), std::convert::Infallible>(()),
@@ -3544,9 +3560,12 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
         Vec::new(),
     );
     let pre_res = pre
-        .handle_report_with_gate_and_prepare(&pre_rep, &[(1, focus_a.clone())], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &pre_rep,
+            &[BatchedCommand::new(1, focus_a.clone())],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert_eq!(
         pre_res.incorporation,
@@ -3574,9 +3593,12 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
         Vec::new(),
     );
     let res1 = eng
-        .handle_report_with_gate_and_prepare(&r1, &[(2, focus_a.clone())], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &r1,
+            &[BatchedCommand::new(2, focus_a.clone())],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert_eq!(res1.incorporation, ReportIncorporation::Incorporated);
     assert!(matches!(
@@ -3599,9 +3621,12 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
         window: WindowSubject::Window(WindowId("".to_owned())),
     };
     let replay_res = eng
-        .handle_report_with_gate_and_prepare(&r1, &[(3, invalid_queued)], &gate, |_| {
-            Ok::<(), std::convert::Infallible>(())
-        })
+        .handle_report_with_gate_and_prepare(
+            &r1,
+            &[BatchedCommand::new(3, invalid_queued)],
+            &gate,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
         .unwrap_or_else(|e| match e {});
     assert!(matches!(replay_res.outcome, V4RunOutcome::Duplicate(_)));
     assert_eq!(replay_res.incorporation, ReportIncorporation::Replay);
@@ -3634,7 +3659,10 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
     let res2 = eng
         .handle_report_with_gate_and_prepare(
             &r2,
-            &[(3, toggle_missing), (4, toggle_a)],
+            &[
+                BatchedCommand::new(3, toggle_missing),
+                BatchedCommand::new(4, toggle_a),
+            ],
             &gate,
             |_| Ok::<(), std::convert::Infallible>(()),
         )
@@ -3666,9 +3694,12 @@ fn ac2_incorporation_variants_dispositions_and_rollback() {
         None,
         Vec::new(),
     );
-    let err = eng.handle_report_with_gate_and_prepare(&r3, &[(5, focus_a)], &gate, |_| {
-        Err("late-prepare-abort")
-    });
+    let err = eng.handle_report_with_gate_and_prepare(
+        &r3,
+        &[BatchedCommand::new(5, focus_a)],
+        &gate,
+        |_| Err("late-prepare-abort"),
+    );
     assert_eq!(err, Err("late-prepare-abort"));
     assert_eq!(eng.state_revision(), rev_before);
 }

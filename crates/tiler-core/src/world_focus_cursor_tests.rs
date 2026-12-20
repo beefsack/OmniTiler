@@ -11,9 +11,9 @@ use crate::directional::{OutputId, SameAxisMove, WindowId};
 use crate::ids::{CorrelationId, OwnerId};
 use crate::world_engine::{EventIssue, KIND_GENERATION, WorldEngine};
 use crate::world_report::{
-    BatchDisposition, CommandDisposition, CommandRejectKind, CommandResult, FocusFeedback,
-    FocusRequestCause, HeldWindowRow, PresentationIngressV4, PresentationRowV4, RowDiagnosticKind,
-    ScopeAuthority, SendSource, StateProperty, StateTarget, VisibilityReason,
+    BatchDisposition, BatchedCommand, CommandDisposition, CommandRejectKind, CommandResult,
+    FocusFeedback, FocusRequestCause, HeldWindowRow, PresentationIngressV4, PresentationRowV4,
+    RowDiagnosticKind, ScopeAuthority, SendSource, StateProperty, StateTarget, VisibilityReason,
     WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
@@ -124,7 +124,7 @@ fn issue_for(report: &WorldReportV4) -> EventIssue {
 fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report_v4_batched(report, &issue_for(report), queued) {
         (V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
@@ -135,7 +135,7 @@ fn run_batched(
 fn run_batched_with_sink(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
     sink: &mut dyn crate::world_diagnostics::DiagnosticSink,
 ) -> (WorldReplyV4, Vec<BatchDisposition>) {
     match engine.handle_report_v4_batched_with_diagnostics(report, &issue_for(report), queued, sink)
@@ -291,7 +291,7 @@ fn earlier_destination_intent_then_own_target_uses_observed_target_for_toggle_fl
     let (reply, settled) = run_batched_with_sink(
         &mut engine,
         &capture,
-        &[(2, toggle_current_float())],
+        &[BatchedCommand::new(2, toggle_current_float())],
         &mut sink,
     );
     assert_not_rejected(&settled[0].disposition, "implicit float");
@@ -378,7 +378,10 @@ fn directional_then_toggle_float_uses_new_fifo_target_without_native_activation(
     let (reply, settled) = run_batched(
         &mut engine,
         &capture,
-        &[(1, implicit_focus_dir("left")), (2, toggle_current_float())],
+        &[
+            BatchedCommand::new(1, implicit_focus_dir("left")),
+            BatchedCommand::new(2, toggle_current_float()),
+        ],
     );
     assert_not_rejected(&settled[0].disposition, "directional focus");
     assert_not_rejected(&settled[1].disposition, "implicit float");
@@ -527,7 +530,10 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
     let (setup, settlements) = run_batched(
         &mut engine,
         &report(2, windows(), "win-a", Some(1), Some(focus_cmd("win-b"))),
-        &[(2, WorldCommand::SelectPrevious { output: None })],
+        &[BatchedCommand::new(
+            2,
+            WorldCommand::SelectPrevious { output: None },
+        )],
     );
     assert_eq!(settlements.len(), 2);
     let trailing = settlements
@@ -562,7 +568,7 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
     let (moved, moved_settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-a"),
-        &[(3, implicit_focus_dir("right"))],
+        &[BatchedCommand::new(3, implicit_focus_dir("right"))],
     );
     assert_eq!(moved_settlements.len(), 1);
     assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
@@ -591,7 +597,7 @@ fn cursor_refused_nonfocus_never_cancels_pending() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &report(2, windows(), "win-a", Some(1), Some(focus_cmd("win-b"))),
-        &[(2, refused_send)],
+        &[BatchedCommand::new(2, refused_send)],
     );
     assert_eq!(settlements.len(), 2);
     let trailing = settlements
@@ -625,7 +631,7 @@ fn cursor_refused_nonfocus_never_cancels_pending() {
     let (later, _) = run_batched(
         &mut engine,
         &observe(3, windows(), "win-a"),
-        &[(3, refused_op)],
+        &[BatchedCommand::new(3, refused_op)],
     );
     let still = later
         .focus_request
@@ -692,7 +698,7 @@ fn cursor_refused_pending_resets_to_observed_not_abandoned() {
     let (moved, moved_settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-a"),
-        &[(2, implicit_focus_dir("left"))],
+        &[BatchedCommand::new(2, implicit_focus_dir("left"))],
     );
     assert_eq!(moved_settlements.len(), 1);
     assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
@@ -749,8 +755,11 @@ fn implicit_acts_on_restored_sticky_foreground() {
     let toggle = WorldCommand::ToggleSticky {
         window: crate::directional::WindowSubject::CurrentFocus,
     };
-    let (reply, settlements) =
-        run_batched(&mut engine, &observe(3, windows, "win-a"), &[(1, toggle)]);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(3, windows, "win-a"),
+        &[BatchedCommand::new(1, toggle)],
+    );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(
         &settlements[0].disposition,
@@ -807,7 +816,7 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
     let (reply, settlements) = run_batched(
         &mut sticky_engine,
         &observe(2, sticky_windows, "win-s"),
-        &[(1, toggle)],
+        &[BatchedCommand::new(1, toggle)],
     );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "newcomer sticky");
@@ -845,7 +854,7 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
     let (reply, settlements) = run_batched(
         &mut float_engine,
         &observe(2, float_windows.clone(), "win-f"),
-        &[(1, toggle)],
+        &[BatchedCommand::new(1, toggle)],
     );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "floating over foreground");
@@ -870,7 +879,7 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
     let (reply, settlements) = run_batched(
         &mut float_engine,
         &observe(3, float_windows, "win-t"),
-        &[(2, toggle)],
+        &[BatchedCommand::new(2, toggle)],
     );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(
@@ -908,7 +917,7 @@ fn empty_cursor_implicit_acts_despite_withheld_automatic_guards() {
     let (reply, settlements) = run_batched(
         &mut max_engine,
         &observe(2, max_windows, "win-m"),
-        &[(1, toggle)],
+        &[BatchedCommand::new(1, toggle)],
     );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "maximized ordinary float");
@@ -940,7 +949,7 @@ fn empty_cursor_unknown_unbound_stale_still_refused() {
     let (_, settlements) = run_batched(
         &mut unknown_engine,
         &observe(2, windows(), "win-ghost"),
-        &[(1, toggle())],
+        &[BatchedCommand::new(1, toggle())],
     );
     assert_eq!(settlements.len(), 1);
     assert!(
@@ -968,7 +977,11 @@ fn empty_cursor_unknown_unbound_stale_still_refused() {
         "win-u",
     );
     unbound.foreground_known = true;
-    let (_, settlements) = run_batched(&mut unbound_engine, &unbound, &[(1, toggle())]);
+    let (_, settlements) = run_batched(
+        &mut unbound_engine,
+        &unbound,
+        &[BatchedCommand::new(1, toggle())],
+    );
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
@@ -985,7 +998,11 @@ fn empty_cursor_unknown_unbound_stale_still_refused() {
         .expect("admission observes");
     let mut stale = observe(2, vec![fact("win-a", "out-a", 0)], "win-b");
     stale.closed = vec![WindowId("win-b".to_owned())];
-    let (_, settlements) = run_batched(&mut stale_engine, &stale, &[(1, toggle())]);
+    let (_, settlements) = run_batched(
+        &mut stale_engine,
+        &stale,
+        &[BatchedCommand::new(1, toggle())],
+    );
     assert_eq!(settlements.len(), 1);
     assert!(
         matches!(
@@ -1017,8 +1034,11 @@ fn empty_cursor_stale_generation_ingress_refuses_before_run() {
     let revision = gen_engine.state_revision();
     let mut bad = observe(2, windows(), "win-a");
     bad.core_generation = "gen-999".to_owned();
-    let (outcome, settlements) =
-        gen_engine.handle_report_v4_batched(&bad, &issue_for(&bad), &[(1, toggle())]);
+    let (outcome, settlements) = gen_engine.handle_report_v4_batched(
+        &bad,
+        &issue_for(&bad),
+        &[BatchedCommand::new(1, toggle())],
+    );
     match outcome {
         V4RunOutcome::Rejected { kind, .. } => assert_eq!(
             kind, KIND_GENERATION,
@@ -1054,7 +1074,7 @@ fn empty_cursor_stale_generation_ingress_refuses_before_run() {
     let (_, settlements) = run_batched(
         &mut gen_engine,
         &observe(3, windows(), "win-ghost"),
-        &[(2, toggle())],
+        &[BatchedCommand::new(2, toggle())],
     );
     assert_eq!(settlements.len(), 1);
     assert!(
@@ -1127,7 +1147,7 @@ fn pending_live_empty_cursor_guards_implicit_subject() {
     let (_, settlements) = run_batched(
         &mut pending_engine,
         &observe(3, vec![fact("win-b", "out-a", 0)], "win-a"),
-        &[(2, toggle)],
+        &[BatchedCommand::new(2, toggle)],
     );
     assert_eq!(settlements.len(), 1);
     assert!(
@@ -1172,7 +1192,7 @@ fn logical_cursor_wins_over_divergent_observed() {
     let (moved, moved_settlements) = run_batched(
         &mut engine,
         &observe(4, windows(), "win-a"),
-        &[(3, implicit_focus_dir("right"))],
+        &[BatchedCommand::new(3, implicit_focus_dir("right"))],
     );
     assert_eq!(moved_settlements.len(), 1);
     assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
@@ -1270,7 +1290,7 @@ fn gap_held_incomplete_then_focus_acts_on_recovered_foreground() {
     let (moved, settlements) = run_batched(
         &mut engine,
         &observe(5, gap_windows(), "win-b"),
-        &[(7, implicit_focus_dir("right"))],
+        &[BatchedCommand::new(7, implicit_focus_dir("right"))],
     );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "gap focus probe");
@@ -1295,7 +1315,7 @@ fn gap_held_incomplete_then_move_acts_on_recovered_foreground() {
     let (reply, settlements) = run_batched(
         &mut engine,
         &observe(5, gap_windows(), "win-b"),
-        &[(7, implicit_move_dir("right"))],
+        &[BatchedCommand::new(7, implicit_move_dir("right"))],
     );
     assert_eq!(settlements.len(), 1);
     assert!(
@@ -1396,7 +1416,7 @@ fn send_follow_satisfies_at_next_observation_and_changed_focus_runs_new_baseline
     let (moved, settlements) = run_batched(
         &mut engine,
         &observe(4, facts.clone(), "win-s"),
-        &[(12, implicit_focus_dir("right"))],
+        &[BatchedCommand::new(12, implicit_focus_dir("right"))],
     );
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "implicit after change");
@@ -1479,8 +1499,11 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     // the live row survives the refusal unchanged.
     let mut held_move = observe(5, live.clone(), "win-c");
     held_move.screens[0].complete = false;
-    let (after_move, move_settlements) =
-        run_batched(&mut engine, &held_move, &[(2, implicit_move_dir("right"))]);
+    let (after_move, move_settlements) = run_batched(
+        &mut engine,
+        &held_move,
+        &[BatchedCommand::new(2, implicit_move_dir("right"))],
+    );
     assert_eq!(move_settlements.len(), 1);
     assert!(
         matches!(
@@ -1509,7 +1532,7 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     let (after_repeat, repeat_settlements) = run_batched(
         &mut engine,
         &held_repeat_focus,
-        &[(4, implicit_move_dir("right"))],
+        &[BatchedCommand::new(4, implicit_move_dir("right"))],
     );
     assert_eq!(repeat_settlements.len(), 2);
     assert!(
@@ -1536,7 +1559,7 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     let (after_focus, focus_settlements) = run_batched(
         &mut engine,
         &observe(7, live.clone(), "win-c"),
-        &[(5, implicit_focus_dir("left"))],
+        &[BatchedCommand::new(5, implicit_focus_dir("left"))],
     );
     assert_eq!(focus_settlements.len(), 1);
     assert_not_rejected(&focus_settlements[0].disposition, "cleared focus probe");
@@ -1550,7 +1573,7 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     let (_, toggle_settlements) = run_batched(
         &mut engine,
         &observe(8, live.clone(), "win-c"),
-        &[(6, toggle)],
+        &[BatchedCommand::new(6, toggle)],
     );
     assert_eq!(toggle_settlements.len(), 1);
     assert_maximize_on(
@@ -1640,8 +1663,11 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     // Queued implicit focus under the same held baseline resolves subject C
     // and hits the held scope gate (refusing operation-refused, not
     // focus-unknown) while retaining the identical pending row.
-    let (still, focus_settlements) =
-        run_batched(&mut engine, &absent(1), &[(2, implicit_focus_dir("left"))]);
+    let (still, focus_settlements) = run_batched(
+        &mut engine,
+        &absent(1),
+        &[BatchedCommand::new(2, implicit_focus_dir("left"))],
+    );
     assert_eq!(focus_settlements.len(), 1);
     assert!(
         matches!(
@@ -1664,8 +1690,11 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     );
     // Queued implicit move likewise resolves subject C and hits the held
     // scope gate with the row retained.
-    let (again, move_settlements) =
-        run_batched(&mut engine, &absent(2), &[(3, implicit_move_dir("left"))]);
+    let (again, move_settlements) = run_batched(
+        &mut engine,
+        &absent(2),
+        &[BatchedCommand::new(3, implicit_move_dir("left"))],
+    );
     assert_eq!(move_settlements.len(), 1);
     assert!(
         matches!(
@@ -1703,7 +1732,7 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     let (acted, act_settlements) = run_batched(
         &mut engine,
         &observe(8, live.clone(), "win-c"),
-        &[(4, implicit_focus_dir("left"))],
+        &[BatchedCommand::new(4, implicit_focus_dir("left"))],
     );
     assert_eq!(act_settlements.len(), 1);
     assert_not_rejected(&act_settlements[0].disposition, "recovery probe");
@@ -1822,7 +1851,8 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
     let toggle = || WorldCommand::ToggleMaximize {
         window: crate::directional::WindowSubject::CurrentFocus,
     };
-    let (minted, same_batch_settlements) = run_batched(&mut engine, &r2, &[(2, toggle())]);
+    let (minted, same_batch_settlements) =
+        run_batched(&mut engine, &r2, &[BatchedCommand::new(2, toggle())]);
     assert_eq!(same_batch_settlements.len(), 2);
     let trailing = same_batch_settlements
         .iter()
@@ -1887,7 +1917,8 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
         command_seq: Some(3),
         automatic_clear: false,
     };
-    let (acted_c, c_settlements) = run_batched(&mut engine, &r3, &[(3, toggle())]);
+    let (acted_c, c_settlements) =
+        run_batched(&mut engine, &r3, &[BatchedCommand::new(3, toggle())]);
     assert_eq!(c_settlements.len(), 1);
     assert_maximize_on(
         &c_settlements[0].disposition,
@@ -1919,7 +1950,8 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
     // C). The subject follows N and an implicit maximize acts on N.
     let mut r4 = observe(4, live.clone(), "win-c");
     r4.screens = two_screens();
-    let (recovered_n, n_settlements) = run_batched(&mut engine, &r4, &[(4, toggle())]);
+    let (recovered_n, n_settlements) =
+        run_batched(&mut engine, &r4, &[BatchedCommand::new(4, toggle())]);
     assert_eq!(n_settlements.len(), 1);
     assert_maximize_on(
         &n_settlements[0].disposition,
@@ -1954,7 +1986,8 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
         foreground_out: Some(crate::directional::OutputId("out-b".to_owned())),
         ..ingress("win-n")
     });
-    let (completed, final_settlements) = run_batched(&mut engine, &r5, &[(5, toggle())]);
+    let (completed, final_settlements) =
+        run_batched(&mut engine, &r5, &[BatchedCommand::new(5, toggle())]);
     assert_eq!(completed.focus_request, None, "target equality retires");
     assert_eq!(
         engine.tx(|tx| tx.execution_subject()),
@@ -2047,7 +2080,7 @@ fn unavailable_pending_newer_accepted_report_with_equal_observation_seq_acts_on_
     let toggle = WorldCommand::ToggleMaximize {
         window: crate::directional::WindowSubject::CurrentFocus,
     };
-    let (acted_c, c_settlements) = run_batched(&mut engine, &r3, &[(2, toggle)]);
+    let (acted_c, c_settlements) = run_batched(&mut engine, &r3, &[BatchedCommand::new(2, toggle)]);
     assert_eq!(c_settlements.len(), 1);
     assert_maximize_on(
         &c_settlements[0].disposition,
@@ -2157,7 +2190,7 @@ fn same_batch_focus_decision_blocks_fallback_even_with_older_unavailable_pending
     let toggle = WorldCommand::ToggleMaximize {
         window: crate::directional::WindowSubject::CurrentFocus,
     };
-    let (minted_n, settlements) = run_batched(&mut engine, &r3, &[(3, toggle)]);
+    let (minted_n, settlements) = run_batched(&mut engine, &r3, &[BatchedCommand::new(3, toggle)]);
     assert_eq!(settlements.len(), 2);
     let trailing = settlements
         .iter()
@@ -2239,7 +2272,11 @@ fn unavailable_pending_newer_unknown_or_unbound_foreground_refuses() {
         },
     ];
     u3.held_windows = vec![held_row("win-n", 0), held_row("win-h", 1)];
-    let (u_after, u_settlements) = run_batched(&mut engine_unknown, &u3, &[(2, toggle())]);
+    let (u_after, u_settlements) = run_batched(
+        &mut engine_unknown,
+        &u3,
+        &[BatchedCommand::new(2, toggle())],
+    );
     assert_eq!(u_settlements.len(), 1);
     assert!(
         matches!(
@@ -2293,7 +2330,11 @@ fn unavailable_pending_newer_unknown_or_unbound_foreground_refuses() {
         },
     ];
     f3.held_windows = vec![held_row("win-n", 0), held_row("win-h", 1)];
-    let (f_after, f_settlements) = run_batched(&mut engine_foreign, &f3, &[(2, toggle())]);
+    let (f_after, f_settlements) = run_batched(
+        &mut engine_foreign,
+        &f3,
+        &[BatchedCommand::new(2, toggle())],
+    );
     assert_eq!(f_settlements.len(), 1);
     assert!(
         matches!(
@@ -2339,8 +2380,14 @@ fn send_follow_effect_preserves_command_focus_cursor() {
         delta: 1,
         follow: true,
     };
-    let (reply_follow, follow_settlements) =
-        run_batched(&mut engine_follow, &r2, &[(2, send_follow), (3, toggle())]);
+    let (reply_follow, follow_settlements) = run_batched(
+        &mut engine_follow,
+        &r2,
+        &[
+            BatchedCommand::new(2, send_follow),
+            BatchedCommand::new(3, toggle()),
+        ],
+    );
     assert_eq!(follow_settlements.len(), 3);
     assert_not_rejected(
         &follow_settlements[1].disposition,
@@ -2417,8 +2464,14 @@ fn send_stay_effect_preserves_command_focus_cursor() {
         delta: 1,
         follow: false,
     };
-    let (reply_stay, stay_settlements) =
-        run_batched(&mut engine_stay, &r2_stay, &[(2, send_stay), (3, toggle())]);
+    let (reply_stay, stay_settlements) = run_batched(
+        &mut engine_stay,
+        &r2_stay,
+        &[
+            BatchedCommand::new(2, send_stay),
+            BatchedCommand::new(3, toggle()),
+        ],
+    );
     assert_eq!(stay_settlements.len(), 3);
     assert_not_rejected(
         &stay_settlements[1].disposition,
@@ -2494,8 +2547,14 @@ fn move_directional_effect_preserves_command_focus_cursor() {
         direction: crate::directional::Direction::Right,
         same_axis: SameAxisMove::SwapWithNeighbor,
     };
-    let (reply_move, move_settlements) =
-        run_batched(&mut engine_move, &m2, &[(2, move_cmd), (3, toggle())]);
+    let (reply_move, move_settlements) = run_batched(
+        &mut engine_move,
+        &m2,
+        &[
+            BatchedCommand::new(2, move_cmd),
+            BatchedCommand::new(3, toggle()),
+        ],
+    );
     assert_eq!(move_settlements.len(), 3);
     assert_not_rejected(&move_settlements[1].disposition, "MoveDirectional");
     assert_maximize_on(
@@ -2578,8 +2637,14 @@ fn failed_record_command_focus_clears_prior_cursor() {
     let toggle = WorldCommand::ToggleMaximize {
         window: crate::directional::WindowSubject::CurrentFocus,
     };
-    let (reply, settlements) =
-        run_batched(&mut engine, &r2, &[(2, focus_cmd("win-n")), (3, toggle)]);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &r2,
+        &[
+            BatchedCommand::new(2, focus_cmd("win-n")),
+            BatchedCommand::new(3, toggle),
+        ],
+    );
     assert_eq!(settlements.len(), 3);
     assert!(
         matches!(
@@ -2685,7 +2750,7 @@ fn perpendicular_descent_both_histories_abc_vs_bac() {
     let (reply_abc, settlements) = run_batched(
         &mut eng_abc,
         &observe(seq, all(), "win-c"),
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -2716,7 +2781,7 @@ fn perpendicular_descent_both_histories_abc_vs_bac() {
     let (reply_bac, settlements) = run_batched(
         &mut eng_bac,
         &observe(seq, all(), "win-c"),
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -2799,7 +2864,7 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
     let (reply, settlements) = run_batched(
         &mut eng,
         &observe(seq, all_4(), "win-c"),
-        &[(
+        &[BatchedCommand::new(
             1,
             WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -2825,7 +2890,7 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
     let (reply_b, settlements_b) = run_batched(
         &mut eng,
         &observe(seq, all_4(), "win-c"),
-        &[(
+        &[BatchedCommand::new(
             2,
             WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -2867,7 +2932,7 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
     let (reply_perp, settlements_perp) = run_batched(
         &mut eng,
         &observe(seq, all_5(), "win-d"),
-        &[(
+        &[BatchedCommand::new(
             3,
             WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -2922,9 +2987,9 @@ fn perpendicular_descent_explicit_focus_command_and_rejected_observation() {
         &mut eng,
         &observe(seq, all(), "win-c"),
         &[
-            (1, focus_cmd("win-a")),
-            (2, focus_cmd("win-c")),
-            (
+            BatchedCommand::new(1, focus_cmd("win-a")),
+            BatchedCommand::new(2, focus_cmd("win-c")),
+            BatchedCommand::new(
                 3,
                 WorldCommand::FocusDirectional {
                     window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -2985,8 +3050,8 @@ fn perpendicular_descent_accepted_hover_focus_updates_history() {
         &mut eng,
         &observe(seq, all(), "win-c"),
         &[
-            (1, focus_cmd("win-c")),
-            (
+            BatchedCommand::new(1, focus_cmd("win-c")),
+            BatchedCommand::new(
                 2,
                 WorldCommand::FocusDirectional {
                     window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -3051,8 +3116,8 @@ fn perpendicular_descent_accepted_hover_not_overwritten_by_lagging_foreground() 
         &mut eng,
         &observe(seq, all_4(), "win-c"),
         &[
-            (1, focus_cmd("win-a")),
-            (
+            BatchedCommand::new(1, focus_cmd("win-a")),
+            BatchedCommand::new(
                 2,
                 WorldCommand::FocusDirectional {
                     window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -3234,7 +3299,7 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
         &mut eng,
         &observe(seq, all_4(), "win-c"),
         &[
-            (
+            BatchedCommand::new(
                 1,
                 WorldCommand::Operation(crate::boundary::CoreCommand::ToggleFloat {
                     window: crate::directional::WindowSubject::Window(
@@ -3243,7 +3308,7 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
                     float_rect: None,
                 }),
             ),
-            (
+            BatchedCommand::new(
                 2,
                 WorldCommand::FocusDirectional {
                     window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -3299,7 +3364,7 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
     let (_, send_settlements) = run_batched(
         &mut eng,
         &send_rep,
-        &[(
+        &[BatchedCommand::new(
             3,
             WorldCommand::SendDirectional {
                 window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
@@ -3325,7 +3390,7 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
     let (move_reply, move_settlements) = run_batched(
         &mut eng,
         &after_send,
-        &[(
+        &[BatchedCommand::new(
             4,
             WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
@@ -3369,7 +3434,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
         let (reply, settlements) = run_batched(
             &mut eng,
             &observe(seq, all(), "win-c"),
-            &[(
+            &[BatchedCommand::new(
                 1,
                 WorldCommand::MoveDirectional {
                     window: crate::directional::WindowSubject::Window(WindowId("win-c".to_owned())),
@@ -3403,7 +3468,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
         let (reply, settlements) = run_batched(
             &mut eng,
             &observe(seq, all(), "win-c"),
-            &[(
+            &[BatchedCommand::new(
                 1,
                 WorldCommand::MoveDirectional {
                     window: crate::directional::WindowSubject::Window(WindowId("win-c".to_owned())),
@@ -3449,7 +3514,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
         let (reply, settlements) = run_batched(
             &mut eng,
             &send_rep,
-            &[(
+            &[BatchedCommand::new(
                 1,
                 WorldCommand::SendDirectional {
                     window: crate::directional::WindowSubject::Window(WindowId("win-d".to_owned())),

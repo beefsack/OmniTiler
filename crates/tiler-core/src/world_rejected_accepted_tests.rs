@@ -11,9 +11,9 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_commands::CommandApplied;
 use crate::world_engine::{EventIssue, WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, CommandResult, FrameAttempt, FrameSetter, PresentationIngressV4,
-    PresentationRowV4, ScopeAuthority, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact,
-    WorldCommand, WorldReportV4,
+    BatchedCommand, CommandRejectKind, CommandResult, FrameAttempt, FrameSetter,
+    PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport, WORLD_CONTRACT_VERSION,
+    WindowFact, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1389,7 +1389,7 @@ fn v4_queued_resize_refusal_keeps_executing_identity_and_internal_kind() {
     );
     // The drained batch settles the queued command under its own sequence
     // with a typed refusal.
-    let queued = vec![(9, command.clone())];
+    let queued = vec![BatchedCommand::new(9, command.clone())];
     let (outcome, settlements) = engine.handle_report_v4_batched(&probe, &v4issue(&probe), &queued);
     let wire_kind = CommandRejectKind::parse(kind).unwrap_or(CommandRejectKind::OperationRefused);
     match outcome {
@@ -1480,7 +1480,10 @@ fn v4_command_refusal_diagnostic_covers_focus_and_move_with_actual_kind() {
         None,
         None,
     );
-    let queued = vec![(7, focus.clone()), (8, mov.clone())];
+    let queued = vec![
+        BatchedCommand::new(7, focus.clone()),
+        BatchedCommand::new(8, mov.clone()),
+    ];
     let (outcome, settlements) = engine.handle_report_v4_batched(&probe, &v4issue(&probe), &queued);
     match outcome {
         crate::world_run_v4::V4RunOutcome::Accepted(_) => {}
@@ -1594,7 +1597,7 @@ fn v4_command_refusal_diagnostic_is_safe_bounded_and_pure() {
         mode: crate::directional::ResizeSelector::Outwards,
         press_index: 0,
     });
-    let queued = vec![(12, resize)];
+    let queued = vec![BatchedCommand::new(12, resize)];
     let (outcome, settlements) = engine.handle_report_v4_batched(&clean, &v4issue(&clean), &queued);
     match outcome {
         crate::world_run_v4::V4RunOutcome::Accepted(_) => {}

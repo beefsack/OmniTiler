@@ -10,7 +10,7 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{SelectionResolution, WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, FrameSetter, HoldReason, LastWritePath, MemberAttempt,
+    BatchedCommand, CommandRejectKind, FrameSetter, HoldReason, LastWritePath, MemberAttempt,
     PresentationIngressV4, PresentationRowV4, ScopeAuthority, ScreenReport, SendSource,
     TransferKind, VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample,
     WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
@@ -979,8 +979,8 @@ fn queued_cross_output_moves_drain_in_order_without_transfer_in_flight() {
     let (outcome, settlements) = engine.handle_report(
         &capture,
         &[
-            (11, queued_cross_output_move_dir("win-a", "right")),
-            (12, queued_cross_output_move_dir("win-a", "left")),
+            BatchedCommand::new(11, queued_cross_output_move_dir("win-a", "right")),
+            BatchedCommand::new(12, queued_cross_output_move_dir("win-a", "left")),
         ],
     );
     let reply = match outcome {
@@ -1016,7 +1016,10 @@ fn queued_cross_output_moves_split_captures_drain_in_order_without_transfer_in_f
     let first = queued_cross_output_lagging_capture(2);
     let (outcome, settlements) = engine.handle_report(
         &first,
-        &[(11, queued_cross_output_move_dir("win-a", "right"))],
+        &[BatchedCommand::new(
+            11,
+            queued_cross_output_move_dir("win-a", "right"),
+        )],
     );
     let right_reply = match outcome {
         WorldOutcome::Accepted(reply) => reply,
@@ -1032,7 +1035,10 @@ fn queued_cross_output_moves_split_captures_drain_in_order_without_transfer_in_f
     let second = queued_cross_output_lagging_capture(3);
     let (outcome, settlements) = engine.handle_report(
         &second,
-        &[(12, queued_cross_output_move_dir("win-a", "left"))],
+        &[BatchedCommand::new(
+            12,
+            queued_cross_output_move_dir("win-a", "left"),
+        )],
     );
     let reply = match outcome {
         WorldOutcome::Accepted(reply) => reply,
@@ -1060,10 +1066,10 @@ fn queued_cross_output_moves_alternating_eight_drain_in_order_without_transfer_i
     // returns to out-a with every settlement successful.
     let mut engine = queued_cross_output_bootstrap();
     let capture = queued_cross_output_lagging_capture(2);
-    let queued: Vec<(u64, WorldCommand)> = (0..8)
+    let queued: Vec<BatchedCommand> = (0..8)
         .map(|i| {
             let direction = if i % 2 == 0 { "right" } else { "left" };
-            (11 + i, queued_cross_output_move_dir("win-a", direction))
+            BatchedCommand::new(11 + i, queued_cross_output_move_dir("win-a", direction))
         })
         .collect();
     let (outcome, settlements) = engine.handle_report(&capture, &queued);
@@ -1111,7 +1117,10 @@ fn queued_cross_output_alternating_eight_separate_captures_drain_and_consume() {
         let capture = queued_cross_output_lagging_capture(capture_seq);
         let (outcome, settlements) = engine.handle_report(
             &capture,
-            &[(seq, queued_cross_output_move_dir("win-a", direction))],
+            &[BatchedCommand::new(
+                seq,
+                queued_cross_output_move_dir("win-a", direction),
+            )],
         );
         let reply = match outcome {
             WorldOutcome::Accepted(reply) => reply,
@@ -1235,7 +1244,10 @@ fn rapid_cross_output_sends_bound_member_predecessors() {
         let direction = if i % 2 == 0 { "right" } else { "left" };
         let (outcome, settlements) = engine.handle_report(
             &capture,
-            &[(seq, queued_cross_output_move_dir("win-a", direction))],
+            &[BatchedCommand::new(
+                seq,
+                queued_cross_output_move_dir("win-a", direction),
+            )],
         );
         let reply = match outcome {
             WorldOutcome::Accepted(reply) => reply,
@@ -1292,7 +1304,10 @@ fn member_predecessor_cap_overflow_fence_survives_pruning_until_consumption() {
         let capture = cross_output_capture_on(2 + i, &screens, vec![fact("win-a", "out-a", 0)]);
         let (outcome, settlements) = engine.handle_report(
             &capture,
-            &[(seq, queued_cross_output_move_dir("win-a", "right"))],
+            &[BatchedCommand::new(
+                seq,
+                queued_cross_output_move_dir("win-a", "right"),
+            )],
         );
         let reply = match outcome {
             WorldOutcome::Accepted(reply) => reply,
@@ -1393,7 +1408,10 @@ fn member_predecessor_cap_overflow_fence_survives_pruning_until_consumption() {
     let capture = cross_output_capture_on(24, &screens, vec![fact("win-a", "out-a", 0)]);
     let (outcome, settlements) = engine.handle_report(
         &capture,
-        &[(21, queued_cross_output_move_dir("win-a", "left"))],
+        &[BatchedCommand::new(
+            21,
+            queued_cross_output_move_dir("win-a", "left"),
+        )],
     );
     let _ = settlements;
     assert!(matches!(outcome, WorldOutcome::Accepted(_)), "{outcome:?}");
@@ -1496,7 +1514,10 @@ fn queued_cross_output_published_roundtrip() -> (
     let mut engine = queued_cross_output_bootstrap();
     let (right, first) = engine.handle_report(
         &queued_cross_output_lagging_capture(2),
-        &[(11, queued_cross_output_move_dir("win-a", "right"))],
+        &[BatchedCommand::new(
+            11,
+            queued_cross_output_move_dir("win-a", "right"),
+        )],
     );
     assert_eq!(
         first[0].disposition,
@@ -1508,7 +1529,10 @@ fn queued_cross_output_published_roundtrip() -> (
     let prior = right.transfers[0].clone();
     let (left, second) = engine.handle_report(
         &queued_cross_output_lagging_capture(3),
-        &[(12, queued_cross_output_move_dir("win-a", "left"))],
+        &[BatchedCommand::new(
+            12,
+            queued_cross_output_move_dir("win-a", "left"),
+        )],
     );
     assert_eq!(
         second[0].disposition,
@@ -1584,7 +1608,10 @@ fn queued_cross_output_latest_call_proof_survives_lagging_prior_arrival() {
         .unwrap();
     let (outcome, _) = control.handle_report(
         &queued_cross_output_lagging_capture(2),
-        &[(11, queued_cross_output_move_dir("win-a", "right"))],
+        &[BatchedCommand::new(
+            11,
+            queued_cross_output_move_dir("win-a", "right"),
+        )],
     );
     let WorldOutcome::Accepted(right) = outcome else {
         panic!("control right capture must accept");
@@ -1977,7 +2004,10 @@ fn queued_cross_output_nonimmediate_predecessor_needs_raw_own_evidence() {
         ] {
             let (outcome, settlements) = engine.handle_report(
                 &capture(seq - 9),
-                &[(seq, queued_cross_output_move_dir("win-a", direction))],
+                &[BatchedCommand::new(
+                    seq,
+                    queued_cross_output_move_dir("win-a", direction),
+                )],
             );
             assert_eq!(
                 settlements[0].disposition,

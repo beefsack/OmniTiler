@@ -406,10 +406,17 @@ impl WorldBroker {
         let inline_batch = inline_commands
             .into_iter()
             .enumerate()
-            .map(|(offset, command)| (inline_range.first + offset as u64, command));
-        let batch: Vec<(u64, tiler_core::world_report::WorldCommand)> = drained
+            .map(|(offset, mut entry)| {
+                entry.seq = inline_range.first + offset as u64;
+                entry
+            });
+        let batch: Vec<tiler_core::world_report::BatchedCommand> = drained
             .iter()
-            .map(|queued| (queued.global_seq, queued.command.clone()))
+            .map(|queued| tiler_core::world_report::BatchedCommand {
+                seq: queued.global_seq,
+                command: queued.command.clone(),
+                renderer_input: queued.renderer_input.clone(),
+            })
             .chain(inline_batch)
             .collect();
         let wake_epoch = self.wake_epoch;

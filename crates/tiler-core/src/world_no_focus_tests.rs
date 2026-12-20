@@ -14,8 +14,9 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandRejectKind, FocusDirectionalSubject, PresentationIngressV4, PresentationRowV4,
-    ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    BatchedCommand, CommandRejectKind, FocusDirectionalSubject, PresentationIngressV4,
+    PresentationRowV4, ScreenReport, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1588,7 +1589,7 @@ fn no_focus_held_source_refuses_without_mutation() {
 fn run_batched(
     engine: &mut WorldEngine,
     report: &WorldReportV4,
-    queued: &[(u64, WorldCommand)],
+    queued: &[BatchedCommand],
 ) -> (
     crate::world_report::WorldReplyV4,
     Vec<crate::world_report::BatchDisposition>,
@@ -1641,7 +1642,7 @@ fn same_batch_windowless_crossing_feeds_the_next_directional_press() {
             Some("out-a"),
             None,
         )),
-        &[(2, current_focus_command("right"))],
+        &[BatchedCommand::new(2, current_focus_command("right"))],
     );
     assert_eq!(settlements.len(), 2, "both presses settle: {settlements:?}");
     assert!(
