@@ -323,6 +323,15 @@ fn check_after_shown_invariants(shown: &AfterShown) -> Result<()> {
             return Err(ReplyValidationError::snapshot("encode-mismatch"));
         }
     }
+    // One scope cannot be both newly shown and departing in the same
+    // frozen binding: every producer parks departing views strictly
+    // away from the selected target.
+    if seen_selected
+        .iter()
+        .any(|scope| seen_departing.contains(scope))
+    {
+        return Err(ReplyValidationError::snapshot("encode-mismatch"));
+    }
     Ok(())
 }
 

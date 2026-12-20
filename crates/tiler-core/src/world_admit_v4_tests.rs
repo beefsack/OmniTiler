@@ -3355,6 +3355,60 @@ fn warp_request_validation_bounds_and_capability() {
 }
 
 #[test]
+fn after_shown_selected_departing_must_be_disjoint() {
+    use crate::world_reply_validation::validate_reply_v4;
+
+    let mut template = self::engine();
+    let r1 = observe(1, facts_pair(), "win-a");
+    let valid_reply = accepted_reply(1, admit(&mut template, &r1));
+
+    let scope = |out: &str, ws: &str| AfterShownScope {
+        out: OutputId(out.to_owned()),
+        ws: ws.to_owned(),
+    };
+    let request = |selected: Vec<AfterShownScope>, departing: Vec<AfterShownScope>| FocusRequest {
+        id: "focus-1".to_owned(),
+        target: WindowId("win-a".to_owned()),
+        issued_revision: 1,
+        cause: FocusRequestCause::ExplicitCommand,
+        output: OutputId("out-a".to_owned()),
+        workspace: "ws-1".to_owned(),
+        cmd_seq: Some(1),
+        after_shown: Some(AfterShown {
+            op: "op-1".to_owned(),
+            obs: 1,
+            members: Vec::new(),
+            views: Vec::new(),
+            selected,
+            departing,
+        }),
+    };
+    let with_request = |request: FocusRequest| {
+        let mut reply = valid_reply.clone();
+        reply.focus_request = Some(request);
+        reply
+    };
+
+    // A scope listed as both newly shown and departing refuses.
+    let overlapping = request(
+        vec![scope("out-a", "ws-1")],
+        vec![scope("out-a", "ws-1")],
+    );
+    let error = validate_reply_v4(&with_request(overlapping), None)
+        .expect_err("selected/departing overlap must refuse");
+    assert_eq!(error.kind, KIND_SNAPSHOT);
+    assert_eq!(error.message, "encode-mismatch");
+
+    // The same workspace id on a different output stays disjoint, and a
+    // genuinely departing scope away from the selected target passes.
+    let disjoint = request(
+        vec![scope("out-a", "ws-1")],
+        vec![scope("out-b", "ws-1"), scope("out-a", "ws-2")],
+    );
+    assert!(validate_reply_v4(&with_request(disjoint), None).is_ok());
+}
+
+#[test]
 fn unit_p_c5_size_and_wake_fences_beat_invalid_candidate() {
     use crate::world_admit_v4::{
         AdmissionGateDecision, CoreAdmissionGate, ExactInnerCheck, ExactInnerDecision,

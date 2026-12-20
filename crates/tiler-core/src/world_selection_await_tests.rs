@@ -15726,3 +15726,199 @@ fn select_then_follow_send_shared_retires_sibling_views_and_late_receipts_not_ex
         );
     }
 }
+
+fn follow_echo_mk(
+    seq: u64,
+    current: &str,
+    cmd: Option<(u64, WorldCommand)>,
+) -> WorldReportV4 {
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let (s, c) = match cmd {
+        Some((s, c)) => (Some(s), Some(c)),
+        None => (None, None),
+    };
+    let mut r = report(
+        seq,
+        vec![hfact("w0", "n0", 0, true)],
+        vec![],
+        s,
+        c,
+        vec![],
+        "",
+    );
+    r.native = vec![NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["n0".to_owned(), "n1".to_owned()],
+        current_native: Some(current.to_owned()),
+        occupancy: ["n0", "n1"]
+            .into_iter()
+            .map(|n| NativeOccupancy {
+                native: n.to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }];
+    r
+}
+
+#[test]
+fn follow_send_on_select_echo_does_not_depart_from_destination() {
+    // Observations settle before commands in one report: the echo of
+    // the select flight settles it during observation, and the
+    // follow-send in the same report must not replay the settled view
+    // or depart from the destination it already shows.
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let boot = accepted(&mut engine, &follow_echo_mk(1, "n0", None));
+    let logical = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let away = logical("n1");
+    let granted = accepted(
+        &mut engine,
+        &follow_echo_mk(
+            2,
+            "n0",
+            Some((
+                2,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(away.clone()),
+                },
+            )),
+        ),
+    );
+    assert!(
+        granted.transfers.iter().any(|t| t.operation_id == "op-2"
+            && matches!(t.kind, crate::world_report::TransferKind::View)),
+        "select flight in flight before the follow: {:?}",
+        granted.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-2"
+                && matches!(r.target.kind, crate::world_report::TransferKind::View)),
+        "pre-report select view is in flight: {:?}",
+        engine.world.settlement.retained
+    );
+    // Same report: the native current already echoes the destination
+    // (`away`) and the follow-send targets that same workspace. The
+    // observation settles the select flight first; the follow binds
+    // its own projection, selecting the destination and departing
+    // from nothing.
+    let mut following = follow_echo_mk(
+        3,
+        "n1",
+        Some((
+            3,
+            WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w0".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(away.clone()),
+                follow: true,
+            },
+        )),
+    );
+    following.focused_global = "w0".to_owned();
+    following.foreground_known = true;
+    let followed = accepted(&mut engine, &following);
+    assert!(
+        followed
+            .transfers
+            .iter()
+            .all(|t| !matches!(t.kind, crate::world_report::TransferKind::View)),
+        "settled select view is not replayed by the follow: {:?}",
+        followed.transfers
+    );
+    let shown = followed
+        .focus_request
+        .as_ref()
+        .expect("follow retains focus")
+        .after_shown
+        .as_ref()
+        .expect("follow freezes dependencies");
+    assert_eq!(
+        shown.selected,
+        vec![crate::world_report::AfterShownScope {
+            out: OutputId("out-a".to_owned()),
+            ws: away.clone(),
+        }],
+        "follow selects exactly the echoed destination: {shown:?}"
+    );
+    assert!(
+        shown.departing.is_empty(),
+        "effective view already at the destination departs from nothing: {shown:?}"
+    );
+    crate::world_reply_validation::validate_reply_v4(&followed, engine.capabilities())
+        .expect("follow destination reply validates");
+}
+
+#[test]
+fn native_free_follow_send_departing_stays_disjoint() {
+    let (mut engine, home, away) = select_setup();
+    let mut follow_report = report(
+        3,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![],
+        Some(3),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(home.clone()),
+            follow: true,
+        }),
+        vec![],
+        "w2",
+    );
+    follow_report.member_attempts = vec![MemberAttempt {
+        operation_id: "op-2".to_owned(),
+        window: WindowId("w2".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: away.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(home.clone()),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(away.clone()),
+        }),
+        attempt_ms: 7,
+    }];
+    let followed = accepted(&mut engine, &follow_report);
+    let shown = followed
+        .focus_request
+        .as_ref()
+        .expect("follow retains focus")
+        .after_shown
+        .as_ref()
+        .expect("follow freezes dependencies");
+    assert_eq!(
+        shown.selected,
+        vec![crate::world_report::AfterShownScope {
+            out: OutputId("out-a".to_owned()),
+            ws: home.clone(),
+        }],
+        "follow selects exactly its destination: {shown:?}"
+    );
+    assert!(
+        shown
+            .departing
+            .iter()
+            .all(|row| !(row.out.0 == "out-a" && row.ws == shown.selected[0].ws)),
+        "departing excludes the selected destination: {shown:?}"
+    );
+    crate::world_reply_validation::validate_reply_v4(&followed, engine.capabilities())
+        .expect("native-free follow-send reply validates");
+}
