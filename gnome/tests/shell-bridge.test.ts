@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 
 import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
-import { applyWorldReply } from "../src/apply";
+import { applyWorldReply, type ApplyHost } from "../src/apply";
 import { nextEmittedTracking } from "../src/capture-loop";
 import { compatUnmaximize, listWorkspaces, readMaximized } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
@@ -230,6 +230,60 @@ describe("apply fences", () => {
         assert.equal(outcome.frames.length, 0);
     });
 
+    it("toggle maximize twice restores the tile frame without a maximized frame write", () => {
+        // Finding 4 observable path (bus ord740/760): a controlled
+        // tile frame while native-maximized must never spend a
+        // move_resize_frame against the maximized geometry; the
+        // write would be a no-op whose readback equals the observed
+        // maximized rect and poisons core clamp memory for the
+        // unmaximize restore.
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(2, "OmniTilerTestWindow", { x: 10, y: 39, width: 753, height: 975 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["2", win]]);
+        const tile = { x: 10, y: 39, w: 753, h: 975 };
+        const work = { x: 0, y: 29, w: 1536, h: 995 };
+        const tileRow = (state: WorldReply["windows"][number]["state"]): WorldReply["windows"][number] => ({
+            win: "2", out: "o0", ws: "ws-a", alloc: [tile.x, tile.y, tile.w, tile.h], frame: [tile.x, tile.y, tile.w, tile.h],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state,
+        });
+        const host = applyHost({ windows, focused: null, scope: [] });
+        // Maximize on: state setter spends, frame lane voids this reply.
+        const onOutcome = applyWorldReply(host, replyShell([tileRow([
+            { property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: "9" },
+        ])]), new Map([["2", { ...observedFact("2", tile), maximized: false, maximizeFlags: 0 }]]), false);
+        assert.equal(onOutcome.states.length, 1);
+        assert.equal(onOutcome.frames.length, 0);
+        assert.equal(win.moveCalls.length, 0);
+        // Native geometry lands maximized, as observed live.
+        win.rect = { x: work.x, y: work.y, width: work.w, height: work.h };
+        // While maximized the broker keeps publishing the tile slot.
+        // No state target is controlled (hold/unreadable only), so
+        // the frame lane is the only writer: it must hold, not write
+        // the tile frame into the maximized window.
+        const heldOutcome = applyWorldReply(host, replyShell([tileRow([
+            { property: "maximized", value: true, auth: "hold", reason: "unreadable", cmdSeq: "9" },
+        ])]), new Map([["2", { ...observedFact("2", work), maximized: true, maximizeFlags: 3 }]]), false);
+        assert.equal(heldOutcome.frames.length, 0);
+        assert.equal(win.moveCalls.length, 0);
+        // Toggle off: unmaximize spends; Mutter keeps the work-area
+        // rect (live finding), so the restore is a later reply's
+        // frame write once native-unmaximized facts permit it.
+        const offOutcome = applyWorldReply(host, replyShell([tileRow([
+            { property: "maximized", value: false, auth: "controlled", reason: "", cmdSeq: "10" },
+        ])]), new Map([["2", { ...observedFact("2", work), maximized: true, maximizeFlags: 3 }]]), false);
+        assert.equal(offOutcome.states.length, 1);
+        assert.equal(offOutcome.frames.length, 0);
+        assert.equal(win.moveCalls.length, 0);
+        assert.equal(win.is_maximized(), false);
+        // Post-unmaximize wake: alloc is the tile again, native rect
+        // still the maximized rect. The frame write must fire now.
+        const restoreOutcome = applyWorldReply(host, replyShell([tileRow([])]), new Map([["2", observedFact("2", work)]]), false);
+        assert.equal(restoreOutcome.frames.length, 1);
+        assert.deepEqual(win.moveCalls, [[false, tile.x, tile.y, tile.w, tile.h]]);
+        assert.deepEqual(win.rect, { x: tile.x, y: tile.y, width: tile.w, height: tile.h });
+    });
     it("focus equality spends a no-call with focus-no-reason", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(33, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
@@ -907,7 +961,7 @@ describe("apply fences", () => {
         assert.equal(outcome.frames.length, 0);
     });
 
-    it("blocks show-dependent focus without calling activate", () => {
+    it("defers show-dependent focus without calling activate or spending it", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(39, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         const windows = new Map<string, WindowLike>([["39", win]]);
@@ -921,18 +975,14 @@ describe("apply fences", () => {
                 id: "fx-2", target: "39", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
                 afterShown: {
                     op: "op-9", obs: "1",
-                    members: [{ win: "39", out: "o0", ws: "w0", frame: null }],
+                    members: [{ win: "39", out: "o0", ws: "ws-a", frame: null }],
                     views: [], selected: [], departing: [],
                 },
             },
         });
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["39", observedFact("39", { x: 0, y: 0, w: 100, h: 100 })]]), false);
         assert.equal(win.activated, false);
-        assert.ok(outcome.focusFeedback !== null);
-        assert.equal(outcome.focusFeedback?.disposition.kind, "not-called");
-        if (outcome.focusFeedback?.disposition.kind === "not-called") {
-            assert.equal(outcome.focusFeedback.disposition.reason, "focus-show-blocked");
-        }
+        assert.equal(outcome.focusFeedback, null);
     });
 });
 
@@ -1394,6 +1444,320 @@ describe("primary-only member pin safety", () => {
         assert.deepEqual(rig.win.monitorCalls, []);
         assert.deepEqual(rig.win.workspaceCalls, []);
         assert.equal(outcome.members.length, 0);
+    });
+});
+
+describe("follow send view actuation", () => {
+    // Finding 5 (phys5): an inline send-relative with follow:true moved
+    // the member w0->w1 but the native current stayed w0. Core carries
+    // the follow view on the window transfer (follow:true) plus the
+    // frozen afterShown selection, never as a kind:"view" transfer;
+    // GNOME apply must switch the view under the same operation once
+    // the member proves homed, exactly as select-relative does through
+    // its kind:"view" transfer. The rig mirrors the trace: single
+    // proved primary o-A, wa1 active, mover homed at wa2, view still
+    // on wa1, an unreadable-selector twin proving the fail-closed
+    // !== false gate never blocks a proved primary.
+    function followRig(opts: {
+        selectorNull?: boolean;
+        viewAlreadyThere?: boolean;
+        homed?: boolean;
+        outputsView?: string;
+        activateThrows?: boolean;
+        memberFrame?: [number, number, number, number] | null;
+        overview?: boolean;
+    } = {}) {
+        const wsA1 = new FakeWorkspace(0);
+        const wsA2 = new FakeWorkspace(1);
+        const win = new FakeWindow(50, "App", { x: 10, y: 39, width: 753, height: 975 }, wsA2 as WorkspaceLike);
+        const state = {
+            view: (opts.viewAlreadyThere === true
+                ? { out: "o-A", ws: "wa2" }
+                : { out: "o-A", ws: "wa1" }) as { out: string; ws: string } | null,
+            membership: (opts.homed === false
+                ? { out: "o-A", ws: "wa1" }
+                : { out: "o-A", ws: "wa2" }) as { out: string; ws: string } | null,
+            dispatched: new Set<string>(),
+            activateCalls: 0,
+        };
+        const base = applyHost({
+            windows: new Map<string, WindowLike>([["50", win]]),
+            focused: null,
+            scope: [],
+            primaryOut: "o-A",
+            primaryOnly: true,
+            monitorIndexByOut: { "o-A": 0 },
+            workspaceObjects: { wa1: wsA1 as WorkspaceLike, wa2: wsA2 as WorkspaceLike },
+            liveView: { out: "o-A", ws: "wa1" },
+            liveMembership: (): { out: string; ws: string } | null => state.membership,
+        });
+        const host: ApplyHost = {
+            ...base,
+            overviewVisible: (): boolean => opts.overview === true,
+            workspacesOnlyOnPrimary: (): boolean | null => (opts.selectorNull === true ? null : true),
+            readLiveView: (): { out: string; ws: string } | null => state.view,
+            viewDispatched: (op: string): boolean => state.dispatched.has(op),
+            markViewDispatched: (op: string): void => { state.dispatched.add(op); },
+            pruneViewDispatched: (transfers): void => {
+                for (const op of state.dispatched) {
+                    if (!transfers.some((transfer) => transfer.op === op)) {
+                        state.dispatched.delete(op);
+                    }
+                }
+            },
+        };
+        wsA2.activate = (time: number): void => {
+            state.activateCalls += 1;
+            if (opts.activateThrows === true) {
+                throw new Error("activate refused");
+            }
+            wsA2.activatedAt = time;
+            state.view = { out: "o-A", ws: "wa2" };
+        };
+        const observed = new Map([["50", { ...observedFact("50", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "w1" }]]);
+        const moverRow: WorldReply["windows"][number] = {
+            win: "50", out: "o-A", ws: "ws-a2", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+        const reply = replyShell([moverRow], {
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-a2", out: "o-A", bind: "wa2", scope: { kind: "output", out: "o-A" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            obs: "1762",
+            outputs: [{ out: "o-A", view: opts.outputsView ?? "ws-a2", mode: "tiled", hold: "" }],
+            transfers: [{ op: "op-20", kind: "window", win: "50", out: "o-A", ws: "ws-a2", follow: true, held: false, cmdSeq: "20", parent: null }],
+            focusRequest: {
+                id: "focus-1745", target: "50", rev: "1745", cause: "explicit-command", out: "o-A", ws: "ws-a2", cmdSeq: "20",
+                afterShown: {
+                    op: "op-20", obs: "1762",
+                    members: [{ win: "50", out: "o-A", ws: "ws-a2", frame: opts.memberFrame === undefined ? null : opts.memberFrame }],
+                    views: [{ out: "o-A", ws: "ws-a2" }],
+                    selected: [{ out: "o-A", ws: "ws-a2" }],
+                    departing: [{ out: "o-A", ws: "ws-a1" }],
+                },
+            },
+        });
+        return { win, wsA1, wsA2, host, observed, reply, state };
+    }
+
+    it("switches to the follow target view under the window operation once homed", () => {
+        const rig = followRig();
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.wsA2.activatedAt, 42);
+        assert.equal(outcome.views.length, 1);
+        assert.equal(outcome.views[0]?.op, "op-20");
+        assert.deepEqual(outcome.views[0]?.post, { kind: "native", out: "o-A", ws: "wa2" });
+    });
+
+    it("still switches when the selector read is unreadable on the proved primary", () => {
+        const rig = followRig({ selectorNull: true });
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.wsA2.activatedAt, 42);
+        assert.equal(outcome.views.length, 1);
+    });
+
+    it("does not re-switch when the target view is already showing", () => {
+        const rig = followRig({ viewAlreadyThere: true });
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.wsA2.activatedAt, null);
+        assert.equal(outcome.views.length, 0);
+    });
+
+    it("defers the afterShown focus without spending it while arrival is unproven", () => {
+        const rig = followRig();
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(outcome.focusFeedback, null);
+    });
+
+    it("holds the follow view and the focus while the member is homed away, then retries unspent", () => {
+        const rig = followRig({ homed: false });
+        const held = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(held.views.length, 0);
+        assert.equal(held.focusFeedback, null);
+        assert.equal(rig.win.activated, false);
+        assert.equal(rig.state.dispatched.size, 0);
+        // Member lands homed on the next capture: the same retained
+        // operation now switches (the hold spent nothing).
+        rig.state.membership = { out: "o-A", ws: "wa2" };
+        const landed = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(landed.views.length, 1);
+    });
+
+    it("spends the afterShown focus on the second turn with genuine arrival brackets", () => {
+        const rig = followRig();
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(first.views.length, 1);
+        assert.equal(first.focusFeedback, null);
+        assert.equal(rig.win.activated, false);
+        const second = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(second.views.length, 0);
+        assert.equal(rig.win.activated, true);
+        const feedback = second.focusFeedback;
+        assert.ok(feedback !== null && feedback.disposition.kind === "called");
+        assert.equal(feedback.arrival.length, 1);
+        const bracket = feedback.arrival[0];
+        assert.equal(bracket?.win, "50");
+        assert.equal(bracket?.obs, "1762");
+        assert.deepEqual(bracket?.home, { out: "o-A", ws: "wa2" });
+        assert.deepEqual(bracket?.frame, [10, 39, 753, 975]);
+        for (const sample of [bracket?.before, bracket?.after]) {
+            assert.deepEqual(sample, {
+                obs: "1762",
+                lifetimeMatched: true,
+                visible: true,
+                suppressionOwned: false,
+                minimized: false,
+                hostHidden: false,
+            });
+        }
+    });
+
+    it("defers focus when the frozen frame does not match the live frame", () => {
+        const rig = followRig({ viewAlreadyThere: true, memberFrame: [0, 0, 1, 1] });
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(rig.win.activated, false);
+    });
+
+    it("never re-activates a dispatched follow view when the setter throws (bounded retry)", () => {
+        const rig = followRig({ activateThrows: true });
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(first.views.length, 1);
+        assert.deepEqual(first.views[0]?.disposition, { kind: "called", setter: "threw" });
+        assert.deepEqual([...rig.state.dispatched], ["op-20"]);
+        const second = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(second.views.length, 0);
+        // The op still lives in the retained publication, so its
+        // guard is retained: omission never prunes (prod apply only
+        // runs on complete publications; incomplete/stale replies
+        // never reach it). A later complete publication without the
+        // op proves settlement/supersession and retires the guard.
+        assert.deepEqual([...rig.state.dispatched], ["op-20"]);
+        const settled = replyShell(rig.reply.windows, { ...rig.reply, transfers: [] });
+        applyWorldReply(rig.host, settled, rig.observed, false);
+        assert.equal(rig.state.dispatched.size, 0);
+    });
+
+    it("prunes dispatched retention even when overview defers actuation", () => {
+        const rig = followRig({ overview: true });
+        rig.state.dispatched.add("op-20");
+        const settled = replyShell(rig.reply.windows, { ...rig.reply, transfers: [] });
+        const outcome = applyWorldReply(rig.host, settled, rig.observed, false);
+        assert.equal(outcome.deferredOverview, true);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(rig.state.dispatched.size, 0);
+    });
+
+    it("holds the follow view when reply.outputs.view no longer names the transfer target", () => {
+        const rig = followRig({ outputsView: "ws-a1" });
+        const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(outcome.views.length, 0);
+        assert.equal(outcome.focusFeedback, null);
+    });
+
+    it("proves a static-secondary selected scope without a primary-labelled live view", () => {
+        const win = new FakeWindow(50, "App", { x: 10, y: 39, width: 753, height: 975 }, null);
+        const host = applyHost({
+            windows: new Map<string, WindowLike>([["50", win]]),
+            focused: null,
+            scope: [],
+            primaryOut: "o-A",
+            primaryOnly: true,
+            monitorIndexByOut: { "o-A": 0, "o-B": 1 },
+            liveView: { out: "o-A", ws: "wa1" },
+            liveMembership: (): { out: string; ws: string } | null => ({ out: "o-B", ws: "wb1" }),
+        });
+        const row: WorldReply["windows"][number] = {
+            win: "50", out: "o-B", ws: "ws-b1", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+        const reply = replyShell([row], {
+            obs: "1762",
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b1", out: "o-B", bind: "", scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [
+                { out: "o-A", view: "ws-a1", mode: "tiled", hold: "" },
+                { out: "o-B", view: "ws-b1", mode: "tiled", hold: "" },
+            ],
+            focusRequest: {
+                id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b1", cmdSeq: "9",
+                afterShown: {
+                    op: "op-9", obs: "1762",
+                    members: [{ win: "50", out: "o-B", ws: "ws-b1", frame: null }],
+                    views: [{ out: "o-B", ws: "ws-b1" }],
+                    selected: [{ out: "o-B", ws: "ws-b1" }],
+                    departing: [],
+                },
+            },
+        });
+        const observed = new Map([["50", observedFact("50", { x: 10, y: 39, w: 753, h: 975 })]]);
+        const outcome = applyWorldReply(host, reply, observed, false);
+        assert.equal(win.activated, true);
+        assert.equal(outcome.focusFeedback?.disposition.kind, "called");
+        assert.equal(outcome.focusFeedback?.arrival.length, 1);
+        assert.deepEqual(outcome.focusFeedback?.arrival[0]?.home, { out: "o-B", ws: "wb1" });
+        assert.equal(outcome.focusFeedback?.arrival[0]?.before.visible, true);
+    });
+
+    it("proves an all-outputs secondary scope through the shared active native", () => {
+        const win = new FakeWindow(50, "App", { x: 10, y: 39, width: 753, height: 975 }, null);
+        const host = applyHost({
+            windows: new Map<string, WindowLike>([["50", win]]),
+            focused: null,
+            scope: [],
+            primaryOut: "o-A",
+            primaryOnly: false,
+            monitorIndexByOut: { "o-A": 0, "o-B": 1 },
+            liveView: { out: "o-A", ws: "wb2" },
+            liveMembership: (): { out: string; ws: string } | null => ({ out: "o-B", ws: "wb2" }),
+        });
+        const row: WorldReply["windows"][number] = {
+            win: "50", out: "o-B", ws: "ws-b2", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+        const reply = replyShell([row], {
+            obs: "1762",
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b2", out: "o-B", bind: "wb2", scope: { kind: "output", out: "o-B" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [
+                { out: "o-A", view: "ws-a1", mode: "tiled", hold: "" },
+                { out: "o-B", view: "ws-b2", mode: "tiled", hold: "" },
+            ],
+            focusRequest: {
+                id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b2", cmdSeq: "9",
+                afterShown: {
+                    op: "op-9", obs: "1762",
+                    members: [{ win: "50", out: "o-B", ws: "ws-b2", frame: null }],
+                    views: [{ out: "o-B", ws: "ws-b2" }],
+                    selected: [{ out: "o-B", ws: "ws-b2" }],
+                    departing: [],
+                },
+            },
+        });
+        const observed = new Map([["50", observedFact("50", { x: 10, y: 39, w: 753, h: 975 })]]);
+        const outcome = applyWorldReply(host, reply, observed, false);
+        assert.equal(win.activated, true);
+        assert.equal(outcome.focusFeedback?.disposition.kind, "called");
+        assert.equal(outcome.focusFeedback?.arrival.length, 1);
+        assert.equal(outcome.focusFeedback?.arrival[0]?.before.visible, true);
+        assert.deepEqual(outcome.focusFeedback?.arrival[0]?.home, { out: "o-B", ws: "wb2" });
     });
 });
 

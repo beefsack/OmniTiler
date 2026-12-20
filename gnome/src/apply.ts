@@ -30,10 +30,13 @@ import type {
     WorldStateAttempt,
     WorldViewAttempt,
     WorldCreationAttempt,
+    WorldVisibilitySample,
+    WorldAfterShown,
 } from "../../ts/world-client/src/index";
+import { compareU64, isCanonicalU64 } from "../../ts/world-client/src/index";
 import { compatActivateWorkspace, compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, readFrameRect } from "./compat";
 import { silentLogger, type OmnitilerLogger } from "./log";
-import { windowLivenessOk, type ObservedWindowFact } from "./observe";
+import { stableSequenceId, windowLivenessOk, type ObservedWindowFact } from "./observe";
 
 export interface ApplyHost {
     readonly displayLastUserTime: () => number;
@@ -80,6 +83,16 @@ export interface ApplyHost {
     // wall time.
     readonly nowMs: () => string;
     readonly nextFrameAttemptId: () => string;
+    // Follow-view spend-once fence (optional; absent reads as
+    // undispatched): production arms the op before the native
+    // activation so a refused/threw/async view write never
+    // re-activates under the same retained operation, mirroring
+    // KWin's dispatchedOps. Cleared with the generation.
+    readonly viewDispatched?: (op: string) => boolean;
+    readonly markViewDispatched?: (op: string) => void;
+    // Retire dispatched ops core no longer publishes (see the prune
+    // in applyWorldReply); absent reads as retain-to-generation-end.
+    readonly pruneViewDispatched?: (transfers: WorldReply["transfers"]) => void;
     readonly log?: OmnitilerLogger;
 }
 
@@ -129,6 +142,22 @@ export function applyWorldReply(
     const log: OmnitilerLogger = host.log ?? silentLogger;
     const out: ApplyOutcome = { deferredOverview: false, stopped: false, focusFeedback: null, frames: [], members: [], views: [], states: [], creations: [], deferredCreations: [] };
 
+    // Bound dispatched-op retention to live operations, before and
+    // independent of the overview veto below: retention depends only
+    // on publication completeness, never on actuation. Production
+    // only reaches apply on a fresh ready non-stale publication
+    // (the capture loop gates both), where transfers projects every
+    // retained window flight - held and follow-stripped alike; only
+    // a static standalone view is omitted. An op absent there has
+    // settled or been superseded and is never republished
+    // (operation ids are not reused), so its spend-once guard
+    // retires. Flights temporarily omitted from incomplete or stale
+    // replies never reach apply, so omission alone never prunes.
+    try {
+        host.pruneViewDispatched?.(reply.transfers);
+    } catch (error) {
+        void error;
+    }
     try {
         if (host.overviewVisible()) {
             out.deferredOverview = true;
@@ -165,8 +194,244 @@ export function applyWorldReply(
         return listed ? win : null;
     };
 
+    // Shared live-view proof for one (output, native workspace) pair,
+    // used by the afterShown scope/bracket checks and the follow lane.
+    // The primary-labelled readLiveView can only name its own output, so
+    // per-scope proof follows the GNOME workspace model instead: a
+    // proved static secondary (selector positively true, output not the
+    // proved primary) always shows its sole logical workspace; under a
+    // positively read all-outputs selector every output shares the one
+    // global active native; under the restrictive reading (true or
+    // unreadable) only the primary-labelled read proves, for its own
+    // output only. Unreadable reads never prove.
+    const liveScopeShows = (out: string, native: string | null): boolean => {
+        let selector: boolean | null = null;
+        let primary: string | null = null;
+        try {
+            selector = host.workspacesOnlyOnPrimary();
+        } catch (error) {
+            void error;
+            selector = null;
+        }
+        try {
+            primary = host.primaryOutputId();
+        } catch (error) {
+            void error;
+            primary = null;
+        }
+        if (selector === true && primary !== null && out !== primary) {
+            return true;
+        }
+        if (native === null || native === "") {
+            return false;
+        }
+        let view: { out: string; ws: string } | null = null;
+        try {
+            view = host.readLiveView();
+        } catch (error) {
+            void error;
+            view = null;
+        }
+        if (view === null) {
+            return false;
+        }
+        if (selector === false) {
+            return view.ws === native;
+        }
+        return view.out === out && view.ws === native;
+    };
+
+    const isStaticSecondary = (out: string): boolean => {
+        try {
+            const primary = host.primaryOutputId();
+            return host.workspacesOnlyOnPrimary() === true && primary !== null && out !== primary;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    };
+
+    // Genuine arrival brackets, KWin-shaped: core proves a spent
+    // afterShown focus only from before/after visibility samples
+    // bracketing the member's live home/frame reads at the reply
+    // watermark, so an empty arrival could never settle proven.
+    // Lifetime binds the listed ref to the subject's own stable id;
+    // visible is true only on a positive shown witness (not
+    // minimized/host-hidden and homed on the showing workspace),
+    // false only on proven minimized/host-hidden, else null.
+    const bracketObs: string | null = isCanonicalU64(reply.obs) ? reply.obs : null;
+    const sampleVisibility = (winId: string, win: WindowLike): WorldVisibilitySample | null => {
+        if (bracketObs === null) {
+            return null;
+        }
+        let listed: boolean | null = null;
+        try {
+            listed = host.isStillListed(win);
+        } catch (error) {
+            void error;
+            listed = null;
+        }
+        const selfId = stableSequenceId(win);
+        let lifetimeMatched: boolean | null = null;
+        if (listed === null) {
+            lifetimeMatched = null;
+        } else if (!listed) {
+            lifetimeMatched = false;
+        } else {
+            lifetimeMatched = selfId === null ? null : selfId === winId;
+        }
+        let minimized: boolean | null = null;
+        let hostHidden: boolean | null = null;
+        try {
+            minimized = win.minimized === true ? true : win.minimized === false ? false : null;
+        } catch (error) {
+            void error;
+            minimized = null;
+        }
+        try {
+            hostHidden = typeof win.is_hidden === "function"
+                ? (win.is_hidden() === true ? true : win.is_hidden() === false ? false : null)
+                : null;
+        } catch (error) {
+            void error;
+            hostHidden = null;
+        }
+        let visible: boolean | null = null;
+        if (minimized === true || hostHidden === true) {
+            visible = false;
+        } else if (minimized === false && hostHidden === false) {
+            let home: { out: string; ws: string } | null = null;
+            try {
+                home = host.readLiveMembership(win);
+            } catch (error) {
+                void error;
+                home = null;
+            }
+            if (home !== null && liveScopeShows(home.out, home.ws)) {
+                visible = true;
+            }
+        }
+        return {
+            obs: bracketObs,
+            lifetimeMatched,
+            visible,
+            suppressionOwned: false,
+            minimized,
+            hostHidden,
+        };
+    };
+
+    const sampleBracket = (winId: string, win: WindowLike): WorldArrivalBracket | null => {
+        if (bracketObs === null) {
+            return null;
+        }
+        const before = sampleVisibility(winId, win);
+        if (before === null) {
+            return null;
+        }
+        let home: { out: string; ws: string } | null = null;
+        try {
+            const live = host.readLiveMembership(win);
+            home = live !== null && live.out !== "" && live.ws !== "" ? { out: live.out, ws: live.ws } : null;
+        } catch (error) {
+            void error;
+            home = null;
+        }
+        let frame: [number, number, number, number] | null = null;
+        try {
+            const live = host.readLiveFrame(win);
+            frame = live !== null
+                && Number.isInteger(live.x) && Number.isInteger(live.y)
+                && Number.isInteger(live.w) && Number.isInteger(live.h)
+                ? [live.x, live.y, live.w, live.h]
+                : null;
+        } catch (error) {
+            void error;
+            frame = null;
+        }
+        const after = sampleVisibility(winId, win);
+        if (after === null) {
+            return null;
+        }
+        return { win: winId, obs: bracketObs, before, home, frame, after };
+    };
+    // Selection readiness for one focus request carrying frozen
+    // afterShown dependencies, judged before any focus spend: only
+    // the frozen projection proves, sampled through genuine brackets
+    // at this reply's watermark. Anything merely absent, stale, or
+    // unreadable defers (not-ready): the envelope stays unspent with
+    // no feedback row, so a later capture reevaluates the same id and
+    // sibling actuation proceeds this turn. A member homed in a
+    // departing scope defers; departing scopes themselves prove
+    // nothing (an echo still naming them is the expected lag).
+    const checkSelectionReady = (
+        after: WorldAfterShown,
+    ): { status: "proven" | "not-ready"; arrival: WorldArrivalBracket[] } => {
+        const notReady = { status: "not-ready" as const, arrival: [] as WorldArrivalBracket[] };
+        if (bracketObs === null || !isCanonicalU64(after.obs) || compareU64(reply.obs, after.obs) < 0) {
+            return notReady;
+        }
+        const arrival: WorldArrivalBracket[] = [];
+        for (const member of after.members) {
+            if (after.departing.some((s) => s.out === member.out && s.ws === member.ws)) {
+                return notReady;
+            }
+            const win = resolveLive(member.win);
+            const row = reply.workspaces.find((w) => w.id === member.ws && w.out === member.out);
+            if (win === null || row === undefined) {
+                return notReady;
+            }
+            const bracket = sampleBracket(member.win, win);
+            if (bracket === null) {
+                return notReady;
+            }
+            const native = row.bind !== "" ? row.bind : null;
+            const staticScope = isStaticSecondary(member.out);
+            if (bracket.home === null || bracket.home.out !== member.out
+                || (!staticScope && (native === null || bracket.home.ws !== native))) {
+                return notReady;
+            }
+            if (member.frame === null) {
+                if (bracket.frame === null) {
+                    return notReady;
+                }
+            } else if (bracket.frame === null
+                || bracket.frame[0] !== member.frame[0] || bracket.frame[1] !== member.frame[1]
+                || bracket.frame[2] !== member.frame[2] || bracket.frame[3] !== member.frame[3]) {
+                return notReady;
+            }
+            if (bracket.before.lifetimeMatched !== true || bracket.before.minimized !== false
+                || bracket.before.hostHidden !== false || bracket.before.visible !== true
+                || bracket.after.lifetimeMatched !== true || bracket.after.minimized !== false
+                || bracket.after.hostHidden !== false || bracket.after.visible !== true) {
+                return notReady;
+            }
+            arrival.push(bracket);
+        }
+        for (const scope of [...after.views, ...after.selected]) {
+            const row = reply.workspaces.find((w) => w.id === scope.ws && w.out === scope.out);
+            if (row === undefined) {
+                return notReady;
+            }
+            if (!liveScopeShows(scope.out, row.bind !== "" ? row.bind : null)) {
+                return notReady;
+            }
+        }
+        return { status: "proven", arrival };
+    };
+
     const focusRequest = reply.focusRequest;
-    if (focusRequest !== null) {
+    let provenArrival: WorldArrivalBracket[] = [];
+    let focusDeferred = false;
+    if (focusRequest !== null && focusRequest.afterShown !== null) {
+        const ready = checkSelectionReady(focusRequest.afterShown);
+        if (ready.status === "proven") {
+            provenArrival = ready.arrival;
+        } else {
+            focusDeferred = true;
+        }
+    }
+    if (focusRequest !== null && !focusDeferred) {
         const targetId = focusRequest.target;
         let pre: string | null = null;
         try {
@@ -181,7 +446,7 @@ export function applyWorldReply(
         let called = false;
         let setter: FrameSetter = "refused";
         let post: string | null = null;
-        let arrival: WorldArrivalBracket[] = [];
+        let arrival: WorldArrivalBracket[] = provenArrival;
         if (win === null) {
             noCallReason = "focus-identity-stale";
         } else if (observedByWin.get(targetId) === undefined || observedRow === undefined) {
@@ -201,12 +466,9 @@ export function applyWorldReply(
                 fullscreen = null;
                 minimized = null;
             }
-            // afterShown requests arrival proof (shown/suppression
-            // bracketing) this host cannot produce on Wayland: never
-            // invent a bracket, spend a truthful no-call instead.
-            if (focusRequest.afterShown !== null) {
-                noCallReason = "focus-show-blocked";
-            }
+            // A proven afterShown spends through the ordinary gates
+            // below riding the genuine brackets sampled above; core
+            // settles arrival from those facts, never from the setter.
             // Hover fence: a retained focus-follows-cursor request
             // is only as live as the host lane that minted it. Core
             // revalidates its retained request against game,
@@ -450,6 +712,26 @@ export function applyWorldReply(
                     void error;
                 }
                 if (!liveUnminimized || observed.minimized) {
+                    veto = true;
+                }
+                // Maximized fence: a native-maximized window owns
+                // its frame. A move_resize_frame here is a no-op
+                // whose readback equals the observed maximized
+                // rect; reported to core as an accepted layout
+                // attempt it pins a clamp memory for the tile
+                // target and then suppresses the unmaximize
+                // restore. Hold silently (frame-visible class:
+                // veto logs, no fabricated receipt) until the
+                // fresh maximized fact clears; unreadable reads
+                // and observed-maximized rows veto the same way.
+                let liveMaximized: boolean | null = null;
+                try {
+                    liveMaximized = host.readLiveMaximized(win);
+                } catch (error) {
+                    void error;
+                    liveMaximized = null;
+                }
+                if (liveMaximized !== false || observed.maximized === true) {
                     veto = true;
                 }
                 if (liveNow.x !== observed.rect.x || liveNow.y !== observed.rect.y || liveNow.w !== observed.rect.w || liveNow.h !== observed.rect.h) {
@@ -1031,6 +1313,130 @@ export function applyWorldReply(
             disposition: { kind: "called", setter: setterOf(ok, threw) },
             pre: ref,
             post,
+            attemptMs: host.nowMs(),
+        });
+    }
+
+    // Follow views: a send-follow window transfer carries its view
+    // switch on the same operation (core mints no kind:"view"
+    // transfer for it; the frozen afterShown selection owns the
+    // obligation). Once the member proves homed at the translated
+    // target, switch the view under that operation with the same
+    // proved-primary gate as the view lane below; an already-showing
+    // target needs no write and no row. A superseded outputs.view
+    // fence and a spend-once dispatched guard bound retries to one
+    // native write per operation per generation. Every other fence
+    // failure holds silently for the next capture.
+    for (const transfer of reply.transfers) {
+        if (transfer.kind !== "window" || transfer.follow !== true || transfer.held === true) {
+            continue;
+        }
+        if (reply.transfers.some((t) => t.kind === "view" && t.out === transfer.out && t.ws === transfer.ws)) {
+            continue;
+        }
+        // Superseded-target fence: only a follow whose transfer
+        // target is still the reply's current logical view for the
+        // output may switch it; a retained flight published after
+        // its binding moved on never reasserts the old view.
+        const outRow = reply.outputs.find((o) => o.out === transfer.out);
+        if (outRow === undefined || outRow.view !== transfer.ws) {
+            continue;
+        }
+        const win = resolveLive(transfer.win);
+        if (win === null) {
+            continue;
+        }
+        const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
+        const targetNative = targetRow?.bind ?? "";
+        if (targetNative === "") {
+            continue;
+        }
+        let primaryOnly = false;
+        let primaryOut: string | null = null;
+        try {
+            primaryOnly = host.workspacesOnlyOnPrimary() !== false;
+            primaryOut = host.primaryOutputId();
+        } catch (error) {
+            void error;
+            continue;
+        }
+        if (primaryOnly && (primaryOut === null || transfer.out !== primaryOut)) {
+            continue;
+        }
+        let home: { out: string; ws: string } | null = null;
+        try {
+            home = host.readLiveMembership(win);
+        } catch (error) {
+            void error;
+            home = null;
+        }
+        if (home === null || home.out !== transfer.out || home.ws !== targetNative) {
+            continue;
+        }
+        let view: { out: string; ws: string } | null = null;
+        try {
+            view = host.readLiveView();
+        } catch (error) {
+            void error;
+            view = null;
+        }
+        if (liveScopeShows(transfer.out, targetNative)) {
+            continue;
+        }
+        // Spend-once (bounded retry): an op already dispatched this
+        // generation never re-activates, so a refused/threw/async
+        // landing cannot fight a user switch-back turn after turn.
+        // An unreadable dispatch read holds silently, never writes.
+        let alreadyDispatched = false;
+        try {
+            alreadyDispatched = host.viewDispatched?.(transfer.op) === true;
+        } catch (error) {
+            void error;
+            continue;
+        }
+        if (alreadyDispatched) {
+            continue;
+        }
+        let targetWs: WorkspaceLike | null = null;
+        try {
+            targetWs = host.resolveWorkspaceByNativeId(targetNative);
+        } catch (error) {
+            void error;
+            targetWs = null;
+        }
+        if (targetWs === null) {
+            continue;
+        }
+        try {
+            host.markViewDispatched?.(transfer.op);
+        } catch (error) {
+            void error;
+        }
+        const preRef = view === null ? null : { kind: "native" as const, out: view.out, ws: view.ws };
+        let ok = false;
+        let threw = false;
+        try {
+            ok = compatActivateWorkspace(targetWs, host.displayLastUserTime());
+        } catch (error) {
+            void error;
+            threw = true;
+        }
+        let postRef: { kind: "native"; out: string; ws: string } | null = null;
+        try {
+            const after = host.readLiveView();
+            postRef = after === null ? null : { kind: "native" as const, out: after.out, ws: after.ws };
+        } catch (error) {
+            void error;
+            postRef = null;
+        }
+        out.views.push({
+            op: transfer.op,
+            out: transfer.out,
+            ws: transfer.ws,
+            disposition: { kind: "called", setter: setterOf(ok, threw) },
+            pre: preRef,
+            post: postRef,
+            base: preRef,
             attemptMs: host.nowMs(),
         });
     }

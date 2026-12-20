@@ -783,7 +783,7 @@ export class GnomePresentationAdapter {
             ? presentation
             : { ...presentation, border: effectiveBorder, underlay: effectiveUnderlay };
         if (structuralMismatch) {
-            this.port.log.warn("event=presentation-structurally-fenced-hidden");
+            this.port.log.debug("event=presentation-structurally-fenced-hidden");
         }
         this.suspendedOutput = presentation.suspendedOutput;
         const previewEnabled = this.previewEnabled();

@@ -493,6 +493,7 @@ export interface AdapterHarnessState {
     tokens: Map<unknown, string>;
     group: unknown;
     warns: string[];
+    debugs: string[];
 }
 
 export function makeAdapterHarness(): {
@@ -528,9 +529,10 @@ export function makeAdapterHarness(): {
         tokens: new Map(),
         group: null,
         warns: [],
+        debugs: [],
     };
     const logger = {
-        debug: (): void => undefined,
+        debug: (m: string): void => { state.debugs.push(m); },
         info: (): void => undefined,
         warn: (m: string): void => { state.warns.push(m); },
         error: (): void => undefined,

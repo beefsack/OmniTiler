@@ -171,6 +171,9 @@ export interface RuntimeState {
     adapterCounter: number;
     retained: RetainedAttempts;
     creationSpent: Set<string>;
+    // Follow-view ops already dispatched this generation (armed
+    // before the native activation; spend-once per operation).
+    viewDispatched: Set<string>;
     pendingCreations: DeferredCreationAttempt[];
     workspaceIds: WorkspaceLifetimeIds;
     liveIndex: Map<string, WindowLike>;
@@ -275,6 +278,7 @@ export function createState(): RuntimeState {
         adapterCounter: 0,
         retained: { frames: [], members: [], views: [], states: [], creations: [], focus: [] },
         creationSpent: new Set<string>(),
+        viewDispatched: new Set<string>(),
         pendingCreations: [],
         workspaceIds: new WorkspaceLifetimeIds(),
         liveIndex: new Map<string, WindowLike>(),
@@ -308,6 +312,7 @@ export function createState(): RuntimeState {
 export function clearRetained(state: RuntimeState): void {
     state.retained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
     state.creationSpent.clear();
+    state.viewDispatched.clear();
     state.pendingCreations = [];
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.

@@ -240,6 +240,22 @@ export function applyHost(state: RuntimeState): ApplyHost {
         nativeDynamicRoster: (): boolean => readMutterBool(state, "dynamic-workspaces"),
         inventoryComplete: (): boolean => state.lastObserved?.complete === true,
         creationSpent: (op: string): boolean => state.creationSpent.has(op),
+        viewDispatched: (op: string): boolean => state.viewDispatched.has(op),
+        markViewDispatched: (op: string): void => { state.viewDispatched.add(op); },
+        pruneViewDispatched: (transfers): void => {
+            if (state.viewDispatched.size === 0) {
+                return;
+            }
+            const liveOps = new Set<string>();
+            for (const { op } of transfers) {
+                liveOps.add(op);
+            }
+            for (const op of state.viewDispatched) {
+                if (!liveOps.has(op)) {
+                    state.viewDispatched.delete(op);
+                }
+            }
+        },
         rosterNativeIds: (): string[] | null => {
             // M3: an unreadable roster propagates null so creation
             // vetoes, never fabricating an empty `before` roster.

@@ -435,6 +435,8 @@ describe("extension enable/disable sequencing", () => {
         state.structural = "1";
         adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(again.witness) }));
         assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, false);
+        assert.deepEqual(state.warns.filter((m) => m.includes("structurally-fenced")), []);
+        assert.ok(state.debugs.includes("event=presentation-structurally-fenced-hidden"));
     });
 
     it("M3: fullscreen loss retires affected shapes; exit and restack never resurrect", () => {
