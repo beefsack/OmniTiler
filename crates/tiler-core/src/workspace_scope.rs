@@ -566,10 +566,27 @@ impl ScopeHistory {
         self.previous.get(output).cloned()
     }
 
-    /// Whether any logical previous-view history names this workspace.
+    /// Whether any recorded history names this workspace for this
+    /// output: the per-output observed (`previous`/`baseline`) and
+    /// logical pairs are keyed by output, so the workspace must match
+    /// the value stored under `output`; the shared twins name it
+    /// directly. Provenance for retained-resume pristine checks: any
+    /// naming history makes an otherwise empty workspace stateful.
     #[must_use]
-    pub(crate) fn has_logical_history(&self, workspace: &str) -> bool {
-        self.logical_previous.contains_key(workspace)
+    pub(crate) fn names_workspace(&self, output: &str, workspace: &str) -> bool {
+        self.previous
+            .get(output)
+            .is_some_and(|value| value == workspace)
+            || self
+                .baseline
+                .get(output)
+                .is_some_and(|value| value == workspace)
+            || self
+                .logical_previous
+                .get(output)
+                .is_some_and(|value| value == workspace)
+            || self.shared_previous.as_deref() == Some(workspace)
+            || self.shared_baseline.as_deref() == Some(workspace)
             || self.shared_logical_previous.as_deref() == Some(workspace)
     }
 

@@ -252,12 +252,20 @@ fn snapshot_homes(world: &WorldState) -> BTreeMap<WindowId, DomainKey> {
 }
 
 /// Per-workspace provenance for one snapshot: pristine empties (no home,
-/// not the selected view, default tiling, no write-affecting history).
+/// not the selected view, configured default tiling, no write-affecting
+/// history). An absent tiling entry means tiled, so pristine compares
+/// the effective mode against the connection's configured default.
 fn snapshot_workspaces(
     world: &WorldState,
     homes: &BTreeMap<WindowId, DomainKey>,
+    default_tiled: bool,
 ) -> Vec<RetainedWorkspace> {
     let home_domains: BTreeSet<&DomainKey> = homes.values().collect();
+    let default_mode = if default_tiled {
+        TilingMode::Tiled
+    } else {
+        TilingMode::Floating
+    };
     let mut workspaces = Vec::new();
     for (output, ring) in &world.workspace.mapping {
         for workspace in ring {
@@ -265,16 +273,16 @@ fn snapshot_workspaces(
                 output: OutputId(output.clone()),
                 workspace: crate::directional::WorkspaceId(workspace.clone()),
             };
+            let effective_mode = world
+                .workspace
+                .tiling
+                .get(&domain)
+                .copied()
+                .unwrap_or(TilingMode::Tiled);
             let pristine = !home_domains.contains(&domain)
                 && world.workspace.views.get(output) != Some(workspace)
-                && world
-                    .workspace
-                    .tiling
-                    .get(&domain)
-                    .is_none_or(|mode| *mode == TilingMode::Tiled)
-                && world.workspace.history.previous(output).as_deref() != Some(workspace.as_str())
-                && world.workspace.history.baseline(output).as_deref() != Some(workspace.as_str())
-                && !world.workspace.history.has_logical_history(workspace);
+                && effective_mode == default_mode
+                && !world.workspace.history.names_workspace(output, workspace);
             workspaces.push(RetainedWorkspace { domain, pristine });
         }
     }
@@ -288,6 +296,7 @@ fn capture_snapshot(
     report: &WorldReportV4,
     world: &WorldState,
     caps: &HostCapabilities,
+    default_tiled: bool,
 ) -> Option<RetainedSnapshot> {
     if !caps.host_owned
         || !report.inventory_complete
@@ -334,7 +343,7 @@ fn capture_snapshot(
     for home in homes.values() {
         bound_native.get(&(home.output.0.as_str(), home.workspace.0.as_str()))?;
     }
-    let workspaces = snapshot_workspaces(world, &homes);
+    let workspaces = snapshot_workspaces(world, &homes, default_tiled);
     Some(RetainedSnapshot {
         orders,
         physical_order: physical,
@@ -356,7 +365,11 @@ fn capture_snapshot(
 /// the current indexed bindings — otherwise the caller refuses the
 /// hint without mutation. Indexed O(n log n), suspend-time only: no
 /// durable model copy rides hot reports.
-fn rebind_snapshot_to_world(snapshot: &mut RetainedSnapshot, world: &WorldState) -> bool {
+fn rebind_snapshot_to_world(
+    snapshot: &mut RetainedSnapshot,
+    world: &WorldState,
+    default_tiled: bool,
+) -> bool {
     let mut verified_native: BTreeSet<(&str, &str)> = BTreeSet::new();
     for (output, order) in &snapshot.orders {
         for native in order {
@@ -379,7 +392,7 @@ fn rebind_snapshot_to_world(snapshot: &mut RetainedSnapshot, world: &WorldState)
             return false;
         }
     }
-    let workspaces = snapshot_workspaces(world, &homes);
+    let workspaces = snapshot_workspaces(world, &homes, default_tiled);
     snapshot.native_map = native_map;
     snapshot.homes = homes;
     snapshot.workspaces = workspaces;
@@ -450,11 +463,15 @@ fn retention_eligibility(world: &WorldState) -> Option<BTreeMap<WindowId, AboveP
         }
     }
     for transfer in &world.settlement.retained {
-        // Window transfers retire: the proof re-verifies the member home
-        // against fresh native facts, so an optimistic committed home
-        // never passes unconfirmed. View and migration flights cannot
-        // establish their settled view/home without the retired flight.
-        if !matches!(transfer.target.kind, TransferKind::Window(_)) {
+        // Non-follow Window transfers retire: the proof re-verifies the
+        // member home against fresh native facts, so an optimistic
+        // committed home never passes unconfirmed. View and migration
+        // flights cannot establish their settled view/home without the
+        // retired flight. A follow flight also moved the retained view
+        // (and may carry no retained-selection binding, e.g. a floating
+        // boundary send), so its optimistic selection is unverified and
+        // must never slip across suspend.
+        if !matches!(transfer.target.kind, TransferKind::Window(_)) || transfer.target.follow {
             return None;
         }
     }
@@ -601,11 +618,11 @@ impl WorldEngine {
         // unresolvable projection denies only retained resume: the hint
         // still suspends and retires below (GN5-7/GN5-10).
         let policy = retention_eligibility(&self.world);
-        let usable_projection = self
-            .retention
-            .verified
-            .as_mut()
-            .is_some_and(|verified| rebind_snapshot_to_world(verified, &self.world));
+        let default_tiled = self.connection.default_tiled();
+        let usable_projection =
+            self.retention.verified.as_mut().is_some_and(|verified| {
+                rebind_snapshot_to_world(verified, &self.world, default_tiled)
+            });
         self.retention.resume_eligible = usable_projection && policy.is_some();
         self.retention_retire(policy.unwrap_or_default());
         self.retention.phase = RetentionPhase::Suspended;
@@ -780,6 +797,7 @@ impl WorldEngine {
             }
             settlement.retired_natives.clear();
             settlement.shared_roster.retire_flight();
+            settlement.last_views.clear();
             settlement.view_predecessors.clear();
             settlement.view_follows.clear();
             settlement.operation_settled.clear();
@@ -840,7 +858,8 @@ impl WorldEngine {
         let Some(caps) = self.connection.capabilities.as_ref() else {
             return;
         };
-        if let Some(snapshot) = capture_snapshot(report, &self.world, caps) {
+        let default_tiled = self.connection.default_tiled();
+        if let Some(snapshot) = capture_snapshot(report, &self.world, caps, default_tiled) {
             self.retention.verified = Some(snapshot);
         }
     }

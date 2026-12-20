@@ -12,7 +12,7 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     BatchDisposition, CommandDisposition, FrameSetter, HeldWindowRow, NativeObservation,
     NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, StateAttempt, StateProperty,
-    WindowFact, WorldCommand, WorldReportV4,
+    TilingMode, TransferKind, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_retention::{ResumeGrant, ResumeRequest, RetentionPhase, SuspendRequest};
 use crate::world_v4_support_tests::{
@@ -54,6 +54,13 @@ fn handshake(adapter: &str, capabilities: HostCapabilities) -> HandshakeRequest 
 }
 
 fn bound_engine(capabilities: HostCapabilities) -> WorldEngine {
+    bound_engine_with_settings(capabilities, Vec::new())
+}
+
+fn bound_engine_with_settings(
+    capabilities: HostCapabilities,
+    values: Vec<(String, RawSettingValue)>,
+) -> WorldEngine {
     let mut engine = WorldEngine::new("gen-1").expect("generation");
     let reply = engine.handshake(&handshake("adapter-1", capabilities));
     assert_eq!(reply.kind, None);
@@ -64,7 +71,7 @@ fn bound_engine(capabilities: HostCapabilities) -> WorldEngine {
             generation,
             request: "settings-1".to_owned(),
             revision: 1,
-            values: Vec::new(),
+            values,
         })
         .expect("bound settings");
     assert_eq!(settings.status, SettingsStatus::Accepted);
@@ -1629,5 +1636,317 @@ fn retention_unresolvable_projection_still_suspends_retires_and_refuses_resume()
     assert_eq!(engine.retention_status().generation, "gen-1");
 }
 
+/// Proof helper shared by the pristine-provenance regressions: suspend,
+/// resume under a fresh adapter, then present `proof` and expect the
+/// sealed-slot refusal.
+fn assert_proof_seals(
+    engine: &mut WorldEngine,
+    capabilities: &HostCapabilities,
+    proof: &WorldReportV4,
+) {
+    suspended_engine(engine);
+    let grant = resumed(engine, capabilities, 2);
+    let mut proof = proof.clone();
+    proof.core_generation = grant.generation.clone();
+    assert_eq!(report_rejected(engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+fn proof_report(generation: &str) -> WorldReportV4 {
+    native_report(
+        1,
+        "adapter-2",
+        generation,
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    )
+}
+
+#[test]
+fn retention_logical_history_names_empty_not_pristine() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+    assert_eq!(ring.len(), 2);
+    // Logical-only provenance: an executed select away from the empty
+    // rotated the per-output logical pair to name it, while no observed
+    // pair does (the production recording entry point for that rotation).
+    engine
+        .world
+        .workspace
+        .history
+        .record_logical_change("out-a", &ring[1], &ring[0], &ring);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .history
+            .logical_previous("out-a")
+            .as_deref(),
+        Some(ring[1].as_str())
+    );
+    assert_ne!(
+        engine.world.workspace.history.previous("out-a").as_deref(),
+        Some(ring[1].as_str())
+    );
+    assert_ne!(
+        engine.world.workspace.history.baseline("out-a").as_deref(),
+        Some(ring[1].as_str())
+    );
+
+    assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
+}
+
+#[test]
+fn retention_shared_observed_history_names_empty_not_pristine() {
+    let capabilities = caps(false);
+    let mut engine = bound_engine_with_settings(
+        capabilities.clone(),
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    );
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let ring = engine.logical_ring("out-a");
+    assert_eq!(ring.len(), 2);
+    // The shared observed pair alone names the empty: departing it was
+    // proved observed, then the view returned to the first workspace.
+    engine
+        .world
+        .workspace
+        .history
+        .observe_shared(&ring, &ring[1]);
+    engine
+        .world
+        .workspace
+        .history
+        .observe_shared(&ring, &ring[0]);
+    assert_eq!(
+        engine.world.workspace.history.shared_previous().as_deref(),
+        Some(ring[1].as_str()),
+        "shared observed previous names the empty"
+    );
+    assert_ne!(
+        engine.world.workspace.history.previous("out-a").as_deref(),
+        Some(ring[1].as_str())
+    );
+    assert_ne!(
+        engine.world.workspace.history.baseline("out-a").as_deref(),
+        Some(ring[1].as_str())
+    );
+    assert_ne!(
+        engine
+            .world
+            .workspace
+            .history
+            .logical_previous("out-a")
+            .as_deref(),
+        Some(ring[1].as_str())
+    );
+    assert_ne!(
+        engine
+            .world
+            .workspace
+            .history
+            .shared_logical_previous()
+            .as_deref(),
+        Some(ring[1].as_str())
+    );
+
+    assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
+}
+
+fn floating_default_engine(capabilities: HostCapabilities) -> (WorldEngine, Vec<String>) {
+    let mut engine = bound_engine_with_settings(
+        capabilities,
+        vec![("defaultTiled".to_owned(), RawSettingValue::Bool(false))],
+    );
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let ring = engine.logical_ring("out-a");
+    assert_eq!(ring.len(), 2);
+    (engine, ring)
+}
+
+fn tiling_of(engine: &WorldEngine, workspace: &str) -> Option<TilingMode> {
+    engine
+        .world
+        .workspace
+        .tiling
+        .get(&crate::session::DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(workspace.to_owned()),
+        })
+        .copied()
+}
+
+#[test]
+fn retention_default_floating_empty_is_pristine() {
+    let capabilities = caps(false);
+    let (mut engine, ring) = floating_default_engine(capabilities.clone());
+    assert_eq!(
+        tiling_of(&engine, &ring[1]),
+        Some(TilingMode::Floating),
+        "configured default seeds the empty floating"
+    );
+
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = proof_report(&grant.generation.clone());
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready, "default-floating pristine empty passes proof");
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_toggled_tiled_empty_not_pristine_under_floating_default() {
+    let capabilities = caps(false);
+    let (mut engine, ring) = floating_default_engine(capabilities.clone());
+    assert_eq!(
+        tiling_of(&engine, &ring[1]),
+        Some(TilingMode::Floating),
+        "configured default seeds the empty floating"
+    );
+    // A per-workspace toggle away from the configured default is
+    // write-affecting provenance even though the workspace is empty.
+    engine.world.workspace.tiling.insert(
+        crate::session::DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(ring[1].clone()),
+        },
+        TilingMode::Tiled,
+    );
+
+    assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
+}
+
+#[test]
+fn retention_floating_follow_send_refuses_resume() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+
+    // Toggle the destination workspace floating first: a follow-send
+    // into a floating scope mints only the Window follow flight, with
+    // no retained-selection binding (the eligible-gated part is skipped
+    // for floating boundary transfers).
+    let mut toggle_report = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    toggle_report.command_seq = Some(2);
+    toggle_report.command = Some(WorldCommand::ToggleWorkspaceTiling {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ring[1].clone()),
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &toggle_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "tiling toggle must execute: {dispositions:?}"
+    );
+    assert_eq!(
+        tiling_of(&engine, &ring[1]),
+        Some(TilingMode::Floating),
+        "destination toggled floating pre-send"
+    );
+
+    let mut send_report = native_report(
+        3,
+        "adapter-1",
+        "gen-1",
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    send_report.command_seq = Some(3);
+    send_report.command = Some(WorldCommand::Send {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: WorkspaceId(ring[1].clone()),
+        follow: true,
+    });
+    let (_, dispositions) = accepted_with_dispositions(&mut engine, &send_report);
+    assert!(
+        !matches!(
+            dispositions[0].disposition,
+            CommandDisposition::Refused(_) | CommandDisposition::NotRun
+        ),
+        "floating follow send must execute: {dispositions:?}"
+    );
+    let settlement = &engine.world.settlement;
+    assert!(
+        settlement.retained.iter().any(|transfer| {
+            transfer.target.follow
+                && matches!(transfer.target.kind, TransferKind::Window(_))
+                && transfer.target.target_workspace == ring[1]
+        }),
+        "pending floating follow Window flight must be retained pre-suspend"
+    );
+    assert!(
+        settlement.retained_selection.is_empty(),
+        "floating follow binds no retained selection"
+    );
+
+    suspended_engine(&mut engine);
+    assert!(
+        !engine.retention_resume_eligible(),
+        "unbound follow flight must refuse retained resume at suspend"
+    );
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
+fn retention_retire_clears_last_views() {
+    let capabilities = caps(false);
+    let mut engine = boot_two_native(capabilities.clone());
+    assert!(
+        !engine.world.settlement.last_views.is_empty(),
+        "boot retains a pre-lock last-view baseline"
+    );
+
+    suspended_engine(&mut engine);
+    assert!(
+        engine.world.settlement.last_views.is_empty(),
+        "suspend retirement clears pre-lock last views"
+    );
+}
 #[allow(dead_code)]
 fn _unused(_disposition: &BatchDisposition) {}

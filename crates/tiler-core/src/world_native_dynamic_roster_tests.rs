@@ -2376,3 +2376,86 @@ fn gn4_rehandshake_toggle_replaces_generation() {
         (other, _) => panic!("expected rejected outcome, got {other:?}"),
     }
 }
+
+#[test]
+fn gn4_superseded_predecessor_retires_on_vanish_without_retained_flight() {
+    let mut engine = gn4_engine(NativeSelectorScope::AllOutputs);
+    let mut base = boot();
+    base.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    base.native = vec![obs(
+        "out-a",
+        &["native-1", "native-2", "native-3"],
+        "native-1",
+    )];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 3);
+
+    // Select the second workspace, then supersede it with a select of
+    // the third: the second workspace's View flight becomes a
+    // predecessor while the retained flight now targets the third.
+    let report = select_at(&base, 2, &ring[1]);
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 2), None);
+    assert!(has_transfer(&reply, &ring[1], &TransferKind::View));
+
+    let report = select_at(&base, 3, &ring[2]);
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(refusal(&settlements, 3), None);
+    assert!(has_transfer(&reply, &ring[2], &TransferKind::View));
+
+    let output = OutputId("out-a".to_owned());
+    assert!(
+        engine
+            .world
+            .settlement
+            .view_predecessors
+            .get(&output)
+            .is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry.target_workspace == ring[1])),
+        "superseded second workspace retained as predecessor: {:?}",
+        engine.world.settlement.view_predecessors
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|transfer| transfer.target.target_workspace != ring[1]),
+        "no retained flight targets the superseded workspace"
+    );
+
+    // Complete disappearance of the superseded workspace's native: the
+    // prune removes its pair even though no retained flight targets it,
+    // so the predecessor wedging the output must retire with it.
+    let mut gone = report_at(&base, 4);
+    gone.native = vec![obs("out-a", &["native-1", "native-3"], "native-1")];
+    gone.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    let reply = accepted(&mut engine, &gone);
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        vec![ring[0].clone(), ring[2].clone()]
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .view_predecessors
+            .contains_key(&output),
+        "pruned predecessor retired without a retained flight: {:?}",
+        engine.world.settlement.view_predecessors
+    );
+    assert!(
+        !engine.world.settlement.view_follows.contains_key(&output),
+        "pruned follow retired alongside its predecessor list"
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|transfer| transfer.target_workspace != ring[1]),
+        "pruned workspace never republishes a transfer"
+    );
+}
