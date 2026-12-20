@@ -1039,6 +1039,25 @@ fn accepted_member_attempt(
     }
 }
 
+fn refused_before_call_member_attempt(
+    op: &str,
+    window: &str,
+    target_output: &str,
+    target_workspace: &str,
+    post: WorkspaceRef,
+) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition: MemberDisposition::RefusedBeforeCall,
+        pre: None,
+        post: Some(post),
+        attempt_ms: 0,
+    }
+}
+
 /// Boot the canonical rig (primary A's shown workspace flipped to
 /// `native-a1`, so a directional send from B targets the workspace
 /// bound to `native-a1` while `native-a2` is the sibling an
@@ -1418,6 +1437,102 @@ fn primary_only_crossing_continues_after_source_readback_wait() {
             .find(|row| row.lifetime.0 == "win-b")
             .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
         Some(("out-a", a1.as_str()))
+    );
+}
+
+/// Drive the canonical crossing rig through the exact monitor-leg
+/// continuation and then an ordinary empty-attempt capture still on
+/// the primary's active intermediate workspace. The published
+/// transfer must stay live (unheld, same operation) in that reply:
+/// the spent monitor-leg attempt must not wedge the workspace leg.
+fn crossing_continued_empty_intermediate() -> (WorldEngine, WorldReportV4, String, String) {
+    let (mut engine, base, a1, op) = crossing_rig();
+    let mut mid = crossing_capture(&base, 3, "native-a2", Some(false));
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-a", "native-a2"),
+    )];
+    let continued = accepted(&mut engine, &mid);
+    let published = window_transfer(&continued, "win-b");
+    assert!(
+        !published.held && published.operation_id == op,
+        "the workspace leg re-dispatches under the same operation: {continued:?}"
+    );
+    let mut still_mid = crossing_capture(&base, 4, "native-a2", Some(false));
+    still_mid.member_attempts = Vec::new();
+    let reply = accepted(&mut engine, &still_mid);
+    let published = window_transfer(&reply, "win-b");
+    assert!(
+        !published.held && published.operation_id == op,
+        "an empty-attempt capture after continuation keeps the leg live: {reply:?}"
+    );
+    (engine, base, a1, op)
+}
+
+#[test]
+fn primary_only_crossing_continuation_clears_stale_attempt_for_arrival() {
+    let (mut engine, base, a1, op) = crossing_continued_empty_intermediate();
+    let mut arrived = crossing_capture(&base, 5, "native-a1", Some(false));
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-a", "native-a2"),
+        native_ref("out-a", "native-a1"),
+    )];
+    let settled = accepted(&mut engine, &arrived);
+    assert!(
+        !settled
+            .transfers
+            .iter()
+            .any(|t| matches!(&t.kind, TransferKind::Window(id) if id.0 == "win-b")),
+        "arrival settles the crossing flight: {:?}",
+        settled.transfers
+    );
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-b")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-a", a1.as_str()))
+    );
+}
+
+#[test]
+fn primary_only_crossing_continuation_clears_stale_attempt_for_refusal() {
+    let (mut engine, base, a1, op) = crossing_continued_empty_intermediate();
+    let mut refused = crossing_capture(&base, 5, "native-a2", Some(false));
+    refused.member_attempts = vec![refused_before_call_member_attempt(
+        &op,
+        "win-b",
+        "out-a",
+        &a1,
+        native_ref("out-a", "native-a2"),
+    )];
+    let settled = accepted(&mut engine, &refused);
+    assert!(
+        !settled
+            .transfers
+            .iter()
+            .any(|t| matches!(&t.kind, TransferKind::Window(id) if id.0 == "win-b")),
+        "the workspace-leg refusal settles the crossing flight: {:?}",
+        settled.transfers
+    );
+    let intermediate = workspace_bound(&settled, "out-a", "native-a2");
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-b")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-a", intermediate.as_str())),
+        "membership stays at the observed intermediate home"
     );
 }
 

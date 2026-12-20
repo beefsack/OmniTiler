@@ -431,6 +431,10 @@ impl WorldTransaction<'_> {
                                 retained.target.held = false;
                                 retained.source_output = key.output.clone();
                                 retained.source_workspace = key.workspace.0.clone();
+                                // Monitor leg spent: drop its attempt so
+                                // it cannot stage as the workspace leg's
+                                // evidence under the rewritten source.
+                                retained.pending_member = None;
                                 keep.push(retained);
                             } else if predecessor_own_write(&key) {
                                 // When the current homing exactly matches a

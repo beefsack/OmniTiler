@@ -163,11 +163,10 @@ pub(crate) struct RetainedSnapshot {
     pub(crate) native_map: BTreeMap<(String, String), String>,
     pub(crate) homes: BTreeMap<WindowId, DomainKey>,
     pub(crate) workspaces: Vec<RetainedWorkspace>,
-    /// Lifetimes carrying retained semantic sticky intent at capture
-    /// (or at the suspend-time rebind), populated only for
-    /// primary-only snapshots: on a proved static secondary an
-    /// admissible `sticky: true` proof row is exactly an
-    /// always-sticky surface, which only such a member may carry.
+    /// Lifetimes with retained semantic sticky intent (keys of
+    /// `world.intent.restored_sticky`), primary-only snapshots only.
+    /// The proof admits `sticky: true` on a static secondary only for
+    /// these, not for every natively always-sticky surface.
     pub(crate) semantic_sticky: BTreeSet<WindowId>,
 }
 

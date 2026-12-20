@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 
 import {
     buildWorldReportV4InnerJson,
+    cmdSendDirectional,
     cmdToggleMaximize,
     isOpaqueId,
     type ApplicationIdentity,
@@ -765,6 +766,152 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             const a2 = frameOf(cap2.value.reply, "win-a");
             assert.ok(a2 !== null, "survivor keeps a tiling target");
             assert.notDeepEqual(a2, a1, "survivor reflows onto the freed space");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("adopts an empty secondary and settles its landed-proxy flight", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only" }));
+            const hs = await client.handshake();
+            assert.equal(hs.status, "ok", JSON.stringify(hs));
+            const st = await client.settings([["mode", "per-output-local"], ["focusFollowsCursor", false]]);
+            assert.equal(st.status, "ok", JSON.stringify(st));
+
+            // Two outputs, one window homed on the primary. The
+            // secondary projects the empty producer shape (order []
+            // / current ""): no window is homed there yet.
+            type ReportOverrides = Pick<WorldReportV4Input, "windows" | "memberAttempts">;
+            const twoOutput = (secondaryNative: WorldReportV4Input["native"][number], extra: Partial<ReportOverrides> = {}): WorldReportV4Input => {
+                const base = reportInput();
+                const winA = base.windows[0] as WorldReportV4Input["windows"][number];
+                return {
+                    ...base,
+                    screens: [
+                        ...base.screens,
+                        {
+                            out: "out-b",
+                            full: { x: 1920, y: 0, w: 1920, h: 1080 },
+                            work: { x: 1920, y: 0, w: 1920, h: 1040 },
+                            complete: true,
+                            scale: 1,
+                            manufacturer: null,
+                            model: null,
+                            serial: null,
+                            connector: null,
+                        },
+                    ],
+                    windows: extra.windows ?? [winA],
+                    native: [base.native[0] as WorldReportV4Input["native"][number], secondaryNative],
+                    primary: "out-a",
+                    actionOutputs: ["out-a", "out-b"],
+                    memberAttempts: extra.memberAttempts ?? base.memberAttempts,
+                };
+            };
+            const emptySecondary: WorldReportV4Input["native"][number] = { out: "out-b", order: [], current: "", occupancy: [] };
+            const emptyReport = twoOutput(emptySecondary);
+            const withoutFocus = buildWorldReportV4InnerJson({
+                ...emptyReport,
+                focusedGlobal: "",
+                actionForeground: null,
+                presentation: { ...emptyReport.presentation, foreground: "" },
+            });
+            assert.ok(withoutFocus !== null);
+            const cap1 = await client.capture(withoutFocus);
+            assert.equal(cap1.status, "ok", JSON.stringify(cap1));
+            if (cap1.status !== "ok") {
+                return;
+            }
+            const secondaryRow = cap1.value.reply.workspaces.find((w) => w.out === "out-b");
+            assert.ok(secondaryRow !== undefined, "empty secondary adopts a logical workspace");
+            assert.equal(secondaryRow.bind, "", "the adopted row is born unbound");
+            const secondaryWs = secondaryRow.id;
+
+            const gen = client.generation;
+            assert.ok(gen !== null);
+            const command = cmdSendDirectional("win-a", "right", false);
+            assert.ok(command !== null);
+            const queue = async (clientCmd: string) => {
+                const take = { v: 4, gen, client: "send-proof", clientCmd };
+                const filed = JSON.parse(await transport.call("QueueWorldCommand", JSON.stringify({ ...take, command })));
+                assert.equal(filed.outcome, "queued");
+                return JSON.stringify(take);
+            };
+
+            // Even with an explicit subject, a send must not run without
+            // observed focus. Supplying focus in the next report, but
+            // leaving the secondary empty, is enough to dispatch it.
+            const takeUnfocused = await queue("1");
+            const unfocused = await client.capture(withoutFocus);
+            assert.equal(unfocused.status, "ok", JSON.stringify(unfocused));
+            assert.equal(unfocused.value.reply.transfers.some((t) => t.kind === "window"), false);
+            const refused = JSON.parse(await transport.call("TakeCommandResult", takeUnfocused));
+            assert.equal(refused.outcome, "failed");
+            assert.equal(refused.kind, "operation-refused");
+
+            const withFocus = buildWorldReportV4InnerJson(emptyReport);
+            assert.ok(withFocus !== null);
+            const takeFocused = await queue("2");
+            const cap2 = await client.capture(withFocus);
+            assert.equal(cap2.status, "ok", JSON.stringify(cap2));
+            if (cap2.status !== "ok") {
+                return;
+            }
+            const transfer = cap2.value.reply.transfers.find((t) => t.kind === "window" && t.win === "win-a");
+            assert.ok(transfer !== undefined, "the directional send publishes a transfer to the empty secondary");
+            assert.equal(transfer.held, false, "the transfer dispatches live");
+            assert.equal(transfer.out, "out-b");
+            assert.equal(transfer.ws, secondaryWs);
+            const dispatchedRow = cap2.value.reply.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
+            assert.equal(dispatchedRow?.bind, "", "the secondary still binds empty at dispatch");
+            const accepted = JSON.parse(await transport.call("TakeCommandResult", takeFocused));
+            assert.equal(accepted.outcome, "ready");
+
+            const winA = emptyReport.windows[0];
+            assert.ok(winA !== undefined);
+
+            // The monitor leg lands the window on the primary's
+            // active workspace object; the follow-up capture homes
+            // it on the secondary under that proxy native id and
+            // carries the accepted member attempt. The flight must
+            // settle: no further transfer for the window.
+            const landed = twoOutput(
+                { out: "out-b", order: ["native-a"], current: "native-a", occupancy: [{ native: "native-a", count: 1 }] },
+                {
+                    windows: [
+                        { ...winA, out: "out-b", rectV4: { ...winA.rectV4, x: 1920 }, nativeWsV4: "native-a", onAllDesktops: null },
+                    ],
+                    memberAttempts: [{
+                        op: transfer.op,
+                        win: "win-a",
+                        out: "out-b",
+                        ws: secondaryWs,
+                        disposition: { kind: "called", setter: "accepted" },
+                        pre: { kind: "native", out: "out-a", ws: "native-a" },
+                        post: { kind: "native", out: "out-b", ws: "native-a" },
+                        attemptMs: "1",
+                    }],
+                },
+            );
+            const inner3 = buildWorldReportV4InnerJson(landed);
+            assert.ok(inner3 !== null);
+            const cap3 = await client.capture(inner3);
+            assert.equal(cap3.status, "ok", JSON.stringify(cap3));
+            if (cap3.status !== "ok") {
+                return;
+            }
+            assert.equal(
+                cap3.value.reply.transfers.some((t) => t.kind === "window" && t.win === "win-a"),
+                false,
+                "the landed-proxy flight settles with no re-dispatched transfer",
+            );
+            const settled = cap3.value.reply.windows.find((w) => w.win === "win-a");
+            assert.equal(settled?.out, "out-b");
+            assert.equal(settled?.ws, secondaryWs);
+            const boundRow = cap3.value.reply.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
+            assert.equal(boundRow?.bind, "native-a", "landing binds the formerly empty secondary to the observed proxy");
         } finally {
             await transport.close();
         }

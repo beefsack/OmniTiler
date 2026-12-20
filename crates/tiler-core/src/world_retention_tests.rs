@@ -8,11 +8,13 @@ use crate::connection::{
     SettingsRequest, SettingsStatus,
 };
 use crate::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
+use crate::intent_data::{IntentData, encode_intent_data};
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     BatchDisposition, BatchedCommand, CommandDisposition, FrameSetter, HeldWindowRow,
-    NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, StateAttempt,
-    StateProperty, TilingMode, TransferKind, WindowFact, WorldCommand, WorldReportV4,
+    IntentRecord, NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind,
+    StateAttempt, StateProperty, TilingMode, TransferKind, WindowFact, WorldCommand,
+    WorldReportV4,
 };
 use crate::world_retention::{ResumeGrant, ResumeRequest, RetentionPhase, SuspendRequest};
 use crate::world_v4_support_tests::{
@@ -722,21 +724,27 @@ fn primary_only_report(
 /// primary-only adapter reports it; the proof capture re-presents
 /// it under a changed proxy.
 fn boot_primary_only_occupied(capabilities: HostCapabilities) -> WorldEngine {
+    boot_primary_only_occupied_with_intent(capabilities, Vec::new())
+}
+
+fn boot_primary_only_occupied_with_intent(
+    capabilities: HostCapabilities,
+    intent_records: Vec<IntentRecord>,
+) -> WorldEngine {
     let mut engine = bound_engine(capabilities);
     let mut secondary = primary_fact("win-b", "out-b", "native-a1", 1928);
     secondary.sticky = None;
-    accepted(
-        &mut engine,
-        &primary_only_report(
-            1,
-            "adapter-1",
-            "gen-1",
-            vec![primary_fact("win-a", "out-a", "native-a1", 8), secondary],
-            "native-a1",
-            &["native-a1"],
-            "win-a",
-        ),
+    let mut boot = primary_only_report(
+        1,
+        "adapter-1",
+        "gen-1",
+        vec![primary_fact("win-a", "out-a", "native-a1", 8), secondary],
+        "native-a1",
+        &["native-a1"],
+        "win-a",
     );
+    boot.intent_records = intent_records;
+    accepted(&mut engine, &boot);
     engine
 }
 
@@ -897,15 +905,13 @@ fn retention_primary_only_role_and_contradiction_failures_seal() {
 #[test]
 fn retention_primary_only_semantic_sticky_member_admits_true_on_secondary() {
     let capabilities = primary_only_caps();
-    let mut engine = boot_primary_only_occupied(capabilities.clone());
-    // Retained semantic sticky intent for the secondary member,
-    // present before suspend so the suspend-time rebind carries it
-    // into the frozen snapshot.
-    engine
-        .world
-        .intent
-        .restored_sticky
-        .insert(WindowId("win-b".to_owned()), true);
+    let mut engine = boot_primary_only_occupied_with_intent(
+        capabilities.clone(),
+        vec![IntentRecord {
+            win: WindowId("win-b".to_owned()),
+            data: encode_intent_data(&IntentData::new(Some(true), Some(false))),
+        }],
+    );
     suspended_engine(&mut engine);
     let grant = resumed(&mut engine, &capabilities, 2);
     let mut proof = occupied_secondary_proof(&grant.generation.clone());
@@ -949,13 +955,44 @@ fn retention_primary_only_latest_unproved_staged_primary_refuses_resume() {
 }
 
 #[test]
+fn retention_primary_only_former_primary_ring_refuses_resume() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    // Former-primary shape (D5.2(i)) on the real producer wire: boot
+    // made out-a primary with a two-workspace ring; this
+    // re-designation makes out-b primary emitting the physical
+    // roster while now-static out-a emits only its occupied proxy.
+    // Out-a keeps both logical workspaces, but its retained binding
+    // to the second native sits outside its proxy order (and the
+    // staged primary no longer matches the frozen snapshot), so no
+    // usable projection survives suspend: resume refuses
+    // fail-closed - a fresh handshake recovers - before any proof.
+    let role_change = former_primary_role_change_report("adapter-1", "gen-1", 2);
+    accepted(&mut engine, &role_change);
+    assert_eq!(engine.logical_ring("out-a").len(), 2);
+    assert_eq!(
+        engine.retention_status().native_roster,
+        Some(vec!["native-a1".to_owned(), "native-a2".to_owned()])
+    );
+    suspended_engine(&mut engine);
+    assert!(!engine.retention_resume_eligible());
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        2,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}
+
+#[test]
 fn retention_primary_only_former_primary_ring_seals_proof() {
     let capabilities = primary_only_caps();
     let mut engine = boot_primary_only_occupied(capabilities.clone());
-    // Former-primary shape (D5.2(i)): out-b became a static
-    // secondary while retaining a two-workspace ring. Shaped on the
-    // model before suspend so the rebind freezes it into the
-    // snapshot; output identity cannot prove homes on such a ring.
+    // Synthetic seeded ring: the producer-shaped setup cannot reach
+    // `verify_proof` - its capture is rejected (out-a's retained
+    // second-workspace binding sits outside its proxy order) and
+    // suspend's rebind then refuses - so seed the extra logical row
+    // directly to exercise the proof's former-primary ring guard.
     engine
         .world
         .workspace
@@ -964,10 +1001,36 @@ fn retention_primary_only_former_primary_ring_seals_proof() {
         .expect("secondary ring")
         .push("logical-b2".to_owned());
     suspended_engine(&mut engine);
+    assert!(engine.retention_resume_eligible());
     let grant = resumed(&mut engine, &capabilities, 2);
     let proof = occupied_secondary_proof(&grant.generation.clone());
     assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
     assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+/// Role-changed capture for the producer-shaped former-primary
+/// refusal: out-b is the designated primary carrying the physical
+/// two-row roster; now-static out-a emits only its occupied proxy
+/// row and its window's pin is unobservable (`sticky: null`).
+fn former_primary_role_change_report(adapter: &str, generation: &str, seq: u64) -> WorldReportV4 {
+    let mut former = primary_fact("win-a", "out-a", "native-a1", 8);
+    former.sticky = None;
+    let mut report = primary_only_report(
+        seq,
+        adapter,
+        generation,
+        vec![former, primary_fact("win-b", "out-b", "native-a1", 1928)],
+        "native-a1",
+        &["native-a1"],
+        "win-a",
+    );
+    report.primary_output = Some(OutputId("out-b".to_owned()));
+    report.action_foreground = Some(OutputId("out-b".to_owned()));
+    report.native = vec![
+        primary_obs("out-a", &["native-a1"], "native-a1"),
+        primary_obs("out-b", &["native-a1", "native-a2"], "native-a1"),
+    ];
+    report
 }
 
 #[test]

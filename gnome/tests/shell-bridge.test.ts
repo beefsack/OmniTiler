@@ -1182,6 +1182,180 @@ describe("primary-only member pin safety", () => {
         assert.deepEqual(rig.win.workspaceCalls, []);
         assert.equal(outcome.members.length, 0);
     });
+
+    // Static-secondary rig: o-A is the proved primary (monitor 0),
+    // o-B the static secondary (monitor 1). The reply bind for o-B
+    // is either empty (the producer shape when no window is homed
+    // there: order [] / current "") or a pruned proxy this host's
+    // resolver cannot resolve. The monitor landing puts the window
+    // on the primary's active workspace object, read back as the
+    // proxy native id on o-B.
+    function staticTargetRig(opts: {
+        bind: string;
+        primaryOut?: string | null;
+        resolveBind?: boolean;
+        omitTargetMonitor?: boolean;
+        startMonitor: number;
+        startWorkspace: "wa1" | "wa2";
+        liveFullscreen?: boolean | null;
+    }) {
+        const wsA1 = new FakeWorkspace(0);
+        const wsA2 = new FakeWorkspace(1);
+        const wsB = new FakeWorkspace(2);
+        const byNative: Record<string, WorkspaceLike> = {
+            wa1: wsA1 as WorkspaceLike,
+            wa2: wsA2 as WorkspaceLike,
+        };
+        if (opts.resolveBind === true && opts.bind !== "") {
+            byNative[opts.bind] = wsB as WorkspaceLike;
+        }
+        const nativeOf = new Map<WorkspaceLike, string>([
+            [wsA1 as WorkspaceLike, "wa1"],
+            [wsA2 as WorkspaceLike, "wa2"],
+            [wsB as WorkspaceLike, "wb1"],
+        ]);
+        const startWs = opts.startWorkspace === "wa2" ? wsA2 : wsA1;
+        const win = new FakeWindow(90, "App", { x: 0, y: 0, width: 100, height: 100 }, startWs as WorkspaceLike);
+        win.monitor = opts.startMonitor;
+        win.move_to_monitor = (m: number): void => {
+            win.monitorCalls.push(m);
+            win.monitor = m;
+            win.workspace = (m === 1 ? wsB : win.workspace === wsA2 ? wsA2 : wsA1) as WorkspaceLike;
+        };
+        const host = applyHost({
+            windows: new Map<string, WindowLike>([["90", win]]),
+            focused: null,
+            scope: [],
+            primaryOut: opts.primaryOut === undefined ? "o-A" : opts.primaryOut,
+            primaryOnly: true,
+            monitorIndexByOut: opts.omitTargetMonitor === true ? { "o-A": 0 } : { "o-A": 0, "o-B": 1 },
+            workspaceObjects: byNative,
+            liveMembership: (w: WindowLike) => {
+                const ws = w.get_workspace();
+                const native = ws === null ? undefined : nativeOf.get(ws);
+                return native === undefined ? null : { out: w.get_monitor() === 0 ? "o-A" : "o-B", ws: native };
+            },
+            liveSticky: (w: WindowLike) => (w.get_monitor() === 0 ? false : null),
+            ...(opts.liveFullscreen === undefined
+                ? {}
+                : { liveFullscreen: (): boolean | null => opts.liveFullscreen as boolean | null }),
+        });
+        const observed = new Map([["90", { ...observedFact("90", { x: 0, y: 0, w: 100, h: 100 }), alwaysOnAllWorkspaces: null }]]);
+        const replyFor = (out: string, ws: string, held = false) => replyShell([], {
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-a2", out: "o-A", bind: "wa2", scope: { kind: "output", out: "o-A" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b1", out: "o-B", bind: opts.bind, scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-s", kind: "window", win: "90", out, ws, follow: false, held, cmdSeq: null, parent: null }],
+        });
+        return { win, wsA1, wsA2, wsB, host, observed, replyFor };
+    }
+
+    it("moves to an empty secondary (empty bind) with the monitor leg only", () => {
+        const rig = staticTargetRig({ bind: "", startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [1]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.pre, { kind: "native", out: "o-A", ws: "wa1" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("moves to a pruned-proxy secondary (bind unresolved) with the monitor leg only", () => {
+        const rig = staticTargetRig({ bind: "wb1", startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [1]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(outcome.members[0]?.pre, { kind: "native", out: "o-A", ws: "wa1" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("holds an empty bind silently while the primary is undesignated", () => {
+        const rig = staticTargetRig({ bind: "", primaryOut: null, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("refuses a pruned proxy before the call while the primary is undesignated", () => {
+        const rig = staticTargetRig({ bind: "wb1", primaryOut: null, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.members[0]?.pre, null);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("keeps the gaming fence on an empty secondary target", () => {
+        const rig = staticTargetRig({ bind: "", liveFullscreen: null, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.members[0]?.pre, null);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("refuses an empty secondary target without a proved target monitor", () => {
+        const rig = staticTargetRig({ bind: "", omitTargetMonitor: true, startMonitor: 0, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.equal(outcome.members[0]?.disposition.kind, "refused-before-call");
+        assert.equal(outcome.members[0]?.pre, null);
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+    });
+
+    it("never settles already-at-target for a static target already on that output", () => {
+        const rig = staticTargetRig({ bind: "", startMonitor: 1, startWorkspace: "wa1" });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-B", "ws-b1"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
+
+    it("skips change_workspace after a throwing all-outputs monitor move", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, observedSticky: false, startMonitor: 1, startWorkspace: "wb1" });
+        rig.win.move_to_monitor = (m: number): void => {
+            rig.win.monitorCalls.push(m);
+            throw new Error("monitor move threw");
+        };
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, [0]);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "threw" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("skips change_workspace after a refused all-outputs monitor move", () => {
+        const rig = crossingRig({ primaryOnly: false, stickyOnPrimary: false, observedSticky: false, startMonitor: 1, startWorkspace: "wb1" });
+        Object.defineProperty(rig.win, "move_to_monitor", { value: undefined });
+        const outcome = applyWorldReply(rig.host, rig.replyFor("o-A", "ws-a2"), rig.observed, false);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 1);
+        assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "refused" });
+        assert.deepEqual(outcome.members[0]?.post, { kind: "native", out: "o-B", ws: "wb1" });
+    });
+
+    it("holds a static target with no logical workspace row", () => {
+        const rig = staticTargetRig({ bind: "", startMonitor: 0, startWorkspace: "wa1" });
+        const reply = rig.replyFor("o-B", "ws-b1");
+        reply.workspaces = reply.workspaces.filter((w) => w.id !== "ws-b1");
+        const outcome = applyWorldReply(rig.host, reply, rig.observed, false);
+        assert.deepEqual(rig.win.monitorCalls, []);
+        assert.deepEqual(rig.win.workspaceCalls, []);
+        assert.equal(outcome.members.length, 0);
+    });
 });
 
 describe("capabilities and logging", () => {

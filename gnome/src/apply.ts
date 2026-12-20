@@ -706,8 +706,36 @@ export function applyWorldReply(
             continue;
         }
         const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
-        const targetNative = targetRow?.bind ?? "";
-        if (targetNative === "") {
+        if (targetRow === undefined) {
+            continue;
+        }
+        const targetNative = targetRow.bind;
+        // A proved static secondary needs only a monitor move. Its
+        // bind can be empty or name a pruned proxy. Without a proved
+        // primary, the normal workspace gates still apply.
+        let primaryOnly = true;
+        try {
+            primaryOnly = host.workspacesOnlyOnPrimary() === true;
+        } catch (error) {
+            void error;
+            // Unreadable authority fails closed to the primary-only
+            // reading; the post-move primary proof below then also
+            // fails closed to monitor moves only.
+            primaryOnly = true;
+        }
+        let preMovePrimary: string | null = null;
+        if (primaryOnly) {
+            try {
+                preMovePrimary = host.primaryOutputId();
+            } catch (error) {
+                void error;
+                preMovePrimary = null;
+            }
+        }
+        const staticTarget = primaryOnly
+            && preMovePrimary !== null
+            && transfer.out !== preMovePrimary;
+        if (targetNative === "" && !staticTarget) {
             continue;
         }
         const live = host.readLiveMembership(win);
@@ -715,7 +743,7 @@ export function applyWorldReply(
             continue;
         }
         const ref = memberRef(live.out, live.ws);
-        const atTarget = live.out === transfer.out && live.ws === targetNative;
+        const atTarget = live.out === transfer.out && targetNative !== "" && live.ws === targetNative;
         if (atTarget) {
             out.members.push({
                 op: transfer.op,
@@ -758,14 +786,16 @@ export function applyWorldReply(
         let targetWs: WorkspaceLike | null = null;
         let targetMonitor: number | null = null;
         try {
-            targetWs = host.resolveWorkspaceByNativeId(targetNative);
+            // A static target needs no workspace resolution: there
+            // is no proved native workspace object to resolve to.
+            targetWs = staticTarget ? null : host.resolveWorkspaceByNativeId(targetNative);
             targetMonitor = host.monitorIndexOfOut(transfer.out);
         } catch (error) {
             void error;
             targetWs = null;
             targetMonitor = null;
         }
-        if (targetWs === null || targetMonitor === null) {
+        if ((!staticTarget && targetWs === null) || targetMonitor === null) {
             out.members.push({
                 op: transfer.op,
                 win: transfer.win,
@@ -788,16 +818,6 @@ export function applyWorldReply(
         // monitor leg, when it can run, uses the separated helper
         // and the live pin is re-read after it before any workspace
         // change, since crossing outputs can change sticky reads.
-        let primaryOnly = true;
-        try {
-            primaryOnly = host.workspacesOnlyOnPrimary() === true;
-        } catch (error) {
-            void error;
-            // Unreadable authority fails closed to the primary-only
-            // reading; the post-move primary proof below then also
-            // fails closed to monitor moves only.
-            primaryOnly = true;
-        }
         if (!primaryOnly) {
             const observedSticky = observedByWin.get(transfer.win)?.alwaysOnAllWorkspaces;
             let liveSticky: boolean | null = null;
@@ -825,6 +845,7 @@ export function applyWorldReply(
             }
             let ok = true;
             let threw = false;
+            let placeWorkspace = true;
             if (live.out !== transfer.out) {
                 try {
                     ok = compatMoveWindowToMonitor(win, targetMonitor) && ok;
@@ -832,44 +853,25 @@ export function applyWorldReply(
                     void error;
                     threw = true;
                 }
-                // A selector change revokes the all-outputs route.
-                // Otherwise crossing can still change the sticky read.
-                let midSticky: boolean | null = null;
-                try {
-                    if (!host.workspacesOnlyOnPrimary()) {
-                        midSticky = host.readLiveSticky(win);
-                    }
-                } catch (error) {
-                    void error;
-                    midSticky = null;
-                }
-                if (midSticky !== false) {
-                    let post: WorldMemberRef | null = null;
+                // A failed leg never reaches workspace placement.
+                // After an accepted leg, recheck selector and pin.
+                placeWorkspace = ok && !threw;
+                if (placeWorkspace) {
                     try {
-                        const after = host.readLiveMembership(win);
-                        post = after === null ? null : memberRef(after.out, after.ws);
+                        placeWorkspace = !host.workspacesOnlyOnPrimary() && host.readLiveSticky(win) === false;
                     } catch (error) {
                         void error;
-                        post = null;
+                        placeWorkspace = false;
                     }
-                    out.members.push({
-                        op: transfer.op,
-                        win: transfer.win,
-                        out: transfer.out,
-                        ws: transfer.ws,
-                        disposition: { kind: "called", setter: setterOf(ok, threw) },
-                        pre: ref,
-                        post,
-                        attemptMs: host.nowMs(),
-                    });
-                    continue;
                 }
             }
-            try {
-                ok = compatChangeWindowWorkspace(win, targetWs) && ok;
-            } catch (error) {
-                void error;
-                threw = true;
+            if (placeWorkspace && targetWs !== null) {
+                try {
+                    ok = compatChangeWindowWorkspace(win, targetWs) && ok;
+                } catch (error) {
+                    void error;
+                    threw = true;
+                }
             }
             let post: WorldMemberRef | null = null;
             try {
@@ -910,13 +912,6 @@ export function applyWorldReply(
         // leg. The workspace leg additionally requires the fresh
         // post-move proof below, since roles can also flip away
         // while the leg lands.
-        let preMovePrimary: string | null = null;
-        try {
-            preMovePrimary = host.primaryOutputId();
-        } catch (error) {
-            void error;
-            preMovePrimary = null;
-        }
         const targetWasProvedPrimary = preMovePrimary !== null && transfer.out === preMovePrimary;
         let called = false;
         let monitorLegCalled = false;
@@ -976,7 +971,7 @@ export function applyWorldReply(
             // above are the proof.
             const authorizingPinOk = monitorLegCalled
                 || observedByWin.get(transfer.win)?.alwaysOnAllWorkspaces === false;
-            if (freshSticky === false && authorizingPinOk) {
+            if (freshSticky === false && authorizingPinOk && targetWs !== null) {
                 try {
                     called = true;
                     ok = compatChangeWindowWorkspace(win, targetWs) && ok;
