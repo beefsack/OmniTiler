@@ -1,0 +1,98 @@
+// Shared apply-lane wire/host types split out of apply.ts (N3) so the
+// selection lane can consume them without an import cycle back into
+// apply.ts. apply.ts re-exports both for existing callers.
+
+import type { WindowLike, WorkspaceLike } from "gi://Meta";
+import type {
+    FrameSetter,
+    WorldCreationAttempt,
+    WorldFocusFeedback,
+    WorldFrameAttempt,
+    WorldMemberAttempt,
+    WorldReply,
+    WorldStateAttempt,
+    WorldViewAttempt,
+} from "../../ts/world-client/src/index";
+import type { OmnitilerLogger } from "./log";
+
+export interface ApplyHost {
+    readonly displayLastUserTime: () => number;
+    readonly isStillListed: (win: WindowLike) => boolean;
+    readonly overviewVisible: () => boolean;
+    readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;
+    readonly readLiveMembership: (win: WindowLike) => { out: string; ws: string } | null;
+    readonly readLiveFullscreen: (win: WindowLike) => boolean | null;
+    readonly readLiveMaximized: (win: WindowLike) => boolean | null;
+    readonly readLiveSticky: (win: WindowLike) => boolean | null;
+    // Fresh-roster resolution by lifetime native id: the only license
+    // to touch a workspace object is membership in the roster
+    // enumerated for this apply; unresolved ids return null.
+    readonly resolveWorkspaceByNativeId: (nativeId: string) => WorkspaceLike | null;
+    readonly readLiveView: () => { out: string; ws: string } | null;
+    readonly primaryOutputId: () => string | null;
+    // Tri-state selector read: null means unreadable. Callers treat
+    // null (and throws) as the restrictive primary-only reading at
+    // restrictive gates, and require a positive true to relax the
+    // empty-bind / unresolved-workspace gates for a static target.
+    readonly workspacesOnlyOnPrimary: () => boolean | null;
+    readonly monitorIndexOfOut: (out: string) => number | null;
+    readonly nativeDynamicRoster: () => boolean;
+    readonly inventoryComplete: () => boolean;
+    readonly creationSpent: (op: string) => boolean;
+    // Fresh roster ids (lifetime namespace) or null when unreadable.
+    readonly rosterNativeIds: () => string[] | null;
+    // Static-roster actuation: null/false when the setter is absent;
+    // a throwing setter propagates to the caller.
+    readonly createNativeWorkspace: () => WorkspaceLike | null;
+    readonly removeNativeWorkspace: (ws: WorkspaceLike) => boolean;
+    // Fresh occupant count on that workspace across every output,
+    // or null when unreadable (unknown occupancy keeps).
+    readonly workspaceWindowCount: (ws: WorkspaceLike) => number | null;
+    readonly resolveWindow: (winId: string) => WindowLike | null;
+    readonly focusedWinId: () => string | null;
+    // Proved focus-follows-cursor lane: the host setting is
+    // desired AND accepted by core. Absent or throwing reads as
+    // unproved. Only hover-cause requests consult it; every other
+    // cause (explicit commands included) actuates regardless.
+    readonly focusFollowsCursorProved?: () => boolean;
+    readonly inScope: (winId: string) => boolean;
+    // Broker-clock stamp (canonical u64 from the bound session), never
+    // wall time.
+    readonly nowMs: () => string;
+    readonly nextFrameAttemptId: () => string;
+    // Follow-view spend-once fence (optional; absent reads as
+    // undispatched): production arms the op before the native
+    // activation so a refused/threw/async view write never
+    // re-activates under the same retained operation, mirroring
+    // KWin's dispatchedOps. Cleared with the generation.
+    readonly viewDispatched?: (op: string) => boolean;
+    readonly markViewDispatched?: (op: string) => void;
+    // Retire dispatched ops core no longer publishes (see the prune
+    // in applyWorldReply); absent reads as retain-to-generation-end.
+    readonly pruneViewDispatched?: (transfers: WorldReply["transfers"], retainOp?: string) => void;
+    readonly log?: OmnitilerLogger;
+}
+
+export interface ApplyOutcome {
+    deferredOverview: boolean;
+    stopped: boolean;
+    focusFeedback: WorldFocusFeedback | null;
+    frames: WorldFrameAttempt[];
+    members: WorldMemberAttempt[];
+    views: WorldViewAttempt[];
+    states: WorldStateAttempt[];
+    creations: WorldCreationAttempt[];
+    deferredCreations: DeferredCreationAttempt[];
+}
+
+// A creation whose same-turn post-call roster readback was
+// unavailable: preserved locally and completed once against the
+// first later full roster readback (uncorrelated), never fabricated.
+export interface DeferredCreationAttempt {
+    readonly op: string;
+    readonly ws: string;
+    readonly out: string;
+    readonly setter: FrameSetter;
+    readonly before: string[];
+    readonly attemptMs: string;
+}

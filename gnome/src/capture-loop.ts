@@ -398,7 +398,6 @@ const WINDOW_SIGNALS: ReadonlyArray<string> = [
     "notify::maximized-vertically",
     "notify::above",
     "notify::modal",
-    "notify::title",
     "notify::wm-class",
 ];
 
@@ -458,17 +457,6 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 // Grab evidence only: the tracker itself fences to
                 // the grabbed window and coalesces the row.
                 state.inputTracker?.noteWindowMoved(win);
-            }
-            if (signal === "notify::title"
-                && state.scope.length > 0
-                && !windowMatchesScope(win, state.scope)) {
-                // Scope filter before invalidation: title churn on
-                // a foreign window is not world news for a scoped
-                // build and must not drive captures. Scope
-                // transitions stay structural via notify::wm-class,
-                // so a class arriving or leaving after creation
-                // still fences and captures.
-                return;
             }
             if (signal in STRUCTURAL_WINDOW_SIGNALS) {
                 structuralInvalid(state);

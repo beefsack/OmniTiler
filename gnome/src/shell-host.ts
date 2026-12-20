@@ -242,13 +242,16 @@ export function applyHost(state: RuntimeState): ApplyHost {
         creationSpent: (op: string): boolean => state.creationSpent.has(op),
         viewDispatched: (op: string): boolean => state.viewDispatched.has(op),
         markViewDispatched: (op: string): void => { state.viewDispatched.add(op); },
-        pruneViewDispatched: (transfers): void => {
+        pruneViewDispatched: (transfers, retainOp?: string): void => {
             if (state.viewDispatched.size === 0) {
                 return;
             }
             const liveOps = new Set<string>();
             for (const { op } of transfers) {
                 liveOps.add(op);
+            }
+            if (retainOp !== undefined && retainOp !== "") {
+                liveOps.add(retainOp);
             }
             for (const op of state.viewDispatched) {
                 if (!liveOps.has(op)) {

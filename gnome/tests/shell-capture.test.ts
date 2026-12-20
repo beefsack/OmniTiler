@@ -95,7 +95,44 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("scoped title changes from foreign windows do not invalidate", () => {
+    it("managed title-only change does not capture; unrelated event refreshes native title", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(950, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const capturesBefore = gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
+            win.titleText = "Renamed by the app";
+            win.fire("notify::title", win as never);
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length,
+                capturesBefore,
+                "title-only change must not start a capture",
+            );
+            // The next unrelated invalidation captures fresh
+            // observation, and the new native title rides it.
+            win.fire("position-changed", win as never);
+            await flushMicrotasks();
+            const refreshedReport = pendingPlannerBody("DescribeWorld").report as {
+                windows?: Array<{ win?: string; title?: string }>;
+            };
+            const refreshed = refreshedReport.windows?.find((row) => row.win === "950");
+            assert.equal(refreshed?.title, "Renamed by the app");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("title changes never invalidate; scope transitions stay structural", () => {
         const manager = new FakeManager(1);
         const state = createState();
         state.scope = ["OmniTilerTestWindow"];
@@ -105,45 +142,43 @@ describe("extension enable/disable sequencing", () => {
         wireWindow(state, foreign);
         wireWindow(state, scoped);
         try {
-            // Repeated foreign title churn is not world news under a
-            // scope: it must not advance the invalidation counter
-            // that drives captures.
-            for (let i = 0; i < 3; i += 1) {
+            // notify::title is not wired at all: churn from any
+            // window, in or out of scope, must not advance either
+            // counter (no capture, no structural fence).
+            for (let i = 0; i < 2; i += 1) {
                 foreign.fire("notify::title", foreign as never);
             }
+            scoped.fire("notify::title", scoped as never);
             assert.equal(state.invalidCounter, 0);
             assert.equal(state.structuralCounter, 0);
-            // Positive control: an in-scope title change still
-            // invalidates exactly once per event.
-            scoped.fire("notify::title", scoped as never);
-            assert.equal(state.invalidCounter, 1);
+            assert.equal(state.windowWiring.get(foreign)?.length, 12);
             // Scope transitions stay structural in both directions:
-            // a wm-class change on a foreign window still fences
-            // and invalidates, because the class may have moved it
-            // into (or out of) scope.
+            // a wm-class change still fences and invalidates,
+            // because the class may have moved the window into
+            // (or out of) scope. Title edits on either side of the
+            // transition remain silent.
             foreign.fire("notify::wm-class", foreign as never);
             assert.equal(state.structuralCounter, 1);
-            assert.equal(state.invalidCounter, 2);
-            // Once the class arrives in scope, title changes count
-            // again; leaving scope silences them again.
+            assert.equal(state.invalidCounter, 1);
             foreign.appId = "OmniTilerTestWindow";
             foreign.fire("notify::title", foreign as never);
-            assert.equal(state.invalidCounter, 3);
+            assert.equal(state.invalidCounter, 1);
             foreign.appId = "OmniTilerTitleProbe";
             foreign.fire("notify::title", foreign as never);
-            assert.equal(state.invalidCounter, 3);
+            assert.equal(state.invalidCounter, 1);
+            assert.equal(state.structuralCounter, 1);
         } finally {
             unwireWindow(state, foreign);
             unwireWindow(state, scoped);
         }
-        // Unscoped production keeps ordinary behavior: every
-        // window's title change invalidates.
+        // Unscoped production is the same: title churn is silent.
         const plain = createState();
         const other = new FakeWindow(903, "ForeignApp", rect, manager.workspaces[0] as WorkspaceLike);
         wireWindow(plain, other);
         try {
             other.fire("notify::title", other as never);
-            assert.equal(plain.invalidCounter, 1);
+            assert.equal(plain.invalidCounter, 0);
+            assert.equal(plain.structuralCounter, 0);
         } finally {
             unwireWindow(plain, other);
         }

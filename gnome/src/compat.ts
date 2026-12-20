@@ -85,6 +85,15 @@ export function readMaximizedFlags(win: WindowLike): MaximizeFlagsValue | null {
 }
 
 export function readMaximized(win: WindowLike): boolean | null {
+    // Flags first: real Mutter is_maximized() is both-only
+    // (flags == 3), so a half-maximized window reads false there
+    // while its flags (1/2) prove a native-owned frame -- the
+    // shipped maximizeMode is flags !== 0. Fall back to the
+    // boolean only when no flags read is available.
+    const flags = readMaximizedFlags(win);
+    if (flags !== null) {
+        return flags !== 0;
+    }
     try {
         if (isFunction(win.is_maximized)) {
             return win.is_maximized() === true;
@@ -92,8 +101,7 @@ export function readMaximized(win: WindowLike): boolean | null {
     } catch (error) {
         void error;
     }
-    const flags = readMaximizedFlags(win);
-    return flags === null ? null : flags !== 0;
+    return null;
 }
 
 // Maximize/unmaximize arity diverges: GNOME 49+ takes no flag argument

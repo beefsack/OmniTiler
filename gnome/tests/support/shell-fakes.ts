@@ -314,7 +314,8 @@ export class FakeWindow implements WindowLike {
     get_window_type(): import("gi://Meta").WindowType { return this.windowType as import("gi://Meta").WindowType; }
     is_hidden(): boolean { return false; }
     allows_resize(): boolean { return true; }
-    get_title(): string { return "fake"; }
+    titleText = "fake";
+    get_title(): string { return this.titleText; }
     get_wm_class(): string | null { return this.appId; }
     get_sandboxed_app_id(): string | null { return this.appId; }
     get_workspace(): WorkspaceLike | null { return this.workspace; }

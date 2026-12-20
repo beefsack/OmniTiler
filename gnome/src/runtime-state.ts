@@ -17,7 +17,7 @@ import type { GnomeDbusTransport } from "./dbus-client";
 import type { GnomeInputTracker } from "./input";
 import type { GnomeShortcutBinder } from "./shortcuts";
 import type { GnomePresentationAdapter } from "./presentation";
-import type { DeferredCreationAttempt } from "./apply";
+import type { DeferredCreationAttempt } from "./apply-lane-types";
 import type { RetainedAttempts } from "./report";
 
 declare const global: {
