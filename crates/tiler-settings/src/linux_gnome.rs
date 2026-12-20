@@ -204,7 +204,10 @@ impl Drop for ProcessChild {
 
 /// Production runner: `std::process::Command` with a hard timeout so a wedged
 /// `gsettings` (or an unreachable D-Bus session behind it) can never hang the
-/// Settings window.
+/// Settings window. Both output pipes are drained concurrently while the
+/// child runs, so pipe-sized output cannot deadlock against the deadline;
+/// the reader threads are detached and never joined, so a descendant
+/// holding a pipe open cannot extend the wait past the deadline either.
 pub struct ProcessRunner;
 
 impl CommandRunner for ProcessRunner {
@@ -230,35 +233,62 @@ impl CommandRunner for ProcessRunner {
             .spawn()
             .map_err(|error| format!("could not start {program}: {error}"))?;
         let deadline = std::time::Instant::now() + GSETTINGS_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_status)) => {
-                    let mut stdout = String::new();
-                    let mut stderr = String::new();
-                    if let Some(mut out) = child.stdout.take() {
-                        let _ = out.read_to_string(&mut stdout);
+        let result = (|child: &mut Child| -> Result<CommandOutput, String> {
+            let timed_out = || format!("{program} timed out");
+            let (stdout_tx, stdout_rx) = channel();
+            let (stderr_tx, stderr_rx) = channel();
+            let mut stdout_pipe = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("could not read {program} stdout"))?;
+            let mut stderr_pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| format!("could not read {program} stderr"))?;
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let mut text = String::new();
+                    let _ = stdout_pipe.read_to_string(&mut text);
+                    let _ = stdout_tx.send(text);
+                })
+                .map_err(|error| error.to_string())?;
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let mut text = String::new();
+                    let _ = stderr_pipe.read_to_string(&mut text);
+                    let _ = stderr_tx.send(text);
+                })
+                .map_err(|error| error.to_string())?;
+            let drain = |receiver: &Receiver<String>| -> Option<String> {
+                let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+                receiver.recv_timeout(remaining).ok()
+            };
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let stdout = drain(&stdout_rx).ok_or_else(timed_out)?;
+                        let stderr = drain(&stderr_rx).ok_or_else(timed_out)?;
+                        return Ok(CommandOutput {
+                            success: status.success(),
+                            stdout,
+                            stderr,
+                        });
                     }
-                    if let Some(mut err) = child.stderr.take() {
-                        let _ = err.read_to_string(&mut stderr);
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(timed_out());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    let status = child.wait().map_err(|error| error.to_string())?;
-                    return Ok(CommandOutput {
-                        success: status.success(),
-                        stdout,
-                        stderr,
-                    });
+                    Err(error) => return Err(error.to_string()),
                 }
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("{program} timed out"));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.to_string()),
             }
+        })(&mut child);
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        result
     }
 }
 
@@ -1355,16 +1385,21 @@ impl SettingsHostBackend for GnomeSettingsBackend {
                 subtitle: None,
                 fields: vec![PlatformFieldDescriptor {
                     id: "workspaces-only-on-primary".to_owned(),
-                    label: "Separate workspaces per display".to_owned(),
+                    label: "Workspaces only on primary".to_owned(),
                     description:
                         "Read from Mutter; change it in GNOME Settings. OmniTiler never writes it silently."
                             .to_owned(),
-                    kind: PlatformFieldKind::ReadOnlyStatus {
-                        badge: self
-                            .workspaces_only_on_primary()
-                            .map(|v| if v { "Primary only" } else { "All displays" }.to_owned())
-                            .unwrap_or_else(|_| "Unavailable".to_owned()),
-                        severity: HealthSeverity::Healthy,
+                    kind: {
+                        let (badge, severity) = match self.workspaces_only_on_primary() {
+                            Ok(true) => ("Primary only", HealthSeverity::Healthy),
+                            Ok(false) => ("All displays", HealthSeverity::Healthy),
+                            // An unread Mutter scope is unknown, not healthy.
+                            Err(_) => ("Unavailable", HealthSeverity::Advisory),
+                        };
+                        PlatformFieldKind::ReadOnlyStatus {
+                            badge: badge.to_owned(),
+                            severity,
+                        }
                     },
                     mutates_host_os: false,
                     advanced: false,
@@ -1958,20 +1993,161 @@ mod tests {
     }
 
     #[test]
-    fn schema_xml_carries_every_owned_key() {
+    fn schema_xml_matches_catalog_and_owned_declarations() {
+        // Drift pin: every GSchema key is declared exactly once by the
+        // authoritative Rust tables (catalog fields, the two host-only
+        // keys, the GNOME-supported shortcut actions, and the shortcut
+        // backend state key), with matching GVariant type, default, and
+        // range. Shortcut `as` defaults are owned by the extension
+        // binder (gnome/src/shortcuts.ts), so only their presence and
+        // type are pinned here.
+        struct XmlKey {
+            name: String,
+            ty: String,
+            default: Option<String>,
+            range: Option<(String, String)>,
+        }
+        fn attr(segment: &str, name: &str) -> String {
+            let marker = format!("{name}=\"");
+            let start = segment
+                .find(&marker)
+                .unwrap_or_else(|| panic!("attribute {name} in {segment:?}"))
+                + marker.len();
+            let rest = &segment[start..];
+            rest[..rest.find('"').expect("closing quote")].to_owned()
+        }
         let xml = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../gnome/schemas/org.gnome.shell.extensions.omnitiler.gschema.xml"),
         )
         .expect("schema xml");
-        for key in owned_keys() {
+        let mut keys = Vec::new();
+        let mut rest = xml.as_str();
+        while let Some(start) = rest.find("<key name=\"") {
+            let segment = &rest[start..];
+            let end = segment.find("</key>").expect("key close");
+            let body = &segment[..end];
+            let default = body.find("<default>").map(|open| {
+                let after = &body[open + "<default>".len()..];
+                after[..after.find("</default>").expect("default close")].to_owned()
+            });
+            let range = body.find("<range ").map(|open| {
+                let tag = &body[open..];
+                let tag = &tag[..tag.find("/>").expect("range close") + 2];
+                (attr(tag, "min"), attr(tag, "max"))
+            });
+            keys.push(XmlKey {
+                name: attr(body, "name"),
+                ty: attr(body, "type"),
+                default,
+                range,
+            });
+            rest = &segment[end + "</key>".len()..];
+        }
+        let by_name: BTreeMap<&str, &XmlKey> =
+            keys.iter().map(|key| (key.name.as_str(), key)).collect();
+        assert_eq!(by_name.len(), keys.len(), "schema keys are unique");
+
+        let mut expected: Vec<String> = Vec::new();
+        for field in catalog::ALL_FIELDS {
+            let key = gsettings_key_for_field(field.id).expect("key");
+            expected.push(key.clone().into_owned());
+            let entry = by_name
+                .get(key.as_ref())
+                .unwrap_or_else(|| panic!("schema missing key {key}"));
+            let expected_type = match field.field_type {
+                FieldType::Bool => "b",
+                FieldType::Int => "i",
+                FieldType::Float => "d",
+                FieldType::Enum | FieldType::ColorRgb | FieldType::ColorArgb => "s",
+            };
+            assert_eq!(entry.ty, expected_type, "type drift for {key}");
+            let default = entry
+                .default
+                .as_deref()
+                .unwrap_or_else(|| panic!("default drift for {key}: missing"));
+            let matches = match catalog_default_value(field) {
+                PortableValue::Bool(value) => default == if value { "true" } else { "false" },
+                PortableValue::Int(value) => default.parse::<i64>() == Ok(i64::from(value)),
+                PortableValue::Float(value) => default.parse::<f64>() == Ok(value),
+                PortableValue::Text(value) => default == format!("'{value}'"),
+            };
+            assert!(matches, "default drift for {key}: schema {default:?}");
+            let expected_range = match (field.min_int, field.max_int) {
+                (Some(min), Some(max)) => Some((f64::from(min), f64::from(max))),
+                _ => match (field.min_float, field.max_float) {
+                    (Some(min), Some(max)) => Some((min, max)),
+                    _ => None,
+                },
+            };
+            match (&entry.range, expected_range) {
+                (Some((min, max)), Some((want_min, want_max))) => {
+                    assert_eq!(
+                        min.parse::<f64>(),
+                        Ok(want_min),
+                        "range min drift for {key}"
+                    );
+                    assert_eq!(
+                        max.parse::<f64>(),
+                        Ok(want_max),
+                        "range max drift for {key}"
+                    );
+                }
+                (None, None) => {}
+                (range, want) => panic!("range drift for {key}: schema {range:?} catalog {want:?}"),
+            }
+        }
+        for host_key in [DEBUG_LOGGING_KEY, FIRST_RUN_COMPLETED_KEY] {
+            expected.push(host_key.to_owned());
+            let entry = by_name
+                .get(host_key)
+                .unwrap_or_else(|| panic!("schema missing key {host_key}"));
+            assert_eq!(entry.ty, "b", "type drift for {host_key}");
+            assert_eq!(
+                entry.default.as_deref(),
+                Some("false"),
+                "default drift for {host_key}"
+            );
+            assert!(entry.range.is_none(), "range drift for {host_key}");
+        }
+        for action in HostPlatform::Gnome.capabilities().supported_actions {
+            expected.push(action.as_str().to_owned());
+            let entry = by_name
+                .get(action.as_str())
+                .unwrap_or_else(|| panic!("schema missing shortcut key {}", action.as_str()));
+            assert_eq!(
+                entry.ty,
+                "as",
+                "type drift for shortcut {}",
+                action.as_str()
+            );
             assert!(
-                xml.contains(&format!("<key name=\"{key}\"")),
-                "schema missing key {key}"
+                entry.default.is_some(),
+                "shortcut {} carries a default",
+                action.as_str()
+            );
+            assert!(
+                entry.range.is_none(),
+                "range drift for shortcut {}",
+                action.as_str()
             );
         }
-        assert!(xml.contains("<key name=\"debug-logging\" type=\"b\">"));
-        assert!(xml.contains("<key name=\"cursor-warp\" type=\"b\">"));
+        let state_key = shortcut_backend::SHORTCUT_BACKEND_STATE_KEY;
+        expected.push(state_key.to_owned());
+        let entry = by_name
+            .get(state_key)
+            .unwrap_or_else(|| panic!("schema missing key {state_key}"));
+        assert_eq!(entry.ty, "s", "type drift for {state_key}");
+        assert_eq!(
+            entry.default.as_deref(),
+            Some("''"),
+            "default drift for {state_key}"
+        );
+        assert!(entry.range.is_none(), "range drift for {state_key}");
+
+        expected.sort();
+        let actual: Vec<String> = by_name.keys().map(|key| (*key).to_owned()).collect();
+        assert_eq!(actual, expected, "schema key set drift (both directions)");
     }
 
     #[test]
@@ -2238,5 +2414,60 @@ mod tests {
         store
             .set_strv_verified(GNOME_SCHEMA_ID, "focus-left", &defaults, &env)
             .expect("compiled restore");
+    }
+
+    #[test]
+    fn process_runner_drains_pipe_sized_stdout_and_stderr() {
+        // Both streams exceed the 64 KiB pipe buffer: a runner that waits
+        // for exit before reading deadlocks until its deadline instead of
+        // returning the child's output.
+        let output = ProcessRunner
+            .run(
+                "sh",
+                &[
+                    "-c",
+                    "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2",
+                ],
+            )
+            .expect("pipe-sized output completes");
+        assert!(output.success, "child failed: {}", output.stderr.len());
+        assert_eq!(output.stdout.len(), 262_144);
+        assert_eq!(output.stderr.len(), 262_144);
+    }
+
+    #[test]
+    fn workspaces_field_label_and_read_failure_severity() {
+        let fake = Arc::new(FakeRunner::with_values(&[(
+            "workspaces-only-on-primary",
+            "true",
+        )]));
+        let backend = fake_backend(Arc::clone(&fake));
+        let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+        let field = &sections[0].fields[0];
+        assert_eq!(field.label, "Workspaces only on primary");
+        assert_eq!(
+            field.kind,
+            PlatformFieldKind::ReadOnlyStatus {
+                badge: "Primary only".to_owned(),
+                severity: HealthSeverity::Healthy,
+            }
+        );
+        *fake.fail_get.lock().expect("lock") = true;
+        let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+        let field = &sections[0].fields[0];
+        assert_eq!(
+            field.kind,
+            PlatformFieldKind::ReadOnlyStatus {
+                badge: "Unavailable".to_owned(),
+                severity: HealthSeverity::Advisory,
+            },
+            "a failed Mutter read is not healthy"
+        );
+        let item = backend
+            .health_items()
+            .into_iter()
+            .find(|item| item.id == "gnome-workspaces-only-on-primary")
+            .expect("scope health item on read failure");
+        assert_eq!(item.severity, HealthSeverity::Advisory);
     }
 }
