@@ -656,8 +656,6 @@ declare module "resource:///org/gnome/shell/extensions/extension.js" {
         enable(): void;
         disable(): void;
     }
-
-    export default Extension;
 }
 
 // --- pager additions (delimited): St widget surface ---

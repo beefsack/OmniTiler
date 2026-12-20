@@ -115,287 +115,287 @@
       <default>false</default>
       <summary>Focus follows cursor</summary>
     </key>
-    <key name="focus-left" type="as">
+    <key name="omnitiler-focus-left" type="as">
       <default>['&lt;Super&gt;h', '&lt;Super&gt;Left']</default>
       <summary>Focus left</summary>
     </key>
-    <key name="focus-down" type="as">
+    <key name="omnitiler-focus-down" type="as">
       <default>['&lt;Super&gt;j', '&lt;Super&gt;Down']</default>
       <summary>Focus down</summary>
     </key>
-    <key name="focus-up" type="as">
+    <key name="omnitiler-focus-up" type="as">
       <default>['&lt;Super&gt;k', '&lt;Super&gt;Up']</default>
       <summary>Focus up</summary>
     </key>
-    <key name="focus-right" type="as">
+    <key name="omnitiler-focus-right" type="as">
       <default>['&lt;Super&gt;Right']</default>
       <summary>Focus right</summary>
     </key>
-    <key name="move-left" type="as">
+    <key name="omnitiler-move-left" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;h', '&lt;Super&gt;&lt;Shift&gt;Left']</default>
       <summary>Move window left</summary>
     </key>
-    <key name="move-down" type="as">
+    <key name="omnitiler-move-down" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;j', '&lt;Super&gt;&lt;Shift&gt;Down']</default>
       <summary>Move window down</summary>
     </key>
-    <key name="move-up" type="as">
+    <key name="omnitiler-move-up" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;k', '&lt;Super&gt;&lt;Shift&gt;Up']</default>
       <summary>Move window up</summary>
     </key>
-    <key name="move-right" type="as">
+    <key name="omnitiler-move-right" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;l', '&lt;Super&gt;&lt;Shift&gt;Right']</default>
       <summary>Move window right</summary>
     </key>
-    <key name="resize-grow-left" type="as">
+    <key name="omnitiler-resize-grow-left" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;h', '&lt;Super&gt;&lt;Alt&gt;Left']</default>
       <summary>Grow left edge</summary>
     </key>
-    <key name="resize-grow-down" type="as">
+    <key name="omnitiler-resize-grow-down" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;j', '&lt;Super&gt;&lt;Alt&gt;Down']</default>
       <summary>Grow down edge</summary>
     </key>
-    <key name="resize-grow-up" type="as">
+    <key name="omnitiler-resize-grow-up" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;k', '&lt;Super&gt;&lt;Alt&gt;Up']</default>
       <summary>Grow up edge</summary>
     </key>
-    <key name="resize-grow-right" type="as">
+    <key name="omnitiler-resize-grow-right" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;l', '&lt;Super&gt;&lt;Alt&gt;Right']</default>
       <summary>Grow right edge</summary>
     </key>
-    <key name="resize-shrink-left" type="as">
+    <key name="omnitiler-resize-shrink-left" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;h', '&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;Left']</default>
       <summary>Shrink left edge</summary>
     </key>
-    <key name="resize-shrink-down" type="as">
+    <key name="omnitiler-resize-shrink-down" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;j', '&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;Down']</default>
       <summary>Shrink down edge</summary>
     </key>
-    <key name="resize-shrink-up" type="as">
+    <key name="omnitiler-resize-shrink-up" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;k', '&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;Up']</default>
       <summary>Shrink up edge</summary>
     </key>
-    <key name="resize-shrink-right" type="as">
+    <key name="omnitiler-resize-shrink-right" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;l', '&lt;Super&gt;&lt;Alt&gt;&lt;Shift&gt;Right']</default>
       <summary>Shrink right edge</summary>
     </key>
-    <key name="toggle-float" type="as">
+    <key name="omnitiler-toggle-float" type="as">
       <default>['&lt;Super&gt;g']</default>
       <summary>Toggle floating</summary>
     </key>
-    <key name="toggle-sticky" type="as">
+    <key name="omnitiler-toggle-sticky" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;g']</default>
       <summary>Toggle sticky</summary>
     </key>
-    <key name="toggle-maximize" type="as">
+    <key name="omnitiler-toggle-maximize" type="as">
       <default>['&lt;Super&gt;m']</default>
       <summary>Toggle maximize</summary>
     </key>
-    <key name="toggle-fullscreen" type="as">
+    <key name="omnitiler-toggle-fullscreen" type="as">
       <default>['&lt;Super&gt;F11']</default>
       <summary>Toggle fullscreen</summary>
     </key>
-    <key name="toggle-orientation" type="as">
+    <key name="omnitiler-toggle-orientation" type="as">
       <default>['&lt;Super&gt;o']</default>
       <summary>Toggle split orientation</summary>
     </key>
-    <key name="toggle-workspace-tiling" type="as">
+    <key name="omnitiler-toggle-workspace-tiling" type="as">
       <default>['&lt;Super&gt;y']</default>
       <summary>Toggle workspace tiling</summary>
     </key>
-    <key name="workspace-select-1" type="as">
+    <key name="omnitiler-workspace-select-1" type="as">
       <default>['&lt;Super&gt;0x0a']</default>
       <summary>Switch to workspace 1</summary>
     </key>
-    <key name="workspace-select-2" type="as">
+    <key name="omnitiler-workspace-select-2" type="as">
       <default>['&lt;Super&gt;0x0b']</default>
       <summary>Switch to workspace 2</summary>
     </key>
-    <key name="workspace-select-3" type="as">
+    <key name="omnitiler-workspace-select-3" type="as">
       <default>['&lt;Super&gt;0x0c']</default>
       <summary>Switch to workspace 3</summary>
     </key>
-    <key name="workspace-select-4" type="as">
+    <key name="omnitiler-workspace-select-4" type="as">
       <default>['&lt;Super&gt;0x0d']</default>
       <summary>Switch to workspace 4</summary>
     </key>
-    <key name="workspace-select-5" type="as">
+    <key name="omnitiler-workspace-select-5" type="as">
       <default>['&lt;Super&gt;0x0e']</default>
       <summary>Switch to workspace 5</summary>
     </key>
-    <key name="workspace-select-6" type="as">
+    <key name="omnitiler-workspace-select-6" type="as">
       <default>['&lt;Super&gt;0x0f']</default>
       <summary>Switch to workspace 6</summary>
     </key>
-    <key name="workspace-select-7" type="as">
+    <key name="omnitiler-workspace-select-7" type="as">
       <default>['&lt;Super&gt;0x10']</default>
       <summary>Switch to workspace 7</summary>
     </key>
-    <key name="workspace-select-8" type="as">
+    <key name="omnitiler-workspace-select-8" type="as">
       <default>['&lt;Super&gt;0x11']</default>
       <summary>Switch to workspace 8</summary>
     </key>
-    <key name="workspace-select-9" type="as">
+    <key name="omnitiler-workspace-select-9" type="as">
       <default>['&lt;Super&gt;0x12']</default>
       <summary>Switch to workspace 9</summary>
     </key>
-    <key name="workspace-select-0" type="as">
+    <key name="omnitiler-workspace-select-0" type="as">
       <default>['&lt;Super&gt;0x13']</default>
       <summary>Switch to trailing workspace</summary>
     </key>
-    <key name="workspace-send-1" type="as">
+    <key name="omnitiler-workspace-send-1" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x0a']</default>
       <summary>Send to workspace 1</summary>
     </key>
-    <key name="workspace-send-2" type="as">
+    <key name="omnitiler-workspace-send-2" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x0b']</default>
       <summary>Send to workspace 2</summary>
     </key>
-    <key name="workspace-send-3" type="as">
+    <key name="omnitiler-workspace-send-3" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x0c']</default>
       <summary>Send to workspace 3</summary>
     </key>
-    <key name="workspace-send-4" type="as">
+    <key name="omnitiler-workspace-send-4" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x0d']</default>
       <summary>Send to workspace 4</summary>
     </key>
-    <key name="workspace-send-5" type="as">
+    <key name="omnitiler-workspace-send-5" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x0e']</default>
       <summary>Send to workspace 5</summary>
     </key>
-    <key name="workspace-send-6" type="as">
+    <key name="omnitiler-workspace-send-6" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x0f']</default>
       <summary>Send to workspace 6</summary>
     </key>
-    <key name="workspace-send-7" type="as">
+    <key name="omnitiler-workspace-send-7" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x10']</default>
       <summary>Send to workspace 7</summary>
     </key>
-    <key name="workspace-send-8" type="as">
+    <key name="omnitiler-workspace-send-8" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x11']</default>
       <summary>Send to workspace 8</summary>
     </key>
-    <key name="workspace-send-9" type="as">
+    <key name="omnitiler-workspace-send-9" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x12']</default>
       <summary>Send to workspace 9</summary>
     </key>
-    <key name="workspace-send-0" type="as">
+    <key name="omnitiler-workspace-send-0" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;0x13']</default>
       <summary>Send to trailing workspace</summary>
     </key>
-    <key name="workspace-previous" type="as">
+    <key name="omnitiler-workspace-previous" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;Tab']</default>
       <summary>Switch to previous workspace</summary>
     </key>
-    <key name="workspace-select-prev" type="as">
+    <key name="omnitiler-workspace-select-prev" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;h', '&lt;Super&gt;&lt;Control&gt;k', '&lt;Super&gt;&lt;Control&gt;Left', '&lt;Super&gt;&lt;Control&gt;Up']</default>
       <summary>Select previous workspace</summary>
     </key>
-    <key name="workspace-select-next" type="as">
+    <key name="omnitiler-workspace-select-next" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;j', '&lt;Super&gt;&lt;Control&gt;l', '&lt;Super&gt;&lt;Control&gt;Down', '&lt;Super&gt;&lt;Control&gt;Right']</default>
       <summary>Select next workspace</summary>
     </key>
-    <key name="workspace-send-prev" type="as">
+    <key name="omnitiler-workspace-send-prev" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;h', '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;k', '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Left', '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Up']</default>
       <summary>Send to previous workspace</summary>
     </key>
-    <key name="workspace-send-next" type="as">
+    <key name="omnitiler-workspace-send-next" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;j', '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;l', '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Down', '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Right']</default>
       <summary>Send to next workspace</summary>
     </key>
-    <key name="workspace-stay-1" type="as">
+    <key name="omnitiler-workspace-stay-1" type="as">
       <default>[]</default>
       <summary>Send to workspace 1 and stay</summary>
     </key>
-    <key name="workspace-stay-2" type="as">
+    <key name="omnitiler-workspace-stay-2" type="as">
       <default>[]</default>
       <summary>Send to workspace 2 and stay</summary>
     </key>
-    <key name="workspace-stay-3" type="as">
+    <key name="omnitiler-workspace-stay-3" type="as">
       <default>[]</default>
       <summary>Send to workspace 3 and stay</summary>
     </key>
-    <key name="workspace-stay-4" type="as">
+    <key name="omnitiler-workspace-stay-4" type="as">
       <default>[]</default>
       <summary>Send to workspace 4 and stay</summary>
     </key>
-    <key name="workspace-stay-5" type="as">
+    <key name="omnitiler-workspace-stay-5" type="as">
       <default>[]</default>
       <summary>Send to workspace 5 and stay</summary>
     </key>
-    <key name="workspace-stay-6" type="as">
+    <key name="omnitiler-workspace-stay-6" type="as">
       <default>[]</default>
       <summary>Send to workspace 6 and stay</summary>
     </key>
-    <key name="workspace-stay-7" type="as">
+    <key name="omnitiler-workspace-stay-7" type="as">
       <default>[]</default>
       <summary>Send to workspace 7 and stay</summary>
     </key>
-    <key name="workspace-stay-8" type="as">
+    <key name="omnitiler-workspace-stay-8" type="as">
       <default>[]</default>
       <summary>Send to workspace 8 and stay</summary>
     </key>
-    <key name="workspace-stay-9" type="as">
+    <key name="omnitiler-workspace-stay-9" type="as">
       <default>[]</default>
       <summary>Send to workspace 9 and stay</summary>
     </key>
-    <key name="workspace-stay-0" type="as">
+    <key name="omnitiler-workspace-stay-0" type="as">
       <default>[]</default>
       <summary>Send to trailing workspace and stay</summary>
     </key>
-    <key name="workspace-stay-prev" type="as">
+    <key name="omnitiler-workspace-stay-prev" type="as">
       <default>[]</default>
       <summary>Send to previous workspace and stay</summary>
     </key>
-    <key name="workspace-stay-next" type="as">
+    <key name="omnitiler-workspace-stay-next" type="as">
       <default>[]</default>
       <summary>Send to next workspace and stay</summary>
     </key>
-    <key name="send-output-left" type="as">
+    <key name="omnitiler-send-output-left" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;h', '&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;Left']</default>
       <summary>Send to left output</summary>
     </key>
-    <key name="send-output-down" type="as">
+    <key name="omnitiler-send-output-down" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;j', '&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;Down']</default>
       <summary>Send to down output</summary>
     </key>
-    <key name="send-output-up" type="as">
+    <key name="omnitiler-send-output-up" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;k', '&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;Up']</default>
       <summary>Send to up output</summary>
     </key>
-    <key name="send-output-right" type="as">
+    <key name="omnitiler-send-output-right" type="as">
       <default>['&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;l', '&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;Right']</default>
       <summary>Send to right output</summary>
     </key>
-    <key name="send-output-left-stay" type="as">
+    <key name="omnitiler-send-output-left-stay" type="as">
       <default>[]</default>
       <summary>Send to left output and stay</summary>
     </key>
-    <key name="send-output-down-stay" type="as">
+    <key name="omnitiler-send-output-down-stay" type="as">
       <default>[]</default>
       <summary>Send to down output and stay</summary>
     </key>
-    <key name="send-output-up-stay" type="as">
+    <key name="omnitiler-send-output-up-stay" type="as">
       <default>[]</default>
       <summary>Send to up output and stay</summary>
     </key>
-    <key name="send-output-right-stay" type="as">
+    <key name="omnitiler-send-output-right-stay" type="as">
       <default>[]</default>
       <summary>Send to right output and stay</summary>
     </key>
-    <key name="migrate-workspace-left" type="as">
+    <key name="omnitiler-migrate-workspace-left" type="as">
       <default>[]</default>
       <summary>Migrate workspace left</summary>
     </key>
-    <key name="migrate-workspace-down" type="as">
+    <key name="omnitiler-migrate-workspace-down" type="as">
       <default>[]</default>
       <summary>Migrate workspace down</summary>
     </key>
-    <key name="migrate-workspace-up" type="as">
+    <key name="omnitiler-migrate-workspace-up" type="as">
       <default>[]</default>
       <summary>Migrate workspace up</summary>
     </key>
-    <key name="migrate-workspace-right" type="as">
+    <key name="omnitiler-migrate-workspace-right" type="as">
       <default>[]</default>
       <summary>Migrate workspace right</summary>
     </key>

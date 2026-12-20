@@ -417,7 +417,8 @@ export class FakeManager implements WorkspaceManagerLike {
     }
     // M3: when true the roster read throws (unreadable roster must
     // veto creation, never fabricate an empty before-roster).
-    // No get_workspaces: Meta 51 does not bind it to GJS.
+    // No get_workspaces: annotated (skip) since Mutter 48.0, so
+    // GJS has no binding for it on 48-51.
     throwOnRosterRead = false;
     get_n_workspaces(): number {
         if (this.throwOnRosterRead) {
@@ -621,7 +622,7 @@ export function shellHost(display: DisplayLike, ids: WorkspaceLifetimeIds = new 
         layoutMonitors: [{}],
         getOverviewVisible: (): boolean => false,
         monitorForConnector: (): number => 0,
-        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => listWorkspaces(display.get_workspace_manager()) ?? [],
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> | null => listWorkspaces(display.get_workspace_manager()),
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
         workspacesOnlyOnPrimary: false,
     };

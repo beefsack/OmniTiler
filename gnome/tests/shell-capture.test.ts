@@ -319,8 +319,8 @@ describe("extension enable/disable sequencing", () => {
             __fireCapturePause(false);
             __flushGlue();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmAddLog.includes("focus-left"), true);
-            assert.equal(gjsFake.wmAddLog.includes("toggle-workspace-tiling"), false);
+            assert.equal(gjsFake.wmAddLog.includes("omnitiler-focus-left"), true);
+            assert.equal(gjsFake.wmAddLog.includes("omnitiler-toggle-workspace-tiling"), false);
             assert.equal(display.acceleratorChords.length > 0, true);
             assert.equal(__pressWmAction("focus-left"), true);
             __flushGlue();
@@ -359,8 +359,8 @@ describe("extension enable/disable sequencing", () => {
 
             // Lease loss unbinds synchronously.
             __fireCapturePause(true);
-            assert.equal(gjsFake.wmBindings.has("focus-left"), false);
-            assert.equal(gjsFake.wmRemoveLog.includes("focus-left"), true);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-focus-left"), false);
+            assert.equal(gjsFake.wmRemoveLog.includes("omnitiler-focus-left"), true);
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -411,7 +411,7 @@ describe("extension enable/disable sequencing", () => {
             });
             await resumeAndFlush();
             assert.deepEqual(display.acceleratorChords, [], "no grab is acquired without a release surface");
-            assert.equal(gjsFake.wmAddLog.includes("focus-left"), false);
+            assert.equal(gjsFake.wmAddLog.includes("omnitiler-focus-left"), false);
             assert.equal(display.ungrabAttempts.length, 0);
             assert.equal(
                 lines.some((line) => line.includes("event=shortcut-refused token=focus-left status=refused-none")),
@@ -429,7 +429,7 @@ describe("extension enable/disable sequencing", () => {
             await resumeAndFlush();
             assert.deepEqual(display.acceleratorChords, ["<Super>h"]);
             assert.equal(
-                gjsFake.wmAddLog.filter((name) => name === "focus-left").length,
+                gjsFake.wmAddLog.filter((name) => name === "omnitiler-focus-left").length,
                 1,
                 "winner binds before its probe release is attempted",
             );
@@ -449,7 +449,7 @@ describe("extension enable/disable sequencing", () => {
             await resumeAndFlush();
             assert.equal(attemptsFor(probeId), 9, "bind retries the retained id before probing");
             assert.deepEqual(display.acceleratorChords, ["<Super>h"], "no fresh grab on the retained chord");
-            assert.equal(gjsFake.wmAddLog.filter((name) => name === "focus-left").length, 1);
+            assert.equal(gjsFake.wmAddLog.filter((name) => name === "omnitiler-focus-left").length, 1);
             assert.equal(
                 lines.some((line) => line.includes("event=shortcut-refused token=focus-left status=refused-conflict")),
                 true,
@@ -462,11 +462,11 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(attemptsFor(probeId), 10, "proved release resolves on the pause retry");
             await resumeAndFlush();
             assert.deepEqual(display.acceleratorChords, ["<Super>h", "<Super>h"]);
-            assert.equal(gjsFake.wmAddLog.filter((name) => name === "focus-left").length, 2);
+            assert.equal(gjsFake.wmAddLog.filter((name) => name === "omnitiler-focus-left").length, 2);
             assert.equal(attemptsFor(probeId + 1), 1, "proved release resolves on the first attempt");
             assert.equal(ungrabFailedLines().length, 1);
             __fireCapturePause(true);
-            assert.equal(gjsFake.wmBindings.has("focus-left"), false);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-focus-left"), false);
         } finally {
             // Restore a proved surface before disable so its final
             // retry resolves any id still retained on failure paths.
@@ -509,7 +509,7 @@ describe("extension enable/disable sequencing", () => {
             await acceptPlannerBind();
             __flushGlue();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmAddLog.includes("focus-left"), true, "acceptance unpauses from the recorded lease proof, no new unicast needed");
+            assert.equal(gjsFake.wmAddLog.includes("omnitiler-focus-left"), true, "acceptance unpauses from the recorded lease proof, no new unicast needed");
             await acceptCapture();
         } finally {
             ext.disable();
@@ -539,7 +539,7 @@ describe("extension enable/disable sequencing", () => {
             await drainPlannerCalls();
             await flushMicrotasks();
             assert.equal(gjsFake.wmAddLog.length, 0, "settings unaccepted after exhaustion: shortcuts stay paused");
-            assert.equal(gjsFake.wmBindings.has("focus-left"), false);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-focus-left"), false);
             // Event-driven recovery survives the re-pause: the next
             // native event re-arms one bounded bind, and the
             // already-recorded lease proof unpauses on acceptance.
@@ -548,7 +548,7 @@ describe("extension enable/disable sequencing", () => {
             await acceptPlannerBind();
             __flushGlue();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmAddLog.includes("focus-left"), true, "recovered bind unpauses shortcuts");
+            assert.equal(gjsFake.wmAddLog.includes("omnitiler-focus-left"), true, "recovered bind unpauses shortcuts");
             await acceptCapture();
         } finally {
             ext.disable();

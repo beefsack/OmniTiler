@@ -84,13 +84,11 @@ function layoutMonitors(): ReadonlyArray<unknown> {
     }
 }
 
-function enumeratedWorkspaces(): ReadonlyArray<WorkspaceLike> {
-    try {
-        return listWorkspaces(global.display.get_workspace_manager()) ?? [];
-    } catch (error) {
-        void error;
-        return [];
-    }
+// Null when the roster is unreadable: never coerced to [], which
+// would fabricate an empty roster on the capture path (callers
+// that need a list fail closed on null explicitly).
+function enumeratedWorkspaces(): ReadonlyArray<WorkspaceLike> | null {
+    return listWorkspaces(global.display.get_workspace_manager());
 }
 
 export function shellHost(state: RuntimeState): ShellHost {
@@ -106,7 +104,7 @@ export function shellHost(state: RuntimeState): ShellHost {
             }
         },
         monitorForConnector: (connector: string): number => monitorIndexForConnector(connector),
-        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => enumeratedWorkspaces(),
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> | null => enumeratedWorkspaces(),
         workspaceIdOf: (ws: WorkspaceLike): string => state.workspaceIds.idFor(ws),
         // Projection reuses the proved bound gates: runCapture
         // validates a fresh tri-state read equals the bound pair
@@ -148,7 +146,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
                 if (ws === null || ws === undefined) {
                     return null;
                 }
-                if (!workspaceLivenessOk(ws, enumeratedWorkspaces())) {
+                if (!workspaceLivenessOk(ws, enumeratedWorkspaces() ?? [])) {
                     return null;
                 }
                 const monitor = win.get_monitor();
@@ -197,7 +195,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
         },
         resolveWorkspaceByNativeId: (nativeId: string): WorkspaceLike | null => {
             try {
-                for (const ws of enumeratedWorkspaces()) {
+                for (const ws of enumeratedWorkspaces() ?? []) {
                     if (state.workspaceIds.idFor(ws) === nativeId) {
                         return ws;
                     }
@@ -215,7 +213,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
                 if (active === null || active === undefined) {
                     return null;
                 }
-                if (!workspaceLivenessOk(active, enumeratedWorkspaces())) {
+                if (!workspaceLivenessOk(active, enumeratedWorkspaces() ?? [])) {
                     return null;
                 }
                 const idx = global.display.get_primary_monitor();
@@ -243,11 +241,10 @@ export function applyHost(state: RuntimeState): ApplyHost {
         inventoryComplete: (): boolean => state.lastObserved?.complete === true,
         creationSpent: (op: string): boolean => state.creationSpent.has(op),
         rosterNativeIds: (): string[] | null => {
-            // M3: read the manager roster directly - the enumerated
-            // helper masks failures as [], which would fabricate an
-            // empty `before` roster instead of vetoing the creation.
+            // M3: an unreadable roster propagates null so creation
+            // vetoes, never fabricating an empty `before` roster.
             try {
-                const workspaces = listWorkspaces(global.display.get_workspace_manager());
+                const workspaces = enumeratedWorkspaces();
                 return workspaces === null ? null : workspaces.map((ws) => state.workspaceIds.idFor(ws));
             } catch (error) {
                 void error;

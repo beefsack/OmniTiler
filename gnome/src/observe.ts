@@ -135,8 +135,10 @@ export interface ShellHost {
     readonly monitorForConnector: (connector: string) => number;
     // Fresh roster enumeration: called before any workspace object
     // method is invoked, and membership in its result is the only
-    // license to touch a workspace object this capture.
-    readonly currentWorkspaces: () => ReadonlyArray<WorkspaceLike>;
+    // license to touch a workspace object this capture. Null means
+    // the roster is unreadable this capture (fail closed, never a
+    // fabricated empty roster).
+    readonly currentWorkspaces: () => ReadonlyArray<WorkspaceLike> | null;
     readonly workspaceIdOf: (ws: WorkspaceLike) => string;
     // Live Mutter `workspaces-only-on-primary` read (extension feeds
     // the same setting read that drives capabilities): selects the
@@ -526,7 +528,7 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
     // Enumerate the current roster first: membership in this fresh
     // list is the only license to call any workspace method below, and
     // lifetime ids are minted for exactly these objects.
-    let enumerated: ReadonlyArray<WorkspaceLike>;
+    let enumerated: ReadonlyArray<WorkspaceLike> | null;
     try {
         enumerated = host.currentWorkspaces();
     } catch (error) {

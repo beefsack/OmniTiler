@@ -194,7 +194,7 @@ function makeHost(display: FakeDisplay, primaryOnly = false): ShellHost {
         layoutMonitors: Array.from({ length: display.monitors }, () => ({})),
         getOverviewVisible: (): boolean => false,
         monitorForConnector: (): number => -1,
-        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> => listWorkspaces(display.manager) ?? [],
+        currentWorkspaces: (): ReadonlyArray<WorkspaceLike> | null => listWorkspaces(display.manager),
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
         workspacesOnlyOnPrimary: primaryOnly,
     };

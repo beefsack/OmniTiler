@@ -13,7 +13,7 @@ import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import { applyWorldReply } from "../src/apply";
 import { nextEmittedTracking } from "../src/capture-loop";
-import { compatUnmaximize, readMaximized } from "../src/compat";
+import { compatUnmaximize, listWorkspaces, readMaximized } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
 import { createOmnitilerLogger } from "../src/log";
 import { captureObservation, normalizeScopeClassList } from "../src/observe";
@@ -43,6 +43,49 @@ describe("compat maximize branches", () => {
         const win = new FakeWindow(3, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         compatUnmaximize(win, 3);
         assert.equal(win.unmaximizeFlags, 0);
+    });
+});
+
+describe("listWorkspaces roster edges", () => {
+    it("returns the roster in manager order", () => {
+        const manager = new FakeManager(3);
+        const roster = listWorkspaces(manager);
+        assert.ok(roster !== null);
+        assert.deepEqual(roster.map((ws) => (ws as FakeWorkspace).idx), [0, 1, 2]);
+    });
+
+    it("returns null on a null workspace slot, never a shifted partial roster", () => {
+        const manager = new FakeManager(2);
+        (manager.workspaces as unknown[])[1] = null;
+        assert.equal(listWorkspaces(manager), null);
+    });
+
+    it("returns null on a negative or non-integer workspace count", () => {
+        const manager = new FakeManager(1);
+        manager.get_n_workspaces = (): number => -1;
+        assert.equal(listWorkspaces(manager), null);
+        manager.get_n_workspaces = (): number => 1.5;
+        assert.equal(listWorkspaces(manager), null);
+    });
+
+    it("returns null without a manager", () => {
+        assert.equal(listWorkspaces(null), null);
+        assert.equal(listWorkspaces(undefined), null);
+    });
+
+    it("captureObservation returns null while the roster is unreadable, then recovers", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(70, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const host = shellHost(display);
+        manager.throwOnRosterRead = true;
+        assert.equal(captureObservation(host, [], readyConfig()), null);
+        manager.throwOnRosterRead = false;
+        const snapshot = captureObservation(host, [], readyConfig());
+        assert.ok(snapshot !== null);
+        assert.equal(snapshot.workspaceCount, 1);
+        (manager.workspaces as unknown[])[0] = null;
+        assert.equal(captureObservation(host, [], readyConfig()), null);
     });
 });
 

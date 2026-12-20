@@ -17,6 +17,7 @@ import {
     GNOME_SHORTCUT_TOKENS,
     GnomeShortcutBinder,
     gnomeAcceleratorForCanonicalChord,
+    gnomeShortcutKeyForToken,
     parseAllowlistedAccelerator,
     type GnomeShortcutBinderOptions,
     type GnomeShortcutSettingsLike,
@@ -34,7 +35,7 @@ class FakeSettings implements GnomeShortcutSettingsLike {
 
     constructor(private readonly events: string[]) {
         for (const entry of GNOME_SHORTCUT_CATALOG) {
-            this.values.set(entry.token, [...entry.defaultAccelerators]);
+            this.values.set(gnomeShortcutKeyForToken(entry.token), [...entry.defaultAccelerators]);
         }
     }
 
@@ -114,7 +115,7 @@ class FakeWm {
     }
 
     press(token: string): void {
-        const action = this.actions.get(token);
+        const action = this.actions.get(gnomeShortcutKeyForToken(token));
         assert.ok(action !== undefined, `expected a bound action for ${token}`);
         action.handler();
     }
@@ -240,15 +241,15 @@ function makeBinder(overrides?: {
 }): BinderFixture {
     const events: string[] = [];
     const settings = new FakeSettings(events);
-    for (const [key, values] of Object.entries(overrides?.settings ?? {})) {
-        settings.values.set(key, [...values]);
+    for (const [token, values] of Object.entries(overrides?.settings ?? {})) {
+        settings.values.set(gnomeShortcutKeyForToken(token), [...values]);
     }
     const wm = new FakeWm(events);
     for (const token of overrides?.wmNone ?? []) {
-        wm.noneFor.add(token);
+        wm.noneFor.add(gnomeShortcutKeyForToken(token));
     }
     for (const token of overrides?.wmThrows ?? []) {
-        wm.throwsFor.add(token);
+        wm.throwsFor.add(gnomeShortcutKeyForToken(token));
     }
     const display = new FakeDisplayProbe(events);
     for (const chord of overrides?.held ?? []) {
@@ -402,8 +403,21 @@ describe("GNOME shortcut catalog", () => {
         assert.ok(xml.includes('<key name="border-width" type="d">'));
         assert.ok(xml.includes('<key name="first-run-completed" type="b">'));
         for (const entry of GNOME_SHORTCUT_CATALOG) {
-            assert.ok(xml.includes(`<key name="${entry.token}" type="as">`), entry.token);
+            assert.ok(xml.includes(`<key name="${gnomeShortcutKeyForToken(entry.token)}" type="as">`), entry.token);
             assert.ok(xml.includes(`<summary>${entry.label}</summary>`), entry.token);
+        }
+        // D2 guard: every own `as` key carries the omnitiler- prefix,
+        // so none can equal a stock Mutter/Shell keybinding key.
+        const asKeys: string[] = [];
+        for (const match of xml.matchAll(/<key name="([^"]+)" type="as">/g)) {
+            const name = match[1];
+            if (name !== undefined) {
+                asKeys.push(name);
+            }
+        }
+        assert.equal(asKeys.length, 71);
+        for (const key of asKeys) {
+            assert.ok(key.startsWith("omnitiler-"), key);
         }
         assert.ok(xml.includes("<default>['&lt;Super&gt;Right']</default>"));
         assert.ok(xml.includes("<default>['&lt;Super&gt;h', '&lt;Super&gt;Left']</default>"));
@@ -477,7 +491,7 @@ describe("GnomeShortcutBinder binding", () => {
         assert.ok(firstAdd >= 71, "all changed handlers precede addKeybinding");
         assert.deepEqual(
             fixture.events.slice(0, 71),
-            GNOME_SHORTCUT_TOKENS.map((token) => `connect:${token}`),
+            GNOME_SHORTCUT_TOKENS.map((token) => `connect:${gnomeShortcutKeyForToken(token)}`),
         );
         fixture.binder.dispose();
     });
@@ -494,11 +508,11 @@ describe("GnomeShortcutBinder binding", () => {
             }
         }
         const probeAt = fixture.events.indexOf("probe:<Super>h");
-        const addAt = fixture.events.indexOf("add:focus-left");
+        const addAt = fixture.events.indexOf("add:omnitiler-focus-left");
         assert.ok(probeAt !== -1 && addAt !== -1 && probeAt < addAt, "probe precedes registration");
-        assert.equal(fixture.wm.actions.get("focus-left")?.flags, CONSTANTS.keyBindingIgnoreAutorepeat);
-        assert.equal(fixture.wm.actions.get("resize-grow-left")?.flags, CONSTANTS.keyBindingFlagsNone);
-        assert.equal(fixture.wm.actions.get("focus-left")?.mode, CONSTANTS.actionModeNormal);
+        assert.equal(fixture.wm.actions.get("omnitiler-focus-left")?.flags, CONSTANTS.keyBindingIgnoreAutorepeat);
+        assert.equal(fixture.wm.actions.get("omnitiler-resize-grow-left")?.flags, CONSTANTS.keyBindingFlagsNone);
+        assert.equal(fixture.wm.actions.get("omnitiler-focus-left")?.mode, CONSTANTS.actionModeNormal);
         assert.ok(fixture.display.grabFlags.every((flags) => flags === CONSTANTS.keyBindingFlagsNone));
         fixture.binder.dispose();
     });
@@ -507,8 +521,8 @@ describe("GnomeShortcutBinder binding", () => {
         const fixture = makeBinder({ held: ["<Super>h"] });
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
-        assert.equal(fixture.wm.actions.has("focus-left"), false);
-        assert.equal(fixture.events.includes("add:focus-left"), false, "never registers a conflicting chord");
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false);
+        assert.equal(fixture.events.includes("add:omnitiler-focus-left"), false, "never registers a conflicting chord");
         assert.ok(fixture.events.includes("probe:<Super>h"));
         assert.equal(fixture.display.probed.includes("<Super>Left"), false, "later chords of the action stay unprobed");
         fixture.binder.dispose();
@@ -520,7 +534,7 @@ describe("GnomeShortcutBinder binding", () => {
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "bound");
         assert.equal(statusOf(fixture, "workspace-select-1"), "refused-conflict");
-        assert.equal(fixture.wm.actions.has("workspace-select-1"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-workspace-select-1"), false);
         assert.equal(fixture.display.grabs.size, 0, "only actual bindings remain registered");
     });
 
@@ -528,7 +542,7 @@ describe("GnomeShortcutBinder binding", () => {
         const fixture = makeBinder({ wmNone: ["focus-down"] });
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-down"), "refused-none");
-        assert.equal(fixture.wm.actions.has("focus-down"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-down"), false);
         fixture.binder.dispose();
     });
 
@@ -542,7 +556,7 @@ describe("GnomeShortcutBinder binding", () => {
         });
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "refused-protected");
-        assert.equal(fixture.wm.actions.has("focus-left"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false);
         assert.equal(statusOf(fixture, "focus-down"), "bound", "shifted lock chord is not the protected chord");
         assert.equal(statusOf(fixture, "focus-up"), "refused-invalid");
         fixture.binder.dispose();
@@ -557,7 +571,7 @@ describe("GnomeShortcutBinder binding", () => {
         });
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-up"), "refused-invalid");
-        assert.equal(fixture.wm.actions.has("focus-up"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-up"), false);
         const right = fixture.binder.snapshotReport().entries.find((row) => row.token === "focus-right");
         assert.equal(right?.status, "refused-duplicate");
         if (right?.status === "refused-duplicate") {
@@ -586,35 +600,35 @@ describe("GnomeShortcutBinder binding", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();
         const base = fixture.events.length;
-        fixture.settings.foreignWrite("focus-left", ["<Super>q"]);
-        assert.deepEqual(fixture.events.slice(base), ["remove:focus-left"], "removal is synchronous, rebind is deferred");
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>q"]);
+        assert.deepEqual(fixture.events.slice(base), ["remove:omnitiler-focus-left"], "removal is synchronous, rebind is deferred");
         fixture.runNativeIdle();
-        assert.deepEqual(fixture.events.slice(base), ["remove:focus-left", "probe:<Super>q", "add:focus-left"]);
+        assert.deepEqual(fixture.events.slice(base), ["remove:omnitiler-focus-left", "probe:<Super>q", "add:omnitiler-focus-left"]);
         assert.equal(statusOf(fixture, "focus-left"), "bound");
-        fixture.settings.foreignWrite("focus-left", ["<Super>l"]);
-        assert.equal(fixture.wm.actions.has("focus-left"), false, "protected write removes the action first");
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>l"]);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false, "protected write removes the action first");
         fixture.runNativeIdle();
         assert.equal(statusOf(fixture, "focus-left"), "refused-protected");
-        assert.equal(fixture.wm.actions.has("focus-left"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false);
         fixture.binder.dispose();
     });
 
     it("pauses by unbinding everything and re-reads settings on resume", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();
-        const handler = fixture.wm.actions.get("focus-left")?.handler;
+        const handler = fixture.wm.actions.get("omnitiler-focus-left")?.handler;
         assert.ok(handler !== undefined);
         fixture.binder.setCapturePaused(true);
         assert.equal(fixture.wm.actions.size, 0);
         assert.equal(statusOf(fixture, "focus-left"), "paused");
         handler();
         assert.equal(fixture.submitted.length, 0, "paused presses never submit");
-        fixture.settings.foreignWrite("focus-left", ["<Super>q"]);
-        assert.equal(fixture.wm.actions.has("focus-left"), false, "writes during pause do not bind");
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>q"]);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false, "writes during pause do not bind");
         fixture.binder.setCapturePaused(false);
-        assert.equal(fixture.wm.actions.has("focus-left"), false, "resume waits for the post-native-update idle");
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false, "resume waits for the post-native-update idle");
         fixture.runNativeIdle();
-        assert.equal(fixture.wm.actions.has("focus-left"), true, "resume re-reads live settings");
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), true, "resume re-reads live settings");
         assert.ok(fixture.display.probed.includes("<Super>q"));
         fixture.binder.dispose();
     });
@@ -625,16 +639,16 @@ describe("GnomeShortcutBinder binding", () => {
         assert.equal(fixture.binder.refreshAction("no-such-action"), null);
         const status = fixture.binder.refreshAction("focus-left");
         assert.equal(status?.status, "bound", "last recorded status until the scheduled rebind lands");
-        assert.equal(fixture.wm.actions.has("focus-left"), false, "refresh unbinds synchronously");
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false, "refresh unbinds synchronously");
         fixture.runNativeIdle();
-        assert.equal(fixture.wm.actions.has("focus-left"), true);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), true);
         fixture.binder.dispose();
     });
 
     it("disconnects handlers and unbinds everything on dispose", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();
-        const handler = fixture.wm.actions.get("focus-left")?.handler;
+        const handler = fixture.wm.actions.get("omnitiler-focus-left")?.handler;
         assert.ok(handler !== undefined);
         fixture.binder.dispose();
         assert.equal(fixture.settings.disconnected.length, 71);
@@ -652,14 +666,14 @@ describe("delayed rebind after native removal", () => {
         const base = fixture.events.length;
         // Same-value rewrite: an immediate probe would falsely
         // conflict with the stale native entry for these chords.
-        fixture.settings.foreignWrite("focus-left", ["<Super>h", "<Super>Left"]);
-        assert.deepEqual(fixture.events.slice(base), ["remove:focus-left"], "no probe before the native reload");
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>h", "<Super>Left"]);
+        assert.deepEqual(fixture.events.slice(base), ["remove:omnitiler-focus-left"], "no probe before the native reload");
         fixture.runNativeIdle();
         assert.deepEqual(fixture.events.slice(base), [
-            "remove:focus-left",
+            "remove:omnitiler-focus-left",
             "probe:<Super>h",
             "probe:<Super>Left",
-            "add:focus-left",
+            "add:omnitiler-focus-left",
         ]);
         assert.equal(statusOf(fixture, "focus-left"), "bound");
         fixture.binder.dispose();
@@ -669,11 +683,11 @@ describe("delayed rebind after native removal", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();
         const base = fixture.events.length;
-        fixture.settings.foreignWrite("focus-left", ["<Super>q"]);
-        fixture.settings.foreignWrite("focus-left", ["<Super>w"]);
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>q"]);
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>w"]);
         fixture.runNativeIdle();
         const window = fixture.events.slice(base);
-        assert.equal(window.filter((event) => event === "add:focus-left").length, 1);
+        assert.equal(window.filter((event) => event === "add:omnitiler-focus-left").length, 1);
         assert.equal(window.includes("probe:<Super>q"), false, "superseded values never probe");
         assert.equal(window.includes("probe:<Super>w"), true);
         assert.equal(statusOf(fixture, "focus-left"), "bound");
@@ -699,7 +713,7 @@ describe("delayed rebind after native removal", () => {
     it("cancels pending rebinds on dispose", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();
-        fixture.settings.foreignWrite("focus-left", ["<Super>q"]);
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>q"]);
         const base = fixture.events.length;
         fixture.binder.dispose();
         fixture.runNativeIdle();
@@ -716,9 +730,9 @@ describe("probe release failure and duplicate recovery", () => {
         });
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "refused-none");
-        assert.equal(fixture.wm.actions.has("focus-left"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false);
         assert.equal(statusOf(fixture, "focus-right"), "bound");
-        assert.equal(fixture.wm.actions.has("focus-right"), true);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-right"), true);
         fixture.binder.dispose();
     });
 
@@ -729,9 +743,9 @@ describe("probe release failure and duplicate recovery", () => {
         });
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "refused-none");
-        assert.equal(fixture.wm.actions.has("focus-left"), false);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false);
         assert.equal(statusOf(fixture, "focus-right"), "bound");
-        assert.equal(fixture.wm.actions.has("focus-right"), true);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-right"), true);
         fixture.binder.dispose();
     });
 
@@ -741,7 +755,7 @@ describe("probe release failure and duplicate recovery", () => {
         fixture.binder.bindAll();
         assert.equal(statusOf(fixture, "focus-left"), "refused-none");
         assert.equal(statusOf(fixture, "workspace-select-1"), "bound");
-        assert.equal(fixture.wm.actions.has("workspace-select-1"), true);
+        assert.equal(fixture.wm.actions.has("omnitiler-workspace-select-1"), true);
         fixture.binder.dispose();
     });
 
@@ -755,7 +769,7 @@ describe("probe release failure and duplicate recovery", () => {
             },
         });
         assert.throws(() => fixture.binder.bindAll(), /logging failed/);
-        assert.equal(fixture.wm.actions.has("focus-left"), true);
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), true);
         assert.equal(fixture.display.grabs.size, 0);
         fixture.binder.dispose();
     });
@@ -860,7 +874,7 @@ describe("probe release failure and duplicate recovery", () => {
     it("treats Mutter false (grab already absent) as resolved, with no warning or retry", () => {
         const fixture = makeBinder();
         fixture.wm.onAdd = (name) => {
-            if (name !== "focus-left") {
+            if (name !== "omnitiler-focus-left") {
                 return;
             }
             const entry = [...fixture.display.grabs.entries()].find(([, chord]) => chord === "<Super>h");

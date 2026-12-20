@@ -1,4 +1,5 @@
 import { gjsFake } from "./state";
+import { gnomeShortcutKeyForToken } from "../../src/shortcuts";
 
 interface Handler {
     id: number;
@@ -166,8 +167,8 @@ export const wm = {
     },
 };
 
-export function __pressWmAction(name: string): boolean {
-    const binding = gjsFake.wmBindings.get(name);
+export function __pressWmAction(token: string): boolean {
+    const binding = gjsFake.wmBindings.get(gnomeShortcutKeyForToken(token));
     if (binding === undefined) {
         return false;
     }

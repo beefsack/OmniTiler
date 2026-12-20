@@ -225,7 +225,7 @@ describe("extension enable/disable sequencing", () => {
             // the real broker must accept it (mode flips).
             bindShortcutLane();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), true);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             const focused = await pressToggleWorkspaceTiling();
             assert.deepEqual(focused, { op: "toggle-workspace-tiling", out: rowW1.out, ws: rowW1.id });
             await drainPlannerToBroker(transport, replies);
@@ -272,7 +272,7 @@ describe("extension enable/disable sequencing", () => {
             await drainPlannerToBroker(transport, replies);
             bindShortcutLane();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), true);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             assert.equal(await pressToggleWorkspaceTiling(), undefined);
             // Completing DisplayConfig triggers a ready capture that
             // publishes bindings; the same press now resolves.
@@ -307,10 +307,10 @@ describe("extension enable/disable sequencing", () => {
             // other desktop event in between, must resolve through
             // the retained mapping and be accepted by the broker.
             __fireCapturePause(true);
-            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), false);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false);
             bindShortcutLane();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), true);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             const afterUnpause = await pressToggleWorkspaceTiling();
             assert.deepEqual(afterUnpause, { op: "toggle-workspace-tiling", out: withW2.out, ws: withW2.id });
             await drainPlannerToBroker(transport, replies);
@@ -322,7 +322,7 @@ describe("extension enable/disable sequencing", () => {
             // accepted capture lands.
             __vanishPlanner();
             await flushMicrotasks();
-            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), false);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false);
             __appearPlanner(":1.99");
             await flushMicrotasks();
             bindShortcutLane();
@@ -330,7 +330,7 @@ describe("extension enable/disable sequencing", () => {
             // The new generation is unaccepted until its rebind
             // lands, so the binder stays paused even though the
             // lease proof arrived: no live chord, no press.
-            assert.equal(gjsFake.wmBindings.has("toggle-workspace-tiling"), false);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false);
             await drainPlannerToBroker(transport, replies);
             bindShortcutLane();
             await flushMicrotasks();
@@ -882,6 +882,33 @@ describe("extension enable/disable sequencing", () => {
                 await acceptCapture(creationReply());
             } finally {
                 manager.throwOnRosterRead = false;
+            }
+            assert.deepEqual(manager.appendCalls, []);
+            assert.equal(manager.appendedWorkspaces.length, 0);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3: a null roster slot vetoes workspace creation", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(82, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootToCreation(ext);
+            const saved = manager.workspaces[0] as FakeWorkspace;
+            (manager.workspaces as unknown[])[0] = null;
+            try {
+                await acceptCapture(creationReply());
+            } finally {
+                manager.workspaces[0] = saved;
             }
             assert.deepEqual(manager.appendCalls, []);
             assert.equal(manager.appendedWorkspaces.length, 0);

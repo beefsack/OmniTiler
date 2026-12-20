@@ -179,10 +179,8 @@ impl FakeRunner {
                     // The own schema always carries every supported
                     // action key (empty unless planted/written).
                     for action in HostPlatform::Gnome.capabilities().supported_actions {
-                        by_key.insert(
-                            action.as_str().to_owned(),
-                            format!("{schema} {} []", action.as_str()),
-                        );
+                        let key = own_shortcut_key(action);
+                        by_key.insert(key.clone(), format!("{schema} {key} []"));
                     }
                 }
                 for ((s, k), v) in self.values.lock().expect("values").iter() {
@@ -453,7 +451,7 @@ fn execute_strips_unknowns_preserved_and_records_preimage() {
         words(&["<Alt>Tab"])
     );
     assert_eq!(
-        fixture.fake.value(GNOME_SCHEMA_ID, "focus-left"),
+        fixture.fake.value(GNOME_SCHEMA_ID, "omnitiler-focus-left"),
         words(&["<Super>h", "<Super>Left"])
     );
     let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("ledger entry");

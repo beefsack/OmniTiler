@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
 
 #[derive(Default)]
@@ -548,10 +549,12 @@ fn schema_xml_matches_catalog_and_owned_declarations() {
         assert!(entry.range.is_none(), "range drift for {host_key}");
     }
     for action in HostPlatform::Gnome.capabilities().supported_actions {
-        expected.push(action.as_str().to_owned());
+        let key = shortcut_backend::own_shortcut_key(action);
+        assert!(key.starts_with("omnitiler-"), "own shortcut key {key}");
+        expected.push(key.clone());
         let entry = by_name
-            .get(action.as_str())
-            .unwrap_or_else(|| panic!("schema missing shortcut key {}", action.as_str()));
+            .get(key.as_str())
+            .unwrap_or_else(|| panic!("schema missing shortcut key {key}"));
         assert_eq!(
             entry.ty,
             "as",
@@ -585,6 +588,91 @@ fn schema_xml_matches_catalog_and_owned_declarations() {
     expected.sort();
     let actual: Vec<String> = by_name.keys().map(|key| (*key).to_owned()).collect();
     assert_eq!(actual, expected, "schema key set drift (both directions)");
+}
+
+#[test]
+fn own_shortcut_keys_never_collide_with_stock_keybindings() {
+    // D2 guard: Mutter's keybinding table is process-wide and keyed
+    // by the addKeybinding name, so no own `as` key may equal a
+    // stock keybinding key. The omnitiler- prefix assertion is
+    // hermetic; the stock cross-check runs only when stock schema
+    // XML is installed (XDG_DATA_DIRS / /usr/share), else it skips.
+    let mut own: BTreeSet<String> = BTreeSet::new();
+    for action in HostPlatform::Gnome.capabilities().supported_actions {
+        let key = shortcut_backend::own_shortcut_key(action);
+        assert!(key.starts_with("omnitiler-"), "own shortcut key {key}");
+        own.insert(key);
+    }
+    const STOCK: [&str; 5] = [
+        "org.gnome.desktop.wm.keybindings",
+        "org.gnome.mutter.keybindings",
+        "org.gnome.mutter.wayland.keybindings",
+        "org.gnome.shell.keybindings",
+        "org.gnome.settings-daemon.plugins.media-keys",
+    ];
+    let mut dirs = vec![PathBuf::from("/usr/share/glib-2.0/schemas")];
+    if let Ok(xdg) = std::env::var("XDG_DATA_DIRS") {
+        for base in xdg.split(':') {
+            if base.is_empty() {
+                continue;
+            }
+            let root = Path::new(base);
+            dirs.push(root.join("glib-2.0/schemas"));
+            if let Ok(entries) = fs::read_dir(root.join("gsettings-schemas")) {
+                for entry in entries.flatten() {
+                    dirs.push(entry.path().join("glib-2.0/schemas"));
+                }
+            }
+        }
+    }
+    let mut stock_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("xml") {
+                continue;
+            }
+            let Ok(xml) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in xml.lines() {
+                if line.contains("<schema ") {
+                    if let Some(start) = line.find("id=\"") {
+                        let rest = &line[start + 4..];
+                        if let Some(end) = rest.find('"') {
+                            current = Some(rest[..end].to_owned());
+                        }
+                    }
+                } else if line.contains("</schema>") {
+                    current = None;
+                } else if let Some(id) = &current {
+                    if STOCK.contains(&id.as_str()) {
+                        if let Some(start) = line.find("<key name=\"") {
+                            let rest = &line[start + "<key name=\"".len()..];
+                            if let Some(end) = rest.find('"') {
+                                stock_keys
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .insert(rest[..end].to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if stock_keys.is_empty() {
+        return;
+    }
+    for (schema, keys) in &stock_keys {
+        for key in keys.intersection(&own) {
+            panic!("own shortcut key {key} collides with stock {schema}");
+        }
+    }
 }
 
 #[test]
@@ -833,21 +921,21 @@ fn compiled_fixture_strv_round_trip_isolated() {
         ),
     ];
     let defaults = store
-        .get_strv(GNOME_SCHEMA_ID, "focus-left", &env)
+        .get_strv(GNOME_SCHEMA_ID, "omnitiler-focus-left", &env)
         .expect("compiled default reads");
     assert_eq!(defaults, vec!["<Super>h", "<Super>Left"]);
     let authored = vec!["<Super>h".to_owned(), "weird'\\entry".to_owned()];
     store
-        .set_strv_verified(GNOME_SCHEMA_ID, "focus-left", &authored, &env)
+        .set_strv_verified(GNOME_SCHEMA_ID, "omnitiler-focus-left", &authored, &env)
         .expect("compiled write verifies");
     assert_eq!(
         store
-            .get_strv(GNOME_SCHEMA_ID, "focus-left", &env)
+            .get_strv(GNOME_SCHEMA_ID, "omnitiler-focus-left", &env)
             .expect("compiled read back"),
         authored
     );
     store
-        .set_strv_verified(GNOME_SCHEMA_ID, "focus-left", &defaults, &env)
+        .set_strv_verified(GNOME_SCHEMA_ID, "omnitiler-focus-left", &defaults, &env)
         .expect("compiled restore");
 }
 

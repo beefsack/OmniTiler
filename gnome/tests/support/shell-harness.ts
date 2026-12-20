@@ -10,7 +10,7 @@ import OmnitilerExtension from "../../src/extension";
 import { createOmnitilerLogger } from "../../src/log";
 import { captureObservation, type ObserveSnapshot, type OutputIdentityRow } from "../../src/observe";
 import { GnomePresentationAdapter, type OverlayRendererLike, type PresentationAdapterPort } from "../../src/presentation";
-import { GNOME_SHORTCUT_CATALOG } from "../../src/shortcuts";
+import { GNOME_SHORTCUT_CATALOG, gnomeShortcutKeyForToken } from "../../src/shortcuts";
 import type { ActiveGrabFacts } from "../../src/input";
 import { FALLBACK_APPEARANCE, type GnomeAppearance } from "../../src/appearance";
 import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
@@ -120,10 +120,10 @@ export function shortcutSettings(
 ): import("gi://Gio").SettingsLike {
     const values = new Map<string, string[]>();
     for (const entry of GNOME_SHORTCUT_CATALOG) {
-        values.set(entry.token, [...entry.defaultAccelerators]);
+        values.set(gnomeShortcutKeyForToken(entry.token), [...entry.defaultAccelerators]);
     }
-    for (const [key, chords] of Object.entries(overrides)) {
-        values.set(key, chords);
+    for (const [token, chords] of Object.entries(overrides)) {
+        values.set(gnomeShortcutKeyForToken(token), chords);
     }
     return {
         get_boolean: (k: string): boolean => booleans[k] ?? (k === "debug-logging" || SETTINGS_BOOL_DEFAULTS[k] === true),

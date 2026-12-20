@@ -118,6 +118,16 @@ mod tests;
 /// Own-schema key carrying the persisted intent + approvals payload.
 pub const SHORTCUT_BACKEND_STATE_KEY: &str = "shortcut-backend-state";
 
+/// Own-schema GSettings key for an action. `Main.wm.addKeybinding`
+/// uses its name argument both as the GSettings key and as the key
+/// in Mutter's single process-wide keybinding table, so a bare
+/// token (e.g. `toggle-fullscreen`) collides with Mutter's built-in;
+/// the `omnitiler-` prefix keeps every own key out of that table.
+/// The action token itself stays unchanged in reports and payloads.
+pub fn own_shortcut_key(action: ActionId) -> String {
+    format!("omnitiler-{}", action.as_str())
+}
+
 const SUPER_L: PhysicalChord = PhysicalChord {
     modifiers: PhysicalModifiers {
         super_or_cmd: true,
@@ -873,15 +883,15 @@ impl GnomeShortcutBackend {
         }
         let mut own = BTreeMap::new();
         for action in self.supported_actions() {
-            let raw = raw_by_key.get(action.as_str()).ok_or_else(|| {
+            let key = own_shortcut_key(action);
+            let raw = raw_by_key.get(key.as_str()).ok_or_else(|| {
                 invalid(format!(
                     "own schema {GNOME_SCHEMA_ID} is missing key {}",
-                    action.as_str()
+                    key
                 ))
             })?;
-            let entries = parse_strv_value(raw.trim()).map_err(|error| {
-                invalid(format!("{GNOME_SCHEMA_ID} {}: {error}", action.as_str()))
-            })?;
+            let entries = parse_strv_value(raw.trim())
+                .map_err(|error| invalid(format!("{GNOME_SCHEMA_ID} {}: {error}", key)))?;
             own.insert(action, entries);
         }
         Ok(own)
@@ -1212,7 +1222,12 @@ impl ShortcutHostBackend for GnomeShortcutBackend {
             }
             if snapshot.own.get(&action) != Some(&desired) {
                 self.store
-                    .set_strv_verified(GNOME_SCHEMA_ID, action.as_str(), &desired, &self.env)
+                    .set_strv_verified(
+                        GNOME_SCHEMA_ID,
+                        &own_shortcut_key(action),
+                        &desired,
+                        &self.env,
+                    )
                     .map_err(backend)?;
                 host_writes += 1;
                 applied_actions += 1;

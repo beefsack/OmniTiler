@@ -895,7 +895,8 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
     if (!client.resumeAttempted && !state.freshHandshakeRequired) {
         let workspaceCount = 0;
         try {
-            workspaceCount = shellHost(state).currentWorkspaces().length;
+            const live = shellHost(state).currentWorkspaces();
+            workspaceCount = live === null ? 0 : live.length;
         } catch (error) {
             void error;
             workspaceCount = 0;
@@ -915,8 +916,8 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
                 let seeded = true;
                 try {
                     const live = shellHost(state).currentWorkspaces();
-                    seeded = live.length === grant.nativeRoster.length;
-                    for (let index = 0; seeded && index < live.length; index += 1) {
+                    seeded = live !== null && live.length === grant.nativeRoster.length;
+                    for (let index = 0; seeded && live !== null && index < live.length; index += 1) {
                         const ws = live[index];
                         const want = grant.nativeRoster[index];
                         seeded = ws !== undefined && want !== undefined

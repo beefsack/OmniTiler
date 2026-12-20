@@ -12,9 +12,11 @@ function isFunction(value: unknown): value is (...args: never[]) => unknown {
     return typeof value === "function";
 }
 
-// Live workspace roster in manager order. Meta 51 marks
-// meta_workspace_manager_get_workspaces introspectable="0", so GJS has
-// no binding for it; enumerate by index instead (bound on 48-51).
+// Live workspace roster in manager order.
+// meta_workspace_manager_get_workspaces is annotated (skip)
+// (introspectable="0") already in Mutter 48.0
+// (src/core/meta-workspace-manager.c:988), so GJS has no binding
+// for it across 48-51; enumerate by index instead (bound on 48-51).
 // Null when the roster is unreadable; native errors propagate.
 export function listWorkspaces(manager: WorkspaceManagerLike | null | undefined): WorkspaceLike[] | null {
     if (manager === null || manager === undefined) {

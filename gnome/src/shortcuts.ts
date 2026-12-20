@@ -551,6 +551,17 @@ export const GNOME_SHORTCUT_CATALOG: readonly GnomeShortcutCatalogEntry[] = CATA
 
 export const GNOME_SHORTCUT_TOKENS: readonly string[] = CATALOG.map((entry) => entry.token);
 
+// Own-schema GSettings key for an action token. `Main.wm.addKeybinding`
+// uses its name argument both as the GSettings key and as the key in
+// Mutter's single process-wide keybinding table, so a bare token
+// (e.g. `toggle-fullscreen`) collides with Mutter's built-in and
+// never binds. The `omnitiler-` prefix keeps every own key out of
+// that table; the token itself stays the logical action name in
+// reports, logs and commands.
+export function gnomeShortcutKeyForToken(token: string): string {
+    return `omnitiler-${token}`;
+}
+
 // ---------------------------------------------------------------------------
 // Structural native seams (real shapes arrive in the integration
 // unit; GI declarations land with it, not here).
@@ -733,7 +744,7 @@ export class GnomeShortcutBinder {
         if (typeof this.settings.connect === "function") {
             for (const entry of CATALOG) {
                 try {
-                    const id = this.settings.connect(`changed::${entry.token}`, () => {
+                    const id = this.settings.connect(`changed::${gnomeShortcutKeyForToken(entry.token)}`, () => {
                         this.onSettingsChanged(entry.token);
                     });
                     this.changedIds.push({ token: entry.token, id });
@@ -988,7 +999,7 @@ export class GnomeShortcutBinder {
         if (id !== undefined) {
             this.boundIds.delete(token);
             try {
-                this.wm.removeKeybinding(token);
+                this.wm.removeKeybinding(gnomeShortcutKeyForToken(token));
             } catch (error) {
                 void error;
             }
@@ -1003,7 +1014,7 @@ export class GnomeShortcutBinder {
     private readAccelerators(token: string): string[] | null {
         let values: unknown;
         try {
-            values = this.settings.get_strv(token);
+            values = this.settings.get_strv(gnomeShortcutKeyForToken(token));
         } catch (error) {
             void error;
             return null;
@@ -1185,7 +1196,7 @@ export class GnomeShortcutBinder {
         let actionId: number;
         try {
             actionId = this.wm.addKeybinding(
-                token,
+                gnomeShortcutKeyForToken(token),
                 this.settings,
                 this.entriesByToken.get(token)?.repeatable === true
                     ? this.constants.keyBindingFlagsNone

@@ -446,10 +446,12 @@ Rules:
 
 - `shortcut-profile`: `s` (`'cosmic'` | `'hyprland'` | `'sway'`).
 - `shortcut-conflict-mode`: `s` (`'override-os'` | `'keep-os'`).
-- Per-action GSettings keys (one `as` key per supported `ActionId`, e.g.,
-  `focus-left = ['<Super>h', '<Super>Left']`, empty `[]` = disabled).
+- Per-action GSettings keys (one `as` key per supported `ActionId`, named
+  `omnitiler-<token>`, e.g. `omnitiler-focus-left = ['<Super>h', '<Super>Left']`,
+  empty `[]` = disabled; the prefix keeps the key out of Mutter's process-wide
+  keybinding table, which collides with the bare token).
   `omnitiler-settings` writes the resolved effective chords to GSettings; the
-  GNOME extension subscribes to `changed::<action>` and binds directly via
+  GNOME extension subscribes to `changed::omnitiler-<action>` and binds directly via
   `Main.wm.addKeybinding` with zero conflict logic duplicated in TypeScript.
 
 #### KDE KConfig + KGlobalAccel
