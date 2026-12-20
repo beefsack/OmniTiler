@@ -294,6 +294,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
   no output may switch the native view or run the automatic workspace
   lifecycle. A lone valid screen with no held screens is the exception: it
   remains primary even without a valid designation.
+  When a valid non-held primary output is designated on the incoming report and `nativeSticky: true`, `WindowFact.sticky: null` on a distinct valid non-held secondary output means the user pin is unobservable on that static output: core classifies the window as not semantically sticky (preserving any OmniTiler-retained semantic sticky intent) without recording or writing `sticky: false`, while `SetSticky`/`ToggleSticky` still refuse `StateUnknown`. `sticky: null` continues to hold fail-closed on the primary output, on held outputs, and whenever no valid primary is proved.
 - A change to native selector coupling requires a new handshake before further
   world writes ([D5.2](../decisions/contract.md#host-capabilities-and-settings)).
 - `above:false` forbids persistent project stacking targets; `warp:false`
@@ -398,20 +399,35 @@ attempt consumption or publication. Only successful verification and
 commit of the bounded normal capture reply enter active authority again.
 
 Recheck the physical roster count and order after provisional ordinal
-rebinding. Validate a coherent complete governed inventory, including
-retained members currently ineligible for tiling. Encode
+rebinding. Under `primary-only`, require the same proved primary output before
+and after lock; apply the physical roster count and order check to the
+primary output's roster. Validate a coherent complete governed inventory,
+including retained members currently ineligible for tiling. Encode
 `get_stable_sequence()` exactly as canonical unsigned decimal `win` text;
 never truncate, round or substitute another identity when exact encoding is
-unavailable. Use a bounded index by stable window ID and compare each live
-member's actual native workspace ordinal with its retained home translated
-through the accepted native bindings. Don't infer missing proof from geometry
-or current selection. A live-but-homeless or newly born window, unreadable or
-contradictory proof, or a home mismatch requires fresh handshake.
+unavailable. Use a bounded index by stable window ID. For windows homed on an
+output with a mutable native roster (including the primary under
+`primary-only`), compare each live member's actual native workspace ordinal
+with its retained home translated through the accepted native bindings. For a
+window homed on a proved static secondary under `primary-only` whose retained
+ring contains only its single static workspace, home proof is exact stable
+window ID plus exact output identity and non-contradictory readable facts
+(`sticky: null` is admissible for an ordinary secondary member; `sticky: true`
+for a non-sticky retained member is contradictory); do not use the primary's
+active-workspace proxy as home proof. Don't infer missing proof from geometry
+or current selection. A live-but-homeless or newly born window, a missing
+surviving lifetime, unreadable or contradictory facts, a primary-designation
+or output mismatch, a multi-workspace static ring (for example an unmerged
+former primary), or a home mismatch requires fresh handshake.
 
-For any workspace without a surviving live-window anchor, require fresh
-handshake if that workspace retains a selected view, a non-default tiling
-mode or write-affecting history. Pristine unanchored empties can rebind
-by ordinal. Count equality does not establish workspace identity.
+For any workspace without a surviving live-window anchor on an output with a
+mutable native roster, require fresh handshake if that workspace retains a
+selected view, a non-default tiling mode or write-affecting history. Pristine
+unanchored empties can rebind by ordinal. Count equality does not establish
+workspace identity. An empty single-workspace static secondary whose same
+proved primary holds across lock rebinds its sole static view by output
+identity; a multi-workspace static ring without proof requires fresh
+handshake.
 
 See the [field-by-field retain/retire inventory](lock-retention.md) for model
 continuity and the handling of unresolved native writes.
