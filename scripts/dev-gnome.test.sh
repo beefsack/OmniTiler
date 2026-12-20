@@ -133,6 +133,8 @@ REAL_JQ="$(type -a jq 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n
 REAL_MV="$(type -a mv 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
 REAL_CP="$(type -a cp 2>/dev/null | sed -n 's|.* is \(/[^ ]*\).*|\1|p' | head -n 1)"
 REAL_RM="$(type -P rm)"
+REAL_CMP="$(type -P cmp)"
+[[ -n "$REAL_JQ" && -n "$REAL_CMP" ]] || fail 'test harness needs real jq and cmp on the host PATH'
 cat > "$FAKE_BIN/rm" <<'EOF'
 #!/usr/bin/env bash
 if [[ -n "${DEV_GNOME_TEST_BACKUP_REMOVE_FAIL:-}" && "${*: -1}" == */.omnitiler-restage-old.* ]]; then
@@ -191,20 +193,28 @@ exec __REAL_MV__ "$@"
 EOF
 cat > "$FAKE_BIN/cp" <<'EOF'
 #!/usr/bin/env bash
-# Test-only race injection: DEV_GNOME_TEST_CP_RACE=ancestor swaps the
-# gnome-shell ancestor for a symlink to a foreign tree after the
-# bundle copy, between preflight and staging. The restage must
-# recheck the path before creating anything under it and must not
-# delete the foreign tree by the stale ancestor path.
-if [[ "${DEV_GNOME_TEST_CP_RACE:-}" == ancestor ]]; then
+# DEV_GNOME_TEST_CP_RACE=ancestor: swap the gnome-shell ancestor for
+# a symlink to a foreign tree during the staging copy, after the
+# staging directory exists.
+if [[ "${DEV_GNOME_TEST_CP_RACE:-}" == ancestor && ! -e "$DEV_GNOME_TEST_CP_RACE_MARKER" ]]; then
+  dest=
+  seen=
+  for arg in "$@"; do
+    if [[ -n "$seen" ]]; then
+      dest="$arg"
+    fi
+    if [[ "$arg" == -- ]]; then
+      seen=1
+    fi
+  done
   root="$XDG_DATA_HOME/gnome-shell/extensions"
-  if [[ -d "$root" && ! -L "$XDG_DATA_HOME/gnome-shell" ]]; then
+  if [[ "$dest" == *".omnitiler-restage-new."* && -d "$root" && ! -L "$XDG_DATA_HOME/gnome-shell" ]]; then
     : > "$DEV_GNOME_TEST_CP_RACE_MARKER"
     mkdir -p -- "$XDG_DATA_HOME/foreign-tree/extensions"
     mv -- "$XDG_DATA_HOME/gnome-shell" "$XDG_DATA_HOME/real-gnome-shell"
     cp -R -- "$XDG_DATA_HOME/real-gnome-shell/." "$XDG_DATA_HOME/foreign-tree/"
     ln -s -- "$XDG_DATA_HOME/foreign-tree" "$XDG_DATA_HOME/gnome-shell"
-    printf 'foreign tree sentinel\n' > "$XDG_DATA_HOME/foreign-tree/extensions/$UUID/foreign.txt" 2>/dev/null || :
+    printf 'foreign tree sentinel\n' > "$XDG_DATA_HOME/foreign-tree/extensions/$UUID/foreign.txt"
   fi
 fi
 exec __REAL_CP__ "$@"
@@ -232,7 +242,13 @@ export REAL_BASH
 run_script() {
   local data="$1" config="$2" runtime="$3" display="$4"
   shift 4
-  env PATH="${DEV_GNOME_TEST_NO_JQ_BIN:-"$FAKE_BIN:$PATH"}" \
+  local test_path
+  if [[ -n "${DEV_GNOME_TEST_ISOLATED_BIN:-}" ]]; then
+    test_path="$DEV_GNOME_TEST_ISOLATED_BIN"
+  else
+    test_path="$FAKE_BIN:$PATH"
+  fi
+  env PATH="$test_path" \
     HOME="$WORK/home" \
     XDG_DATA_HOME="$data" \
     XDG_CONFIG_HOME="$config" \
@@ -251,13 +267,34 @@ run_script() {
     DEV_GNOME_TEST_CP_RACE_MARKER="$WORK/cp-race.marker" \
     DEV_GNOME_TEST_EXTENSIONS_LIST="${DEV_GNOME_TEST_EXTENSIONS_LIST:-}" \
     DEV_GNOME_TEST_EXTENSIONS_LOG="$WORK/extensions.log" \
-    DEV_GNOME_TEST_NO_JQ_BIN="${DEV_GNOME_TEST_NO_JQ_BIN:-}" \
+    DEV_GNOME_TEST_ISOLATED_BIN="${DEV_GNOME_TEST_ISOLATED_BIN:-}" \
+    DEV_GNOME_TEST_EXPECT_MISSING="${DEV_GNOME_TEST_EXPECT_MISSING:-}" \
     "$REAL_BASH" -uc '
-      if [[ -n "$DEV_GNOME_TEST_NO_JQ_BIN" ]] && command -v jq >/dev/null 2>&1; then
-        printf "no-jq test unexpectedly found jq\n" >&2
+      missing="${DEV_GNOME_TEST_EXPECT_MISSING:-}"
+      if [[ -n "$missing" ]] && command -v "$missing" >/dev/null 2>&1; then
+        printf "isolated test unexpectedly found %s\n" "$missing" >&2
         exit 1
       fi
       exec "$REAL_BASH" "$@"' _ "$REPO_ROOT/scripts/dev-gnome.sh" "$@"
+}
+
+make_isolated_bin() {
+  # Isolated PATH of host-tool symlinks with one tool omitted.
+  local dir="$1" omit="$2" tool path
+  mkdir -- "$dir"
+  ln -s -- "$REAL_BASH" "$dir/bash"
+  for tool in chmod cmp cp dirname env find grep ln mkdir mktemp mv rm rmdir sed stat; do
+    [[ "$tool" != "$omit" ]] || continue
+    path="$(type -P "$tool")"
+    [[ -n "$path" ]] || fail "isolated bin: host tool missing: $tool"
+    ln -s -- "$path" "$dir/$tool"
+  done
+  for tool in gnome-shell gnome-extensions npm glib-compile-schemas; do
+    ln -s -- "$FAKE_BIN/$tool" "$dir/$tool"
+  done
+  if [[ "$omit" != jq ]]; then
+    ln -s -- "$FAKE_BIN/jq" "$dir/jq"
+  fi
 }
 
 OUT="$WORK/out.log"
@@ -539,16 +576,9 @@ ok 'live stamps the install marker and still refuses to overwrite it'
 # Fresh --live must not require jq: the bundle is trusted repo
 # content and is only stamped with the exact marker line.
 fresh_case live-no-jq
-no_jq_bin="$WORK/no-jq-bin"
-mkdir -- "$no_jq_bin"
-ln -s -- "$REAL_BASH" "$no_jq_bin/bash"
-for tool in cp dirname env grep mkdir mktemp rm stat; do
-  ln -s -- "$(type -P "$tool")" "$no_jq_bin/$tool"
-done
-for tool in gnome-shell gnome-extensions npm glib-compile-schemas; do
-  ln -s -- "$FAKE_BIN/$tool" "$no_jq_bin/$tool"
-done
-DEV_GNOME_TEST_NO_JQ_BIN="$no_jq_bin" invoke --live
+no_jq_bin="$WORK/live-no-jq-bin"
+make_isolated_bin "$no_jq_bin" jq
+DEV_GNOME_TEST_ISOLATED_BIN="$no_jq_bin" DEV_GNOME_TEST_EXPECT_MISSING=jq invoke --live
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live without jq exited $CODE"; }
 assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
 ok 'fresh live stages the marked install without jq'
@@ -755,6 +785,38 @@ DEV_GNOME_TEST_JQ_FAIL=
   || fail 'jq-fail restage modified the install'
 ok 'restage refuses when metadata cannot be parsed with jq'
 
+# --live-restage without jq refuses at preflight on an isolated PATH
+# and changes nothing.
+fresh_case restage-no-jq
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for no-jq restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+no_jq_restage_bin="$WORK/no-jq-restage-bin"
+make_isolated_bin "$no_jq_restage_bin" jq
+DEV_GNOME_TEST_ISOLATED_BIN="$no_jq_restage_bin" DEV_GNOME_TEST_EXPECT_MISSING=jq invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "no-jq restage exited $CODE, expected 1"
+assert_contains "$OUT" 'required tool is missing: jq'
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'no-jq restage modified the install'
+ok 'live-restage without jq refuses at preflight and changes nothing'
+
+# --live-restage without cmp (used to compare the ownership marker)
+# likewise refuses at preflight before touching the install.
+fresh_case restage-no-cmp
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for no-cmp restage exited $CODE"; }
+printf 'previous bundle\n' > "$INSTALL/extension.js"
+no_cmp_bin="$WORK/no-cmp-bin"
+make_isolated_bin "$no_cmp_bin" cmp
+DEV_GNOME_TEST_ISOLATED_BIN="$no_cmp_bin" DEV_GNOME_TEST_EXPECT_MISSING=cmp invoke --live-restage
+[[ "$CODE" -eq 1 ]] || fail "no-cmp restage exited $CODE, expected 1"
+assert_contains "$OUT" 'required tool is missing: cmp'
+[[ "$(cat "$INSTALL/extension.js")" == 'previous bundle' ]] \
+  || fail 'no-cmp restage modified the install'
+[[ -z "$(find "$(dirname -- "$INSTALL")" -maxdepth 1 -name '.omnitiler-restage-*' -print -quit)" ]] \
+  || fail 'no-cmp restage left staging or backup directories behind'
+ok 'live-restage without cmp refuses at preflight and changes nothing'
+
 # Race: a foreign directory appears at $install between moving the
 # previous install aside and installing the new bundle. The
 # no-clobber rename must not nest the staged bundle inside it, must
@@ -818,10 +880,8 @@ backup_path="$(find "$(dirname -- "$INSTALL")" -maxdepth 2 -path '*/.omnitiler-r
   || fail 'backup-removal failure discarded the previous install'
 ok 'backup removal failure leaves the successful restage in place without rollback'
 
-# Race: the gnome-shell ancestor is swapped for a symlink after the
-# bundle copy. Restage must recheck the whole path before creating
-# anything under it, refuse, and cleanup must not delete the foreign
-# tree by the stale ancestor path.
+# Ancestor swapped during the staging copy: identity recheck and
+# cleanup must both refuse, leaving the foreign staging copy in place.
 fresh_case restage-ancestor-race
 invoke --live
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "setup live for ancestor-race restage exited $CODE"; }
@@ -832,15 +892,20 @@ invoke --live-restage
 DEV_GNOME_TEST_CP_RACE=
 [[ "$CODE" -eq 1 ]] || fail "ancestor-race restage exited $CODE, expected 1"
 [[ -e "$WORK/cp-race.marker" ]] || fail 'ancestor-race injection never fired (test harness broken)'
-assert_contains "$OUT" 'refusing to restage through a symlinked path component'
+assert_contains "$OUT" 'changed since staging'
+assert_contains "$OUT" 'path identity changed'
+if grep -Fq -- 'refusing to restage through a symlinked path component' "$OUT"; then
+  fail 'ancestor swap fired before staging existed (pre-staging recheck), not after the staging directory was created'
+fi
 [[ -L "$DATA/gnome-shell" ]] || fail 'ancestor-race restage removed the foreign symlink'
-[[ "$(cat "$DATA/foreign-tree/extensions/$UUID/foreign.txt" 2>/dev/null)" == 'foreign tree sentinel' ]] \
+[[ "$(cat "$DATA/foreign-tree/extensions/$UUID/foreign.txt")" == 'foreign tree sentinel' ]] \
   || fail 'ancestor-race restage deleted or modified the foreign tree'
+foreign_partial="$(find "$DATA/foreign-tree" -maxdepth 2 -name '.omnitiler-restage-new.*' -type d -print -quit)"
+[[ -n "$foreign_partial" && -f "$foreign_partial/extension.js" ]] \
+  || fail 'cleanup deleted the staging copy through the stale ancestor path (or staging never landed in the foreign tree)'
 [[ "$(cat "$DATA/real-gnome-shell/extensions/$UUID/extension.js")" == 'previous bundle' ]] \
   || fail 'ancestor-race restage modified the previous install'
-[[ -z "$(find "$DATA/foreign-tree" -name '.omnitiler-restage-*' -print -quit)" ]] \
-  || fail 'ancestor-race restage created staging directories inside the foreign tree'
-ok 'restage rechecks the path before staging and never deletes by a stale ancestor path'
+ok 'restage refuses on the post-staging identity recheck and cleanup leaves the foreign staging copy in place'
 
 # Conflicting modes and restage without any install are refused.
 fresh_case restage-conflict

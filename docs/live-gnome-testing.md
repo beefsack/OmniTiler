@@ -247,7 +247,8 @@ Physical input, setting changes and the relogin are user-owned.
    other and release, then repeat between outputs with a fixture at the
    destination. Record the settled native frames, output and membership of
    both fixtures. For the release point, use terminal `report.gestureIngress.cursor`;
-   general `report.cursor` is null during grabs. Repeat the same drag,
+   `report.cursor` is null during grabs and whenever focus-follows-cursor is off.
+   Repeat the same drag,
    press Escape before releasing, and record whether
    Mutter delivered a cancellation the extension could observe; there
    must be no OmniTiler drop plan. Also check that closing only the owned

@@ -135,6 +135,7 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
     [[ ! -e "$install" && ! -L "$install" ]] || die 'an extension install already exists; refusing to replace it'
   else
     command -v jq >/dev/null || die 'required tool is missing: jq (needed to verify the staged install metadata for --live-restage)'
+    command -v cmp >/dev/null || die 'required tool is missing: cmp (needed to verify the staged install ownership marker for --live-restage)'
     data_root="${XDG_DATA_HOME:-$HOME/.local/share}"
     if restage_path_has_symlink "$data_root"; then
       die "refusing to restage through a symlinked path component under $data_root (gnome-shell/extensions/$uuid); leaving it alone"
