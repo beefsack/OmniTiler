@@ -1130,7 +1130,7 @@ impl WorldTransaction<'_> {
     /// per-window target stamped with a retired binding's revision retires
     /// with it. Newer selections carry their own parent/revision and are
     /// never revoked, and a mismatched parent leaves all bindings untouched.
-    pub(super) fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
+    pub(crate) fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
         // Capture exact focus/warp correlation before the bindings drop.
         // A floating-scope follow mints its explicit focus directly with
         // no retained-selection entry, so retirement cannot depend on a

@@ -296,6 +296,17 @@ impl WorldTransaction<'_> {
             ..,
             |old| matches!(&old.target.kind, TransferKind::Window(w) if w == &window),
         ) {
+            // A superseded follow flight's grant retires like a settled
+            // refusal: this directional mint mints no selection binding,
+            // so nothing replaces the retained selection on the old
+            // target. Retirement matches the old parent operation and
+            // its command sequence exactly, so a newer selection keeps
+            // its own grant. It runs before `old.target` moves into the
+            // predecessor list; its transitive calls never inspect the
+            // member flights taken out above.
+            if old.target.follow {
+                self.retire_refused_follow(&old.target.operation_id, old.command_seq);
+            }
             // Settlement source is the observation-derived baseline, not the superseded logical home.
             if let Some(key) = &observed_source {
                 next.source_output = key.output.clone();

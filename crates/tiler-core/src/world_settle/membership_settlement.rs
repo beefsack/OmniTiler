@@ -185,7 +185,10 @@ impl WorldTransaction<'_> {
                     // excluded here so the ordinary refusal branch below
                     // checks every fence (including exact staged fact
                     // agreement) and retires its follow grant exactly once;
-                    // an external third home keeps this adoption path.
+                    // an external third home keeps this adoption path and
+                    // retires its own follow grant below: the mover never
+                    // arrived at the target, so the grant must not strand
+                    // (its pending departing view would wedge idle adoption).
                     if retained.target.held
                         && !closed
                         && !retained.predecessor_overflowed
@@ -219,6 +222,12 @@ impl WorldTransaction<'_> {
                         self.scratch
                             .pending_forget
                             .push((target_key, window.clone()));
+                        if retained.target.follow {
+                            self.retire_refused_follow(
+                                &retained.target.operation_id,
+                                retained.command_seq,
+                            );
+                        }
                         continue;
                     }
                     // Ambiguous raw evidence (any correlated attempt that
@@ -532,6 +541,16 @@ impl WorldTransaction<'_> {
                                     held.target.held = true;
                                 }
                                 keep.push(held);
+                            } else if retained.target.follow {
+                                // Third-output external supersession: the
+                                // mover landed on neither transfer screen,
+                                // so this flight drops without arrival.
+                                // Retire its follow grant like a settled
+                                // refusal; a newer selection keeps its own.
+                                self.retire_refused_follow(
+                                    &retained.target.operation_id,
+                                    retained.command_seq,
+                                );
                             }
                         } else if ambiguous {
                             let mut held = retained;

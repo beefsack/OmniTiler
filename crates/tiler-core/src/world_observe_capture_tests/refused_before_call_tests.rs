@@ -43,6 +43,47 @@ fn refused_before_call_exact_attempt(target: &str) -> MemberAttempt {
     )
 }
 
+/// Ambiguous called evidence for the rig's follow send: the write was
+/// called and accepted but its readback (`post`) is unreadable, so it
+/// neither proves arrival nor proves refusal. Settlement latches the
+/// flight held on this report alone, through the production path.
+fn refused_before_call_ambiguous_attempt(target: &str) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: "op-2".to_owned(),
+        window: WindowId("win-a".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: target.to_owned(),
+        disposition: crate::world_report::MemberDisposition::Called(
+            crate::world_report::FrameSetter::Accepted,
+        ),
+        pre: Some(refused_before_call_native_ref("out-a", "na1")),
+        post: None,
+        attempt_ms: 0,
+    }
+}
+
+fn assert_held_flight(engine: &WorldEngine, context: &str) {
+    let row = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|row| row.target.operation_id == "op-2")
+        .unwrap_or_else(|| panic!("{context}: follow flight retained"));
+    assert!(
+        row.target.held,
+        "{context}: production latch held the flight"
+    );
+}
+
+fn assert_logical_view(engine: &WorldEngine, output: &str, logical: &str, context: &str) {
+    assert_eq!(
+        engine.world.workspace.views.get(output).map(String::as_str),
+        Some(logical),
+        "{context}: logical view of {output}"
+    );
+}
+
 /// Boot one host-owned output, then issue a follow send of `win-a` to the
 /// workspace bound to `target_native` (operation `op-2`). Returns the
 /// engine, the source home, and the logical target workspace id.
@@ -1242,5 +1283,790 @@ fn host_send_refused_before_call_floating_follow_retires_focus_and_warp() {
         engine.world.focus.pending_focus.is_none(),
         "the floating follow pending focus retired: {:?}",
         engine.world.focus.pending_focus
+    );
+}
+
+fn assert_follow_grant_retired(engine: &WorldEngine, rev: u64, context: &str) {
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "{context}: the follow binding retired: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_scopes
+            .values()
+            .all(|scope| scope.rev != rev),
+        "{context}: the follow scope retired"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_targets
+            .values()
+            .all(|entry| entry.rev != rev),
+        "{context}: the follow targets retired"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_none_or(|pending| {
+                !(pending.cause == FocusRequestCause::ExplicitCommand
+                    && (pending.cmd_seq == Some(2)
+                        || pending
+                            .after_shown
+                            .as_ref()
+                            .is_some_and(|after| after.op == "op-2")))
+            }),
+        "{context}: no correlated explicit pending focus survives: {:?}",
+        engine.world.focus.pending_focus
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_warp
+            .as_ref()
+            .is_none_or(|warp| warp.target != WindowId("win-a".to_owned())),
+        "{context}: no pending warp to the mover survives: {:?}",
+        engine.world.focus.pending_warp
+    );
+}
+
+#[test]
+fn host_send_follow_held_third_output_home_retires_follow_grant() {
+    let (mut engine, home, target) = refused_before_call_rig();
+    let rev = refused_before_call_binding_rev(&engine, "op-2");
+    // Introduce out-b while the mover is still at the source, carrying
+    // ambiguous called evidence for the follow write: settlement
+    // latches the flight held through the production path, and the
+    // grant stays live while the flight is merely held.
+    let both_screens = || vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")];
+    let both_natives = || {
+        vec![
+            host_native("out-a", &["na1", "na2"], "na1"),
+            host_native("out-b", &["nb1", "nb2"], "nb1"),
+        ]
+    };
+    let mut ambiguous = host_report(
+        3,
+        both_screens(),
+        both_natives(),
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "peer-a",
+        None,
+    );
+    ambiguous.member_attempts = vec![refused_before_call_ambiguous_attempt(&target)];
+    host_accepted(&mut engine, &ambiguous);
+    assert_held_flight(&engine, "ambiguous report");
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-2"),
+        "the follow binding survives the held latch: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    // ...then external input homes the held mover on the third
+    // output: the held readable-home adoption drops the flight this
+    // report while the target output still shows the departing view.
+    let reply = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            both_screens(),
+            both_natives(),
+            vec![
+                host_fact("win-a", "out-b", 800, "nb1"),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "peer-a",
+            None,
+        ),
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the held flight adopted the external home and dropped: {:?}",
+        reply.transfers
+    );
+    assert_eq!(
+        host_home(&engine, "win-a").output,
+        OutputId("out-b".to_owned()),
+        "membership adopts the external third-output home"
+    );
+    assert_follow_grant_retired(&engine, rev, "held third-output home");
+    // Retirement releases the withheld departing echo in the same
+    // report: out-a's logical view reconciles back to the source even
+    // though its physical native never left na1.
+    assert_logical_view(
+        &engine,
+        "out-a",
+        &home.workspace.0,
+        "held third-output home",
+    );
+    // A later idle report (no command, no attempts) whose physical
+    // current has switched to the other known binding then adopts
+    // that different logical: retirement released the withholding, so
+    // idle adoption is live rather than wedged on either view.
+    host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            both_screens(),
+            vec![
+                host_native("out-a", &["na1", "na2"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-b", 800, "nb1"),
+                host_fact("peer-a", "out-a", 100, "na2"),
+            ],
+            "peer-a",
+            None,
+        ),
+    );
+    assert_logical_view(&engine, "out-a", &target, "idle echo after held adoption");
+    assert_eq!(
+        host_home(&engine, "win-a").output,
+        OutputId("out-b".to_owned()),
+        "idle echo keeps the adopted third-output home"
+    );
+}
+
+#[test]
+fn host_send_follow_held_recovery_source_retires_follow_grant() {
+    let (mut engine, home, target) = refused_before_call_rig();
+    let rev = refused_before_call_binding_rev(&engine, "op-2");
+    // Ambiguous called evidence latches the flight held through the
+    // production path; the grant stays live while held.
+    let mut ambiguous = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2"], "na1")],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "peer-a",
+        None,
+    );
+    ambiguous.member_attempts = vec![refused_before_call_ambiguous_attempt(&target)];
+    host_accepted(&mut engine, &ambiguous);
+    assert_held_flight(&engine, "ambiguous report");
+    // Incomplete report holds the flight across the gap...
+    let mut gap = host_report(
+        4,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2"], "na1")],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "peer-a",
+        None,
+    );
+    gap.inventory_complete = false;
+    host_accepted(&mut engine, &gap);
+    assert_held_flight(&engine, "incomplete gap");
+    // ...then the recovery edge (complete again) with the mover back
+    // at the readable source adopts-and-drops the held flight.
+    let reply = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "peer-a",
+            None,
+        ),
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the held flight settled on the recovery edge: {:?}",
+        reply.transfers
+    );
+    assert_eq!(host_home(&engine, "win-a"), home, "mover stays at source");
+    assert_follow_grant_retired(&engine, rev, "held recovery source");
+    // Retirement reconciles the departing view back to the source in
+    // the same report. A later idle report (no command, no attempts)
+    // whose physical current has switched to the other known binding
+    // then adopts that different logical (and the mover's home with
+    // it): idle adoption is live, not wedged on either view.
+    assert_logical_view(&engine, "out-a", &home.workspace.0, "held recovery source");
+    host_accepted(
+        &mut engine,
+        &host_report(
+            6,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na2")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na2"),
+                host_fact("peer-a", "out-a", 100, "na2"),
+            ],
+            "peer-a",
+            None,
+        ),
+    );
+    assert_logical_view(&engine, "out-a", &target, "idle echo after held recovery");
+    assert_eq!(
+        host_home(&engine, "win-a"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(target.clone()),
+        },
+        "idle echo adopts the other binding's home"
+    );
+}
+
+#[test]
+fn host_send_follow_third_output_supersession_retires_follow_grant() {
+    let (mut engine, home, target) = refused_before_call_rig();
+    let rev = refused_before_call_binding_rev(&engine, "op-2");
+    // Introduce out-b, then issue a newer unrelated selection there.
+    let both_screens = || vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")];
+    let both_natives = || {
+        vec![
+            host_native("out-a", &["na1", "na2"], "na1"),
+            host_native("out-b", &["nb1", "nb2"], "nb1"),
+        ]
+    };
+    let source_windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ]
+    };
+    host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            both_screens(),
+            both_natives(),
+            source_windows(),
+            "win-a",
+            None,
+        ),
+    );
+    let newer_workspace = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b")
+        .and_then(|ring| ring.get(1))
+        .expect("out-b second logical workspace")
+        .clone();
+    host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            both_screens(),
+            both_natives(),
+            source_windows(),
+            "win-a",
+            Some((
+                4,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: WorkspaceId(newer_workspace),
+                },
+            )),
+        ),
+    );
+    let newer_rev = refused_before_call_binding_rev(&engine, "op-4");
+    // External input lands the mover on the third output (neither the
+    // source nor the target output): the unheld flight supersedes.
+    let reply = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            both_screens(),
+            both_natives(),
+            vec![
+                host_fact("win-a", "out-b", 800, "nb1"),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "peer-a",
+            None,
+        ),
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "third-output supersession dropped the flight: {:?}",
+        reply.transfers
+    );
+    assert_eq!(
+        host_home(&engine, "win-a").output,
+        OutputId("out-b".to_owned()),
+        "membership adopts the third-output home"
+    );
+    assert_follow_grant_retired(&engine, rev, "third-output supersession");
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-4"),
+        "the newer unrelated selection binding survives: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .selection_scopes
+            .values()
+            .any(|scope| scope.rev == newer_rev),
+        "the newer selection scope survives"
+    );
+    // Retirement releases the withheld departing echo in the same
+    // report: out-a's logical view reconciles back to the source even
+    // though its physical native never left na1.
+    assert_logical_view(
+        &engine,
+        "out-a",
+        &home.workspace.0,
+        "third-output supersession",
+    );
+    // A later idle report (no command, no attempts) changing only
+    // out-a's physical current to the other known binding then adopts
+    // that different logical: retirement released the withholding, so
+    // idle adoption is live rather than wedged on either view. The
+    // mover stays on out-b, and the newer op-4 selection survives.
+    host_accepted(
+        &mut engine,
+        &host_report(
+            6,
+            both_screens(),
+            vec![
+                host_native("out-a", &["na1", "na2"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-b", 800, "nb1"),
+                host_fact("peer-a", "out-a", 100, "na1"),
+            ],
+            "peer-a",
+            None,
+        ),
+    );
+    assert_logical_view(
+        &engine,
+        "out-a",
+        &target,
+        "idle echo after third-output supersession",
+    );
+    assert_eq!(
+        host_home(&engine, "win-a").output,
+        OutputId("out-b".to_owned()),
+        "idle echo keeps the adopted third-output home"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-4"),
+        "the newer unrelated selection binding survives the idle echo: {:?}",
+        engine.world.settlement.retained_selection
+    );
+}
+
+#[test]
+fn host_send_follow_close_retires_follow_grant() {
+    let (mut engine, _home, _target) = refused_before_call_rig();
+    let mut report = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2"], "na1")],
+        vec![host_fact("peer-a", "out-a", 100, "na1")],
+        "peer-a",
+        None,
+    );
+    report.closed = vec![WindowId("win-a".to_owned())];
+    let reply = host_accepted(&mut engine, &report);
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "explicit close dropped the flight: {:?}",
+        reply.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "the closed follow binding retired: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_none_or(|pending| { pending.target != WindowId("win-a".to_owned()) }),
+        "no pending focus to the closed mover survives: {:?}",
+        engine.world.focus.pending_focus
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_warp
+            .as_ref()
+            .is_none_or(|warp| warp.target != WindowId("win-a".to_owned())),
+        "no pending warp to the closed mover survives: {:?}",
+        engine.world.focus.pending_warp
+    );
+}
+
+#[test]
+fn host_send_follow_arrival_settles_complete_control() {
+    let (mut engine, _home, target) = refused_before_call_rig();
+    let mut arrived = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2"], "na2")],
+        vec![
+            host_fact("win-a", "out-a", 0, "na2"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ],
+        "win-a",
+        None,
+    );
+    arrived.member_attempts = vec![MemberAttempt {
+        operation_id: "op-2".to_owned(),
+        window: WindowId("win-a".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: target.clone(),
+        disposition: crate::world_report::MemberDisposition::Called(
+            crate::world_report::FrameSetter::Accepted,
+        ),
+        pre: Some(refused_before_call_native_ref("out-a", "na1")),
+        post: Some(refused_before_call_native_ref("out-a", "na2")),
+        attempt_ms: 0,
+    }];
+    let reply = host_accepted(&mut engine, &arrived);
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "the arrived flight settled: {:?}",
+        reply.transfers
+    );
+    assert_eq!(
+        host_home(&engine, "win-a").workspace.0,
+        target,
+        "mover homed at the follow target"
+    );
+    assert!(
+        reply
+            .switch_settled
+            .iter()
+            .any(|event| event.operation_id == "op-2"
+                && event.outcome == crate::world_report::SwitchOutcome::Complete),
+        "arrival settles the follow selection complete: {:?}",
+        reply.switch_settled
+    );
+}
+
+#[test]
+fn host_send_follow_directional_move_supersession_retires_follow_grant() {
+    // A follow send (op-2, same-output) is outstanding when a
+    // directional move to the right takes the mover across to out-b:
+    // `retain_latest_window_transfer` drops the op-2 flight as a
+    // predecessor and mints the directional flight, but the pair move
+    // mints no selection binding, so nothing replaces the retained
+    // selection on the old target (out-a). The superseded follow grant
+    // must retire exactly like a settled refusal.
+    let (mut engine, home, target) = refused_before_call_rig();
+    let rev = refused_before_call_binding_rev(&engine, "op-2");
+    let both_screens = || vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")];
+    let both_natives = || {
+        vec![
+            host_native("out-a", &["na1", "na2"], "na1"),
+            host_native("out-b", &["nb1", "nb2"], "nb1"),
+        ]
+    };
+    let source_windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("peer-a", "out-a", 100, "na1"),
+        ]
+    };
+    host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            both_screens(),
+            both_natives(),
+            source_windows(),
+            "win-a",
+            None,
+        ),
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-2"),
+        "control: introducing out-b alone keeps the follow grant live: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    let reply = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            both_screens(),
+            both_natives(),
+            source_windows(),
+            "win-a",
+            Some((
+                4,
+                WorldCommand::MoveDirectional {
+                    window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                    direction: crate::directional::Direction::Right,
+                    same_axis: crate::directional::SameAxisMove::GroupWithNeighbor,
+                },
+            )),
+        ),
+    );
+    assert!(
+        reply.transfers.iter().any(|t| t.operation_id == "op-4"),
+        "the directional move retained its cross-output flight: {:?}",
+        reply.transfers
+    );
+    assert!(
+        !reply.transfers.iter().any(|t| t.operation_id == "op-2"),
+        "directional supersession dropped the follow flight: {:?}",
+        reply.transfers
+    );
+    assert_follow_grant_retired(&engine, rev, "directional supersession");
+    // Retirement matches the superseded op-2 / cmd_seq 2 exactly: the
+    // directional move's newer explicit focus survives it.
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .as_ref()
+        .expect("the directional move minted a pending focus");
+    assert_eq!(
+        pending.cause,
+        FocusRequestCause::ExplicitCommand,
+        "the newer directional focus is explicit: {pending:?}"
+    );
+    assert_eq!(
+        pending.cmd_seq,
+        Some(4),
+        "the newer directional focus survives supersession: {pending:?}"
+    );
+    assert_eq!(
+        pending.target,
+        WindowId("win-a".to_owned()),
+        "the newer directional focus targets the mover: {pending:?}"
+    );
+    // The old target's departing view reconciles back to the source in
+    // the same report. A later idle report changing only out-a's
+    // physical current then adopts that different native binding
+    // (no selection binding mints or revives for op-2).
+    assert_logical_view(
+        &engine,
+        "out-a",
+        &home.workspace.0,
+        "directional supersession",
+    );
+    host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            both_screens(),
+            vec![
+                host_native("out-a", &["na1", "na2"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            source_windows(),
+            "win-a",
+            None,
+        ),
+    );
+    assert_logical_view(
+        &engine,
+        "out-a",
+        &target,
+        "idle echo after directional move",
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-2"),
+        "idle echo does not revive the superseded follow grant: {:?}",
+        engine.world.settlement.retained_selection
+    );
+}
+
+#[test]
+fn host_send_follow_hotplug_return_keeps_follow_flight_and_grant() {
+    // Attempted hotplug overwrite, return path: out-b disconnects onto
+    // survivor out-a, a follow send then targets the displaced unit on
+    // the surviving output, and out-b returns. The return's stray scan
+    // must not replace the outstanding non-policy follow flight with a
+    // policy pullback (the command path owns it), so the flight and its
+    // grant survive untouched and no retirement is owed at the hotplug
+    // retain site.
+    let (mut engine, rig) = host_disconnect_rig();
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "",
+            None,
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "removed origin displaced"
+    );
+    assert_eq!(
+        host_hp_for(&gone, "win-b").len(),
+        1,
+        "displacement policy pending: {:?}",
+        gone.transfers
+    );
+    // Truthful survivor evidence drops the pending policy flight.
+    host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "",
+            None,
+        ),
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|t| matches!(&t.target.kind, TransferKind::Window(w) if w.0 == "win-b")),
+        "policy superseded before the follow send: {:?}",
+        engine.world.settlement.retained
+    );
+    // Follow-send win-b onto the displaced unit hosted by the survivor.
+    let sent = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            Some((
+                4,
+                WorldCommand::Send {
+                    window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+                    target_output: OutputId("out-a".to_owned()),
+                    target_workspace: crate::directional::WorkspaceId(rig.b1.clone()),
+                    follow: true,
+                },
+            )),
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(|t| t.operation_id == "op-4"),
+        "follow send retained: {:?}",
+        sent.transfers
+    );
+    let rev = refused_before_call_binding_rev(&engine, "op-4");
+    // The panel returns under a renamed handle while the follow is
+    // still outstanding (no arrival evidence is ever supplied).
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-c", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-c", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "",
+            None,
+        ),
+    );
+    assert!(
+        !engine.world.workspace.displaced.contains_key("out-b"),
+        "same panel under a new handle reclaims: {:?}",
+        engine.world.workspace.displaced
+    );
+    assert!(
+        host_hp_for(&back, "win-b").is_empty(),
+        "no hotplug pullback replaces the follow flight: {:?}",
+        back.transfers
+    );
+    assert!(
+        back.transfers.iter().any(|t| t.operation_id == "op-4"),
+        "the follow flight survives the return: {:?}",
+        back.transfers
+    );
+    assert_eq!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .find(|binding| binding.parent_op == "op-4")
+            .map(|binding| binding.rev),
+        Some(rev),
+        "the follow grant survives the return untouched: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert_eq!(
+        host_home(&engine, "win-b").workspace.0,
+        rig.b1,
+        "mover keeps the followed displaced unit"
     );
 }

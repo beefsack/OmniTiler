@@ -1016,10 +1016,13 @@ impl WorldTransaction<'_> {
         // affected member.
         for (index, (window, target, source)) in fresh_members.into_iter().enumerate() {
             let operation_id = format!("op-hp-{epoch}-{index}");
-            self.world
-                .settlement
-                .retained
-                .retain(|r| !matches!(&r.target.kind, TransferKind::Window(w) if w == &window));
+            self.world.settlement.retained.retain(|r| {
+                let replaced = matches!(&r.target.kind, TransferKind::Window(w) if w == &window);
+                // The collectors skip non-policy flights and policy
+                // mints never follow.
+                debug_assert!(!replaced || !r.target.follow);
+                !replaced
+            });
             self.world.settlement.retained.push(RetainedTransfer {
                 target: TransferTarget {
                     operation_id,

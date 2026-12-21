@@ -49,7 +49,7 @@ fn mark_off_workspace(row: &mut WindowFact) {
 
 fn mark_on_workspace(row: &mut WindowFact) {
     row.host_hidden = Some(false);
-    row.visibility.visible = Some(true);
+    row.visibility.visible = None;
 }
 
 fn boot_rig(first_window: &str) -> (WorldEngine, WorldReportV4, String, String) {
@@ -220,6 +220,19 @@ fn report_follow_arrival(
     report.windows[mover].native_workspace = NativeWorkspaceFact::Value(native_home.to_owned());
     let after_shown = focus.after_shown.as_ref().expect("frozen follow arrival");
     let obs = report.observation_seq;
+    // The now-shown scope per output (both fixtures show the primary):
+    // the selection lane samples a non-minimised raw-shown window there
+    // as visible in its arrival bracket, while the ordinary window row
+    // keeps the omitted wire visibility.
+    let shown: Vec<(OutputId, String)> = report
+        .native
+        .iter()
+        .filter_map(|row| {
+            row.current_native
+                .clone()
+                .map(|native| (row.output.clone(), native))
+        })
+        .collect();
     let mut arrival = Vec::with_capacity(after_shown.members.len());
     for member in &after_shown.members {
         let window = report
@@ -230,17 +243,25 @@ fn report_follow_arrival(
         if let Some(frame) = member.frame {
             window.rect = Some(frame);
         }
-        let sample = VisibilitySample {
-            obs,
-            lifetime_matched: Some(true),
-            visibility: window.visibility,
-            minimized: Some(false),
-            host_hidden: Some(false),
-        };
         let native = window
             .native_workspace
             .as_deref()
             .expect("arrived window reports its native home");
+        let output = window.output.clone().expect("reported output");
+        assert!(
+            shown.contains(&(output.clone(), native.to_owned())),
+            "{} bracket member is on the now-shown output/native",
+            member.win.0
+        );
+        let mut visibility = window.visibility;
+        visibility.visible = Some(true);
+        let sample = VisibilitySample {
+            obs,
+            lifetime_matched: Some(true),
+            visibility,
+            minimized: Some(false),
+            host_hidden: Some(false),
+        };
         arrival.push(ArrivalBracket {
             window: member.win.clone(),
             obs,
