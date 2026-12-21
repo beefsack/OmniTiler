@@ -26,9 +26,8 @@
 //!
 //! Live [`crate::state::Message::Keybindings`] messages are forwarded
 //! by the parent reducer, which serialises the effects returned here
-//! against the ordinary save lane. This slice has no chord capture:
-//! chords are composed in the manual drawer from modifier toggles and
-//! a selected key.
+//! against the ordinary save lane. Recorded and manually composed chords
+//! both enter the same staged edit and duplicate-confirmation path.
 
 pub(crate) mod draft;
 pub(crate) mod runner;
@@ -332,6 +331,14 @@ impl State {
     #[must_use]
     pub(crate) fn manual(&self) -> Option<&Manual> {
         self.manual.as_ref()
+    }
+
+    pub(super) fn accept_recorded_chord(&mut self, chord: Chord) {
+        if let Some(drawer) = self.manual.as_mut() {
+            drawer.modifiers = chord.modifiers;
+            drawer.key = Some(chord.key);
+            self.accept_chord();
+        }
     }
 
     /// The showing apply preview, if one has been planned and not yet

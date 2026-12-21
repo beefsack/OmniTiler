@@ -7,6 +7,8 @@ use tiler_core::settings_catalog::SettingsPageId;
 use tiler_settings::schema_v2::{PortableSettingsV2, PortableValue, RevisionToken};
 use tiler_settings::storage::{LoadedSettings, SettingsSource};
 
+mod capture;
+
 fn ordinary_loaded(rev: u64, edits: &[(&str, PortableValue)]) -> LoadedSettings {
     let mut portable = PortableSettingsV2::default();
     for &(field, ref value) in edits {

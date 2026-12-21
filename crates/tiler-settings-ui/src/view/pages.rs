@@ -32,7 +32,7 @@ pub(crate) fn view(state: &State) -> Element<'_, Message> {
         page_content(state)
     };
 
-    Row::new()
+    let content = Row::new()
         .width(Length::Fill)
         .height(Length::Fill)
         .push(nav_rail(state))
@@ -48,7 +48,8 @@ pub(crate) fn view(state: &State) -> Element<'_, Message> {
                 }),
         )
         .push(page)
-        .into()
+        .into();
+    super::recorder_input::shield(content, state.capture_input_generation())
 }
 
 fn nav_rail(state: &State) -> Element<'_, Message> {

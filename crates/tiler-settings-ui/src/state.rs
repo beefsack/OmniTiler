@@ -61,7 +61,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tiler_core::settings_catalog::{self, SettingsPageId};
 use tiler_settings::host_backend::{
@@ -70,8 +70,11 @@ use tiler_settings::host_backend::{
 use tiler_settings::schema_v2::{OrdinarySettingsDraft, PortableValue, RevisionToken};
 use tiler_settings::storage::{LoadedSettings, SettingsStoreError};
 
+mod capture;
 pub(crate) mod keybindings;
 mod keybindings_lane;
+
+pub(crate) use capture::RecorderView;
 
 #[cfg(target_os = "linux")]
 use tiler_settings::linux_gnome::GnomeSettingsError;
@@ -156,7 +159,10 @@ pub(crate) enum Message {
     },
     /// Internal: a save finished. `save_id` must match the save currently
     /// in flight or the completion is stale and ignored.
-    SaveFinished { save_id: u64, outcome: SaveOutcome },
+    SaveFinished {
+        save_id: u64,
+        outcome: SaveOutcome,
+    },
     /// Internal: a debounce timer elapsed for this generation.
     DebounceElapsed(u64),
     /// Internal: the saved-indicator timer elapsed for this generation.
@@ -165,6 +171,12 @@ pub(crate) enum Message {
     /// reducer in [`keybindings`]. Its effects are serialised against
     /// the ordinary lane (see `apply_keybindings`).
     Keybindings(Box<keybindings::Message>),
+    StartCapture(tiler_core::shortcuts::ActionId, Option<usize>),
+    CaptureKey(u64, iced::keyboard::Event, Instant),
+    CancelCapture(u64),
+    CaptureManual(u64),
+    WindowFocus(bool),
+    CaptureLease(crate::capture_lease::Message),
 }
 
 /// Why a load was started; determines how its result is adopted.
@@ -232,6 +244,7 @@ pub(crate) enum Effect {
     /// Run one staged-shortcut operation through the keybindings
     /// runner; the outcome returns as `Message::Keybindings`.
     Keybindings(keybindings::Effect),
+    CaptureLease(crate::capture_lease::Effect),
 }
 
 /// Inline error. `page: None` is global (load/unsupported) and shows on
@@ -295,6 +308,7 @@ pub(crate) struct State {
     backend: BackendSlot,
     /// Staged shortcut state for the Keybindings page (disjoint lane).
     keybindings: keybindings::State,
+    recorder: capture::Recorder,
     /// The one shortcut effect waiting for the ordinary lane to
     /// settle (the child reducer allows a single operation in
     /// flight, so one slot is the whole queue).
@@ -328,6 +342,7 @@ impl Default for State {
             workspace_sections: Vec::new(),
             backend: Arc::new(Mutex::new(None)),
             keybindings: keybindings::State::default(),
+            recorder: capture::Recorder::default(),
             pending_kb_effect: None,
         }
     }
@@ -337,7 +352,7 @@ impl State {
     /// Boot the iced application: a loading state plus the task that
     /// composes the platform backend on a worker thread and loads.
     pub(crate) fn boot() -> (State, iced::Task<Message>) {
-        let state = State {
+        let mut state = State {
             loading: true,
             loading_purpose: Some(LoadPurpose::Initial),
             ..State::default()
@@ -348,7 +363,16 @@ impl State {
 
     /// Reducer entry point for the shell: apply the message, then run the
     /// resulting effects as iced tasks.
-    pub(crate) fn update(&mut self, message: Message) -> iced::Task<Message> {
+    pub(crate) fn update(&mut self, mut message: Message) -> iced::Task<Message> {
+        // The event stream can queue keys or timer ticks while the UI
+        // thread is stalled. Evaluate lease validity when handling them.
+        if let Message::CaptureKey(_, _, now)
+        | Message::CaptureLease(crate::capture_lease::Message::RenewTimerElapsed {
+            now, ..
+        }) = &mut message
+        {
+            *now = Instant::now();
+        }
         // `TraverseFocus` never reaches here in production: the shell
         // intercepts it to chain focus traversal with revealing the
         // focused widget. If forwarded anyway, `apply` no-ops it.
@@ -420,6 +444,7 @@ impl State {
             && !self.close_pending
             && !self.keybindings.busy()
             && self.pending_kb_effect.is_none()
+            && self.recorder.settled()
     }
 
     fn is_excluded(&self, field_id: &str) -> bool {
@@ -502,8 +527,12 @@ impl State {
     pub(crate) fn apply(&mut self, message: Message) -> Vec<Effect> {
         let mut effects = match message {
             Message::Navigate(page) => {
+                let mut effects = if page != self.page {
+                    self.dismiss_recorder()
+                } else {
+                    Vec::new()
+                };
                 self.page = page;
-                let mut effects = Vec::new();
                 if page == SettingsPageId::Keybindings && !self.close_pending {
                     // Lazy-load shortcuts on first entry. Before the
                     // initial load composes the backend this only
@@ -572,7 +601,7 @@ impl State {
                 // Flush a pending debounce now. Unsubmitted hex text is
                 // deliberately not committed: it never entered the draft.
                 self.cancel_debounce();
-                let mut effects = Vec::new();
+                let mut effects = self.dismiss_recorder();
                 self.try_start_save(&mut effects);
                 if !effects.is_empty()
                     || self.in_flight.is_some()
@@ -671,6 +700,14 @@ impl State {
             Message::LoadFinished { purpose, outcome } => self.on_load_finished(purpose, outcome),
             Message::SaveFinished { save_id, outcome } => self.on_save_finished(save_id, outcome),
             Message::Keybindings(message) => self.apply_keybindings(*message),
+            Message::StartCapture(action, slot) => self.start_capture(action, slot),
+            Message::CaptureKey(generation, event, now) => {
+                self.capture_key(generation, &event, now)
+            }
+            Message::CancelCapture(generation) => self.cancel_capture(generation),
+            Message::CaptureManual(generation) => self.capture_manual(generation),
+            Message::WindowFocus(focused) => self.capture_window_focus(focused),
+            Message::CaptureLease(message) => self.capture_lease_finished(message),
             Message::DebounceElapsed(generation) => {
                 let mut effects = Vec::new();
                 if generation == self.slide_generation && self.debounce_pending {
@@ -688,7 +725,7 @@ impl State {
         };
         // Never close over a shortcut operation in flight or queued:
         // its completion handler emits the close once it settles.
-        if self.keybindings.busy() || self.pending_kb_effect.is_some() {
+        if self.keybindings.busy() || self.pending_kb_effect.is_some() || !self.recorder.settled() {
             effects.retain(|effect| !matches!(effect, Effect::CloseWindow));
         }
         effects
@@ -963,7 +1000,11 @@ impl State {
         // unverified state or looping reloads. A fresh close afterwards
         // restarts the close flow from settled state.
         self.close_pending = false;
-        Vec::new()
+        if self.awaiting_reload {
+            self.dismiss_recorder()
+        } else {
+            Vec::new()
+        }
     }
 
     fn on_save_finished(&mut self, save_id: u64, outcome: SaveOutcome) -> Vec<Effect> {
@@ -1035,7 +1076,9 @@ impl State {
             page: Some(origin_page),
             field: None,
         });
-        vec![Effect::Load(LoadPurpose::AfterSaveFailure)]
+        let mut effects = self.dismiss_recorder();
+        effects.push(Effect::Load(LoadPurpose::AfterSaveFailure));
+        effects
     }
 
     /// Remove hex draft/error entries for fields whose draft value differs
@@ -1127,7 +1170,7 @@ impl State {
     /// Translate one effect into an iced task. Backend work runs inside the
     /// task future on iced's executor threads; timer waits are
     /// `async_io::Timer` futures, which never block the executor.
-    fn effect_task(&self, effect: Effect) -> iced::Task<Message> {
+    fn effect_task(&mut self, effect: Effect) -> iced::Task<Message> {
         match effect {
             Effect::Load(purpose) => {
                 let slot = self.backend.clone();
@@ -1181,6 +1224,9 @@ impl State {
                 None => iced::Task::none(),
             }),
             Effect::Keybindings(keybindings_effect) => self.keybindings_task(keybindings_effect),
+            Effect::CaptureLease(effect) => {
+                self.recorder.effect_task(effect).map(Message::CaptureLease)
+            }
         }
     }
 }

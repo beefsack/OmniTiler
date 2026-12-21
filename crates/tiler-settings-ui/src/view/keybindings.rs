@@ -1,11 +1,9 @@
-//! Keybindings page: staged, manual-only editing over
-//! `crate::state::keybindings`.
+//! Keybindings page: record or enter chords manually, then stage them
+//! in `crate::state::keybindings`.
 //!
 //! Nothing here takes effect on its own: chord edits stage into the
 //! keybindings draft, and only the explicit Preview/Confirm Apply and
-//! Preview/Confirm Restore flows mutate host state. There is no record
-//! button in this slice (live capture is a separate slice), so chords are
-//! chosen with the manual modifier chips and key picker. Chord and
+//! Preview/Confirm Restore flows mutate host settings. Chord and
 //! modifier display text comes from the draft's host label helpers
 //! (`chord_label` / `modifier_label`, so the primary slot reads as the
 //! host's own name rather than the logical `Primary`); this view contains
@@ -23,7 +21,7 @@ use tiler_settings::host_backend::HostMutationKind;
 use super::focus_wrap::focusable;
 use super::{bold, bordered, card_style, danger_text, muted_text};
 use crate::state::keybindings::{Draft, Manual, Message as KbMessage, State as KbState};
-use crate::state::{Message, State};
+use crate::state::{Message, RecorderView, State};
 
 fn kb(message: KbMessage) -> Message {
     Message::Keybindings(Box::new(message))
@@ -310,7 +308,7 @@ fn help_text(body: &str) -> Element<'static, Message> {
 pub(super) fn keybindings_page(state: &State) -> Element<'_, Message> {
     let kb_state = state.keybindings();
     let busy = kb_state.busy();
-    let editable = !busy && state.can_edit();
+    let editable = !busy && state.can_edit() && state.capture_input_generation().is_none();
 
     let mut page = Column::new().width(Length::Fill).spacing(16.0);
 
@@ -343,7 +341,7 @@ pub(super) fn keybindings_page(state: &State) -> Element<'_, Message> {
         page = page.push(restore_card(kb_state, busy, editable, can_confirm));
     }
 
-    page.push(action_list(kb_state, editable)).into()
+    page.push(action_list(state, editable)).into()
 }
 
 fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, Message> {
@@ -353,9 +351,8 @@ fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, 
         .spacing(12.0)
         .push(card_title("Find and edit shortcuts"))
         .push(help_text(
-            "Edits are staged here and do not take effect until you preview \
-             and confirm Apply below. Choose a chord chip or Add chord to \
-             edit it manually.",
+            "Edits are staged until you preview and confirm Apply. Choose a \
+             chord chip or Add chord to record, or use Manual entry.",
         ))
         .push(
             Row::new()
@@ -556,6 +553,7 @@ fn manual_editor(
         .push(card_title(&format!("Edit chord for {}", meta.label)))
         .push(text(summary).size(13.0).font(bold()));
 
+    let mut controls = Column::new().width(Length::Fill).spacing(10.0);
     // Modifier chips, named through the draft's host `modifier_label` so
     // the primary slot reads as the host's own modifier, not `Primary`.
     let mut chips = Row::new().spacing(8.0);
@@ -572,17 +570,20 @@ fn manual_editor(
             if held { Tone::Active } else { Tone::Normal },
         ));
     }
-    body = body.push(text("Modifiers").size(13.0)).push(chips).push(
-        text_input("Search keys...", &manual.key_query)
-            .on_input_maybe(editable.then_some(|value: String| kb(KbMessage::KeySearch(value))))
-            .width(Length::Fill)
-            .padding([7.0, 10.0]),
-    );
+    controls = controls
+        .push(text("Modifiers").size(13.0))
+        .push(chips)
+        .push(
+            text_input("Search keys...", &manual.key_query)
+                .on_input_maybe(editable.then_some(|value: String| kb(KbMessage::KeySearch(value))))
+                .width(Length::Fill)
+                .padding([7.0, 10.0]),
+        );
 
     if let Err(error) = &chord
         && manual.key.is_some()
     {
-        body = body.push(text(error.clone()).size(12.0).style(danger_text));
+        controls = controls.push(text(error.clone()).size(12.0).style(danger_text));
     }
 
     // Searchable key picker.
@@ -592,7 +593,7 @@ fn manual_editor(
         .filter(|key| key_matches(&manual.key_query, *key))
         .collect();
     if keys.is_empty() {
-        body = body.push(
+        controls = controls.push(
             text("No keys match your search.")
                 .size(12.0)
                 .style(muted_text),
@@ -615,7 +616,7 @@ fn manual_editor(
             }
             grid = grid.push(row);
         }
-        body = body.push(grid);
+        controls = controls.push(grid);
     }
 
     // Inline duplicate prompt: a true swap when replacing a chip (the other
@@ -676,8 +677,11 @@ fn manual_editor(
                 snap: true,
             }),
         );
-    } else {
-        body = body.push(
+        return card(body.push(controls));
+    }
+
+    card(
+        body.push(controls).push(
             Row::new()
                 .spacing(8.0)
                 .push(action_button(
@@ -692,17 +696,78 @@ fn manual_editor(
                     !editable,
                     Tone::Normal,
                 )),
-        );
-    }
-
-    card(body)
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Action list
 // ---------------------------------------------------------------------------
 
-fn action_list(kb_state: &KbState, editable: bool) -> Element<'static, Message> {
+fn chord_editor(
+    state: &State,
+    manual: &Manual,
+    editable: bool,
+    draft: &Draft,
+) -> Element<'static, Message> {
+    let Some((generation, recorder)) = state.recorder_view() else {
+        return manual_editor(manual, editable, Some(draft), replaced_chord(draft, manual));
+    };
+
+    let (status, hint) = match recorder {
+        RecorderView::Starting => ("Pausing OmniTiler shortcuts...", None),
+        RecorderView::Recording(hint) => ("Press the chord you want to use.", hint),
+        RecorderView::Unavailable => (
+            "OmniTiler shortcuts could not be paused. Use Manual entry.",
+            None,
+        ),
+    };
+    let verb = if manual.slot.is_some() {
+        "Replace"
+    } else {
+        "Add"
+    };
+    let title = format!("{verb} a chord for {}", manual.action.meta().label);
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(10.0)
+        .push(card_title(&title))
+        .push(text(status).size(14.0).font(bold()))
+        .push(help_text(
+            "Press Escape to cancel. If your desktop keeps a shortcut for itself, use Manual entry.",
+        ));
+    if let Some(hint) = hint {
+        body = body.push(text(hint).size(13.0).font(bold()));
+    }
+    body = body.push(
+        Row::new()
+            .spacing(8.0)
+            .push(action_button(
+                "Manual entry",
+                Message::CaptureManual(generation),
+                !state.can_edit(),
+                Tone::Accent,
+            ))
+            .push(action_button(
+                "Cancel",
+                Message::CancelCapture(generation),
+                false,
+                Tone::Normal,
+            )),
+    );
+
+    container(body)
+        .id(iced::advanced::widget::Id::new(
+            super::recorder_input::PANEL,
+        ))
+        .width(Length::Fill)
+        .padding(16.0)
+        .style(card_style)
+        .into()
+}
+
+fn action_list(state: &State, editable: bool) -> Element<'static, Message> {
+    let kb_state = state.keybindings();
     let Some(draft) = kb_state.draft() else {
         return card(
             Column::new()
@@ -716,6 +781,7 @@ fn action_list(kb_state: &KbState, editable: bool) -> Element<'static, Message> 
     let resolved = draft.resolved();
     let manual = kb_state.manual();
     let editing = manual.map(|manual| manual.action);
+    let recordable = state.capture_start_available();
     let duplicates = tiler_core::shortcuts::detect_duplicates(resolved);
 
     // The editor expands inline directly under its owning row. When the
@@ -734,12 +800,7 @@ fn action_list(kb_state: &KbState, editable: bool) -> Element<'static, Message> 
     if let Some(manual) = manual
         && !owner_visible
     {
-        body = body.push(manual_editor(
-            manual,
-            editable,
-            Some(draft),
-            replaced_chord(draft, manual),
-        ));
+        body = body.push(chord_editor(state, manual, editable, draft));
     }
 
     let mut shown = 0usize;
@@ -771,17 +832,13 @@ fn action_list(kb_state: &KbState, editable: bool) -> Element<'static, Message> 
                 &duplicates,
                 editing == Some(action),
                 editable,
+                recordable,
             ));
 
             if let Some(manual) = manual
                 && manual.action == action
             {
-                section = section.push(manual_editor(
-                    manual,
-                    editable,
-                    Some(draft),
-                    replaced_chord(draft, manual),
-                ));
+                section = section.push(chord_editor(state, manual, editable, draft));
             }
         }
 
@@ -801,6 +858,7 @@ fn action_row(
     duplicates: &[DuplicateConflict],
     editing: bool,
     editable: bool,
+    recordable: bool,
 ) -> Element<'static, Message> {
     let meta = action.meta();
     let chords = draft.resolved().chords(action);
@@ -854,6 +912,12 @@ fn action_row(
                     .align_y(Alignment::Center)
                     .push(action_button(
                         label,
+                        Message::StartCapture(action, Some(index)),
+                        !recordable,
+                        Tone::Normal,
+                    ))
+                    .push(action_button(
+                        "Manual entry",
                         kb(KbMessage::OpenManual(action, Some(index))),
                         !editable,
                         Tone::Normal,
@@ -868,12 +932,20 @@ fn action_row(
         }
     }
 
-    let mut buttons = Row::new().spacing(8.0).push(action_button(
-        "Add chord",
-        kb(KbMessage::OpenManual(action, None)),
-        !editable,
-        Tone::Normal,
-    ));
+    let mut buttons = Row::new()
+        .spacing(8.0)
+        .push(action_button(
+            "Add chord",
+            Message::StartCapture(action, None),
+            !recordable,
+            Tone::Normal,
+        ))
+        .push(action_button(
+            "Manual entry",
+            kb(KbMessage::OpenManual(action, None)),
+            !editable,
+            Tone::Normal,
+        ));
     if is_override {
         buttons = buttons.push(action_button(
             "Use profile default",

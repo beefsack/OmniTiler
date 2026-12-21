@@ -20,6 +20,21 @@ impl State {
     /// mirroring a failed ordinary save; a settled shortcut lane
     /// flushes queued ordinary edits and finishes a pending close.
     pub(super) fn apply_keybindings(&mut self, message: keybindings::Message) -> Vec<Effect> {
+        if matches!(message, keybindings::Message::CancelDrawer) && self.recorder_view().is_some() {
+            return self.dismiss_recorder();
+        }
+        if self.capture_input_generation().is_some()
+            && !matches!(
+                message,
+                keybindings::Message::LoadFinished { .. }
+                    | keybindings::Message::PlanApplyFinished { .. }
+                    | keybindings::Message::PlanRestoreFinished { .. }
+                    | keybindings::Message::ExecuteApplyFinished { .. }
+                    | keybindings::Message::ExecuteRestoreFinished { .. }
+            )
+        {
+            return Vec::new();
+        }
         // A confirm is only forwarded while a snapshot is loaded
         // and not awaiting reload, the ordinary lane is free, no
         // close is pending, and no shortcut operation is active.
@@ -78,6 +93,9 @@ impl State {
         ) && !self.can_edit()
         {
             return Vec::new();
+        }
+        if matches!(message, keybindings::Message::OpenManual(..)) {
+            self.leave_unavailable_recorder();
         }
         let failed = self.keybindings.active_execution_failed(&message);
         let kb_effects = self.keybindings.apply(message);

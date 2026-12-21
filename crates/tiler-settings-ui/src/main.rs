@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod capture_key;
+mod capture_lease;
 mod focus;
 mod state;
 mod view;
@@ -13,9 +15,15 @@ pub(crate) const KEYBINDINGS_SEARCH: &str = "settings-keybindings-search";
 fn main() -> iced::Result {
     iced::application(state::boot, update, view::view)
         .title("OmniTiler Settings")
-        .subscription(|_| {
+        .subscription(|state: &state::State| {
+            let shortcuts = if state.capture_input_generation().is_none() {
+                iced::event::listen_with(keyboard_shortcuts)
+            } else {
+                iced::Subscription::none()
+            };
             iced::Subscription::batch([
-                iced::event::listen_with(keyboard_shortcuts),
+                shortcuts,
+                iced::event::listen_with(window_focus),
                 iced::window::close_requests().map(|_| state::Message::CloseRequested),
             ])
         })
@@ -30,13 +38,19 @@ fn main() -> iced::Result {
 
 fn update(state: &mut state::State, message: state::Message) -> iced::Task<state::Message> {
     if let state::Message::TraverseFocus(backwards) = message {
-        return focus::traverse(backwards);
+        return if state.capture_input_generation().is_none() {
+            focus::traverse(backwards)
+        } else {
+            iced::Task::none()
+        };
     }
 
     if let state::Message::Keybindings(action) = &message {
         match action.as_ref() {
             state::keybindings::Message::FocusSearch => {
-                return if state.page() == SettingsPageId::Keybindings {
+                return if state.page() == SettingsPageId::Keybindings
+                    && state.capture_input_generation().is_none()
+                {
                     iced::widget::operation::focus(KEYBINDINGS_SEARCH).chain(
                         iced::widget::operation::snap_to(
                             focus::PAGE_SCROLL,
@@ -60,7 +74,13 @@ fn update(state: &mut state::State, message: state::Message) -> iced::Task<state
         state::Message::Navigate(page) => Some((page, page != state.page())),
         _ => None,
     };
+    let recording = state.capture_input_generation();
     let task = state.update(message);
+    if let Some(new_generation) = state.capture_input_generation()
+        && recording != Some(new_generation)
+    {
+        return iced::Task::batch([task, focus::reveal_container(view::RECORDER_PANEL)]);
+    }
     match navigation {
         Some((page, changed)) => {
             let task = task.chain(iced::widget::operation::focus(page.id()));
@@ -74,6 +94,22 @@ fn update(state: &mut state::State, message: state::Message) -> iced::Task<state
             }
         }
         None => task,
+    }
+}
+
+fn window_focus(
+    event: iced::Event,
+    _: iced::event::Status,
+    _: iced::window::Id,
+) -> Option<state::Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Focused) => {
+            Some(state::Message::WindowFocus(true))
+        }
+        iced::Event::Window(iced::window::Event::Unfocused) => {
+            Some(state::Message::WindowFocus(false))
+        }
+        _ => None,
     }
 }
 

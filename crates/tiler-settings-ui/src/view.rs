@@ -32,6 +32,7 @@ mod focus_wrap;
 mod keybindings;
 mod pages;
 mod preview;
+mod recorder_input;
 
 use iced::widget::text::Style as TextStyle;
 use iced::widget::{Column, container, text};
@@ -42,6 +43,7 @@ use tiler_settings::schema_v2::PortableValue;
 use crate::state::State;
 
 pub(crate) use pages::view;
+pub(crate) use recorder_input::PANEL as RECORDER_PANEL;
 
 /// Fixed nav rail width in logical pixels.
 const NAV_WIDTH: f32 = 212.0;
