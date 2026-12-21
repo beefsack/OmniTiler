@@ -98,6 +98,43 @@ fixture server before closing the nested Shell. Nested runs do not prove
 physical chords, performance or real-session acceptance. The fixture-only
 bundle omits foreign window observations and is not a gaming test venue.
 
+### Two-Output Devkit
+
+The devkit can run with a second virtual output, so multi-output bugs can be
+reproduced and fixed before a physical second monitor is available. This was
+verified on GNOME Shell/Mutter 51.1 for the D1 static-secondary work
+(2026-12-20): two fixtures tiled on the empty secondary and reflowed on close,
+and a directional send onto the empty secondary was reproduced as refused and
+then proved fixed.
+
+- Add the output with the Mutter devkit's `--add-monitor`, passed through
+  `gnome-shell --devkit-args=--add-monitor`. The launcher has no flag for it,
+  so use a temporary `gnome-shell` wrapper early on `PATH` that appends the
+  argument only to the exact private `--devkit` invocation, and remove it at
+  teardown. The viewer's **Monitors > Add monitor** menu does the same by
+  hand.
+- Verify the private bus before any call, as for any nested leg. Then confirm
+  both outputs with `org.gnome.Mutter.DisplayConfig.GetCurrentState` on that
+  bus (no arguments on 51; `GetResources` returns empty arrays on the devkit
+  backend) and in the broker summary. The second output appears a fraction of
+  a second after the first, so a query straight after launch can still show
+  one.
+- Both virtual outputs had the same size and scale, side by side with the
+  first primary. Mixed scale and hotplug have not been tried in the devkit.
+- Moving owned fixtures to the secondary needs a Shell-side call such as
+  `move_to_monitor`, the same call the product makes in
+  [`compat.ts`](../gnome/src/compat.ts). Through `Eval`, that requires adding
+  `--unsafe-mode` to the same private invocation; never enable it on the real
+  Shell. Command-driven sends need the real capture path, not a fabricated
+  owner request.
+- Known artefacts: the broker's output IDs (`out-N`) and Mutter connector names
+  (`Meta-N`) are different namespaces, so join by fixture title, stable
+  sequence and frame rather than comparing IDs. Summary `w-*` IDs are
+  positional and can renumber after a close.
+
+A two-output devkit result is reproduction and development evidence. The D1
+real-session leg on physical outputs is still required.
+
 ## Real-Session M1 Acceptance
 
 Loaded JavaScript cannot unload, and Wayland cannot restart Shell in-session.
