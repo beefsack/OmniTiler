@@ -867,14 +867,12 @@ fn shortcut_gsettings_fixture_child() {
 #[test]
 fn shortcut_restore_and_reapply_real_gsettings_fixture() {
     for tool in ["gsettings", "glib-compile-schemas"] {
-        let probe = std::process::Command::new(tool)
+        // Launch only: gsettings exits 1 even for `--version` when the
+        // host has no schemas installed. The child asserts real use.
+        std::process::Command::new(tool)
             .arg("--version")
             .output()
             .unwrap_or_else(|error| panic!("fixture tool {tool} unavailable: {error}"));
-        assert!(
-            probe.status.success(),
-            "fixture tool {tool} --version failed"
-        );
     }
     let root = fresh_intent_root().expect("create fixture root");
     let schemas = root.join("data/glib-2.0/schemas");

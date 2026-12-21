@@ -12,6 +12,9 @@
     dbus
     fontconfig
     gh
+    # gsettings for the GNOME shortcut recovery tests; glib.dev has only
+    # glib-compile-schemas.
+    glib.bin
     glib.dev
     jq
     just

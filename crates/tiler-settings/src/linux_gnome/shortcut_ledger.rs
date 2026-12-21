@@ -2188,10 +2188,12 @@ mod tests {
             .arg("--version")
             .output()
             .is_ok_and(|output| output.status.success());
+        // Launch only: gsettings exits 1 even for `--version` when the
+        // host has no schemas installed.
         let gsettings_ok = std::process::Command::new("gsettings")
             .arg("--version")
             .output()
-            .is_ok_and(|output| output.status.success());
+            .is_ok();
         if !glib_compile_ok || !gsettings_ok {
             return;
         }

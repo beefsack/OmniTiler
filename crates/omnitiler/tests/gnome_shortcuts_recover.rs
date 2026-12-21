@@ -39,10 +39,9 @@ fn words(items: &[&str]) -> Vec<String> {
 }
 
 fn require_tool(program: &str) {
-    let ok = Command::new(program)
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
+    // Launch only: gsettings exits 1 even for `--version` when the host
+    // has no schemas installed. `Fixture::new` proves it really works.
+    let ok = Command::new(program).arg("--version").output().is_ok();
     assert!(
         ok,
         "{program} is required for this test's compiled-fixture coverage; \

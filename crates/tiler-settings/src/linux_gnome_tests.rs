@@ -1009,10 +1009,9 @@ fn compiled_fixture_strv_round_trip_isolated() {
     let compile = Command::new("glib-compile-schemas")
         .arg("--version")
         .output();
-    let gsettings_ok = Command::new("gsettings")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
+    // Launch only: gsettings exits 1 even for `--version` when the host
+    // has no schemas installed.
+    let gsettings_ok = Command::new("gsettings").arg("--version").output().is_ok();
     if compile.is_err() || !gsettings_ok {
         return;
     }
