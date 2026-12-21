@@ -22,6 +22,7 @@ pub mod mouse_snap;
 #[cfg(windows)]
 pub mod native;
 pub mod native_guards;
+#[cfg(any(windows, test))]
 pub(crate) mod owner_log;
 pub mod pager;
 pub mod pager_highlight;

@@ -672,6 +672,12 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
             ws: format!("ws-{i}"),
         })
         .collect();
+    let departing: Vec<AfterShownScope> = (0..16)
+        .map(|i| AfterShownScope {
+            out: OutputId(format!("out-dep-{i}")),
+            ws: format!("ws-dep-{i}"),
+        })
+        .collect();
     let mut at_cap = base.clone();
     at_cap.reply.focus_request = Some(FocusRequest {
         id: "focus-1".to_owned(),
@@ -692,7 +698,7 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
             }],
             views: scopes.clone(),
             selected: scopes.clone(),
-            departing: scopes.clone(),
+            departing,
         }),
     });
     let wire = encode_reply_v4(&at_cap).expect("at-cap encodes");

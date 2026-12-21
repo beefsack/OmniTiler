@@ -709,7 +709,7 @@ fn measure_case(case: &Case, samples: usize, shape: Shape) -> (f64, f64, f64, u6
                     "{}: report carries inline command",
                     case.name
                 );
-                let queued = [(
+                let queued = [BatchedCommand::new(
                     cmd_seq,
                     WorldCommand::Operation(CoreCommand::ToggleOrientation {
                         window: tiler_core::directional::WindowSubject::Window(

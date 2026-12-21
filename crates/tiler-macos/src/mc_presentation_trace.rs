@@ -72,7 +72,7 @@ pub(crate) fn capturing() -> bool {
     CAPTURE.with(|capture| capture.borrow().is_some())
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) fn capture_timing(run: impl FnOnce()) -> String {
     struct Reset;
     impl Drop for Reset {

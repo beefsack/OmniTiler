@@ -1463,9 +1463,9 @@ pub fn execute_dock_swipe_select(
     // with zero posts — never at submission, never before preparation).
     // The checked flag keeps the typed superseded outcome distinct from
     // an ordinary zero-post refusal; no scoped permit always allows.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     let superseded = std::cell::Cell::new(false);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     let guard = || -> Result<(), String> {
         if crate::select_main_context::job_permit_mark_issued() {
             Ok(())
@@ -1474,7 +1474,7 @@ pub fn execute_dock_swipe_select(
             Err("dock-swipe superseded before first post".to_owned())
         }
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     let posted = match seams.poster.post_pairs_guarded(sign, pairs, &guard) {
         Ok(posted) => posted,
         Err(error) => PairsPosted {
@@ -1484,9 +1484,9 @@ pub fn execute_dock_swipe_select(
             error: Some(error),
         },
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", test)))]
     let posted = seams.poster.post_pairs(sign, pairs);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     if superseded.get() {
         return Err(DispatchError::superseded(
             "dock-swipe superseded before first post; no actuation".to_owned(),
@@ -1510,7 +1510,7 @@ pub fn execute_dock_swipe_select(
                 req.target, posted.began_posted, posted.ended_posted
             ),
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", test))]
         crate::select_main_context::emit_job_issue("dock-swipe");
     }
     eprintln!(

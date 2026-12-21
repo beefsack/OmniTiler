@@ -31,11 +31,15 @@
 //! explicitly opt-in lane. The sink adds no identity fields of its own.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
+#[cfg(windows)]
+use std::sync::LazyLock;
 use tiler_core::{DiagnosticKind, DiagnosticLevel, DiagnosticRecord, DiagnosticSink};
-use tiler_log::panic_hook::{PanicDiagGuard, PanicRole};
+use tiler_log::panic_hook::PanicDiagGuard;
+#[cfg(windows)]
+use tiler_log::panic_hook::PanicRole;
 use tiler_log::{
     Component, Event, Field, FieldKey, Level, Logger, LoggerHandle, RawWriter, RawWriterHandle,
 };
@@ -97,6 +101,7 @@ impl OwnerLog {
     /// its writer thread. Panic evidence installs into the shared
     /// `panic.log` lane in the daemon directory. Never errors on daemon
     /// unavailability (fail-open inert writer).
+    #[cfg(windows)]
     pub fn open(trace: bool, proof_path: Option<&Path>) -> Result<Self, std::io::Error> {
         // The calling thread is the owner thread for every panic record
         // the shared guard captures from here on.
@@ -177,7 +182,7 @@ impl OwnerLog {
     /// its parent directory, Debug level). The file is created with the
     /// refuse-preexisting rule; callers shut the owner down before
     /// reading the file. See also [`Self::open_in_append`].
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub fn proof_at(path: &Path) -> Self {
         let dir = path
             .parent()
@@ -191,7 +196,7 @@ impl OwnerLog {
     /// down to read the log mid-test and then keep logging into the same
     /// file: shut down, read, reassign `open_in_append`, and shut down
     /// again before the next read.
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub fn open_in_append(
         level: Level,
         dir: &Path,
@@ -223,6 +228,7 @@ impl OwnerLog {
     /// Disabled handle for seams constructed outside a guarded run (direct
     /// test fixtures, detached pager/tray constructions): records are
     /// dropped, level changes are local no-ops, and no file is touched.
+    #[cfg(test)]
     #[must_use]
     pub fn disabled() -> Self {
         let (daemon, handle) = Logger::inert();
@@ -299,6 +305,7 @@ impl OwnerLog {
 
     /// Emit one routine plain-text row (legacy spike/dev lines) to the
     /// daemon stream as a payload-carrying record.
+    #[cfg(windows)]
     pub fn append_routine_line(&self, line: &str) {
         self.daemon.log(
             Level::Info,
@@ -312,6 +319,7 @@ impl OwnerLog {
     /// the proof writer in trace mode, the daemon routine lane otherwise.
     /// Lifecycle/status evidence stays observable in both modes without
     /// opening files a default run does not need.
+    #[cfg(windows)]
     pub fn append_line(&self, line: &str) {
         if self.has_proof() {
             self.append_proof_line(line);
@@ -321,6 +329,7 @@ impl OwnerLog {
     }
 
     /// Route one JSON row like [`Self::append_line`], serializing first.
+    #[cfg(windows)]
     pub fn append_value(&self, value: &Value) {
         if self.has_proof() {
             self.append_proof_json(value);
@@ -414,12 +423,15 @@ impl DiagnosticSink for DaemonDiagnosticSink<'_> {
 /// vocabulary (owner main thread, renderer, log writer, worker). Host
 /// adapters call this once at thread startup; the hook never reads a
 /// thread name.
+#[cfg(windows)]
 pub fn set_thread_role(role: PanicRole) {
     tiler_log::panic_hook::set_current_thread_role(role);
 }
 
+#[cfg(windows)]
 static OWNER_SINGLETON: LazyLock<Mutex<Option<OwnerLog>>> = LazyLock::new(|| Mutex::new(None));
 
+#[cfg(windows)]
 fn owner_singleton() -> &'static Mutex<Option<OwnerLog>> {
     &OWNER_SINGLETON
 }
@@ -427,6 +439,7 @@ fn owner_singleton() -> &'static Mutex<Option<OwnerLog>> {
 /// Installed current-process owner log, if a guarded run opened one.
 /// Producers that run off the owner thread (tray/pager) take this cheap
 /// clone; seams outside a guarded run get `None` and drop their records.
+#[cfg(windows)]
 #[must_use]
 pub fn installed() -> Option<OwnerLog> {
     owner_singleton()
@@ -436,6 +449,7 @@ pub fn installed() -> Option<OwnerLog> {
         .cloned()
 }
 
+#[cfg(windows)]
 fn install_singleton(owner: OwnerLog) {
     let mut guard = owner_singleton()
         .lock()
@@ -443,6 +457,7 @@ fn install_singleton(owner: OwnerLog) {
     *guard = Some(owner);
 }
 
+#[cfg(windows)]
 fn take_singleton() -> Option<OwnerLog> {
     owner_singleton()
         .lock()
@@ -457,6 +472,7 @@ fn take_singleton() -> Option<OwnerLog> {
 /// exactly like the previous lifecycle writer. Installs the shared panic
 /// guard in the daemon directory. The returned handle's clones are the
 /// producer handles threaded through the run.
+#[cfg(windows)]
 pub fn open_owner_log(trace: bool, proof_path: Option<&Path>) -> Result<OwnerLog, std::io::Error> {
     let owner = OwnerLog::open(trace, proof_path)?;
     install_singleton(owner.clone());
@@ -465,6 +481,7 @@ pub fn open_owner_log(trace: bool, proof_path: Option<&Path>) -> Result<OwnerLog
 
 /// Drain/join both writers and restore the panic hook; clears the
 /// installed singleton so late producers drop their records.
+#[cfg(windows)]
 pub fn shutdown_owner_log() {
     if let Some(owner) = take_singleton() {
         owner.shutdown();

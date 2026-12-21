@@ -893,8 +893,10 @@ mod tests {
         assert!(reap_if_exited(&mut child));
     }
 
-    /// Use a native immediate-exit child, not whichever `true` a
-    /// Windows runner happens to expose on PATH. Disable cmd AutoRun
+    /// Use a native immediate-exit child. On Unix resolve `true` via
+    /// PATH (as the `sleep` fixtures above do) so Nix Linux without
+    /// `/usr/bin/true` still works; on Windows do not use whichever
+    /// `true` a runner happens to expose on PATH. Disable cmd AutoRun
     /// so the bounded exit check does not depend on shell startup hooks.
     fn spawn_immediate_exit_child(context: &str) -> std::process::Child {
         #[cfg(windows)]
@@ -907,7 +909,7 @@ mod tests {
             command
         };
         #[cfg(not(windows))]
-        let mut command = std::process::Command::new("/usr/bin/true");
+        let mut command = std::process::Command::new("true");
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

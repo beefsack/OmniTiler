@@ -146,7 +146,6 @@ pub mod scope;
 pub mod scope_inspect;
 pub mod select_actuator;
 mod select_feedback;
-#[cfg(target_os = "macos")]
 mod select_main_context;
 #[cfg(any(target_os = "macos", test))]
 mod select_main_request;

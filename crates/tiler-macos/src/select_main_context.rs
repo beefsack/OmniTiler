@@ -4,17 +4,29 @@
 //! callers keep their existing native reads; a scoped owner never falls
 //! back to AppKit if the tile main loop cannot answer.
 
-use std::cell::{Cell, OnceCell, RefCell};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::cell::Cell;
+#[cfg(any(target_os = "macos", test))]
+use std::cell::{OnceCell, RefCell};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Arc;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "macos", test))]
 use std::time::{Duration, Instant};
 
-use crate::ffi::{self, SpaceSelectLatch};
+#[cfg(any(target_os = "macos", test))]
+use crate::ffi;
+#[cfg(any(target_os = "macos", test))]
+use crate::ffi::SpaceSelectLatch;
+#[cfg(any(target_os = "macos", test))]
 use crate::mc_probe::{MC_GROUP_POLL_MS, McError};
+#[cfg(any(target_os = "macos", test))]
 use crate::select_main_request::{
     SelectMainRequestChannel, SelectMainRequestError as RequestError, SelectMainRequestKind,
     SelectMainRequestScope, SelectMainResponse,
 };
 
+#[cfg(any(target_os = "macos", test))]
 struct OwnerContext {
     channel: Option<SelectMainRequestChannel>,
     latch: Arc<SpaceSelectLatch>,
@@ -28,10 +40,14 @@ struct OwnerContext {
     issue_emitted: Cell<bool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 thread_local! {
     static OWNER: RefCell<Option<OwnerContext>> = const { RefCell::new(None) };
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static CLEANUP: Cell<bool> = const { Cell::new(false) };
+}
+
+thread_local! {
     /// Whether the native workspace selector (gesture post, chord, or
     /// Mission Control AX press) actually ran on this thread during the job
     /// scope. Deliberately separate from the issue permit: a trailing
@@ -45,6 +61,7 @@ thread_local! {
     static VIEW_CALLED: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn during_job<T>(
     channel: Option<SelectMainRequestChannel>,
     latch: Arc<SpaceSelectLatch>,
@@ -75,6 +92,7 @@ pub(crate) fn during_job<T>(
     body()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn scoped_cell<V: Copy, T>(cell: &Cell<V>, value: V, body: impl FnOnce() -> T) -> T {
     struct Reset<'a, V: Copy>(&'a Cell<V>, V);
     impl<V: Copy> Drop for Reset<'_, V> {
@@ -86,6 +104,7 @@ fn scoped_cell<V: Copy, T>(cell: &Cell<V>, value: V, body: impl FnOnce() -> T) -
     body()
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn until<T>(deadline: Instant, body: impl FnOnce() -> T) -> T {
     DEADLINE.with(|bound| {
         scoped_cell(
@@ -102,10 +121,12 @@ pub(crate) fn until<T>(deadline: Instant, body: impl FnOnce() -> T) -> T {
 /// can still suppress an individual ticket on host hold (session lock,
 /// Secure Input, loginwindow) and closes the channel at drain end.
 /// Neither a new open nor a Space selection can use this scope.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn cleanup<T>(body: impl FnOnce() -> T) -> T {
     CLEANUP.with(|flag| scoped_cell(flag, true, body))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn request<T>(
     send: impl FnOnce(
         &SelectMainRequestChannel,
@@ -151,6 +172,7 @@ fn request<T>(
     })
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn frontmost_app() -> Option<(i32, String)> {
     match request(|channel, scope, _permit, latch, cancel, deadline| {
         channel.request_frontmost(scope, latch, cancel, deadline)
@@ -160,6 +182,7 @@ pub(crate) fn frontmost_app() -> Option<(i32, String)> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn running_apps() -> Result<Vec<(i32, String)>, String> {
     match request(|channel, scope, _permit, latch, cancel, deadline| {
         channel.request_running_apps(scope, latch, cancel, deadline)
@@ -176,6 +199,7 @@ pub(crate) fn running_apps() -> Result<Vec<(i32, String)>, String> {
 /// the job already issued (continuation proceeds), or this call issues
 /// it; `false` forever when revoked first (checked no-call: the caller
 /// must not actuate).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn job_permit_mark_issued() -> bool {
     OWNER.with(|owner| match &*owner.borrow() {
         Some(context) => match &context.issue_permit {
@@ -210,6 +234,7 @@ pub(crate) fn job_reset_view_called() {
 /// stamped at the permit mark (`issue_stamp_us`, 0 until issued). No
 /// permit, already emitted, or unissued: nothing. Callers invoke this
 /// only after the native call returned, never between gate and call.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn emit_job_issue(route: &str) {
     OWNER.with(|owner| {
         let owner = owner.borrow();
@@ -233,6 +258,7 @@ pub(crate) fn emit_job_issue(route: &str) {
     });
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn bundle_id_for_pid(pid: i32) -> Result<Option<String>, String> {
     match request(|channel, scope, _permit, latch, cancel, deadline| {
         channel.request_bundle_id(scope, pid, latch, cancel, deadline)
@@ -242,6 +268,7 @@ pub(crate) fn bundle_id_for_pid(pid: i32) -> Result<Option<String>, String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn launch_toggle() -> Result<bool, McError> {
     match request(|channel, scope, permit, latch, cancel, deadline| {
         channel.request_toggle_with_permit(scope, permit.clone(), latch, cancel, deadline)
@@ -266,6 +293,7 @@ pub(crate) fn launch_toggle() -> Result<bool, McError> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn dispatch(
     _main: objc2::MainThreadMarker,
     kind: SelectMainRequestKind,

@@ -20,7 +20,9 @@
 //! before acting.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::ffi::MainWakeSignal;
 #[cfg(any(target_os = "macos", test))]
@@ -161,6 +163,7 @@ struct ControllerNotificationInner {
     /// mark, cleared only by
     /// [`ControllerNotificationState::take_select_session_boundary`]
     /// (never by the host-gate take).
+    #[cfg(any(target_os = "macos", test))]
     select_session_boundary: AtomicBool,
     #[cfg(any(target_os = "macos", test))]
     wake: MainWakeSignal,
@@ -268,6 +271,7 @@ impl ControllerNotificationState {
     /// standalone release/wake whose earlier close was missed still
     /// report the boundary and drop parked select work before any
     /// native effect.
+    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub(crate) fn take_select_session_boundary(&self) -> bool {
         self.inner

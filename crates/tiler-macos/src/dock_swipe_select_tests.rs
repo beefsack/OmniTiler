@@ -387,7 +387,6 @@ fn before_row(spaces: &[u64], current: u64) -> SelectionSnapshot {
 
 /// Exercise the real classic dispatch guard, post audit, and arrival path
 /// against one scripted user row. No system calls or timer waits.
-#[cfg(target_os = "macos")]
 pub(crate) fn classic_trace_leg(
     operation: &str,
     output: &str,

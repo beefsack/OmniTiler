@@ -2624,6 +2624,7 @@ impl<'a, T: FixtureTransport> FixtureDriver<'a, T> {
     /// each Desktop without refocusing between probes. Membership is
     /// never consulted: this verdict is selected/frontmost evidence
     /// only. Any refusal posts nothing and leaves foreground untouched.
+    #[cfg(any(target_os = "macos", test))]
     pub fn qualify_foreground(&self, caller: &str, wid: u32) -> Result<String, (i32, String)> {
         let err_json = |stage: &str, error: String| -> (i32, String) {
             (
@@ -2772,10 +2773,12 @@ fn time_commit_read<T>(span: Option<&mut Option<CommitReadSpan>>, read: impl FnO
 /// One preserved-foreground qualification (see
 /// [`FixtureDriver::qualify_foreground`]): the exact window was already
 /// frontmost/selected and remains so; nothing was dispatched to acquire it.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Serialize)]
 struct FixtureQualifyReport {
     outcome: String,
     pid: u32,
+
     wid: u32,
     caller: String,
     proof_us: u64,

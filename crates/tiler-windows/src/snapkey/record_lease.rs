@@ -600,6 +600,7 @@ impl CaptureLease {
 
     /// The idle hook path needs only one load. A transition racing that
     /// probe may fail open; an armed result still requires full validation.
+    #[cfg(windows)]
     pub(super) fn callback_snapshot(&self) -> CaptureLeaseSnapshot {
         if self.lease_id.load(Ordering::Relaxed) == 0 {
             CaptureLeaseSnapshot::UNARMED

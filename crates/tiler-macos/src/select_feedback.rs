@@ -13,7 +13,9 @@
 //! path - the core owns every verdict from the staged row plus the
 //! observation.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "macos", test))]
+use std::time::Instant;
 
 use crate::runtime::{RuntimeHandle, Shared, invalidate_clock, lock_shared};
 use crate::runtime_thread::EngineJob;
@@ -806,6 +808,7 @@ impl RuntimeHandle {
     /// Mark queued selects held by the currently closed host guard.
     /// The timestamp survives a parked release or reprojection; this
     /// does not arm a wake or extend a prior deferral.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn note_select_guard_closed(&self, now: Instant) {
         for claim in &mut lock_shared(&self.shared).select_pending {
             if !matches!(
