@@ -134,9 +134,11 @@ pub(super) fn channels_of(state: &State, field: &FieldDef) -> (u8, u8, u8, u8) {
 }
 
 fn swatch_block(color: Color, width: f32, height: f32) -> Element<'static, Message> {
-    container(space()
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height)))
+    container(
+        space()
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height)),
+    )
     .style(move |theme: &Theme| container::Style {
         text_color: None,
         background: Some(Background::Color(color)),
@@ -181,7 +183,9 @@ pub(super) fn color_row(state: &State, field: &FieldDef) -> Element<'static, Mes
         .push(
             text_input(if argb { "#aarrggbb" } else { "#rrggbb" }, &shown)
                 .on_input_maybe(
-                    state.can_edit().then_some(move |draft| Message::HexDraft(id, draft)),
+                    state
+                        .can_edit()
+                        .then_some(move |draft| Message::HexDraft(id, draft)),
                 )
                 .on_submit(Message::CommitHex(id))
                 .width(Length::Fixed(132.0))
@@ -198,11 +202,7 @@ pub(super) fn color_row(state: &State, field: &FieldDef) -> Element<'static, Mes
         );
 
     if let Some(error) = state.hex_error(id) {
-        hex_row = hex_row.push(
-            text(error.to_owned())
-                .size(12.0)
-                .style(danger_text),
-        );
+        hex_row = hex_row.push(text(error.to_owned()).size(12.0).style(danger_text));
     }
 
     let mut editor = Column::new()
@@ -282,32 +282,32 @@ pub(super) fn color_row(state: &State, field: &FieldDef) -> Element<'static, Mes
         );
 
         swatches = swatches.push(
-            Column::new().spacing(2.0).align_x(iced::alignment::Horizontal::Center).push(
-                focusable(
-                    button(swatch_block(swatch_color, 34.0, 22.0))
-                        .on_press(Message::Edit(
-                            id,
-                            PortableValue::Text(hex.clone()),
-                        ))
-                        .padding(0.0)
-                        .style(|_theme: &Theme, _status: button::Status| button::Style {
-                            background: None,
-                            text_color: Color::TRANSPARENT,
-                            border: Border::default(),
-                            shadow: iced::Shadow::default(),
-                            snap: true,
-                        }),
+            Column::new()
+                .spacing(2.0)
+                .align_x(iced::alignment::Horizontal::Center)
+                .push(
+                    focusable(
+                        button(swatch_block(swatch_color, 34.0, 22.0))
+                            .on_press(Message::Edit(id, PortableValue::Text(hex.clone())))
+                            .padding(0.0)
+                            .style(|_theme: &Theme, _status: button::Status| button::Style {
+                                background: None,
+                                text_color: Color::TRANSPARENT,
+                                border: Border::default(),
+                                shadow: iced::Shadow::default(),
+                                snap: true,
+                            }),
+                    )
+                    .disabled(!state.can_edit())
+                    .on_activate(Message::Edit(id, PortableValue::Text(hex))),
                 )
-                .disabled(!state.can_edit())
-                .on_activate(Message::Edit(id, PortableValue::Text(hex))),
-            )
-            .push(
-                text(label)
-                    .size(10.0)
-                    .style(muted_text)
-                    .width(Length::Fixed(44.0))
-                    .align_x(iced::alignment::Horizontal::Center),
-            ),
+                .push(
+                    text(label)
+                        .size(10.0)
+                        .style(muted_text)
+                        .width(Length::Fixed(44.0))
+                        .align_x(iced::alignment::Horizontal::Center),
+                ),
         );
     }
 
@@ -323,13 +323,7 @@ mod tests {
         let channels = (0x11, 0x22, 0x33, 0x44);
         let rows: Vec<(&str, Channel, i32)> = channel_rows(true)
             .iter()
-            .map(|row| {
-                (
-                    row.label,
-                    row.channel,
-                    channel_value(channels, row.channel),
-                )
-            })
+            .map(|row| (row.label, row.channel, channel_value(channels, row.channel)))
             .collect();
         assert_eq!(
             rows,
@@ -370,7 +364,10 @@ mod tests {
             ("Blue", "#223399"),
         ]) {
             assert_eq!(row.label, label);
-            assert_eq!(hex_with_channel(channels, row.channel, 0x99, false), expected);
+            assert_eq!(
+                hex_with_channel(channels, row.channel, 0x99, false),
+                expected
+            );
         }
     }
 

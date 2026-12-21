@@ -142,11 +142,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for FocusWrap<'_, Me
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content.as_widget_mut().layout(
-            &mut tree.children[0],
-            renderer,
-            limits,
-        )
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
     }
 
     fn operate(
@@ -160,12 +158,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for FocusWrap<'_, Me
             let state = tree.state.downcast_mut::<FocusState>();
             operation.focusable(self.id.as_ref(), layout.bounds(), state);
         }
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            operation,
-        );
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn update(
@@ -216,11 +211,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for FocusWrap<'_, Me
             let activation = matches!(named, Named::Enter | Named::Space);
             let state = tree.state.downcast_mut::<FocusState>();
 
-            if state.focused
-                && plain
-                && (!activation || !*repeat)
-                && !shell.is_event_captured()
-            {
+            if state.focused && plain && (!activation || !*repeat) && !shell.is_event_captured() {
                 let message = message_for_key(
                     named,
                     &self.on_activate,
@@ -256,9 +247,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for FocusWrap<'_, Me
         let state = tree.state.downcast_mut::<FocusState>();
 
         match event {
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
-                iced::mouse::Button::Left,
-            )) => {
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
                 if cursor.position_over(layout.bounds()).is_none() {
                     state.focused = false;
                 }
@@ -366,9 +355,7 @@ impl<'a, Message: Clone + 'a> From<FocusWrap<'a, Message>> for Element<'a, Messa
 /// widget id is set here: only controls targeted by an
 /// `operation::focus` call (the sidebar items) chain `.id(...)`; every
 /// other wrapped control joins Tab traversal by tree order.
-pub(super) fn focusable<'a>(
-    content: impl Into<Element<'a, Message>>,
-) -> FocusWrap<'a, Message> {
+pub(super) fn focusable<'a>(content: impl Into<Element<'a, Message>>) -> FocusWrap<'a, Message> {
     FocusWrap::new(content)
 }
 
@@ -408,10 +395,7 @@ fn message_for_key<'m, M>(
 
 /// Pointer interaction for a wrapper: a disabled (locked) control must
 /// not show a clickable cursor, whatever its wrapped widget reports.
-fn effective_interaction(
-    disabled: bool,
-    interaction: mouse::Interaction,
-) -> mouse::Interaction {
+fn effective_interaction(disabled: bool, interaction: mouse::Interaction) -> mouse::Interaction {
     if disabled {
         mouse::Interaction::None
     } else {
@@ -430,9 +414,7 @@ mod tests {
         let up = Some(30);
         let left = Some(40);
         let right = Some(50);
-        let pick = |key: &Named| {
-            message_for_key(key, &activate, &down, &up, &left, &right)
-        };
+        let pick = |key: &Named| message_for_key(key, &activate, &down, &up, &left, &right);
         assert_eq!(pick(&Named::Enter), Some(&10));
         assert_eq!(pick(&Named::Space), Some(&10));
         assert_eq!(pick(&Named::ArrowDown), Some(&20));
@@ -443,14 +425,7 @@ mod tests {
 
         let none: Option<i32> = None;
         assert_eq!(
-            message_for_key(
-                &Named::ArrowDown,
-                &none,
-                &none,
-                &none,
-                &none,
-                &none,
-            ),
+            message_for_key(&Named::ArrowDown, &none, &none, &none, &none, &none,),
             None
         );
     }
@@ -475,4 +450,3 @@ mod tests {
         );
     }
 }
-

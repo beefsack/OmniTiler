@@ -6,8 +6,7 @@ use crate::world_report::{
     ArrivalBracket, ArrivalLocation, FocusChange, FocusChanges, FocusDisposition, FocusFeedback,
     FocusRequest, FrameSetter, MemberAttempt, MemberDisposition, NativeObservation,
     NativeOccupancy, NativeWorkspaceFact, SendSource, TransferKind, VisibilityReason,
-    VisibilitySample,
-    WindowFact, WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
+    VisibilitySample, WindowFact, WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
     accepted, accepted_with_settlements, fact, report_full, screen,
@@ -1613,7 +1612,11 @@ fn primary_only_follow_can_return_to_a_secondary_emptied_by_last_send() {
     assert_eq!(window_transfer(&issued, "win-a").target_workspace, primary);
 
     let mut arrived = report_at(&landed, 5);
-    let row = arrived.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+    let row = arrived
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .unwrap();
     row.native_order.clear();
     row.occupancy.clear();
     let focus = issued.focus_request.as_ref().expect("follow focus");
@@ -1621,7 +1624,10 @@ fn primary_only_follow_can_return_to_a_secondary_emptied_by_last_send() {
     arrived.windows[0].sticky = Some(false);
     let settled = accepted(&mut engine, &arrived);
     assert!(retained_flight(&engine, "win-a").is_none());
-    assert_eq!(view_of(&settled, "out-b").as_deref(), Some(secondary.as_str()));
+    assert_eq!(
+        view_of(&settled, "out-b").as_deref(),
+        Some(secondary.as_str())
+    );
 
     let mut again = command_report_at(
         &arrived,
@@ -1658,7 +1664,9 @@ fn primary_only_empty_static_binding_requires_complete_live_output() {
     let mut unplugged = report_at(&extra, 5);
     unplugged.inventory_complete = true;
     unplugged.screens.retain(|row| row.output.0 != "out-b");
-    unplugged.action_outputs.retain(|output| output.0 != "out-b");
+    unplugged
+        .action_outputs
+        .retain(|output| output.0 != "out-b");
     unplugged.native.retain(|row| row.output.0 != "out-b");
     assert!(accepted(&mut engine, &unplugged).transfers.is_empty());
 
@@ -1885,7 +1893,11 @@ fn primary_only_numbered_follow_from_static_secondary_reaches_primary_ws2() {
 fn primary_only_numbered_follow_retains_view_after_offscreen_member_arrival() {
     let mut engine = engine();
     let mut base = base_report();
-    base.native[0] = native("out-a", &["native-a1", "native-a2", "native-a3"], "native-a1");
+    base.native[0] = native(
+        "out-a",
+        &["native-a1", "native-a2", "native-a3"],
+        "native-a1",
+    );
     base.windows[0].native_workspace = NativeWorkspaceFact::Value("native-a1".to_owned());
     base.windows[1].sticky = None;
     base.focused_global = "win-b".to_owned();
@@ -1935,7 +1947,12 @@ fn primary_only_numbered_follow_retains_view_after_offscreen_member_arrival() {
         .expect("the landed follow still authorizes a pending view activation");
     assert_eq!(follow.op, transfer.operation_id);
     assert!(follow.members.iter().any(|member| member.win.0 == "win-b"));
-    assert!(follow.views.iter().any(|view| view.out.0 == "out-a" && view.ws == ws2));
+    assert!(
+        follow
+            .views
+            .iter()
+            .any(|view| view.out.0 == "out-a" && view.ws == ws2)
+    );
 
     // A genuinely different native view is newer input, not a
     // departing echo. It must still displace the pending follow.
@@ -2275,7 +2292,11 @@ fn primary_only_static_follow_refuses_known_non_desktop_current() {
                 (engine, base)
             };
             let mut send = empty_follow_send(&base);
-            let row = send.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+            let row = send
+                .native
+                .iter_mut()
+                .find(|row| row.output.0 == "out-b")
+                .unwrap();
             row.current_native = None;
             row.current_known = true;
             row.detached_current = detached.then(|| crate::world_report::DetachedRef {
@@ -2295,7 +2316,11 @@ fn primary_only_static_follow_refuses_known_non_desktop_current() {
 fn primary_only_static_follow_refuses_occupancy_outside_empty_order() {
     let (mut engine, base, _) = empty_static_rig();
     let mut send = empty_follow_send(&base);
-    let row = send.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+    let row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .unwrap();
     row.occupancy.push(NativeOccupancy {
         native: "native-outside-order".to_owned(),
         count: None,
@@ -2351,7 +2376,11 @@ fn primary_only_static_follow_refuses_mismatched_bound_native_id() {
     let base = base_report();
     accepted(&mut engine, &base);
     let mut send = empty_follow_send(&base);
-    let row = send.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+    let row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .unwrap();
     row.current_known = false;
     row.current_native = None;
     row.native_order[0] = "native-other".to_owned();
@@ -2684,7 +2713,10 @@ fn per_output_cross_output_send_follow_settles_already_shown() {
     let transfer = window_transfer(&issued, "win-a");
     assert_eq!(transfer.target_output.0, "out-b");
     assert_eq!(transfer.target_workspace, b_view);
-    assert!(transfer.follow, "PerOutput cross-output follow stays follow");
+    assert!(
+        transfer.follow,
+        "PerOutput cross-output follow stays follow"
+    );
     let focus = issued.focus_request.clone().expect("retained focus");
     let after = focus
         .after_shown

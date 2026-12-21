@@ -11,10 +11,9 @@ use crate::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
 use crate::intent_data::{IntentData, encode_intent_data};
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    BatchDisposition, BatchedCommand, CommandDisposition, FrameSetter, HeldWindowRow,
-    IntentRecord, NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind,
-    StateAttempt, StateProperty, TilingMode, TransferKind, WindowFact, WorldCommand,
-    WorldReportV4,
+    BatchDisposition, BatchedCommand, CommandDisposition, FrameSetter, HeldWindowRow, IntentRecord,
+    NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnosticKind, StateAttempt,
+    StateProperty, TilingMode, TransferKind, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_retention::{ResumeGrant, ResumeRequest, RetentionPhase, SuspendRequest};
 use crate::world_v4_support_tests::{

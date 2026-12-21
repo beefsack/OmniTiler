@@ -3390,10 +3390,7 @@ fn after_shown_selected_departing_must_be_disjoint() {
     };
 
     // A scope listed as both newly shown and departing refuses.
-    let overlapping = request(
-        vec![scope("out-a", "ws-1")],
-        vec![scope("out-a", "ws-1")],
-    );
+    let overlapping = request(vec![scope("out-a", "ws-1")], vec![scope("out-a", "ws-1")]);
     let error = validate_reply_v4(&with_request(overlapping), None)
         .expect_err("selected/departing overlap must refuse");
     assert_eq!(error.kind, KIND_SNAPSHOT);

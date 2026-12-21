@@ -15727,11 +15727,7 @@ fn select_then_follow_send_shared_retires_sibling_views_and_late_receipts_not_ex
     }
 }
 
-fn follow_echo_mk(
-    seq: u64,
-    current: &str,
-    cmd: Option<(u64, WorldCommand)>,
-) -> WorldReportV4 {
+fn follow_echo_mk(seq: u64, current: &str, cmd: Option<(u64, WorldCommand)>) -> WorldReportV4 {
     use crate::world_report::{NativeObservation, NativeOccupancy};
     let (s, c) = match cmd {
         Some((s, c)) => (Some(s), Some(c)),
@@ -15957,47 +15953,44 @@ fn shared_per_output_partial_settlement_reselect_validates() {
             hfact("wB", "out-b", "n1", 900, false),
         ]
     };
-    let mk = |seq: u64,
-              cur_a: &str,
-              cur_b: &str,
-              focused: &str,
-              cmd: Option<(u64, WorldCommand)>| {
-        let (s, c) = match cmd {
-            Some((s, c)) => (Some(s), Some(c)),
-            None => (None, None),
+    let mk =
+        |seq: u64, cur_a: &str, cur_b: &str, focused: &str, cmd: Option<(u64, WorldCommand)>| {
+            let (s, c) = match cmd {
+                Some((s, c)) => (Some(s), Some(c)),
+                None => (None, None),
+            };
+            let mut r = report_multi(
+                seq,
+                staged_windows(),
+                vec![],
+                s,
+                c,
+                vec![],
+                focused,
+                vec![screen("out-a", 0), screen("out-b", 800)],
+            );
+            r.native = ["out-a", "out-b"]
+                .into_iter()
+                .map(|o| {
+                    let current = if o == "out-a" { cur_a } else { cur_b };
+                    NativeObservation {
+                        output: OutputId(o.to_owned()),
+                        native_order: vec!["n0".to_owned(), "n1".to_owned()],
+                        current_native: Some(current.to_owned()),
+                        occupancy: ["n0", "n1"]
+                            .into_iter()
+                            .map(|n| NativeOccupancy {
+                                native: n.to_owned(),
+                                count: None,
+                            })
+                            .collect(),
+                        current_known: true,
+                        detached_current: None,
+                    }
+                })
+                .collect();
+            r
         };
-        let mut r = report_multi(
-            seq,
-            staged_windows(),
-            vec![],
-            s,
-            c,
-            vec![],
-            focused,
-            vec![screen("out-a", 0), screen("out-b", 800)],
-        );
-        r.native = ["out-a", "out-b"]
-            .into_iter()
-            .map(|o| {
-                let current = if o == "out-a" { cur_a } else { cur_b };
-                NativeObservation {
-                    output: OutputId(o.to_owned()),
-                    native_order: vec!["n0".to_owned(), "n1".to_owned()],
-                    current_native: Some(current.to_owned()),
-                    occupancy: ["n0", "n1"]
-                        .into_iter()
-                        .map(|n| NativeOccupancy {
-                            native: n.to_owned(),
-                            count: None,
-                        })
-                        .collect(),
-                    current_known: true,
-                    detached_current: None,
-                }
-            })
-            .collect();
-        r
-    };
     let boot = accepted(&mut engine, &mk(1, "n0", "n0", "", None));
     let target = boot
         .workspaces
@@ -16044,11 +16037,10 @@ fn shared_per_output_partial_settlement_reselect_validates() {
     // and SelectWorkspace reselects the target. converge_logical_post
     // mirrors the first output's view before the command, so this
     // admission case does not distinguish the producer's departing filter.
-    let native_n0 =
-        |output: &str| ViewRef::Native {
-            output: OutputId(output.to_owned()),
-            workspace: crate::ids::NativeWorkspaceId::parse("n0").expect("native id"),
-        };
+    let native_n0 = |output: &str| ViewRef::Native {
+        output: OutputId(output.to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse("n0").expect("native id"),
+    };
     let mut partial = mk(
         4,
         "n0",
@@ -16098,7 +16090,10 @@ fn shared_per_output_partial_settlement_reselect_validates() {
         .as_ref()
         .expect("focus-eligible window freezes a focus request");
     assert_eq!(focus.target.0, "wA");
-    let shown = focus.after_shown.as_ref().expect("selection freezes AfterShown");
+    let shown = focus
+        .after_shown
+        .as_ref()
+        .expect("selection freezes AfterShown");
     assert!(
         shown
             .selected

@@ -411,7 +411,10 @@ fn slide_during_save_flight_defers_followup_until_debounce_after_readback() {
     // The drag resumes while the first save is in flight.
     let slid = state.apply(Message::Slide("gaps.inner", PortableValue::Int(14)));
     let generation = debounce_gen(&slid);
-    assert!(the_save_opt(&slid).is_none(), "slide only arms the debounce");
+    assert!(
+        the_save_opt(&slid).is_none(),
+        "slide only arms the debounce"
+    );
 
     state.apply(Message::SaveFinished {
         save_id,

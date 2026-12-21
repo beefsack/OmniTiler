@@ -657,7 +657,10 @@ impl WorldTransaction<'_> {
             || !self.connection.primary_only_native_selector()
             || !self.explicit_valid_primary(output)
             || !self.native_list_complete(&output.0)
-            || staged.held_screens.iter().any(|held| &held.output == output)
+            || staged
+                .held_screens
+                .iter()
+                .any(|held| &held.output == output)
             || workspace_model.views.get(&output.0).map(String::as_str) != Some(workspace)
             || staged
                 .echoes
@@ -682,20 +685,26 @@ impl WorldTransaction<'_> {
         if row.detached_current.is_some() || row.current_known != row.current_native.is_some() {
             return false;
         }
-        let binding = self
-            .world
-            .settlement
-            .native_map
-            .iter()
-            .find_map(|((out, native), logical)| {
-                (out == &output.0 && logical == workspace).then_some(native)
-            });
+        let binding =
+            self.world
+                .settlement
+                .native_map
+                .iter()
+                .find_map(|((out, native), logical)| {
+                    (out == &output.0 && logical == workspace).then_some(native)
+                });
         match row.native_order.as_slice() {
             [] => row.current_native.is_none() && row.occupancy.is_empty() && binding.is_none(),
             [native] => {
                 binding == Some(native)
-                    && row.current_native.as_ref().is_none_or(|current| current == native)
-                    && row.occupancy.iter().all(|occupancy| &occupancy.native == native)
+                    && row
+                        .current_native
+                        .as_ref()
+                        .is_none_or(|current| current == native)
+                    && row
+                        .occupancy
+                        .iter()
+                        .all(|occupancy| &occupancy.native == native)
             }
             _ => false,
         }

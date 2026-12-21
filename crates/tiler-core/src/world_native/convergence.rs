@@ -533,7 +533,8 @@ impl WorldTransaction<'_> {
     /// its old source bind to continue the workspace leg.
     pub(crate) fn release_empty_static_bindings(&mut self) {
         if !self.connection.primary_only_native_selector()
-            || self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
+            || self.connection.workspace_mode_setting()
+                == crate::workspace_scope::WorkspaceMode::Shared
             || self.scratch.primary_only_role_changed
         {
             return;
@@ -551,14 +552,22 @@ impl WorldTransaction<'_> {
                 || row.current_native.is_some()
                 || row.detached_current.is_some()
                 || !self.native_list_complete(&output.0)
-                || staged.held_screens.iter().any(|held| &held.output == output)
+                || staged
+                    .held_screens
+                    .iter()
+                    .any(|held| &held.output == output)
                 || self.world.settlement.retained.iter().any(|flight| {
                     &flight.source_output == output || &flight.target.target_output == output
                 })
             {
                 continue;
             }
-            let Some([logical]) = self.world.workspace.mapping.get(&output.0).map(Vec::as_slice)
+            let Some([logical]) = self
+                .world
+                .workspace
+                .mapping
+                .get(&output.0)
+                .map(Vec::as_slice)
             else {
                 continue;
             };

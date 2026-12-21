@@ -60,11 +60,7 @@ fn fixed_hints() -> WindowSizeHints {
 }
 
 fn holder_x(output: &str) -> i32 {
-    if output == "out-a" {
-        300
-    } else {
-        900
-    }
+    if output == "out-a" { 300 } else { 900 }
 }
 
 fn row_of<'a>(reply: &'a WorldReplyV4, window: &str) -> &'a crate::world_report::WindowDesire {
@@ -78,10 +74,7 @@ fn row_of<'a>(reply: &'a WorldReplyV4, window: &str) -> &'a crate::world_report:
 /// Seed: win-a/win-b tiled on out-a, win-t tiled on out-b, optionally a
 /// real float subject win-f on out-a and/or a born-fullscreen holder
 /// win-fs on `bystander_output`.
-fn seeded(
-    bystander_output: Option<&str>,
-    with_float_subject: bool,
-) -> (WorldEngine, WorldReplyV4) {
+fn seeded(bystander_output: Option<&str>, with_float_subject: bool) -> (WorldEngine, WorldReplyV4) {
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let mut windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
     if with_float_subject {
@@ -93,16 +86,7 @@ fn seeded(
     windows.push(fact("win-t", "out-b", 800));
     let seed = accepted(
         &mut engine,
-        &report_full(
-            1,
-            1,
-            two_screens(),
-            windows,
-            Vec::new(),
-            "",
-            None,
-            None,
-        ),
+        &report_full(1, 1, two_screens(), windows, Vec::new(), "", None, None),
     );
     assert!(
         row_of(&seed, "win-a").allocation.is_some(),
@@ -111,10 +95,7 @@ fn seeded(
     );
     if let Some(out) = bystander_output {
         let holder = row_of(&seed, "win-fs");
-        assert_eq!(
-            holder.output.0, out,
-            "holder homes on {out}: {holder:?}"
-        );
+        assert_eq!(holder.output.0, out, "holder homes on {out}: {holder:?}");
         assert_eq!(
             holder.allocation, None,
             "born holder is slotless at seed: {holder:?}"
@@ -511,7 +492,8 @@ fn born_bystander_guard_real_float_now_fullscreen_mismatches() {
         "genuine float stays an exception: {float_row:?}"
     );
     assert_eq!(
-        row_of(&reply, "win-a").output.0, "out-a",
+        row_of(&reply, "win-a").output.0,
+        "out-a",
         "mover stays homed on the source output"
     );
 }
@@ -584,7 +566,8 @@ fn cross_move_right(bystander_output: &str) {
         "cross-output move beside the holder must execute, got {disposition:?}"
     );
     assert_eq!(
-        row_of(&reply, &mover).output.0, "out-b",
+        row_of(&reply, &mover).output.0,
+        "out-b",
         "mover crosses to out-b: {:?}",
         row_of(&reply, &mover)
     );
@@ -677,7 +660,12 @@ fn born_bystander_holder_send_provenance_survives_transfer() {
     // execute: the born-hold provenance travels with the exception
     // record across the move.
     let (mut engine, _seed) = seeded(Some("out-a"), false);
-    let report = command_report(2, truthful_facts(Some("out-a"), false), "win-fs", Some(send_right("win-fs")));
+    let report = command_report(
+        2,
+        truthful_facts(Some("out-a"), false),
+        "win-fs",
+        Some(send_right("win-fs")),
+    );
     let (_reply, disposition) = run_command(&mut engine, &report);
     assert!(
         matches!(disposition, CommandDisposition::Executed(_)),
@@ -694,8 +682,14 @@ fn born_bystander_holder_send_provenance_survives_transfer() {
     };
     let settled = accepted(&mut engine, &arrived(3));
     let holder = row_of(&settled, "win-fs");
-    assert_eq!(holder.output.0, "out-b", "holder arrives on out-b: {holder:?}");
-    assert_eq!(holder.allocation, None, "holder stays an exception: {holder:?}");
+    assert_eq!(
+        holder.output.0, "out-b",
+        "holder arrives on out-b: {holder:?}"
+    );
+    assert_eq!(
+        holder.allocation, None,
+        "holder stays an exception: {holder:?}"
+    );
     let follow = command_report(
         4,
         {
@@ -760,7 +754,16 @@ fn born_bystander_maximized_fullscreen_bystander_still_binds() {
     ];
     let seed = accepted(
         &mut engine,
-        &report_full(1, 1, two_screens(), seed_windows, Vec::new(), "", None, None),
+        &report_full(
+            1,
+            1,
+            two_screens(),
+            seed_windows,
+            Vec::new(),
+            "",
+            None,
+            None,
+        ),
     );
     let holder = row_of(&seed, "win-fs");
     assert_eq!(

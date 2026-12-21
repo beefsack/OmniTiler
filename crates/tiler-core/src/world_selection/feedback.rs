@@ -336,9 +336,10 @@ impl WorldTransaction<'_> {
                     && target.verdict == ViewTargetVerdict::Settled
                     && self.native_echo_for(out).as_deref()
                         != Some(target.home.workspace.0.as_str())
-                    && !current.effect.as_ref().is_some_and(|effect| {
-                        self.static_follow_landed(&effect.target, target)
-                    })
+                    && !current
+                        .effect
+                        .as_ref()
+                        .is_some_and(|effect| self.static_follow_landed(&effect.target, target))
             });
             if static_unproven {
                 continue;

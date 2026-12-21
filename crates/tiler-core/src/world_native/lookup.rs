@@ -420,13 +420,20 @@ impl WorldTransaction<'_> {
             // A follow owns its frozen view obligation, even after its
             // Window transfer retires. Its unchanged departing echo isn't
             // an idle switch; a different physical view remains newer input.
-            if self.world.settlement.retained_selection.values().any(|binding| {
-                binding.view_targets.get(&out).is_some_and(|target| {
-                    target.is_pending()
-                        && target.follow_departing_view.as_ref() == Some(&current)
-                        && self.world.workspace.views.get(output) == Some(&target.home.workspace.0)
+            if self
+                .world
+                .settlement
+                .retained_selection
+                .values()
+                .any(|binding| {
+                    binding.view_targets.get(&out).is_some_and(|target| {
+                        target.is_pending()
+                            && target.follow_departing_view.as_ref() == Some(&current)
+                            && self.world.workspace.views.get(output)
+                                == Some(&target.home.workspace.0)
+                    })
                 })
-            }) {
+            {
                 continue;
             }
             let candidate = match current {

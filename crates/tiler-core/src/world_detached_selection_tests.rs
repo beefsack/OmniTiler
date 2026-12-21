@@ -3173,9 +3173,7 @@ fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecesso
             ],
             Some(seq),
             Some(WorldCommand::Focus {
-                window: crate::directional::WindowSubject::Window(WindowId(
-                    window.to_owned(),
-                )),
+                window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
             }),
         );
         focus_report.native = vec![native_row("out-a", &["n-1", "n-2"], "n-1")];
@@ -3818,9 +3816,7 @@ fn prehome_detached_third_workspace_follow_send_publishes_exact_disjoint_after_s
         detached_windows(),
         Some(4),
         Some(WorldCommand::Send {
-            window: crate::directional::WindowSubject::Window(WindowId(
-                "win-home".to_owned(),
-            )),
+            window: crate::directional::WindowSubject::Window(WindowId("win-home".to_owned())),
             target_output: out("out-a"),
             target_workspace: crate::directional::WorkspaceId(ws_away.clone()),
             follow: true,
