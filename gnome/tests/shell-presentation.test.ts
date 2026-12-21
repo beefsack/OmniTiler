@@ -11,8 +11,9 @@ import assert from "node:assert/strict";
 import type { WorkspaceLike } from "gi://Meta";
 import { completePendingCreations, mergeCreationAttempt, type CreationLaneState, type PendingCreationState } from "../src/capture-loop";
 import type { LiveWindowJoin } from "../src/overlays";
-import { cssPxFromActorUnits, deriveHiddenWorkspace, deriveMoveWindow, derivePagerFrames, derivePagerOrder, themeScaleFactor } from "../src/presentation";
-import { resolveGnomeAppearance } from "../src/appearance";
+import { cssPxFromActorUnits, deriveHiddenWorkspace, deriveMoveWindow, derivePagerFrames, derivePagerOrder, GnomePresentationAdapter, themeScaleFactor, type PresentationAdapterPort } from "../src/presentation";
+import { FALLBACK_APPEARANCE, resolveGnomeAppearance, type GnomeAppearance } from "../src/appearance";
+import type { ActiveGrabFacts } from "../src/input";
 import { buildReport } from "../src/report";
 import { gnomeCapabilities } from "../src/runtime-state";
 import type { WorldReply } from "../../ts/world-client/src/index";
@@ -21,7 +22,73 @@ import { __appearPlanner, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
 import { __fireOverview, __setPagerSurfacePresent, overview, panel } from "./gjs/main";
 import { FakeManager, FakeWindow, FakeWindowActor, FakeWindowGroup, replyShell } from "./support/shell-fakes";
-import { acceptCapture, acceptPlannerBind, adapterSnapshot, bootParked, cleanGlobal, emptyRetained, flushMicrotasks, grabFacts, m3BorderWidget, m3PreviewWidget, m3ReportWitness, m3Setup, m3WakeAndCapture, makeAdapterHarness, outputRow, pendingPlannerBody, snapshotWith, visibleBorderPresentation } from "./support/shell-harness";
+import { acceptCapture, acceptPlannerBind, adapterSnapshot, bootParked, cleanGlobal, emptyRetained, FakeOverlayRenderer, flushMicrotasks, grabFacts, m3BorderWidget, m3PreviewWidget, m3ReportWitness, m3Setup, m3WakeAndCapture, makeAdapterHarness, outputRow, pendingPlannerBody, snapshotWith, visibleBorderPresentation } from "./support/shell-harness";
+
+// Preview-join harness with per-window live homes: the shared
+// adapter harness returns one `state.home` for every token, which
+// cannot prove a mover source home distinct from its insertion
+// neighbour's destination home (cross-output previews).
+function makePreviewHarness(): {
+    adapter: GnomePresentationAdapter;
+    renderer: FakeOverlayRenderer;
+    state: {
+        grab: ActiveGrabFacts | null;
+        focused: string | null;
+        homes: Map<string, { out: string; ws: string }>;
+        paintable: ((out: string) => boolean) | null;
+        joins: Map<string, LiveWindowJoin>;
+        structural: string;
+    };
+} {
+    const renderer = new FakeOverlayRenderer();
+    const state: {
+        grab: ActiveGrabFacts | null;
+        focused: string | null;
+        homes: Map<string, { out: string; ws: string }>;
+        paintable: ((out: string) => boolean) | null;
+        joins: Map<string, LiveWindowJoin>;
+        structural: string;
+    } = {
+        grab: null,
+        focused: "71",
+        homes: new Map(),
+        paintable: null,
+        joins: new Map(),
+        structural: "0",
+    };
+    const port: PresentationAdapterPort = {
+        windowGroup: (): unknown => null,
+        current: (win: string): LiveWindowJoin | null => state.joins.get(win) ?? null,
+        liveHome: (win: string): { out: string; ws: string } | null => state.homes.get(win) ?? null,
+        outputPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
+        activeGrab: (): ActiveGrabFacts | null => state.grab,
+        focusedWindow: (): string | null => state.focused,
+        invalidWatermark: (): string => "1",
+        structuralWatermark: (): string => state.structural,
+        tokenOfActor: (): string | null => null,
+        stage: (): unknown => null,
+        appearance: (): GnomeAppearance => FALLBACK_APPEARANCE,
+        log: {
+            debug: (): void => undefined,
+            info: (): void => undefined,
+            warn: (): void => undefined,
+            error: (): void => undefined,
+        } as unknown as PresentationAdapterPort["log"],
+    };
+    const adapter = new GnomePresentationAdapter(port, null, {
+        createRenderer: (): FakeOverlayRenderer => renderer,
+    });
+    return { adapter, renderer, state };
+}
+
+// One broker workspace row for preview-resolution fixtures: the
+// logical `id` the preview carries, bound to the native roster id
+// the live homes and roster still speak (`bind: ""` is unbound).
+function previewWorkspaceRow(id: string, out: string, bind: string, order = 0, exist = true): WorldReply["workspaces"][number] {
+    return {
+        id, out, bind, scope: { kind: "output", out }, order, mode: "tiled", exist, hold: "", trailing: false,
+    };
+}
 
 describe("extension enable/disable sequencing", () => {
     it("M2: buildReport refuses primary-only single-screen reports without a proved primary", () => {
@@ -165,41 +232,135 @@ describe("extension enable/disable sequencing", () => {
     });
 
     it("M3: preview joins drag facts and fences every mismatch", () => {
-        const { adapter, renderer, state } = makeAdapterHarness();
+        const { adapter, renderer, state } = makePreviewHarness();
         const manager = new FakeManager(1);
         const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
         const snap = adapterSnapshot([win], win, manager);
         adapter.deriveIngress(snap, [], adapter.beginFence());
         const row = snap.windows.find((w) => w.win === "71");
         assert.ok(row !== undefined && row.nativeWs !== null);
-        state.home = { out: row.out, ws: row.nativeWs };
+        const domainNativeWs = snap.native[0]?.current ?? "";
+        // The broker preview carries logical workspace ids; this
+        // reply binds them to the native roster ids the homes and
+        // roster still speak. Single-workspace fake: the source
+        // and destination natives are the same roster workspace.
+        assert.equal(domainNativeWs, row.nativeWs);
+        const workspaces = [previewWorkspaceRow("ws-1", row.out, row.nativeWs)];
+        // Mover 71 lives at the source home; neighbour 72 lives
+        // at the destination home. Same output here, but the
+        // homes are keyed per window so a swapped identity fails.
+        state.homes.set("71", { out: row.out, ws: row.nativeWs });
+        state.homes.set("72", { out: row.out, ws: domainNativeWs });
         state.grab = grabFacts("move", "71");
         const preview = {
-            id: "g1", rev: "1", domainOut: row.out, domainWs: snap.native[0]?.current ?? "",
-            sourceOut: row.out, sourceWs: row.nativeWs, rect: [300, 300, 200, 200] as [number, number, number, number],
-            hover: null, win: "71",
+            id: "g1", rev: "1", domainOut: row.out, domainWs: "ws-1",
+            sourceOut: row.out, sourceWs: "ws-1", rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: {
+                domainOut: row.out, domainWs: "ws-1", leaf: "71", win: "71",
+                rev: "1", prior: null, priorOut: row.out, priorWs: "ws-1",
+            }, win: "72",
         };
-        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        const acceptPreview = (dragPreview: WorldReply["dragPreview"], rows: WorldReply["workspaces"] = workspaces): void => {
+            adapter.acceptReply(replyShell([], { workspaces: rows, dragPreview }));
+        };
+        acceptPreview(preview);
         assert.deepEqual(renderer.accepts.at(-1)?.preview, preview);
+        // Singleton fallback: the neighbour may equal the mover.
+        acceptPreview({ ...preview, win: "71" });
+        assert.equal(renderer.accepts.at(-1)?.preview?.win, "71");
+        // Unbound (empty bind), nonexistent, and ambiguous binds
+        // fence closed even though every live home still joins the
+        // native ids: resolution comes only from this reply's rows.
+        acceptPreview(preview, [previewWorkspaceRow("ws-1", row.out, "")]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        acceptPreview(preview, [previewWorkspaceRow("ws-1", row.out, row.nativeWs, 0, false)]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        acceptPreview(preview, [
+            previewWorkspaceRow("ws-1", row.out, row.nativeWs),
+            previewWorkspaceRow("ws-other", row.out, row.nativeWs, 1),
+        ]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        // Missing hover carries no mover proof and fails closed,
+        // even when the top-level win equals the grab token.
+        acceptPreview({ ...preview, hover: null, win: "71" });
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        acceptPreview({ ...preview, id: "g2" });
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
         state.grab = grabFacts("move", "71", true);
-        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        acceptPreview(preview);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
         state.grab = grabFacts("resize", "71");
-        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        acceptPreview(preview);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
         state.grab = grabFacts("move", "99");
-        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        acceptPreview(preview);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        // The grab token naming the neighbour is not the mover.
+        state.grab = grabFacts("move", "72");
+        acceptPreview(preview);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
         state.grab = grabFacts("move", "71");
-        state.home = { out: row.out, ws: "elsewhere" };
-        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        // Live foreground must be the mover, not the neighbour.
+        state.focused = "72";
+        acceptPreview(preview);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
-        state.home = { out: row.out, ws: row.nativeWs };
-        adapter.acceptReply(replyShell([], { dragPreview: { ...preview, domainWs: "missing-ws" } }));
+        state.focused = "71";
+        // Mover no longer at its source home.
+        state.homes.set("71", { out: row.out, ws: "elsewhere" });
+        acceptPreview(preview);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.set("71", { out: row.out, ws: row.nativeWs });
+        // Neighbour not at the destination home (wrong workspace,
+        // wrong output, then unproven): every case fences while
+        // the mover join stays clean.
+        state.homes.set("72", { out: row.out, ws: "elsewhere" });
+        acceptPreview(preview);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.set("72", { out: "o-elsewhere", ws: domainNativeWs });
+        acceptPreview(preview);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.delete("72");
+        acceptPreview(preview);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.set("72", { out: row.out, ws: domainNativeWs });
+        // Destination workspace absent from the native roster
+        // fences even when the neighbour home matches it.
+        state.homes.set("72", { out: row.out, ws: "missing-ws" });
+        acceptPreview({ ...preview, domainWs: "ws-missing" }, [
+            ...workspaces, previewWorkspaceRow("ws-missing", row.out, "missing-ws", 1),
+        ]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.set("72", { out: row.out, ws: domainNativeWs });
         // Domain output not paintable fences even with a clean join.
         state.paintable = (out: string): boolean => out !== preview.domainOut;
-        adapter.acceptReply(replyShell([], { dragPreview: preview }));
+        acceptPreview(preview);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.paintable = null;
+        // Cross-output: source and destination differ, the mover
+        // stays at the source and the neighbour at the destination.
+        const crossSnap = {
+            ...snap,
+            native: [...snap.native, { out: "o-DST", order: ["w9"], current: "w9", occupancy: [] }],
+        };
+        adapter.deriveIngress(crossSnap, [], adapter.beginFence());
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        const crossWorkspaces = [
+            ...workspaces, previewWorkspaceRow("ws-2", "o-DST", "w9", 1),
+        ];
+        const crossPreview = {
+            ...preview, domainOut: "o-DST", domainWs: "ws-2", win: "72",
+            hover: { ...preview.hover, domainOut: row.out, domainWs: "ws-1", priorOut: "o-DST", priorWs: "ws-2" },
+        };
+        acceptPreview(crossPreview, crossWorkspaces);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview);
+        // Bad target home cross-output: the neighbour at the
+        // mover's source home is not in the destination domain.
+        state.homes.set("72", { out: row.out, ws: row.nativeWs });
+        acceptPreview(crossPreview, crossWorkspaces);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        state.paintable = (out: string): boolean => out !== "o-DST";
+        acceptPreview(crossPreview, crossWorkspaces);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
     });
 
@@ -440,7 +601,7 @@ describe("extension enable/disable sequencing", () => {
     });
 
     it("M3: fullscreen loss retires affected shapes; exit and restack never resurrect", () => {
-        const { adapter, renderer, state } = makeAdapterHarness();
+        const { adapter, renderer, state } = makePreviewHarness();
         const manager = new FakeManager(1);
         const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
         const snap = adapterSnapshot([win], win, manager);
@@ -451,21 +612,32 @@ describe("extension enable/disable sequencing", () => {
             actor: {} as LiveWindowJoin["actor"],
             out: row.out,
         });
-        state.home = { out: "o-SRC", ws: row.nativeWs };
+        // Mover 71 at its o-SRC source home; neighbour 72 at the
+        // destination home on row.out.
+        state.homes.set("71", { out: "o-SRC", ws: row.nativeWs });
+        state.homes.set("72", { out: row.out, ws: snap.native[0]?.current ?? "" });
         state.grab = grabFacts("move", "71");
         const material = adapter.deriveIngress(snap, [], adapter.beginFence());
         assert.ok(material !== null && material.witness !== null);
         const preview = {
-            id: "g1", rev: "1", domainOut: row.out, domainWs: snap.native[0]?.current ?? "",
-            sourceOut: "o-SRC", sourceWs: row.nativeWs, rect: [300, 300, 200, 200] as [number, number, number, number],
-            hover: null, win: "71",
+            id: "g1", rev: "1", domainOut: row.out, domainWs: "ws-dom",
+            sourceOut: "o-SRC", sourceWs: "ws-src", rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: {
+                domainOut: "o-SRC", domainWs: "ws-src", leaf: "71", win: "71",
+                rev: "1", prior: null, priorOut: row.out, priorWs: "ws-dom",
+            }, win: "72",
         };
         renderer.result = { ...renderer.result, borderShown: true, previewShown: true };
         adapter.acceptReply(replyShell([], {
+            workspaces: [
+                previewWorkspaceRow("ws-src", "o-SRC", row.nativeWs),
+                previewWorkspaceRow("ws-dom", row.out, snap.native[0]?.current ?? "", 1),
+            ],
             presentation: visibleBorderPresentation(material.witness),
             dragPreview: preview,
         }));
         assert.equal(renderer.accepts.at(-1)?.presentation.border.visible, true);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, preview);
         // Source-only fullscreen loss retires border + preview.
         const acceptsBeforeLoss = renderer.accepts.length;
         state.paintable = (out: string): boolean => out !== "o-SRC" && out !== row.out;
@@ -503,9 +675,12 @@ describe("extension enable/disable sequencing", () => {
         const material = adapter.deriveIngress(snap, [], adapter.beginFence());
         assert.ok(material !== null && material.witness !== null);
         const preview = {
-            id: "g1", rev: "1", domainOut: row.out, domainWs: snap.native[0]?.current ?? "",
-            sourceOut: row.out, sourceWs: row.nativeWs, rect: [300, 300, 200, 200] as [number, number, number, number],
-            hover: null, win: "71",
+            id: "g1", rev: "1", domainOut: row.out, domainWs: "ws-1",
+            sourceOut: row.out, sourceWs: "ws-1", rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: {
+                domainOut: row.out, domainWs: "ws-1", leaf: "71", win: "71",
+                rev: "1", prior: null, priorOut: row.out, priorWs: "ws-1",
+            }, win: "71",
         };
         const found: WorldReply["presentation"]["underlay"] = {
             status: "found", reason: "", baseRev: "r1", homeOut: row.out, homeWs: row.nativeWs,
@@ -515,6 +690,7 @@ describe("extension enable/disable sequencing", () => {
         adapter.noteGestureTerminal();
         assert.equal(renderer.invalidateCount, invalidBefore + 1);
         adapter.acceptReply(replyShell([], {
+            workspaces: [previewWorkspaceRow("ws-1", row.out, row.nativeWs)],
             presentation: { ...visibleBorderPresentation(material.witness), underlay: found },
             dragPreview: preview,
         }));
@@ -886,10 +1062,15 @@ describe("extension enable/disable sequencing", () => {
             assert.ok(native0 !== undefined, "native lane present");
             const grabId = typeof sReport.gestureIngress?.id === "string" ? sReport.gestureIngress.id : "1";
             await acceptCapture({
+                workspaces: [previewWorkspaceRow("ws-1", native0.out, native0.current)],
                 dragPreview: {
-                    id: grabId, rev: "1", domainOut: native0.out, domainWs: native0.current,
-                    sourceOut: native0.out, sourceWs: native0.current,
-                    rect: [300, 300, 200, 200], hover: null, win: "71",
+                    id: grabId, rev: "1", domainOut: native0.out, domainWs: "ws-1",
+                    sourceOut: native0.out, sourceWs: "ws-1",
+                    rect: [300, 300, 200, 200],
+                    hover: {
+                        domainOut: native0.out, domainWs: "ws-1", leaf: "71", win: "71",
+                        rev: "1", prior: null, priorOut: native0.out, priorWs: "ws-1",
+                    }, win: "71",
                 },
             });
             await flushMicrotasks();
@@ -938,10 +1119,15 @@ describe("extension enable/disable sequencing", () => {
             assert.ok(native0 !== undefined, "native lane present");
             const grabId = typeof sReport.gestureIngress?.id === "string" ? sReport.gestureIngress.id : "1";
             await acceptCapture({
+                workspaces: [previewWorkspaceRow("ws-1", native0.out, native0.current)],
                 dragPreview: {
-                    id: grabId, rev: "1", domainOut: native0.out, domainWs: native0.current,
-                    sourceOut: native0.out, sourceWs: native0.current,
-                    rect: [300, 300, 200, 200], hover: null, win: "71",
+                    id: grabId, rev: "1", domainOut: native0.out, domainWs: "ws-1",
+                    sourceOut: native0.out, sourceWs: "ws-1",
+                    rect: [300, 300, 200, 200],
+                    hover: {
+                        domainOut: native0.out, domainWs: "ws-1", leaf: "71", win: "71",
+                        rev: "1", prior: null, priorOut: native0.out, priorWs: "ws-1",
+                    }, win: "71",
                 },
             });
             await flushMicrotasks();

@@ -582,6 +582,35 @@ export function witnessReceiptMatches(
 
 // --- adapter ---------------------------------------------------------
 
+interface BoundPreview {
+    readonly row: WorldDragPreview;
+    readonly sourceBind: string;
+    readonly domainBind: string;
+}
+
+function previewWorkspaceBind(workspaces: WorldReply["workspaces"], out: string, logical: string): string | null {
+    const match = workspaces.find((row) => row.out === out && row.id === logical && row.exist);
+    if (match === undefined || match.bind === "") {
+        return null;
+    }
+    return workspaces.some((row) => row.out === out && row.bind === match.bind && row.id !== logical && row.exist)
+        ? null
+        : match.bind;
+}
+
+function bindPreview(reply: WorldReply): BoundPreview | null {
+    const row = reply.dragPreview;
+    if (row === null) {
+        return null;
+    }
+    // The preview carries logical workspaces; Shell reports native ids.
+    const sourceBind = previewWorkspaceBind(reply.workspaces, row.sourceOut, row.sourceWs);
+    const domainBind = row.sourceOut === row.domainOut && row.sourceWs === row.domainWs
+        ? sourceBind
+        : previewWorkspaceBind(reply.workspaces, row.domainOut, row.domainWs);
+    return sourceBind !== null && domainBind !== null ? { row, sourceBind, domainBind } : null;
+}
+
 export class GnomePresentationAdapter {
     private readonly port: PresentationAdapterPort;
     private readonly pager: GnomeTopBarPager | null;
@@ -591,7 +620,7 @@ export class GnomePresentationAdapter {
     private pendingStructural: string | null = null;
     private lastSnapshot: ObserveSnapshot | null = null;
     private lastPresentation: WorldPresentation | null = null;
-    private lastPreviewRaw: WorldDragPreview | null = null;
+    private lastPreview: BoundPreview | null = null;
     private lastResult: GnomeOverlayAcceptResult | null = null;
     private suspendedOutput: string | null = null;
     private underlayDiagEpisode = false;
@@ -786,15 +815,14 @@ export class GnomePresentationAdapter {
             this.port.log.debug("event=presentation-structurally-fenced-hidden");
         }
         this.suspendedOutput = presentation.suspendedOutput;
-        const previewEnabled = this.previewEnabled();
-        const preview = structuralMismatch || !previewEnabled
-            ? null
-            : this.validatePreview(reply.dragPreview);
+        // Only a fresh accepted reply can arm a preview, including
+        // its logical-to-native bindings, after invalidation or disable.
+        const boundPreview = structuralMismatch || !this.previewEnabled() ? null : bindPreview(reply);
+        const preview = this.validatePreview(boundPreview);
         this.lastPresentation = adjusted;
-        // A preview accepted while the switch is off is retired
-        // at the lane, never retained for a later re-enable:
-        // only a fresh accepted reply can arm one again.
-        this.lastPreviewRaw = structuralMismatch || !previewEnabled ? null : reply.dragPreview;
+        // Retain only a preview that passed its join; a rejected one was never
+        // shown and must not make a later restack invalidate other overlays.
+        this.lastPreview = preview !== null ? boundPreview : null;
         let result: GnomeOverlayAcceptResult;
         try {
             result = this.renderer.accept({
@@ -834,7 +862,7 @@ export class GnomePresentationAdapter {
             }
         }
         if (!this.previewEnabled()) {
-            this.lastPreviewRaw = null;
+            this.lastPreview = null;
         }
         if (typeof this.renderer.restyle !== "function" || this.lastPresentation === null) {
             return;
@@ -876,7 +904,7 @@ export class GnomePresentationAdapter {
             this.invalidate();
             return null;
         }
-        if (this.lastPreviewRaw !== null && this.validatePreview(this.lastPreviewRaw) === null) {
+        if (this.lastPreview !== null && this.validatePreview(this.lastPreview) === null) {
             this.invalidate();
             return null;
         }
@@ -938,14 +966,14 @@ export class GnomePresentationAdapter {
                 void error;
             }
         }
-        const previewRaw = this.lastPreviewRaw;
+        const previewRow = this.lastPreview?.row;
         // Fail closed: a visible border whose subject cannot be
         // joined (unjoined, throwing, or subjectless) has no
         // provable output coverage, so it retires exactly like an
         // unpaintable one instead of staying up on stale state.
         const borderLoss = retained.border.visible && (borderOut === null || !paintable(borderOut));
-        const previewLoss = previewRaw !== null
-            && (!paintable(previewRaw.domainOut) || !paintable(previewRaw.sourceOut));
+        const previewLoss = previewRow !== undefined
+            && (!paintable(previewRow.domainOut) || !paintable(previewRow.sourceOut));
         const underlayLoss = retained.underlay.status === "found"
             && !paintable(retained.underlay.homeOut);
         if (!borderLoss && !previewLoss && !underlayLoss) {
@@ -965,10 +993,10 @@ export class GnomePresentationAdapter {
             : { ...retained, border, underlay };
         this.lastPresentation = presentation;
         if (previewLoss) {
-            this.lastPreviewRaw = null;
+            this.lastPreview = null;
         }
         const preview = !previewLoss && shown?.previewShown === true
-            ? this.validatePreview(this.lastPreviewRaw)
+            ? this.validatePreview(this.lastPreview)
             : null;
         this.suspendedOutput = retained.suspendedOutput;
         const kinds: GnomeOverlayKind[] = [];
@@ -1030,7 +1058,7 @@ export class GnomePresentationAdapter {
             void error;
         }
         this.lastPresentation = null;
-        this.lastPreviewRaw = null;
+        this.lastPreview = null;
         this.lastResult = null;
         this.pendingWitness = null;
         this.pendingStructural = null;
@@ -1073,7 +1101,7 @@ export class GnomePresentationAdapter {
             }
         }
         this.lastPresentation = null;
-        this.lastPreviewRaw = null;
+        this.lastPreview = null;
         this.lastResult = null;
         this.pendingWitness = null;
         this.suspendedOutput = null;
@@ -1127,19 +1155,16 @@ export class GnomePresentationAdapter {
         }
     }
 
-    // Exact active-gesture join for a core preview row: same
-    // tracker gesture id and token, a live non-stale move grab,
-    // the reply foreground is the dragged window, the live home
-    // still equals the preview source, and the target workspace
-    // structurally exists in the last capture's native facts.
-    // Terminal rows never reach here (the grab has cleared), and
-    // reset/rebind marks the retained grab stale, so no reuse.
+    // `hover.win` is the mover. Top-level `win` is the insertion
+    // neighbour in the destination domain (the mover for a singleton).
     private validatePreview(
-        preview: WorldDragPreview | null,
+        bound: BoundPreview | null,
     ): WorldDragPreview | null {
-        if (preview === null) {
+        if (bound === null || bound.row.hover === null) {
             return null;
         }
+        const { row: preview, sourceBind, domainBind } = bound;
+        const mover = bound.row.hover.win;
         let facts: ActiveGrabFacts | null = null;
         try {
             facts = this.port.activeGrab();
@@ -1150,27 +1175,23 @@ export class GnomePresentationAdapter {
         if (facts === null || facts.stale || facts.kind !== "move" || facts.token === null) {
             return null;
         }
-        if (preview.id !== facts.id || preview.win !== facts.token) {
+        if (preview.id !== facts.id || mover !== facts.token) {
             return null;
         }
-        let liveForeground: string | null = null;
         try {
-            liveForeground = this.port.focusedWindow();
+            if (this.port.focusedWindow() !== mover) {
+                return null;
+            }
+            const moverHome = this.port.liveHome(mover);
+            if (moverHome === null || moverHome.out !== preview.sourceOut || moverHome.ws !== sourceBind) {
+                return null;
+            }
+            const targetHome = preview.win === mover ? moverHome : this.port.liveHome(preview.win);
+            if (targetHome === null || targetHome.out !== preview.domainOut || targetHome.ws !== domainBind) {
+                return null;
+            }
         } catch (error) {
             void error;
-            return null;
-        }
-        if (liveForeground === null || liveForeground === "" || preview.win !== liveForeground) {
-            return null;
-        }
-        let home: { readonly out: string; readonly ws: string } | null = null;
-        try {
-            home = this.port.liveHome(preview.win);
-        } catch (error) {
-            void error;
-            return null;
-        }
-        if (home === null || home.out !== preview.sourceOut || home.ws !== preview.sourceWs) {
             return null;
         }
         const snapshot = this.lastSnapshot;
@@ -1178,7 +1199,7 @@ export class GnomePresentationAdapter {
             return null;
         }
         const targetRow = snapshot.native.find((n) => n.out === preview.domainOut);
-        if (targetRow === undefined || !targetRow.order.includes(preview.domainWs)) {
+        if (targetRow === undefined || !targetRow.order.includes(domainBind)) {
             return null;
         }
         // The renderer gates paint on the source output; the

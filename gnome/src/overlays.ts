@@ -25,8 +25,9 @@
 //   verbatim; group/layout/preview geometry is never derived here.
 //
 // Stacking rules: border pinned above the focused actor, underlay
-// below the lowest visible member actor, preview above the foreground
-// actor (else its insertion-neighbor actor), all inside the supplied
+// below the lowest visible member actor, preview above the higher
+// of its required insertion-neighbor actor (preview.win) and a
+// live grouped foreground actor, all inside the supplied
 // window group and proved from live child order + parent identity
 // before any show(). Failed proofs strict-hide the affected overlay;
 // a core-found underlay degrades locally (no wire change, baseRev
@@ -767,15 +768,7 @@ export class GnomeOverlayRenderer {
         }
     }
 
-    private indexInGroup(actor: NativeActorLike): number {
-        const children = this.groupChildren();
-        if (children === null) {
-            return -1;
-        }
-        return children.indexOf(actor);
-    }
-
-    private proveAbove(actor: NativeOverlayActorLike, sibling: NativeActorLike): boolean {
+    private proveAbove(actor: NativeOverlayActorLike, sibling: NativeActorLike, required?: NativeActorLike): boolean {
         if (!this.overlayAlive(actor)) {
             return false;
         }
@@ -785,7 +778,8 @@ export class GnomeOverlayRenderer {
         }
         const childIndex = children.indexOf(actor);
         const siblingIndex = children.indexOf(sibling);
-        return childIndex >= 0 && siblingIndex >= 0 && childIndex > siblingIndex;
+        const requiredIndex = required === undefined || required === sibling ? siblingIndex : children.indexOf(required);
+        return siblingIndex >= 0 && requiredIndex >= 0 && childIndex > Math.max(siblingIndex, requiredIndex);
     }
 
     // Order proof against an existing child-order snapshot: no
@@ -1423,13 +1417,29 @@ export class GnomeOverlayRenderer {
             this.hideKind("preview");
             return false;
         }
-        let anchorJoin = this.currentJoin(input.presentation.foreground);
-        if (anchorJoin === null || this.indexInGroup(anchorJoin.actor) < 0) {
-            anchorJoin = this.currentJoin(preview.win);
-        }
-        if (anchorJoin === null || this.indexInGroup(anchorJoin.actor) < 0) {
+        // The target must join. Keep the preview above the mover too,
+        // since its native frame can cover the proposed rectangle.
+        const targetJoin = this.currentJoin(preview.win);
+        if (targetJoin === null) {
             this.hideKind("preview");
             return false;
+        }
+        const children = this.groupChildren();
+        if (children === null) {
+            this.hideKind("preview");
+            return false;
+        }
+        const targetIndex = children.indexOf(targetJoin.actor);
+        if (targetIndex < 0) {
+            this.hideKind("preview");
+            return false;
+        }
+        let anchorJoin = targetJoin;
+        if (preview.win !== input.presentation.foreground) {
+            const foregroundJoin = this.currentJoin(input.presentation.foreground);
+            if (foregroundJoin !== null && children.indexOf(foregroundJoin.actor) > targetIndex) {
+                anchorJoin = foregroundJoin;
+            }
         }
         // Stable fast path (accept or restack): order already proves
         // and the rect is unchanged - no pin setter/hide/show.
@@ -1439,7 +1449,7 @@ export class GnomeOverlayRenderer {
                 existing !== null &&
                 this.overlayAlive(existing) &&
                 this.applyKindStyle("preview", existing) &&
-                this.proveAbove(existing, anchorJoin.actor) &&
+                this.proveAbove(existing, anchorJoin.actor, targetJoin.actor) &&
                 this.applyRect("preview", existing, preview.rect)
             ) {
                 return true;
@@ -1459,7 +1469,7 @@ export class GnomeOverlayRenderer {
             this.hideKind("preview");
             return false;
         }
-        if (!this.pinAbove(actor, anchorJoin.actor) || !this.proveAbove(actor, anchorJoin.actor)) {
+        if (!this.pinAbove(actor, anchorJoin.actor) || !this.proveAbove(actor, anchorJoin.actor, targetJoin.actor)) {
             this.hideKind("preview");
             return false;
         }

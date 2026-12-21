@@ -65,6 +65,7 @@ class FakeGroup extends FakeSignalTarget implements NativeWindowGroupLike {
     readonly childrenArr: NativeActorLike[] = [];
     getChildrenThrows = false;
     failBelowPin = false;
+    failAbovePin = false;
     pinCalls = 0;
     getChildrenCalls = 0;
 
@@ -111,6 +112,9 @@ class FakeGroup extends FakeSignalTarget implements NativeWindowGroupLike {
 
     insert_child_above(child: NativeActorLike, sibling: NativeActorLike | null): void {
         this.pinCalls += 1;
+        if (this.failAbovePin) {
+            return;
+        }
         if (child instanceof FakeActorBase && child.parent instanceof FakeGroup) {
             child.parent.detach(child);
         } else {
@@ -1093,18 +1097,18 @@ describe("GnomeOverlayRenderer underlay", () => {
 });
 
 describe("GnomeOverlayRenderer preview and restack", () => {
-    it("renders the validated preview verbatim above the foreground, hiding unproven or gated previews only", () => {
+    it("renders the validated preview verbatim above its insertion neighbor, hiding unproven or gated previews only", () => {
         const harness = makeHarness();
+        // Foreground (win-a) sits below the neighbor here, so the
+        // neighbor is the higher anchor for the shown preview.
         harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
-        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
         const withPreview = harness.renderer.accept(acceptInput(projection({}), validPreview()));
         assert.equal(withPreview.previewShown, true);
         const preview = harness.overlay("preview");
         assert.deepEqual(preview.pos, [120, 130]);
         assert.deepEqual(preview.size, [400, 300]);
-        const entryA = harness.tokens.get("win-a");
-        assert.ok(entryA !== undefined);
-        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryA.actor));
+        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryB.actor));
 
         const unproven = harness.renderer.accept(
             acceptInput(projection({}), validPreview({ id: "" })),
@@ -1139,6 +1143,106 @@ describe("GnomeOverlayRenderer preview and restack", () => {
         assert.deepEqual(harness.overlay("preview").pos, [10, 20]);
         assert.deepEqual(harness.overlay("preview").size, [300, 200]);
         assert.ok(harness.group.childrenArr.indexOf(harness.overlay("preview")) > harness.group.childrenArr.indexOf(entryB.actor));
+    });
+
+    it("pins the preview above the higher of a live grouped foreground and its insertion neighbor, in both orders", () => {
+        // Foreground higher than the neighbor: above both, on
+        // first paint and on retained restack.
+        const fgHigh = makeHarness();
+        const fgHighNeighbor = fgHigh.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 0 });
+        const fgHighForeground = fgHigh.addWindow("win-a", "out-1", FRAME_A, { index: 1 });
+        assert.equal(fgHigh.renderer.accept(acceptInput(projection({}), validPreview())).previewShown, true);
+        const fgHighPreview = fgHigh.overlay("preview");
+        assert.ok(fgHigh.group.childrenArr.indexOf(fgHighPreview) > fgHigh.group.childrenArr.indexOf(fgHighForeground.actor));
+        assert.ok(fgHigh.group.childrenArr.indexOf(fgHighPreview) > fgHigh.group.childrenArr.indexOf(fgHighNeighbor.actor));
+        assert.equal(fgHigh.renderer.restack().previewShown, true);
+        assert.ok(fgHigh.group.childrenArr.indexOf(fgHighPreview) > fgHigh.group.childrenArr.indexOf(fgHighForeground.actor));
+
+        // Neighbor higher than the foreground: above both, with
+        // the neighbor as the higher anchor.
+        const nbHigh = makeHarness();
+        const nbHighForeground = nbHigh.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        const nbHighNeighbor = nbHigh.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        assert.equal(nbHigh.renderer.accept(acceptInput(projection({}), validPreview())).previewShown, true);
+        const nbHighPreview = nbHigh.overlay("preview");
+        assert.ok(nbHigh.group.childrenArr.indexOf(nbHighPreview) > nbHigh.group.childrenArr.indexOf(nbHighNeighbor.actor));
+        assert.ok(nbHigh.group.childrenArr.indexOf(nbHighPreview) > nbHigh.group.childrenArr.indexOf(nbHighForeground.actor));
+
+        // Foreground resolved but outside the group: not a live
+        // grouped higher anchor, so the neighbor alone anchors.
+        const fgOut = makeHarness();
+        const fgOutForeground = fgOut.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        const fgOutNeighbor = fgOut.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        fgOut.otherGroup.attachAt(fgOutForeground.actor, 0);
+        assert.equal(fgOut.renderer.accept(acceptInput(projection({}), validPreview())).previewShown, true);
+        assert.ok(fgOut.group.childrenArr.indexOf(fgOut.overlay("preview")) > fgOut.group.childrenArr.indexOf(fgOutNeighbor.actor));
+    });
+
+    it("rejects the preview when its insertion neighbor is missing, ungrouped, or its join is lost, without falling back to the foreground", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        // Missing neighbor join: the live foreground cannot substitute.
+        const missing = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(missing.previewShown, false);
+        assert.equal(missing.borderShown, true);
+        assert.equal(harness.created.preview.length, 0);
+
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        const shown = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(shown.previewShown, true);
+        assert.equal(shown.borderShown, true);
+        const preview = harness.overlay("preview");
+        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryB.actor));
+
+        // Join loss hides the retained preview on accept and restack.
+        harness.tokens.delete("win-b");
+        const lost = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(lost.previewShown, false);
+        assert.equal(lost.borderShown, true);
+        assert.equal(preview.visibleFlag, false);
+        assert.equal(harness.renderer.restack().previewShown, false);
+        assert.equal(preview.visibleFlag, false);
+
+        harness.tokens.set("win-b", entryB);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}), validPreview())).previewShown, true);
+        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryB.actor));
+
+        // A resolved join whose actor is outside the window group
+        // is not a proven anchor either.
+        harness.otherGroup.attachAt(entryB.actor, 0);
+        const ungrouped = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(ungrouped.previewShown, false);
+        assert.equal(ungrouped.borderShown, true);
+        assert.equal(preview.visibleFlag, false);
+
+        harness.group.attachAt(entryB.actor, 0);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}), validPreview())).previewShown, true);
+        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryB.actor));
+    });
+
+    it("fails the preview closed when it cannot be pinned above its insertion neighbor, then recovers above it", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        assert.equal(harness.renderer.accept(acceptInput(projection({}), validPreview())).previewShown, true);
+        const preview = harness.overlay("preview");
+
+        // Displaced below the neighbor, the retained prove-above
+        // fails and the re-pin is refused: hidden, not shown
+        // above an unrelated actor.
+        harness.group.attachAt(preview, 0);
+        harness.group.failAbovePin = true;
+        const rejected = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(rejected.previewShown, false);
+        assert.equal(rejected.borderShown, true);
+        assert.equal(preview.visibleFlag, false);
+        assert.ok(harness.group.childrenArr.indexOf(preview) < harness.group.childrenArr.indexOf(entryB.actor));
+
+        harness.group.failAbovePin = false;
+        const recovered = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(recovered.previewShown, true);
+        assert.equal(preview.visibleFlag, true);
+        assert.ok(harness.group.childrenArr.indexOf(preview) > harness.group.childrenArr.indexOf(entryB.actor));
     });
 
     it("restack verifies placement without stack setters or hide/show when order already satisfies", () => {
@@ -1191,6 +1295,7 @@ describe("GnomeOverlayRenderer preview and restack", () => {
         const harness = makeHarness();
         harness.underlayAccepted = true;
         harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
         const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
         const suspended = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview(), "out-1"));
         assert.deepEqual([suspended.borderShown, suspended.underlayShown, suspended.previewShown], [false, false, false]);
@@ -1198,6 +1303,7 @@ describe("GnomeOverlayRenderer preview and restack", () => {
 
         const unsuspended = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
         assert.equal(unsuspended.underlayShown, true);
+        assert.equal(unsuspended.previewShown, true);
         harness.group.getChildrenThrows = true;
         const deadGroupRestack = harness.renderer.restack();
         assert.equal(deadGroupRestack.borderShown, false);
@@ -1486,6 +1592,7 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         const harness = makeHarness();
         harness.underlayAccepted = true;
         const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
         const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
         harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
         const border = harness.overlay("border");
@@ -1544,6 +1651,7 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         });
         harness.underlayAccepted = true;
         harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
         const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
         const accepted = harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
         assert.equal(accepted.underlayShown, true);
@@ -1578,6 +1686,7 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         const harness = makeHarness({ previewEnabled: false });
         harness.underlayAccepted = true;
         harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
         const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
         const input = acceptInput(projection({ underlay: found }), validPreview());
         const accepted = harness.renderer.accept(input);
@@ -1682,6 +1791,7 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         const harness = makeHarness();
         harness.underlayAccepted = true;
         const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
         const found = foundUnderlay(["win-a"], [90, 90, 900, 700]);
         harness.renderer.accept(acceptInput(projection({ underlay: found }), validPreview()));
         const actors = [harness.overlay("border"), harness.overlay("underlay"), harness.overlay("preview")];

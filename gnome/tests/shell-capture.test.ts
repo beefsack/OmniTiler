@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { WorkspaceLike } from "gi://Meta";
+import type { WorldDragPreview } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
 import { gjsFake } from "./gjs/state";
@@ -17,8 +18,9 @@ import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
 import { unwireWindow, wireWindow } from "../src/capture-loop";
 import { createState } from "../src/runtime-state";
-import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
-import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completePendingHandshake, drainPlannerCalls, fakeSettings, flushMicrotasks, grabEvent, installFakeGlobal, pendingPlannerBody, shortcutSettings } from "./support/shell-harness";
+import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWindowGroup } from "./support/shell-fakes";
+import { Widget as FakeStWidget } from "./gjs/St";
+import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, pendingPlannerBody, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
 
 describe("extension enable/disable sequencing", () => {
     it("grab lifecycle rides started then released gesture rows", async () => {
@@ -1129,4 +1131,185 @@ describe("extension enable/disable sequencing", () => {
             cleanGlobal(scope);
         }
     });
+
+    it("paints the real broker's drop preview above the insertion neighbour", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const mover = new FakeWindow(71, "App", { x: 0, y: 0, width: 960, height: 1040 }, workspace);
+        const neighbour = new FakeWindow(72, "Neighbour", { x: 960, y: 0, width: 960, height: 1040 }, workspace);
+        const display = new FakeDisplay(manager, [mover, neighbour], mover);
+        const scope = installFakeGlobal(display, manager);
+        const group = new FakeWindowGroup();
+        group.insert_child_above(mover.get_compositor_private() as never, null);
+        const neighbourActor = neighbour.get_compositor_private() as never;
+        group.insert_child_above(neighbourActor, null);
+        scope.window_group = group;
+        const offset = [20, 10] as const;
+        let pointer: [number, number] = [0, 0];
+        scope.get_pointer = (): [number, number] => pointer;
+        const widgetsBefore = FakeStWidget.instances.length;
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true);
+            assert.ok(mover.rect.x !== neighbour.rect.x || mover.rect.y !== neighbour.rect.y, "broker settled two distinct tiles");
+
+            pointer = [mover.rect.x + offset[0], mover.rect.y + offset[1]];
+            display.fire("grab-op-begin", display as never, mover as never, 1 as never);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+
+            // Use the far edge of the settled neighbour to change the tile order.
+            const { x, y, width, height } = neighbour.rect;
+            pointer = mover.rect.x !== x
+                ? [x + (mover.rect.x < x ? width - 10 : 10), y + Math.floor(height / 2)]
+                : [x + Math.floor(width / 2), y + (mover.rect.y < y ? height - 10 : 10)];
+            mover.rect = { ...mover.rect, x: pointer[0] - offset[0], y: pointer[1] - offset[1] };
+            mover.fire("position-changed", mover as never);
+            await drainPlannerToBroker(transport, replies);
+
+            const reply = lastCaptureReply(replies);
+            const preview = reply["dragPreview"] as WorldDragPreview | null | undefined;
+            assert.ok(preview != null, "broker returned a drop preview for the neighbour");
+            assert.equal(preview.hover?.win, "71");
+            assert.equal(preview.win, "72");
+            assert.notEqual(preview.domainWs, "w0", "the broker's logical workspace is not the Shell workspace id");
+            const widget = m3PreviewWidget(widgetsBefore);
+            assert.ok(widget?.visible, "GNOME paints the broker preview without rewriting its wire fields");
+            assert.deepEqual([widget.positionX, widget.positionY, widget.widthValue, widget.heightValue], preview.rect);
+            const children = group.get_children() as unknown[];
+            const neighbourIndex = children.indexOf(neighbourActor);
+            assert.ok(neighbourIndex >= 0 && children.indexOf(widget) > neighbourIndex, "preview stacks above the neighbour");
+        } finally {
+            ext.disable();
+            delete scope.window_group;
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    async function checkPreviewTerminal(terminal: "Escape" | "mover close"): Promise<void> {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const mover = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const neighbour = new FakeWindow(72, "Neighbour", { x: 300, y: 300, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [mover, neighbour], mover);
+        const scope = installFakeGlobal(display, manager);
+        const group = new FakeWindowGroup();
+        const actor = mover.get_compositor_private() as never;
+        group.insert_child_above(actor, null);
+        const neighbourActor = neighbour.get_compositor_private() as never;
+        group.insert_child_above(neighbourActor, null);
+        scope.window_group = group;
+        let pointer: [number, number] = [100, 30];
+        scope.get_pointer = (): [number, number] => pointer;
+        const widgetsBefore = FakeStWidget.instances.length;
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            // Keep the titlebar offset as the mover crosses onto the neighbour.
+            display.fire("grab-op-begin", display as never, mover as never, 1 as never);
+            mover.rect = { x: 220, y: 390, width: 200, height: 150 };
+            pointer = [310, 400];
+            mover.fire("position-changed", mover as never);
+            await flushMicrotasks();
+            const started = pendingPlannerBody("DescribeWorld");
+            const sReport = started.report as {
+                gestureIngress?: { id?: string; phase?: string; win?: string; start?: readonly number[]; cursor?: readonly number[]; startCursor?: readonly number[] };
+                native?: Array<{ out: string; current: string }>;
+            };
+            const native0 = sReport.native?.[0];
+            assert.ok(native0 !== undefined, "native lane present");
+            const grabId = sReport.gestureIngress?.id;
+            assert.ok(grabId !== undefined, "exact gesture id present on the wire");
+            assert.equal(sReport.gestureIngress?.phase, "updated", "updated row rides the covering capture");
+            assert.equal(sReport.gestureIngress?.win, "71", "grabbed mover rides the gesture row");
+            assert.deepEqual(sReport.gestureIngress?.start, [10, 20, 200, 150], "start snapshot is the pre-shift frame");
+            assert.deepEqual(sReport.gestureIngress?.startCursor, [100, 30], "start cursor is the grab-begin pointer");
+            assert.deepEqual(sReport.gestureIngress?.cursor, [310, 400], "cursor moved over the neighbour (zero-move fence passes)");
+            // The covering reply's target (72) is not the mover (71).
+            const logical = "ws-1";
+            const previewReply: NonNullable<Parameters<typeof acceptCapture>[0]> = {
+                workspaces: [{
+                    id: logical, out: native0.out, bind: native0.current,
+                    order: 0, exist: true, mode: "tiled", hold: "", trailing: false, scope: { kind: "output", out: native0.out },
+                }],
+                presentation: {
+                    foreground: "71",
+                    border: { visible: false, reason: "no-target", subject: null, outsets: null, width: null, radius: null, witness: null },
+                    underlay: { status: "hidden", reason: "idle", baseRev: null },
+                    rev: "1",
+                    suspendedOutput: null,
+                    pager: [],
+                },
+                dragPreview: {
+                    id: grabId, rev: "1", domainOut: native0.out, domainWs: logical,
+                    sourceOut: native0.out, sourceWs: logical,
+                    rect: [300, 300, 100, 200],
+                    hover: {
+                        domainOut: native0.out, domainWs: logical, leaf: "71", win: "71",
+                        rev: "1", prior: null, priorOut: native0.out, priorWs: logical,
+                    },
+                    win: "72",
+                },
+            };
+            await acceptCapture(previewReply);
+            const preview = m3PreviewWidget(widgetsBefore);
+            assert.ok(preview !== undefined && preview.visible === true, "quiet covering preview paints for neighbour target");
+            const children = group.get_children() as unknown[];
+            const neighbourIndex = children.indexOf(neighbourActor);
+            const previewIndex = children.indexOf(preview);
+            assert.ok(neighbourIndex >= 0 && previewIndex > neighbourIndex, "preview stacks above the neighbour actor");
+
+            mover.rect = { x: 225, y: 390, width: 200, height: 150 };
+            pointer = [315, 400];
+            mover.fire("position-changed", mover as never);
+            await flushMicrotasks();
+            const pending = pendingPlannerBody("DescribeWorld").report as typeof sReport;
+            assert.equal(pending.gestureIngress?.phase, "updated");
+            assert.equal(pending.gestureIngress?.id, grabId);
+            assert.equal(preview.visible, true);
+
+            if (terminal === "mover close") {
+                mover.fire("unmanaging", mover as never);
+                assert.equal(preview.visible, false, "preview hides as the mover starts closing");
+            }
+            gjsFake.currentEvent = terminal === "Escape" ? grabEvent(1, 0, 0xff1b) : grabEvent(7, 1, 0);
+            display.fire("grab-op-end", display as never, mover as never, 1 as never);
+            gjsFake.currentEvent = null;
+            assert.equal(preview.visible, false, "preview hides synchronously at grab end");
+
+            await acceptCapture(previewReply);
+            assert.equal(m3PreviewWidget(widgetsBefore)?.visible, false, "late update cannot repaint the cancelled preview");
+            __flushGlue();
+            await flushMicrotasks();
+            const cancelled = pendingPlannerBody("DescribeWorld").report as {
+                gestureIngress?: { id?: string; phase?: string; esc?: boolean };
+            };
+            assert.equal(cancelled.gestureIngress?.id, grabId);
+            assert.equal(cancelled.gestureIngress?.phase, "cancelled");
+            assert.equal(cancelled.gestureIngress?.esc, terminal === "Escape");
+            await acceptCapture();
+            assert.equal(m3PreviewWidget(widgetsBefore)?.visible, false, "cancelled grab stays hidden after settlement");
+        } finally {
+            ext.disable();
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    }
+
+    it("quiet covering preview with neighbour target paints and retires on Escape", () => checkPreviewTerminal("Escape"));
+    it("quiet covering preview with neighbour target paints and retires on mover close", () => checkPreviewTerminal("mover close"));
 });
