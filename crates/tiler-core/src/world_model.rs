@@ -156,6 +156,7 @@ impl WorldTransaction<'_> {
         if !self.connection.native_dynamic_roster() {
             self.converge_synthetic_lifecycle();
         }
+        self.release_empty_static_bindings();
         let live: Vec<String> =
             Self::live_output_order(&self.world.staged.screens, &self.world.staged.held_screens);
         // View sanity after lifecycle: invalid views use the known-echo fallback.

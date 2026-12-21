@@ -232,8 +232,36 @@ describe("extension enable/disable sequencing", () => {
             }
         };
         const overviewLine = (): boolean => lines.some((line) => line.includes("[omnitiler] debug: event=overview-showing-writes-deferred"));
+        const logInlineRefusal = async (): Promise<string[]> => {
+            const start = lines.length;
+            assert.equal(__pressWmAction("focus-left"), true);
+            assert.equal(__pressWmAction("send-output-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            await acceptCapture({
+                inlineResults: [
+                    { outcome: "ready", result: null },
+                    { outcome: "failed", kind: "view-output-unknown", message: "view-output-unknown" },
+                ],
+            });
+            return lines.slice(start).filter((line) => line.includes("event=inline-command"));
+        };
         try {
             await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(await logInlineRefusal(), [
+                "[omnitiler] warn: event=inline-commands-failed count=1 total=2",
+            ]);
+            booleans["debug-logging"] = true;
+            fireGate();
+            assert.deepEqual(await logInlineRefusal(), [
+                "[omnitiler] debug: event=inline-command-failed index=1 kind=view-output-unknown",
+                "[omnitiler] warn: event=inline-commands-failed count=1 total=2",
+            ]);
+            booleans["debug-logging"] = false;
+            fireGate();
             assert.equal(gateHandlers.size, 1, "exactly one instance gate handler must be connected");
             const gateId = [...gateHandlers.keys()][0] as number;
             const readsAfterBoot = debugReads;

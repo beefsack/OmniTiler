@@ -527,14 +527,54 @@ impl WorldTransaction<'_> {
             .retain(|(out, native), _| out != output || live.contains(native));
     }
 
-    /// Adopt one static secondary's single native surface under a
-    /// host-owned primary-only selector. The output keeps exactly one
-    /// logical workspace: an ordinary single-workspace bootstrap runs
-    /// when native readiness skipped it, and a complete singleton native
-    /// order binds (or truthfully rebinds) that workspace. Missing, empty,
-    /// retired, or conflicting multi-row observations bind nothing rather
-    /// than inventing a fact; no native create/delete/view write is
-    /// authorized.
+    /// Release a static output's obsolete native projection only after
+    /// membership settlement has translated this report's move receipts.
+    /// A monitor leg leaving the last window on the primary can still need
+    /// its old source bind to continue the workspace leg.
+    pub(crate) fn release_empty_static_bindings(&mut self) {
+        if !self.connection.primary_only_native_selector()
+            || self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
+            || self.scratch.primary_only_role_changed
+        {
+            return;
+        }
+        let staged = &self.world.staged;
+        let Some(primary) = Self::primary_only_authority_in(staged) else {
+            return;
+        };
+        for row in &staged.observation.native {
+            let output = &row.output;
+            if output == primary
+                || !row.native_order.is_empty()
+                || !row.occupancy.is_empty()
+                || row.current_known
+                || row.current_native.is_some()
+                || row.detached_current.is_some()
+                || !self.native_list_complete(&output.0)
+                || staged.held_screens.iter().any(|held| &held.output == output)
+                || self.world.settlement.retained.iter().any(|flight| {
+                    &flight.source_output == output || &flight.target.target_output == output
+                })
+            {
+                continue;
+            }
+            let Some([logical]) = self.world.workspace.mapping.get(&output.0).map(Vec::as_slice)
+            else {
+                continue;
+            };
+            let Some(native) = self.native_binding_for(&output.0, logical) else {
+                continue;
+            };
+            self.world
+                .settlement
+                .native_map
+                .remove(&(output.0.clone(), native));
+        }
+    }
+
+    /// Adopt a complete singleton native order onto the static output's
+    /// logical workspace, bootstrapping its logical row if needed. No
+    /// native create, delete or view write is authorised.
     fn adopt_static_secondary_output(&mut self, output: &str) {
         if self
             .world
@@ -599,6 +639,7 @@ impl WorldTransaction<'_> {
             .settlement
             .native_map
             .insert((output.to_owned(), native), logical);
+        self.scratch.static_bindings_changed.push(out);
     }
 
     /// Adopt one output's native list (separate-view modes): initial

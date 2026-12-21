@@ -16,6 +16,7 @@ import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAtte
 import { captureObservation, stableSequenceId, windowLivenessOk, windowMatchesScope, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type DeferredCreationAttempt } from "./apply";
 import { applyHost, shellHost } from "./shell-host";
+import { logInlineCommandFailures } from "./log";
 import { boundLogicalWorkspaceId, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
 import {
     MAX_BIND_ATTEMPTS,
@@ -1351,16 +1352,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             }
             if (inlineBatch.length > 0) {
                 state.commandQueue.splice(0, inlineBatch.length);
-                const results = value.reply.inlineResults ?? [];
-                let failed = 0;
-                for (const result of results) {
-                    if (result.outcome === "failed") {
-                        failed += 1;
-                    }
-                }
-                if (failed > 0) {
-                    state.log.warn(`event=inline-commands-failed count=${failed} total=${inlineBatch.length}`);
-                }
+                logInlineCommandFailures(state.log, state.debugLoggingEnabled, inlineBatch.length, value.reply.inlineResults);
             }
             if (value.staleReply) {
                 state.log.debug("event=capture-stale");

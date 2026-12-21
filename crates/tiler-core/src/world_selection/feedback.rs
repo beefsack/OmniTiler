@@ -325,6 +325,24 @@ impl WorldTransaction<'_> {
             let Some(event) = selection_terminal(&output, current, observed_focus) else {
                 continue;
             };
+            // A latched static-follow verdict is historical: stage no
+            // terminal on the latch alone. This report must still prove
+            // the target shown by a fresh echo or by the bound landed
+            // shape with the mover's own arrival; a primary or role
+            // loss holds the binding for fresh re-proof or retirement
+            // instead of completing past them.
+            let static_unproven = current.view_targets.iter().any(|(out, target)| {
+                target.static_follow
+                    && target.verdict == ViewTargetVerdict::Settled
+                    && self.native_echo_for(out).as_deref()
+                        != Some(target.home.workspace.0.as_str())
+                    && !current.effect.as_ref().is_some_and(|effect| {
+                        self.static_follow_landed(&effect.target, target)
+                    })
+            });
+            if static_unproven {
+                continue;
+            }
             let binding = self.stage_selection_terminal(&output, event);
             if observed_focus
                 && let (Some(effect), Some(report)) =

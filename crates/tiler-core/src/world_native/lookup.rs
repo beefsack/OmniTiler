@@ -414,14 +414,28 @@ impl WorldTransaction<'_> {
             if self.predecessor_shadows_idle_view(&out) {
                 continue;
             }
-            let candidate = match self.physical_current_ref(&out) {
-                Some(crate::world_report::ViewRef::Native { workspace, .. }) => {
+            let Some(current) = self.physical_current_ref(&out) else {
+                continue;
+            };
+            // A follow owns its frozen view obligation, even after its
+            // Window transfer retires. Its unchanged departing echo isn't
+            // an idle switch; a different physical view remains newer input.
+            if self.world.settlement.retained_selection.values().any(|binding| {
+                binding.view_targets.get(&out).is_some_and(|target| {
+                    target.is_pending()
+                        && target.follow_departing_view.as_ref() == Some(&current)
+                        && self.world.workspace.views.get(output) == Some(&target.home.workspace.0)
+                })
+            }) {
+                continue;
+            }
+            let candidate = match current {
+                crate::world_report::ViewRef::Native { workspace, .. } => {
                     self.native_logical(&out, workspace.as_str())
                 }
-                Some(crate::world_report::ViewRef::Detached(surface)) => {
+                crate::world_report::ViewRef::Detached(surface) => {
                     self.unique_detached_member_home(&surface)
                 }
-                None => None,
             };
             let Some(candidate) = candidate else {
                 continue;

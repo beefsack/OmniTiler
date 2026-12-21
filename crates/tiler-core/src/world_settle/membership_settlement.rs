@@ -369,14 +369,10 @@ impl WorldTransaction<'_> {
                                     },
                                     window.clone(),
                                 ));
-                                // A settled no-call refusal also retires the
-                                // follow grant issued by the same operation:
-                                // the window never arrived, so its frozen
-                                // destination focus and scopes must not
-                                // survive into a later completion. Only this
-                                // exact parent revision retires; a newer
+                                // A settled refusal retires its own follow
+                                // grant: this mover never arrived. A newer
                                 // selection keeps its own grant.
-                                if no_call_home.is_some() && retained.target.follow {
+                                if retained.target.follow {
                                     self.retire_refused_follow(
                                         &retained.target.operation_id,
                                         retained.command_seq,

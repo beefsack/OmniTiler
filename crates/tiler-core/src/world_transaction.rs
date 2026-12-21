@@ -37,6 +37,8 @@ pub(crate) struct TransactionScratch {
     pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,
     pub(crate) release_unrelated_roster_frames: bool,
     pub(crate) primary_only_role_changed: bool,
+    /// Static native pairs first bound (or rebound) by this report.
+    pub(crate) static_bindings_changed: Vec<OutputId>,
     /// GN4: `(output, logical)` pairs a non-sticky fact places a
     /// window on, captured pre-prune so the occupancy fence
     /// survives binding deletion. Incoherent pairs (fact native

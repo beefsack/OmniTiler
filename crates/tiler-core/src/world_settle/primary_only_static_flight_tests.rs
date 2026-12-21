@@ -1,14 +1,17 @@
 use crate::connection::{HostCapabilities, NativeSelectorScope, RawSettingValue};
 use crate::directional::{Direction, OutputId, WindowId, WindowSubject, WorkspaceId};
 use crate::ids::NativeWorkspaceId;
-use crate::world_engine::WorldEngine;
+use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     ArrivalBracket, ArrivalLocation, FocusChange, FocusChanges, FocusDisposition, FocusFeedback,
     FocusRequest, FrameSetter, MemberAttempt, MemberDisposition, NativeObservation,
-    NativeOccupancy, NativeWorkspaceFact, TransferKind, VisibilityReason, VisibilitySample,
+    NativeOccupancy, NativeWorkspaceFact, SendSource, TransferKind, VisibilityReason,
+    VisibilitySample,
     WindowFact, WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
 };
-use crate::world_v4_support_tests::{accepted, fact, report_full, screen};
+use crate::world_v4_support_tests::{
+    accepted, accepted_with_settlements, fact, report_full, screen,
+};
 
 fn engine() -> WorldEngine {
     WorldEngine::new_test_bound_with_initial_settings(
@@ -1116,6 +1119,1449 @@ fn primary_only_static_flight_preserves_already_shown_follow() {
         "already-shown follow focus completes with proven arrival: {:?}",
         settled.switch_settled
     );
+}
+
+#[test]
+fn primary_only_empty_static_secondary_follow_send_publishes_transfer() {
+    // Real-session topology (2026-12-21): primary FULL 2048x1152 at
+    // (0,0), secondary FULL 1920x1080 at (2048,72), GNOME
+    // workspaces-only-on-primary with dynamic workspaces on, and a
+    // per-output-local mode. The secondary is empty: no window is
+    // homed there, so the adapter projects the empty native shape
+    // (order [], current null/unknown). A follow send-output-right
+    // from the primary must publish a transfer to the adopted
+    // static-secondary workspace instead of refusing.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-a",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            birth_clear: true,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            maximize: true,
+            fullscreen: true,
+            native_sticky: true,
+            native_dynamic_roster: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("per-output-local".to_owned()),
+        )],
+    )
+    .expect("primary-only dynamic generation");
+
+    let mut screen_a = screen("out-a", 0);
+    screen_a.full_rect = Some(crate::world_v4_support_tests::rect(0, 0, 2048, 1152));
+    screen_a.work_area = Some(crate::world_v4_support_tests::rect(0, 0, 2048, 1112));
+    let mut screen_b = screen("out-b", 2048);
+    screen_b.full_rect = Some(crate::world_v4_support_tests::rect(2048, 72, 1920, 1080));
+    screen_b.work_area = Some(crate::world_v4_support_tests::rect(2048, 72, 1920, 1040));
+
+    let mut win_a = window_fact("win-a", "out-a", "native-a");
+    win_a.rect = Some(crate::world_v4_support_tests::rect(8, 100, 800, 600));
+
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen_a, screen_b],
+        vec![win_a],
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    base.adapter_incarnation = "adapter-a".to_owned();
+    base.native = vec![
+        native("out-a", &["native-a"], "native-a"),
+        NativeObservation {
+            output: OutputId("out-b".to_owned()),
+            native_order: Vec::new(),
+            current_native: None,
+            occupancy: Vec::new(),
+            current_known: false,
+            detached_current: None,
+        },
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    base.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+
+    let first = accepted(&mut engine, &base);
+    let secondary = first
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b")
+        .expect("empty secondary adopts a logical workspace");
+    assert_eq!(
+        secondary.native_binding.as_deref(),
+        None,
+        "the adopted empty-secondary row is born unbound"
+    );
+    let secondary_ws = secondary.id.clone();
+    assert_eq!(
+        view_of(&first, "out-b").as_deref(),
+        Some(secondary_ws.as_str()),
+        "the adopted row is the secondary's retained view"
+    );
+
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    let (outcome, dispositions) = engine.handle_report(&send, &[]);
+    let issued = match outcome {
+        crate::world_run_v4::V4RunOutcome::Accepted(reply)
+        | crate::world_run_v4::V4RunOutcome::CommandConsumed(reply) => reply,
+        other => {
+            panic!("send report must be accepted, got {other:?}; dispositions={dispositions:?}")
+        }
+    };
+    let transfer = issued
+        .transfers
+        .iter()
+        .find(|row| matches!(&row.kind, TransferKind::Window(id) if id.0 == "win-a"));
+    assert!(
+        transfer.is_some(),
+        "follow send to the empty static secondary must publish a window transfer; \
+         dispositions={dispositions:?} transfers={:?}",
+        issued.transfers
+    );
+    let transfer = transfer.expect("checked above");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, secondary_ws);
+    assert!(
+        !transfer.follow,
+        "static secondary carries no native view authority (follow stripped at publish)"
+    );
+}
+
+/// Boot the real-session empty-secondary rig from
+/// `primary_only_empty_static_secondary_follow_send_publishes_transfer`:
+/// primary `out-a` with one bound native row, secondary `out-b` with
+/// the sound empty native shape (order [], current null/unknown), so
+/// the secondary adopts one unbound logical workspace as its view.
+/// Returns the booted engine, the boot report, and that workspace.
+fn empty_static_rig() -> (WorldEngine, WorldReportV4, String) {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-a",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            birth_clear: true,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            maximize: true,
+            fullscreen: true,
+            native_sticky: true,
+            native_dynamic_roster: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("per-output-local".to_owned()),
+        )],
+    )
+    .expect("primary-only dynamic generation");
+
+    let mut screen_a = screen("out-a", 0);
+    screen_a.full_rect = Some(crate::world_v4_support_tests::rect(0, 0, 2048, 1152));
+    screen_a.work_area = Some(crate::world_v4_support_tests::rect(0, 0, 2048, 1112));
+    let mut screen_b = screen("out-b", 2048);
+    screen_b.full_rect = Some(crate::world_v4_support_tests::rect(2048, 72, 1920, 1080));
+    screen_b.work_area = Some(crate::world_v4_support_tests::rect(2048, 72, 1920, 1040));
+
+    let mut win_a = window_fact("win-a", "out-a", "native-a");
+    win_a.rect = Some(crate::world_v4_support_tests::rect(8, 100, 800, 600));
+
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen_a, screen_b],
+        vec![win_a],
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    base.adapter_incarnation = "adapter-a".to_owned();
+    base.native = vec![
+        native("out-a", &["native-a"], "native-a"),
+        NativeObservation {
+            output: OutputId("out-b".to_owned()),
+            native_order: Vec::new(),
+            current_native: None,
+            occupancy: Vec::new(),
+            current_known: false,
+            detached_current: None,
+        },
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    base.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+
+    let first = accepted(&mut engine, &base);
+    let secondary = first
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b")
+        .expect("empty secondary adopts a logical workspace");
+    assert_eq!(
+        secondary.native_binding.as_deref(),
+        None,
+        "the adopted empty-secondary row is born unbound"
+    );
+    let secondary_ws = secondary.id.clone();
+    assert_eq!(
+        view_of(&first, "out-b").as_deref(),
+        Some(secondary_ws.as_str()),
+        "the adopted row is the secondary's retained view"
+    );
+    (engine, base, secondary_ws)
+}
+
+#[test]
+fn primary_only_empty_static_secondary_current_focus_follow_publishes() {
+    let (mut engine, base, secondary_ws) = empty_static_rig();
+
+    // The real keybinding subject is the actual current focus, not an
+    // explicit window: a follow send-output-right of the focused
+    // primary window must publish the same transfer.
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::CurrentFocus,
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-a");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, secondary_ws);
+    assert!(
+        !transfer.follow,
+        "static secondary carries no native view authority"
+    );
+    assert!(
+        issued
+            .transfers
+            .iter()
+            .all(|row| row.kind != TransferKind::View),
+        "no native view flight for the static secondary: {:?}",
+        issued.transfers
+    );
+    let focus = issued
+        .focus_request
+        .clone()
+        .expect("follow publishes its focus request");
+    assert_eq!(focus.target.0, "win-a");
+
+    // Arrival in the scoped GNOME landing shape: the mover is
+    // reported on the secondary output under its readable native
+    // home (`native-a`, the primary's current desktop), and the
+    // secondary's native row is the singleton order over that home
+    // with null occupancy and no known current. Complete singleton
+    // adoption binds the adopted logical to `native-a` for this
+    // capture, so the native arrival bracket proves the target home.
+    let mut arrived = report_at(&base, 3);
+    let landing_row = arrived
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    *landing_row = NativeObservation {
+        output: OutputId("out-b".to_owned()),
+        native_order: vec!["native-a".to_owned()],
+        current_native: None,
+        occupancy: vec![NativeOccupancy {
+            native: "native-a".to_owned(),
+            count: None,
+        }],
+        current_known: false,
+        detached_current: None,
+    };
+    report_follow_arrival(&mut arrived, &issued, 0, "native-a", &focus);
+    let settled = accepted(&mut engine, &arrived);
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-b", secondary_ws.as_str())),
+        "scoped landing homes the mover on the adopted secondary row"
+    );
+    assert!(
+        settled.transfers.is_empty(),
+        "scoped landing settles the window transfer: {:?}",
+        settled.transfers
+    );
+    assert!(
+        settled.switch_settled.iter().any(|event| {
+            event.operation_id == "op-2"
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "scoped landing settles the follow Complete/Proven via the static view verdict: {:?}",
+        settled.switch_settled
+    );
+}
+
+/// Boot the landed-scene rig with a primary spare: primary `out-a`
+/// FULL (0,0,2048,1152) scale 1.25 showing `native-a` with an
+/// observed spare `native-2` (empty, not shown), secondary `out-b`
+/// FULL (2048,72,1920,1080) scale 1 in the sound empty native shape
+/// (order [], current null/unknown). The mover starts focused on
+/// the primary. Returns the booted engine, the boot report, the
+/// adopted secondary workspace, and the primary ws1/ws2 logicals.
+fn spare_boot_rig() -> (WorldEngine, WorldReportV4, String, String, String) {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-a",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            birth_clear: true,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            maximize: true,
+            fullscreen: true,
+            native_sticky: true,
+            native_dynamic_roster: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("per-output-local".to_owned()),
+        )],
+    )
+    .expect("primary-only dynamic generation");
+
+    let mut screen_a = screen("out-a", 0);
+    screen_a.full_rect = Some(crate::world_v4_support_tests::rect(0, 0, 2048, 1152));
+    screen_a.work_area = Some(crate::world_v4_support_tests::rect(0, 0, 2048, 1112));
+    screen_a.scale = 1.25;
+    let mut screen_b = screen("out-b", 2048);
+    screen_b.full_rect = Some(crate::world_v4_support_tests::rect(2048, 72, 1920, 1080));
+    screen_b.work_area = Some(crate::world_v4_support_tests::rect(2048, 72, 1920, 1040));
+    screen_b.scale = 1.0;
+
+    let mut win_a = window_fact("win-a", "out-a", "native-a");
+    win_a.rect = Some(crate::world_v4_support_tests::rect(8, 100, 800, 600));
+
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen_a, screen_b],
+        vec![win_a],
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    base.adapter_incarnation = "adapter-a".to_owned();
+    base.native = vec![
+        native("out-a", &["native-a", "native-2"], "native-a"),
+        NativeObservation {
+            output: OutputId("out-b".to_owned()),
+            native_order: Vec::new(),
+            current_native: None,
+            occupancy: Vec::new(),
+            current_known: false,
+            detached_current: None,
+        },
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    base.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+
+    let first = accepted(&mut engine, &base);
+    let secondary = first
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b")
+        .expect("empty secondary adopts a logical workspace");
+    assert_eq!(
+        secondary.native_binding.as_deref(),
+        None,
+        "the adopted empty-secondary row is born unbound"
+    );
+    let adopted = secondary.id.clone();
+    let ws1 = workspace_bound(&first, "out-a", "native-a");
+    let ws2 = workspace_bound(&first, "out-a", "native-2");
+    assert_eq!(
+        view_of(&first, "out-a").as_deref(),
+        Some(ws1.as_str()),
+        "primary shows native-a; the native-2 spare is observed but not shown"
+    );
+    assert_eq!(
+        first
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-b")
+            .count(),
+        1,
+        "the static secondary ring is the singleton adopted row"
+    );
+    assert_eq!(
+        first
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-a")
+            .count(),
+        2,
+        "the primary ring carries ws1 plus the native-2 spare"
+    );
+    (engine, base, adopted, ws1, ws2)
+}
+
+/// Drive `spare_boot_rig` through the proven send-output-right into
+/// the empty static secondary and its scoped landing (secondary
+/// native order [native-a], current None/currentKnown false,
+/// occupancy null), settling Complete/Proven. Returns the settled
+/// engine, the landed report re-marked as the focused capture (the
+/// mover focused on the secondary, sticky null as observed live),
+/// the adopted secondary workspace, and the primary ws1/ws2 logicals.
+fn landed_spare_rig() -> (WorldEngine, WorldReportV4, String, String, String) {
+    let (mut engine, base, adopted, ws1, ws2) = spare_boot_rig();
+
+    let send = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::CurrentFocus,
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-a");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, adopted);
+    let focus = issued
+        .focus_request
+        .clone()
+        .expect("follow publishes its focus request");
+
+    let mut landed = report_at(&base, 3);
+    let landing_row = landed
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    *landing_row = NativeObservation {
+        output: OutputId("out-b".to_owned()),
+        native_order: vec!["native-a".to_owned()],
+        current_native: None,
+        occupancy: vec![NativeOccupancy {
+            native: "native-a".to_owned(),
+            count: None,
+        }],
+        current_known: false,
+        detached_current: None,
+    };
+    report_follow_arrival(&mut landed, &issued, 0, "native-a", &focus);
+    let settled = accepted(&mut engine, &landed);
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-b", adopted.as_str())),
+        "scoped landing homes the mover on the adopted secondary row"
+    );
+    assert!(
+        settled.switch_settled.iter().any(|event| {
+            event.operation_id == "op-2"
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "scoped landing settles the follow Complete/Proven: {:?}",
+        settled.switch_settled
+    );
+
+    // Re-mark the landed capture as the next focused press capture:
+    // the mover is the focused window on the static secondary and
+    // its sticky fact reads null, as observed live.
+    landed.focused_global = "win-a".to_owned();
+    landed.foreground_known = true;
+    landed.focus_changes = None;
+    landed.focus_feedback.clear();
+    landed.member_attempts.clear();
+    landed.windows[0].sticky = None;
+    (engine, landed, adopted, ws1, ws2)
+}
+
+#[test]
+fn primary_only_follow_can_return_to_a_secondary_emptied_by_last_send() {
+    let (mut engine, landed, secondary, primary, _) = landed_spare_rig();
+    let back = command_report_at(
+        &landed,
+        4,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::CurrentFocus,
+            direction: Direction::Left,
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &back);
+    assert_eq!(window_transfer(&issued, "win-a").target_workspace, primary);
+
+    let mut arrived = report_at(&landed, 5);
+    let row = arrived.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+    row.native_order.clear();
+    row.occupancy.clear();
+    let focus = issued.focus_request.as_ref().expect("follow focus");
+    report_follow_arrival(&mut arrived, &issued, 0, "native-a", focus);
+    arrived.windows[0].sticky = Some(false);
+    let settled = accepted(&mut engine, &arrived);
+    assert!(retained_flight(&engine, "win-a").is_none());
+    assert_eq!(view_of(&settled, "out-b").as_deref(), Some(secondary.as_str()));
+
+    let mut again = command_report_at(
+        &arrived,
+        6,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::CurrentFocus,
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    again.focused_global = "win-a".to_owned();
+    again.foreground_known = true;
+    again.focus_changes = None;
+    again.focus_feedback.clear();
+    let (issued_again, dispositions) = accepted_with_settlements(&mut engine, &again);
+    assert_eq!(refusal_kind(&dispositions, 6), None, "{dispositions:?}");
+    let transfer = window_transfer(&issued_again, "win-a");
+    assert_eq!(transfer.target_workspace, secondary);
+    assert!(!transfer.follow);
+}
+
+#[test]
+fn primary_only_empty_static_binding_requires_complete_live_output() {
+    let (mut engine, landed, secondary, _, _) = landed_spare_rig();
+    let mut extra = report_at(&landed, 4);
+    extra.windows[0].output = Some(OutputId("out-a".to_owned()));
+    extra.windows[0].sticky = Some(false);
+    extra.native[1].native_order.clear();
+    extra.native[1].occupancy.clear();
+    extra.inventory_complete = false;
+    let incomplete = accepted(&mut engine, &extra);
+    assert_eq!(workspace_bound(&incomplete, "out-b", "native-a"), secondary);
+
+    let mut unplugged = report_at(&extra, 5);
+    unplugged.inventory_complete = true;
+    unplugged.screens.retain(|row| row.output.0 != "out-b");
+    unplugged.action_outputs.retain(|output| output.0 != "out-b");
+    unplugged.native.retain(|row| row.output.0 != "out-b");
+    assert!(accepted(&mut engine, &unplugged).transfers.is_empty());
+
+    let mut reconnected = report_at(&extra, 6);
+    reconnected.inventory_complete = true;
+    reconnected.screens[1].complete = false;
+    let partial = accepted(&mut engine, &reconnected);
+    assert_eq!(workspace_bound(&partial, "out-b", "native-a"), secondary);
+    assert!(partial.transfers.is_empty());
+
+    let mut complete = report_at(&reconnected, 7);
+    complete.screens[1].complete = true;
+    let empty = accepted(&mut engine, &complete);
+    assert_eq!(
+        empty
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-b")
+            .map(|row| (row.id.as_str(), row.native_binding.as_deref())),
+        Some((secondary.as_str(), None)),
+        "only a complete live empty observation releases the bind, not the logical row"
+    );
+    assert!(empty.transfers.is_empty());
+}
+
+#[test]
+fn primary_only_numbered_follow_from_static_secondary_reaches_primary_ws2() {
+    // Healthy control, same-output numbered follow: a focused
+    // primary mover pressing workspace-send-2 (CurrentFocus +
+    // HomeThenAction, the exact GNOME shape) reaches the primary
+    // ws2 spare. Proves the boot rig, geometry, and numbered
+    // resolution on the primary ring are sound.
+    {
+        let (mut engine, base, _, _, ws2) = spare_boot_rig();
+        let press = command_report_at(
+            &base,
+            2,
+            WorldCommand::SendNumbered {
+                window: WindowSubject::CurrentFocus,
+                source: SendSource::HomeThenAction,
+                index: 2,
+                follow: true,
+            },
+        );
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+        assert_eq!(
+            refusal_kind(&dispositions, 2),
+            None,
+            "control same-output numbered follow must not refuse: {dispositions:?}"
+        );
+        let transfer = window_transfer(&reply, "win-a");
+        assert_eq!(transfer.target_output.0, "out-a");
+        assert_eq!(transfer.target_workspace, ws2);
+        assert!(transfer.follow, "same-output numbered follow stays follow");
+    }
+
+    // Healthy control, cross-output directional back: from the
+    // landed static secondary (sticky null), send-output-left
+    // follow reaches the primary's shown ws1. Proves the landed
+    // fixture and its focused state are sound.
+    {
+        let (mut engine, landed, _, ws1, _) = landed_spare_rig();
+        let press = command_report_at(
+            &landed,
+            4,
+            WorldCommand::SendDirectional {
+                window: WindowSubject::CurrentFocus,
+                direction: Direction::Left,
+                follow: true,
+            },
+        );
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+        assert_eq!(
+            refusal_kind(&dispositions, 4),
+            None,
+            "control directional back must not refuse: {dispositions:?}"
+        );
+        let transfer = window_transfer(&reply, "win-a");
+        assert_eq!(transfer.target_output.0, "out-a");
+        assert_eq!(transfer.target_workspace, ws1);
+    }
+
+    // The live failure: from the same landed static secondary, the
+    // focused mover presses workspace-send-2. GNOME numbering names
+    // the primary's ws2 (the observed spare, not shown), so the
+    // follow send must publish a transfer there instead of refusing.
+    let (mut engine, landed, adopted, _ws1, ws2) = landed_spare_rig();
+    let press = command_report_at(
+        &landed,
+        4,
+        WorldCommand::SendNumbered {
+            window: WindowSubject::CurrentFocus,
+            source: SendSource::HomeThenAction,
+            index: 2,
+            follow: true,
+        },
+    );
+    assert_eq!(press.focused_global, "win-a");
+    assert_eq!(
+        press.windows[0].output.as_ref().map(|out| out.0.as_str()),
+        Some("out-b"),
+        "the mover is focused on the static secondary"
+    );
+    assert_eq!(press.windows[0].sticky, None, "live sticky reads null");
+    let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+    assert_eq!(
+        refusal_kind(&dispositions, 4),
+        None,
+        "numbered follow from the static secondary to primary ws2 must not refuse: \
+         {dispositions:?}"
+    );
+    let transfer = window_transfer(&reply, "win-a");
+    assert_eq!(
+        (
+            transfer.target_output.0.as_str(),
+            transfer.target_workspace.as_str()
+        ),
+        ("out-a", ws2.as_str()),
+        "the numbered follow targets the primary ws2 spare"
+    );
+    assert!(transfer.follow, "numbered follow stays follow");
+    let op = transfer.operation_id.clone();
+    let focus = reply
+        .focus_request
+        .clone()
+        .expect("numbered follow publishes its focus request");
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(adopted.as_str()),
+        "the source stays on the static secondary row"
+    );
+
+    // Monitor leg: the adapter's monitor move lands the mover on the
+    // primary's proved active workspace (ws1, native-a), not yet on
+    // the unshown ws2 spare. Readable sticky false on the primary
+    // makes the exact crossing continue unheld toward ws2, and the
+    // follow switch must not settle before ws2 is shown.
+    let mut mid = report_at(&landed, 5);
+    mid.native[1].native_order.clear();
+    mid.native[1].occupancy.clear();
+    mid.windows[0].output = Some(OutputId("out-a".to_owned()));
+    mid.windows[0].native_workspace = NativeWorkspaceFact::Value("native-a".to_owned());
+    mid.windows[0].sticky = Some(false);
+    mid.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-a",
+        "out-a",
+        &ws2,
+        native_ref("out-b", "native-a"),
+        native_ref("out-a", "native-a"),
+    )];
+    let continued = accepted(&mut engine, &mid);
+    let flight = retained_flight(&engine, "win-a").expect("crossing flight retained");
+    assert!(
+        !flight.target.held,
+        "the monitor-leg intermediate landing continues unheld"
+    );
+    let published = window_transfer(&continued, "win-a");
+    assert!(
+        !published.held && published.target_workspace == ws2,
+        "the workspace leg re-dispatches toward ws2: {continued:?}"
+    );
+    assert!(
+        !continued.switch_settled.iter().any(|event| {
+            event.operation_id == op
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+        }),
+        "the follow switch settles only once ws2 is shown: {:?}",
+        continued.switch_settled
+    );
+
+    // Workspace leg: the follow-up move lands the mover on ws2 with
+    // the primary now showing native-2. The flight settles on the
+    // exact accepted attempt and the follow view/focus completes.
+    let mut arrived = report_at(&mid, 6);
+    let a_row = arrived
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-a")
+        .expect("primary native row");
+    a_row.current_native = Some("native-2".to_owned());
+    a_row.current_known = true;
+    report_follow_arrival(&mut arrived, &reply, 0, "native-2", &focus);
+    arrived.windows[0].sticky = Some(false);
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &op,
+        "win-a",
+        "out-a",
+        &ws2,
+        native_ref("out-a", "native-a"),
+        native_ref("out-a", "native-2"),
+    )];
+    let settled = accepted(&mut engine, &arrived);
+    assert!(
+        retained_flight(&engine, "win-a").is_none(),
+        "arrival settles the numbered follow flight"
+    );
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-a", ws2.as_str())),
+        "the mover settles on the primary ws2"
+    );
+    assert_eq!(
+        view_of(&settled, "out-a").as_deref(),
+        Some(ws2.as_str()),
+        "the primary view shows ws2 once shown"
+    );
+    assert!(
+        settled.switch_settled.iter().any(|event| {
+            event.operation_id == op
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "the follow settles Complete/Proven only once shown: {:?}",
+        settled.switch_settled
+    );
+}
+
+#[test]
+fn primary_only_numbered_follow_retains_view_after_offscreen_member_arrival() {
+    let mut engine = engine();
+    let mut base = base_report();
+    base.native[0] = native("out-a", &["native-a1", "native-a2", "native-a3"], "native-a1");
+    base.windows[0].native_workspace = NativeWorkspaceFact::Value("native-a1".to_owned());
+    base.windows[1].sticky = None;
+    base.focused_global = "win-b".to_owned();
+    base.foreground_known = true;
+    let boot = accepted(&mut engine, &base);
+    let ws2 = workspace_bound(&boot, "out-a", "native-a2");
+
+    let press = command_report_at(
+        &base,
+        2,
+        WorldCommand::SendNumbered {
+            window: WindowSubject::CurrentFocus,
+            source: SendSource::HomeThenAction,
+            index: 2,
+            follow: true,
+        },
+    );
+    let issued = accepted(&mut engine, &press);
+    let transfer = window_transfer(&issued, "win-b");
+    assert_eq!(transfer.target_workspace, ws2);
+    assert!(transfer.follow);
+
+    // Mutter can complete the member move after the apply turn, and
+    // focus a survivor on the still-shown departing workspace. No
+    // view attempt has run, so the post-retirement follow must live.
+    let mut arrived = report_at(&base, 3);
+    arrived.focused_global = "win-a".to_owned();
+    arrived.windows[1].output = Some(OutputId("out-a".to_owned()));
+    arrived.windows[1].native_workspace = NativeWorkspaceFact::Value("native-a2".to_owned());
+    arrived.windows[1].sticky = Some(false);
+    arrived.windows[1].host_hidden = Some(true);
+    arrived.member_attempts = vec![accepted_member_attempt(
+        &transfer.operation_id,
+        "win-b",
+        "out-a",
+        &ws2,
+        native_ref("out-b", "native-b1"),
+        native_ref("out-a", "native-a2"),
+    )];
+    let published = accepted(&mut engine, &arrived);
+    assert!(retained_flight(&engine, "win-b").is_none());
+    assert_eq!(view_of(&published, "out-a").as_deref(), Some(ws2.as_str()));
+    let follow = published
+        .focus_request
+        .as_ref()
+        .and_then(|request| request.after_shown.as_ref())
+        .expect("the landed follow still authorizes a pending view activation");
+    assert_eq!(follow.op, transfer.operation_id);
+    assert!(follow.members.iter().any(|member| member.win.0 == "win-b"));
+    assert!(follow.views.iter().any(|view| view.out.0 == "out-a" && view.ws == ws2));
+
+    // A genuinely different native view is newer input, not a
+    // departing echo. It must still displace the pending follow.
+    let ws3 = workspace_bound(&boot, "out-a", "native-a3");
+    let mut newer = report_at(&arrived, 4);
+    newer.native[0].current_native = Some("native-a3".to_owned());
+    newer.focused_global.clear();
+    newer.member_attempts.clear();
+    let published = accepted(&mut engine, &newer);
+    assert_eq!(view_of(&published, "out-a").as_deref(), Some(ws3.as_str()));
+    assert!(
+        published.focus_request.as_ref().is_none_or(|request| {
+            request
+                .after_shown
+                .as_ref()
+                .is_none_or(|after| after.op != transfer.operation_id)
+        }),
+        "an external view change must supersede the follow"
+    );
+}
+
+#[test]
+fn primary_only_numbered_follow_from_static_secondary_fences() {
+    use crate::world_report::CommandRejectKind;
+
+    // Missing authority: no designated primary in the press capture,
+    // so the proved-static redirect fails closed to the singleton
+    // secondary ring refusal and nothing moves.
+    {
+        let (mut engine, landed, adopted, ws1, _) = landed_spare_rig();
+        let mut press = command_report_at(
+            &landed,
+            4,
+            WorldCommand::SendNumbered {
+                window: WindowSubject::CurrentFocus,
+                source: SendSource::HomeThenAction,
+                index: 2,
+                follow: true,
+            },
+        );
+        press.primary_output = None;
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+        assert_eq!(
+            refusal_kind(&dispositions, 4),
+            Some(CommandRejectKind::SendWindowUnknown),
+            "missing primary authority refuses fail-closed: {dispositions:?}"
+        );
+        assert!(
+            reply.transfers.iter().all(|row| !matches!(
+                &row.kind,
+                TransferKind::Window(id) if id.0 == "win-a"
+            )),
+            "missing authority publishes no mover transfer: {:?}",
+            reply.transfers
+        );
+        assert_eq!(view_of(&reply, "out-a").as_deref(), Some(ws1.as_str()));
+        assert_eq!(
+            view_of(&reply, "out-b").as_deref(),
+            Some(adopted.as_str()),
+            "the source stays on the static secondary row"
+        );
+    }
+
+    // Explicit routing fence: an explicit foreign destination never
+    // redirects, even naming the primary ring the implicit lane uses.
+    {
+        let (mut engine, landed, _, _, _) = landed_spare_rig();
+        let press = command_report_at(
+            &landed,
+            4,
+            WorldCommand::SendNumbered {
+                window: WindowSubject::CurrentFocus,
+                source: SendSource::Explicit(OutputId("out-a".to_owned())),
+                index: 2,
+                follow: true,
+            },
+        );
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+        assert!(
+            refusal_kind(&dispositions, 4).is_some(),
+            "explicit foreign numbered follow refuses: {dispositions:?}"
+        );
+        assert!(
+            reply.transfers.iter().all(|row| !matches!(
+                &row.kind,
+                TransferKind::Window(id) if id.0 == "win-a"
+            )),
+            "explicit foreign routing publishes no mover transfer: {:?}",
+            reply.transfers
+        );
+    }
+
+    // Stay fence: the redirect is follow-only; a stay numbered send
+    // keeps the ordinary singleton-ring refusal.
+    {
+        let (mut engine, landed, _, _, _) = landed_spare_rig();
+        let press = command_report_at(
+            &landed,
+            4,
+            WorldCommand::SendNumbered {
+                window: WindowSubject::CurrentFocus,
+                source: SendSource::HomeThenAction,
+                index: 2,
+                follow: false,
+            },
+        );
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+        assert_eq!(
+            refusal_kind(&dispositions, 4),
+            Some(CommandRejectKind::SendTargetUnknown),
+            "stay numbered send keeps the singleton-ring refusal: {dispositions:?}"
+        );
+        assert!(
+            reply.transfers.iter().all(|row| !matches!(
+                &row.kind,
+                TransferKind::Window(id) if id.0 == "win-a"
+            )),
+            "stay publishes no mover transfer: {:?}",
+            reply.transfers
+        );
+    }
+
+    // Append fence: index 0 (trailing) is not the numbered redirect;
+    // the static secondary keeps its trailing refusal.
+    {
+        let (mut engine, landed, _, _, _) = landed_spare_rig();
+        let press = command_report_at(
+            &landed,
+            4,
+            WorldCommand::SendNumbered {
+                window: WindowSubject::CurrentFocus,
+                source: SendSource::HomeThenAction,
+                index: 0,
+                follow: true,
+            },
+        );
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &press);
+        assert_eq!(
+            refusal_kind(&dispositions, 4),
+            Some(CommandRejectKind::SendTargetUnknown),
+            "trailing append keeps the static refusal: {dispositions:?}"
+        );
+        assert!(
+            reply.transfers.iter().all(|row| !matches!(
+                &row.kind,
+                TransferKind::Window(id) if id.0 == "win-a"
+            )),
+            "append publishes no mover transfer: {:?}",
+            reply.transfers
+        );
+    }
+}
+
+#[test]
+fn primary_only_empty_static_follow_arrival_refuses_settlement_on_multi_native_order() {
+    let (mut engine, base, _) = empty_static_rig();
+    let send = empty_follow_send(&base);
+    let issued = accepted(&mut engine, &send);
+    let focus = issued
+        .focus_request
+        .clone()
+        .expect("follow publishes its focus request");
+
+    // Same scoped landing, but the secondary readback now carries
+    // two native rows: the fresh static proof fails, so the frozen
+    // view obligation must not settle the switch.
+    let mut arrived = report_at(&base, 3);
+    let landing_row = arrived
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    *landing_row = NativeObservation {
+        output: OutputId("out-b".to_owned()),
+        native_order: vec!["native-a".to_owned(), "native-other".to_owned()],
+        current_native: None,
+        occupancy: vec![
+            NativeOccupancy {
+                native: "native-a".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "native-other".to_owned(),
+                count: None,
+            },
+        ],
+        current_known: false,
+        detached_current: None,
+    };
+    report_follow_arrival(&mut arrived, &issued, 0, "native-a", &focus);
+    let settled = accepted(&mut engine, &arrived);
+    assert!(
+        !settled.switch_settled.iter().any(|event| {
+            event.operation_id == "op-2"
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "multi-row landing readback must not settle Complete/Proven: {:?}",
+        settled.switch_settled
+    );
+}
+
+fn refusal_kind(
+    dispositions: &[crate::world_report::BatchDisposition],
+    seq: u64,
+) -> Option<crate::world_report::CommandRejectKind> {
+    match dispositions
+        .iter()
+        .find(|entry| entry.seq == seq)
+        .map(|entry| &entry.disposition)
+    {
+        Some(crate::world_report::CommandDisposition::Refused(kind)) => Some(*kind),
+        _ => None,
+    }
+}
+
+/// The explicit-window follow send from the primary window `win-a`
+/// toward the empty secondary, at sequence 2.
+fn empty_follow_send(base: &WorldReportV4) -> WorldReportV4 {
+    command_report_at(
+        base,
+        2,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            direction: Direction::Right,
+            follow: true,
+        },
+    )
+}
+
+fn assert_follow_send_refused(engine: &mut WorldEngine, send: &WorldReportV4, why: &str) {
+    assert_follow_send_refused_with_kind(
+        engine,
+        send,
+        crate::world_report::CommandRejectKind::ViewOutputUnknown,
+        why,
+    );
+}
+
+fn assert_follow_send_refused_with_kind(
+    engine: &mut WorldEngine,
+    send: &WorldReportV4,
+    kind: crate::world_report::CommandRejectKind,
+    why: &str,
+) {
+    let (reply, dispositions) = accepted_with_settlements(engine, send);
+    assert_eq!(
+        refusal_kind(&dispositions, 2),
+        Some(kind),
+        "{why}: {dispositions:?}"
+    );
+    assert!(
+        reply.transfers.iter().all(|row| !matches!(
+            &row.kind,
+            TransferKind::Window(id) if id.0 == "win-a" || id.0 == "win-b"
+        )),
+        "{why} publishes no window transfer: {:?}",
+        reply.transfers
+    );
+}
+
+#[test]
+fn primary_only_empty_static_follow_refuses_without_native_row() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    // No fresh native readback for the secondary in this capture: the
+    // absent echo proves nothing (a stale adopted row is not evidence).
+    send.native.retain(|row| row.output.0 != "out-b");
+    assert_follow_send_refused(&mut engine, &send, "missing native row");
+}
+
+#[test]
+fn primary_only_empty_static_follow_refuses_on_incomplete_inventory() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    send.inventory_complete = false;
+    assert_follow_send_refused(&mut engine, &send, "incomplete inventory");
+}
+
+#[test]
+fn primary_only_empty_static_follow_refuses_on_incomplete_screen() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    let secondary_screen = send
+        .screens
+        .iter_mut()
+        .find(|screen| screen.output.0 == "out-b")
+        .expect("secondary screen");
+    secondary_screen.complete = false;
+    // Directional resolution refuses an incomplete target screen
+    // before the send guard runs.
+    assert_follow_send_refused_with_kind(
+        &mut engine,
+        &send,
+        crate::world_report::CommandRejectKind::SendTargetUnknown,
+        "incomplete secondary screen",
+    );
+}
+
+#[test]
+fn primary_only_empty_static_follow_refuses_on_ambiguous_primary() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    // No explicit designation across two live screens: no output owns
+    // selector authority, so the absent echo cannot prove shown.
+    send.primary_output = None;
+    assert_follow_send_refused(&mut engine, &send, "ambiguous primary");
+}
+
+#[test]
+fn primary_only_empty_static_follow_refuses_on_unsound_empty_shape() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    // A current naming a desktop outside the empty order contradicts
+    // the empty shape: the readback is not sound empty evidence.
+    let secondary_row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    secondary_row.current_native = Some("native-ghost".to_owned());
+    secondary_row.current_known = true;
+    assert_follow_send_refused(&mut engine, &send, "unsound empty shape");
+}
+
+#[test]
+fn primary_only_static_follow_refuses_known_non_desktop_current() {
+    for occupied in [false, true] {
+        for detached in [false, true] {
+            let (mut engine, base) = if occupied {
+                let mut engine = engine();
+                let base = base_report();
+                accepted(&mut engine, &base);
+                (engine, base)
+            } else {
+                let (engine, base, _) = empty_static_rig();
+                (engine, base)
+            };
+            let mut send = empty_follow_send(&base);
+            let row = send.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+            row.current_native = None;
+            row.current_known = true;
+            row.detached_current = detached.then(|| crate::world_report::DetachedRef {
+                output: row.output.clone(),
+                surface: crate::ids::DetachedSurfaceId::parse("surface-b").unwrap(),
+            });
+            assert_follow_send_refused(
+                &mut engine,
+                &send,
+                &format!("known non-desktop current: occupied={occupied}, detached={detached}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn primary_only_static_follow_refuses_occupancy_outside_empty_order() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    let row = send.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+    row.occupancy.push(NativeOccupancy {
+        native: "native-outside-order".to_owned(),
+        count: None,
+    });
+    let (outcome, dispositions) = engine.handle_report(&send, &[]);
+    assert!(
+        matches!(outcome, WorldOutcome::Rejected { message, .. } if message == "native-occupancy-incomplete")
+    );
+    assert!(dispositions.is_empty());
+}
+
+#[test]
+fn primary_only_static_follow_refuses_multi_native_order() {
+    let (mut engine, base, _) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    send.native[1] = native("out-b", &["native-first", "native-second"], "native-first");
+    send.native[1].current_known = false;
+    send.native[1].current_native = None;
+    assert_follow_send_refused(&mut engine, &send, "multi-native order");
+}
+
+#[test]
+fn primary_only_static_follow_refuses_same_report_binding() {
+    let (mut engine, base, target) = empty_static_rig();
+    let mut send = empty_follow_send(&base);
+    send.native[1] = native("out-b", &["native-new"], "native-new");
+    send.native[1].current_known = false;
+    send.native[1].current_native = None;
+    assert_follow_send_refused(&mut engine, &send, "same-report singleton binding");
+
+    // A refusal does not discard truthful topology adoption. The next
+    // fresh report can prove the same singleton against the retained bind.
+    let mut retry = command_report_at(
+        &send,
+        3,
+        WorldCommand::SendDirectional {
+            window: WindowSubject::Window(WindowId("win-a".to_owned())),
+            direction: Direction::Right,
+            follow: true,
+        },
+    );
+    retry.command_seq = Some(3);
+    let issued = accepted(&mut engine, &retry);
+    let transfer = window_transfer(&issued, "win-a");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, target);
+    assert!(!transfer.follow);
+}
+
+#[test]
+fn primary_only_static_follow_refuses_mismatched_bound_native_id() {
+    let mut engine = engine();
+    let base = base_report();
+    accepted(&mut engine, &base);
+    let mut send = empty_follow_send(&base);
+    let row = send.native.iter_mut().find(|row| row.output.0 == "out-b").unwrap();
+    row.current_known = false;
+    row.current_native = None;
+    row.native_order[0] = "native-other".to_owned();
+    row.occupancy[0].native = "native-other".to_owned();
+    assert_follow_send_refused(
+        &mut engine,
+        &send,
+        "bound singleton reports a different native id",
+    );
+}
+
+#[test]
+fn primary_only_static_follow_refuses_with_held_screen() {
+    use crate::world_report::{
+        AuthorityScope, HeldScreenRow, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
+    };
+
+    for (ordinal, name) in ["out-a", "out-b"].into_iter().enumerate() {
+        let (mut engine, base, target) = empty_static_rig();
+        let mut send = command_report_at(
+            &base,
+            2,
+            WorldCommand::Send {
+                window: WindowSubject::Window(WindowId("win-a".to_owned())),
+                target_output: OutputId("out-b".to_owned()),
+                target_workspace: WorkspaceId(target),
+                follow: true,
+            },
+        );
+        let output = OutputId(name.to_owned());
+        send.screens.retain(|row| row.output != output);
+        send.native.retain(|row| row.output != output);
+        send.action_outputs.retain(|row| *row != output);
+        send.held_screens.push(HeldScreenRow {
+            output: output.clone(),
+            ordinal,
+            diagnostic: RowDiagnostic {
+                scope: AuthorityScope::Output(output),
+                row: RowDiagnosticLane::Screen,
+                id: Some(name.to_owned()),
+                kind: RowDiagnosticKind::Unreadable,
+            },
+        });
+        let (reply, dispositions) = accepted_with_settlements(&mut engine, &send);
+        assert!(
+            refusal_kind(&dispositions, 2).is_some(),
+            "held {name}: {dispositions:?}"
+        );
+        assert!(
+            reply.transfers.iter().all(|row| !matches!(
+                &row.kind,
+                TransferKind::Window(window) if window.0 == "win-a"
+            )),
+            "held {name}: {:?}",
+            reply.transfers
+        );
+    }
+}
+
+#[test]
+fn primary_only_bound_static_follow_publishes_on_scoped_occupied_readback() {
+    let mut engine = engine();
+    let base = base_report();
+    let first = accepted(&mut engine, &base);
+    let b1 = workspace_bound(&first, "out-b", "native-b1");
+    // B's adopted row is bound to its singleton native desktop and
+    // the capture carries that matched scoped readback (singleton
+    // order with its occupancy row) but reports no current: no echo.
+    // The proved static topology counts as the host-reported view
+    // (D5.2(g)), so the follow publishes with wire `follow=false`.
+    let mut send = empty_follow_send(&base);
+    let secondary_row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    secondary_row.current_native = None;
+    secondary_row.current_known = false;
+    let issued = accepted(&mut engine, &send);
+    let transfer = window_transfer(&issued, "win-a");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert_eq!(transfer.target_workspace, b1);
+    assert!(
+        !transfer.follow,
+        "static secondary carries no native view authority"
+    );
+    assert!(
+        issued
+            .transfers
+            .iter()
+            .all(|row| row.kind != TransferKind::View),
+        "no native view flight for the static secondary: {:?}",
+        issued.transfers
+    );
+    let focus = issued
+        .focus_request
+        .clone()
+        .expect("follow publishes its focus request");
+    assert_eq!(focus.target.0, "win-a");
+
+    let mut arrived = report_at(&base, 3);
+    report_follow_arrival(&mut arrived, &issued, 0, "native-b1", &focus);
+    let settled = accepted(&mut engine, &arrived);
+    assert_eq!(
+        settled
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .map(|row| (row.output.0.as_str(), row.workspace.as_str())),
+        Some(("out-b", b1.as_str())),
+        "scoped landing homes the mover on the bound secondary row"
+    );
+    assert!(
+        settled.transfers.is_empty(),
+        "scoped landing settles the window transfer: {:?}",
+        settled.transfers
+    );
+    assert!(
+        settled.switch_settled.iter().any(|event| {
+            event.operation_id == "op-2"
+                && event.outcome == crate::world_report::SwitchOutcome::Complete
+                && event.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "scoped landing settles the follow Complete/Proven: {:?}",
+        settled.switch_settled
+    );
+}
+
+#[test]
+fn primary_only_bound_static_follow_refuses_on_conflicting_current() {
+    let mut engine = engine();
+    let base = base_report();
+    let _first = accepted(&mut engine, &base);
+    // The bound singleton readback names a current outside its sole
+    // native row: no echo proves the destination and the row proof
+    // itself conflicts, so the follow still refuses.
+    let mut send = empty_follow_send(&base);
+    let secondary_row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    secondary_row.current_native = Some("native-ghost".to_owned());
+    secondary_row.current_known = true;
+    assert_follow_send_refused(&mut engine, &send, "bound row, conflicting current");
+}
+
+#[test]
+fn primary_only_former_primary_follow_refuses_on_multi_row_ring() {
+    let mut engine = engine();
+    let base = base_report();
+    let first = accepted(&mut engine, &base);
+    let a2 = workspace_bound(&first, "out-a", "native-a2");
+
+    // A loses primary authority with a two-row ring and an unreadable
+    // current: which row the now-static output shows is ambiguous.
+    let mut send = command_report_at(
+        &base,
+        2,
+        WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(a2),
+            follow: true,
+        },
+    );
+    send.focused_global = "win-b".to_owned();
+    send.foreground_known = true;
+    send.primary_output = Some(OutputId("out-b".to_owned()));
+    let former_row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-a")
+        .expect("former primary native row");
+    former_row.current_native = None;
+    former_row.current_known = false;
+    assert_follow_send_refused(&mut engine, &send, "multi-row former primary");
+}
+
+#[test]
+fn primary_only_former_primary_follow_refuses_on_conflicting_echo() {
+    let mut engine = engine();
+    let base = base_report();
+    let first = accepted(&mut engine, &base);
+    let a2 = workspace_bound(&first, "out-a", "native-a2");
+
+    // A loses primary authority while its host current reads the
+    // sibling row: the physical surface conflicts with the
+    // destination, so the follow is not already-shown.
+    let mut send = command_report_at(
+        &base,
+        2,
+        WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(a2),
+            follow: true,
+        },
+    );
+    send.focused_global = "win-b".to_owned();
+    send.foreground_known = true;
+    send.primary_output = Some(OutputId("out-b".to_owned()));
+    let former_row = send
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-a")
+        .expect("former primary native row");
+    former_row.current_native = Some("native-a1".to_owned());
+    former_row.current_known = true;
+    assert_follow_send_refused(&mut engine, &send, "conflicting echo");
 }
 
 #[test]

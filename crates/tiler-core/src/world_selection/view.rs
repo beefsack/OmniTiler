@@ -1,4 +1,4 @@
-use crate::directional::OutputId;
+use crate::directional::{OutputId, WindowId};
 use crate::world_attempts::PropertyAttempt;
 use crate::world_report::{DetachedDestination, SwitchEvent, TransferKind, ViewRef};
 use crate::world_transaction::WorldTransaction;
@@ -206,6 +206,25 @@ impl WorldTransaction<'_> {
         if !exact_blocked && echo.as_deref() == Some(workspace) {
             return ViewTargetVerdict::Settled;
         }
+        // Static-follow obligations carry no echo/attempt lane (no
+        // native view write is authorized on a static output): settle
+        // only on the bound landed shape with the mover's own arrival
+        // this report. The empty unbound shape is a dispatch-time
+        // admission shape only; before arrival it is mere absence,
+        // and a destination bound before arrival proves nothing
+        // about the mover. Never a general relaxation.
+        if !exact_blocked
+            && target.static_follow
+            && self
+                .world
+                .settlement
+                .retained_selection
+                .get(output)
+                .and_then(|binding| binding.effect.as_ref())
+                .is_some_and(|effect| self.static_follow_landed(&effect.target, target))
+        {
+            return ViewTargetVerdict::Settled;
+        }
         let Some(evidence) = attempt else {
             return ViewTargetVerdict::Pending;
         };
@@ -263,6 +282,27 @@ impl WorldTransaction<'_> {
         } else {
             ViewTargetVerdict::Pending
         }
+    }
+
+    /// Require the mover's own fresh native home: an empty output or an
+    /// already-landed bystander cannot prove this transfer arrived. Leave
+    /// frame, visibility and focus proof to the selection terminal.
+    pub(super) fn static_follow_landed(
+        &self,
+        mover: &WindowId,
+        target: &SelectionViewTarget,
+    ) -> bool {
+        let staged = &self.world.staged;
+        let output = &target.home.output;
+        let workspace = target.home.workspace.0.as_str();
+        !staged.closes.contains(mover)
+            && !self.is_held_window(mover)
+            && staged.homing.get(mover) == Some(&target.home)
+            && staged.facts.get(mover).is_some_and(|fact| {
+                fact.output.as_ref() == Some(output)
+                    && self.effective_logical_receipt(fact).as_deref() == Some(workspace)
+            })
+            && self.static_follow_view_shown(output, workspace)
     }
 
     /// Same-reply physical adoption when a detached obligation terminates.

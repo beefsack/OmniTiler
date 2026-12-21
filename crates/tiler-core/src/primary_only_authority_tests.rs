@@ -7,15 +7,18 @@
 //! explicit static targets still refuse.
 
 use crate::connection::{HostCapabilities, NativeSelectorScope, RawSettingValue};
-use crate::directional::OutputId;
+use crate::directional::{Direction, OutputId, WindowId, WindowSubject};
+use crate::ids::NativeWorkspaceId;
 use crate::world_engine::{SelectionResolution, WorldEngine};
 use crate::world_report::{
-    AuthorityScope, BatchDisposition, CommandDisposition, CommandRejectKind, HeldScreenRow,
-    NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnostic, RowDiagnosticKind,
-    RowDiagnosticLane, WorldCommand, WorldReplyV4, WorldReportV4,
+    ArrivalBracket, ArrivalLocation, AuthorityScope, BatchDisposition, CommandDisposition,
+    CommandRejectKind, FocusChange, FocusChanges, FocusDisposition, FocusFeedback, FrameSetter,
+    HeldScreenRow, NativeObservation, NativeOccupancy, NativeWorkspaceFact, RowDiagnostic,
+    RowDiagnosticKind, RowDiagnosticLane, TransferKind, VisibilityReason, VisibilitySample,
+    WindowFact, WorkspaceRef, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::{
-    accepted, accepted_with_settlements, fact, report_full, screen,
+    accepted, accepted_with_settlements, fact, rect, report_full, screen,
 };
 
 fn primary_only_engine() -> WorldEngine {
@@ -1161,5 +1164,224 @@ fn primary_only_external_move_to_scoped_secondary_then_close_leaves_no_phantom()
             .map(|member| member.home.output.0.as_str()),
         Some("out-b"),
         "survivor is homed on the secondary, not a phantom primary home"
+    );
+}
+
+/// Boot rig with a sound-empty static secondary: primary `out-a`
+/// showing `native-a`, secondary `out-b` with the empty native shape
+/// (order [], current null/unknown), so the secondary adopts one
+/// unbound logical workspace. Returns the adopted workspace id.
+fn empty_static_follow_boot() -> (WorldEngine, WorldReportV4, String) {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-a",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            birth_clear: true,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            maximize: true,
+            fullscreen: true,
+            native_sticky: true,
+            native_dynamic_roster: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("per-output-local".to_owned()),
+        )],
+    )
+    .expect("primary-only dynamic generation");
+    let mut screen_a = screen("out-a", 0);
+    screen_a.full_rect = Some(rect(0, 0, 2048, 1152));
+    screen_a.work_area = Some(rect(0, 0, 2048, 1112));
+    let mut screen_b = screen("out-b", 2048);
+    screen_b.full_rect = Some(rect(2048, 72, 1920, 1080));
+    screen_b.work_area = Some(rect(2048, 72, 1920, 1040));
+    let mut win_a = fact("win-a", "out-a", 8);
+    win_a.native_workspace = NativeWorkspaceFact::Value("native-a".to_owned());
+    win_a.rect = Some(rect(8, 100, 800, 600));
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen_a, screen_b],
+        vec![win_a],
+        Vec::new(),
+        "win-a",
+        None,
+        None,
+    );
+    base.adapter_incarnation = "adapter-a".to_owned();
+    base.native = vec![
+        obs("out-a", &["native-a"], "native-a"),
+        NativeObservation {
+            output: OutputId("out-b".to_owned()),
+            native_order: Vec::new(),
+            current_native: None,
+            occupancy: Vec::new(),
+            current_known: false,
+            detached_current: None,
+        },
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    base.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    let first = accepted(&mut engine, &base);
+    let secondary = first
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b")
+        .expect("empty secondary adopts a logical workspace");
+    assert_eq!(
+        secondary.native_binding.as_deref(),
+        None,
+        "the adopted empty-secondary row is born unbound"
+    );
+    let secondary_ws = secondary.id.clone();
+    (engine, base, secondary_ws)
+}
+
+fn static_follow_complete_proven(reply: &WorldReplyV4, op: &str) -> bool {
+    reply.switch_settled.iter().any(|event| {
+        event.operation_id == op
+            && event.outcome == crate::world_report::SwitchOutcome::Complete
+            && event.focus == crate::world_report::SwitchFocus::Proven
+    })
+}
+
+/// Landed follow capture for the empty-secondary rig: the mover is
+/// reported on `out-b` under `native-a`, the secondary row is the
+/// singleton bound shape over that home, and the host reports the
+/// activation change with a correlated accepted focus bracket.
+fn static_follow_landed(
+    base: &WorldReportV4,
+    seq: u64,
+    issued: &WorldReplyV4,
+    primary: Option<String>,
+) -> WorldReportV4 {
+    let mut report = report_at(base, seq);
+    report.primary_output = primary.map(OutputId);
+    let landing_row = report
+        .native
+        .iter_mut()
+        .find(|row| row.output.0 == "out-b")
+        .expect("secondary native row");
+    *landing_row = NativeObservation {
+        output: OutputId("out-b".to_owned()),
+        native_order: vec!["native-a".to_owned()],
+        current_native: None,
+        occupancy: vec![NativeOccupancy {
+            native: "native-a".to_owned(),
+            count: None,
+        }],
+        current_known: false,
+        detached_current: None,
+    };
+    let mover: WindowFact = report.windows[0].clone();
+    let frozen_frame = issued
+        .windows
+        .iter()
+        .find(|row| row.lifetime == mover.window)
+        .and_then(|row| row.effective_frame)
+        .or(mover.rect)
+        .expect("published or observed frame");
+    report.windows[0].output = Some(OutputId("out-b".to_owned()));
+    report.windows[0].native_workspace = NativeWorkspaceFact::Value("native-a".to_owned());
+    report.windows[0].rect = Some(frozen_frame);
+    let focus = issued.focus_request.clone().expect("follow focus request");
+    let obs = report.observation_seq;
+    let sample = VisibilitySample {
+        obs,
+        lifetime_matched: Some(true),
+        visibility: report.windows[0].visibility,
+        minimized: Some(false),
+        host_hidden: Some(false),
+    };
+    report.focused_global.clear();
+    report.foreground_known = false;
+    report.focus_changes = Some(FocusChanges {
+        after: Some(issued.state_revision),
+        events: Some(vec![FocusChange::Foreground {
+            win: Some(mover.window.clone()),
+        }]),
+    });
+    report.focus_feedback.push(FocusFeedback {
+        id: focus.id.clone(),
+        target: mover.window.clone(),
+        revision: focus.issued_revision,
+        disposition: FocusDisposition::Called {
+            setter: FrameSetter::Accepted,
+            reason: VisibilityReason::Empty,
+        },
+        pre: None,
+        post: Some(mover.window.clone()),
+        foreground_proven: true,
+        arrival: vec![ArrivalBracket {
+            window: mover.window.clone(),
+            obs,
+            before: sample,
+            location: ArrivalLocation::Native {
+                home: Some(WorkspaceRef::Native {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: NativeWorkspaceId::parse("native-a").expect("native workspace id"),
+                }),
+            },
+            frame: Some(frozen_frame),
+            after: sample,
+        }],
+        attempt_ms: 7,
+    });
+    report
+}
+
+#[test]
+fn primary_only_static_follow_empty_prearrival_latch_cannot_complete_on_primary_loss() {
+    let (mut engine, base, _secondary_ws) = empty_static_follow_boot();
+    let mut send = report_at(&base, 2);
+    send.command_seq = Some(2);
+    send.command = Some(WorldCommand::SendDirectional {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+        direction: Direction::Right,
+        follow: true,
+    });
+    let issued = accepted(&mut engine, &send);
+    let transfer = issued
+        .transfers
+        .iter()
+        .find(|row| matches!(&row.kind, TransferKind::Window(id) if id.0 == "win-a"))
+        .expect("follow window transfer");
+    assert_eq!(transfer.target_output.0, "out-b");
+
+    // Pre-arrival report: the mover is still on the primary and the
+    // secondary still reads the empty unbound shape. The empty shape
+    // alone must not latch the static view verdict settled.
+    let pre_arrival = report_at(&base, 3);
+    let reply = accepted(&mut engine, &pre_arrival);
+    assert!(
+        !static_follow_complete_proven(&reply, "op-2"),
+        "pre-arrival report settles nothing: {:?}",
+        reply.switch_settled
+    );
+
+    // Landed report under a lost primary designation: bound singleton
+    // shape and a real mover arrival with foreground proof, but no
+    // explicit valid primary, so the fresh static proof fails closed
+    // and the switch must hold instead of completing on a verdict
+    // latched from the earlier empty pre-arrival report.
+    let landed_unproven = static_follow_landed(&base, 4, &issued, None);
+    let reply = accepted(&mut engine, &landed_unproven);
+    assert!(
+        !static_follow_complete_proven(&reply, "op-2"),
+        "primary-loss landing must not complete on a pre-arrival latch: {:?}",
+        reply.switch_settled
+    );
+
+    // Restoring the designation re-proves the bound landed shape in a
+    // fresh report: the held binding now completes.
+    let landed_proven = static_follow_landed(&base, 5, &issued, Some("out-a".to_owned()));
+    let reply = accepted(&mut engine, &landed_proven);
+    assert!(
+        static_follow_complete_proven(&reply, "op-2"),
+        "restored-primary landing completes: {:?}",
+        reply.switch_settled
     );
 }

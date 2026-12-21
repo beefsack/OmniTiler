@@ -5,6 +5,7 @@ use crate::directional::OutputId;
 use crate::world_attempts::{AttemptDisposition, PropertyAttempt};
 use crate::world_engine::RetainedTransfer;
 use crate::world_report::{FocusRequestCause, TransferKind, ViewRef};
+use crate::world_selection::RetainedSelection;
 
 impl WorldTransaction<'_> {
     /// Frozen grant-time physical preimage for one selection view obligation.
@@ -507,6 +508,26 @@ impl WorldTransaction<'_> {
             self.adopt_observed_logical_view(output, target_workspace);
             return;
         }
+        // A stamped static-follow destination with fresh static proof
+        // is equally proven shown: its binding and focus stay valid
+        // exactly like the fresh-echo case above. Unstamped targets
+        // (role edges onto an output that was mutable at freeze) and
+        // any fresh-proof failure retire as before.
+        let static_proven = self
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| {
+                binding.parent_op == parent
+                    && binding.view_targets.get(output).is_some_and(|target| {
+                        target.static_follow && target.home.workspace.0 == target_workspace
+                    })
+            })
+            && self.static_follow_view_shown(output, target_workspace);
+        if static_proven {
+            return;
+        }
         let host = echo.or_else(|| self.last_view_logical(output));
         if let Some(host) = host.as_deref() {
             self.adopt_observed_logical_view(output, host);
@@ -597,6 +618,13 @@ impl WorldTransaction<'_> {
                 let echo = self.native_echo_for(output);
                 if echo.as_deref() == Some(target.home.workspace.0.as_str()) {
                     // Fresh exact proof: this binding's focus remains valid.
+                    continue;
+                }
+                if target.static_follow
+                    && self.static_follow_view_shown(output, &target.home.workspace.0)
+                {
+                    // Fresh static proof for a stamped follow: equally
+                    // exact, for this binding only.
                     continue;
                 }
                 stale.push((
@@ -1143,15 +1171,47 @@ impl WorldTransaction<'_> {
                 });
             (focus_matches, warp_matches)
         };
+        let matches_refused_follow = |binding: &RetainedSelection| {
+            binding.parent_op == parent_op
+                && binding.effect.as_ref().is_none_or(|effect| {
+                    command_seq.is_none_or(|seq| effect.command_seq == Some(seq))
+                })
+        };
+        // Idle adoption withheld this exact departing echo while the
+        // follow still owned the logical view. A proved member refusal
+        // releases it now, without overwriting a different or newer view.
+        if let Some((output, logical)) = self
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .filter(|binding| matches_refused_follow(binding))
+            .flat_map(|binding| &binding.view_targets)
+            .find_map(|(output, target)| {
+                let departing = target.follow_departing_view.as_ref()?;
+                if self.world.workspace.views.get(&output.0) != Some(&target.home.workspace.0)
+                    || self.physical_current_ref(output).as_ref() != Some(departing)
+                {
+                    return None;
+                }
+                let logical = match departing {
+                    ViewRef::Native { workspace, .. } => {
+                        self.native_logical(output, workspace.as_str())
+                    }
+                    ViewRef::Detached(surface) => self.unique_detached_member_home(surface),
+                }?;
+                self.known_workspace(output, &logical)
+                    .then(|| (output.clone(), logical))
+            })
+        {
+            self.record_proved_observed_view_and_reconcile_logical(&output, &logical);
+        }
         let mut revs: BTreeSet<u64> = BTreeSet::new();
         self.world
             .settlement
             .retained_selection
             .retain(|_, binding| {
-                let matched = binding.parent_op == parent_op
-                    && binding.effect.as_ref().is_none_or(|effect| {
-                        command_seq.is_none_or(|seq| effect.command_seq == Some(seq))
-                    });
+                let matched = matches_refused_follow(binding);
                 if matched {
                     revs.insert(binding.rev);
                 }

@@ -158,6 +158,14 @@ pub(crate) struct SelectionViewTarget {
     /// Grant-time typed physical preimage, carried from the pending plan.
     pub preimage: Option<ViewRef>,
     pub verdict: ViewTargetVerdict,
+    /// Stamped at freeze only for an already-shown static follow
+    /// destination (follow mover onto a primary-only static output):
+    /// no native view flight exists for it, so its verdict may settle
+    /// on the fresh static proof instead of an echo/attempt. Ordinary
+    /// and mutable-output obligations never carry this stamp.
+    pub static_follow: bool,
+    /// The physical view a mutable-output follow is waiting to replace.
+    pub follow_departing_view: Option<ViewRef>,
 }
 
 impl SelectionViewTarget {
@@ -180,6 +188,8 @@ impl SelectionViewTarget {
             detached_destination,
             preimage,
             verdict: ViewTargetVerdict::Pending,
+            static_follow: false,
+            follow_departing_view: None,
         }
     }
 

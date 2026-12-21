@@ -363,8 +363,24 @@ impl WorldTransaction<'_> {
                         .find(|home| home.output == *output)
                         .cloned()
                     {
-                        view_targets
-                            .insert(output.clone(), SelectionViewTarget::pending(home, None));
+                        let mut target = SelectionViewTarget::pending(home, None);
+                        // A follow onto a static output was already
+                        // proven shown at execution (no native view
+                        // flight is authorized for it), so stamp its
+                        // destination obligation for the fresh static
+                        // verdict. The row itself stays frozen and
+                        // published exactly as before.
+                        if pending.follow_mover {
+                            if self.primary_only_static_output(&output.0) {
+                                target.static_follow = *output == pending.focus_home.output;
+                            } else if pending.departing.iter().any(|home| &home.output == output)
+                                && self.connection.workspace_mode_setting()
+                                    != crate::workspace_scope::WorkspaceMode::Shared
+                            {
+                                target.follow_departing_view = self.physical_current_ref(output);
+                            }
+                        }
+                        view_targets.insert(output.clone(), target);
                     }
                 }
             }

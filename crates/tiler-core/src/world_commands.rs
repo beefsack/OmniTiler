@@ -764,6 +764,28 @@ impl WorldTransaction<'_> {
                 index,
                 follow,
             } => {
+                // D5.2(e) clarification (User 2026-12-21): for 0.1, only
+                // implicit CurrentFocus/HomeThenAction numbered follow sends
+                // (1..=9) from a proved static secondary to an existing
+                // primary target use the cross-output path here.
+                if from_current_focus
+                    && *follow
+                    && matches!(source, SendSource::HomeThenAction)
+                    && let Some(frozen) = frozen_send_source.as_ref()
+                    && let Some((primary, target)) =
+                        self.implicit_primary_numbered_follow_target(window, frozen, *index, by_id)
+                {
+                    return self.start_output_send(
+                        issue,
+                        command_seq,
+                        window,
+                        &primary,
+                        &target,
+                        *follow,
+                        by_id,
+                        held_scopes,
+                    );
+                }
                 let output = match source {
                     SendSource::Explicit(output) => output.clone(),
                     SendSource::HomeThenAction => {

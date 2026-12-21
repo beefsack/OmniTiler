@@ -3,6 +3,8 @@
 // prefix; hot-path detail rides log.debug behind the gate. The marker
 // is the exporter's filter token, so every line carries it verbatim.
 
+import type { WorldInlineResult } from "../../ts/world-client/src/index";
+
 export interface OmnitilerLogger {
     info(message: string): void;
     warn(message: string): void;
@@ -70,6 +72,30 @@ export function createOmnitilerLogger(options: OmnitilerLoggerOptions): Omnitile
             }
         },
     };
+}
+
+export function logInlineCommandFailures(
+    log: OmnitilerLogger,
+    debug: boolean,
+    total: number,
+    results: readonly WorldInlineResult[] | undefined,
+): void {
+    if (results === undefined) {
+        return;
+    }
+    let failed = 0;
+    for (let index = 0; index < results.length; index += 1) {
+        const result = results[index];
+        if (result?.outcome === "failed") {
+            failed += 1;
+            if (debug) {
+                log.debug(`event=inline-command-failed index=${index} kind=${result.kind}`);
+            }
+        }
+    }
+    if (failed > 0) {
+        log.warn(`event=inline-commands-failed count=${failed} total=${total}`);
+    }
 }
 
 // No-op sink for teardown paths that must never throw.

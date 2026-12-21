@@ -579,6 +579,128 @@ impl WorldTransaction<'_> {
         )
     }
 
+    /// Whether this capture explicitly designates a valid, non-held
+    /// primary other than `output`: designated in the staged
+    /// observation, present as a valid staged screen, and not held.
+    /// An ambiguous designation (missing, unknown, or held across
+    /// live screens) fails closed.
+    fn explicit_valid_primary(&self, output: &OutputId) -> bool {
+        let staged = &self.world.staged;
+        let Some(primary) = staged.observation.primary_output.as_ref() else {
+            return false;
+        };
+        *primary != *output
+            && staged
+                .screens
+                .iter()
+                .any(|screen| screen.output == *primary)
+            && !staged
+                .held_screens
+                .iter()
+                .any(|held| held.output == *primary)
+    }
+
+    /// Exact primary-ring target for the one approved implicit numbered
+    /// follow redirect (D5.2(d)/(e)): the mover is staged on a proved
+    /// static secondary (fresh singleton/empty readback with a
+    /// designated valid primary elsewhere), the frozen implicit source
+    /// still names that staged home, and `index` (1..=9) resolves on the
+    /// primary's existing ring. Any missing proof returns `None`, so the
+    /// caller keeps the ordinary same-output lane, which refuses on the
+    /// singleton secondary ring.
+    pub(crate) fn implicit_primary_numbered_follow_target(
+        &self,
+        window: &WindowId,
+        frozen_source: &OutputId,
+        index: u8,
+        by_id: &BTreeMap<&WindowId, &EngineWindow>,
+    ) -> Option<(OutputId, String)> {
+        if !(1..=9).contains(&index) {
+            return None;
+        }
+        let source_row = by_id.get(window)?;
+        if source_row.output != *frozen_source
+            || !self.static_follow_view_shown(&source_row.output, &source_row.workspace.0)
+        {
+            return None;
+        }
+        let primary = self.world.staged.observation.primary_output.as_ref()?;
+        if self.primary_only_static_output(&primary.0) {
+            return None;
+        }
+        let ring = self.send_ring(
+            &crate::world_engine::RawRouting::from_staged(&self.world.staged),
+            primary,
+        );
+        let target = resolve_numbered(&ring, index)?;
+        if !self
+            .world
+            .workspace
+            .mapping
+            .get(&primary.0)
+            .is_some_and(|rows| rows.contains(&target))
+        {
+            return None;
+        }
+        Some((primary.clone(), target))
+    }
+
+    /// An explicitly proved static secondary always shows its sole retained
+    /// workspace. Prove that identity from a fresh empty-unbound or
+    /// singleton-bound native readback, not by inventing a current native
+    /// workspace. A role change or conflicting evidence invalidates the
+    /// proof; membership, visibility and focus retain their own gates.
+    pub(crate) fn static_follow_view_shown(&self, output: &OutputId, workspace: &str) -> bool {
+        let staged = &self.world.staged;
+        let workspace_model = &self.world.workspace;
+        if self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
+            || !self.connection.primary_only_native_selector()
+            || !self.explicit_valid_primary(output)
+            || !self.native_list_complete(&output.0)
+            || staged.held_screens.iter().any(|held| &held.output == output)
+            || workspace_model.views.get(&output.0).map(String::as_str) != Some(workspace)
+            || staged
+                .echoes
+                .get(&output.0)
+                .is_some_and(|echo| echo != workspace)
+            || !workspace_model
+                .mapping
+                .get(&output.0)
+                .is_some_and(|ring| matches!(ring.as_slice(), [only] if only == workspace))
+        {
+            return false;
+        }
+        let mut rows = staged
+            .observation
+            .native
+            .iter()
+            .filter(|row| row.output == *output);
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return false;
+        };
+        // A positively read non-desktop surface isn't an unreported view.
+        if row.detached_current.is_some() || row.current_known != row.current_native.is_some() {
+            return false;
+        }
+        let binding = self
+            .world
+            .settlement
+            .native_map
+            .iter()
+            .find_map(|((out, native), logical)| {
+                (out == &output.0 && logical == workspace).then_some(native)
+            });
+        match row.native_order.as_slice() {
+            [] => row.current_native.is_none() && row.occupancy.is_empty() && binding.is_none(),
+            [native] => {
+                binding == Some(native)
+                    && row.current_native.as_ref().is_none_or(|current| current == native)
+                    && row.occupancy.iter().all(|occupancy| &occupancy.native == native)
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_send_impl(
         &mut self,
@@ -595,11 +717,25 @@ impl WorldTransaction<'_> {
             // Follow may keep its normal focus path only when showing the
             // destination would be redundant. A former primary can still
             // have several rows, or a retained view newer than its echo.
+            // A matching echo proves the destination is shown; a
+            // conflicting echo refuses outright. At dispatch a missing
+            // echo substitutes only on the proved static-secondary shape
+            // (D5.2(g)): the exact empty-unbound row, or the exact bound
+            // singleton readback naming no conflicting current.
             let retained_view = self.world.workspace.views.get(&target_output.0);
             let native_view = self.world.staged.echoes.get(&target_output.0);
-            if retained_view.map(String::as_str) != Some(target_workspace)
-                || native_view.map(String::as_str) != Some(target_workspace)
-            {
+            let shown = retained_view.map(String::as_str) == Some(target_workspace)
+                && match native_view.map(String::as_str) {
+                    Some(echo) => echo == target_workspace,
+                    None => {
+                        // Adoption may bind the arriving mover, but cannot
+                        // turn a new pair into pre-existing dispatch evidence.
+                        !self.scratch.static_bindings_changed.contains(target_output)
+                            && self.static_follow_view_shown(target_output, target_workspace)
+                    }
+                };
+
+            if !shown {
                 return Err((KIND_VIEW_OUTPUT, MSG_VIEW_OUTPUT));
             }
         }

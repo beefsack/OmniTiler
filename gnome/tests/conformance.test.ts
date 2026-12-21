@@ -17,6 +17,7 @@ import {
     buildWorldReportV4InnerJson,
     cmdSendDirectional,
     cmdToggleMaximize,
+    compareU64,
     isOpaqueId,
     type ApplicationIdentity,
     type HostCapabilities,
@@ -481,6 +482,60 @@ function ambiguousStickyReportInput(): WorldReportV4Input {
     };
 }
 
+// Empty-secondary producer shape: no native desktops, no current,
+// no occupancy on the secondary output. The broker adopts one
+// logical workspace for it, born unbound.
+const EMPTY_SECONDARY_NATIVE: WorldReportV4Input["native"][number] = {
+    out: "out-b",
+    order: [],
+    current: "",
+    occupancy: [],
+};
+const SECONDARY_FULL = { x: 2048, y: 72, w: 1920, h: 1080 };
+
+// Two-output report with win-a homed and focused on the primary;
+// the secondary native row is caller-shaped (empty at adoption,
+// the landed primary proxy after a send). Arrival overrides ride
+// the same shape so queued and inline sends share one fixture.
+function twoOutputReport(
+    secondaryNative: WorldReportV4Input["native"][number],
+    extra: Partial<Pick<WorldReportV4Input, "windows" | "memberAttempts" | "focusFeedbacks" | "focusedGlobal" | "foregroundKnown" | "focusChanges">> = {},
+): WorldReportV4Input {
+    const base = reportInput();
+    const winA = base.windows[0] as WorldReportV4Input["windows"][number];
+    return {
+        ...base,
+        screens: [
+            ...base.screens.map((screen) => ({
+                ...screen,
+                full: { x: 0, y: 0, w: 2048, h: 1152 },
+                work: { x: 0, y: 0, w: 2048, h: 1112 },
+                scale: 1.25,
+            })),
+            {
+                out: "out-b",
+                full: SECONDARY_FULL,
+                work: { ...SECONDARY_FULL, h: 1040 },
+                complete: true,
+                scale: 1,
+                manufacturer: null,
+                model: null,
+                serial: null,
+                connector: null,
+            },
+        ],
+        windows: extra.windows ?? [winA],
+        native: [base.native[0] as WorldReportV4Input["native"][number], secondaryNative],
+        primary: "out-a",
+        actionOutputs: ["out-a", "out-b"],
+        memberAttempts: extra.memberAttempts ?? base.memberAttempts,
+        ...(extra.focusFeedbacks !== undefined ? { focusFeedbacks: extra.focusFeedbacks } : {}),
+        ...(extra.focusedGlobal !== undefined ? { focusedGlobal: extra.focusedGlobal } : {}),
+        ...(extra.foregroundKnown !== undefined ? { foregroundKnown: extra.foregroundKnown } : {}),
+        ...(extra.focusChanges !== undefined ? { focusChanges: extra.focusChanges } : {}),
+    };
+}
+
 describe("gnome v4 conformance (broker_world_eval)", () => {
     it("pins the ProcessId declaration fence locally without sending", () => {
         assert.equal(checkGnomeProcessIdDeclarations(IDENTITY, capabilities()), true);
@@ -783,35 +838,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             // Two outputs, one window homed on the primary. The
             // secondary projects the empty producer shape (order []
             // / current ""): no window is homed there yet.
-            type ReportOverrides = Pick<WorldReportV4Input, "windows" | "memberAttempts">;
-            const twoOutput = (secondaryNative: WorldReportV4Input["native"][number], extra: Partial<ReportOverrides> = {}): WorldReportV4Input => {
-                const base = reportInput();
-                const winA = base.windows[0] as WorldReportV4Input["windows"][number];
-                return {
-                    ...base,
-                    screens: [
-                        ...base.screens,
-                        {
-                            out: "out-b",
-                            full: { x: 1920, y: 0, w: 1920, h: 1080 },
-                            work: { x: 1920, y: 0, w: 1920, h: 1040 },
-                            complete: true,
-                            scale: 1,
-                            manufacturer: null,
-                            model: null,
-                            serial: null,
-                            connector: null,
-                        },
-                    ],
-                    windows: extra.windows ?? [winA],
-                    native: [base.native[0] as WorldReportV4Input["native"][number], secondaryNative],
-                    primary: "out-a",
-                    actionOutputs: ["out-a", "out-b"],
-                    memberAttempts: extra.memberAttempts ?? base.memberAttempts,
-                };
-            };
-            const emptySecondary: WorldReportV4Input["native"][number] = { out: "out-b", order: [], current: "", occupancy: [] };
-            const emptyReport = twoOutput(emptySecondary);
+            const emptyReport = twoOutputReport(EMPTY_SECONDARY_NATIVE);
             const withoutFocus = buildWorldReportV4InnerJson({
                 ...emptyReport,
                 focusedGlobal: "",
@@ -877,11 +904,17 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             // it on the secondary under that proxy native id and
             // carries the accepted member attempt. The flight must
             // settle: no further transfer for the window.
-            const landed = twoOutput(
-                { out: "out-b", order: ["native-a"], current: "native-a", occupancy: [{ native: "native-a", count: 1 }] },
+            const landed = twoOutputReport(
+                { out: "out-b", order: ["native-a"], current: "", occupancy: [{ native: "native-a", count: null }] },
                 {
                     windows: [
-                        { ...winA, out: "out-b", rectV4: { ...winA.rectV4, x: 1920 }, nativeWsV4: "native-a", onAllDesktops: null },
+                        {
+                            ...winA,
+                            out: "out-b",
+                            rectV4: { ...winA.rectV4, x: SECONDARY_FULL.x, y: SECONDARY_FULL.y },
+                            nativeWsV4: "native-a",
+                            onAllDesktops: null,
+                        },
                     ],
                     memberAttempts: [{
                         op: transfer.op,
@@ -912,6 +945,269 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             assert.equal(settled?.ws, secondaryWs);
             const boundRow = cap3.value.reply.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
             assert.equal(boundRow?.bind, "native-a", "landing binds the formerly empty secondary to the observed proxy");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("sends the current focus right with follow into an empty secondary (inline)", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only", nativeDynamicRoster: true }));
+            const hs = await client.handshake();
+            assert.equal(hs.status, "ok", JSON.stringify(hs));
+            const st = await client.settings([["mode", "per-output-local"], ["focusFollowsCursor", false]]);
+            assert.equal(st.status, "ok", JSON.stringify(st));
+
+            // Exact empty-secondary topology: win-a focused on the
+            // primary, secondary projecting order [] / current "".
+            // Adoption leaves one unbound logical row as the
+            // secondary monitor's retained view: monitor-only
+            // authority, no native binding and no echo.
+            const emptyReport = twoOutputReport(EMPTY_SECONDARY_NATIVE);
+            const baselineInner = buildWorldReportV4InnerJson(emptyReport);
+            assert.ok(baselineInner !== null);
+            const cap1 = await client.capture(baselineInner);
+            assert.equal(cap1.status, "ok", JSON.stringify(cap1));
+            if (cap1.status !== "ok") {
+                return;
+            }
+            const secondaryRow = cap1.value.reply.workspaces.find((w) => w.out === "out-b");
+            assert.ok(secondaryRow !== undefined, "empty secondary adopts a logical workspace");
+            assert.equal(secondaryRow.bind, "", "the adopted row is born unbound");
+            const secondaryWs = secondaryRow.id;
+            assert.equal(
+                cap1.value.reply.outputs.find((o) => o.out === "out-b")?.view,
+                secondaryWs,
+                "the adopted row is the secondary monitor's retained view",
+            );
+
+            // The production keybinding shape (gnome shortcuts
+            // sendDirectionalCommand): the shared builder over the
+            // current-focus placeholder, converted to the
+            // execution-time currentFocus subject and ridden inline
+            // on the focused report, exactly as the capture loop
+            // batches queued shortcut commands.
+            const built = cmdSendDirectional("currentFocus", "right", true);
+            assert.ok(built !== null);
+            const command: WorldCommand = { ...(built as object), win: { currentFocus: true } } as WorldCommand;
+            const dispatchInner = buildWorldReportV4InnerJson(emptyReport);
+            assert.ok(dispatchInner !== null);
+            const cap2 = await client.capture(dispatchInner, { inlineCommands: [command] });
+            assert.equal(cap2.status, "ok", JSON.stringify(cap2));
+            if (cap2.status !== "ok") {
+                return;
+            }
+            const dispatch = cap2.value.reply;
+            assert.equal(dispatch.inlineResults?.length, 1);
+            assert.equal(
+                dispatch.inlineResults?.[0]?.outcome,
+                "ready",
+                `inline follow send must not refuse: ${JSON.stringify(dispatch.inlineResults)}`,
+            );
+            const transfer = dispatch.transfers.find((t) => t.kind === "window" && t.win === "win-a");
+            assert.ok(transfer !== undefined, "inline follow send publishes a transfer to the empty secondary");
+            assert.equal(transfer.out, "out-b");
+            assert.equal(transfer.ws, secondaryWs);
+            assert.equal(transfer.held, false, "the transfer dispatches live");
+            assert.equal(transfer.follow, false, "monitor-only authority: no native view authority rides the wire transfer");
+            assert.equal(dispatch.transfers.some((t) => t.kind === "view"), false, "no native view write for the static secondary");
+            const dispatchedRow = dispatch.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
+            assert.equal(dispatchedRow?.bind, "", "the secondary still binds empty at dispatch");
+            assert.equal(
+                dispatch.outputs.find((o) => o.out === "out-b")?.view,
+                secondaryWs,
+                "the retained monitor view still names the adopted row at dispatch",
+            );
+
+            // Logical follow survives the stripped wire follow: the
+            // focus request targets the mover at its destination
+            // home with the transfer op frozen in afterShown.
+            const focus = dispatch.focusRequest;
+            assert.ok(focus !== null, "logical follow keeps its focus request");
+            assert.equal(focus.target, "win-a");
+            assert.equal(focus.cause, "explicit-command");
+            assert.equal(focus.out, "out-b");
+            assert.equal(focus.ws, secondaryWs);
+            const afterShown = focus.afterShown;
+            assert.ok(afterShown !== null, `follow focus freezes afterShown dependencies: ${JSON.stringify(focus)}`);
+            assert.equal(afterShown.op, transfer.op);
+            const member = afterShown.members.find((m) => m.win === "win-a");
+            assert.ok(
+                member !== undefined && member.out === "out-b" && member.ws === secondaryWs,
+                `afterShown member homes at the destination: ${JSON.stringify(afterShown)}`,
+            );
+            assert.ok(
+                afterShown.views.some((s) => s.out === "out-b" && s.ws === secondaryWs),
+                `destination view dependency is the retained monitor view: ${JSON.stringify(afterShown)}`,
+            );
+            assert.ok(
+                afterShown.selected.some((s) => s.out === "out-b" && s.ws === secondaryWs),
+                `destination stays selected on the static secondary: ${JSON.stringify(afterShown)}`,
+            );
+            assert.equal(
+                afterShown.departing.some((s) => s.out === "out-b" && s.ws === secondaryWs),
+                false,
+                "unchanged static destination is not departing",
+            );
+
+            // Scoped native landing, with no focus receipt yet: the
+            // mover is reported on the secondary under the
+            // primary's current native workspace (the only native
+            // surface a window on the empty secondary can carry),
+            // carrying the accepted member attempt. The secondary
+            // native row is the singleton target order over that
+            // home with current unknown ("") and occupancy null
+            // (observe.ts static secondary projection). The mover
+            // was the focused window and stays reported focused;
+            // no focus feedback or focus change rides this report,
+            // so its request is not yet spent.
+            const winA = emptyReport.windows[0];
+            assert.ok(winA !== undefined);
+            const landedFrame: [number, number, number, number] =
+                member.frame ?? [SECONDARY_FULL.x, SECONDARY_FULL.y, winA.rectV4.w, winA.rectV4.h];
+            const landedWindow = {
+                ...winA,
+                out: "out-b",
+                rectV4: { x: landedFrame[0], y: landedFrame[1], w: landedFrame[2], h: landedFrame[3] },
+                nativeWsV4: "native-a",
+                onAllDesktops: null,
+            };
+            const landedNative: WorldReportV4Input["native"][number] =
+                { out: "out-b", order: ["native-a"], current: "", occupancy: [{ native: "native-a", count: null }] };
+            const landed = twoOutputReport(landedNative, {
+                windows: [landedWindow],
+                memberAttempts: [{
+                    op: transfer.op,
+                    win: "win-a",
+                    out: "out-b",
+                    ws: secondaryWs,
+                    disposition: { kind: "called", setter: "accepted" },
+                    pre: { kind: "native", out: "out-a", ws: "native-a" },
+                    post: { kind: "native", out: "out-b", ws: "native-a" },
+                    attemptMs: "1",
+                }],
+            });
+            const landedInner = buildWorldReportV4InnerJson(landed);
+            assert.ok(landedInner !== null);
+            const cap3 = await client.capture(landedInner);
+            assert.equal(cap3.status, "ok", JSON.stringify(cap3));
+            if (cap3.status !== "ok") {
+                return;
+            }
+            const landedReply = cap3.value.reply;
+            assert.equal(
+                landedReply.transfers.some((t) => t.kind === "window" && t.win === "win-a"),
+                false,
+                `landing retires the transfer with no re-dispatch: ${JSON.stringify(landedReply.transfers)}`,
+            );
+            assert.equal(
+                landedReply.transfers.some((t) => t.kind === "view"),
+                false,
+                "landing publishes no native view transfer for the static secondary",
+            );
+            const landedRow = landedReply.windows.find((w) => w.win === "win-a");
+            assert.equal(landedRow?.out, "out-b");
+            assert.equal(landedRow?.ws, secondaryWs);
+            const boundRow = landedReply.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
+            assert.ok(boundRow !== undefined, "landing keeps the adopted secondary row");
+            assert.equal(boundRow.bind, "native-a", "singleton landing binds the formerly empty secondary to the observed proxy");
+            assert.equal(
+                landedReply.outputs.find((o) => o.out === "out-b")?.view,
+                secondaryWs,
+                "the retained monitor view still names the adopted row at landing",
+            );
+            // No focus receipt has ridden yet, so the logical follow
+            // request is still retained awaiting its spend: same id,
+            // target, destination and afterShown op, and no terminal
+            // switch row for the transfer op.
+            const retainedFocus = landedReply.focusRequest;
+            assert.ok(retainedFocus !== null, "landing alone leaves the follow focus request awaiting");
+            assert.equal(retainedFocus.id, focus.id);
+            assert.equal(retainedFocus.target, "win-a");
+            assert.equal(retainedFocus.rev, focus.rev);
+            assert.equal(retainedFocus.out, "out-b");
+            assert.equal(retainedFocus.ws, secondaryWs);
+            assert.equal(retainedFocus.afterShown?.op, transfer.op);
+            assert.equal(
+                landedReply.switchSettled.find((row) => row.op === transfer.op),
+                undefined,
+                `landing mints no terminal switch row while focus awaits: ${JSON.stringify(landedReply.switchSettled)}`,
+            );
+
+            // Next report: the genuine matching bracket. Its
+            // watermark is the landed publication's obs (the reply
+            // the host judged homing on, mirroring the production
+            // spend), its home/frame come from that publication,
+            // and it rides with the correlated focus feedback for
+            // the retained request.
+            const bracketObs = landedReply.obs;
+            assert.ok(
+                compareU64(bracketObs, afterShown.obs) > 0,
+                `bracket watermark ${bracketObs} postdates issuing ${afterShown.obs}`,
+            );
+            const sample = {
+                obs: bracketObs,
+                lifetimeMatched: true,
+                visible: true,
+                suppressionOwned: false,
+                minimized: false,
+                hostHidden: false,
+            };
+            const bracketFrame: [number, number, number, number] =
+                landedRow?.frame ?? member.frame ?? landedFrame;
+            const arrived = twoOutputReport(landedNative, {
+                windows: [landedWindow],
+                focusedGlobal: "",
+                foregroundKnown: false,
+                focusChanges: { after: landedReply.rev, events: [{ kind: "foreground", win: "win-a" }] },
+                focusFeedbacks: [{
+                    id: focus.id,
+                    target: "win-a",
+                    rev: focus.rev,
+                    disposition: { kind: "called", setter: "accepted" },
+                    reason: "",
+                    pre: null,
+                    post: "win-a",
+                    foregroundProven: true,
+                    arrival: [{
+                        win: "win-a",
+                        obs: bracketObs,
+                        before: sample,
+                        home: { out: "out-b", ws: boundRow.bind },
+                        frame: bracketFrame,
+                        after: sample,
+                    }],
+                    attemptMs: "7",
+                }],
+            });
+            const arrivedInner = buildWorldReportV4InnerJson(arrived);
+            assert.ok(arrivedInner !== null);
+            const cap4 = await client.capture(arrivedInner);
+            assert.equal(cap4.status, "ok", JSON.stringify(cap4));
+            if (cap4.status !== "ok") {
+                return;
+            }
+            const settledReply = cap4.value.reply;
+            assert.equal(
+                settledReply.transfers.some((t) => t.kind === "window" && t.win === "win-a"),
+                false,
+                `follow arrival settles with no re-dispatched transfer: ${JSON.stringify(settledReply.transfers)}`,
+            );
+            assert.equal(settledReply.transfers.some((t) => t.kind === "view"), false, "no native view write for the static secondary");
+            const settled = settledReply.windows.find((w) => w.win === "win-a");
+            assert.equal(settled?.out, "out-b");
+            assert.equal(settled?.ws, secondaryWs);
+            const settledBoundRow = settledReply.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
+            assert.equal(settledBoundRow?.bind, "native-a", "settlement keeps the secondary bound to the landed proxy");
+            const switchRow = settledReply.switchSettled.find((row) => row.op === transfer.op);
+            assert.ok(
+                switchRow !== undefined,
+                `follow arrival mints a terminal switch row: switchSettled=${JSON.stringify(settledReply.switchSettled)} focusRequest=${JSON.stringify(settledReply.focusRequest)} transfers=${JSON.stringify(settledReply.transfers)} diagnostics=${JSON.stringify(settledReply.diagnostics)}`,
+            );
+            assert.equal(switchRow.outcome, "complete", JSON.stringify(switchRow));
+            assert.equal(switchRow.focus, "proven", `follow focus proves on arrival: ${JSON.stringify(switchRow)}`);
+            assert.deepEqual(switchRow.failed, []);
         } finally {
             await transport.close();
         }
