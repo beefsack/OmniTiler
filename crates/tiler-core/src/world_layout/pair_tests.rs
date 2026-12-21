@@ -214,6 +214,7 @@ fn duplicate_guards_and_cross_category_permissions() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     world.domains.insert(t_key.clone(), t_exc);

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::directional::WindowId;
 use crate::session::{DomainKey, ObservedWindow};
 
-use super::state::DomainLayout;
+use super::state::{DomainException, DomainLayout};
 
 /// Reject empty homing ids or duplicate observed window ids.
 pub(super) fn valid_observed_shapes(observed: &[ObservedWindow]) -> bool {
@@ -24,6 +24,50 @@ pub(super) fn valid_observed_shapes(observed: &[ObservedWindow]) -> bool {
     true
 }
 
+/// Whether `entry` truthfully shows the born-fullscreen hold carried by
+/// `exception`: the retained floating placeholder against a non-floating
+/// fullscreen observation (maximized/sticky tolerated, matching the old
+/// focus comparison; the provenance mint itself remains non-sticky).
+/// Gated on the record's internal provenance, never inferred from the
+/// observation alone, so a genuine float observed non-floating
+/// fullscreen still mismatches. Bystander/focus binding only; subject
+/// eligibility uses [`born_fullscreen_subject_observation_matches`].
+pub(super) fn born_fullscreen_observation_matches(
+    exception: &DomainException,
+    entry: &ObservedWindow,
+) -> bool {
+    exception.born_fullscreen_hold && !entry.floating && entry.fullscreen
+}
+
+/// Subject-send eligibility for a born hold: same truthful observation,
+/// additionally requiring non-maximized and non-sticky (unchanged
+/// published behaviour).
+pub(super) fn born_fullscreen_subject_observation_matches(
+    exception: &DomainException,
+    entry: &ObservedWindow,
+) -> bool {
+    born_fullscreen_observation_matches(exception, entry)
+        && !entry.maximized
+        && !entry.sticky
+}
+
+/// Whether an observed entry binds a retained exception record. With
+/// fixed-size admission only the portable floating flag binds; otherwise
+/// flags bind exactly. A born-fullscreen hold additionally binds its
+/// truthful non-floating fullscreen observation in both modes.
+pub(super) fn exception_observation_matches(
+    exception: &DomainException,
+    entry: &ObservedWindow,
+    fixed_admission: bool,
+) -> bool {
+    if fixed_admission {
+        entry.floating == exception.flags.floating
+            || born_fullscreen_observation_matches(exception, entry)
+    } else {
+        entry.flags() == exception.flags || born_fullscreen_observation_matches(exception, entry)
+    }
+}
+
 /// Domain-scoped observed/known binding with no admission: exact homing and
 /// either strict exception flags or, with fixed-size admission enabled, only
 /// the portable floating flag.
@@ -32,22 +76,6 @@ pub(super) fn domain_observed_known_match(
     domain: &DomainLayout,
     observed: &[ObservedWindow],
     fixed_admission: bool,
-) -> bool {
-    domain_observed_known_match_except_fullscreen_origin(
-        key,
-        domain,
-        observed,
-        fixed_admission,
-        None,
-    )
-}
-
-pub(super) fn domain_observed_known_match_except_fullscreen_origin(
-    key: &DomainKey,
-    domain: &DomainLayout,
-    observed: &[ObservedWindow],
-    fixed_admission: bool,
-    fullscreen_origin: Option<&WindowId>,
 ) -> bool {
     let by_id: BTreeMap<&WindowId, &ObservedWindow> =
         observed.iter().map(|w| (&w.window, w)).collect();
@@ -70,19 +98,10 @@ pub(super) fn domain_observed_known_match_except_fullscreen_origin(
         let Some(entry) = by_id.get(id) else {
             return false;
         };
-        if entry.output != key.output || entry.workspace != key.workspace {
-            return false;
-        }
-        if fixed_admission {
-            // A born-fullscreen origin has the floating placeholder but
-            // truthful non-floating fullscreen observation. Focus may
-            // leave that origin without treating it as a movable float.
-            if entry.floating != exception.flags.floating
-                && !(fullscreen_origin == Some(id) && entry.fullscreen && !entry.floating)
-            {
-                return false;
-            }
-        } else if entry.flags() != exception.flags {
+        if entry.output != key.output
+            || entry.workspace != key.workspace
+            || !exception_observation_matches(exception, entry, fixed_admission)
+        {
             return false;
         }
     }
@@ -91,7 +110,8 @@ pub(super) fn domain_observed_known_match_except_fullscreen_origin(
 
 /// Pointer-only observation binding tolerates overlay flags on tiled members
 /// other than `subject`; `subject` itself must have no flags and exception
-/// records must match their exact homing and flags.
+/// records must match their exact homing and flags (a born-fullscreen hold
+/// additionally binds its truthful non-floating fullscreen observation).
 pub(super) fn domain_pointer_observation_matches(
     key: &DomainKey,
     domain: &DomainLayout,
@@ -117,7 +137,7 @@ pub(super) fn domain_pointer_observation_matches(
         };
         if entry.output != key.output
             || entry.workspace != key.workspace
-            || entry.flags() != exception.flags
+            || !exception_observation_matches(exception, entry, false)
         {
             return false;
         }

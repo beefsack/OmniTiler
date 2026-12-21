@@ -457,6 +457,7 @@ fn atomic_refusal_and_revision_bound_preserves_allocator_burns() {
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     layout.domains.insert(k.clone(), domain);

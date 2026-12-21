@@ -289,6 +289,7 @@ fn global_marker_source_priority_retention_and_revision_semantics() {
                 sticky: false,
             },
             floating_geometry: Some(float_rect),
+            born_fullscreen_hold: false,
         })
     );
 }
@@ -528,6 +529,7 @@ fn pair_capacity_exception_retile_and_absence_clear_capacity_marker() {
             sticky: false,
         },
         floating_geometry: None,
+        born_fullscreen_hold: false,
     };
 
     let mut s_dom = single_leaf_domain("s1", "l-1", 1);

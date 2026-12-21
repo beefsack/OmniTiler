@@ -3130,22 +3130,59 @@ fn detached_same_batch_all_exact_supersession_drops_the_pending_carrier() {
 #[test]
 fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecessor() {
     let mut engine = detached_engine(false);
-    ring(&mut engine, "out-a", &["ws-1", "ws-2"]);
-    view(&mut engine, "out-a", "ws-1");
-    native_binding(&mut engine, "out-a", "n-1", "ws-1");
-    native_binding(&mut engine, "out-a", "n-2", "ws-2");
-    member(&mut engine, "win-fs-1", "out-a", "ws-1");
-    member(&mut engine, "win-fs-2", "out-a", "ws-2");
-    engine
-        .world
-        .focus
-        .last_active_window
-        .insert(key("out-a", "ws-1"), WindowId("win-fs-1".to_owned()));
-    engine
-        .world
-        .focus
-        .last_active_window
-        .insert(key("out-a", "ws-2"), WindowId("win-fs-2".to_owned()));
+    let desktop_fs = |window: &str, x: i32, native: &str| {
+        let mut win = fact(window, "out-a", x);
+        win.fullscreen = Some(true);
+        win.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+        win
+    };
+    // Boot through real intake: both fullscreen windows home on their
+    // native desktops; logical IDs come from the reply roster.
+    let mut boot_report = observation_report(
+        9,
+        vec![screen("out-a", 0)],
+        vec![
+            desktop_fs("win-fs-1", 100, "n-1"),
+            desktop_fs("win-fs-2", 200, "n-2"),
+        ],
+        vec![native_row("out-a", &["n-1", "n-2"], "n-1")],
+    );
+    boot_report.focused_global = "win-fs-1".to_owned();
+    boot_report.foreground_known = true;
+    let boot = accepted(&mut engine, &boot_report);
+    let logical_for = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let ws_1 = logical_for("n-1");
+    let ws_2 = logical_for("n-2");
+    // Record canonical focus memory for both homes through the real
+    // Focus command lane; the detached plan reads exactly this slot.
+    for (seq, window) in [(10u64, "win-fs-1"), (11u64, "win-fs-2")] {
+        let mut focus_report = report(
+            seq,
+            seq,
+            vec![screen("out-a", 0)],
+            vec![
+                desktop_fs("win-fs-1", 100, "n-1"),
+                desktop_fs("win-fs-2", 200, "n-2"),
+            ],
+            Some(seq),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId(
+                    window.to_owned(),
+                )),
+            }),
+        );
+        focus_report.native = vec![native_row("out-a", &["n-1", "n-2"], "n-1")];
+        focus_report.focused_global = window.to_owned();
+        focus_report.foreground_known = true;
+        accepted(&mut engine, &focus_report);
+    }
     let windows = || {
         vec![
             detached_fact("win-fs-1", "out-a", "surf-1", 100),
@@ -3155,12 +3192,12 @@ fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecesso
     accepted(
         &mut engine,
         &command_report(
-            10,
+            12,
             vec![screen("out-a", 0)],
             windows(),
             vec![native_row("out-a", &["n-1", "n-2"], "n-1")],
             "out-a",
-            "ws-1",
+            &ws_1,
         ),
     );
     let flights = view_flights(&engine);
@@ -3185,6 +3222,25 @@ fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecesso
             .is_some_and(|target| target.is_pending()),
         "the detached obligation is still pending"
     );
+    let scope = engine
+        .world
+        .settlement
+        .selection_scopes
+        .get(&out("out-a"))
+        .expect("the same-home return freezes a selection scope");
+    assert_eq!(
+        scope.selected,
+        vec![key("out-a", &ws_1)],
+        "the return selects exactly its same-home detached destination"
+    );
+    assert!(
+        scope.departing.is_empty(),
+        "the return departs from nothing: the effective view already is the \
+         selected workspace, so the producer filter in retain_view_planned \
+         must exclude the selected workspace from departing \
+         (selected/departing disjointness): {:?}",
+        scope.departing
+    );
 
     // The prior publication survives in the new flight, not as an obsolete
     // selection binding or scope with independent settlement authority.
@@ -3192,24 +3248,24 @@ fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecesso
     let (returned, dispositions) = accepted_with_dispositions(
         &mut engine,
         &command_report(
-            11,
+            13,
             vec![screen("out-a", 0)],
             windows(),
             vec![detached_row("out-a", &["n-1", "n-2"], "surf-2")],
             "out-a",
-            "ws-2",
+            &ws_2,
         ),
     );
     let flights = view_flights(&engine);
     assert_eq!(flights.len(), 1, "one latest selection flight");
-    assert_eq!(flights[0].target.operation_id, "op-11");
+    assert_eq!(flights[0].target.operation_id, "op-13");
     assert_eq!(
         engine.world.settlement.view_predecessors[&out("out-a")][0].operation_id,
-        "op-10"
+        "op-12"
     );
     assert_eq!(
         engine.world.settlement.retained_selection[&out("out-a")].parent_op,
-        "op-11",
+        "op-13",
         "the old selection binding is pruned"
     );
     assert_ne!(
@@ -3220,7 +3276,7 @@ fn exact_detached_return_replaces_the_binding_but_keeps_the_published_predecesso
     assert!(
         dispositions
             .iter()
-            .any(|entry| entry.seq == 11
+            .any(|entry| entry.seq == 13
                 && matches!(entry.disposition, CommandDisposition::Executed(_))),
         "a published predecessor prevents an exact redundant disposition: {dispositions:?}"
     );
@@ -3627,4 +3683,187 @@ fn shared_select_mints_ordinary_flights_despite_unproved_sibling_surface() {
         scratch.pending_selection.is_none(),
         "a same-home Shared select freezes no pending selection"
     );
+}
+
+#[test]
+fn prehome_detached_third_workspace_follow_send_publishes_exact_disjoint_after_shown() {
+    // Note 1 (consolidated remediation review), third-workspace fixture:
+    // `win-fs` is prehomed on a native desktop, enters its detached
+    // surface there, and the detached current is proved, while a
+    // desktop follow-send between the other two workspaces carries a
+    // readable native workspace on its mover leg. Neither send leg
+    // includes the detached exception, so the pair lane never sees
+    // the born-fullscreen placeholder.
+    let mut engine = detached_engine(false);
+    let desktop = |window: &str, x: i32, native: &str| {
+        let mut fact = fact(window, "out-a", x);
+        fact.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+        fact
+    };
+    let prehome_windows = || {
+        let mut win_fs = fact("win-fs", "out-a", 100);
+        win_fs.fullscreen = Some(true);
+        win_fs.native_workspace = NativeWorkspaceFact::Value("n-detached".to_owned());
+        vec![
+            desktop("win-home", 0, "n-home"),
+            desktop("win-away", 200, "n-away"),
+            win_fs,
+        ]
+    };
+    let detached_windows = || {
+        vec![
+            desktop("win-home", 0, "n-home"),
+            desktop("win-away", 200, "n-away"),
+            detached_fact("win-fs", "out-a", "surf-detached", 100),
+        ]
+    };
+    // Report 1 (boot): adopt the three-workspace native roster through
+    // real intake; logical IDs come from the reply roster.
+    let boot = accepted(
+        &mut engine,
+        &observation_report(
+            1,
+            vec![screen("out-a", 0)],
+            vec![
+                desktop("win-home", 0, "n-home"),
+                desktop("win-away", 200, "n-away"),
+            ],
+            vec![native_row(
+                "out-a",
+                &["n-home", "n-away", "n-detached"],
+                "n-home",
+            )],
+        ),
+    );
+    let logical_for = |native: &str| {
+        boot.workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("{native}-backed workspace"))
+            .id
+            .clone()
+    };
+    let ws_home = logical_for("n-home");
+    let ws_away = logical_for("n-away");
+    let ws_detached = logical_for("n-detached");
+    // Report 2: `win-fs` is still a fullscreen window on its native
+    // desktop, so real intake homing retains its detached-workspace home.
+    accepted(
+        &mut engine,
+        &observation_report(
+            2,
+            vec![screen("out-a", 0)],
+            prehome_windows(),
+            vec![native_row(
+                "out-a",
+                &["n-home", "n-away", "n-detached"],
+                "n-home",
+            )],
+        ),
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId("win-fs".to_owned()))
+            .map(|member| member.home.clone()),
+        Some(key("out-a", &ws_detached)),
+        "the prehome report retains the fullscreen window's native home"
+    );
+    // Report 3: `win-fs` enters its detached surface and the native
+    // row proves it current before any send is issued.
+    accepted(
+        &mut engine,
+        &observation_report(
+            3,
+            vec![screen("out-a", 0)],
+            detached_windows(),
+            vec![detached_row(
+                "out-a",
+                &["n-home", "n-away", "n-detached"],
+                "surf-detached",
+            )],
+        ),
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.physical_current_ref(&out("out-a"))),
+        Some(ViewRef::Detached(detached_ref("out-a", "surf-detached"))),
+        "detached current is proved before the follow-send"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx
+            .retained_detached_home(&WindowId("win-fs".to_owned()))
+            .cloned()),
+        Some(key("out-a", &ws_detached)),
+        "the prehomed detached window keeps its retained home"
+    );
+    for workspace in [&ws_home, &ws_away, &ws_detached] {
+        assert!(
+            !engine
+                .world
+                .hold_reasons
+                .contains_key(&key("out-a", workspace)),
+            "the {workspace} scope is not held before the send: {:?}",
+            engine.world.hold_reasons
+        );
+    }
+    // Report 4: follow-send the desktop mover from the home workspace
+    // to the away workspace while the detached surface on the third
+    // workspace remains proved current.
+    let mut send_report = report(
+        4,
+        4,
+        vec![screen("out-a", 0)],
+        detached_windows(),
+        Some(4),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId(
+                "win-home".to_owned(),
+            )),
+            target_output: out("out-a"),
+            target_workspace: crate::directional::WorkspaceId(ws_away.clone()),
+            follow: true,
+        }),
+    );
+    send_report.native = vec![detached_row(
+        "out-a",
+        &["n-home", "n-away", "n-detached"],
+        "surf-detached",
+    )];
+    send_report.focused_global = "win-home".to_owned();
+    send_report.foreground_known = true;
+    let (reply, dispositions) = accepted_with_dispositions(&mut engine, &send_report);
+    assert!(
+        dispositions
+            .iter()
+            .any(|entry| entry.seq == 4
+                && matches!(entry.disposition, CommandDisposition::Executed(_))),
+        "the follow-send executes and never reads ScopeHeld: {dispositions:?}"
+    );
+    let shown = reply
+        .focus_request
+        .as_ref()
+        .expect("follow retains focus")
+        .after_shown
+        .as_ref()
+        .expect("follow freezes AfterShown");
+    assert_eq!(
+        shown.selected,
+        vec![crate::world_report::AfterShownScope {
+            out: out("out-a"),
+            ws: ws_away.clone(),
+        }],
+        "follow publication selects exactly its destination: {shown:?}"
+    );
+    assert_eq!(
+        shown.departing,
+        vec![crate::world_report::AfterShownScope {
+            out: out("out-a"),
+            ws: ws_detached.clone(),
+        }],
+        "follow publication departs exactly from the proved detached view: {shown:?}"
+    );
+    crate::world_reply_validation::validate_reply_v4(&reply, engine.capabilities())
+        .expect("detached follow-send reply validates");
 }

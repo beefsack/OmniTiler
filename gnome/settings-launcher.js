@@ -34,10 +34,11 @@ export function resolveSettingsAppInfo() {
         }
     }
     try {
-        if (typeof Gio?.DesktopAppInfo?.new !== "function") {
+        const fallback = Gio?.DesktopAppInfo;
+        if (typeof fallback?.new !== "function") {
             return null;
         }
-        return Gio.DesktopAppInfo.new(SETTINGS_APP_ID) ?? null;
+        return fallback.new(SETTINGS_APP_ID) ?? null;
     } catch (error) {
         void error;
         return null;

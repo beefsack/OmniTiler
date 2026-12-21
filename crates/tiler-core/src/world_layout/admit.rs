@@ -87,6 +87,7 @@ impl WorldLayout {
             DomainException {
                 flags,
                 floating_geometry: None,
+                born_fullscreen_hold: false,
             },
         );
         domain.accepted_revision += 1;
@@ -240,6 +241,7 @@ impl WorldLayout {
                 DomainException {
                     flags: floating_exception_flags(),
                     floating_geometry: None,
+                    born_fullscreen_hold: false,
                 },
             );
             candidate.automatic_fixed.insert(window.clone());
@@ -344,6 +346,7 @@ impl WorldLayout {
                         DomainException {
                             flags: floating_exception_flags(),
                             floating_geometry: None,
+                            born_fullscreen_hold: false,
                         },
                     );
                     candidate.capacity_floats.insert(window.clone());

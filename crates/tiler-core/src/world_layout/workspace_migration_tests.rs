@@ -92,6 +92,7 @@ fn two_tile_plus_float_layout() -> (WorldLayout, OutputDomain, OutputDomain) {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(float_rect),
+            born_fullscreen_hold: false,
         },
     );
     domain
@@ -199,6 +200,7 @@ fn sticky_residual_and_slot_lifetimes() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     float_only.domains.insert(src.key(), fdom);
@@ -501,6 +503,7 @@ fn float_focus_float_only_and_absent_active_migration() {
                         ..ExceptionFlags::none()
                     },
                     floating_geometry: None,
+                    born_fullscreen_hold: false,
                 },
             );
         }

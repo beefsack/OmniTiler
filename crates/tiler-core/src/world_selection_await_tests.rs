@@ -15922,3 +15922,210 @@ fn native_free_follow_send_departing_stays_disjoint() {
     crate::world_reply_validation::validate_reply_v4(&followed, engine.capabilities())
         .expect("native-free follow-send reply validates");
 }
+
+#[test]
+fn shared_per_output_partial_settlement_reselect_validates() {
+    use crate::connection::RawSettingValue;
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let caps = HostCapabilities {
+        host_owned: true,
+        native_sticky: true,
+        maximize: true,
+        ..HostCapabilities::default()
+    };
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        caps,
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    fn hfact(window: &str, output: &str, native: &str, x: i32, visible: bool) -> WindowFact {
+        let mut fact = sfact(window, output, x);
+        fact.sticky = Some(false);
+        fact.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+        fact.visibility.visible = Some(visible);
+        fact
+    }
+    let staged_windows = || {
+        vec![
+            hfact("w0", "out-a", "n0", 0, true),
+            hfact("wA", "out-a", "n1", 100, false),
+            hfact("wB", "out-b", "n1", 900, false),
+        ]
+    };
+    let mk = |seq: u64,
+              cur_a: &str,
+              cur_b: &str,
+              focused: &str,
+              cmd: Option<(u64, WorldCommand)>| {
+        let (s, c) = match cmd {
+            Some((s, c)) => (Some(s), Some(c)),
+            None => (None, None),
+        };
+        let mut r = report_multi(
+            seq,
+            staged_windows(),
+            vec![],
+            s,
+            c,
+            vec![],
+            focused,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+        );
+        r.native = ["out-a", "out-b"]
+            .into_iter()
+            .map(|o| {
+                let current = if o == "out-a" { cur_a } else { cur_b };
+                NativeObservation {
+                    output: OutputId(o.to_owned()),
+                    native_order: vec!["n0".to_owned(), "n1".to_owned()],
+                    current_native: Some(current.to_owned()),
+                    occupancy: ["n0", "n1"]
+                        .into_iter()
+                        .map(|n| NativeOccupancy {
+                            native: n.to_owned(),
+                            count: None,
+                        })
+                        .collect(),
+                    current_known: true,
+                    detached_current: None,
+                }
+            })
+            .collect();
+        r
+    };
+    let boot = accepted(&mut engine, &mk(1, "n0", "n0", "", None));
+    let target = boot
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some("n1"))
+        .expect("n1-backed workspace")
+        .id
+        .clone();
+    let home = boot
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some("n0"))
+        .expect("n0-backed workspace")
+        .id
+        .clone();
+    let mut staged = mk(2, "n0", "n0", "wA", None);
+    staged.foreground_known = true;
+    let _ = accepted(&mut engine, &staged);
+    let mut selecting = mk(
+        3,
+        "n0",
+        "n0",
+        "wA",
+        Some((
+            3,
+            WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(target.clone()),
+            },
+        )),
+    );
+    selecting.foreground_known = true;
+    let granted = accepted(&mut engine, &selecting);
+    assert_eq!(
+        granted
+            .focus_request
+            .as_ref()
+            .expect("retained focus request")
+            .target
+            .0,
+        "wA"
+    );
+    // In one report, out-a refuses op-3, out-b settles on the target,
+    // and SelectWorkspace reselects the target. converge_logical_post
+    // mirrors the first output's view before the command, so this
+    // admission case does not distinguish the producer's departing filter.
+    let native_n0 =
+        |output: &str| ViewRef::Native {
+            output: OutputId(output.to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("n0").expect("native id"),
+        };
+    let mut partial = mk(
+        4,
+        "n0",
+        "n1",
+        "",
+        Some((
+            4,
+            WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(target.clone()),
+            },
+        )),
+    );
+    partial.view_attempts = vec![
+        crate::world_report::ViewAttempt {
+            operation_id: "op-3".to_owned(),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: target.clone(),
+            disposition: FrameSetter::Refused,
+            pre: Some(native_n0("out-a")),
+            post: Some(native_n0("out-a")),
+            baseline: Some(native_n0("out-a")),
+            attempt_ms: 7,
+            post_member: None,
+        },
+        crate::world_report::ViewAttempt {
+            operation_id: "op-3".to_owned(),
+            target_output: OutputId("out-b".to_owned()),
+            target_workspace: target.clone(),
+            disposition: FrameSetter::Accepted,
+            pre: Some(native_n0("out-b")),
+            post: Some(ViewRef::Native {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::ids::NativeWorkspaceId::parse("n1").expect("native id"),
+            }),
+            baseline: Some(native_n0("out-b")),
+            attempt_ms: 7,
+            post_member: None,
+        },
+    ];
+    let outcome = engine.handle_report(&partial, &[]).0;
+    let WorldOutcome::Accepted(reply) = outcome else {
+        panic!("partial settlement plus reselect must publish, got {outcome:?}");
+    };
+    let focus = reply
+        .focus_request
+        .as_ref()
+        .expect("focus-eligible window freezes a focus request");
+    assert_eq!(focus.target.0, "wA");
+    let shown = focus.after_shown.as_ref().expect("selection freezes AfterShown");
+    assert!(
+        shown
+            .selected
+            .contains(&crate::world_report::AfterShownScope {
+                out: OutputId("out-b".to_owned()),
+                ws: target.clone(),
+            }),
+        "sibling already on target remains selected: {shown:?}"
+    );
+    assert!(
+        shown
+            .departing
+            .contains(&crate::world_report::AfterShownScope {
+                out: OutputId("out-a".to_owned()),
+                ws: home.clone(),
+            }),
+        "actual leaving output stays departing: {shown:?}"
+    );
+    assert!(
+        !shown
+            .departing
+            .contains(&crate::world_report::AfterShownScope {
+                out: OutputId("out-b".to_owned()),
+                ws: target.clone(),
+            }),
+        "already-settled sibling is not departing: {shown:?}"
+    );
+    crate::world_reply_validation::validate_reply_v4(&reply, engine.capabilities())
+        .expect("partial-settlement reselect reply validates");
+}

@@ -92,6 +92,13 @@ pub(super) struct DomainLayout {
 pub(super) struct DomainException {
     pub(super) flags: ExceptionFlags,
     pub(super) floating_geometry: Option<Rect>,
+    /// Internal provenance, never projected into [`ExceptionRecord`]: this
+    /// record was minted as a slotless born-fullscreen hold. Its published
+    /// flags carry the floating placeholder while the truthful observation
+    /// is non-floating fullscreen. Cleared when convergence observes the
+    /// window truthfully floating or keeps it as an automatic fixed float;
+    /// plain exit removes the record through re-admission instead.
+    pub(super) born_fullscreen_hold: bool,
 }
 
 /// Stored minimize restore slot with no independent home.

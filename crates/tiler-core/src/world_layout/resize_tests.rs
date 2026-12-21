@@ -294,6 +294,7 @@ fn resize_commit_tail_preserves_last_active_history_and_capacity_provenance() {
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     let mut cap_obs = obs("cap-win", "mon-a", "ws-1");

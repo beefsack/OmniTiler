@@ -136,7 +136,7 @@ describe("preferences window", () => {
         assert.equal(button.sensitive, true);
         gjsFake.pagerSettingsProbes.length = 0;
         button.__fireClicked();
-        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio", "gio"]);
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [{ id: SETTINGS_ID, uris: [] }]);
         assert.equal(button.sensitive, false);
         assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Unavailable");

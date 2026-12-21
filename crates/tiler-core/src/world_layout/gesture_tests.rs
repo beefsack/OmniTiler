@@ -405,6 +405,7 @@ fn move_exception_float_with_placement_moves_atomically_and_refuses_invalid() {
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     d_a.retained_float_geometry.insert(

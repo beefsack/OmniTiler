@@ -13,7 +13,7 @@ use super::focus::{
     sync_domain_focus_from_window,
 };
 use super::local_move::geometry_covers_domain;
-use super::observation::domain_observed_known_match_except_fullscreen_origin;
+use super::observation::domain_observed_known_match;
 use super::outcome::PairOperationFailure;
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::projection::{project_borrowed_geometry, sort_geometry};
@@ -141,15 +141,6 @@ pub(super) fn pair_observed_known_match(
     observed: &[ObservedWindow],
     fixed_admission: bool,
 ) -> bool {
-    pair_observed_known_match_except_fullscreen_origin(pair, observed, fixed_admission, None)
-}
-
-pub(super) fn pair_observed_known_match_except_fullscreen_origin(
-    pair: &PairCandidate,
-    observed: &[ObservedWindow],
-    fixed_admission: bool,
-    fullscreen_origin: Option<&WindowId>,
-) -> bool {
     let source_key = pair.source_key();
     let target_key = pair.target_key();
     let mut source_obs = Vec::new();
@@ -167,19 +158,8 @@ pub(super) fn pair_observed_known_match_except_fullscreen_origin(
             return false;
         }
     }
-    domain_observed_known_match_except_fullscreen_origin(
-        &source_key,
-        &pair.source,
-        &source_obs,
-        fixed_admission,
-        fullscreen_origin,
-    ) && domain_observed_known_match_except_fullscreen_origin(
-        &target_key,
-        &pair.target,
-        &target_obs,
-        fixed_admission,
-        None,
-    )
+    domain_observed_known_match(&source_key, &pair.source, &source_obs, fixed_admission)
+        && domain_observed_known_match(&target_key, &pair.target, &target_obs, fixed_admission)
 }
 
 pub(super) fn hints_from_observed(

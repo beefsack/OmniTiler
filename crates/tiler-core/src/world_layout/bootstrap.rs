@@ -251,6 +251,7 @@ impl WorldLayout {
                                 sticky: false,
                             },
                             floating_geometry: None,
+                            born_fullscreen_hold: false,
                         },
                     );
                     candidate.capacity_floats.insert(entry.window.clone());

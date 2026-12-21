@@ -15,7 +15,7 @@ use super::outcome::{LayoutFailure, PairFocusOutcome, PairOperationFailure};
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::pair_operation::{
     PairOperationContext, hints_from_observed, opposite_direction, pair_geometry_covers_domains,
-    pair_known_windows, pair_observed_known_match_except_fullscreen_origin, project_pair_geometry,
+    pair_known_windows, pair_observed_known_match, project_pair_geometry,
     settle_pair_focus_and_prune,
 };
 use super::state::{DomainLayout, WorldLayout};
@@ -154,7 +154,6 @@ fn validate_pair_focus_observation(
     subject: &WindowId,
     observed: &[ObservedWindow],
     fixed_admission: bool,
-    fullscreen_origin: Option<&WindowId>,
 ) -> Result<(), PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
     if !pair.validate_pair_topology() {
@@ -179,12 +178,7 @@ fn validate_pair_focus_observation(
     if observed_ids != known {
         return Err(refuse(RefusalKind::PartialObservation));
     }
-    if !pair_observed_known_match_except_fullscreen_origin(
-        pair,
-        observed,
-        fixed_admission,
-        fullscreen_origin,
-    ) {
+    if !pair_observed_known_match(pair, observed, fixed_admission) {
         return Err(refuse(RefusalKind::PartialObservation));
     }
     if !known.contains(subject) {
@@ -201,7 +195,7 @@ fn pair_local_focus(
     fixed_admission: bool,
 ) -> Result<PlannedPairFocus, PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
-    validate_pair_focus_observation(pair, subject, observed, fixed_admission, None)?;
+    validate_pair_focus_observation(pair, subject, observed, fixed_admission)?;
 
     if pair.source.exceptions.contains_key(subject) || pair.target.exceptions.contains_key(subject)
     {
@@ -303,9 +297,9 @@ fn pair_cross_output_focus(
         return Err(refuse(RefusalKind::Unchanged));
     }
 
-    let fullscreen_origin =
-        (!float_subject && origin.is_some_and(|entry| entry.fullscreen)).then_some(subject);
-    validate_pair_focus_observation(pair, subject, observed, fixed_admission, fullscreen_origin)?;
+    // Born-fullscreen subjects bind through their record provenance in the
+    // shared pair match; no subject-origin exception is needed here.
+    validate_pair_focus_observation(pair, subject, observed, fixed_admission)?;
 
     let source_key = pair.source_key();
     let target_key = pair.target_key();

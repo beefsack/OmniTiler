@@ -718,10 +718,12 @@ impl WorldTransaction<'_> {
         let departing: Vec<DomainKey> = affected
             .iter()
             .filter_map(|out| {
-                self.logical_command_view(out).map(|view| DomainKey {
-                    output: out.clone(),
-                    workspace: crate::directional::WorkspaceId(view),
-                })
+                self.logical_command_view(out)
+                    .filter(|view| view != workspace)
+                    .map(|view| DomainKey {
+                        output: out.clone(),
+                        workspace: crate::directional::WorkspaceId(view),
+                    })
             })
             .collect();
         self.note_command(command_seq);

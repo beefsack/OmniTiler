@@ -358,6 +358,7 @@ fn pair_focus_float_subject_uses_remembered_target_and_binds_active_home() {
                 w: 200,
                 h: 200,
             }),
+            born_fullscreen_hold: false,
         },
     );
     layout.domains.insert(source_key(), src_layout);

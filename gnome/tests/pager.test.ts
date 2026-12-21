@@ -348,7 +348,7 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(renamed, "rev-3");
         assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
-        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio", "gio"]);
+        assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
             { id: "com.omnitiler.Settings.desktop", uris: [] },

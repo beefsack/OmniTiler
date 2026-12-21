@@ -3,9 +3,8 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use tiler_core::settings_catalog::{
     FIELD_BORDER_COLOR, FIELD_BORDER_ENABLED, FIELD_BORDER_GAP, FIELD_BORDER_RADIUS,
     FIELD_BORDER_USE_THEME, FIELD_BORDER_WIDTH, FIELD_DRAG_PREVIEW_COLOR,
-    FIELD_DRAG_PREVIEW_ENABLED, FIELD_PAGER_HIGHLIGHT_COLOR,
-    FIELD_PAGER_HIGHLIGHT_USE_THEME, FIELD_UNDERLAY_COLOR, FIELD_UNDERLAY_ENABLED,
-    FIELD_UNDERLAY_EXTENSION,
+    FIELD_DRAG_PREVIEW_ENABLED, FIELD_PAGER_HIGHLIGHT_COLOR, FIELD_PAGER_HIGHLIGHT_USE_THEME,
+    FIELD_UNDERLAY_COLOR, FIELD_UNDERLAY_ENABLED, FIELD_UNDERLAY_EXTENSION,
 };
 
 use super::color::channels_of;
@@ -25,6 +24,16 @@ fn preview_color(state: &State, field_id: &'static str) -> Color {
         f32::from(blue) / 255.0,
         f32::from(alpha) / 255.0,
     )
+}
+
+/// Content padding inside the previewed window border. The configured gap
+/// is clear space between the border's inner edge and the content, so the
+/// stroke width is added on top of it: iced strokes inward, and padding of
+/// exactly `border_gap` would let the stroke eat into that gap (and touch
+/// the content at a zero gap). The extra inset depends only on the stroke,
+/// never on the configured gap.
+fn preview_content_padding(border_gap: f32, border_width: f32, border_enabled: bool) -> f32 {
+    border_gap + if border_enabled { border_width } else { 0.0 }
 }
 
 fn text_on(color: Color) -> Color {
@@ -57,9 +66,7 @@ pub(super) fn appearance_preview(state: &State) -> Element<'_, Message> {
             .padding(8.0)
             .style(|theme: &Theme| container::Style {
                 text_color: None,
-                background: Some(Background::Color(
-                    theme.palette().text.scale_alpha(0.07),
-                )),
+                background: Some(Background::Color(theme.palette().text.scale_alpha(0.07))),
                 border: bordered(theme.palette().text.scale_alpha(0.18), 6.0),
                 shadow: iced::Shadow::default(),
                 snap: true,
@@ -78,7 +85,11 @@ pub(super) fn appearance_preview(state: &State) -> Element<'_, Message> {
 
     let bordered_window = container(window_body)
         .width(Length::Fill)
-        .padding(border_gap)
+        .padding(preview_content_padding(
+            border_gap,
+            border_width,
+            border_enabled,
+        ))
         .style(move |theme: &Theme| container::Style {
             text_color: None,
             background: Some(Background::Color(theme.palette().background)),
@@ -188,4 +199,20 @@ pub(super) fn appearance_preview(state: &State) -> Element<'_, Message> {
     .padding(16.0)
     .style(card_style)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_content_padding;
+
+    #[test]
+    fn inward_stroke_is_compensated_independently_of_the_configured_gap() {
+        // Zero gap: the stroke alone must keep content clear of the border.
+        assert_eq!(preview_content_padding(0.0, 2.0, true), 2.0);
+        // Non-zero gap: gap stays fully clear, stroke inset comes on top.
+        assert_eq!(preview_content_padding(6.0, 2.0, true), 8.0);
+        assert_eq!(preview_content_padding(6.0, 0.5, true), 6.5);
+        // Disabled border has no stroke to compensate for.
+        assert_eq!(preview_content_padding(6.0, 2.0, false), 6.0);
+    }
 }

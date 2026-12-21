@@ -350,6 +350,7 @@ fn no_space_retry_keeps_float_with_no_override_or_frame_authority() {
                 sticky: false,
             },
             floating_geometry: Some(saved_rect),
+            born_fullscreen_hold: false,
         },
     );
     domain

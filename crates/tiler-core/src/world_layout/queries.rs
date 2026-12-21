@@ -701,6 +701,7 @@ mod tests {
                     maximized: false,
                 },
                 floating_geometry: Some(live_rect),
+                born_fullscreen_hold: false,
             },
         );
         domain

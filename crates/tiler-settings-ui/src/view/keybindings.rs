@@ -1,0 +1,1303 @@
+//! Keybindings page: staged, manual-only editing over
+//! `crate::state::keybindings`.
+//!
+//! Nothing here takes effect on its own: chord edits stage into the
+//! keybindings draft, and only the explicit Preview/Confirm Apply and
+//! Preview/Confirm Restore flows mutate host state. There is no record
+//! button in this slice (live capture is a separate slice), so chords are
+//! chosen with the manual modifier chips and key picker. Chord and
+//! modifier display text comes from the draft's host label helpers
+//! (`chord_label` / `modifier_label`, so the primary slot reads as the
+//! host's own name rather than the logical `Primary`); this view contains
+//! no platform branches of its own.
+
+use iced::widget::text::Style as TextStyle;
+use iced::widget::{Column, Row, button, container, radio, text, text_input};
+use iced::{Alignment, Background, Color, Element, Length, Theme};
+use tiler_core::shortcuts::{
+    ActionCategory, ActionId, ActionMeta, Chord, ConflictMode, ConflictSeverity, DuplicateConflict,
+    HostConflict, KeyCode, LogicalModifier, ResolvedKeymap, ShortcutProfile,
+};
+use tiler_settings::host_backend::HostMutationKind;
+
+use super::focus_wrap::focusable;
+use super::{bold, bordered, card_style, danger_text, muted_text};
+use crate::state::keybindings::{Draft, Manual, Message as KbMessage, State as KbState};
+use crate::state::{Message, State};
+
+fn kb(message: KbMessage) -> Message {
+    Message::Keybindings(Box::new(message))
+}
+
+fn warning_text(theme: &Theme) -> TextStyle {
+    TextStyle {
+        color: Some(theme.palette().warning),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure presentation helpers
+// ---------------------------------------------------------------------------
+
+/// Display order of the catalog categories.
+const CATEGORIES: [ActionCategory; 7] = [
+    ActionCategory::Focus,
+    ActionCategory::Move,
+    ActionCategory::Resize,
+    ActionCategory::LayoutAndState,
+    ActionCategory::Workspaces,
+    ActionCategory::Output,
+    ActionCategory::System,
+];
+
+fn category_label(category: ActionCategory) -> &'static str {
+    match category {
+        ActionCategory::Focus => "Focus",
+        ActionCategory::Move => "Move",
+        ActionCategory::Resize => "Resize",
+        ActionCategory::LayoutAndState => "Layout & state",
+        ActionCategory::Workspaces => "Workspaces",
+        ActionCategory::Output => "Output",
+        ActionCategory::System => "System",
+    }
+}
+
+fn conflict_mode_label(mode: ConflictMode) -> &'static str {
+    match mode {
+        ConflictMode::OverrideOs => "Override OS bindings",
+        ConflictMode::KeepOs => "Keep OS bindings",
+    }
+}
+
+fn conflict_mode_help(mode: ConflictMode) -> &'static str {
+    match mode {
+        ConflictMode::OverrideOs => "Match the profile and take over safe, reversible OS bindings.",
+        ConflictMode::KeepOs => {
+            "Keep OS bindings; conflicting profile defaults are dropped or safely replaced."
+        }
+    }
+}
+
+fn severity_label(severity: ConflictSeverity) -> &'static str {
+    match severity {
+        ConflictSeverity::Overrideable => "can be overridden",
+        ConflictSeverity::Relocatable => "will be relocated",
+        ConflictSeverity::IncompleteContainment => "containment may be incomplete",
+        ConflictSeverity::UninterceptableOptIn => "needs explicit opt-in",
+        ConflictSeverity::Blocker => "blocks applying",
+    }
+}
+
+/// Friendly label for one picker key. Letters, digits, function, and
+/// navigation keys keep their canonical token; base punctuation shows the
+/// unshifted glyph a user scans for, and `Return` reads as `Enter`.
+fn key_label(key: KeyCode) -> &'static str {
+    match key {
+        KeyCode::Return => "Enter",
+        KeyCode::Minus => "-",
+        KeyCode::Equal => "=",
+        KeyCode::BracketLeft => "[",
+        KeyCode::BracketRight => "]",
+        KeyCode::Semicolon => ";",
+        KeyCode::Quote => "'",
+        KeyCode::Backquote => "`",
+        KeyCode::Backslash => "\\",
+        KeyCode::Comma => ",",
+        KeyCode::Period => ".",
+        KeyCode::Slash => "/",
+        _ => key.as_str(),
+    }
+}
+
+/// Whether `key` matches a picker search: case-insensitive substring over
+/// the canonical token, the friendly label, and the `Enter`/`Esc` aliases.
+fn key_matches(query: &str, key: KeyCode) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    key.as_str().to_ascii_lowercase().contains(&query)
+        || key_label(key).to_ascii_lowercase().contains(&query)
+        || (key == KeyCode::Return && "enter".contains(query.as_str()))
+        || (key == KeyCode::Escape && "esc".contains(query.as_str()))
+}
+
+/// Whether an action passes the search/category list filters. Search covers
+/// the catalog label, description, and stable token.
+fn action_matches(query: &str, category: Option<ActionCategory>, meta: &ActionMeta) -> bool {
+    if category.is_some_and(|category| meta.category != category) {
+        return false;
+    }
+    let query = query.trim().to_ascii_lowercase();
+    query.is_empty()
+        || meta.label.to_ascii_lowercase().contains(&query)
+        || meta.description.to_ascii_lowercase().contains(&query)
+        || meta.token.contains(&query)
+}
+
+/// Chord list for one-line summaries, labelled through `label` (the draft's
+/// host `chord_label` in production); empty reads as unbound.
+fn chord_list_text(chords: &[Chord], label: &dyn Fn(Chord) -> String) -> String {
+    if chords.is_empty() {
+        "unbound".to_owned()
+    } else {
+        chords
+            .iter()
+            .map(|chord| label(*chord))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The chord currently occupying the manual editor's slot, if it replaces
+/// an existing chip. This is what a true swap hands to the other action.
+fn replaced_chord(draft: &Draft, manual: &Manual) -> Option<Chord> {
+    manual
+        .slot
+        .and_then(|slot| draft.resolved().chords(manual.action).get(slot).copied())
+}
+
+/// The chord the manual editor currently describes, validated through the
+/// same invariant the resolver enforces. Error text is core's own.
+fn manual_chord(manual: &Manual) -> Result<Chord, String> {
+    let key = manual.key.ok_or_else(|| "Choose a key first.".to_owned())?;
+    Chord::new(manual.modifiers, key).map_err(|error| error.to_string())
+}
+
+fn host_conflict_text(conflict: &HostConflict, label: &dyn Fn(Chord) -> String) -> String {
+    format!(
+        "{}: {} is held by {} ({}). {}",
+        conflict.action.meta().label,
+        label(conflict.chord),
+        conflict.holder_label,
+        severity_label(conflict.severity),
+        conflict.consequence,
+    )
+}
+
+/// One structured host mutation as a plain-English line.
+fn host_mutation_text(mutation: &HostMutationKind) -> String {
+    match mutation {
+        HostMutationKind::ClearForeign {
+            holder_label,
+            removed_chords,
+            remaining_chords,
+            ..
+        } => {
+            let mut line = format!("Remove {} from {}", removed_chords.join(", "), holder_label);
+            if !remaining_chords.is_empty() {
+                line.push_str(&format!("; keep {}", remaining_chords.join(", ")));
+            }
+            line
+        }
+        HostMutationKind::RelocateForeign {
+            holder_label,
+            from_chords,
+            to_chords,
+            displaced_authorized_label,
+            ..
+        } => {
+            let mut line = format!(
+                "Move {} from {} to {}",
+                holder_label,
+                from_chords.join(", "),
+                to_chords.join(", ")
+            );
+            if let Some(displaced) = displaced_authorized_label {
+                line.push_str(&format!(" (displaces {displaced})"));
+            }
+            line
+        }
+        HostMutationKind::EnableNativeHolder {
+            holder_label,
+            chord_display,
+            ..
+        } => format!("Enable {holder_label} with {chord_display}"),
+    }
+}
+
+/// Per-action differences between the saved keymap and the Apply target.
+fn target_changes(
+    current: &ResolvedKeymap,
+    target: &ResolvedKeymap,
+    label: &dyn Fn(Chord) -> String,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for action in ActionId::ALL {
+        let before = current.chords(action);
+        let after = target.chords(action);
+        if before != after {
+            lines.push(format!(
+                "{}: {} -> {}",
+                action.meta().label,
+                chord_list_text(before, label),
+                chord_list_text(after, label),
+            ));
+        }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Small controls (all keyboard-reachable through `focusable`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Normal,
+    Active,
+    Accent,
+}
+
+fn action_button(
+    label: impl Into<String>,
+    message: Message,
+    disabled: bool,
+    tone: Tone,
+) -> Element<'static, Message> {
+    focusable(
+        button(text(label.into()).size(13.0))
+            .on_press_maybe((!disabled).then(|| message.clone()))
+            .padding([6.0, 12.0])
+            .style(move |theme, status| action_button_style(theme, tone, status)),
+    )
+    .disabled(disabled)
+    .on_activate(message)
+    .into()
+}
+
+fn action_button_style(theme: &Theme, tone: Tone, status: button::Status) -> button::Style {
+    let palette = theme.palette();
+    let opacity = if matches!(status, button::Status::Disabled) {
+        0.45
+    } else {
+        1.0
+    };
+    let background = match tone {
+        Tone::Normal => palette.text.scale_alpha(0.06),
+        Tone::Active => palette.primary.scale_alpha(0.20),
+        Tone::Accent => palette.primary.scale_alpha(0.32),
+    };
+    button::Style {
+        background: Some(Background::Color(background.scale_alpha(opacity))),
+        text_color: palette.text.scale_alpha(opacity),
+        border: bordered(palette.text.scale_alpha(0.35 * opacity), 8.0),
+        shadow: iced::Shadow::default(),
+        snap: true,
+    }
+}
+
+fn card(body: Column<'static, Message>) -> Element<'static, Message> {
+    container(body)
+        .width(Length::Fill)
+        .padding(16.0)
+        .style(card_style)
+        .into()
+}
+
+fn card_title(title: &str) -> Element<'static, Message> {
+    text(title.to_owned()).size(16.0).font(bold()).into()
+}
+
+fn help_text(body: &str) -> Element<'static, Message> {
+    text(body.to_owned()).size(12.0).style(muted_text).into()
+}
+
+// ---------------------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------------------
+
+pub(super) fn keybindings_page(state: &State) -> Element<'_, Message> {
+    let kb_state = state.keybindings();
+    let busy = kb_state.busy();
+    let editable = !busy && state.can_edit();
+
+    let mut page = Column::new().width(Length::Fill).spacing(16.0);
+
+    if let Some(status) = kb_state.status() {
+        page = page.push(
+            container(text(status.to_owned()).size(13.0).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([10.0, 14.0])
+                .style(|theme: &Theme| container::Style {
+                    text_color: Some(theme.palette().text),
+                    background: Some(Background::Color(theme.palette().primary.scale_alpha(0.10))),
+                    border: bordered(theme.palette().primary.scale_alpha(0.40), 10.0),
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                }),
+        );
+    } else if busy {
+        page = page.push(help_text("Working..."));
+    }
+
+    // The manual editor lives inline under its owning action row (see
+    // `action_list`), with an above-list fallback when the current
+    // search/category filters would hide that row.
+    page = page.push(controls_card(state, editable, busy));
+    let can_confirm = state.shortcut_confirmation_available();
+    if kb_state.apply_plan().is_some() {
+        page = page.push(apply_card(kb_state, busy, editable, can_confirm));
+    }
+    if kb_state.restore_plan().is_some() {
+        page = page.push(restore_card(kb_state, busy, editable, can_confirm));
+    }
+
+    page.push(action_list(kb_state, editable)).into()
+}
+
+fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, Message> {
+    let kb_state = state.keybindings();
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(12.0)
+        .push(card_title("Find and edit shortcuts"))
+        .push(help_text(
+            "Edits are staged here and do not take effect until you preview \
+             and confirm Apply below. Choose a chord chip or Add chord to \
+             edit it manually.",
+        ))
+        .push(
+            Row::new()
+                .width(Length::Fill)
+                .spacing(12.0)
+                .align_y(Alignment::Center)
+                .push(
+                    text_input("Search actions...", kb_state.query())
+                        .id(crate::KEYBINDINGS_SEARCH)
+                        .on_input_maybe(
+                            editable.then_some(|value: String| kb(KbMessage::Search(value))),
+                        )
+                        .width(Length::Fill)
+                        .padding([7.0, 10.0]),
+                )
+                .push(action_button(
+                    if kb_state.dirty() {
+                        "Discard draft and reload"
+                    } else {
+                        "Reload keybindings"
+                    },
+                    kb(KbMessage::Reload),
+                    !editable,
+                    Tone::Normal,
+                )),
+        );
+
+    // Category pills, wrapped four to a row so they fit the narrow window.
+    let selected = kb_state.category();
+    let mut pill_options: Vec<(&str, Option<ActionCategory>)> = vec![("All actions", None)];
+    pill_options.extend(CATEGORIES.map(|category| (category_label(category), Some(category))));
+    let mut pills = Column::new().spacing(8.0);
+    for pill_row in pill_options.chunks(4) {
+        let mut row = Row::new().spacing(8.0);
+        for (label, category) in pill_row {
+            row = row.push(action_button(
+                *label,
+                kb(KbMessage::Category(*category)),
+                !editable,
+                if selected == *category {
+                    Tone::Active
+                } else {
+                    Tone::Normal
+                },
+            ));
+        }
+        pills = pills.push(row);
+    }
+    body = body.push(pills);
+
+    if let Some(draft) = kb_state.draft() {
+        let settings = draft.settings();
+
+        let mut profiles = Row::new()
+            .spacing(14.0)
+            .align_y(Alignment::Center)
+            .push(text("Profile").size(14.0));
+        for profile in ShortcutProfile::ALL {
+            profiles = profiles.push(
+                focusable(radio(
+                    profile.display_name(),
+                    profile,
+                    Some(settings.profile),
+                    move |value| kb(KbMessage::Profile(value)),
+                ))
+                .disabled(!editable)
+                .on_activate(kb(KbMessage::Profile(profile))),
+            );
+        }
+        body = body.push(profiles);
+
+        let mut modes = Row::new()
+            .spacing(14.0)
+            .align_y(Alignment::Center)
+            .push(text("OS conflicts").size(14.0));
+        for mode in ConflictMode::ALL {
+            modes = modes.push(
+                focusable(radio(
+                    conflict_mode_label(mode),
+                    mode,
+                    Some(settings.conflict_mode),
+                    move |value| kb(KbMessage::ConflictMode(value)),
+                ))
+                .disabled(!editable)
+                .on_activate(kb(KbMessage::ConflictMode(mode))),
+            );
+        }
+        body = body
+            .push(modes)
+            .push(help_text(conflict_mode_help(settings.conflict_mode)));
+    } else if !busy {
+        body = body.push(help_text(if !state.has_loaded_settings() {
+            "Settings have not loaded. Use Reload settings to try again."
+        } else if editable {
+            "Keybindings have not loaded. Use Reload keybindings to try again."
+        } else {
+            "Keybindings have not loaded."
+        }));
+    }
+
+    if kb_state.apply_plan().is_none() && kb_state.restore_plan().is_none() {
+        body = body.push(
+            Row::new()
+                .spacing(8.0)
+                .align_y(Alignment::Center)
+                .push(action_button(
+                    "Preview Apply",
+                    kb(KbMessage::PreviewApply),
+                    !editable || kb_state.draft().is_none(),
+                    Tone::Normal,
+                ))
+                .push(action_button(
+                    "Preview Restore",
+                    kb(KbMessage::PreviewRestore),
+                    !editable,
+                    Tone::Normal,
+                ))
+                .push(help_text(if kb_state.dirty() {
+                    "Unapplied changes"
+                } else {
+                    ""
+                })),
+        );
+    }
+
+    card(body)
+}
+
+// ---------------------------------------------------------------------------
+// Manual chord editor (inline under its action)
+// ---------------------------------------------------------------------------
+
+/// Duplicate-chord prompt text, distinguished by `replacing` alone (the
+/// manual editor's slot): replacing an existing chip is a true swap (the
+/// other action takes the replaced chord, named in `old_label` when the
+/// draft still shows it); appending has no old chord to give back, so it
+/// is labelled as a move.
+fn swap_prompt_text(
+    chord_text: &str,
+    other_label: &str,
+    action_label: &str,
+    replacing: bool,
+    old_label: Option<String>,
+) -> String {
+    if replacing {
+        match old_label {
+            Some(old) => format!(
+                "{chord_text} is already used by {other_label}. Swap moves it to \
+                 {action_label} and gives {other_label} the chord it replaces ({old})."
+            ),
+            None => format!(
+                "{chord_text} is already used by {other_label}. Swap moves it to \
+                 {action_label} and gives {other_label} the chord it replaces."
+            ),
+        }
+    } else {
+        format!(
+            "{chord_text} is already used by {other_label}. Move chord removes \
+             it from {other_label} and gives it to {action_label}."
+        )
+    }
+}
+
+fn manual_editor(
+    manual: &Manual,
+    editable: bool,
+    draft: Option<&Draft>,
+    replaced_chord: Option<Chord>,
+) -> Element<'static, Message> {
+    let meta = manual.action.meta();
+    let chord = manual_chord(manual);
+    let can_accept = editable && chord.is_ok();
+    // Host display names come from the draft; the canonical logical form is
+    // only a fallback for the (pre-load) case where there is no draft yet.
+    let chord_label = |chord: Chord| match draft {
+        Some(draft) => draft.chord_label(chord),
+        None => chord.format_canonical(),
+    };
+
+    let mut summary = match &chord {
+        Ok(chord) => format!("{}: {}", meta.label, chord_label(*chord)),
+        Err(_) => match manual.key {
+            Some(key) => format!(
+                "{}: choose a valid combination for {}",
+                meta.label,
+                key_label(key)
+            ),
+            None => format!("{}: choose a key", meta.label),
+        },
+    };
+    if let Some(slot) = manual.slot {
+        summary.push_str(&format!(" (replacing chord {})", slot + 1));
+    }
+
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(10.0)
+        .push(card_title(&format!("Edit chord for {}", meta.label)))
+        .push(text(summary).size(13.0).font(bold()));
+
+    // Modifier chips, named through the draft's host `modifier_label` so
+    // the primary slot reads as the host's own modifier, not `Primary`.
+    let mut chips = Row::new().spacing(8.0);
+    for modifier in LogicalModifier::ALL {
+        let held = manual.modifiers.contains(modifier);
+        let label = match draft {
+            Some(draft) => draft.modifier_label(modifier),
+            None => modifier.as_str(),
+        };
+        chips = chips.push(action_button(
+            label,
+            kb(KbMessage::ToggleModifier(modifier)),
+            !editable,
+            if held { Tone::Active } else { Tone::Normal },
+        ));
+    }
+    body = body.push(text("Modifiers").size(13.0)).push(chips).push(
+        text_input("Search keys...", &manual.key_query)
+            .on_input_maybe(editable.then_some(|value: String| kb(KbMessage::KeySearch(value))))
+            .width(Length::Fill)
+            .padding([7.0, 10.0]),
+    );
+
+    if let Err(error) = &chord
+        && manual.key.is_some()
+    {
+        body = body.push(text(error.clone()).size(12.0).style(danger_text));
+    }
+
+    // Searchable key picker.
+    let keys: Vec<KeyCode> = KeyCode::ALL
+        .iter()
+        .copied()
+        .filter(|key| key_matches(&manual.key_query, *key))
+        .collect();
+    if keys.is_empty() {
+        body = body.push(
+            text("No keys match your search.")
+                .size(12.0)
+                .style(muted_text),
+        );
+    } else {
+        let mut grid = Column::new().width(Length::Fill).spacing(4.0);
+        for row_keys in keys.chunks(6) {
+            let mut row = Row::new().spacing(4.0);
+            for key in row_keys {
+                row = row.push(action_button(
+                    key_label(*key),
+                    kb(KbMessage::SelectKey(*key)),
+                    !editable,
+                    if manual.key == Some(*key) {
+                        Tone::Active
+                    } else {
+                        Tone::Normal
+                    },
+                ));
+            }
+            grid = grid.push(row);
+        }
+        body = body.push(grid);
+    }
+
+    // Inline duplicate prompt: a true swap when replacing a chip (the other
+    // action takes the replaced chord), an explicitly labelled move when
+    // appending a new chord (there is no old chord to give back).
+    if let Some(swap) = &manual.swap {
+        let other = swap.other.meta();
+        let chord_text = chord.as_ref().map_or_else(
+            |_| {
+                manual
+                    .key
+                    .map_or_else(|| "That chord".to_owned(), |key| key.as_str().to_owned())
+            },
+            |chord| chord_label(*chord),
+        );
+        let replacing = manual.slot.is_some();
+        let old_label = replaced_chord.map(chord_label);
+        body = body.push(
+            container(
+                Column::new()
+                    .width(Length::Fill)
+                    .spacing(8.0)
+                    .push(
+                        text(swap_prompt_text(
+                            &chord_text,
+                            other.label,
+                            meta.label,
+                            replacing,
+                            old_label,
+                        ))
+                        .size(13.0)
+                        .width(Length::Fill),
+                    )
+                    .push(
+                        Row::new()
+                            .spacing(8.0)
+                            .push(action_button(
+                                if replacing { "Swap" } else { "Move chord" },
+                                kb(KbMessage::Swap),
+                                !editable,
+                                Tone::Accent,
+                            ))
+                            .push(action_button(
+                                "Cancel",
+                                kb(KbMessage::CancelDrawer),
+                                !editable,
+                                Tone::Normal,
+                            )),
+                    ),
+            )
+            .width(Length::Fill)
+            .padding([10.0, 12.0])
+            .style(|theme: &Theme| container::Style {
+                text_color: Some(theme.palette().text),
+                background: Some(Background::Color(theme.palette().warning.scale_alpha(0.12))),
+                border: bordered(theme.palette().warning.scale_alpha(0.45), 8.0),
+                shadow: iced::Shadow::default(),
+                snap: true,
+            }),
+        );
+    } else {
+        body = body.push(
+            Row::new()
+                .spacing(8.0)
+                .push(action_button(
+                    "Use this chord",
+                    kb(KbMessage::AcceptChord),
+                    !can_accept,
+                    Tone::Accent,
+                ))
+                .push(action_button(
+                    "Cancel",
+                    kb(KbMessage::CancelDrawer),
+                    !editable,
+                    Tone::Normal,
+                )),
+        );
+    }
+
+    card(body)
+}
+
+// ---------------------------------------------------------------------------
+// Action list
+// ---------------------------------------------------------------------------
+
+fn action_list(kb_state: &KbState, editable: bool) -> Element<'static, Message> {
+    let Some(draft) = kb_state.draft() else {
+        return card(
+            Column::new()
+                .width(Length::Fill)
+                .spacing(8.0)
+                .push(card_title("Shortcuts"))
+                .push(help_text("Keybindings have not loaded yet.")),
+        );
+    };
+
+    let resolved = draft.resolved();
+    let manual = kb_state.manual();
+    let editing = manual.map(|manual| manual.action);
+    let duplicates = tiler_core::shortcuts::detect_duplicates(resolved);
+
+    // The editor expands inline directly under its owning row. When the
+    // current search/category filters would hide that row, the editor is
+    // shown above the list instead so the open drawer never vanishes.
+    let owner_visible = manual.is_some_and(|manual| {
+        resolved.bindings.contains_key(&manual.action)
+            && action_matches(kb_state.query(), kb_state.category(), manual.action.meta())
+    });
+
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(16.0)
+        .push(card_title("Shortcuts"));
+
+    if let Some(manual) = manual
+        && !owner_visible
+    {
+        body = body.push(manual_editor(
+            manual,
+            editable,
+            Some(draft),
+            replaced_chord(draft, manual),
+        ));
+    }
+
+    let mut shown = 0usize;
+    for category in CATEGORIES {
+        let mut actions = resolved
+            .bindings
+            .keys()
+            .copied()
+            .filter(|action| {
+                action.meta().category == category
+                    && action_matches(kb_state.query(), kb_state.category(), action.meta())
+            })
+            .peekable();
+        if actions.peek().is_none() {
+            continue;
+        }
+
+        let mut section = Column::new().width(Length::Fill).spacing(10.0).push(
+            text(category_label(category).to_owned())
+                .size(14.0)
+                .font(bold()),
+        );
+
+        for action in actions {
+            shown += 1;
+            section = section.push(action_row(
+                draft,
+                action,
+                &duplicates,
+                editing == Some(action),
+                editable,
+            ));
+
+            if let Some(manual) = manual
+                && manual.action == action
+            {
+                section = section.push(manual_editor(
+                    manual,
+                    editable,
+                    Some(draft),
+                    replaced_chord(draft, manual),
+                ));
+            }
+        }
+
+        body = body.push(section);
+    }
+
+    if shown == 0 {
+        body = body.push(help_text("No actions match your search."));
+    }
+
+    card(body)
+}
+
+fn action_row(
+    draft: &Draft,
+    action: ActionId,
+    duplicates: &[DuplicateConflict],
+    editing: bool,
+    editable: bool,
+) -> Element<'static, Message> {
+    let meta = action.meta();
+    let chords = draft.resolved().chords(action);
+    let is_override = draft.settings().overrides.contains_key(&action);
+
+    let mut heading = Row::new()
+        .width(Length::Fill)
+        .spacing(8.0)
+        .align_y(Alignment::Center)
+        .push(text(meta.label).size(14.0).font(bold()));
+    if editing {
+        heading = heading.push(
+            container(text("Editing").size(11.0))
+                .padding([2.0, 8.0])
+                .style(|theme: &Theme| container::Style {
+                    text_color: Some(theme.palette().text),
+                    background: Some(Background::Color(theme.palette().primary.scale_alpha(0.18))),
+                    border: bordered(Color::TRANSPARENT, 999.0),
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                }),
+        );
+    }
+    if is_override {
+        heading = heading.push(help_text(if chords.is_empty() {
+            "Custom: unbound"
+        } else {
+            "Custom"
+        }));
+    }
+
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(6.0)
+        .push(heading)
+        .push(text(meta.description).size(12.0).style(muted_text));
+
+    if chords.is_empty() {
+        body = body.push(help_text(if is_override {
+            "No chord bound. Add a chord or use the profile default."
+        } else {
+            "Not bound by default."
+        }));
+    } else {
+        for (index, chord) in chords.iter().enumerate() {
+            let label = draft.chord_label(*chord);
+            let remove = format!("Remove {label}");
+            body = body.push(
+                Row::new()
+                    .spacing(8.0)
+                    .align_y(Alignment::Center)
+                    .push(action_button(
+                        label,
+                        kb(KbMessage::OpenManual(action, Some(index))),
+                        !editable,
+                        Tone::Normal,
+                    ))
+                    .push(action_button(
+                        remove,
+                        kb(KbMessage::Remove(action, index)),
+                        !editable,
+                        Tone::Normal,
+                    )),
+            );
+        }
+    }
+
+    let mut buttons = Row::new().spacing(8.0).push(action_button(
+        "Add chord",
+        kb(KbMessage::OpenManual(action, None)),
+        !editable,
+        Tone::Normal,
+    ));
+    if is_override {
+        buttons = buttons.push(action_button(
+            "Use profile default",
+            kb(KbMessage::Inherit(action)),
+            !editable,
+            Tone::Normal,
+        ));
+    }
+    body = body.push(buttons);
+
+    for conflict in draft
+        .resolved()
+        .conflicts
+        .iter()
+        .filter(|c| c.action == action)
+    {
+        let style = if conflict.is_blocker() {
+            danger_text
+        } else {
+            warning_text
+        };
+        body = body.push(
+            text(host_conflict_text(conflict, &|chord| {
+                draft.chord_label(chord)
+            }))
+            .size(12.0)
+            .style(style),
+        );
+    }
+    for dup in duplicates {
+        let other = if dup.first_action == action {
+            dup.second_action
+        } else if dup.second_action == action {
+            dup.first_action
+        } else {
+            continue;
+        };
+        body = body.push(
+            text(duplicate_warning(
+                &draft.chord_label(dup.chord),
+                action,
+                other,
+            ))
+            .size(12.0)
+            .style(warning_text),
+        );
+    }
+
+    body.into()
+}
+
+fn duplicate_warning(chord: &str, action: ActionId, other: ActionId) -> String {
+    if action == other {
+        format!("{chord} is bound more than once on this action")
+    } else {
+        format!("{chord} is also used by {}", other.meta().label)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apply / Restore staging cards
+// ---------------------------------------------------------------------------
+
+fn apply_card(
+    kb_state: &KbState,
+    busy: bool,
+    editable: bool,
+    can_confirm: bool,
+) -> Element<'static, Message> {
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(10.0)
+        .push(card_title("Apply staged changes"))
+        .push(help_text("Review these changes before applying."));
+
+    if let Some(plan) = kb_state.apply_plan() {
+        body = body.push(text("Target keymap").size(14.0).font(bold()));
+
+        // Host chord names come from the draft; canonical logical text is
+        // only the fallback if the draft has already been dropped.
+        let draft_ref = kb_state.draft();
+        let chord_label = |chord: Chord| match draft_ref {
+            Some(draft) => draft.chord_label(chord),
+            None => chord.format_canonical(),
+        };
+
+        if let Some(saved) = kb_state.saved_keymap() {
+            let changes = target_changes(&saved, &plan.target, &chord_label);
+            if changes.is_empty() {
+                body = body.push(help_text("No binding changes from the saved keymap."));
+            } else {
+                for line in changes {
+                    body = body.push(text(line).size(13.0));
+                }
+            }
+        }
+
+        let bound = plan
+            .target
+            .bindings
+            .values()
+            .filter(|chords| !chords.is_empty())
+            .count();
+        body = body.push(help_text(&format!(
+            "{bound} actions bound in the target. Profile {}, OS conflicts {}.",
+            plan.target.profile.display_name(),
+            conflict_mode_label(plan.target.conflict_mode),
+        )));
+
+        body = body.push(text("Host changes").size(14.0).font(bold()));
+        if plan.host_mutations.is_empty() {
+            body = body.push(help_text("No host OS shortcuts need to change."));
+        } else {
+            for mutation in &plan.host_mutations {
+                body = body.push(text(host_mutation_text(mutation)).size(13.0));
+            }
+        }
+
+        if !plan.blockers.is_empty() {
+            body = body.push(text("Blockers").size(14.0).font(bold()));
+            for blocker in &plan.blockers {
+                body = body.push(
+                    text(host_conflict_text(blocker, &chord_label))
+                        .size(13.0)
+                        .style(danger_text),
+                );
+            }
+            body = body
+                .push(help_text(
+                    "Resolve these blockers before applying. If a blocker asks you to \
+                     restore first, confirm the Restore preview. OmniTiler will then \
+                     prepare a new Apply preview without applying it.",
+                ))
+                .push(action_button(
+                    "Preview Restore",
+                    kb(KbMessage::PreviewRestore),
+                    !editable,
+                    Tone::Normal,
+                ));
+        }
+
+        if plan.requires_confirmation {
+            body = body.push(help_text(
+                "This plan changes host OS shortcuts and needs the confirmation below.",
+            ));
+        }
+
+        if editable && !can_confirm && plan.blockers.is_empty() {
+            body = body.push(help_text(
+                "Wait for other settings changes to finish before confirming.",
+            ));
+        }
+
+        body = body.push(
+            Row::new()
+                .spacing(8.0)
+                .push(action_button(
+                    "Confirm Apply",
+                    kb(KbMessage::ConfirmApply(kb_state.confirmation_generation())),
+                    busy || !can_confirm || !plan.blockers.is_empty(),
+                    Tone::Accent,
+                ))
+                .push(action_button(
+                    "Cancel",
+                    kb(KbMessage::CancelPreview),
+                    busy,
+                    Tone::Normal,
+                )),
+        );
+    }
+
+    card(body)
+}
+
+fn restore_card(
+    kb_state: &KbState,
+    busy: bool,
+    editable: bool,
+    can_confirm: bool,
+) -> Element<'static, Message> {
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(10.0)
+        .push(card_title("Restore OS shortcuts"))
+        .push(help_text(
+            "Restore puts back OS shortcuts OmniTiler took over, from the \
+             stored originals. Preview first: anything changed outside \
+             OmniTiler since then is kept, not overwritten.",
+        ));
+    if let Some(plan) = kb_state.restore_plan() {
+        body = body.push(text("Will restore").size(14.0).font(bold()));
+        if plan.entries.is_empty() {
+            body = body.push(help_text("Nothing to restore."));
+        } else {
+            for entry in &plan.entries {
+                body = body.push(text(entry.0.clone()).size(13.0));
+            }
+        }
+
+        if !plan.preserved_external_edits.is_empty() {
+            body = body.push(text("Will leave unchanged").size(14.0).font(bold()));
+            for edit in &plan.preserved_external_edits {
+                body = body.push(text(edit.clone()).size(13.0));
+            }
+        }
+
+        if editable && !can_confirm && !plan.entries.is_empty() {
+            body = body.push(help_text(
+                "Wait for other settings changes to finish before confirming.",
+            ));
+        }
+
+        body = body.push(
+            Row::new()
+                .spacing(8.0)
+                .push(action_button(
+                    "Confirm Restore",
+                    kb(KbMessage::ConfirmRestore(
+                        kb_state.confirmation_generation(),
+                    )),
+                    busy || !can_confirm || plan.entries.is_empty(),
+                    Tone::Accent,
+                ))
+                .push(action_button(
+                    "Cancel",
+                    kb(KbMessage::CancelPreview),
+                    busy,
+                    Tone::Normal,
+                )),
+        );
+    }
+
+    card(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use tiler_core::shortcuts::{ModifierMask, PrimaryModifierRole};
+
+    #[test]
+    fn every_catalog_category_has_a_filter() {
+        let catalog: BTreeSet<_> = ActionId::ALL
+            .iter()
+            .map(|action| action.meta().category)
+            .collect();
+        assert_eq!(CATEGORIES.into_iter().collect::<BTreeSet<_>>(), catalog);
+        assert_eq!(CATEGORIES.len(), catalog.len());
+    }
+
+    #[test]
+    fn disabled_actions_dim_the_label_border_and_background() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let active = action_button_style(&theme, Tone::Accent, button::Status::Active);
+            let disabled = action_button_style(&theme, Tone::Accent, button::Status::Disabled);
+            assert!(disabled.text_color.a < active.text_color.a);
+            assert!(disabled.border.color.a < active.border.color.a);
+            let (Some(Background::Color(active)), Some(Background::Color(disabled))) =
+                (active.background, disabled.background)
+            else {
+                panic!("action buttons should have a solid fill");
+            };
+            assert!(disabled.a < active.a);
+        }
+    }
+
+    #[test]
+    fn duplicate_warning_does_not_name_the_same_action_as_another_owner() {
+        assert_eq!(
+            duplicate_warning("Super+H", ActionId::FocusLeft, ActionId::FocusLeft),
+            "Super+H is bound more than once on this action"
+        );
+        assert_eq!(
+            duplicate_warning("Super+H", ActionId::FocusLeft, ActionId::FocusRight),
+            "Super+H is also used by Focus right"
+        );
+    }
+
+    fn chord(modifiers: ModifierMask, key: KeyCode) -> Chord {
+        Chord { modifiers, key }
+    }
+
+    fn keymap(bindings: BTreeMap<ActionId, Vec<Chord>>) -> ResolvedKeymap {
+        ResolvedKeymap {
+            profile: ShortcutProfile::Cosmic,
+            conflict_mode: ConflictMode::OverrideOs,
+            primary_role: PrimaryModifierRole::Super,
+            bindings,
+            conflicts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn search_matches_label_description_and_token_case_insensitively() {
+        let focus_left = ActionId::FocusLeft.meta();
+        assert!(action_matches("", None, focus_left));
+        assert!(action_matches("focus left", None, focus_left));
+        assert!(action_matches("WINDOW TO THE LEFT", None, focus_left));
+        assert!(action_matches("focus-left", None, focus_left));
+        assert!(!action_matches("workspace", None, focus_left));
+        // Category filter wins over a matching search.
+        assert!(!action_matches(
+            "focus",
+            Some(ActionCategory::Move),
+            focus_left
+        ));
+        assert!(action_matches(
+            "focus",
+            Some(ActionCategory::Focus),
+            focus_left
+        ));
+    }
+
+    #[test]
+    fn key_search_matches_token_label_and_aliases() {
+        assert!(key_matches("", KeyCode::KeyH));
+        assert!(key_matches("h", KeyCode::KeyH));
+        assert!(key_matches("F1", KeyCode::F12));
+        assert!(key_matches("[", KeyCode::BracketLeft));
+        assert!(key_matches("bracketleft", KeyCode::BracketLeft));
+        assert!(key_matches("enter", KeyCode::Return));
+        assert!(key_matches("esc", KeyCode::Escape));
+        assert!(!key_matches("z", KeyCode::KeyH));
+    }
+
+    #[test]
+    fn key_labels_keep_tokens_except_friendly_punctuation() {
+        assert_eq!(key_label(KeyCode::KeyH), "H");
+        assert_eq!(key_label(KeyCode::F12), "F12");
+        assert_eq!(key_label(KeyCode::ArrowLeft), "Left");
+        assert_eq!(key_label(KeyCode::Return), "Enter");
+        assert_eq!(key_label(KeyCode::BracketLeft), "[");
+        assert_eq!(key_label(KeyCode::Slash), "/");
+    }
+
+    #[test]
+    fn target_changes_reports_only_differing_actions() {
+        let primary = ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        let mut before = BTreeMap::new();
+        before.insert(ActionId::FocusLeft, vec![chord(primary, KeyCode::KeyH)]);
+        before.insert(ActionId::FocusRight, vec![]);
+        let mut after = before.clone();
+        after.insert(ActionId::FocusLeft, vec![chord(primary, KeyCode::KeyX)]);
+        after.insert(ActionId::FocusRight, vec![chord(primary, KeyCode::KeyL)]);
+
+        let lines = target_changes(&keymap(before), &keymap(after), &|chord: Chord| {
+            chord.format_canonical()
+        });
+        assert_eq!(
+            lines,
+            vec![
+                "Focus left: Primary+H -> Primary+X".to_owned(),
+                "Focus right: unbound -> Primary+L".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn swap_prompt_distinguishes_exchange_from_append_move() {
+        let primary = ModifierMask {
+            primary: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        // Replacing a chip: true exchange, the other action takes the old chord.
+        assert_eq!(
+            swap_prompt_text(
+                "Super+H",
+                "Focus left",
+                "Focus down",
+                true,
+                Some(chord(primary, KeyCode::KeyJ).format_canonical()),
+            ),
+            "Super+H is already used by Focus left. Swap moves it to \
+             Focus down and gives Focus left the chord it replaces (Primary+J)."
+        );
+        // Appending: no old chord, so it is labelled a move.
+        assert_eq!(
+            swap_prompt_text("Super+H", "Focus left", "Focus down", false, None),
+            "Super+H is already used by Focus left. Move chord removes \
+             it from Focus left and gives it to Focus down."
+        );
+    }
+
+    #[test]
+    fn mutation_text_covers_each_kind() {
+        let clear = HostMutationKind::ClearForeign {
+            holder_id: "shell".to_owned(),
+            holder_label: "GNOME Shell".to_owned(),
+            removed_chords: vec!["Super+H".to_owned()],
+            remaining_chords: vec![],
+        };
+        assert_eq!(
+            host_mutation_text(&clear),
+            "Remove Super+H from GNOME Shell"
+        );
+
+        let relocate = HostMutationKind::RelocateForeign {
+            holder_id: "shell".to_owned(),
+            holder_label: "GNOME Shell".to_owned(),
+            from_chords: vec!["Super+H".to_owned()],
+            to_chords: vec!["Super+Alt+H".to_owned()],
+            displaced_authorized_label: Some("Old binding".to_owned()),
+        };
+        assert_eq!(
+            host_mutation_text(&relocate),
+            "Move GNOME Shell from Super+H to Super+Alt+H (displaces Old binding)"
+        );
+
+        let enable = HostMutationKind::EnableNativeHolder {
+            holder_id: "shell".to_owned(),
+            holder_label: "GNOME Shell".to_owned(),
+            chord_display: "Super+H".to_owned(),
+        };
+        assert_eq!(
+            host_mutation_text(&enable),
+            "Enable GNOME Shell with Super+H"
+        );
+    }
+}

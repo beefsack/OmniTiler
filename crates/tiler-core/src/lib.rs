@@ -142,6 +142,8 @@ mod world_app_rules_tests;
 #[cfg(test)]
 mod world_automatic_focus_identity_tests;
 #[cfg(test)]
+mod world_born_bystander_tests;
+#[cfg(test)]
 mod world_born_tests;
 #[cfg(test)]
 mod world_capacity_diagnostic_tests;

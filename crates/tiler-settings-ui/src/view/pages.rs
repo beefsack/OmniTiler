@@ -3,19 +3,18 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use tiler_core::settings_catalog::{
-    self, FieldDef, FieldType, SettingsPageId, Timing, FIELD_BORDER_WIDTH,
+    self, FIELD_BORDER_WIDTH, FieldDef, FieldType, SettingsPageId, Timing,
 };
-use tiler_settings::host_backend::{
-    HealthSeverity, PlatformFieldKind, PlatformSettingsSection,
-};
+use tiler_settings::host_backend::{HealthSeverity, PlatformFieldKind, PlatformSettingsSection};
 use tiler_settings::schema_v2::PortableValue;
 
 use super::color::color_row;
 use super::focus_wrap::focusable;
+use super::keybindings::keybindings_page;
 use super::preview::appearance_preview;
 use super::{
-    NAV_WIDTH, bold, bool_of, bordered, card_style, float_of, format_number, int_of,
-    label_block, muted_text, text_of,
+    NAV_WIDTH, bold, bool_of, bordered, card_style, float_of, format_number, int_of, label_block,
+    muted_text, text_of,
 };
 use crate::state::{Message, State};
 
@@ -26,11 +25,9 @@ use crate::state::{Message, State};
 /// Root view: nav rail beside the current page.
 pub(crate) fn view(state: &State) -> Element<'_, Message> {
     let page: Element<'_, Message> = if state.is_loading() {
-        container(
-            text("Loading settings...").size(15.0).style(muted_text),
-        )
-        .center(Length::Fill)
-        .into()
+        container(text("Loading settings...").size(15.0).style(muted_text))
+            .center(Length::Fill)
+            .into()
     } else {
         page_content(state)
     };
@@ -44,9 +41,7 @@ pub(crate) fn view(state: &State) -> Element<'_, Message> {
                 .height(Length::Fill)
                 .style(|theme: &Theme| container::Style {
                     text_color: None,
-                    background: Some(Background::Color(
-                        theme.palette().text.scale_alpha(0.14),
-                    )),
+                    background: Some(Background::Color(theme.palette().text.scale_alpha(0.14))),
                     border: Border::default(),
                     shadow: iced::Shadow::default(),
                     snap: true,
@@ -65,7 +60,7 @@ fn nav_rail(state: &State) -> Element<'_, Message> {
         .spacing(4.0)
         .push(text("OmniTiler Settings").size(17.0).font(bold()))
         .push(
-            text("Changes are saved automatically.")
+            text("Ordinary settings save automatically.")
                 .size(12.0)
                 .style(muted_text),
         )
@@ -84,7 +79,8 @@ fn nav_neighbours(page: SettingsPageId) -> (SettingsPageId, SettingsPageId) {
         .iter()
         .position(|candidate| *candidate == page)
         .expect("page in ALL");
-    let previous = SettingsPageId::ALL[(index + SettingsPageId::ALL.len() - 1) % SettingsPageId::ALL.len()];
+    let previous =
+        SettingsPageId::ALL[(index + SettingsPageId::ALL.len() - 1) % SettingsPageId::ALL.len()];
     let next = SettingsPageId::ALL[(index + 1) % SettingsPageId::ALL.len()];
     (previous, next)
 }
@@ -99,22 +95,22 @@ fn nav_arrow_messages(page: SettingsPageId) -> (Message, Message) {
 fn nav_item(page: SettingsPageId, selected: bool) -> Element<'static, Message> {
     let (arrow_down, arrow_up) = nav_arrow_messages(page);
 
-    // The only `.id(..)` in the view: `main` focuses the selected item by
-    // this id (`operation::focus(page.id())`) after a Navigate message.
+    // `main` focuses the selected item by this id after a Navigate message.
     focusable(
         button(text(page.label()).size(14.0))
             .on_press(Message::Navigate(page))
             .width(Length::Fill)
             .padding([7.0, 12.0])
-            .style(move |theme: &Theme, _status: button::Status| button::Style {
-                background: selected.then(|| {
-                    Background::Color(theme.palette().primary.scale_alpha(0.18))
-                }),
-                text_color: theme.palette().text,
-                border: bordered(Color::TRANSPARENT, 8.0),
-                shadow: iced::Shadow::default(),
-                snap: true,
-            }),
+            .style(
+                move |theme: &Theme, _status: button::Status| button::Style {
+                    background: selected
+                        .then(|| Background::Color(theme.palette().primary.scale_alpha(0.18))),
+                    text_color: theme.palette().text,
+                    border: bordered(Color::TRANSPARENT, 8.0),
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                },
+            ),
     )
     .id(page.id())
     .on_activate(Message::Navigate(page))
@@ -146,10 +142,13 @@ fn page_content(state: &State) -> Element<'_, Message> {
 
     if !state.can_edit() {
         header = header.push(
-            text(
-                "These settings can't be changed right now; your saved values \
-                 are shown below.",
-            )
+            text(if page == SettingsPageId::Keybindings {
+                "Keybindings can't be edited or applied right now."
+            } else if state.has_loaded_settings() {
+                "These settings can't be changed right now; your saved values are shown below."
+            } else {
+                "Settings aren't available yet."
+            })
             .size(13.0)
             .style(muted_text),
         );
@@ -161,9 +160,7 @@ fn page_content(state: &State) -> Element<'_, Message> {
         .spacing(16.0);
 
     match page {
-        SettingsPageId::Tiling
-        | SettingsPageId::Workspaces
-        | SettingsPageId::Appearance => {
+        SettingsPageId::Tiling | SettingsPageId::Workspaces | SettingsPageId::Appearance => {
             if page == SettingsPageId::Appearance {
                 content = content.push(appearance_preview(state));
             }
@@ -177,9 +174,7 @@ fn page_content(state: &State) -> Element<'_, Message> {
                 // rendered for it, so the supported surface is State's call.
                 let fields: Vec<&FieldDef> = settings_catalog::ALL_FIELDS
                     .iter()
-                    .filter(|field| {
-                        field.section == section.id && state.value(field.id).is_some()
-                    })
+                    .filter(|field| field.section == section.id && state.value(field.id).is_some())
                     .collect();
 
                 if !fields.is_empty() {
@@ -195,9 +190,10 @@ fn page_content(state: &State) -> Element<'_, Message> {
                 }
             }
         }
-        SettingsPageId::Keybindings
-        | SettingsPageId::AppsAndGaming
-        | SettingsPageId::System => {
+        SettingsPageId::Keybindings => {
+            content = content.push(keybindings_page(state));
+        }
+        SettingsPageId::AppsAndGaming | SettingsPageId::System => {
             content = content.push(unavailable_card(page));
         }
     }
@@ -230,14 +226,16 @@ fn page_header(state: &State) -> Element<'_, Message> {
                 .padding([3.0, 10.0])
                 .style(|theme: &Theme| container::Style {
                     text_color: None,
-                    background: Some(Background::Color(
-                        theme.palette().success.scale_alpha(0.18),
-                    )),
+                    background: Some(Background::Color(theme.palette().success.scale_alpha(0.18))),
                     border: bordered(Color::TRANSPARENT, 999.0),
                     shadow: iced::Shadow::default(),
                     snap: true,
                 }),
         );
+    }
+
+    if state.page() == SettingsPageId::Keybindings {
+        return header.into();
     }
 
     header
@@ -266,11 +264,7 @@ fn error_banner(error: &str) -> Element<'_, Message> {
             .width(Length::Fill)
             .spacing(12.0)
             .align_y(Alignment::Center)
-            .push(
-                text(error.to_owned())
-                    .size(13.0)
-                    .width(Length::Fill),
-            )
+            .push(text(error.to_owned()).size(13.0).width(Length::Fill))
             .push(
                 focusable(
                     button(text("Reload settings").size(13.0))
@@ -291,9 +285,7 @@ fn error_banner(error: &str) -> Element<'_, Message> {
     .padding([10.0, 14.0])
     .style(|theme: &Theme| container::Style {
         text_color: Some(theme.palette().danger),
-        background: Some(Background::Color(
-            theme.palette().danger.scale_alpha(0.10),
-        )),
+        background: Some(Background::Color(theme.palette().danger.scale_alpha(0.10))),
         border: bordered(theme.palette().danger.scale_alpha(0.45), 10.0),
         shadow: iced::Shadow::default(),
         snap: true,
@@ -301,11 +293,7 @@ fn error_banner(error: &str) -> Element<'_, Message> {
     .into()
 }
 
-fn section_card(
-    title: &str,
-    fields: &[&FieldDef],
-    state: &State,
-) -> Element<'static, Message> {
+fn section_card(title: &str, fields: &[&FieldDef], state: &State) -> Element<'static, Message> {
     let mut body = Column::new()
         .width(Length::Fill)
         .spacing(14.0)
@@ -325,21 +313,14 @@ fn section_card(
 fn timing_line(field: &FieldDef) -> Option<Element<'static, Message>> {
     match field.timing {
         Timing::Live => None,
-        Timing::NextAdmission => Some(
-            text(field.timing_help)
-                .size(12.0)
-                .style(muted_text)
-                .into(),
-        ),
+        Timing::NextAdmission => Some(text(field.timing_help).size(12.0).style(muted_text).into()),
         Timing::Restart => Some(
             container(text(field.timing_help).size(12.0))
                 .width(Length::Fill)
                 .padding([8.0, 12.0])
                 .style(|theme: &Theme| container::Style {
                     text_color: Some(theme.palette().text),
-                    background: Some(Background::Color(
-                        theme.palette().warning.scale_alpha(0.12),
-                    )),
+                    background: Some(Background::Color(theme.palette().warning.scale_alpha(0.12))),
                     border: bordered(theme.palette().warning.scale_alpha(0.45), 8.0),
                     shadow: iced::Shadow::default(),
                     snap: true,
@@ -349,10 +330,7 @@ fn timing_line(field: &FieldDef) -> Option<Element<'static, Message>> {
     }
 }
 
-fn with_timing(
-    body: Element<'static, Message>,
-    field: &FieldDef,
-) -> Element<'static, Message> {
+fn with_timing(body: Element<'static, Message>, field: &FieldDef) -> Element<'static, Message> {
     let mut column = Column::new().width(Length::Fill).spacing(6.0).push(body);
 
     if let Some(timing) = timing_line(field) {
@@ -382,10 +360,7 @@ fn field_row(state: &State, field: &FieldDef) -> Element<'static, Message> {
                             Message::Edit(id, PortableValue::Bool(value))
                         }))
                         .disabled(!state.can_edit())
-                        .on_activate(Message::Edit(
-                            field.id,
-                            PortableValue::Bool(!current),
-                        )),
+                        .on_activate(Message::Edit(field.id, PortableValue::Bool(!current))),
                     )
                     .into(),
                 field,
@@ -394,9 +369,7 @@ fn field_row(state: &State, field: &FieldDef) -> Element<'static, Message> {
         FieldType::Enum => with_timing(enum_row(state, field), field),
         FieldType::Int => with_timing(int_slider_row(state, field), field),
         FieldType::Float => with_timing(float_slider_row(state, field), field),
-        FieldType::ColorRgb | FieldType::ColorArgb => {
-            with_timing(color_row(state, field), field)
-        }
+        FieldType::ColorRgb | FieldType::ColorArgb => with_timing(color_row(state, field), field),
     }
 }
 
@@ -431,9 +404,7 @@ fn enum_row(state: &State, field: &FieldDef) -> Element<'static, Message> {
                 option.label,
                 option.token,
                 Some(selected),
-                move |token: &'static str| {
-                    Message::Edit(id, PortableValue::Text(token.to_owned()))
-                },
+                move |token: &'static str| Message::Edit(id, PortableValue::Text(token.to_owned())),
             ))
             .disabled(!state.can_edit())
             .on_activate(Message::Edit(
@@ -459,7 +430,11 @@ fn slider_value_text(field: &FieldDef, value: f64) -> String {
 }
 
 fn float_step(field: &FieldDef) -> f64 {
-    if field.id == FIELD_BORDER_WIDTH { 0.5 } else { 1.0 }
+    if field.id == FIELD_BORDER_WIDTH {
+        0.5
+    } else {
+        1.0
+    }
 }
 
 fn int_slider_row(state: &State, field: &FieldDef) -> Element<'static, Message> {
@@ -478,7 +453,11 @@ fn int_slider_row(state: &State, field: &FieldDef) -> Element<'static, Message> 
                 .width(Length::Fill)
                 .spacing(12.0)
                 .align_y(Alignment::Center)
-                .push(Column::new().width(Length::Fill).push(label_block(field, None)))
+                .push(
+                    Column::new()
+                        .width(Length::Fill)
+                        .push(label_block(field, None)),
+                )
                 .push(text(value.to_string()).size(13.0)),
         )
         .push(
@@ -506,14 +485,8 @@ fn float_slider_row(state: &State, field: &FieldDef) -> Element<'static, Message
     let max = field.max_float.unwrap_or(0.0);
     let step = float_step(field);
     let value = float_of(state, field).clamp(min, max);
-    let decrease = Message::Edit(
-        id,
-        PortableValue::Float((value - step).clamp(min, max)),
-    );
-    let increase = Message::Edit(
-        id,
-        PortableValue::Float((value + step).clamp(min, max)),
-    );
+    let decrease = Message::Edit(id, PortableValue::Float((value - step).clamp(min, max)));
+    let increase = Message::Edit(id, PortableValue::Float((value + step).clamp(min, max)));
 
     Column::new()
         .width(Length::Fill)
@@ -523,7 +496,11 @@ fn float_slider_row(state: &State, field: &FieldDef) -> Element<'static, Message
                 .width(Length::Fill)
                 .spacing(12.0)
                 .align_y(Alignment::Center)
-                .push(Column::new().width(Length::Fill).push(label_block(field, None)))
+                .push(
+                    Column::new()
+                        .width(Length::Fill)
+                        .push(label_block(field, None)),
+                )
                 .push(text(slider_value_text(field, value)).size(13.0)),
         )
         .push(
@@ -548,9 +525,7 @@ fn float_slider_row(state: &State, field: &FieldDef) -> Element<'static, Message
 // Read-only workspace backend descriptors (no host actions here)
 // ---------------------------------------------------------------------------
 
-fn workspace_backend_card(
-    section: &PlatformSettingsSection,
-) -> Option<Element<'_, Message>> {
+fn workspace_backend_card(section: &PlatformSettingsSection) -> Option<Element<'_, Message>> {
     let mut body = Column::new()
         .width(Length::Fill)
         .spacing(10.0)
@@ -624,15 +599,19 @@ fn unavailable_card(page: SettingsPageId) -> Element<'static, Message> {
         .width(Length::Fill)
         .spacing(8.0)
         .push(
-            text(format!("{} is not available in this build yet", page.label()))
-                .size(16.0)
-                .font(bold()),
+            text(format!(
+                "{} is not available in this build yet",
+                page.label()
+            ))
+            .size(16.0)
+            .font(bold()),
         )
         .push(
             text(
-                "This first Settings slice covers Tiling, Workspaces & Displays, \
-                 and Appearance, which save automatically. Nothing on this page \
-                 can be changed yet.",
+                "Settings so far cover Tiling, Workspaces & Displays, and \
+                 Appearance (saved automatically) and Keybindings (staged \
+                 edits with explicit Apply). Nothing on this page can be \
+                 changed yet.",
             )
             .size(13.0)
             .style(muted_text),

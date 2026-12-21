@@ -84,6 +84,7 @@ fn add_float_exception(d: &mut DomainLayout, window: &str) {
                 w: 120,
                 h: 80,
             }),
+            born_fullscreen_hold: false,
         },
     );
 }

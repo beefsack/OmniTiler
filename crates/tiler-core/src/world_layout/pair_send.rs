@@ -13,7 +13,10 @@ use crate::session::{DomainKey, ObservedWindow, RefusalKind};
 use super::admission::select_admission_target;
 use super::convergence_phases::candidate_focus_stack_fallback;
 use super::focus::domain_focus_resolves;
-use super::observation::valid_observed_shapes;
+use super::observation::{
+    born_fullscreen_subject_observation_matches, exception_observation_matches,
+    valid_observed_shapes,
+};
 use super::outcome::{LayoutFailure, PairOperationFailure, PairSendKind, PairSendOutcome};
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::pair_operation::{
@@ -531,7 +534,7 @@ fn deferred_send_eligible(
     if entry.output != source_key.output || entry.workspace != source_key.workspace {
         return false;
     }
-    if !entry.floating && entry.fullscreen && !entry.maximized && !entry.sticky {
+    if born_fullscreen_subject_observation_matches(record, entry) {
         return !entry.fixed_suppress;
     }
     if entry.floating && !entry.fullscreen && !entry.maximized && !entry.sticky {
@@ -576,14 +579,10 @@ fn pair_observed_rest_match(
             let Some(entry) = by_id.get(id) else {
                 return false;
             };
-            if entry.output != key.output || entry.workspace != key.workspace {
-                return false;
-            }
-            if fixed_admission {
-                if entry.floating != exception.flags.floating {
-                    return false;
-                }
-            } else if entry.flags() != exception.flags {
+            if entry.output != key.output
+                || entry.workspace != key.workspace
+                || !exception_observation_matches(exception, entry, fixed_admission)
+            {
                 return false;
             }
         }

@@ -282,6 +282,7 @@ fn unchanged_misses_are_conservative_and_do_not_mutate() {
             DomainException {
                 flags: ExceptionFlags::none(),
                 floating_geometry: None,
+                born_fullscreen_hold: false,
             },
         );
     });

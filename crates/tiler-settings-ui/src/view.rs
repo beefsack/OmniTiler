@@ -8,9 +8,11 @@
 //! with `Release` on pointer release, which the state debounces); nothing
 //! here mutates host OS state, and there are no platform branches.
 //!
-//! Keybindings, Apps & Gaming, and System are reachable in the nav rail but
-//! render an honest "not available in this build yet" card: this slice has
-//! no real controls for them, so none are faked.
+//! Keybindings is a live staged page (manual chord editing with explicit
+//! Preview/Confirm Apply and Restore; see `keybindings`). Apps & Gaming
+//! and System are reachable in the nav rail but render an honest
+//! "not available in this build yet" card: this slice has no real controls
+//! for them, so none are faked.
 //!
 //! Keyboard support: stock iced 0.14 buttons, togglers, radios, and sliders
 //! do not participate in focus traversal (only text inputs implement
@@ -18,14 +20,16 @@
 //! lends any control a focus ring and Enter/Space activation plus arrow-key
 //! stepping, emitting the same messages a pointer would. Tab order itself
 //! is owned by the `Focusable` operations (`focus_next`/`focus_previous`),
-//! driven from `main`'s subscription; hex inputs keep their native focus.
+//! driven from `main`'s subscription. Text inputs keep their native focus.
 //!
 //! Split by responsibility: `focus_wrap` (keyboard decorator), `color`
-//! (colour editor), `preview` (Appearance live preview), and `pages` (app
-//! shell and page bodies). Shared value access and styles stay here.
+//! (colour editor), `preview` (Appearance live preview), `keybindings`
+//! (Keybindings page), and `pages` (app shell and page bodies). Shared
+//! value access and styles stay here.
 
 mod color;
 mod focus_wrap;
+mod keybindings;
 mod pages;
 mod preview;
 
@@ -63,9 +67,7 @@ fn bordered(color: Color, radius: f32) -> Border {
 fn card_style(theme: &Theme) -> container::Style {
     container::Style {
         text_color: None,
-        background: Some(Background::Color(
-            theme.palette().text.scale_alpha(0.04),
-        )),
+        background: Some(Background::Color(theme.palette().text.scale_alpha(0.04))),
         border: bordered(theme.palette().text.scale_alpha(0.12), 10.0),
         shadow: iced::Shadow::default(),
         snap: true,

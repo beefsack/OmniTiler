@@ -122,6 +122,9 @@ impl WorldLayout {
                 .find(|entry| &entry.window == subject)
                 .ok_or_else(|| refuse(RefusalKind::PartialObservation))?;
 
+            // Subject binding stays strict: this branch is the unfloat
+            // subject itself, never a bystander, so no born-hold
+            // tolerance applies here.
             let bindings_match = if fixed_admission {
                 target.floating == record.flags.floating
             } else {
@@ -325,6 +328,7 @@ impl WorldLayout {
             DomainException {
                 flags: floating_exception_flags(),
                 floating_geometry: Some(effective),
+                born_fullscreen_hold: false,
             },
         );
         candidate

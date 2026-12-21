@@ -152,6 +152,7 @@ fn sticky_exceptions_stay_on_physical_outputs_with_provenance_marks() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(float_rect_a),
+            born_fullscreen_hold: false,
         },
     );
     dom_a
@@ -172,6 +173,7 @@ fn sticky_exceptions_stay_on_physical_outputs_with_provenance_marks() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(float_rect_b),
+            born_fullscreen_hold: false,
         },
     );
     dom_b
@@ -240,6 +242,7 @@ fn rootless_sticky_only_side_still_relocates_as_empty_host() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(rect(10, 10, 200, 150)),
+            born_fullscreen_hold: false,
         },
     );
     dom_a.accepted_revision = 2;
@@ -254,6 +257,7 @@ fn rootless_sticky_only_side_still_relocates_as_empty_host() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(rect(820, 20, 200, 150)),
+            born_fullscreen_hold: false,
         },
     );
 
@@ -308,6 +312,7 @@ fn absent_opposite_side_derives_focus_cleared_rootless_sticky_stay() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(float_rect),
+            born_fullscreen_hold: false,
         },
     );
     dom_a
@@ -487,6 +492,7 @@ fn malformed_source_with_sticky_refuses_atomically() {
                 ..ExceptionFlags::none()
             },
             floating_geometry: Some(float_rect),
+            born_fullscreen_hold: false,
         },
     );
     // Corrupt topology: leaf binding points to an absent node id so side-A

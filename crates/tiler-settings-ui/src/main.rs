@@ -5,14 +5,17 @@ mod focus;
 mod state;
 mod view;
 
-use iced::keyboard::{Event as KeyEvent, Key, key::Named};
+use iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
+use tiler_core::settings_catalog::SettingsPageId;
+
+pub(crate) const KEYBINDINGS_SEARCH: &str = "settings-keybindings-search";
 
 fn main() -> iced::Result {
     iced::application(state::boot, update, view::view)
         .title("OmniTiler Settings")
         .subscription(|_| {
             iced::Subscription::batch([
-                iced::event::listen_with(tab_traversal),
+                iced::event::listen_with(keyboard_shortcuts),
                 iced::window::close_requests().map(|_| state::Message::CloseRequested),
             ])
         })
@@ -28,6 +31,29 @@ fn main() -> iced::Result {
 fn update(state: &mut state::State, message: state::Message) -> iced::Task<state::Message> {
     if let state::Message::TraverseFocus(backwards) = message {
         return focus::traverse(backwards);
+    }
+
+    if let state::Message::Keybindings(action) = &message {
+        match action.as_ref() {
+            state::keybindings::Message::FocusSearch => {
+                return if state.page() == SettingsPageId::Keybindings {
+                    iced::widget::operation::focus(KEYBINDINGS_SEARCH).chain(
+                        iced::widget::operation::snap_to(
+                            focus::PAGE_SCROLL,
+                            iced::widget::operation::RelativeOffset::START,
+                        ),
+                    )
+                } else {
+                    iced::Task::none()
+                };
+            }
+            state::keybindings::Message::CancelDrawer
+                if state.page() != SettingsPageId::Keybindings =>
+            {
+                return iced::Task::none();
+            }
+            _ => {}
+        }
     }
 
     let navigation = match message {
@@ -51,12 +77,30 @@ fn update(state: &mut state::State, message: state::Message) -> iced::Task<state
     }
 }
 
-fn tab_traversal(
+fn keyboard_shortcuts(
     event: iced::Event,
     status: iced::event::Status,
     _: iced::window::Id,
 ) -> Option<state::Message> {
+    use state::keybindings::Message as Keybindings;
+
     match event {
+        iced::Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Character(key),
+            modifiers,
+            repeat: false,
+            ..
+        }) if modifiers == Modifiers::COMMAND && key.eq_ignore_ascii_case("f") => Some(
+            state::Message::Keybindings(Box::new(Keybindings::FocusSearch)),
+        ),
+        iced::Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Named(Named::Escape),
+            modifiers,
+            repeat: false,
+            ..
+        }) if modifiers.is_empty() => Some(state::Message::Keybindings(Box::new(
+            Keybindings::CancelDrawer,
+        ))),
         iced::Event::Keyboard(KeyEvent::KeyPressed {
             key: Key::Named(Named::Tab),
             modifiers,

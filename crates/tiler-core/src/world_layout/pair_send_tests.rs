@@ -250,6 +250,7 @@ fn deferred_exception_send_preserves_flags_geometry_and_follow_stay() {
                 sticky: false,
             },
             floating_geometry: Some(float_rect),
+            born_fullscreen_hold: false,
         },
     );
     src_dom
@@ -409,6 +410,7 @@ fn source_seed_hidden_closed_and_nonconsuming_install_on_refusal() {
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     tgt_dom.automatic_fixed.insert(win("w_missing_exc"));

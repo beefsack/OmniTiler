@@ -169,6 +169,7 @@ fn update_gaps_invalid_gap_rolls_back_and_exception_only_adopts_or_retires() {
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     domain.accepted_revision = 7;
@@ -330,6 +331,7 @@ fn reconcile_relocates_source_preserving_revision_history_and_key_derived_home()
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     let history = source.focus_history.clone();

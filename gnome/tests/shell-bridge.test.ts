@@ -6,7 +6,7 @@
 // shell-presentation.test.ts; shared fakes and harness live under
 // tests/support.
 
-import { describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import Gio from "gi://Gio";
@@ -23,7 +23,7 @@ import { gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "..
 import { applyHost as realApplyHost } from "../src/shell-host";
 import type { WorldAfterShown, WorldReply } from "../../ts/world-client/src/index";
 import { FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
-import { installFakeGlobal } from "./support/shell-harness";
+import { cleanGlobal, installFakeGlobal } from "./support/shell-harness";
 import { gjsFake } from "./gjs/state";
 
 describe("compat maximize branches", () => {
@@ -54,7 +54,6 @@ describe("compat maximize branches", () => {
         assert.equal(readMaximized(halfH), true);
         const halfV = new FakeWindow(5, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         halfV.maximizedV = true;
-        halfV.is_maximized = (): boolean => false;
         assert.equal(halfV.is_maximized(), false);
         assert.equal(readMaximizedFlags(halfV), 2);
         assert.equal(readMaximized(halfV), true);
@@ -1617,6 +1616,24 @@ describe("primary-only member pin safety", () => {
 });
 
 describe("follow send view actuation", () => {
+    const selectorKey = "workspaces-only-on-primary";
+    let priorSelector: boolean | undefined;
+    let fakeGlobal: Record<string, unknown> | undefined;
+    beforeEach(() => {
+        priorSelector = gjsFake.mutterBooleans.get(selectorKey);
+    });
+    afterEach(() => {
+        if (fakeGlobal !== undefined) {
+            cleanGlobal(fakeGlobal);
+            fakeGlobal = undefined;
+        }
+        if (priorSelector === undefined) {
+            gjsFake.mutterBooleans.delete(selectorKey);
+        } else {
+            gjsFake.mutterBooleans.set(selectorKey, priorSelector);
+        }
+    });
+
     // Finding 5 (phys5): an inline send-relative with follow:true moved
     // the member w0->w1 but the native current stayed w0. Core carries
     // the follow view on the window transfer (follow:true) plus the
@@ -1693,7 +1710,7 @@ describe("follow send view actuation", () => {
         runtime.workspaceIds.seed(wsA1 as WorkspaceLike, "wa1");
         runtime.workspaceIds.seed(wsA2 as WorkspaceLike, "wa2");
         runtime.viewDispatched = state.dispatched;
-        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        gjsFake.mutterBooleans.set(selectorKey, true);
         runtime.mutterSettings = opts.selectorNull === true
             ? null
             : new Gio.Settings({ schema_id: MUTTER_SCHEMA });
@@ -1701,8 +1718,8 @@ describe("follow send view actuation", () => {
         const display = new FakeDisplay(manager, [win, ...(win51 !== null ? [win51] : [])], null);
         display.get_primary_monitor = (): number => 0;
         display.get_current_time = (): number => 42;
-        const scope = installFakeGlobal(display, manager);
-        scope.backend = {
+        fakeGlobal = installFakeGlobal(display, manager);
+        fakeGlobal.backend = {
             get_monitor_manager: (): FakeMonitorManager => monitorManager,
             get_stage: (): unknown => null,
         };

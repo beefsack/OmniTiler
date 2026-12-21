@@ -334,6 +334,7 @@ fn sticky_query_mutators_are_revision_neutral_and_validate_exceptions() {
                 maximized: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     dom.exceptions.insert(
@@ -346,6 +347,7 @@ fn sticky_query_mutators_are_revision_neutral_and_validate_exceptions() {
                 maximized: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     dom.minimized_slots.insert(
@@ -470,6 +472,7 @@ fn validate_topology_accepts_valid_and_rejects_invalid_domain_cases() {
         DomainException {
             flags: ExceptionFlags::none(),
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     assert!(!overlap.validate_topology());

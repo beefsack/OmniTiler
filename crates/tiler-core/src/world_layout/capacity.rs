@@ -90,6 +90,7 @@ pub(super) fn repair_domain_candidate(
                     sticky: false,
                 },
                 floating_geometry: frame,
+                born_fullscreen_hold: false,
             },
         );
         domain.capacity_floats.insert(victim.clone());

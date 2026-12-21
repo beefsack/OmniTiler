@@ -52,6 +52,24 @@ impl ClassificationDomains<'_> {
         }
     }
 
+    fn clear_born_fullscreen_hold(&mut self, id: &WindowId) {
+        match self {
+            Self::Single(domain) => {
+                if let Some(exception) = domain.exceptions.get_mut(id) {
+                    exception.born_fullscreen_hold = false;
+                }
+            }
+            Self::Pair { source, target, .. } => {
+                if let Some(exception) = source.exceptions.get_mut(id) {
+                    exception.born_fullscreen_hold = false;
+                }
+                if let Some(exception) = target.exceptions.get_mut(id) {
+                    exception.born_fullscreen_hold = false;
+                }
+            }
+        }
+    }
+
     fn insert_exception(&mut self, entry: &ObservedWindow, exception: DomainException) {
         match self {
             Self::Single(domain) => {
@@ -86,6 +104,17 @@ pub(super) fn floating_exception(geometry: Option<Rect>) -> DomainException {
             sticky: false,
         },
         floating_geometry: geometry,
+        born_fullscreen_hold: false,
+    }
+}
+
+/// Slotless born-fullscreen hold: the same floating placeholder, stamped
+/// with internal hold provenance so observation matching can tell it from a
+/// genuine float whose truthful observation is non-floating fullscreen.
+pub(super) fn born_fullscreen_exception() -> DomainException {
+    DomainException {
+        born_fullscreen_hold: true,
+        ..floating_exception(None)
     }
 }
 
@@ -170,6 +199,8 @@ pub(super) fn classify_observed_windows(
         let was_automatic = automatic_fixed.contains(id);
         let fixed_now = is_fixed_size_with(entry.hints, fixed_predicate);
         if fixed_admission && was_automatic && !suppressed && !overridden {
+            // Kept as an automatic fixed float: any born hold is spent.
+            domains.clear_born_fullscreen_hold(id);
             flags_adopted += 1;
             continue;
         }
@@ -181,6 +212,10 @@ pub(super) fn classify_observed_windows(
             && fixed_now
         {
             automatic_fixed.insert(id.clone());
+            // Kept as an automatic fixed float: any born hold is spent, so
+            // a later non-floating fullscreen observation mismatches like
+            // any genuine float instead of riding the hold tolerance.
+            domains.clear_born_fullscreen_hold(id);
             flags_adopted += 1;
             continue;
         }
@@ -195,10 +230,16 @@ pub(super) fn classify_observed_windows(
         flags_adopted += 1;
     }
 
-    // Sticky observations adopt automatics as intentional.
+    // Sticky observations adopt automatics as intentional. A hold
+    // observed truthfully floating is an ordinary float from here:
+    // spend the born provenance so only the placeholder-truthful shape
+    // binds it afterwards.
     for (id, entry) in observed_by_id {
         if entry.sticky && automatic_fixed.contains(*id) {
             automatic_fixed.remove(*id);
+        }
+        if entry.floating {
+            domains.clear_born_fullscreen_hold(id);
         }
     }
 
@@ -258,7 +299,7 @@ pub(super) fn classify_observed_windows(
         if !entry.fullscreen || entry.floating {
             continue;
         }
-        domains.insert_exception(entry, floating_exception(None));
+        domains.insert_exception(entry, born_fullscreen_exception());
         flags_adopted += 1;
     }
 

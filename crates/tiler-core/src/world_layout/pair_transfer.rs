@@ -172,6 +172,7 @@ pub(super) fn stage_capacity_float_on_pair(
                 sticky: false,
             },
             floating_geometry: mover_frame,
+            born_fullscreen_hold: false,
         },
     );
     let prior_durable = pair.source.retained_float_geometry.remove(mover_window);

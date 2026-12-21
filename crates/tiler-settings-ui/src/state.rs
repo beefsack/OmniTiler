@@ -45,6 +45,15 @@
 //! is not exposed at all there, and the live scope shown comes from the
 //! Mutter read in `workspace_sections()`, not from a stored restart field.
 //!
+//! Shortcut (Keybindings) work runs on a disjoint staged lane
+//! ([`keybindings`]): the parent serialises its effects against the
+//! ordinary save+readback lane so shortcut writes can never race an
+//! ordinary save, a pending close waits for an explicit shortcut
+//! execute to settle, and queued ordinary edits flush once shortcut
+//! work completes. Snapshot adoption/discard on the ordinary lane
+//! resets `edit_origin_page` so stale edit origins never bind
+//! feedback.
+//!
 //! Composition pairs each concrete backend with its support facts (see
 //! `ComposedBackend`): the GNOME backend carries `GNOME_EXCLUDED_FIELDS`
 //! from the moment it is composed, so loads inject the static slice
@@ -60,6 +69,9 @@ use tiler_settings::host_backend::{
 };
 use tiler_settings::schema_v2::{OrdinarySettingsDraft, PortableValue, RevisionToken};
 use tiler_settings::storage::{LoadedSettings, SettingsStoreError};
+
+pub(crate) mod keybindings;
+mod keybindings_lane;
 
 #[cfg(target_os = "linux")]
 use tiler_settings::linux_gnome::GnomeSettingsError;
@@ -102,8 +114,8 @@ fn lock_backend(slot: &BackendSlot) -> std::sync::MutexGuard<'_, Option<Composed
 
 /// Messages the view and the effect runner send to the reducer.
 ///
-/// The first seven variants are the view contract. The rest are internal:
-/// widgets must not construct them.
+/// The first seven variants plus `Keybindings` are the view contract.
+/// The rest are internal: widgets must not construct them.
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     /// Show another canonical page. Carries no feedback of its own.
@@ -149,6 +161,10 @@ pub(crate) enum Message {
     DebounceElapsed(u64),
     /// Internal: the saved-indicator timer elapsed for this generation.
     SavedElapsed(u64),
+    /// Keybindings-page message, forwarded to the staged shortcut
+    /// reducer in [`keybindings`]. Its effects are serialised against
+    /// the ordinary lane (see `apply_keybindings`).
+    Keybindings(Box<keybindings::Message>),
 }
 
 /// Why a load was started; determines how its result is adopted.
@@ -213,6 +229,9 @@ pub(crate) enum Effect {
     },
     /// Close finished (all requested saves settled).
     CloseWindow,
+    /// Run one staged-shortcut operation through the keybindings
+    /// runner; the outcome returns as `Message::Keybindings`.
+    Keybindings(keybindings::Effect),
 }
 
 /// Inline error. `page: None` is global (load/unsupported) and shows on
@@ -274,6 +293,12 @@ pub(crate) struct State {
     /// Current read-only Workspaces platform sections from the last load.
     workspace_sections: Vec<PlatformSettingsSection>,
     backend: BackendSlot,
+    /// Staged shortcut state for the Keybindings page (disjoint lane).
+    keybindings: keybindings::State,
+    /// The one shortcut effect waiting for the ordinary lane to
+    /// settle (the child reducer allows a single operation in
+    /// flight, so one slot is the whole queue).
+    pending_kb_effect: Option<keybindings::Effect>,
 }
 
 impl Default for State {
@@ -302,6 +327,8 @@ impl Default for State {
             excluded_fields: &[],
             workspace_sections: Vec::new(),
             backend: Arc::new(Mutex::new(None)),
+            keybindings: keybindings::State::default(),
+            pending_kb_effect: None,
         }
     }
 }
@@ -362,6 +389,37 @@ impl State {
     #[must_use]
     pub(crate) fn workspace_sections(&self) -> &[PlatformSettingsSection] {
         &self.workspace_sections
+    }
+
+    /// Staged shortcut state for the Keybindings page.
+    #[must_use]
+    pub(crate) fn keybindings(&self) -> &keybindings::State {
+        &self.keybindings
+    }
+
+    /// Whether an authoritative ordinary snapshot is currently held
+    /// (false before the first successful load and after a failed
+    /// initial load).
+    #[must_use]
+    pub(crate) fn has_loaded_settings(&self) -> bool {
+        self.loaded
+    }
+
+    /// Only confirm on Keybindings while both lanes are idle and no close
+    /// is pending, so a host write cannot queue behind ordinary activity.
+    /// A loaded, editable state is required too: a confirm delivered
+    /// while awaiting reload (or before any snapshot) must not start a
+    /// host write the view would no longer show as available.
+    #[must_use]
+    pub(crate) fn shortcut_confirmation_available(&self) -> bool {
+        self.page == SettingsPageId::Keybindings
+            && self.loaded
+            && !self.awaiting_reload
+            && !self.loading
+            && self.in_flight.is_none()
+            && !self.close_pending
+            && !self.keybindings.busy()
+            && self.pending_kb_effect.is_none()
     }
 
     fn is_excluded(&self, field_id: &str) -> bool {
@@ -442,10 +500,20 @@ impl State {
     /// Pure reducer: apply one message, return the effects to run. No I/O,
     /// no clock, no backend access - timer completions arrive as messages.
     pub(crate) fn apply(&mut self, message: Message) -> Vec<Effect> {
-        match message {
+        let mut effects = match message {
             Message::Navigate(page) => {
                 self.page = page;
-                Vec::new()
+                let mut effects = Vec::new();
+                if page == SettingsPageId::Keybindings && !self.close_pending {
+                    // Lazy-load shortcuts on first entry. Before the
+                    // initial load composes the backend this only
+                    // records the want; `on_load_finished` flushes it.
+                    let kb_effects = self.keybindings.on_enter(self.loaded);
+                    for effect in kb_effects {
+                        self.dispatch_kb_effect(effect, &mut effects);
+                    }
+                }
+                effects
             }
             Message::Edit(field, value) => {
                 let mut effects = Vec::new();
@@ -494,14 +562,27 @@ impl State {
                     // startup load and close now.
                     return vec![Effect::CloseWindow];
                 }
+                // Retire any queued read-only preview now, before the
+                // save flush below and before the post-save reconcile
+                // runs: settling it later (e.g. in drain, after
+                // reconcile) would leave the reconcile's save blocked
+                // behind the still-busy preview and strand queued
+                // ordinary edits with no save or close to follow.
+                self.settle_droppable_pending_preview();
                 // Flush a pending debounce now. Unsubmitted hex text is
                 // deliberately not committed: it never entered the draft.
                 self.cancel_debounce();
                 let mut effects = Vec::new();
                 self.try_start_save(&mut effects);
-                if !effects.is_empty() || self.in_flight.is_some() || self.loading {
-                    // A save/reconcile/reload is already running; its
-                    // completion handler finishes the close.
+                if !effects.is_empty()
+                    || self.in_flight.is_some()
+                    || self.loading
+                    || self.keybindings.busy()
+                    || self.pending_kb_effect.is_some()
+                {
+                    // A save/reconcile/reload or an explicit shortcut
+                    // execute is already running; its completion
+                    // handler finishes the close.
                     return effects;
                 }
                 // An awaiting-reload state here is clean (queued edits are
@@ -521,6 +602,8 @@ impl State {
                     .is_some_and(|persisted| self.draft != *persisted);
                 if self.loading
                     || self.in_flight.is_some()
+                    || self.keybindings.busy()
+                    || self.pending_kb_effect.is_some()
                     || self.close_pending
                     || self.debounce_pending
                     || dirty
@@ -587,6 +670,7 @@ impl State {
             }
             Message::LoadFinished { purpose, outcome } => self.on_load_finished(purpose, outcome),
             Message::SaveFinished { save_id, outcome } => self.on_save_finished(save_id, outcome),
+            Message::Keybindings(message) => self.apply_keybindings(*message),
             Message::DebounceElapsed(generation) => {
                 let mut effects = Vec::new();
                 if generation == self.slide_generation && self.debounce_pending {
@@ -601,7 +685,13 @@ impl State {
                 }
                 Vec::new()
             }
+        };
+        // Never close over a shortcut operation in flight or queued:
+        // its completion handler emits the close once it settles.
+        if self.keybindings.busy() || self.pending_kb_effect.is_some() {
+            effects.retain(|effect| !matches!(effect, Effect::CloseWindow));
         }
+        effects
     }
 
     /// Validate and apply one optimistic edit to the draft. On refusal the
@@ -665,7 +755,13 @@ impl State {
     /// completion handler saves the queue), and while authoritative state
     /// must be reread first.
     fn try_start_save(&mut self, effects: &mut Vec<Effect>) {
-        if !self.loaded || self.loading || self.awaiting_reload || self.in_flight.is_some() {
+        if !self.loaded
+            || self.loading
+            || self.awaiting_reload
+            || self.in_flight.is_some()
+            || self.keybindings.busy()
+            || self.pending_kb_effect.is_some()
+        {
             return;
         }
         let (Some(persisted), Some(token)) = (&self.persisted, &self.token) else {
@@ -691,14 +787,28 @@ impl State {
     }
 
     fn on_load_finished(&mut self, purpose: LoadPurpose, outcome: LoadOutcome) -> Vec<Effect> {
-        match outcome {
+        let was_ready = matches!(outcome, LoadOutcome::Ready { .. });
+        let mut effects = match outcome {
             LoadOutcome::Ready {
                 loaded,
                 excluded_fields,
                 workspace_sections,
             } => self.on_load_ready(purpose, *loaded, excluded_fields, workspace_sections),
             LoadOutcome::Failed(message) => self.on_load_failed(purpose, message),
+        };
+        // A completed ordinary load may have composed the backend the
+        // Keybindings page was waiting on, and settling the ordinary
+        // lane frees the serialisation lane for queued shortcut work.
+        // Once a close is pending no lazy load starts: the close
+        // completes from the reconcile above instead.
+        if was_ready && !self.close_pending && self.page == SettingsPageId::Keybindings {
+            let kb_effects = self.keybindings.on_backend_ready();
+            for effect in kb_effects {
+                self.dispatch_kb_effect(effect, &mut effects);
+            }
         }
+        self.drain_kb_effects(&mut effects);
+        effects
     }
 
     fn on_load_ready(
@@ -729,6 +839,7 @@ impl State {
                 });
                 self.loaded = true;
                 self.awaiting_reload = false;
+                self.edit_origin_page = None;
                 self.token = Some(new_token);
                 self.cancel_debounce();
                 self.clear_saved();
@@ -755,6 +866,7 @@ impl State {
                 self.token = Some(new_token);
                 self.loaded = true;
                 self.awaiting_reload = false;
+                self.edit_origin_page = None;
                 // Keep the save guidance visible after the reread lands.
                 if self.error.is_none() {
                     self.error = refusal_note.map(|text| ErrorState {
@@ -832,6 +944,7 @@ impl State {
                 self.cancel_debounce();
                 self.draft = verified.unwrap_or_default();
                 self.awaiting_reload = true;
+                self.edit_origin_page = None;
                 self.clear_saved();
                 self.error = Some(ErrorState {
                     text: "Your change may have been saved, but the latest \
@@ -913,6 +1026,7 @@ impl State {
             self.draft = persisted;
         }
         self.awaiting_reload = true;
+        self.edit_origin_page = None;
         self.loading_purpose = Some(LoadPurpose::AfterSaveFailure);
         self.loading = true;
         self.clear_saved();
@@ -962,6 +1076,7 @@ impl State {
             self.token = Some(new_token);
             self.loaded = true;
             self.awaiting_reload = false;
+            self.edit_origin_page = None;
             self.close_pending = false;
             self.clear_saved();
             self.error = Some(ErrorState {
@@ -987,6 +1102,9 @@ impl State {
 
         let mut effects = Vec::new();
         let dirty = self.draft != *self.persisted.as_ref().expect("just set");
+        if !dirty {
+            self.edit_origin_page = None;
+        }
         // A still-pending slider debounce defers the follow-up save: the
         // readback must not fire a write mid-drag. The pending timer (or
         // a release/edit/hex commit, which cancel the debounce) starts
@@ -1062,6 +1180,7 @@ impl State {
                 Some(id) => iced::window::close(id),
                 None => iced::Task::none(),
             }),
+            Effect::Keybindings(keybindings_effect) => self.keybindings_task(keybindings_effect),
         }
     }
 }

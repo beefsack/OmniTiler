@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use crate::contract::MAX_REVISION;
 use crate::directional::{Node, NodeId, OutputId, WorkspaceId};
 use crate::geometry::Rect;
-use crate::session::{ExceptionFlags, ObservedWindow};
+use crate::session::{ExceptionFlags, ObservedWindow, OutputDomain};
 
 use super::*;
 
@@ -79,6 +79,7 @@ fn float_bit_layout() -> WorldLayout {
                 sticky: false,
             },
             floating_geometry: None,
+            born_fullscreen_hold: false,
         },
     );
     domain.automatic_fixed.insert(WindowId("w1".to_owned()));
@@ -937,5 +938,94 @@ fn capacity_float_records_durable_fixed_tile_override_without_hints() {
     assert!(
         layout.has_fixed_tile_override(&k, &w2),
         "durable override survives capacity float and hint loss"
+    );
+}
+
+#[test]
+fn born_fullscreen_fixed_exit_spends_hold_and_commits() {
+    // Layout-level fixed-exit regression. Report-level classification
+    // latches plain fixed-hints facts as automatic floating first, so
+    // the fixed branch in `classify_observed_windows` (non-floating
+    // entry + fixed hints) is only reachable with layout-level
+    // observed snapshots; this drives real convergence from a
+    // fullscreen birth instead of seeding candidate state.
+    let k = key();
+    let holder = WindowId("w-fs".to_owned());
+    let sibling = WindowId("w-a".to_owned());
+    let mut layout = WorldLayout::new();
+    layout.set_fixed_size_admission(true);
+    let dom = OutputDomain {
+        id: OutputId("out".to_owned()),
+        workspace: WorkspaceId("ws".to_owned()),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 1200,
+            h: 800,
+        },
+        gap: 0,
+        adjacent: std::collections::BTreeMap::new(),
+    };
+    let mut born = observed_window("w-fs", false);
+    born.fullscreen = true;
+    layout
+        .converge_fresh_domain(&dom, 0, &[observed_window("w-a", false), born], None)
+        .expect("fullscreen birth converges");
+    let domain = layout.domain(&k).expect("fresh domain retained");
+    let minted = domain
+        .exceptions
+        .get(&holder)
+        .expect("born fullscreen mints an exception");
+    assert!(
+        minted.born_fullscreen_hold,
+        "birth stamps the born hold: {minted:?}"
+    );
+    assert!(
+        domain.leaves.contains_key(&sibling),
+        "sibling tiles beside the holder: {:?}",
+        domain.leaves
+    );
+    let birth_revision = domain.accepted_revision;
+
+    let mut exit = observed_window("w-fs", false);
+    exit.hints = crate::size_hints::WindowSizeHints {
+        min_w: Some(640),
+        min_h: Some(480),
+        max_w: Some(640),
+        max_h: Some(480),
+    };
+    layout
+        .converge_domain(
+            &k,
+            &[observed_window("w-a", false), exit],
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("fixed exit converges");
+    let domain = layout.domain(&k).expect("domain retained");
+    let spent = domain
+        .exceptions
+        .get(&holder)
+        .expect("fixed exit keeps an automatic exception");
+    assert!(
+        !spent.born_fullscreen_hold,
+        "fixed exit spends the born hold: {spent:?}"
+    );
+    assert!(
+        domain.automatic_fixed.contains(&holder),
+        "fixed exit latches the automatic fixed float: {:?}",
+        domain.automatic_fixed
+    );
+    assert!(
+        domain.accepted_revision > birth_revision,
+        "the spend commits in a new revision ({} -> {})",
+        birth_revision,
+        domain.accepted_revision
+    );
+    let mut fs_again = observed_window("w-fs", false);
+    fs_again.fullscreen = true;
+    assert!(
+        !super::super::observation::exception_observation_matches(spent, &fs_again, true),
+        "spent hold must not bind a non-floating fullscreen re-observation"
     );
 }
