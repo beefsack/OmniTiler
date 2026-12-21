@@ -18,10 +18,10 @@ fixture protocol and limits are in the
 | Broker D-Bus interface `com.omnitiler.Planner1` | Shared Linux broker; the extension connects asynchronously and watches for owner changes |
 | Diagnostics journal scrub for `[omnitiler]` on the exact Shell unit | The extension emits the marker; verbose extension diagnostics use its `debug-logging` schema key |
 | Fixture Wayland `app_id` `OmniTilerTestWindow` | Landed; see [Fixture-First](#fixture-first-live-tests) |
-| `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; M2 workspace commands and keybindings, M3 overlays, and M4 lock and recovery are implemented; real-session acceptance is pending |
+| `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; M2 workspace commands and keybindings, M3 overlays, and M4 lock and recovery are implemented; [real-session evidence](#live-evidence) covers M1 and parts of M2-M4 |
 | `just dev-gnome` | Build and stage a user-local install or start a separate devkit/nested instance |
 | Private fixture iteration | Verified with `--devkit` on GNOME 51.1: the extension was active and the owned planner bound. Dismiss the overview in the devkit viewer before spawning fixtures; the extension defers frame writes while it is visible. Two fixtures tiled without overlap, and closing one expanded the survivor. |
-| Real GNOME 48+ Wayland tiling, close and reflow | Pending the [real-session leg](#real-session-m1-acceptance) |
+| Real GNOME Wayland tiling, close and reflow | Passed with scoped fixtures on the [GNOME 51 series](#live-evidence) |
 
 ## Safety And Hygiene
 
@@ -133,7 +133,8 @@ then proved fixed.
   positional and can renumber after a close.
 
 A two-output devkit result is reproduction and development evidence. The D1
-real-session leg on physical outputs is still required.
+follow-send retest on physical outputs passed separately; see
+[Live Evidence](#live-evidence).
 
 ## Real-Session M1 Acceptance
 
@@ -616,3 +617,31 @@ uncertainty, retaining `unknown`/`unsupported` where the fixture reports them.
 Do not inject synthetic captures into the live broker; decode and stamp proofs
 stay offline. Physical chords, display, game, and lock/unlock acceptance
 remain user-observed.
+
+### 2026-12-21 to 2026-12-22: Two-output real session
+
+GNOME 51-series Wayland, fixture-only, with physical user input, a scaled
+primary and a static secondary. The 2026-12-22 manual retest ran
+[`0ba9a627`](https://github.com/beefsack/OmniTiler/commit/0ba9a62795a09a710f3a2dd54ee1f9a4a6f0fd22)
+with `workspaces-only-on-primary` and `dynamic-workspaces` both enabled. These
+results cover only the listed legs, not full M2-M4 acceptance or the GNOME 48
+floor.
+
+| Leg | Result |
+| --- | --- |
+| M1 capture, apply and reflow | Pass: after relogin, scoped fixtures tiled without overlap, and survivors reflowed on close. Broker-owner recovery is recorded under M4.5. |
+| M2 F4, F5, F6 and focus-left | Pass on [`b60af78b`](https://github.com/beefsack/OmniTiler/commit/b60af78b62b5cf2a14e8d51915ac9e707e38be9e): unmaximize restored the tile; send with follow switched to the destination workspace (with a brief cosmetic resize on arrival); title changes alone did not wake the idle extension; focus-left worked. |
+| M2 D1 static-secondary follow sends | Pass after [`9bde3e98`](https://github.com/beefsack/OmniTiler/commit/9bde3e985a1bd7e1de3d8d074a2768e97bc3f4a6): numbered follow sends from the static secondary and directional output follow sends in both directions. |
+| M2 fullscreen slot and native workspace switch | Pass on retest after [`3e3d09f3`](https://github.com/beefsack/OmniTiler/commit/3e3d09f3d710442c004a223703ef35f79008914d). A fullscreen fixture kept its tiled slot while a sibling was sent with follow to workspace 2 and back, then returned to its original frame when windowed. Native next/previous workspace switching preserved the stacked layout without visible jumping. Both paths had failed earlier. |
+| M2 native restore and move-to-monitor | Pass: a fixture restored from minimize returned to its previous tile; native move-to-monitor tiled a fixture on the secondary and returned it to its previous tile on the primary. |
+| M3 border, underlay and pager | Pass for the border, underlay and native workspace pager checks exercised. This does not establish full restack, Overview, fullscreen, stale-row or teardown coverage. |
+| M2 drag / M3 drop preview | The preview had failed earlier; retest passed after [`3413fc5b`](https://github.com/beefsack/OmniTiler/commit/3413fc5bd25e66ae64fbeccdc2dc3c2bc8768366). The user saw the preview where the window landed. Escape mid-drag cleared it and left the layout unchanged; closing the dragged fixture cleared it and the survivors reflowed. A drag to the secondary committed without leaving a preview behind. |
+| M4.1-M4.2 lock/unlock and close while locked | Unverifiable in this session: the GNOME lock screen was unavailable. |
+| M4.3 sleep/wake | Earlier: the session rebound, but two fixtures swapped outputs. On retest, all fixtures stayed on their outputs in one trial with the broker stopped and one with it running. In the running trial the session rebound and frames were already at target. The swap did not recur; its cause remains undetermined. |
+| M4.4 hotplug | Pass in one disconnect/reconnect of the secondary. On disconnect its fixture joined the primary and all three tiled; on reconnect it returned to the secondary and both outputs retiled. Each edge retired the session and rebound in about half a second. Transient log noise before retirement: Mutter monitor-index assertions on disconnect and a burst of `report-encode-refused` warnings on reconnect. |
+| M4.5 broker restart | Pass: the extension picked up the restarted broker without being re-enabled. |
+| M4.6 preferences | Workspace scope passed; full Settings readback was unverifiable without the installed app. |
+| M4.7 debug logging | Pass: verbose fixture records followed the off/on/off toggle without a restart. |
+| M4.8 journal export | CLI diagnostics passed; full Settings export was not exercised. |
+| M4.9 full Settings launcher | Unavailable-state check passed without the desktop entry; installed launch was not exercised. |
+| M4.10-M4.11 shortcut recovery and appearance | Not run. |
