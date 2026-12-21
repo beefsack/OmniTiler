@@ -174,6 +174,7 @@ pub(super) fn classify_observed_windows(
     original_override: &BTreeSet<WindowId>,
     automatic_fixed: &mut BTreeSet<WindowId>,
     fixed_tile_override: &mut BTreeSet<WindowId>,
+    capacity_floats: &mut BTreeSet<WindowId>,
     fixed_pinned: &BTreeSet<WindowId>,
     fixed_admission: bool,
     fixed_predicate: FixedSizePredicate,
@@ -199,8 +200,10 @@ pub(super) fn classify_observed_windows(
         let was_automatic = automatic_fixed.contains(id);
         let fixed_now = is_fixed_size_with(entry.hints, fixed_predicate);
         if fixed_admission && was_automatic && !suppressed && !overridden {
-            // Kept as an automatic fixed float: any born hold is spent.
+            // Kept as an automatic fixed float: any born hold and any
+            // stale capacity provenance are spent.
             domains.clear_born_fullscreen_hold(id);
+            capacity_floats.remove(id);
             flags_adopted += 1;
             continue;
         }
@@ -214,8 +217,10 @@ pub(super) fn classify_observed_windows(
             automatic_fixed.insert(id.clone());
             // Kept as an automatic fixed float: any born hold is spent, so
             // a later non-floating fullscreen observation mismatches like
-            // any genuine float instead of riding the hold tolerance.
+            // any genuine float instead of riding the hold tolerance. Any
+            // stale capacity provenance is spent with it.
             domains.clear_born_fullscreen_hold(id);
+            capacity_floats.remove(id);
             flags_adopted += 1;
             continue;
         }
@@ -257,7 +262,11 @@ pub(super) fn classify_observed_windows(
         {
             continue;
         }
-        if !domains.contains_exception(id) || automatic_fixed.contains(*id) {
+        if !domains.contains_exception(id) {
+            continue;
+        }
+        if automatic_fixed.contains(*id) {
+            capacity_floats.remove(*id);
             continue;
         }
         if original_override.contains(*id) || fixed_tile_override.contains(*id) {
@@ -267,6 +276,8 @@ pub(super) fn classify_observed_windows(
             continue;
         }
         automatic_fixed.insert((*id).clone());
+        // Adoption into the automatic lane spends any capacity provenance.
+        capacity_floats.remove(*id);
         flags_adopted += 1;
     }
 

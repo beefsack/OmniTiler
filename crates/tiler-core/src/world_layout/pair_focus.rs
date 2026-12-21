@@ -11,6 +11,7 @@ use crate::geometry::Rect;
 use crate::session::{DesiredGeometry, ObservedWindow, RefusalKind};
 
 use super::focus::domain_focus_resolves;
+use super::observation::exception_observation_matches;
 use super::outcome::{LayoutFailure, PairFocusOutcome, PairOperationFailure};
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::pair_operation::{
@@ -304,10 +305,17 @@ fn pair_cross_output_focus(
     let source_key = pair.source_key();
     let target_key = pair.target_key();
 
-    let focused_leaf: Option<NodeId> = if pair.source.exceptions.contains_key(subject) {
+    let focused_leaf: Option<NodeId> = if let Some(record) = pair.source.exceptions.get(subject) {
         let Some(entry) = origin else {
             return Err(refuse(RefusalKind::PartialObservation));
         };
+        // The capacity-fullscreen allowance in the shared pair match is
+        // bystander-only: an exception origin binds through the base
+        // matcher (exact flags or a born-fullscreen hold), so a capacity
+        // float observed fullscreen does not newly cross as a subject.
+        if !exception_observation_matches(record, entry, fixed_admission) {
+            return Err(refuse(RefusalKind::PartialObservation));
+        }
         let valid_origin = if float_subject {
             entry.floating || entry.sticky
         } else {

@@ -148,6 +148,8 @@ mod world_born_tests;
 #[cfg(test)]
 mod world_capacity_diagnostic_tests;
 #[cfg(test)]
+mod world_capacity_float_fullscreen_tests;
+#[cfg(test)]
 mod world_clear_tests;
 #[cfg(test)]
 mod world_close_focus_tests;

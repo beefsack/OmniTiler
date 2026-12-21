@@ -14,7 +14,7 @@ use super::admission::select_admission_target;
 use super::convergence_phases::candidate_focus_stack_fallback;
 use super::focus::domain_focus_resolves;
 use super::observation::{
-    born_fullscreen_subject_observation_matches, exception_observation_matches,
+    born_fullscreen_subject_observation_matches, bystander_exception_observation_matches,
     valid_observed_shapes,
 };
 use super::outcome::{LayoutFailure, PairOperationFailure, PairSendKind, PairSendOutcome};
@@ -581,7 +581,12 @@ fn pair_observed_rest_match(
             };
             if entry.output != key.output
                 || entry.workspace != key.workspace
-                || !exception_observation_matches(exception, entry, fixed_admission)
+                || !bystander_exception_observation_matches(
+                    exception,
+                    entry,
+                    fixed_admission,
+                    domain,
+                )
             {
                 return false;
             }

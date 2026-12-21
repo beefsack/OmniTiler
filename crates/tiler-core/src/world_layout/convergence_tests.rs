@@ -1029,3 +1029,251 @@ fn born_fullscreen_fixed_exit_spends_hold_and_commits() {
         "spent hold must not bind a non-floating fullscreen re-observation"
     );
 }
+
+fn fixed_hints() -> crate::size_hints::WindowSizeHints {
+    crate::size_hints::WindowSizeHints {
+        min_w: Some(640),
+        min_h: Some(480),
+        max_w: Some(640),
+        max_h: Some(480),
+    }
+}
+
+/// Genuinely mint a capacity float for `w2` beside tiled `w1` by driving
+/// a 1x1 exhaustion convergence; no provenance is seeded by hand.
+fn capacity_float_layout() -> (WorldLayout, DomainKey, WindowId) {
+    let k = key();
+    let mut layout = WorldLayout::new();
+    layout.set_fixed_size_admission(true);
+    let mut domain = DomainLayout::new(
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        },
+        0,
+        0,
+    );
+    domain.tree = Some(leaf_node("a"));
+    domain
+        .leaves
+        .insert(WindowId("w1".to_owned()), NodeId("a".to_owned()));
+    layout.domains.insert(k.clone(), domain);
+    let w1 = WindowId("w1".to_owned());
+    let w2 = WindowId("w2".to_owned());
+    layout
+        .converge_domain(
+            &k,
+            &[observed_window("w1", false), observed_window("w2", false)],
+            Some(&w1),
+            &BTreeSet::new(),
+        )
+        .expect("1x1 exhaustion converges");
+    assert!(
+        layout.is_capacity_float(&k, &w2),
+        "setup mints a capacity float for w2"
+    );
+    assert!(
+        !layout
+            .domain(&k)
+            .expect("domain retained")
+            .automatic_fixed
+            .contains(&w2),
+        "setup starts w2 outside the automatic-fixed lane"
+    );
+    (layout, k, w2)
+}
+
+#[test]
+fn capacity_reclass_plain_fixed_clears_capacity_float() {
+    // Review note 1 (direct WorldLayout entry): a known capacity
+    // exception observed plain with newly fixed hints is kept as an
+    // automatic fixed float. The capacity provenance must be spent in
+    // the same transition and committed; the lower layer matters
+    // because the stale mark alone binds a later non-floating
+    // fullscreen observation through the bystander matcher and rides
+    // the published diagnostic origin.
+    let (mut layout, k, w2) = capacity_float_layout();
+    let creation_revision = layout
+        .domain(&k)
+        .expect("domain retained")
+        .accepted_revision;
+
+    let mut fixed = observed_window("w2", false);
+    fixed.hints = fixed_hints();
+    layout
+        .converge_domain(
+            &k,
+            &[observed_window("w1", false), fixed],
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("plain fixed reclassification converges");
+    let domain = layout.domain(&k).expect("domain retained");
+    let kept = domain
+        .exceptions
+        .get(&w2)
+        .expect("reclassification keeps the floating exception");
+    assert!(
+        domain.automatic_fixed.contains(&w2),
+        "plain fixed hints latch the automatic fixed float: {:?}",
+        domain.automatic_fixed
+    );
+    assert!(
+        !domain.capacity_floats.contains(&w2),
+        "automatic-fixed reclassification spends capacity provenance: {:?}",
+        domain.capacity_floats
+    );
+    assert!(
+        domain.accepted_revision > creation_revision,
+        "the spend commits in a new revision ({} -> {})",
+        creation_revision,
+        domain.accepted_revision
+    );
+    let mut fs_again = observed_window("w2", false);
+    fs_again.fullscreen = true;
+    assert!(
+        !super::super::observation::bystander_exception_observation_matches(
+            kept, &fs_again, true, domain
+        ),
+        "spent capacity provenance must not bind a non-floating fullscreen re-observation"
+    );
+}
+
+#[test]
+fn capacity_reclass_pair_clears_capacity_float() {
+    // Review note 1 (pair convergence): the shared classification runs
+    // on global provenance in pair convergence, so the spend must land
+    // in the global set and survive repartition/install, not just the
+    // single-domain candidate.
+    use std::collections::BTreeMap;
+
+    use crate::directional::Direction;
+
+    fn pair_obs(id: &str, desc: &OutputDomain, floating: bool) -> ObservedWindow {
+        ObservedWindow {
+            window: WindowId(id.to_owned()),
+            output: desc.id.clone(),
+            workspace: desc.workspace.clone(),
+            floating,
+            fullscreen: false,
+            maximized: false,
+            sticky: false,
+            fixed_auto: false,
+            fixed_suppress: false,
+            hints: crate::size_hints::WindowSizeHints::none(),
+        }
+    }
+
+    let mut s_adj = BTreeMap::new();
+    s_adj.insert(Direction::Right, OutputId("out-2".to_owned()));
+    let mut t_adj = BTreeMap::new();
+    t_adj.insert(Direction::Left, OutputId("out-1".to_owned()));
+    let s_desc = OutputDomain {
+        id: OutputId("out-1".to_owned()),
+        workspace: WorkspaceId("ws-1".to_owned()),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        },
+        gap: 0,
+        adjacent: s_adj,
+    };
+    let t_desc = OutputDomain {
+        id: OutputId("out-2".to_owned()),
+        workspace: WorkspaceId("ws-1".to_owned()),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 200,
+        },
+        gap: 4,
+        adjacent: t_adj,
+    };
+
+    let mut s_dom = DomainLayout::new(s_desc.bounds, 0, 0);
+    s_dom.tree = Some(leaf_node("l-s1"));
+    s_dom
+        .leaves
+        .insert(WindowId("s1".to_owned()), NodeId("l-s1".to_owned()));
+    s_dom.focused_leaf = Some(NodeId("l-s1".to_owned()));
+    s_dom.focus_stack = vec![NodeId("l-s1".to_owned())];
+    s_dom.focus_history = vec![NodeId("l-s1".to_owned())];
+    s_dom.last_active = Some(NodeId("l-s1".to_owned()));
+    let mut t_dom = DomainLayout::new(t_desc.bounds, 4, 0);
+    t_dom.tree = Some(leaf_node("l-t1"));
+    t_dom
+        .leaves
+        .insert(WindowId("t1".to_owned()), NodeId("l-t1".to_owned()));
+    t_dom.focused_leaf = Some(NodeId("l-t1".to_owned()));
+    t_dom.focus_stack = vec![NodeId("l-t1".to_owned())];
+    t_dom.focus_history = vec![NodeId("l-t1".to_owned())];
+    t_dom.last_active = Some(NodeId("l-t1".to_owned()));
+
+    let mut world = WorldLayout::new();
+    world.set_fixed_size_admission(true);
+    world.domains.insert(s_desc.key(), s_dom);
+    world.domains.insert(t_desc.key(), t_dom);
+    let mut pair = world
+        .assemble_directional_pair(&s_desc, &t_desc)
+        .expect("pair assembles");
+
+    let s_cap = WindowId("s_cap".to_owned());
+    world
+        .converge_pair(
+            &mut pair,
+            &[
+                pair_obs("s1", &s_desc, false),
+                pair_obs("s_cap", &s_desc, false),
+                pair_obs("t1", &t_desc, false),
+            ],
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("1x1 pair exhaustion converges");
+    assert!(
+        pair.source.capacity_floats.contains(&s_cap),
+        "setup mints a capacity float for s_cap: {:?}",
+        pair.source.capacity_floats
+    );
+    let creation_revision = pair.pair_revision;
+
+    let mut fixed = pair_obs("s_cap", &s_desc, false);
+    fixed.hints = fixed_hints();
+    world
+        .converge_pair(
+            &mut pair,
+            &[
+                pair_obs("s1", &s_desc, false),
+                fixed,
+                pair_obs("t1", &t_desc, false),
+            ],
+            None,
+            &BTreeSet::new(),
+        )
+        .expect("pair plain fixed reclassification converges");
+    assert!(
+        pair.source.exceptions.contains_key(&s_cap),
+        "reclassification keeps the floating exception"
+    );
+    assert!(
+        pair.source.automatic_fixed.contains(&s_cap),
+        "plain fixed hints latch the automatic fixed float: {:?}",
+        pair.source.automatic_fixed
+    );
+    assert!(
+        !pair.source.capacity_floats.contains(&s_cap),
+        "pair automatic-fixed reclassification spends capacity provenance: {:?}",
+        pair.source.capacity_floats
+    );
+    assert!(
+        pair.pair_revision > creation_revision,
+        "the spend commits in a new revision ({} -> {})",
+        creation_revision,
+        pair.pair_revision
+    );
+}

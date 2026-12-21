@@ -46,9 +46,7 @@ pub(super) fn born_fullscreen_subject_observation_matches(
     exception: &DomainException,
     entry: &ObservedWindow,
 ) -> bool {
-    born_fullscreen_observation_matches(exception, entry)
-        && !entry.maximized
-        && !entry.sticky
+    born_fullscreen_observation_matches(exception, entry) && !entry.maximized && !entry.sticky
 }
 
 /// Whether an observed entry binds a retained exception record. With
@@ -68,9 +66,23 @@ pub(super) fn exception_observation_matches(
     }
 }
 
+/// Bystander binding: the base [`exception_observation_matches`], plus a
+/// truthful non-floating fullscreen observation for a retained capacity
+/// float in `domain`. Homing is checked by callers.
+pub(super) fn bystander_exception_observation_matches(
+    exception: &DomainException,
+    entry: &ObservedWindow,
+    fixed_admission: bool,
+    domain: &DomainLayout,
+) -> bool {
+    exception_observation_matches(exception, entry, fixed_admission)
+        || (!entry.floating && entry.fullscreen && domain.capacity_floats.contains(&entry.window))
+}
+
 /// Domain-scoped observed/known binding with no admission: exact homing and
 /// either strict exception flags or, with fixed-size admission enabled, only
-/// the portable floating flag.
+/// the portable floating flag. A retained capacity float additionally binds
+/// its truthful non-floating fullscreen observation.
 pub(super) fn domain_observed_known_match(
     key: &DomainKey,
     domain: &DomainLayout,
@@ -100,7 +112,7 @@ pub(super) fn domain_observed_known_match(
         };
         if entry.output != key.output
             || entry.workspace != key.workspace
-            || !exception_observation_matches(exception, entry, fixed_admission)
+            || !bystander_exception_observation_matches(exception, entry, fixed_admission, domain)
         {
             return false;
         }
@@ -111,7 +123,8 @@ pub(super) fn domain_observed_known_match(
 /// Pointer-only observation binding tolerates overlay flags on tiled members
 /// other than `subject`; `subject` itself must have no flags and exception
 /// records must match their exact homing and flags (a born-fullscreen hold
-/// additionally binds its truthful non-floating fullscreen observation).
+/// or a retained capacity float additionally binds its truthful
+/// non-floating fullscreen observation).
 pub(super) fn domain_pointer_observation_matches(
     key: &DomainKey,
     domain: &DomainLayout,
@@ -137,7 +150,7 @@ pub(super) fn domain_pointer_observation_matches(
         };
         if entry.output != key.output
             || entry.workspace != key.workspace
-            || !exception_observation_matches(exception, entry, false)
+            || !bystander_exception_observation_matches(exception, entry, false, domain)
         {
             return false;
         }

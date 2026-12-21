@@ -202,6 +202,7 @@ impl WorldLayout {
         let original_exceptions: BTreeSet<WindowId> = original.exceptions.keys().cloned().collect();
         let mut automatic_fixed = std::mem::take(&mut candidate.automatic_fixed);
         let mut fixed_tile_override = std::mem::take(&mut candidate.fixed_tile_override);
+        let mut capacity_floats = std::mem::take(&mut candidate.capacity_floats);
         let (to_tile, classify_adopted) = classify_observed_windows(
             &mut ClassificationDomains::Single(&mut candidate),
             &observed_by_id,
@@ -210,12 +211,14 @@ impl WorldLayout {
             &original.fixed_tile_override,
             &mut automatic_fixed,
             &mut fixed_tile_override,
+            &mut capacity_floats,
             &self.fixed_pins,
             config.fixed_size_admission,
             config.fixed_size_predicate,
         );
         candidate.automatic_fixed = automatic_fixed;
         candidate.fixed_tile_override = fixed_tile_override;
+        candidate.capacity_floats = capacity_floats;
         flags_adopted += classify_adopted;
 
         // Slots for windows present again are stale, never restore sources.

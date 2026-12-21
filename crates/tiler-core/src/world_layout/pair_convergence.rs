@@ -193,6 +193,7 @@ impl WorldLayout {
             &orig_override,
             &mut global_automatic,
             &mut global_override,
+            &mut global_capacity,
             &self.fixed_pins,
             self.config.fixed_size_admission,
             self.config.fixed_size_predicate,
