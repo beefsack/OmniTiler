@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 
 import Meta from "gi://Meta";
 import type { DisplayLike, FrameType, Rectangle, StackLayer, WindowActorLike, WindowType, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
-import { captureObservation, nativeStickyOf, outputIdForConnector, windowTypeFor, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../src/observe";
+import { captureObservation, nativeStickyOf, outputIdForConnector, windowTypeFor, WorkspaceLifetimeIds, type DisplayConfigState, type ObserveSnapshot, type ShellHost } from "../src/observe";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
 import { compatAppendWorkspace, compatRemoveWorkspace, listWorkspaces, readWindowHints } from "../src/compat";
 import { buildReport } from "../src/report";
@@ -29,6 +29,10 @@ class FakeWindow implements WindowLike {
     destroyed = false;
     alwaysOnAll = false;
     onAllWorkspaces = false;
+    hiddenRaw: unknown = false;
+    hiddenThrows = false;
+    showingRaw: unknown = false;
+    showingThrows = false;
     // Frame conversion model: client_rect_to_frame_rect adds the
     // frame extents per axis (Mutter constraints.c semantics).
     framePadW = 0;
@@ -46,7 +50,18 @@ class FakeWindow implements WindowLike {
     move_resize_frame(_u: boolean, _x: number, _y: number, _w: number, _h: number): void { /* fake */ }
     get_window_type(): WindowType { return this.windowType as WindowType; }
     get_frame_type(): FrameType { return (this.frameType ?? 0) as FrameType; }
-    is_hidden(): boolean { return false; }
+    is_hidden(): boolean {
+        if (this.hiddenThrows) {
+            throw new Error("no hidden read");
+        }
+        return this.hiddenRaw as boolean;
+    }
+    showing_on_its_workspace(): boolean {
+        if (this.showingThrows) {
+            throw new Error("no showing read");
+        }
+        return this.showingRaw as boolean;
+    }
     allows_resize(): boolean { return true; }
     get_title(): string { return "fake"; }
     get_wm_class(): string | null { return "FakeApp"; }
@@ -769,6 +784,203 @@ describe("primary-only producer (M2)", () => {
             const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
             assert.equal(rows.length, 1);
             assert.equal("nativeWs" in (rows[0] as Record<string, unknown>), false);
+        }
+    });
+});
+
+describe("off-workspace hidden normalisation (producer)", () => {
+    function setMinimizedRaw(win: FakeWindow, value: unknown): void {
+        // The fake declares the GIR boolean type; a live GJS property can still carry a non-boolean, which the declared type cannot express.
+        const mutable = win as unknown as { minimized: unknown };
+        mutable.minimized = value;
+    }
+
+    function rawHiddenWindow(seq: number, workspace: WorkspaceLike | null): FakeWindow {
+        const win = new FakeWindow(seq, 0, workspace);
+        win.hiddenRaw = true;
+        win.showingRaw = true;
+        return win;
+    }
+
+    function captureHidden(
+        win: FakeWindow,
+        manager: MultiManager,
+        opts: {
+            readonly primaryOnly?: boolean;
+            readonly monitors?: number;
+            readonly connectors?: Array<string | null>;
+            readonly primaryMonitor?: number;
+        } = {},
+    ): ObserveSnapshot {
+        const monitors = opts.monitors ?? 1;
+        const display = new FakeDisplay(manager, [win], monitors, win);
+        display.primaryMonitor = opts.primaryMonitor ?? 0;
+        const snap = captureObservation(
+            makeHost(display, opts.primaryOnly ?? false),
+            [],
+            readyConfig(opts.connectors ?? ["DP-1"]),
+        );
+        assert.ok(snap !== null);
+        return snap;
+    }
+
+    function reportRow(snap: ObserveSnapshot, win: string, primaryIndex: unknown = 0): Record<string, unknown> {
+        const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, primaryIndex));
+        const row = rows.find((r) => r.win === win);
+        assert.ok(row !== undefined, `report row for ${win}`);
+        return row;
+    }
+
+    function visibilityOf(row: Record<string, unknown>): unknown {
+        const visibility = row.visibility as Record<string, unknown>;
+        return visibility.visible;
+    }
+
+    it("normalises a raw-hidden inactive resident on a switching output and encodes visible null", () => {
+        const manager = new MultiManager();
+        const win = rawHiddenWindow(801, manager.workspaces[0] as WorkspaceLike);
+        const snap = captureHidden(win, manager);
+        assert.equal(snap.windows[0]?.hidden, false);
+        assert.equal(snap.windows[0]?.nativeWs, "w0");
+        const row = reportRow(snap, "801");
+        assert.equal(row.hostHidden, false);
+        assert.equal(visibilityOf(row), null);
+    });
+
+    it("normalises on the proved primary under primary-only and on a secondary in all-outputs mode", () => {
+        const primaryManager = new MultiManager();
+        const onPrimary = rawHiddenWindow(802, primaryManager.workspaces[0] as WorkspaceLike);
+        onPrimary.monitor = 0;
+        const primarySnap = captureHidden(onPrimary, primaryManager, {
+            primaryOnly: true, monitors: 2, connectors: ["DP-1", "HDMI-1"], primaryMonitor: 0,
+        });
+        assert.equal(primarySnap.windows[0]?.hidden, false);
+        assert.equal(reportRow(primarySnap, "802").hostHidden, false);
+        assert.equal(visibilityOf(reportRow(primarySnap, "802")), null);
+
+        const allManager = new MultiManager();
+        const onSecondary = rawHiddenWindow(803, allManager.workspaces[0] as WorkspaceLike);
+        onSecondary.monitor = 1;
+        const allSnap = captureHidden(onSecondary, allManager, {
+            primaryOnly: false, monitors: 2, connectors: ["DP-1", "HDMI-1"],
+        });
+        assert.equal(allSnap.windows[0]?.hidden, false);
+        assert.equal(visibilityOf(reportRow(allSnap, "803")), null);
+    });
+
+    it("keeps genuine hides when minimized is true or not explicitly false", () => {
+        for (const minimized of [true, undefined, null, 1] as unknown[]) {
+            const manager = new MultiManager();
+            const win = rawHiddenWindow(804, manager.workspaces[0] as WorkspaceLike);
+            setMinimizedRaw(win, minimized);
+            const snap = captureHidden(win, manager);
+            assert.equal(snap.windows[0]?.hidden, true, `minimized=${String(minimized)}`);
+            assert.equal(reportRow(snap, "804").hostHidden, true);
+        }
+    });
+
+    it("keeps genuine hides for sticky and ambiguous-sticky windows", () => {
+        const stickyManager = new MultiManager();
+        const sticky = rawHiddenWindow(805, stickyManager.workspaces[0] as WorkspaceLike);
+        sticky.onAllWorkspaces = true;
+        const stickySnap = captureHidden(sticky, stickyManager);
+        assert.equal(stickySnap.windows[0]?.alwaysOnAllWorkspaces, true);
+        assert.equal(stickySnap.windows[0]?.hidden, true);
+        assert.equal(reportRow(stickySnap, "805").hostHidden, true);
+
+        const ambManager = new MultiManager();
+        const amb = rawHiddenWindow(806, ambManager.workspaces[0] as WorkspaceLike);
+        amb.monitor = 1;
+        amb.onAllWorkspaces = true;
+        const ambSnap = captureHidden(amb, ambManager, {
+            primaryOnly: true, monitors: 2, connectors: ["DP-1", "HDMI-1"], primaryMonitor: 0,
+        });
+        assert.equal(ambSnap.windows[0]?.alwaysOnAllWorkspaces, null);
+        assert.equal(ambSnap.windows[0]?.hidden, true);
+    });
+
+    it("keeps genuine hides on a static secondary and under an unproved primary", () => {
+        const secManager = new MultiManager();
+        const sec = rawHiddenWindow(807, secManager.workspaces[0] as WorkspaceLike);
+        sec.monitor = 1;
+        const secSnap = captureHidden(sec, secManager, {
+            primaryOnly: true, monitors: 2, connectors: ["DP-1", "HDMI-1"], primaryMonitor: 0,
+        });
+        assert.equal(secSnap.windows[0]?.alwaysOnAllWorkspaces, false);
+        assert.equal(secSnap.windows[0]?.hidden, true);
+        assert.equal(reportRow(secSnap, "807").hostHidden, true);
+
+        const unprovedManager = new MultiManager();
+        const unproved = rawHiddenWindow(808, unprovedManager.workspaces[0] as WorkspaceLike);
+        unproved.monitor = 0;
+        const unprovedSnap = captureHidden(unproved, unprovedManager, {
+            primaryOnly: true, monitors: 2, connectors: ["DP-1", "HDMI-1"], primaryMonitor: -1,
+        });
+        assert.equal(unprovedSnap.windows[0]?.alwaysOnAllWorkspaces, false);
+        assert.equal(unprovedSnap.windows[0]?.hidden, true);
+        assert.equal(reportRow(unprovedSnap, "808", -1).hostHidden, true);
+    });
+
+    it("keeps genuine hides without a roster-verified inactive home", () => {
+        const activeManager = new MultiManager();
+        const onActive = rawHiddenWindow(809, activeManager.workspaces[1] as WorkspaceLike);
+        const activeSnap = captureHidden(onActive, activeManager);
+        assert.equal(activeSnap.windows[0]?.nativeWs, "w1");
+        assert.equal(activeSnap.windows[0]?.hidden, true);
+        assert.equal(reportRow(activeSnap, "809").hostHidden, true);
+
+        const strayManager = new MultiManager();
+        const stray = rawHiddenWindow(810, new FakeWorkspace(9));
+        const straySnap = captureHidden(stray, strayManager);
+        assert.equal(straySnap.windows[0]?.nativeWs, null);
+        assert.equal(straySnap.windows[0]?.hidden, true);
+
+        const nullManager = new MultiManager();
+        const homeless = rawHiddenWindow(811, null);
+        const nullSnap = captureHidden(homeless, nullManager);
+        assert.equal(nullSnap.windows[0]?.nativeWs, null);
+        assert.equal(nullSnap.windows[0]?.hidden, true);
+
+        const blindManager = new MultiManager();
+        blindManager.active = 99;
+        const blind = rawHiddenWindow(812, blindManager.workspaces[0] as WorkspaceLike);
+        const blindSnap = captureHidden(blind, blindManager);
+        assert.equal(blindSnap.windows[0]?.hidden, true);
+    });
+
+    it("keeps genuine hides when showing_on_its_workspace is missing, throws, or returns non-true", () => {
+        const mutations: Array<(win: FakeWindow) => void> = [
+            (win) => { Object.defineProperty(win, "showing_on_its_workspace", { value: undefined, configurable: true }); },
+            (win) => { win.showingThrows = true; },
+            (win) => { win.showingRaw = false; },
+            (win) => { win.showingRaw = 1; },
+            (win) => { win.showingRaw = undefined; },
+        ];
+        for (const mutate of mutations) {
+            const manager = new MultiManager();
+            const win = rawHiddenWindow(813, manager.workspaces[0] as WorkspaceLike);
+            mutate(win);
+            const snap = captureHidden(win, manager);
+            assert.equal(snap.windows[0]?.hidden, true);
+            const row = reportRow(snap, "813");
+            assert.equal(row.hostHidden, true);
+            assert.equal(visibilityOf(row), false);
+        }
+    });
+
+    it("holds the row when raw hidden is missing, throws, or is not a boolean", () => {
+        const mutations: Array<(win: FakeWindow) => void> = [
+            (win) => { Object.defineProperty(win, "is_hidden", { value: undefined, configurable: true }); },
+            (win) => { win.hiddenThrows = true; },
+            (win) => { win.hiddenRaw = 0; },
+        ];
+        for (const mutate of mutations) {
+            const manager = new MultiManager();
+            const win = rawHiddenWindow(814, manager.workspaces[0] as WorkspaceLike);
+            mutate(win);
+            const snap = captureHidden(win, manager);
+            assert.equal(snap.windows.length, 0);
+            assert.equal(snap.complete, false);
         }
     });
 });

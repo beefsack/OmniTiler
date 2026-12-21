@@ -22,7 +22,7 @@ import type {
     WorldMemberRef,
     WorldReply,
 } from "../../ts/world-client/src/index";
-import { compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, readFrameRect } from "./compat";
+import { compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, readFrameRect, readRawHidden } from "./compat";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { windowLivenessOk, type ObservedWindowFact } from "./observe";
 import { applyFollowAndStandaloneViews, spendFocusRequest, type SelectionLaneContext } from "./selection-lane";
@@ -125,6 +125,21 @@ export function applyWorldReply(
                 continue;
             }
             if (stateTarget.property === "above") {
+                continue;
+            }
+            // Showability fence: a state write spends only on a
+            // fresh unminimized, raw-not-hidden window. Minimized,
+            // hidden or unreadable reads hold silently (no setter,
+            // no receipt) until a later shown capture re-permits.
+            // Re-read per target, like the fullscreen fence below.
+            let showable = false;
+            try {
+                showable = win.minimized === false && readRawHidden(win) === false;
+            } catch (error) {
+                void error;
+                showable = false;
+            }
+            if (!showable) {
                 continue;
             }
             // Gaming fence: non-fullscreen setters never touch a
@@ -283,6 +298,30 @@ export function applyWorldReply(
                 }
                 if (liveNow.x !== observed.rect.x || liveNow.y !== observed.rect.y || liveNow.w !== observed.rect.w || liveNow.h !== observed.rect.h) {
                     veto = true;
+                }
+                // Off-workspace residents can report hidden=false
+                // without being safe to resize. Require fresh raw
+                // showability at the observed native home.
+                if (!veto && (observed.hidden !== false || observed.nativeWs === null || readRawHidden(win) !== false)) {
+                    veto = true;
+                }
+                if (!veto) {
+                    try {
+                        const liveHome = host.readLiveMembership(win);
+                        veto = liveHome === null || liveHome.out !== observed.out || liveHome.ws !== observed.nativeWs;
+                    } catch (error) {
+                        void error;
+                        veto = true;
+                    }
+                }
+                if (!veto) {
+                    // Never write a retained transfer's destination
+                    // frame at its source home, matching KDE.
+                    const transfer = reply.transfers.find((t) => t.kind === "window" && t.win === row.win);
+                    if (transfer !== undefined) {
+                        const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
+                        veto = transfer.out !== observed.out || !targetRow?.bind || targetRow.bind !== observed.nativeWs;
+                    }
                 }
             }
             if (!veto && liveNow !== null) {

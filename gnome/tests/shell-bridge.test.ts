@@ -446,7 +446,7 @@ describe("apply fences", () => {
             focusRequest: { id: "fx-proved", target: "38", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
         });
         const provedOutcome = applyWorldReply(applyHost({
-            windows: provedWindows, focused: null, scope: [],
+            windows: provedWindows, focused: null, scope: [], liveView: { out: "o0", ws: "w0" },
             focusFollowsCursorProved: (): boolean => true,
         }), provedReply, new Map([["38", observedFact("38", { x: 0, y: 0, w: 100, h: 100 })]]), false);
         assert.equal(provedWin.activated, true);
@@ -485,7 +485,7 @@ describe("apply fences", () => {
             focusRequest: { id: "fx-explicit", target: "40", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "7", afterShown: null },
         });
         const explicitOutcome = applyWorldReply(applyHost({
-            windows: explicitWindows, focused: null, scope: [],
+            windows: explicitWindows, focused: null, scope: [], liveView: { out: "o0", ws: "w0" },
             focusFollowsCursorProved: (): boolean => false,
         }), explicitReply, new Map([["40", observedFact("40", { x: 0, y: 0, w: 100, h: 100 })]]), false);
         assert.equal(explicitWin.activated, true);
@@ -753,7 +753,7 @@ describe("apply fences", () => {
         const explicit = replyShell([row], {
             focusRequest: { id: "fx-g2", target: "43", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1", afterShown: null },
         });
-        const explicitOutcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), explicit, observed, false);
+        const explicitOutcome = applyWorldReply(applyHost({ windows, focused: null, scope: [], liveView: { out: "o0", ws: "w0" } }), explicit, observed, false);
         assert.equal(explicitOutcome.focusFeedback?.disposition.kind, "called");
         assert.equal(win.activated, true);
     });

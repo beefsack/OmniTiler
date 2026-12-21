@@ -9,7 +9,7 @@
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import { isOpaqueId } from "../../ts/world-client/src/index";
-import { readFrameRect, readMaximized, readMaximizedFlags, readWindowHints, rectOf } from "./compat";
+import { readFrameRect, readMaximized, readMaximizedFlags, readRawHidden, readWindowHints, rectOf } from "./compat";
 import type { OmnitilerLogger } from "./log";
 
 // Compile-time scope baked by the dev launcher build (esbuild define
@@ -321,6 +321,31 @@ export function nativeStickyOf(
         return effective;
     }
     return win.is_always_on_all_workspaces() === true ? true : null;
+}
+
+// Mutter's home-workspace predicate excludes orthogonal hiding but
+// doesn't prove the window can be shown now. Use it for report
+// membership only; apply and arrival still read raw is_hidden().
+function normalizedHiddenOf(
+    win: WindowLike,
+    rawHidden: boolean | null,
+    minimized: boolean,
+    sticky: boolean | null,
+    switchingOutput: boolean,
+    nativeWs: string | null,
+    activeNative: string,
+): boolean | null {
+    if (rawHidden !== true || minimized !== false || sticky !== false || !switchingOutput
+        || nativeWs === null || nativeWs === "" || activeNative === "" || nativeWs === activeNative) {
+        return rawHidden;
+    }
+    try {
+        return !(typeof win.showing_on_its_workspace === "function"
+            && win.showing_on_its_workspace() === true);
+    } catch (error) {
+        void error;
+        return true;
+    }
 }
 
 // MetaWindowType (Meta 51 GIR; no ATTACHED member - attachment is a
@@ -665,12 +690,12 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         if (nativeWs === null) {
             complete = false;
         }
-        let minimized = false;
+        let minimized: boolean;
         let fullScreen = false;
         let alwaysOnAll: boolean | null = false;
         let above = false;
         try {
-            minimized = win.minimized === true;
+            minimized = win.minimized;
             fullScreen = win.is_fullscreen() === true;
             alwaysOnAll = nativeStickyOf(win, primaryOnly, monitorIndex === primaryMonitorIndex);
             above = win.is_above() === true;
@@ -708,16 +733,16 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             title = null;
         }
         // Required v4 booleans ride real reads only: hidden from
-        // is_hidden(), resizable from allows_resize(), wantsInput from
-        // the window type. An unreadable required fact holds the row
-        // (complete=false) instead of inventing a value.
-        let hidden: boolean | null = null;
-        try {
-            hidden = typeof win.is_hidden === "function" ? win.is_hidden() === true : null;
-        } catch (error) {
-            void error;
-            hidden = null;
-        }
+        // is_hidden() then off-workspace normalised (see
+        // normalizedHiddenOf), resizable from allows_resize(),
+        // wantsInput from the window type. An unreadable required
+        // fact holds the row (complete=false) instead of inventing
+        // a value.
+        const switchingOutput = !primaryOnly
+            || (primaryMonitorIndex >= 0 && monitorIndex === primaryMonitorIndex);
+        const hidden = normalizedHiddenOf(
+            win, readRawHidden(win), minimized, alwaysOnAll, switchingOutput, nativeWs, activeNative,
+        );
         let resizable: boolean | null = null;
         try {
             resizable = typeof win.allows_resize === "function" ? win.allows_resize() === true : null;
@@ -746,7 +771,7 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             out,
             rect,
             nativeWs,
-            minimized,
+            minimized: minimized === true,
             hidden,
             fullScreen,
             maximized,

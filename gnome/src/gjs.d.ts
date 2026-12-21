@@ -204,6 +204,8 @@ declare module "gi://Meta" {
         // headless on Meta 51.1). compat.ts packs x=y=0 per axis.
         client_rect_to_frame_rect?(client: Rectangle): Rectangle;
         is_hidden(): boolean;
+        // Home-workspace membership proof, not a live visibility read.
+        showing_on_its_workspace?(): boolean;
         allows_resize(): boolean;
         get_title(): string;
         get_wm_class(): string | null;

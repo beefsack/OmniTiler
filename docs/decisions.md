@@ -120,6 +120,8 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-20: User decision: [GNOME Above](decisions/gnome.md#gnome-above-support) stays read-only for 0.1; native writes are deferred.
 - 2026-12-20: User decision: [GNOME own-schema shortcut keys](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging) use `omnitiler-<token>`; action tokens are unchanged.
 - 2026-12-20: User decision: admit `sticky:null` windows on proved `PrimaryOnly` static secondaries for tiling ([workspaces](decisions/workspaces.md#workspace-scope-vocabulary)), enforce pin-preserving secondary-to-primary moves on GNOME ([GNOME workspaces](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), and prove single-workspace static secondaries by output identity under GN5 ([GN5](decisions/gnome.md#gnome-shared-broker-lock-screen-resume-and-packaging), [contract](porting/world-contract.md#first-capture-proof)).
+- 2026-12-21: User decision: clarify [D5.2(e) and D5.2(g)](decisions/workspaces.md#workspace-scope-vocabulary) so numbered follow sends from a proved static secondary resolve on the primary's ring, and follow sends into a static secondary with no reported current view are admitted with fresh re-proof on arrival.
+- 2026-12-22: User decision: amend [GN4](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01) so GNOME reports a window hidden only by its inactive native workspace as not host-hidden, while focus, frame and state writes still wait for raw native visibility.
 
 ## Tentative decisions
 

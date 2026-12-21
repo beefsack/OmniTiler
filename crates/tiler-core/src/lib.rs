@@ -210,6 +210,8 @@ mod world_no_focus_tests;
 #[cfg(test)]
 mod world_observe_capture_tests;
 #[cfg(test)]
+mod world_offworkspace_hidden_regression_tests;
+#[cfg(test)]
 mod world_pager_presentation_tests;
 #[cfg(test)]
 mod world_presentation_v4_tests;

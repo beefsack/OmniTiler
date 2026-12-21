@@ -16,7 +16,7 @@ import type {
     WorldVisibilitySample,
 } from "../../ts/world-client/src/index";
 import { compareU64, isCanonicalU64 } from "../../ts/world-client/src/index";
-import { compatActivateWorkspace } from "./compat";
+import { compatActivateWorkspace, readRawHidden } from "./compat";
 import { stableSequenceId, type ObservedWindowFact } from "./observe";
 import type { ApplyHost, ApplyOutcome } from "./apply-lane-types";
 
@@ -205,21 +205,13 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
             lifetimeMatched = selfId === null ? null : selfId === winId;
         }
         let minimized: boolean | null = null;
-        let hostHidden: boolean | null = null;
         try {
-            minimized = win.minimized === true ? true : win.minimized === false ? false : null;
+            const value = win.minimized;
+            minimized = typeof value === "boolean" ? value : null;
         } catch (error) {
             void error;
-            minimized = null;
         }
-        try {
-            hostHidden = typeof win.is_hidden === "function"
-                ? (win.is_hidden() === true ? true : win.is_hidden() === false ? false : null)
-                : null;
-        } catch (error) {
-            void error;
-            hostHidden = null;
-        }
+        const hostHidden = readRawHidden(win);
         let visible: boolean | null = null;
         if (minimized === true || hostHidden === true) {
             visible = false;
@@ -400,11 +392,14 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             let minimized: boolean | null = null;
             try {
                 fullscreen = host.readLiveFullscreen(win);
-                minimized = win.minimized === true ? true : win.minimized === false ? false : null;
             } catch (error) {
                 void error;
-                fullscreen = null;
-                minimized = null;
+            }
+            try {
+                const value = win.minimized;
+                minimized = typeof value === "boolean" ? value : null;
+            } catch (error) {
+                void error;
             }
             // A proven afterShown spends through the ordinary gates
             // below riding the genuine brackets sampled above; core
@@ -447,8 +442,27 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             if (noCallReason === null && !explicitCommand && observedFullscreen) {
                 noCallReason = "focus-fullscreen";
             }
-            if (noCallReason === null && minimized === true) {
+            if (noCallReason === null && minimized !== false) {
                 noCallReason = "focus-show-blocked";
+            }
+            // Ordinary activation can switch workspaces. Require
+            // fresh raw showability and home proof unless the
+            // afterShown bracket already established them.
+            if (noCallReason === null && focusRequest.afterShown === null) {
+                if (minimized !== false || readRawHidden(win) !== false) {
+                    noCallReason = "focus-show-blocked";
+                } else {
+                    let home: { out: string; ws: string } | null = null;
+                    try {
+                        home = host.readLiveMembership(win);
+                    } catch (error) {
+                        void error;
+                        home = null;
+                    }
+                    if (home === null || !liveScopeShows(host, home.out, home.ws)) {
+                        noCallReason = "focus-show-blocked";
+                    }
+                }
             }
             if (noCallReason === null) {
                 let threw = false;

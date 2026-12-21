@@ -90,6 +90,23 @@ export function readMaximizedFlags(win: WindowLike): MaximizeFlagsValue | null {
     return null;
 }
 
+// Raw Mutter is_hidden(), never the producer-normalised observed
+// fact: false only on a positive false read; absent, throwing or
+// non-boolean reads are null (unknown). Apply-lane showability
+// fences fail closed on null.
+export function readRawHidden(win: WindowLike): boolean | null {
+    try {
+        if (!isFunction(win.is_hidden)) {
+            return null;
+        }
+        const hidden = win.is_hidden();
+        return hidden === true ? true : hidden === false ? false : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
 export function readMaximized(win: WindowLike): boolean | null {
     // Flags first: real Mutter is_maximized() is both-only
     // (flags == 3), so a half-maximized window reads false there
