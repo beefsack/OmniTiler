@@ -802,6 +802,47 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(state.warns.filter((w) => w.includes("unrepresentable")).length, 2);
     });
 
+    it("M3: restack keeps the border and underlay after rejecting a bound preview", () => {
+        const { adapter, renderer, state } = makePreviewHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const row = snap.windows[0];
+        assert.ok(row !== undefined && row.nativeWs !== null);
+        state.homes.set("71", { out: row.out, ws: row.nativeWs });
+        state.grab = grabFacts("move", "71");
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const underlay: WorldReply["presentation"]["underlay"] = {
+            status: "found", reason: "", baseRev: "r1", homeOut: row.out, homeWs: "ws-1",
+            group: "g", leaf: "l", win: "71", union: [0, 0, 10, 10], outer: [0, 0, 10, 10], members: [],
+        };
+        renderer.result = { ...renderer.result, borderShown: true, underlayShown: true, underlay };
+        adapter.acceptReply(replyShell([], {
+            workspaces: [previewWorkspaceRow("ws-1", row.out, row.nativeWs)],
+            presentation: { ...visibleBorderPresentation(material.witness), underlay },
+            dragPreview: {
+                id: "g1", rev: "1", domainOut: row.out, domainWs: "ws-1",
+                sourceOut: row.out, sourceWs: "ws-1", rect: [300, 300, 200, 200],
+                hover: {
+                    domainOut: row.out, domainWs: "ws-1", leaf: "71", win: "71",
+                    rev: "1", prior: null, priorOut: row.out, priorWs: "ws-1",
+                },
+                win: "72", // The insertion neighbour has disappeared.
+            },
+        }));
+        const accepted = renderer.accepts.at(-1);
+        assert.equal(accepted?.preview, null);
+        assert.equal(accepted?.presentation.border.visible, true);
+        assert.equal(accepted?.presentation.underlay.status, "found");
+
+        const result = adapter.restack();
+        assert.equal(result?.borderShown, true);
+        assert.equal(result?.underlayShown, true);
+        assert.equal(renderer.restackCount, 1);
+        assert.equal(renderer.invalidateCount, 0);
+    });
+
     it("M3: restack re-pins via renderer; gesture terminal and generation fences fire", () => {
         const { adapter, renderer, pagerState } = makeAdapterHarness();
         const manager = new FakeManager(1);

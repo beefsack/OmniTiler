@@ -13,7 +13,7 @@ import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from 
 import type { StageLike } from "gi://Clutter";
 import { MAX_INLINE_COMMANDS, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
-import { captureObservation, stableSequenceId, windowLivenessOk, windowMatchesScope, type ObserveSnapshot } from "./observe";
+import { stableSequenceId, windowLivenessOk, windowMatchesScope, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type DeferredCreationAttempt } from "./apply";
 import { applyHost, shellHost } from "./shell-host";
 import { logInlineCommandFailures } from "./log";
@@ -33,6 +33,7 @@ import {
     type GnomeSettingsSnapshot,
     type RuntimeState,
 } from "./runtime-state";
+import { captureSettledObservation, holdCaptureForShowSettle, noteShowSettleTransition, pruneClosedShowSettleWindows, type ShowSettleRelease } from "./show-settle";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import type { GnomeWorldClient } from "./world-client";
 import type { PendingGestureIngress } from "./input";
@@ -459,6 +460,9 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 // Grab evidence only: the tracker itself fences to
                 // the grabbed window and coalesces the row.
                 state.inputTracker?.noteWindowMoved(win);
+            }
+            if (signal === "workspace-changed" || signal === "notify::minimized") {
+                noteShowSettleTransition(state, win);
             }
             if (signal in STRUCTURAL_WINDOW_SIGNALS) {
                 structuralInvalid(state);
@@ -1083,6 +1087,11 @@ export function nextEmittedTracking(
     return { closed, next: [...nextSet] };
 }
 
+// Shared settle release (signal-wiring arms with this too).
+export const releaseShowSettleCapture: ShowSettleRelease = (state: RuntimeState): void => {
+    void runCapture(state);
+};
+
 export async function runCapture(state: RuntimeState): Promise<void> {
     const client = state.client;
     // Never capture before the current settings generation was
@@ -1097,6 +1106,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
         }
         return;
     }
+    if (holdCaptureForShowSettle(state)) {
+        return;
+    }
+    state.capturePending = false;
     const generation = state.settingsGeneration;
     let memberFollowupSpent = false;
     // A bind flight that just attempted the complete publication
@@ -1173,6 +1186,9 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 state.log.debug("event=resume-proof-held-displayconfig-pending");
                 break;
             }
+            if (holdCaptureForShowSettle(state)) {
+                break;
+            }
             // An enumeration error fails closed: the emptied index
             // must never be read as a positive "all closed" claim.
             if (!buildLiveIndex(state)) {
@@ -1180,9 +1196,8 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 break;
             }
             const presentationFence = state.presentation?.beginFence() ?? null;
-            const snapshot = captureObservation(shellHost(state), state.scope, state.displayConfig);
+            const snapshot = captureSettledObservation(state, releaseShowSettleCapture);
             if (snapshot === null) {
-                state.log.debug("event=observe-unreadable");
                 break;
             }
             state.lastObserved = snapshot;
@@ -1196,6 +1211,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             const closed = tracking.closed;
             const acceptReport = (): void => {
                 state.lastEmittedIds = tracking.next;
+                pruneClosedShowSettleWindows(state);
                 const nextSet = new Set(tracking.next);
                 for (const id of [...state.unmanagedIds]) {
                     if (!nextSet.has(id)) {
@@ -1389,9 +1405,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
         state.log.warn("event=capture-failed");
     } finally {
         state.captureInFlight = false;
+        // Replay a queued ticket unless a settle wait owns it.
         if (state.capturePending && !state.disposed && !state.sleeping && !recoveryDisplayBlocked(state)
             && state.client !== null && state.client.bound
-            && state.settingsAcceptedGeneration === state.settingsGeneration) {
+            && state.settingsAcceptedGeneration === state.settingsGeneration && state.pendingShowSettleCancel === null) {
             state.capturePending = false;
             void runCapture(state);
         }

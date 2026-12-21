@@ -115,6 +115,18 @@ export function shellHost(state: RuntimeState): ShellHost {
             ? state.workspaceGates[0]
             : readMutterBool(state, "workspaces-only-on-primary"),
         log: state.log,
+        // Candidate collector for the post-enumeration settle
+        // gate: records a fresh candidate's placement and flags
+        // the round; consumed placements stay parked-map only.
+        onDeferredShowCandidate: (winId: string, signature: string): void => {
+            if (state.showSettleParked.get(winId) !== signature) {
+                state.showSettleParked.set(winId, signature);
+                state.showSettleFresh = true;
+            }
+        },
+        onDeferredShowCandidateClear: (winId: string): void => {
+            state.showSettleParked.delete(winId);
+        },
     };
 }
 

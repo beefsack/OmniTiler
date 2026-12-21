@@ -27,6 +27,16 @@ const MetaDefault = {
         return gjsFake.waylandPresent ? (): boolean => gjsFake.wayland : undefined;
     },
     WindowType,
+    // MetaLaterType (meta-later.h, 48.0 and 51.1): laters run in
+    // enum order inside the stage before-update pass.
+    LaterType: {
+        RESIZE: 0,
+        CALC_SHOWING: 1,
+        CHECK_FULLSCREEN: 2,
+        SYNC_STACK: 3,
+        BEFORE_REDRAW: 4,
+        IDLE: 5,
+    },
     FrameType: {
         NORMAL: 0,
         DIALOG: 1,

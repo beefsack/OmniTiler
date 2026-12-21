@@ -276,6 +276,11 @@ export class FakeWindow implements WindowLike {
     stableSequence: number;
     rect: { x: number; y: number; width: number; height: number };
     minimized = false;
+    // Raw Mutter hidden flag (is_hidden): the modelled calc-showing
+    // pass (FakeDisplay.modelShowPass) is the only writer after
+    // fixture setup, exactly like meta_window_show/hide in Mutter.
+    hidden = false;
+    showingDesktop = false;
     maximizedH = false;
     maximizedV = false;
     fullscreen = false;
@@ -301,6 +306,12 @@ export class FakeWindow implements WindowLike {
         this.appId = appId;
         this.rect = rect;
         this.workspace = workspace;
+        // Proper plumbing for the active-workspace home read
+        // below: a FakeWorkspace knows its FakeManager, so a
+        // window homed on one starts manager-bound without any
+        // fixture wiring. FakeDisplay rebinds on construction.
+        const owner = workspace as unknown as { manager?: WorkspaceManagerLike | null } | null;
+        this.manager = owner?.manager ?? null;
     }
 
     get_stable_sequence(): number { return this.stableSequence; }
@@ -312,13 +323,25 @@ export class FakeWindow implements WindowLike {
         this.rect = { x, y, width: w, height: h };
     }
     get_window_type(): import("gi://Meta").WindowType { return this.windowType as import("gi://Meta").WindowType; }
-    is_hidden(): boolean { return false; }
+    is_hidden(): boolean { return this.hidden; }
+    showing_on_its_workspace(): boolean { return !this.minimized && !this.showingDesktop; }
     allows_resize(): boolean { return true; }
     titleText = "fake";
     get_title(): string { return this.titleText; }
     get_wm_class(): string | null { return this.appId; }
     get_sandboxed_app_id(): string | null { return this.appId; }
-    get_workspace(): WorkspaceLike | null { return this.workspace; }
+    get_workspace(): WorkspaceLike | null {
+        // Mutter reports the active workspace for an
+        // on-all-workspaces window, not its stored home: the
+        // sticky window shows on whichever workspace is active,
+        // so its home read tracks a primary switch. A window
+        // without a manager-bound fixture keeps its stored
+        // workspace, which is all a managerless probe can prove.
+        if (this.onAllWorkspaces && this.manager !== null) {
+            return this.manager.get_active_workspace();
+        }
+        return this.workspace;
+    }
     get_monitor(): number { return this.monitor; }
     is_fullscreen(): boolean { return this.fullscreen; }
     get_maximize_flags(): number {
@@ -336,7 +359,14 @@ export class FakeWindow implements WindowLike {
     get_transient_for(): WindowLike | null { return this.transientForWin; }
     is_on_all_workspaces(): boolean { return this.onAllWorkspaces; }
     is_always_on_all_workspaces(): boolean { return this.alwaysOnAll; }
-    change_workspace(ws: WorkspaceLike): void { this.workspace = ws; this.workspaceCalls.push(ws); }
+    change_workspace(ws: WorkspaceLike): void {
+        this.workspace = ws;
+        const owner = ws as unknown as { manager?: WorkspaceManagerLike | null } | null;
+        if (owner?.manager) {
+            this.manager = owner.manager;
+        }
+        this.workspaceCalls.push(ws);
+    }
     move_to_monitor(monitor: number): void { this.monitor = monitor; this.monitorCalls.push(monitor); }
     is_above(): boolean { return this._above; }
     get_layer(): import("gi://Meta").StackLayer { return 2 as import("gi://Meta").StackLayer; }
@@ -407,8 +437,66 @@ export class FakeWorkspace implements WorkspaceLike {
     disconnect(_id: number): void { /* fake */ }
 }
 
+export class FakeStage {
+    private handlers = new Map<number, { signal: string; callback: () => void }>();
+    private nextId = 1;
+    connectCalls = 0;
+
+    connect(signal: string, callback: () => void): number {
+        this.connectCalls += 1;
+        const id = this.nextId;
+        this.nextId += 1;
+        this.handlers.set(id, { signal, callback });
+        return id;
+    }
+
+    disconnect(id: number): void {
+        this.handlers.delete(id);
+    }
+
+    fire(signal: string): void {
+        for (const entry of [...this.handlers.values()]) {
+            if (entry.signal === signal) {
+                entry.callback();
+            }
+        }
+    }
+}
+
+export class FakeLaters {
+    private nextId = 1;
+    readonly pending = new Map<number, { when: number; cb: () => boolean }>();
+    add(when: number, cb: () => boolean): number {
+        const id = this.nextId;
+        this.nextId += 1;
+        this.pending.set(id, { when, cb });
+        return id;
+    }
+    remove(id: number): void {
+        this.pending.delete(id);
+    }
+    pendingCount(): number {
+        return this.pending.size;
+    }
+    // Modelled stage before-update: laters run in MetaLaterType
+    // order, each type's list snapshotted at its turn. Like
+    // Mutter, a false result removes the later after invocation;
+    // true leaves it registered unless the callback removed it.
+    runPass(): void {
+        for (let when = 0; when <= 5; when += 1) {
+            const due = [...this.pending].filter(([, entry]) => entry.when === when);
+            for (const [id, entry] of due) {
+                if (this.pending.has(id) && entry.cb() !== true) {
+                    this.pending.delete(id);
+                }
+            }
+        }
+    }
+}
+
 export class FakeManager implements WorkspaceManagerLike {
     workspaces: FakeWorkspace[] = [];
+    activeIndex = 0;
     constructor(count: number) {
         for (let i = 0; i < count; i += 1) {
             const ws = new FakeWorkspace(i);
@@ -428,8 +516,18 @@ export class FakeManager implements WorkspaceManagerLike {
         return this.workspaces.length;
     }
     get_workspace_by_index(index: number): WorkspaceLike | null { return this.workspaces[index] ?? null; }
-    get_active_workspace(): WorkspaceLike | null { return this.workspaces[0] ?? null; }
-    get_active_workspace_index(): number { return 0; }
+    get_active_workspace(): WorkspaceLike | null { return this.workspaces[this.activeIndex] ?? this.workspaces[0] ?? null; }
+    get_active_workspace_index(): number { return this.activeIndex; }
+    // Modelled Mutter activation ordering (workspace.c
+    // meta_workspace_activate_with_focus, 48.0/51.1): the active
+    // workspace flips and "active-workspace-changed" is emitted
+    // FIRST; calc-showing (which clears raw hidden) is queued
+    // behind it and only runs in the modelled show pass. Flipping
+    // here therefore leaves every window's hidden flag stale.
+    modelActivate(index: number): void {
+        this.activeIndex = index;
+        this.fire("active-workspace-changed", this as never);
+    }
     appendedWorkspaces: FakeWorkspace[] = [];
     removedWorkspaces: WorkspaceLike[] = [];
     // H1: GIR arity recordings pin append(activate, timestamp) and
@@ -533,13 +631,45 @@ export class FakeDisplay implements DisplayLike {
     manager: FakeManager;
     windows: FakeWindow[];
     focus: FakeWindow | null;
+    readonly laters = new FakeLaters();
+    private compositor: { get_laters(): FakeLaters } | null = null;
+    get_compositor(): { get_laters(): FakeLaters } {
+        if (this.compositor === null) {
+            const laters = this.laters;
+            this.compositor = { get_laters: (): FakeLaters => laters };
+        }
+        return this.compositor;
+    }
+    // Modelled calc-showing pass followed by the laters pass
+    // (display.c queue + meta-later.c on_before_update): windows
+    // that should show on the active workspace (or sticky) clear
+    // raw hidden; the rest set it. Laters then run in type order,
+    // so a BEFORE_REDRAW later always lands after this pass,
+    // including when no window was shown at all.
+    modelShowPass(): void {
+        const active = this.manager.get_active_workspace();
+        for (const win of this.windows) {
+            const located = win.workspace !== null && win.workspace !== undefined
+                && (win.workspace === active || win.onAllWorkspaces || win.alwaysOnAll);
+            win.hidden = !(located && win.showing_on_its_workspace());
+        }
+        this.laters.runPass();
+    }
     constructor(manager: FakeManager, windows: FakeWindow[], focus: FakeWindow | null) {
         this.manager = manager;
         this.windows = windows;
         this.focus = focus;
+        // Bind every listed window to this manager so the
+        // on-all-workspaces home read resolves the active
+        // workspace even for windows homed on a plain fixture
+        // workspace carrying no manager of its own.
+        for (const win of windows) {
+            win.manager = manager;
+        }
     }
     get_workspace_manager(): WorkspaceManagerLike { return this.manager; }
-    list_all_windows(): WindowLike[] { return this.windows; }
+    listAllWindowsCalls = 0;
+    list_all_windows(): WindowLike[] { this.listAllWindowsCalls += 1; return this.windows; }
     get_tab_list(_f: number, _w: WorkspaceLike | null): WindowLike[] { return this.windows; }
     get_focus_window(): WindowLike | null { return this.focus; }
     monitorGeometries: Rectangle[] = [{ x: 0, y: 0, width: 1920, height: 1080 }];

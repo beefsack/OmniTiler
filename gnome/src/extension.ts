@@ -23,6 +23,7 @@ import { normalizeScopeClassList, readBakedScopeClass } from "./observe";
 import { createOmnitilerLogger } from "./log";
 import {
     MUTTER_SCHEMA,
+    cancelShowSettleWait,
     clearRetained,
     createState,
     disconnectDebugLoggingGate,
@@ -362,6 +363,7 @@ export default class OmnitilerExtension extends Extension {
             unwireWindow(state, win);
         }
         cancelCaptureWake(state);
+        cancelShowSettleWait(state);
         try {
             state.shortcutBinder?.dispose();
         } catch (error) {

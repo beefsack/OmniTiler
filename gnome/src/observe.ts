@@ -145,6 +145,19 @@ export interface ShellHost {
     // primary-only native projection in captureObservation.
     readonly workspacesOnlyOnPrimary: boolean;
     readonly log?: OmnitilerLogger;
+    // Deferred-show candidate collector, fed from facts this
+    // capture already read (raw hidden, minimized, native
+    // workspace, switching/static placement): window id plus
+    // placement signature `nativeWs@monitorIndex` on a switching
+    // output, `@monitorIndex` on a static secondary (whose home
+    // read tracks the active primary workspace). Absent hosts
+    // collect nothing; no extra enumeration happens for this.
+    readonly onDeferredShowCandidate?: (winId: string, signature: string) => void;
+    // Verified-visible clear, fed only for complete rows read
+    // raw-hidden false this capture: the window was positively
+    // observed, so a later stale hide is a new transition.
+    // Held/unreadable rows never clear (no re-arm on gaps).
+    readonly onDeferredShowCandidateClear?: (winId: string) => void;
 }
 
 export interface ObservedWindowFact {
@@ -740,8 +753,9 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         // a value.
         const switchingOutput = !primaryOnly
             || (primaryMonitorIndex >= 0 && monitorIndex === primaryMonitorIndex);
+        const rawHidden = readRawHidden(win);
         const hidden = normalizedHiddenOf(
-            win, readRawHidden(win), minimized, alwaysOnAll, switchingOutput, nativeWs, activeNative,
+            win, rawHidden, minimized, alwaysOnAll, switchingOutput, nativeWs, activeNative,
         );
         let resizable: boolean | null = null;
         try {
@@ -759,6 +773,38 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         if (hidden === null || kind.wantsInput === null || maximizeFlags === null) {
             complete = false;
             continue;
+        }
+        // Deferred-show candidate from facts already read above:
+        // raw-hidden, not minimized, on the active switching
+        // workspace or a proved static secondary (primary known,
+        // alwaysOnAll !== false - null there is effective-true by
+        // nativeStickyOf), showing on its workspace. The showing
+        // predicate is read only for rows matching every other
+        // fact, so the common path allocates and reads nothing
+        // extra. The capture lane gates on this after enumeration.
+        if (host.onDeferredShowCandidate !== undefined && rawHidden === true && minimized === false
+            && nativeWs !== null && activeNative !== ""
+            && ((switchingOutput && nativeWs === activeNative)
+                || (primaryOnly && primaryMonitorIndex >= 0 && monitorIndex !== primaryMonitorIndex && alwaysOnAll !== false))) {
+            try {
+                if (typeof win.showing_on_its_workspace === "function" && win.showing_on_its_workspace() === true) {
+                    // Static-secondary placements omit nativeWs:
+                    // a sticky window's home read names the active
+                    // primary workspace, so carrying it would mint
+                    // a fresh placement (and repark a consumed
+                    // genuine hide) on every primary switch. The
+                    // monitor alone is the static placement.
+                    host.onDeferredShowCandidate(
+                        id,
+                        switchingOutput && nativeWs === activeNative ? `${nativeWs}@${monitorIndex}` : `@${monitorIndex}`,
+                    );
+                }
+            } catch (error) {
+                void error;
+            }
+        }
+        if (host.onDeferredShowCandidateClear !== undefined && rawHidden === false) {
+            host.onDeferredShowCandidateClear(id);
         }
         // Ambiguous sticky rides as an explicit null (never coerced
         // false). Completeness is inventory completeness (identity,

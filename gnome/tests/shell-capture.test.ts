@@ -12,15 +12,16 @@ import type { WorldDragPreview } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
 import { gjsFake } from "./gjs/state";
-import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __vanishPlanner } from "./gjs/Gio";
+import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
 import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
-import { unwireWindow, wireWindow } from "../src/capture-loop";
-import { createState } from "../src/runtime-state";
-import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWindowGroup } from "./support/shell-fakes";
+import { retireAuthority, unwireWindow, wireWindow } from "../src/capture-loop";
+import { wireSignals } from "../src/signal-wiring";
+import { cancelShowSettleWait, createState } from "../src/runtime-state";
+import { BrokerEvalTransport, FakeDisplay, FakeLaters, FakeManager, FakeStage, FakeWindow, FakeWindowGroup, type FakeWorkspace } from "./support/shell-fakes";
 import { Widget as FakeStWidget } from "./gjs/St";
-import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, pendingPlannerBody, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
+import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
 
 describe("extension enable/disable sequencing", () => {
     it("grab lifecycle rides started then released gesture rows", async () => {
@@ -1312,4 +1313,1133 @@ describe("extension enable/disable sequencing", () => {
 
     it("quiet covering preview with neighbour target paints and retires on Escape", () => checkPreviewTerminal("Escape"));
     it("quiet covering preview with neighbour target paints and retires on mover close", () => checkPreviewTerminal("mover close"));
+});
+
+// Workspace activation visibility gap: Mutter flips the active
+// workspace and emits "active-workspace-changed" BEFORE the queued
+// calc-showing pass clears raw is_hidden (workspace.c
+// meta_workspace_activate_with_focus; display.c META_LATER_*
+// queue; meta-later.c before-update pass). A capture taken in
+// that window reports newly-active windows as host-hidden. The
+// capture lane must gate captureObservation until a
+// BEFORE_REDRAW later (after CALC_SHOWING in the same pass)
+// settles, while the structural fence stays synchronous.
+describe("workspace activation show-settle gate", () => {
+    const RECT = { x: 0, y: 0, width: 200, height: 200 };
+    const captureCount = (): number =>
+        gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
+    const reportRow = (win: string): Record<string, unknown> => {
+        const report = pendingPlannerBody("DescribeWorld").report as {
+            windows?: Array<Record<string, unknown>>;
+            native?: Array<{ out: string; current: string }>;
+        };
+        const row = report.windows?.find((w) => w.win === win);
+        assert.ok(row !== undefined, `report row for ${win}`);
+        return row;
+    };
+    const nativeCurrent = (): string => {
+        const report = pendingPlannerBody("DescribeWorld").report as {
+            native?: Array<{ out: string; current: string }>;
+        };
+        return report.native?.[0]?.current ?? "";
+    };
+    const reportOuts = (): string[] => {
+        const report = pendingPlannerBody("DescribeWorld").report as {
+            native?: Array<{ out: string }>;
+        };
+        return (report.native ?? []).map((row) => row.out);
+    };
+
+    function bootTwoWorkspaces(winBHidden: boolean): { ext: OmnitilerExtension; manager: FakeManager; display: FakeDisplay; scope: Record<string, unknown>; winA: FakeWindow; winB: FakeWindow } {
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(960, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(961, "App", RECT, manager.workspaces[1] as WorkspaceLike);
+        winB.hidden = winBHidden;
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        return { ext, manager, display, scope, winA, winB };
+    }
+
+    it("gates capture after a native switch until the modelled show pass, then switch back", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            // Native switch: active flips and the signal fires
+            // while winB is still raw-hidden (calc-showing queued
+            // behind the signal, per Mutter ordering).
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "no capture may observe in the deferred-show window");
+            assert.equal(display.laters.pendingCount(), 1, "exactly one settle wait is armed");
+            // Other signals landing after the flip stay gated too.
+            display.fire("notify::focus-window");
+            manager.fire("workspaces-reordered", manager as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "later signals must not bypass the gate");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the show pass releases exactly one capture");
+            assert.equal(reportRow("961").hostHidden, false, "newly active window reads host-visible after calc-showing");
+            assert.equal(reportRow("960").hostHidden, false, "off-workspace resident normalises to host-visible (GN4)");
+            assert.equal(nativeCurrent(), "w1");
+            await acceptCapture();
+            // Switch back: same deferred ordering in reverse.
+            manager.modelActivate(0);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "switch-back also gates until its show pass");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(reportRow("960").hostHidden, false);
+            assert.equal(reportRow("961").hostHidden, false);
+            assert.equal(nativeCurrent(), "w0");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates the in-flight loop continuation when the flip lands mid-capture", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "pre-flip capture is in flight");
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "no second capture starts mid-flight");
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the loop continuation must re-check the gate before observing");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("keeps a genuine raw-hidden active window hidden after the show pass", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope, winB } = bootTwoWorkspaces(true);
+        winB.minimized = true;
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the gate releases even though the minimized window never shows");
+            assert.equal(reportRow("961").hostHidden, true, "minimized active window stays genuinely host-hidden");
+            assert.equal(reportRow("960").hostHidden, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("releases the gate when the show pass shows no window at all", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(3);
+        const winA = new FakeWindow(960, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            manager.modelActivate(2);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "an empty target workspace still settles the wait");
+            assert.equal(reportRow("960").hostHidden, false, "inactive resident normalises (GN4)");
+            assert.equal(nativeCurrent(), "w2");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("cancels the settle wait on disable while waiting", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1);
+            ext.disable();
+            assert.equal(display.laters.pendingCount(), 0, "teardown removes the pending later");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "no capture after disable");
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("retains the settle wait through sleep and gates an early rebind until the pass", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1);
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1, "the generation-independent wait is retained through sleep retirement");
+            __firePrepareForSleep(false);
+            completeDisplayConfig();
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            assert.equal(captureCount(), booted, "early rebind handshake completes but capture stays gated until the pass");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(reportRow("961").hostHidden, false, "post-pass capture observes the settled show state");
+            await acceptCapture();
+            // A pass completing while asleep settles the gate
+            // causally but must not send.
+            manager.modelActivate(0);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1);
+            const beforeSleepPass = captureCount();
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), beforeSleepPass, "pass while asleep sends nothing");
+            assert.equal(display.laters.pendingCount(), 0, "pass settled the wait; the sleeping guard withheld the send");
+            __firePrepareForSleep(false);
+            completeDisplayConfig();
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            assert.equal(captureCount(), beforeSleepPass + 1, "post-wake capture flows exactly once after the pass settled the gate");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("retains the settle wait through disruptive-edge rebind and gates the early bind until the pass", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1);
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1, "authority retirement retains the generation-independent wait");
+            completeDisplayConfig();
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            assert.equal(captureCount(), booted, "rebound generation does not observe before the pass");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates a core-driven follow to a static secondary's inactive primary workspace", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        const manager = new FakeManager(2);
+        const winPri = new FakeWindow(964, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const winSec = new FakeWindow(963, "App", { x: 1930, y: 50, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        winSec.monitor = 1;
+        winSec.onAllWorkspaces = true;
+        winSec.hidden = true;
+        const display = new FakeDisplay(manager, [winPri, winSec], winPri);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            await flushMicrotasks();
+            // Boot capture parks fact-based: the static-secondary
+            // window is a deferred-show candidate (monitor 1,
+            // onAllWorkspaces true, raw hidden, not minimized,
+            // showing on its workspace) until its show pass.
+            assert.equal(captureCount(), 0, "boot capture parks on the static-secondary candidate");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), 1);
+            assert.equal(reportRow("963").hostHidden, false);
+            await acceptCapture();
+            const booted = captureCount();
+            // Core-driven follow through the real reply path: a
+            // trigger capture answered with a view transfer on the
+            // proved primary binds ws1; apply dispatches
+            // compatActivateWorkspace -> ws.activate -> Mutter
+            // flips active and emits the signal before calc-showing
+            // clears the secondary window's raw hide (modelled:
+            // the deferred flag is set stale inside activate).
+            const ws1 = manager.workspaces[1] as FakeWorkspace;
+            ws1.activate = (time: number): void => {
+                ws1.activatedAt = time;
+                winSec.hidden = true;
+                manager.modelActivate(1);
+            };
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "trigger capture in flight");
+            const [priOut, secOut] = reportOuts();
+            assert.ok(priOut !== undefined && secOut !== undefined);
+            await acceptCapture({
+                workspaces: [
+                    { id: "ws-a", out: priOut, bind: "w0", scope: { kind: "output", out: priOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-b", out: priOut, bind: "w1", scope: { kind: "output", out: priOut }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-sec", out: secOut, bind: "", scope: { kind: "output", out: secOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [
+                    { out: priOut, view: "ws-b", mode: "tiled", hold: "" },
+                    { out: secOut, view: "ws-sec", mode: "tiled", hold: "" },
+                ],
+                transfers: [{ op: "op-view-sec", kind: "view", win: "", out: priOut, ws: "ws-b", follow: false, held: false, cmdSeq: null, parent: null }],
+            });
+            assert.equal(ws1.activatedAt, 42, "the reply view dispatch activated the bound workspace");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "core-driven activation gates identically");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "the show pass releases exactly one capture");
+            assert.equal(reportRow("963").hostHidden, false, "static-secondary window shows once its primary workspace settles");
+            assert.equal(nativeCurrent(), "w1");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("does not repark a consumed hidden static-secondary window after a primary switch", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        const manager = new FakeManager(2);
+        const winPri = new FakeWindow(967, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const winSec = new FakeWindow(968, "App", { x: 1930, y: 50, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        winSec.monitor = 1;
+        winSec.onAllWorkspaces = true;
+        winSec.hidden = true;
+        const display = new FakeDisplay(manager, [winPri, winSec], winPri);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            await flushMicrotasks();
+            // Boot capture parks fact-based on the static-secondary
+            // candidate. A laters-only pass leaves raw hidden true,
+            // so the released capture reports truthfully and
+            // consumes the allowance for this placement. The
+            // sticky window's home read tracks the active primary
+            // workspace (FakeWindow.get_workspace modelled on
+            // Mutter), so the consumed placement must not carry
+            // either primary workspace's id.
+            assert.equal(captureCount(), 0, "boot capture parks on the static-secondary candidate");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), 1);
+            assert.equal(reportRow("968").hostHidden, true, "consumed static-secondary hide reports truthfully");
+            await acceptCapture();
+            const booted = captureCount();
+            // Primary switch: the activation gate arms, and a
+            // laters-only pass releases it without a show pass, so
+            // the secondary window is still genuinely raw-hidden
+            // when the released capture observes it. Its home read
+            // now names the newly active primary workspace; that
+            // must not mint a fresh placement and repark.
+            manager.modelActivate(1);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "the activation gate holds the switch capture");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the consumed static-secondary placement does not repark after the primary switch");
+            assert.equal(display.laters.pendingCount(), 0);
+            assert.equal(reportRow("968").hostHidden, true);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("FakeLaters honours the callback result: true re-arms, false is one-shot", () => {
+        const laters = new FakeLaters();
+        let againCalls = 0;
+        let onceCalls = 0;
+        const againId = laters.add(4, (): boolean => { againCalls += 1; return true; });
+        laters.add(4, (): boolean => { onceCalls += 1; return false; });
+        laters.runPass();
+        assert.equal(againCalls, 1);
+        assert.equal(onceCalls, 1);
+        assert.equal(laters.pendingCount(), 1, "a true result keeps the later armed for the next pass");
+        laters.runPass();
+        assert.equal(againCalls, 2);
+        assert.equal(onceCalls, 1, "a false result is removed");
+        laters.remove(againId);
+        assert.equal(laters.pendingCount(), 0);
+        // A callback that removes itself mid-pass and returns
+        // true must not be reinserted by the pass.
+        let selfRemovedId = -1;
+        let selfRemovedCalls = 0;
+        selfRemovedId = laters.add(4, (): boolean => {
+            selfRemovedCalls += 1;
+            laters.remove(selfRemovedId);
+            return true;
+        });
+        laters.runPass();
+        assert.equal(selfRemovedCalls, 1);
+        assert.equal(laters.pendingCount(), 0, "a self-removed later is not reinserted even when it returns true");
+        laters.runPass();
+        assert.equal(selfRemovedCalls, 1, "a self-removed later never runs again");
+    });
+
+    it("only proven visibility transitions reset a consumed park; generic events do not", () => {
+        gjsFake.reset();
+        __resetMain();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(973, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], null);
+        const scope = installFakeGlobal(display, manager);
+        const state = createState();
+        try {
+            wireWindow(state, win);
+            wireSignals(state);
+            state.showSettleParked.set("973", "w0@0");
+            win.fire("position-changed", win as never);
+            assert.equal(state.showSettleParked.get("973"), "w0@0", "generic geometry must not re-acquire the window");
+            win.fire("notify::fullscreen", win as never);
+            assert.equal(state.showSettleParked.get("973"), "w0@0", "non-visibility structural events must not re-acquire");
+            display.fire("window-created", display as never, win as never);
+            assert.equal(state.showSettleParked.get("973"), "w0@0", "window-created is not a visibility transition for it");
+            win.fire("notify::minimized", win as never);
+            assert.equal(state.showSettleParked.has("973"), false, "a minimized transition resets the consumed park");
+            state.showSettleParked.set("973", "w0@0");
+            win.fire("workspace-changed", win as never);
+            assert.equal(state.showSettleParked.has("973"), false, "a membership transition resets the consumed park");
+            state.showSettleParked.set("973", "w0@0");
+            display.fire("window-entered-monitor", display as never, 0 as never, win as never);
+            assert.equal(state.showSettleParked.has("973"), false, "a monitor-enter transition resets the consumed park");
+            state.showSettleParked.set("973", "w0@0");
+            display.fire("window-left-monitor", display as never, 0 as never, win as never);
+            assert.equal(state.showSettleParked.has("973"), false, "a monitor-left transition resets the consumed park");
+        } finally {
+            unwireWindow(state, win);
+            for (const disconnect of [...state.signalIds].reverse()) {
+                disconnect();
+            }
+            state.signalIds = [];
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates a native move onto the already-active workspace until the show pass", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope, winB } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            // Native move onto the active workspace: membership
+            // flips and workspace-changed fires synchronously while
+            // raw hidden stays stale (calc-showing queued behind
+            // the notification, per Mutter ordering).
+            winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+            winB.hidden = true;
+            winB.fire("workspace-changed", winB as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "no capture may observe the stale hide after the move");
+            assert.equal(display.laters.pendingCount(), 1, "the deferred-show candidate parks one settle wait");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the show pass releases exactly one capture");
+            assert.equal(reportRow("961").hostHidden, false, "moved window reads host-visible after calc-showing");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates a native unminimise on the active workspace until the show pass", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, display, scope, winA } = bootTwoWorkspaces(true);
+        winA.minimized = true;
+        winA.hidden = true;
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            // Native unminimise: minimized clears and
+            // notify::minimized fires synchronously while raw
+            // hidden stays stale until calc-showing runs.
+            winA.minimized = false;
+            winA.fire("notify::minimized", winA as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "no capture may observe the stale hide after unminimise");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the show pass releases exactly one capture");
+            assert.equal(reportRow("960").hostHidden, false, "unminimised window reads host-visible after calc-showing");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates the core member-only continuation after a reply move onto the active workspace", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, display, scope, winB } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            // Modelled Mutter setter: change_workspace flips
+            // membership and fires workspace-changed synchronously
+            // while raw hidden stays stale (queued calc-showing).
+            winB.change_workspace = (ws: WorkspaceLike): void => {
+                winB.workspace = ws;
+                winB.workspaceCalls.push(ws);
+                winB.hidden = true;
+                winB.fire("workspace-changed", winB as never);
+            };
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "trigger capture in flight");
+            const [priOut] = reportOuts();
+            assert.ok(priOut !== undefined);
+            await acceptCapture({
+                workspaces: [
+                    { id: "ws-a", out: priOut, bind: "w0", scope: { kind: "output", out: priOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-b", out: priOut, bind: "w1", scope: { kind: "output", out: priOut }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out: priOut, view: "ws-a", mode: "tiled", hold: "" }],
+                transfers: [{ op: "op-move-active", kind: "window", win: "961", out: priOut, ws: "ws-a", follow: false, held: false, cmdSeq: null, parent: null }],
+            });
+            await flushMicrotasks();
+            assert.equal(winB.workspaceCalls.length, 1, "the member lane called change_workspace");
+            assert.equal(captureCount(), booted + 1, "the member-only continuation must park on the deferred show");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "the show pass releases exactly one continuation capture");
+            assert.equal(reportRow("961").hostHidden, false, "moved window reads host-visible after calc-showing");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates a core move from an inactive primary workspace to a static secondary", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        const manager = new FakeManager(2);
+        const winX = new FakeWindow(965, "App", RECT, manager.workspaces[1] as WorkspaceLike);
+        winX.hidden = true;
+        const display = new FakeDisplay(manager, [winX], null);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            await acceptCapture();
+            const booted = captureCount();
+            // Modelled Mutter monitor move: membership flips to
+            // the secondary (effective on-all under the policy),
+            // window-entered-monitor fires synchronously, and raw
+            // hidden stays stale until calc-showing runs.
+            winX.move_to_monitor = (monitor: number): void => {
+                winX.monitor = monitor;
+                winX.monitorCalls.push(monitor);
+                winX.onAllWorkspaces = true;
+                winX.hidden = true;
+                display.fire("window-entered-monitor", display as never, monitor as never, winX as never);
+            };
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "trigger capture in flight");
+            const [priOut, secOut] = reportOuts();
+            assert.ok(priOut !== undefined && secOut !== undefined);
+            await acceptCapture({
+                workspaces: [
+                    { id: "ws-a", out: priOut, bind: "w0", scope: { kind: "output", out: priOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-b", out: priOut, bind: "w1", scope: { kind: "output", out: priOut }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-sec", out: secOut, bind: "", scope: { kind: "output", out: secOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [
+                    { out: priOut, view: "ws-a", mode: "tiled", hold: "" },
+                    { out: secOut, view: "ws-sec", mode: "tiled", hold: "" },
+                ],
+                transfers: [{ op: "op-to-secondary", kind: "window", win: "965", out: secOut, ws: "ws-sec", follow: false, held: false, cmdSeq: null, parent: null }],
+            });
+            await flushMicrotasks();
+            assert.deepEqual(winX.monitorCalls, [1], "the member lane called move_to_monitor");
+            assert.equal(winX.onAllWorkspaces, true);
+            assert.equal(captureCount(), booted + 1, "the member-only continuation must park on the deferred show");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "the show pass releases exactly one continuation capture");
+            assert.equal(reportRow("965").hostHidden, false, "secondary-resident window reads host-visible after calc-showing");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("gates a core move from a static secondary to the active primary workspace", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        const manager = new FakeManager(2);
+        const winY = new FakeWindow(966, "App", { x: 1930, y: 50, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        winY.monitor = 1;
+        winY.onAllWorkspaces = true;
+        const display = new FakeDisplay(manager, [winY], null);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            await acceptCapture();
+            const booted = captureCount();
+            // Modelled Mutter setters: the monitor leg lifts the
+            // secondary policy (effective on-all clears), then
+            // change_workspace homes onto the active primary
+            // workspace; both fire synchronously while raw hidden
+            // stays stale until calc-showing runs.
+            winY.move_to_monitor = (monitor: number): void => {
+                winY.monitor = monitor;
+                winY.monitorCalls.push(monitor);
+                winY.onAllWorkspaces = false;
+                winY.hidden = true;
+                display.fire("window-entered-monitor", display as never, monitor as never, winY as never);
+            };
+            winY.change_workspace = (ws: WorkspaceLike): void => {
+                winY.workspace = ws;
+                winY.workspaceCalls.push(ws);
+                winY.hidden = true;
+                winY.fire("workspace-changed", winY as never);
+            };
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "trigger capture in flight");
+            const [priOut, secOut] = reportOuts();
+            assert.ok(priOut !== undefined && secOut !== undefined);
+            await acceptCapture({
+                workspaces: [
+                    { id: "ws-a", out: priOut, bind: "w0", scope: { kind: "output", out: priOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-b", out: priOut, bind: "w1", scope: { kind: "output", out: priOut }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-sec", out: secOut, bind: "", scope: { kind: "output", out: secOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [
+                    { out: priOut, view: "ws-a", mode: "tiled", hold: "" },
+                    { out: secOut, view: "ws-sec", mode: "tiled", hold: "" },
+                ],
+                transfers: [{ op: "op-to-primary", kind: "window", win: "966", out: priOut, ws: "ws-a", follow: false, held: false, cmdSeq: null, parent: null }],
+            });
+            await flushMicrotasks();
+            assert.deepEqual(winY.monitorCalls, [0], "the member lane called move_to_monitor");
+            assert.equal(winY.workspaceCalls.length, 1, "the member lane called change_workspace");
+            assert.equal(captureCount(), booted + 1, "the member-only continuation must park on the deferred show");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "the show pass releases exactly one continuation capture");
+            assert.equal(reportRow("966").hostHidden, false, "primary-resident window reads host-visible after calc-showing");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("reports truthfully after one pass, parks once per placement, and re-parks on later move/unminimise", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope, winB } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            // Move onto the active workspace and park once. The
+            // modelled pass runs the laters only: raw hidden stays
+            // true, so the released capture reports it truthfully.
+            winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+            winB.hidden = true;
+            winB.fire("workspace-changed", winB as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted);
+            assert.equal(display.laters.pendingCount(), 1);
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "the pass releases exactly one capture even when still hidden");
+            assert.equal(reportRow("961").hostHidden, true, "still raw-hidden after one pass reports truthfully");
+            await acceptCapture();
+            // Same placement, no new transition: never park again.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "a later ordinary capture observes without re-parking");
+            assert.equal(display.laters.pendingCount(), 0);
+            assert.equal(reportRow("961").hostHidden, true);
+            await acceptCapture();
+            // A genuine later move away clears the consumed park;
+            // the inactive home captures normally (GN4).
+            winB.change_workspace(manager.workspaces[1] as WorkspaceLike);
+            winB.fire("workspace-changed", winB as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 3);
+            assert.equal(reportRow("961").hostHidden, false, "inactive resident normalises (GN4)");
+            await acceptCapture();
+            // Moving back onto the active workspace is a new
+            // placement: park again until the show pass.
+            winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+            winB.hidden = true;
+            winB.fire("workspace-changed", winB as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 3, "the return move parks again");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 4);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+            // Same-window unminimise after a consumed park at the
+            // same placement: the minimised capture clears the
+            // consumed park, so unminimise parks afresh.
+            winB.minimized = true;
+            winB.hidden = true;
+            winB.fire("notify::minimized", winB as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 5);
+            assert.equal(reportRow("961").hostHidden, true);
+            await acceptCapture();
+            winB.minimized = false;
+            winB.fire("notify::minimized", winB as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 5, "unminimise at the same placement parks again");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 6);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("re-parks on proven transitions landing back on the same placement with no intervening capture", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope, winB } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            // Consume one park at the active placement: the
+            // laters-only pass leaves raw hidden true, so the
+            // released capture reports truthfully and records
+            // the consumed allowance for w0@0.
+            winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+            winB.hidden = true;
+            winB.fire("workspace-changed", winB as never);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1);
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(reportRow("961").hostHidden, true);
+            await acceptCapture();
+            // Minimise + unminimise while a capture is in flight:
+            // no scan observes the minimised state, and the
+            // window lands back on the exact consumed tuple.
+            // Only the proven minimized-transition events can
+            // allow the continuation to park again.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const inFlight = captureCount();
+            winB.minimized = true;
+            winB.fire("notify::minimized", winB as never);
+            winB.minimized = false;
+            winB.fire("notify::minimized", winB as never);
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), inFlight, "the continuation parks again on the reset allowance");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), inFlight + 1);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+            // Same for an away-and-back membership move during
+            // flight, landing again on the consumed tuple.
+            winB.hidden = true;
+            const consumedAt = captureCount();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), consumedAt, "the fresh stale hide parks at entry");
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), consumedAt + 1);
+            assert.equal(reportRow("961").hostHidden, true, "consumed again at the same tuple");
+            await acceptCapture();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const inFlightMove = captureCount();
+            winB.change_workspace(manager.workspaces[1] as WorkspaceLike);
+            winB.fire("workspace-changed", winB as never);
+            winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+            winB.hidden = true;
+            winB.fire("workspace-changed", winB as never);
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), inFlightMove, "the away-and-back move re-parks the continuation");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), inFlightMove + 1);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+            // Same for an away-and-back monitor move during
+            // flight, landing again on the consumed tuple. Only
+            // the monitor transition events (window-left-monitor
+            // carrying the monitor it left, window-entered-monitor
+            // carrying the monitor it entered, window last in
+            // both) can allow the continuation to park again.
+            winB.hidden = true;
+            const consumedMonitorAt = captureCount();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), consumedMonitorAt, "the fresh stale hide parks at entry");
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), consumedMonitorAt + 1);
+            assert.equal(reportRow("961").hostHidden, true, "consumed again at the same tuple");
+            await acceptCapture();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const inFlightMonitor = captureCount();
+            winB.monitor = 1;
+            display.fire("window-left-monitor", display as never, 1 as never, winB as never);
+            winB.monitor = 0;
+            display.fire("window-entered-monitor", display as never, 0 as never, winB as never);
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), inFlightMonitor, "the away-and-back monitor move re-parks the continuation");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), inFlightMonitor + 1);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("replays a pending ticket exactly once after a pre-ready reply break", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, display, scope } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "first capture in flight");
+            // A second wake while in flight coalesces onto the
+            // pending ticket instead of starting a parallel round.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "in-flight wake marks pending only");
+            // The pre-ready reply breaks the loop; the pending
+            // ticket must replay exactly one fresh capture with
+            // no further native event.
+            await acceptCapture({ ready: false });
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "finally replay sends exactly one fresh capture after the pre-ready break");
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 2, "the replay capture settles exactly once");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("collects deferred-show candidates without extra roster enumerations", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, manager, display, scope, winB } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            display.listAllWindowsCalls = 0;
+            winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+            winB.hidden = true;
+            winB.fire("workspace-changed", winB as never);
+            await flushMicrotasks();
+            assert.equal(display.listAllWindowsCalls, 2, "one live-index plus one observe enumeration; no candidate scan");
+            assert.equal(captureCount(), booted, "the post-observe gate parks before sending");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(display.listAllWindowsCalls, 4, "the released capture enumerates exactly twice more");
+            assert.equal(captureCount(), booted + 1);
+            assert.equal(reportRow("961").hostHidden, false);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("arms synchronously with the structural fence and re-arms when a flip lands mid-pass", () => {
+        gjsFake.reset();
+        __resetMain();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(970, "App", RECT, manager.workspaces[1] as WorkspaceLike);
+        win.hidden = true;
+        const display = new FakeDisplay(manager, [win], null);
+        const scope = installFakeGlobal(display, manager);
+        const state = createState();
+        try {
+            wireSignals(state);
+            manager.modelActivate(1);
+            assert.equal(state.structuralCounter, 1, "structural fence stays synchronous with the gate arm");
+            assert.equal(state.showSettleEpoch, 1);
+            assert.ok(state.pendingShowSettleCancel !== null);
+            assert.equal(display.laters.pendingCount(), 1);
+            manager.modelActivate(0);
+            assert.equal(state.showSettleEpoch, 2);
+            assert.equal(display.laters.pendingCount(), 1, "one armed wait covers rapid successive flips");
+            display.modelShowPass();
+            assert.ok(state.pendingShowSettleCancel !== null, "a flip landing before the pass re-arms for the next pass");
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            assert.equal(state.pendingShowSettleCancel, null);
+            assert.equal(display.laters.pendingCount(), 0);
+            manager.modelActivate(1);
+            assert.ok(state.pendingShowSettleCancel !== null);
+            retireAuthority(state, "test-retire");
+            assert.ok(state.pendingShowSettleCancel !== null, "retirement retains the generation-independent wait");
+            assert.equal(display.laters.pendingCount(), 1);
+            cancelShowSettleWait(state);
+            assert.equal(state.pendingShowSettleCancel, null, "teardown cancel clears synchronously");
+            assert.equal(display.laters.pendingCount(), 0);
+        } finally {
+            for (const disconnect of [...state.signalIds].reverse()) {
+                disconnect();
+            }
+            state.signalIds = [];
+            cleanGlobal(scope);
+        }
+    });
+
+    it("falls back to one bounded GLib idle turn without the laters chain, logging once", () => {
+        gjsFake.reset();
+        __resetMain();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(971, "App", RECT, manager.workspaces[1] as WorkspaceLike);
+        win.hidden = true;
+        const display = new FakeDisplay(manager, [win], null);
+        Object.defineProperty(display, "get_compositor", { value: undefined, configurable: true });
+        const stage = new FakeStage();
+        const scope = installFakeGlobal(display, manager);
+        (scope as unknown as Record<string, unknown>)["stage"] = stage;
+        const state = createState();
+        const warns: string[] = [];
+        state.log = {
+            info: (): void => undefined,
+            warn: (message: string): void => { warns.push(message); },
+            debug: (): void => undefined,
+        };
+        try {
+            wireSignals(state);
+            manager.modelActivate(1);
+            assert.ok(state.pendingShowSettleCancel !== null, "gate held by the bounded fallback when the laters chain is absent");
+            assert.equal(stage.connectCalls, 0, "no stage fallback connection");
+            assert.equal(display.laters.pendingCount(), 0);
+            assert.equal(__pendingGlue(), 1, "exactly one GLib idle fallback turn is scheduled");
+            assert.equal(warns.filter((line) => line.includes("workspace-show-settle-fallback")).length, 1, "the fallback logs once");
+            assert.ok(warns[0]?.includes("no-calc-showing-order-guarantee"), "the fallback plainly disclaims calc-showing order");
+            stage.fire("before-update");
+            display.modelShowPass();
+            assert.ok(state.pendingShowSettleCancel !== null, "stage activity alone never releases the fallback wait");
+            __flushGlue();
+            assert.equal(state.pendingShowSettleCancel, null, "the idle turn releases the gate");
+            assert.equal(__pendingGlue(), 0);
+            // A second episode re-arms the same single turn and
+            // does not log again this enable.
+            manager.modelActivate(0);
+            assert.ok(state.pendingShowSettleCancel !== null);
+            assert.equal(__pendingGlue(), 1);
+            __flushGlue();
+            assert.equal(state.pendingShowSettleCancel, null);
+            assert.equal(warns.filter((line) => line.includes("workspace-show-settle-fallback")).length, 1, "the fallback logs once per enable");
+            // Teardown cancels a pending fallback turn.
+            manager.modelActivate(1);
+            assert.equal(__pendingGlue(), 1);
+            cancelShowSettleWait(state);
+            assert.equal(state.pendingShowSettleCancel, null);
+            assert.equal(__pendingGlue(), 0, "teardown removes the idle fallback source");
+            __flushGlue();
+            assert.equal(state.pendingShowSettleCancel, null, "no release fires after teardown cancel");
+        } finally {
+            delete (scope as unknown as Record<string, unknown>)["stage"];
+            for (const disconnect of [...state.signalIds].reverse()) {
+                disconnect();
+            }
+            state.signalIds = [];
+            cleanGlobal(scope);
+        }
+    });
+
+    it("releases through the idle fallback when the laters API throws", () => {
+        gjsFake.reset();
+        __resetMain();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(972, "App", RECT, manager.workspaces[1] as WorkspaceLike);
+        win.hidden = true;
+        const display = new FakeDisplay(manager, [win], null);
+        Object.defineProperty(display, "get_compositor", {
+            value: (): never => { throw new Error("laters chain gone"); },
+            configurable: true,
+        });
+        const scope = installFakeGlobal(display, manager);
+        const state = createState();
+        try {
+            wireSignals(state);
+            manager.modelActivate(1);
+            assert.ok(state.pendingShowSettleCancel !== null, "a throwing laters API still arms the bounded fallback");
+            assert.equal(__pendingGlue(), 1);
+            __flushGlue();
+            assert.equal(state.pendingShowSettleCancel, null, "the fallback releases even under a throwing later API");
+        } finally {
+            for (const disconnect of [...state.signalIds].reverse()) {
+                disconnect();
+            }
+            state.signalIds = [];
+            cleanGlobal(scope);
+        }
+    });
 });

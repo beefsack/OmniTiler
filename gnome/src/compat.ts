@@ -4,7 +4,8 @@
 // host objects; this module holds no Shell state of its own.
 
 import Mtk from "gi://Mtk";
-import type { WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
+import Meta from "gi://Meta";
+import type { DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 
 export type MaximizeFlagsValue = 0 | 1 | 2 | 3;
 
@@ -105,6 +106,58 @@ export function readRawHidden(win: WindowLike): boolean | null {
         void error;
         return null;
     }
+}
+
+// One-shot callback after Mutter's queued calc-showing pass for a
+// workspace activation (workspace.c: active flips, signal emits,
+// THEN calc-showing is queued as META_LATER_CALC_SHOWING laters).
+// The only hook is a BEFORE_REDRAW later on the display
+// compositor's laters, bound across supported GNOME 48+
+// (Meta.Display.get_compositor / Meta.Compositor.get_laters /
+// MetaLaterType in the 48.0 and 51.1 headers and Meta-51 GIR): laters
+// run in enum order inside the stage before-update pass
+// (meta-later.c run_repaint_laters), so CALC_SHOWING (1) always
+// completes before BEFORE_REDRAW (4) in the same pass, including
+// when no window is shown, and meta_laters_add schedules that
+// update itself (before-update precedes the redraw-clip test in
+// clutter-stage-view.c, so no paint is required). Null means the
+// chain is unbound here; the caller then takes its bounded
+// unordered fallback (one idle/microtask turn with no
+// calc-showing order guarantee) instead of observing ungated.
+// The returned cancel is idempotent; the callback must return
+// false (one-shot).
+export function scheduleAfterCalcShowing(
+    display: DisplayLike,
+    callback: () => boolean,
+): (() => void) | null {
+    try {
+        const laters = typeof display.get_compositor === "function"
+            ? display.get_compositor()?.get_laters()
+            : null;
+        const when = Meta.LaterType?.BEFORE_REDRAW;
+        if (laters !== null && laters !== undefined && isFunction(laters.add) && typeof when === "number") {
+            const id = laters.add(when, callback);
+            if (typeof id === "number" && Number.isSafeInteger(id) && id !== 0) {
+                let cancelled = false;
+                return (): void => {
+                    if (cancelled) {
+                        return;
+                    }
+                    cancelled = true;
+                    try {
+                        if (isFunction(laters.remove)) {
+                            laters.remove(id);
+                        }
+                    } catch (error) {
+                        void error;
+                    }
+                };
+            }
+        }
+    } catch (error) {
+        void error;
+    }
+    return null;
 }
 
 export function readMaximized(win: WindowLike): boolean | null {

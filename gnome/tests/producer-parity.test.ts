@@ -897,6 +897,12 @@ describe("off-workspace hidden normalisation (producer)", () => {
         });
         assert.equal(ambSnap.windows[0]?.alwaysOnAllWorkspaces, null);
         assert.equal(ambSnap.windows[0]?.hidden, true);
+        // Deferred-show candidate facts (static secondary, raw
+        // hidden, not minimized, showing on its workspace) stay
+        // truthful at observe level: no GN4 expansion normalises
+        // them; the capture lane parks for one settle pass instead.
+        assert.equal(reportRow(ambSnap, "806").hostHidden, true);
+        assert.equal(visibilityOf(reportRow(ambSnap, "806")), false);
     });
 
     it("keeps genuine hides on a static secondary and under an unproved primary", () => {

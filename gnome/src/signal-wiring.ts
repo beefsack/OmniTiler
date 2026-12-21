@@ -15,6 +15,7 @@ import {
     connectSafe,
     noteInvalid,
     noteSettingsChanged,
+    releaseShowSettleCapture,
     requestBind,
     retireAuthority,
     runCapture,
@@ -26,6 +27,7 @@ import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
 import { EXTENSION_SETTINGS_KEYS, clearRetained, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
+import { noteShowSettleActivated, noteShowSettleTransition } from "./show-settle";
 
 declare const global: {
     display: DisplayLike;
@@ -36,27 +38,39 @@ declare const global: {
     get_pointer(): [number, number];
 };
 
+// Activation note, entered synchronously from the manager's
+// "active-workspace-changed" signal (native and core-driven
+// activations both emit it); see show-settle.ts for the gate
+// design. Arming here stays before the structural fence.
+export function noteWorkspaceActivated(state: RuntimeState): void {
+    noteShowSettleActivated(state, releaseShowSettleCapture);
+}
+
 export function wireSignals(state: RuntimeState): void {
     const bag = state.signalIds;
     // Focus/view/eligibility/membership changes hide retained
     // presentation synchronously, then schedule fresh capture.
     const onStructural = (): void => structuralInvalid(state);
     const display = global.display as SignalTarget;
-    // GJS signal callbacks are emitter-first: the display is
-    // args[0] and the subject window (when present) is args[1].
-    const wireFromSignal = (...args: unknown[]): void => {
+    const wireFromSignal = (win: unknown, transition: boolean): void => {
         if (state.disposed) {
             return;
         }
-        const win = args[1] as WindowLike | undefined;
-        if (win !== undefined && win !== null && typeof win === "object") {
-            wireWindow(state, win);
+        if (win !== null && typeof win === "object") {
+            const window = win as WindowLike;
+            if (transition) {
+                noteShowSettleTransition(state, window);
+            }
+            wireWindow(state, window);
         }
         onStructural();
     };
-    connectSafe(display, "window-created", wireFromSignal, bag);
-    connectSafe(display, "window-entered-monitor", wireFromSignal, bag);
-    connectSafe(display, "window-left-monitor", wireFromSignal, bag);
+    // GJS puts the emitter first. In Mutter 48.0 and 51.1,
+    // monitor signals pass an index before the window; creation doesn't.
+    connectSafe(display, "window-created", (_display, win): void => wireFromSignal(win, false), bag);
+    for (const signal of ["window-entered-monitor", "window-left-monitor"]) {
+        connectSafe(display, signal, (_display, _monitorIndex, win): void => wireFromSignal(win, true), bag);
+    }
     connectSafe(display, "notify::focus-window", onStructural, bag);
     connectSafe(display, "workareas-changed", onStructural, bag);
     connectSafe(display, "restacked", (): void => {
@@ -141,7 +155,14 @@ export function wireSignals(state: RuntimeState): void {
     }, bag);
     try {
         const manager = global.display.get_workspace_manager() as SignalTarget;
-        for (const signal of ["active-workspace-changed", "workspaces-reordered", "workspace-added", "workspace-removed", "notify::n-workspaces"]) {
+        // Arm the settle gate BEFORE the structural fence: the
+        // fence's capture would otherwise observe in the same
+        // synchronous dispatch, before calc-showing clears hide.
+        connectSafe(manager, "active-workspace-changed", (): void => {
+            noteWorkspaceActivated(state);
+            onStructural();
+        }, bag);
+        for (const signal of ["workspaces-reordered", "workspace-added", "workspace-removed", "notify::n-workspaces"]) {
             connectSafe(manager, signal, onStructural, bag);
         }
     } catch (error) {

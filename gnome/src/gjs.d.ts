@@ -82,10 +82,32 @@ declare module "gi://Meta" {
 
     export function is_wayland_compositor(): boolean;
 
+    // MetaLaterType (meta-later.h, 48.0 and 51.1): laters run in
+    // enum order in the stage before-update pass, so BEFORE_REDRAW
+    // always lands after CALC_SHOWING in the same pass.
+    export enum LaterType {
+        RESIZE = 0,
+        CALC_SHOWING = 1,
+        CHECK_FULLSCREEN = 2,
+        SYNC_STACK = 3,
+        BEFORE_REDRAW = 4,
+        IDLE = 5,
+    }
+
+    export interface LatersLike {
+        add(when: number, callback: () => boolean): number;
+        remove(id: number): void;
+    }
+
+    export interface CompositorLike {
+        get_laters(): LatersLike | null;
+    }
+
     const MetaDefault: {
         is_wayland_compositor: typeof is_wayland_compositor;
         WindowType: typeof WindowType;
         FrameType: typeof FrameType;
+        LaterType: typeof LaterType;
         KeyBindingFlags: typeof KeyBindingFlags;
         KeyBindingAction: typeof KeyBindingAction;
         prefs_get_mouse_button_resize: typeof prefs_get_mouse_button_resize;
@@ -178,6 +200,7 @@ declare module "gi://Meta" {
         get_current_monitor(): number;
         get_current_time(): number;
         get_monitor_in_fullscreen(monitor: number): boolean;
+        get_compositor?(): CompositorLike | null;
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }

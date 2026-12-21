@@ -152,6 +152,33 @@ export interface RuntimeState {
     commandQueue: WorldInlineCommandEntry[];
     clutterFilterId: number | null;
     captureWakeId: number | null;
+    // Workspace-activation show-settle wait: bumped per
+    // active-workspace-changed note; non-null cancel while the
+    // post-calc-showing settle callback is armed. runCapture
+    // gates captureObservation while armed (Mutter emits the
+    // activation signal before its queued calc-showing pass
+    // clears raw is_hidden). Retained across authority
+    // retirement; cancelled synchronously only by teardown.
+    showSettleEpoch: number;
+    pendingShowSettleCancel: (() => void) | null;
+    // Deferred-show candidates already granted one settle pass,
+    // keyed by window id with their placement signature
+    // (native workspace + monitor) at park time. A candidate
+    // still raw-hidden after its pass reports truthfully and
+    // never re-parks at the same placement. Entries are NOT
+    // pruned by absence (an unreadable round must not re-arm):
+    // a later move/unminimise parks afresh via a new placement
+    // signature or a proven per-window transition event
+    // (workspace-changed, notify::minimized, monitor moves),
+    // and closed windows are dropped on accepted captures.
+    showSettleParked: Map<string, string>;
+    // Set by the observe candidate collector during the current
+    // capture round when a candidate was fresh (not yet in the
+    // parked map); consumed and reset by the post-observe gate.
+    showSettleFresh: boolean;
+    // The bounded idle fallback for an unbound laters chain warns
+    // once per enable, never per episode.
+    showSettleFallbackWarned: boolean;
     grabWindow: WindowLike | null;
     grabUnmanaging: boolean;
     scope: readonly string[];
@@ -264,6 +291,11 @@ export function createState(): RuntimeState {
         commandQueue: [],
         clutterFilterId: null,
         captureWakeId: null,
+        showSettleEpoch: 0,
+        pendingShowSettleCancel: null,
+        showSettleParked: new Map<string, string>(),
+        showSettleFresh: false,
+        showSettleFallbackWarned: false,
         grabWindow: null,
         grabUnmanaging: false,
         scope: [],
@@ -334,6 +366,20 @@ export function clearRetained(state: RuntimeState): void {
     // Generation loss: overlays strict-hide and the pager
     // projection clears with the retained lanes above.
     state.presentation?.dropGeneration();
+}
+
+// Synchronous cancel of an armed show-settle wait (extension
+// teardown only): the pending later is removed so no stale
+// callback can fire after disable. Authority retirement retains
+// the wait instead, keeping the causal gate across generations.
+export function cancelShowSettleWait(state: RuntimeState): void {
+    const cancel = state.pendingShowSettleCancel;
+    state.pendingShowSettleCancel = null;
+    try {
+        cancel?.();
+    } catch (error) {
+        void error;
+    }
 }
 
 export function advanceCounter(state: RuntimeState, kind: "invalid" | "frame"): string {
