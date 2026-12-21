@@ -116,7 +116,7 @@ die() {
 
 require_tools() {
   local tool
-  for tool in cargo cargo-about jq node; do
+  for tool in cargo cargo-about jq node sed; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool '$tool' not found in PATH; refusing"
   done
   [[ -f "$ABOUT_CONFIG" ]] || die "cargo-about config missing: $ABOUT_CONFIG"
@@ -450,6 +450,19 @@ append_supplemental() {
   echo "supplemental: $(wc -l < "$entries") upstream COPYRIGHT/NOTICE files appended"
 }
 
+# Canonicalise CRLF to LF in the fully assembled scratch file, in place.
+# Upstream licence files may ship CRLF endings; the committed notices are
+# stored LF-only, so generation must emit LF-only for the byte-exact
+# freshness comparison to hold on a checkout. Only a CR at end of line is
+# removed; a lone CR elsewhere passes through. The assembled file always
+# ends with the LF-terminated footer, so sed output keeps the trailing LF.
+canonicalize_line_endings() {
+  local file="$1"
+  local tmp="$SCRATCH/notices-canonical"
+  sed $'s/\r$//' < "$file" > "$tmp" || die "could not canonicalise line endings; refusing"
+  mv -- "$tmp" "$file"
+}
+
 cmd="${1:-}"
 case "$cmd" in
   regenerate)
@@ -463,6 +476,7 @@ case "$cmd" in
     validate_roots
     render_notices "$SCRATCH/notices"
     append_supplemental "$SCRATCH/notices"
+    canonicalize_line_endings "$SCRATCH/notices"
     mv -- "$SCRATCH/notices" "$NOTICES_FILE"
     echo "regenerated: $NOTICES_FILE"
     # EXIT trap performs the single scratch cleanup on exit.
@@ -478,6 +492,7 @@ case "$cmd" in
     validate_roots
     render_notices "$SCRATCH/notices"
     append_supplemental "$SCRATCH/notices"
+    canonicalize_line_endings "$SCRATCH/notices"
     if cmp -s -- "$SCRATCH/notices" "$NOTICES_FILE"; then
       echo "check-third-party-notices: committed THIRD-PARTY-NOTICES is fresh"
     else
