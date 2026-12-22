@@ -645,3 +645,16 @@ floor.
 | M4.8 journal export | CLI diagnostics passed; full Settings export was not exercised. |
 | M4.9 full Settings launcher | Unavailable-state check passed without the desktop entry; installed launch was not exercised. |
 | M4.10-M4.11 shortcut recovery and appearance | Not run. |
+
+### 2026-12-22: Private devkit, full Settings
+
+One private GNOME 51.1 devkit per run, with product input sent only through
+its own compositor. This is development evidence and does not replace the
+real-session M4 legs.
+
+| Check | Result |
+| --- | --- |
+| Installed launch from preferences | Pass at [`52b2b5c2`](https://github.com/beefsack/OmniTiler/commit/52b2b5c2bc) with the Nix package: 10 of 10 launches, two from the unchanged desktop entry and eight through a logging copy of it. Shell matched the window to `com.omnitiler.Settings.desktop` and showed the OmniTiler icon. Preferences report only a refused launch, not an app that exits straight after starting. |
+| Settings to preferences | Pass at [`f3e51979`](https://github.com/beefsack/OmniTiler/commit/f3e519792c) with a local build: open preferences updated without reopening. Full Settings shows an external settings write only after Reload. |
+| Debug logging toggle | Pass at `f3e51979` by keyboard, off/on/off, followed by an ordinary save without a revision conflict. |
+| Diagnostics export | Pass at `f3e51979`: archive members matched the preview, no home path, user name or host name was found, and a second save to the same path was refused. |
