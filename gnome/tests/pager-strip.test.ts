@@ -15,7 +15,11 @@ import type { PagerWorkspaceSelectionEntry } from "../src/pager";
 import type { OmnitilerLogger } from "../src/log";
 import { gjsFake } from "./gjs/state";
 import { __fireSessionUpdated, __installShellPanelSessionHandler, __resetMain, __sessionHandlerCount, __setActivitiesContainer, __setPagerSurfacePresent, __setSessionPanel, panel, sessionMode } from "./gjs/main";
-import { DrawingArea, Widget, type CairoContext } from "./gjs/St";
+import { __fireTrackedWindowsChanged, __resetShellTracker, __setWindowApp } from "./gjs/Shell";
+import { pagerStripHost } from "../src/shell-host";
+import { Bin, DrawingArea, Icon, Widget, type CairoContext } from "./gjs/St";
+import type { ShellAppLike } from "gi://Shell";
+import type { RuntimeState } from "../src/runtime-state";
 
 type PagerWorkspace = WorldPresentationPagerOutput["workspaces"][number];
 
@@ -34,6 +38,40 @@ function ws(
     };
 }
 
+// Fake Shell.App modelling shell-app.c create_icon_texture: the
+// returned St.Icon starts with the app's current icon at the
+// requested size, and the SYNC_CREATE binding pushes later app
+// icon changes into every created actor's gicon.
+class FakeApp {
+    iconValue: unknown;
+    private readonly bound: Icon[] = [];
+
+    constructor(icon: unknown, private readonly backed = false) {
+        this.iconValue = icon;
+    }
+
+    get icon(): unknown {
+        return this.iconValue;
+    }
+
+    is_window_backed(): boolean {
+        return this.backed;
+    }
+
+    create_icon_texture(size: number): Icon {
+        const actor = new Icon({ gicon: this.iconValue, icon_size: size });
+        this.bound.push(actor);
+        return actor;
+    }
+
+    setIcon(icon: unknown): void {
+        this.iconValue = icon;
+        for (const actor of this.bound) {
+            actor.gicon = icon;
+        }
+    }
+}
+
 interface StripRig {
     readonly strip: GnomePagerStrip;
     readonly submitted: PagerWorkspaceSelectionEntry[];
@@ -43,7 +81,10 @@ interface StripRig {
     readonly primary: { value: string | undefined };
     readonly primaryOnly: { value: boolean };
     readonly accept: { value: boolean };
-    readonly calls: { bound: number; geometries: number; primary: number; primaryOnly: number };
+    readonly calls: { bound: number; geometries: number; primary: number; primaryOnly: number; icon: number };
+    readonly apps: Map<string, FakeApp | null>;
+    trackedHandler: (() => void) | null;
+    trackedUnsubscribed: number;
 }
 
 const OUT_A = "HDMI-A-1";
@@ -61,7 +102,12 @@ function makeStrip(overrides: Partial<GnomePagerStripOptions> = {}): StripRig {
     const primary: { value: string | undefined } = { value: OUT_A };
     const primaryOnly = { value: false };
     const accept = { value: true };
-    const calls = { bound: 0, geometries: 0, primary: 0, primaryOnly: 0 };
+    const calls = { bound: 0, geometries: 0, primary: 0, primaryOnly: 0, icon: 0 };
+    const apps = new Map<string, FakeApp | null>();
+    const rig: { trackedHandler: (() => void) | null; trackedUnsubscribed: number } = {
+        trackedHandler: null,
+        trackedUnsubscribed: 0,
+    };
     const logger = {
         debug: (): void => undefined,
         info: (): void => undefined,
@@ -94,16 +140,44 @@ function makeStrip(overrides: Partial<GnomePagerStripOptions> = {}): StripRig {
             calls.primaryOnly += 1;
             return primaryOnly.value;
         },
+        iconAppForWindow: (winId: string): ShellAppLike | null => {
+            calls.icon += 1;
+            const app = apps.get(winId);
+            return app === undefined || app === null ? null : (app as unknown as ShellAppLike);
+        },
+        onTrackedWindowsChanged: (handler: () => void): (() => void) | null => {
+            rig.trackedHandler = handler;
+            return (): void => {
+                rig.trackedUnsubscribed += 1;
+            };
+        },
         ...overrides,
     });
-    return { strip, submitted, warns, bound, generation, primary, primaryOnly, accept, calls };
+    return {
+        strip, submitted, warns, bound, generation, primary, primaryOnly, accept, calls, apps,
+        get trackedHandler(): (() => void) | null {
+            return rig.trackedHandler;
+        },
+        set trackedHandler(handler: (() => void) | null) {
+            rig.trackedHandler = handler;
+        },
+        get trackedUnsubscribed(): number {
+            return rig.trackedUnsubscribed;
+        },
+        set trackedUnsubscribed(value: number) {
+            rig.trackedUnsubscribed = value;
+        },
+    };
 }
 
 function resetStrip(): void {
     gjsFake.reset();
     __resetMain();
+    __resetShellTracker();
     __setPagerSurfacePresent(true);
     DrawingArea.instances.length = 0;
+    Widget.instances.length = 0;
+    Icon.instances.length = 0;
 }
 
 function installActivities(visible: boolean): Widget {
@@ -154,15 +228,72 @@ class ThrowingContainer {
 function areaOf(strip: GnomePagerStrip): DrawingArea {
     void strip;
     const area = DrawingArea.instances[0];
-    assert.ok(area !== undefined, "drawing area missing");
+    assert.ok(area !== undefined, "base drawing area missing");
     return area;
 }
 
-function attachMapped(rig: StripRig, width = 300, height = 36): DrawingArea {
+function topOf(strip: GnomePagerStrip): DrawingArea {
+    void strip;
+    const area = DrawingArea.instances[1];
+    assert.ok(area !== undefined, "top drawing area missing");
+    return area;
+}
+
+function viewportOf(strip: GnomePagerStrip): Widget {
+    const viewport = (strip as unknown as { viewport: Widget | null }).viewport;
+    assert.ok(viewport !== null, "strip viewport missing");
+    return viewport;
+}
+
+// Miniature boxes are FixedLayout Widgets between the layers.
+function binsOf(strip: GnomePagerStrip): Widget[] {
+    return viewportOf(strip).children.filter(
+        (child): child is Widget => child instanceof Widget && !(child instanceof DrawingArea),
+    );
+}
+
+function layersOf(area: DrawingArea): DrawingArea[] {
+    const container = area.parent as Widget;
+    return container.children.filter((child): child is DrawingArea => child instanceof DrawingArea);
+}
+
+function holdPaint(area: DrawingArea, hold: boolean): void {
+    for (const layer of layersOf(area)) {
+        layer.holdRepaint = hold;
+    }
+}
+
+function flushPaint(area: DrawingArea): void {
+    for (const layer of layersOf(area)) {
+        layer.queue_repaint();
+    }
+}
+
+function surfaceOf(strip: GnomePagerStrip): Widget {
+    const surface = viewportOf(strip).parent as Widget;
+    assert.ok(surface instanceof Widget, "strip surface missing");
+    return surface;
+}
+
+// Clutter composed visual rect for a 16px source actor:
+// allocation origin plus pivot*(1-scale) offset, size scaled
+// (clutter-actor.c pivot transform). Zero pivot composes to the
+// fixed origin exactly.
+function composedIconRect(icon: Icon): [number, number, number, number] {
+    return [
+        icon.positionX + icon.pivotX * 16 * (1 - icon.scaleX),
+        icon.positionY + icon.pivotY * 16 * (1 - icon.scaleY),
+        16 * icon.scaleX,
+        16 * icon.scaleY,
+    ];
+}
+
+function attachMapped(rig: StripRig): DrawingArea {
     assert.equal(rig.strip.attach(), true);
     const area = areaOf(rig.strip);
-    area.set_size(width, height);
-    area.setMapped(true);
+    // Map through the outer surface, as the panel does: mapped
+    // propagates surface -> viewport -> layers in the fake.
+    surfaceOf(rig.strip).setMapped(true);
     return area;
 }
 
@@ -200,15 +331,14 @@ function bindAll(rig: StripRig): void {
     rig.bound.add(boundKey(OUT_B, "ws-c"));
 }
 
-// Default allocation 300x36 with a 3-cell strip: the painted
-// offset centers the logical strip in the allocation.
-const PAINTED_OFFSET_X = Math.floor((300 - 3 * PAGER_CELL_WIDTH) / 2);
-const PAINTED_OFFSET_Y = Math.floor((36 - PAGER_HEIGHT) / 2);
-
+// The container is sized exactly to the layout, so painted
+// offsets are zero and stage coords map 1:1 through the
+// container transform (plus the container's stage origin).
 function pressCell(area: DrawingArea, index: number, button = 1): void {
-    const x = PAINTED_OFFSET_X + index * PAGER_CELL_WIDTH + 10;
-    const y = PAINTED_OFFSET_Y + 10;
-    area.fire("button-press-event", area, { get_button: (): number => button, get_coords: (): [number, number] => [x, y] });
+    const container = area.parent as Widget;
+    const x = container.stageX + index * PAGER_CELL_WIDTH + 10;
+    const y = container.stageY + 10;
+    container.fire("button-press-event", container, { get_button: (): number => button, get_coords: (): [number, number] => [x, y] });
 }
 
 function callsOf(cr: CairoContext, op: string): Array<readonly unknown[]> {
@@ -226,17 +356,33 @@ describe("gnome pager strip", () => {
             { role: PAGER_STRIP_ROLE, position: 0, box: "left" },
         ]);
         assert.equal(PAGER_STRIP_ROLE, "omnitiler-pager-strip");
-        assert.equal(DrawingArea.instances.length, 1);
+        // Button -> outer Bin surface -> centred FixedLayout
+        // viewport -> two Cairo layers (base + top).
+        assert.equal(DrawingArea.instances.length, 2);
         const button = (rig.strip as unknown as { button: { dontCreateMenu: boolean; menu: unknown; children: unknown[] } | null }).button;
         assert.ok(button !== null);
         assert.equal(button.dontCreateMenu, true);
         assert.equal(button.menu, null);
         assert.equal(button.children.length, 1);
+        const surface = button.children[0] as Widget;
+        assert.ok(surface instanceof Bin, "outer surface must be the panel-allocated Bin");
+        const viewport = viewportOf(rig.strip);
+        assert.deepEqual(surface.children, [viewport]);
+        assert.equal(viewport.reactive, true);
+        assert.ok(viewport.params["layout_manager"] !== undefined, "fixed layout manager missing");
+        assert.equal(viewport.params["x_expand"], false);
+        assert.equal(viewport.params["y_expand"], false);
+        assert.equal(viewport.params["clip_to_allocation"], true);
+        assert.deepEqual(viewport.children, [areaOf(rig.strip), topOf(rig.strip)]);
+        assert.equal(areaOf(rig.strip).reactive, false);
+        assert.equal(topOf(rig.strip).reactive, false);
+        assert.equal(rig.trackedHandler !== null, true);
         // Second attach is a no-op re-report, never a new actor.
         assert.equal(rig.strip.attach(), true);
         assert.equal(gjsFake.pagerButtonsCreated, 1);
-        assert.equal(DrawingArea.instances.length, 1);
+        assert.equal(DrawingArea.instances.length, 2);
         rig.strip.dispose();
+        assert.equal(rig.trackedUnsubscribed, 1);
     });
 
     it("refuses attach without the panel surface or with a broken DrawingArea, creating nothing", () => {
@@ -267,15 +413,26 @@ describe("gnome pager strip", () => {
         const rig = makeStrip();
         bindAll(rig);
         const area = attachMapped(rig);
+        const top = topOf(rig.strip);
         rig.strip.setHighlightStyle("#ff0000");
         rig.strip.updatePresentation(presentation(twoOutputRows(true), "101", "win-9"));
         assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
         const cr = area.contexts[0] as CairoContext;
-        // Center-fit into the 300x36 allocation.
-        assert.deepEqual(callsOf(cr, "translate")[0], [PAINTED_OFFSET_X, PAINTED_OFFSET_Y]);
+        const topCr = top.contexts[0] as CairoContext;
+        // Layers are sized exactly to the layout inside the
+        // viewport: paints use no centring translate at all.
+        assert.equal(callsOf(cr, "translate").length, 0);
+        assert.equal(callsOf(topCr, "translate").length, 0);
+        assert.equal(area.widthValue, 3 * PAGER_CELL_WIDTH);
+        assert.equal(area.heightValue, PAGER_HEIGHT);
+        assert.equal(viewportOf(rig.strip).setWidthCalls.length, 0);
+        assert.equal(viewportOf(rig.strip).setHeightCalls.length, 0);
+        assert.equal(viewportOf(rig.strip).setPositionCalls.length, 0);
         // Current cell fill is the theme-node accent (17, 34, 204
         // over 255), independent of the red highlight override,
-        // resolved through the inline accent property style.
+        // resolved through the inline accent property style on
+        // the base layer only.
         assert.equal(area.style, "-omnitiler-accent-color: -st-accent-color;");
         assert.ok(area.themeColorQueries.includes("-omnitiler-accent-color"));
         const accentAt = cr.calls.findIndex(
@@ -285,6 +442,10 @@ describe("gnome pager strip", () => {
         assert.ok(accentAt >= 0, "accent fill missing");
         const accentRect = cr.calls.slice(accentAt + 1).find((call) => call.op === "rectangle");
         assert.deepEqual(accentRect?.args, [1, 1, PAGER_CELL_WIDTH - 2, PAGER_HEIGHT - 2]);
+        // Base paints no miniature boxes and no numbers: those
+        // live in the bins and the top layer respectively.
+        assert.equal(callsOf(cr, "showText").length, 0);
+        assert.deepEqual(callsOf(cr, "rectangle"), [[1, 1, PAGER_CELL_WIDTH - 2, PAGER_HEIGHT - 2]]);
         const expectedLayout = buildPagerLayout(
             twoOutputRows(true),
             "win-9",
@@ -298,47 +459,32 @@ describe("gnome pager strip", () => {
         assert.ok(expectedMini !== undefined, "layout focused miniature missing");
         assert.equal(expectedMini.focused, true);
         assert.deepEqual([expectedMini.x, expectedMini.y, expectedMini.w, expectedMini.h], [1, 1, 46, 26]);
-        // Focused miniature: the whole rect filled with the
-        // full-strength highlight border colour (red), then the
-        // dimmed fill (red 255 at 0x66/255 = 102) inset 1px, at
-        // exactly the rect the layout computed for the full
-        // 1280x720 monitor fitted into the cell band. No stroked
-        // zero-size border anywhere.
-        const borderAt = cr.calls.findIndex(
-            (call) => call.op === "setSourceRGBA"
-                && call.args[0] === 1 && call.args[1] === 0 && call.args[2] === 0 && call.args[3] === 1,
-        );
-        assert.ok(borderAt >= 0, "full-strength highlight border missing");
-        const borderRect = cr.calls.slice(borderAt + 1).find((call) => call.op === "rectangle");
-        assert.deepEqual(borderRect?.args, [expectedMini.x, expectedMini.y, expectedMini.w, expectedMini.h]);
-        assert.equal(cr.calls[borderAt + 2]?.op, "fill");
-        const dimAt = cr.calls.findIndex(
-            (call, index) => index > borderAt && call.op === "setSourceRGBA"
-                && call.args[0] === 102 / 255 && call.args[1] === 0 && call.args[2] === 0,
-        );
-        assert.ok(dimAt > borderAt, "dimmed highlight fill missing");
-        const dimRect = cr.calls.slice(dimAt + 1).find((call) => call.op === "rectangle");
-        assert.deepEqual(dimRect?.args, [
-            expectedMini.x + 1, expectedMini.y + 1, expectedMini.w - 2, expectedMini.h - 2,
-        ]);
-        assert.ok(callsOf(cr, "rectangle").every((args) => (args[2] as number) > 0 && (args[3] as number) > 0));
-        // Highlight (red) differs from the accent, so no foreground
-        // halo is painted outside this focused miniature.
-        assert.ok(!cr.calls.some((call) => call.op === "setSourceRGBA"
-            && call.args[0] === 238 / 255 && call.args[1] === 238 / 255 && call.args[2] === 238 / 255 && call.args[3] === 1));
-        // One separator line at the second output group's edge;
-        // miniature borders are filled, never stroked.
+        // Focused miniature box is the bin's CSS: dimmed red fill
+        // (255 at 0x66/255 = 102) under a full-strength red 1px
+        // border, at exactly the layout rect. Highlight (red)
+        // differs from the accent, so no box-shadow halo.
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        const bin = bins[0] as Widget;
+        assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 46, 26]);
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        assert.equal(bin.reactive, false);
+        // One separator line at the second output group's edge on
+        // the base layer.
         assert.equal(callsOf(cr, "newPath").length, 1);
         assert.ok(callsOf(cr, "moveTo").some((args) => args[0] === 2 * PAGER_CELL_WIDTH + 0.5 && args[1] === 2));
         assert.ok(callsOf(cr, "lineTo").some((args) => args[0] === 2 * PAGER_CELL_WIDTH + 0.5));
         assert.equal(callsOf(cr, "stroke").length, 1);
-        // Each workspace number verbatim from its layout ordinal:
-        // eight black halo copies plus the final white glyph.
+        // Each workspace number verbatim from its layout ordinal
+        // on the top layer: eight black halo copies plus the
+        // final white glyph; no rectangles there.
         assert.deepEqual(
-            callsOf(cr, "showText").map((args) => args[0]),
+            callsOf(topCr, "showText").map((args) => args[0]),
             ["1", "2", "1"].flatMap((label) => Array<string>(9).fill(label)),
         );
+        assert.equal(callsOf(topCr, "rectangle").length, 0);
         assert.equal(cr.disposedCount, 1);
+        assert.equal(topCr.disposedCount, 1);
         rig.strip.dispose();
     });
 
@@ -346,7 +492,7 @@ describe("gnome pager strip", () => {
         resetStrip();
         const rig = makeStrip();
         bindAll(rig);
-        const area = attachMapped(rig);
+        attachMapped(rig);
         rig.strip.setHighlightStyle("#bd93f9");
         const rows: WorldPresentationPagerOutput[] = [
             {
@@ -364,37 +510,23 @@ describe("gnome pager strip", () => {
             },
         ];
         rig.strip.updatePresentation(presentation(rows, "101", "win-9"));
-        const cr = area.contexts[0] as CairoContext;
-        const sourceBeforeRect = (rect: readonly unknown[]): readonly unknown[] | undefined => {
-            const rectAt = cr.calls.findIndex(
-                (call) => call.op === "rectangle" && call.args.every((arg, i) => arg === rect[i]),
-            );
-            assert.ok(rectAt > 0, `miniature rect ${rect.join(",")} missing`);
-            for (let index = rectAt - 1; index >= 0; index -= 1) {
-                if (cr.calls[index]?.op === "setSourceRGBA") {
-                    return cr.calls[index]?.args;
-                }
-            }
-            return undefined;
-        };
-        // Focused miniature (top-left half of the fitted monitor):
-        // the whole rect filled full-strength #bd93f9, then the
-        // Windows `pager_dim_accent` fill (76, 59, 100) inset 1px.
-        assert.deepEqual(sourceBeforeRect([1, 1, 23, 13]), [189 / 255, 147 / 255, 249 / 255, 1]);
-        assert.deepEqual(sourceBeforeRect([2, 2, 21, 11]), [76 / 255, 59 / 255, 100 / 255, 1]);
-        // Unfocused miniature (bottom-right half): the whole rect
-        // filled gray 215, then gray 168 inset 1px.
-        assert.deepEqual(sourceBeforeRect([24, 14, 23, 13]), [215 / 255, 215 / 255, 215 / 255, 1]);
-        assert.deepEqual(sourceBeforeRect([25, 15, 21, 11]), [168 / 255, 168 / 255, 168 / 255, 1]);
-        // The focused inset fill paints after its border fill.
-        const focusedBorderAt = cr.calls.findIndex(
-            (call) => call.op === "rectangle" && call.args[0] === 1 && call.args[1] === 1,
+        // Bins in layout order: focused top-left half gets the
+        // dimmed #bd93f9 fill (76, 59, 100) under a full-strength
+        // #bd93f9 1px border; unfocused bottom-right half gets
+        // the gray pair (fill 168, border 215).
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 2);
+        const [focusedBin, unfocusedBin] = bins as [Bin, Bin];
+        assert.deepEqual(
+            [focusedBin.positionX, focusedBin.positionY, focusedBin.widthValue, focusedBin.heightValue],
+            [1, 1, 23, 13],
         );
-        const focusedFillAt = cr.calls.findIndex(
-            (call, index) => index > focusedBorderAt
-                && call.op === "rectangle" && call.args[0] === 2 && call.args[1] === 2,
+        assert.equal(focusedBin.style, "background-color: rgb(76, 59, 100); border: 1px solid rgb(189, 147, 249);");
+        assert.deepEqual(
+            [unfocusedBin.positionX, unfocusedBin.positionY, unfocusedBin.widthValue, unfocusedBin.heightValue],
+            [24, 14, 23, 13],
         );
-        assert.ok(focusedBorderAt >= 0 && focusedFillAt > focusedBorderAt);
+        assert.equal(unfocusedBin.style, "background-color: rgb(168, 168, 168); border: 1px solid rgb(215, 215, 215);");
         rig.strip.dispose();
     });
 
@@ -404,7 +536,8 @@ describe("gnome pager strip", () => {
         bindAll(rig);
         const area = attachMapped(rig);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
-        const cr = area.contexts[0] as CairoContext;
+        void area;
+        const cr = topOf(rig.strip).contexts[0] as CairoContext;
         // Bold face and size selected once (Sans, slant normal 0,
         // weight bold 1) before measuring any number, not per cell.
         assert.deepEqual(callsOf(cr, "setFontSize"), [[10]]);
@@ -461,7 +594,7 @@ describe("gnome pager strip", () => {
         gjsFake.stripAccentColor = { red: 10, green: 10, blue: 20, alpha: 255 };
         const rig = makeStrip();
         bindAll(rig);
-        const area = attachMapped(rig);
+        attachMapped(rig);
         rig.strip.setHighlightStyle("#0a0a14");
         const focusedRow = (frame: [number, number, number, number]): WorldPresentationPagerOutput[] => [
             {
@@ -475,80 +608,32 @@ describe("gnome pager strip", () => {
                 ],
             },
         ];
-        const foreground = 238 / 255;
-        const hasForegroundOutline = (cr: CairoContext, rect: readonly unknown[]): boolean => {
-            const rectAt = cr.calls.findIndex(
-                (call, index) => index > 0
-                    && call.op === "rectangle"
-                    && call.args.every((arg, i) => arg === rect[i])
-                    && cr.calls[index - 2]?.op === "setSourceRGBA"
-                    && cr.calls[index - 2]?.args[0] === foreground
-                    && cr.calls[index - 2]?.args[3] === 1,
-            );
-            return rectAt >= 0;
-        };
-        const hasFullBorderFill = (cr: CairoContext, rect: readonly unknown[]): boolean => {
-            const rectAt = cr.calls.findIndex(
-                (call, index) => index > 0
-                    && call.op === "rectangle"
-                    && call.args.every((arg, i) => arg === rect[i])
-                    && cr.calls[index - 1]?.op === "setSourceRGBA"
-                    && cr.calls[index - 1]?.args[0] === 10 / 255
-                    && cr.calls[index - 1]?.args[1] === 10 / 255
-                    && cr.calls[index - 1]?.args[2] === 20 / 255
-                    && cr.calls[index - 1]?.args[3] === 1
-                    && cr.calls[index + 1]?.op === "fill",
-            );
-            return rectAt >= 0;
-        };
-        // Normal-size focused miniature: the foreground halo is
-        // stroked outside the rectangle (miniature x/y minus 0.5,
-        // size plus 1) so it never replaces the full-strength
-        // highlight border fill inside it; the dim fill stays
-        // inset. Both are near-black on the equally dark accent
-        // fill, so the halo is what keeps the miniature visible.
+        // Normal-size focused miniature on the current cell with
+        // highlight equal to the accent: the bin CSS carries a
+        // 1px foreground outer box-shadow halo outside the box,
+        // so the near-black border stays visible on the equally
+        // dark accent fill. Dim fill of (10,10,20) is (4,4,8).
         rig.strip.updatePresentation(presentation(focusedRow([0, 0, 1280, 720]), "101", "win-9"));
-        const normal = area.contexts.at(-1) as CairoContext;
-        assert.ok(
-            normal.calls.some((call) => call.op === "setSourceRGBA"
-                && call.args[0] === foreground && call.args[3] === 1),
-            "foreground halo colour missing for dark equal accent",
-        );
-        assert.ok(hasForegroundOutline(normal, [0.5, 0.5, 47, 27]), "normal focused outside halo missing");
-        assert.ok(hasFullBorderFill(normal, [1, 1, 46, 26]), "normal full-strength border fill missing");
-        // Order: halo stroke first, then the border fill, then the
-        // inset dim fill, so the border survives over the halo's
-        // straight edges.
-        const haloAt = normal.calls.findIndex(
-            (call) => call.op === "rectangle" && call.args[0] === 0.5 && call.args[1] === 0.5,
-        );
-        const borderAt = normal.calls.findIndex(
-            (call, index) => index > haloAt
-                && call.op === "rectangle" && call.args[0] === 1 && call.args[1] === 1
-                && call.args[2] === 46 && call.args[3] === 26,
-        );
-        const insetAt = normal.calls.findIndex(
-            (call, index) => index > borderAt
-                && call.op === "rectangle" && call.args[0] === 2 && call.args[1] === 2
-                && call.args[2] === 44 && call.args[3] === 24,
-        );
-        assert.ok(haloAt >= 0 && borderAt > haloAt && insetAt > borderAt, "halo/border/fill order wrong");
-        // Tiny focused 1x1 miniature: the whole rect filled with
-        // the border colour (so it still has a border), no inset
-        // fill, halo still outside.
-        rig.strip.updatePresentation(presentation(focusedRow([0, 0, 20, 20]), "102", "win-9"));
-        const tiny = area.contexts.at(-1) as CairoContext;
+        let bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
         assert.deepEqual(
-            callsOf(tiny, "rectangle").filter((args) => args[0] === 1 && args[1] === 1 && args[2] === 1 && args[3] === 1),
-            [[1, 1, 1, 1]],
+            [(bins[0] as Widget).positionX, (bins[0] as Widget).positionY, (bins[0] as Widget).widthValue, (bins[0] as Widget).heightValue],
+            [1, 1, 46, 26],
         );
-        assert.ok(hasFullBorderFill(tiny, [1, 1, 1, 1]), "tiny focused border fill missing");
-        assert.ok(hasForegroundOutline(tiny, [0.5, 0.5, 2, 2]), "tiny focused outside halo missing");
-        assert.ok(!tiny.calls.some((call) => call.op === "rectangle"
-            && call.args[0] === 2 && call.args[1] === 2), "tiny miniature must have no inset fill");
-        // Tiny unfocused 1x1 miniature: likewise the whole rect
-        // filled gray 215 (its border), no inset gray fill, and
-        // no halo (halo is focused/current/equal only).
+        assert.equal(
+            (bins[0] as Widget).style,
+            "background-color: rgb(4, 4, 8); border: 1px solid rgb(10, 10, 20); box-shadow: 0px 0px 0px 1px rgb(238, 238, 238);",
+        );
+        // Tiny focused 1x1 miniature: the bin is still 1x1 with
+        // the same halo style (St shadows paint outside the box).
+        rig.strip.updatePresentation(presentation(focusedRow([0, 0, 20, 20]), "102", "win-9"));
+        bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        assert.deepEqual([(bins[0] as Widget).widthValue, (bins[0] as Widget).heightValue], [1, 1]);
+        assert.ok(((bins[0] as Widget).style ?? "").includes("box-shadow: 0px 0px 0px 1px rgb(238, 238, 238);"));
+        assert.ok(((bins[0] as Widget).style ?? "").includes("border: 1px solid rgb(10, 10, 20);"));
+        // Tiny unfocused 1x1 miniature: gray pair, no halo (halo
+        // is focused/current/equal-highlight only).
         const tinyRows: WorldPresentationPagerOutput[] = [
             {
                 out: OUT_A,
@@ -561,17 +646,12 @@ describe("gnome pager strip", () => {
             },
         ];
         rig.strip.updatePresentation(presentation(tinyRows, "103", ""));
-        const tinyPlain = area.contexts.at(-1) as CairoContext;
-        const plainBorderAt = tinyPlain.calls.findIndex(
-            (call) => call.op === "rectangle" && call.args[0] === 1 && call.args[1] === 1
-                && call.args[2] === 1 && call.args[3] === 1,
+        bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        assert.equal(
+            (bins[0] as Widget).style,
+            "background-color: rgb(168, 168, 168); border: 1px solid rgb(215, 215, 215);",
         );
-        assert.ok(plainBorderAt > 0, "tiny unfocused miniature rect missing");
-        assert.deepEqual(tinyPlain.calls[plainBorderAt - 1]?.args, [215 / 255, 215 / 255, 215 / 255, 1]);
-        assert.equal(tinyPlain.calls[plainBorderAt + 1]?.op, "fill");
-        assert.ok(!tinyPlain.calls.some((call) => call.op === "rectangle" && call.args[0] === 2 && call.args[1] === 2));
-        assert.ok(!tinyPlain.calls.some((call) => call.op === "rectangle"
-            && call.args[0] === 0.5 && call.args[1] === 0.5));
         rig.strip.dispose();
     });
 
@@ -581,18 +661,20 @@ describe("gnome pager strip", () => {
         bindAll(rig);
         assert.equal(rig.strip.attach(), true);
         const area = areaOf(rig.strip);
-        area.set_size(300, 36);
+        const container = viewportOf(rig.strip);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
         assert.equal(rig.calls.geometries, 0);
         assert.equal(rig.calls.primary, 0);
         assert.equal(rig.calls.primaryOnly, 0);
         assert.equal(rig.calls.bound, 0);
+        assert.equal(rig.calls.icon, 0);
         assert.equal(area.repaintRequests, 0);
         assert.equal(area.contexts.length, 0);
-        area.setMapped(true);
+        container.setMapped(true);
         assert.ok(rig.calls.geometries > 0);
         assert.ok(rig.calls.bound > 0);
         assert.equal(area.contexts.length, 1);
+        assert.equal(topOf(rig.strip).contexts.length, 1);
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
         assert.equal(rig.submitted[0]?.ws, "ws-b");
@@ -605,9 +687,10 @@ describe("gnome pager strip", () => {
         bindAll(rig);
         assert.equal(rig.strip.attach(), true);
         const area = areaOf(rig.strip);
-        area.setMapped(true);
-        // Zero allocation: queue_repaint cannot emit, so the
+        viewportOf(rig.strip).setMapped(true);
+        // Held repaints: queue_repaint cannot emit, so the
         // computed layout stays unpainted and presses are inert.
+        holdPaint(area, true);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 0);
@@ -617,9 +700,10 @@ describe("gnome pager strip", () => {
         (moved[0]?.workspaces[0] as PagerWorkspace).current = false;
         (moved[0]?.workspaces[1] as PagerWorkspace).current = true;
         rig.strip.updatePresentation(presentation(moved, "102"));
-        area.set_size(300, 36);
-        area.queue_repaint();
+        holdPaint(area, false);
+        flushPaint(area);
         assert.equal(area.contexts.length, 1);
+        assert.equal(topOf(rig.strip).contexts.length, 1);
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
         assert.equal(rig.submitted[0]?.rendererInput.rev, "102");
@@ -665,18 +749,15 @@ describe("gnome pager strip", () => {
         rig.strip.setHighlightStyle("#ff0000");
         rig.strip.updatePresentation(presentation(twoOutputRows(true), "101", "win-9"));
         const requests = area.repaintRequests;
+        const topRequests = topOf(rig.strip).repaintRequests;
         rig.strip.setHighlightStyle("#00ff00");
         assert.equal(area.repaintRequests, requests + 1);
-        const cr = area.contexts.at(-1) as CairoContext;
-        const greenAt = cr.calls.findIndex(
-            (call) => call.op === "setSourceRGBA" && call.args[0] === 0 && call.args[1] === 1 && call.args[2] === 0,
-        );
-        assert.ok(greenAt >= 0, "new highlight border not painted");
-        assert.ok(
-            cr.calls.some((call) => call.op === "setSourceRGBA"
-                && call.args[0] === 0 && call.args[1] === 102 / 255 && call.args[2] === 0),
-            "new highlight dimmed fill not painted",
-        );
+        assert.equal(topOf(rig.strip).repaintRequests, topRequests + 1);
+        // The focused bin restyles in place: green border under
+        // the dimmed green fill; no Cairo colour carries it.
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        assert.equal((bins[0] as Widget).style, "background-color: rgb(0, 102, 0); border: 1px solid rgb(0, 255, 0);");
         rig.strip.setHighlightStyle("#00ff00");
         assert.equal(area.repaintRequests, requests + 1);
         rig.strip.dispose();
@@ -760,15 +841,11 @@ describe("gnome pager strip", () => {
         assert.ok(fallbackAt >= 0, "fallback accent fill missing");
         const fallbackRect = cr.calls.slice(fallbackAt + 1).find((call) => call.op === "rectangle");
         assert.deepEqual(fallbackRect?.args, [1, 1, PAGER_CELL_WIDTH - 2, PAGER_HEIGHT - 2]);
-        assert.ok(
-            cr.calls.some((call) => call.op === "setSourceRGBA" && call.args[0] === 1 && call.args[1] === 0),
-            "highlight focused border missing",
-        );
-        assert.ok(
-            cr.calls.some((call) => call.op === "setSourceRGBA"
-                && call.args[0] === 102 / 255 && call.args[1] === 0 && call.args[2] === 0),
-            "highlight focused dimmed fill missing",
-        );
+        // Focused miniature still uses the stored red highlight
+        // in its bin CSS.
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        assert.equal((bins[0] as Widget).style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
         rig.strip.dispose();
     });
 
@@ -778,28 +855,18 @@ describe("gnome pager strip", () => {
         bindAll(rig);
         const area = attachMapped(rig);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
-        area.stageX = 100;
-        area.stageY = 50;
-        const stageX = 100 + PAINTED_OFFSET_X + PAGER_CELL_WIDTH + 10;
-        const stageY = 50 + PAINTED_OFFSET_Y + 10;
-        area.fire("button-press-event", area, {
-            get_button: (): number => 1,
-            get_coords: (): [number, number] => [stageX, stageY],
-        });
+        const container = viewportOf(rig.strip);
+        container.stageX = 100;
+        container.stageY = 50;
+        pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
         assert.equal(rig.submitted[0]?.ws, "ws-b");
         // Non-primary buttons never dispatch, even at cell coords.
-        area.fire("button-press-event", area, {
-            get_button: (): number => 3,
-            get_coords: (): [number, number] => [stageX, stageY],
-        });
+        pressCell(area, 1, 3);
         assert.equal(rig.submitted.length, 1);
         // A failed stage transform is inert even at cell coords.
         gjsFake.stripTransformFails = true;
-        area.fire("button-press-event", area, {
-            get_button: (): number => 1,
-            get_coords: (): [number, number] => [stageX, stageY],
-        });
+        pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
         rig.strip.dispose();
     });
@@ -813,7 +880,8 @@ describe("gnome pager strip", () => {
         rig.strip.updatePresentation(presentation(twoOutputRows(true), "101", "win-9"));
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
-        area.setMapped(false);
+        const container = viewportOf(rig.strip);
+        container.setMapped(false);
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1, "stale painted stamp must not dispatch after unmap");
         const requestsAtUnmap = area.repaintRequests;
@@ -821,12 +889,13 @@ describe("gnome pager strip", () => {
         rig.strip.setHighlightStyle("#00ff00");
         assert.equal(area.repaintRequests, requestsAtUnmap, "no repaint work while unmapped");
         assert.equal(area.contexts.length, contextsAtUnmap);
-        area.setMapped(true);
-        const cr = area.contexts.at(-1) as CairoContext;
-        assert.ok(
-            cr.calls.some((call) => call.op === "setSourceRGBA" && call.args[0] === 0 && call.args[1] === 1),
-            "remap repaint must carry the hidden highlight change",
-        );
+        container.setMapped(true);
+        // The remap repaint carries the hidden highlight change
+        // in the focused bin's CSS.
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        assert.equal((bins[0] as Widget).style, "background-color: rgb(0, 102, 0); border: 1px solid rgb(0, 255, 0);");
+        assert.ok(area.contexts.length > contextsAtUnmap);
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 2);
         rig.strip.dispose();
@@ -849,11 +918,13 @@ describe("gnome pager strip", () => {
         gjsFake.stripCairoThrows = false;
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1, "no stamp may dispatch after a failed paint");
-        // The owed layout repaints cleanly next time and arms.
-        area.queue_repaint();
+        // The next valid (pixel-equivalent) update retries the
+        // owed paint with no timer or self-queue loop, and arms
+        // under its fresher revision.
+        rig.strip.updatePresentation(presentation(moved, "103"));
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 2);
-        assert.equal(rig.submitted[1]?.rendererInput.rev, "102");
+        assert.equal(rig.submitted[1]?.rendererInput.rev, "103");
         rig.strip.dispose();
     });
 
@@ -866,15 +937,28 @@ describe("gnome pager strip", () => {
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
         rig.strip.clear();
+        // The strip shrinks to zero width; no repaint emits at
+        // zero width, so force a surface and flush to observe
+        // the empty paint.
+        assert.equal(area.setWidthCalls.at(-1), 0);
+        assert.equal(topOf(rig.strip).setWidthCalls.at(-1), 0);
+        for (const layer of layersOf(area)) {
+            layer.set_size(3 * PAGER_CELL_WIDTH, PAGER_HEIGHT);
+        }
+        flushPaint(area);
         const cr = area.contexts.at(-1) as CairoContext;
         assert.equal(callsOf(cr, "rectangle").length, 0);
         assert.equal(callsOf(cr, "showText").length, 0);
-        assert.equal(area.setWidthCalls.at(-1), 0);
+        assert.equal(callsOf(topOf(rig.strip).contexts.at(-1) as CairoContext, "showText").length, 0);
+        assert.equal(binsOf(rig.strip).length, 0);
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 1);
+        const container = viewportOf(rig.strip);
         rig.strip.dispose();
         assert.equal(panel.statusArea[PAGER_STRIP_ROLE], undefined);
         assert.equal(area.handlerCount(), 0);
+        assert.equal(topOf(rig.strip).handlerCount(), 0);
+        assert.equal(container.handlerCount(), 0);
         const contexts = area.contexts.length;
         rig.strip.updatePresentation(presentation(twoOutputRows(), "105"));
         pressCell(area, 1);
@@ -939,9 +1023,10 @@ describe("gnome pager strip", () => {
         bindAll(rig);
         assert.equal(rig.strip.attach(), true);
         const area = areaOf(rig.strip);
-        area.setMapped(true);
+        viewportOf(rig.strip).setMapped(true);
+        holdPaint(area, true);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
-        assert.equal(area.contexts.length, 0, "zero allocation: layout stays pending");
+        assert.equal(area.contexts.length, 0, "held repaint: layout stays pending");
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 0);
         rig.strip.setVisibility(false, false);
@@ -949,9 +1034,16 @@ describe("gnome pager strip", () => {
         rig.strip.clear();
         assert.equal(area.repaintRequests, requests, "clear does no repaint work while hidden");
         assert.equal(area.contexts.length, 0);
-        area.set_size(300, 36);
+        holdPaint(area, false);
         rig.strip.setVisibility(true, false);
-        assert.equal(area.contexts.length, 1, "re-show paints the cleared (empty) retained input");
+        // Re-show processes the cleared (empty) retained input:
+        // zero width, so no paint emits until a surface exists.
+        assert.equal(area.contexts.length, 0);
+        for (const layer of layersOf(area)) {
+            layer.set_size(3 * PAGER_CELL_WIDTH, PAGER_HEIGHT);
+        }
+        flushPaint(area);
+        assert.equal(area.contexts.length, 1, "forced flush paints the empty strip");
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 0);
         rig.strip.dispose();
@@ -969,7 +1061,6 @@ describe("gnome pager strip", () => {
         assert.equal(activities.visible, true, "replacement needs an enabled strip");
         assert.equal(activities.hideCalls, 0);
         const area = areaOf(rig.strip);
-        area.set_size(300, 36);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
         assert.equal(rig.calls.geometries, 0);
         assert.equal(area.contexts.length, 0);
@@ -1195,5 +1286,525 @@ describe("gnome pager strip", () => {
         assert.equal(activities.visible, true);
         assert.equal(__sessionHandlerCount(), 0);
         assert.equal(areaOf(rig.strip).handlerCount(), 0);
+    });
+
+    const iconRows = (
+        frames: Array<[string, [number, number, number, number]]>,
+        focusedWin = "",
+    ): WorldPresentationPagerOutput[] => [
+        {
+            out: OUT_A,
+            workspaces: [
+                ws({
+                    id: "ws-a", ordinal: 1, label: "1", current: true, occupied: true,
+                    containsFocused: focusedWin !== "",
+                    windows: frames.map(([win, frame]) => ({ win, frame })),
+                }),
+            ],
+        },
+    ];
+
+    it("creates one 16px app icon per miniature slot at half opacity, centred on the icon rect", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const app = new FakeApp("icon-a");
+        rig.apps.set("win-1", app);
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]], "win-1"), "101", "win-1"));
+        assert.equal(rig.calls.icon, 1);
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        const bin = bins[0] as Widget;
+        assert.equal(bin.children.length, 1);
+        const icon = bin.children[0] as Icon;
+        assert.equal(icon.gicon, "icon-a");
+        assert.equal(icon.icon_size, 16);
+        assert.equal(icon.opacityValue, 128);
+        assert.deepEqual([icon.pivotX, icon.pivotY], [0, 0]);
+        // Miniature (1,1,46,26): icon rect origin (16,6) in
+        // layout coords, i.e. bin-relative (15,5), scale 1.
+        assert.deepEqual([icon.positionX, icon.positionY], [15, 5]);
+        assert.deepEqual([icon.scaleX, icon.scaleY], [1, 1]);
+        assert.equal(icon.visible, true);
+        // The app's own icon binding updates the actor in place
+        // with no re-resolution and no new actor.
+        app.setIcon("icon-a2");
+        assert.equal(icon.gicon, "icon-a2");
+        assert.equal(rig.calls.icon, 1);
+        assert.equal(Icon.instances.length, 1);
+        void area;
+        rig.strip.dispose();
+    });
+
+    it("keeps CSS-only bins with unchanged geometry when no app resolves", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]], "win-1"), "101", "win-1"));
+        assert.equal(rig.calls.icon, 1, "resolution attempted once per membership");
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        const bin = bins[0] as Widget;
+        assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 46, 26]);
+        assert.equal(bin.children.length, 0);
+        assert.equal(Icon.instances.length, 0);
+        rig.strip.dispose();
+    });
+
+    it("host resolution rejects window-backed, icon-less, and unknown windows while subscribing to tracker changes", () => {
+        resetStrip();
+        const winObj = {
+            get_compositor_private: (): unknown => ({ is_destroyed: (): boolean => false }),
+        };
+        const state = {
+            liveIndex: new Map<string, unknown>([["win-1", winObj]]),
+        } as unknown as RuntimeState;
+        const host = pagerStripHost(state);
+        // Unknown window id: no resolution.
+        assert.equal(host.iconAppForWindow("win-9"), null);
+        // Window-backed apps are the generic fallback class: rejected.
+        __setWindowApp(winObj, new FakeApp("icon-x", true));
+        assert.equal(host.iconAppForWindow("win-1"), null);
+        // Null app icon: rejected (create_icon_texture would inject
+        // the application-x-executable fallback).
+        __setWindowApp(winObj, new FakeApp(null));
+        assert.equal(host.iconAppForWindow("win-1"), null);
+        // Untracked window (null app): rejected.
+        __setWindowApp(winObj, null);
+        assert.equal(host.iconAppForWindow("win-1"), null);
+        // A real app resolves.
+        const good = new FakeApp("icon-good");
+        __setWindowApp(winObj, good);
+        assert.equal(host.iconAppForWindow("win-1"), good as unknown as ShellAppLike);
+        // Tracker subscription wires and unwires.
+        let fired = 0;
+        const unsubscribe = host.onTrackedWindowsChanged((): void => {
+            fired += 1;
+        });
+        assert.ok(unsubscribe !== null);
+        __fireTrackedWindowsChanged();
+        assert.equal(fired, 1);
+        (unsubscribe as () => void)();
+        __fireTrackedWindowsChanged();
+        assert.equal(fired, 1);
+    });
+
+    it("reuses the icon actor across drags, hiding it below the fit threshold and restoring it after", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 300, 720]]]), "100"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const icon = bin.children[0] as Icon;
+        assert.equal(icon.visible, false, "an icon starts hidden when the first frame is too small");
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        assert.equal(icon.visible, true);
+        assert.equal(rig.calls.icon, 1);
+        // Drag: same window, narrower frame. Membership is
+        // unchanged, so no re-resolution and no new actors; the
+        // bin and icon follow the new miniature/icon rects.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 640, 720]]]), "102"));
+        assert.equal(rig.calls.icon, 1);
+        assert.equal(Icon.instances.length, 1);
+        assert.equal(binsOf(rig.strip)[0], bin);
+        assert.equal(bin.children[0], icon);
+        assert.deepEqual([bin.widthValue, bin.heightValue], [23, 26]);
+        assert.deepEqual([icon.positionX, icon.positionY], [3, 5]);
+        assert.equal(icon.visible, true);
+        // Shrink below the fit threshold: icon rect null, actor
+        // hidden but retained.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 300, 720]]]), "103"));
+        assert.equal(rig.calls.icon, 1);
+        assert.equal(Icon.instances.length, 1);
+        assert.equal(icon.destroyed, false);
+        assert.equal(icon.visible, false);
+        // Grow back: the same actor reappears.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "104"));
+        assert.equal(icon.visible, true);
+        assert.deepEqual([icon.positionX, icon.positionY], [15, 5]);
+        assert.equal(Icon.instances.length, 1);
+        rig.strip.dispose();
+    });
+
+    it("replaces the slot icon when identical pixels arrive under a different window", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        rig.apps.set("win-2", new FakeApp("icon-b"));
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]], "win-1"), "101", "win-1"));
+        const oldBin = binsOf(rig.strip)[0] as Widget;
+        const oldIcon = oldBin.children[0] as Icon;
+        const contexts = area.contexts.length;
+        rig.strip.updatePresentation(presentation(iconRows([["win-2", [0, 0, 1280, 720]]], "win-2"), "102", "win-2"));
+        // Same pixels, new window: membership changed, so the
+        // layout is unequal - a repaint happens, the new stamp
+        // carries the new revision, and the old slot is destroyed.
+        assert.ok(area.contexts.length > contexts);
+        assert.equal(oldBin.destroyed, true);
+        assert.equal(oldIcon.destroyed, true);
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 1);
+        const bin = bins[0] as Widget;
+        assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 46, 26]);
+        assert.equal((bin.children[0] as Icon).gicon, "icon-b");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102");
+        rig.strip.dispose();
+    });
+
+    it("re-resolves icons on tracked-windows-changed only while live, and revalidates on remap", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        assert.equal(rig.calls.icon, 1);
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const firstIcon = bin.children[0] as Icon;
+        // Live: the tracker change re-resolves in place.
+        rig.apps.set("win-1", new FakeApp("icon-b"));
+        assert.ok(rig.trackedHandler !== null);
+        (rig.trackedHandler as () => void)();
+        assert.equal(rig.calls.icon, 2);
+        assert.equal(firstIcon.destroyed, true);
+        assert.equal(binsOf(rig.strip)[0], bin);
+        assert.equal((bin.children[0] as Icon).gicon, "icon-b");
+        // Hidden: no resolution work at all.
+        const container = viewportOf(rig.strip);
+        container.setMapped(false);
+        rig.apps.set("win-1", new FakeApp("icon-c"));
+        (rig.trackedHandler as () => void)();
+        assert.equal(rig.calls.icon, 2);
+        assert.equal(Icon.instances.length, 2);
+        // Remap revalidates resolutions against the tracker.
+        container.setMapped(true);
+        assert.equal(rig.calls.icon, 3);
+        assert.equal((bin.children[0] as Icon).gicon, "icon-c");
+        rig.strip.dispose();
+    });
+
+    it("orders bins between the layers in layout order, letting a later icon-less bin occlude an earlier icon", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        const rows = iconRows([
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", [0, 0, 1280, 720]],
+        ]);
+        rig.strip.updatePresentation(presentation(rows, "101"));
+        const container = viewportOf(rig.strip);
+        const bins = binsOf(rig.strip);
+        assert.equal(bins.length, 2);
+        assert.deepEqual(container.children, [areaOf(rig.strip), bins[0], bins[1], topOf(rig.strip)]);
+        assert.equal((bins[0] as Widget).children.length, 1, "first window keeps its icon");
+        assert.equal((bins[1] as Widget).children.length, 0, "icon-less second window is CSS-only");
+        // Swap the stacking order: bins reorder, actors retained.
+        const swapped = iconRows([
+            ["win-2", [0, 0, 1280, 720]],
+            ["win-1", [0, 0, 1280, 720]],
+        ]);
+        rig.strip.updatePresentation(presentation(swapped, "102"));
+        const reordered = binsOf(rig.strip);
+        assert.deepEqual(reordered, [bins[1], bins[0]]);
+        assert.deepEqual(container.children, [areaOf(rig.strip), bins[1], bins[0], topOf(rig.strip)]);
+        assert.equal(rig.calls.icon, 2, "restacking does not resolve either window again");
+        assert.equal(Icon.instances.length, 1);
+        assert.equal((Icon.instances[0] as Icon).destroyed, false);
+        rig.strip.dispose();
+    });
+
+    it("dispose destroys icon actors and bins and unsubscribes from the tracker", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const icon = bin.children[0] as Icon;
+        const container = viewportOf(rig.strip);
+        const base = areaOf(rig.strip);
+        const top = topOf(rig.strip);
+        rig.strip.dispose();
+        assert.equal(icon.destroyed, true);
+        assert.equal(bin.destroyed, true);
+        assert.equal(rig.trackedUnsubscribed, 1);
+        assert.equal(container.handlerCount(), 0);
+        assert.equal(base.handlerCount(), 0);
+        assert.equal(top.handlerCount(), 0);
+    });
+
+    it("scales a sub-16 icon about the zero pivot onto the exact layout icon rect", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 640, 360]]]), "101"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 23, 13]);
+        assert.ok(bin.params["layout_manager"] !== undefined, "miniature must be a FixedLayout widget, not a Bin");
+        const icon = bin.children[0] as Icon;
+        assert.deepEqual([icon.pivotX, icon.pivotY], [0, 0]);
+        assert.deepEqual([icon.scaleX, icon.scaleY], [9 / 16, 9 / 16]);
+        // Layout truth: mini (1,1,23,13) -> icon rect side 9 at
+        // (8,3). Composed (pivot/scale/allocation) rect inside
+        // the bin is bin-relative (7,2,9,9), exact at sub-16.
+        const expectedLayout = buildPagerLayout(
+            iconRows([["win-1", [0, 0, 640, 360]]]),
+            "",
+            new Map([[OUT_A, { x: 0, y: 0, w: 1280, h: 720 }]]),
+            OUT_A,
+        );
+        const mini = expectedLayout.cells[0]?.miniatures[0];
+        assert.deepEqual(mini?.icon, { x: 8, y: 3, w: 9, h: 9 });
+        assert.deepEqual(composedIconRect(icon), [7, 2, 9, 9]);
+        rig.strip.dispose();
+    });
+
+    it("centres the layout in a taller panel allocation and clamps when the allocation is smaller", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
+        const viewport = viewportOf(rig.strip);
+        // PanelMenu.ButtonBox allocates the surface the full
+        // panel box; BinLayout centres the non-expanding
+        // viewport (factor 0.5, floored, clamped to available:
+        // clutter_actor_allocate_align_fill). A 320x40 surface
+        // with a 144x28 layout puts the viewport origin at
+        // (88, 6); presses transform against the viewport.
+        viewport.stageX = 88;
+        viewport.stageY = 6;
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.ws, "ws-b");
+        // Allocation smaller than the layout: origin clamps to
+        // the surface origin and the viewport clips overflow.
+        viewport.stageX = 0;
+        viewport.stageY = 0;
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.ws, "ws-a");
+        assert.equal(rig.submitted.length, 2);
+        assert.equal(viewport.params["clip_to_allocation"], true);
+        rig.strip.dispose();
+    });
+
+    it("carries a completed layer proof across an equivalent revision and retries the owed layer", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        top.holdRepaint = true;
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
+        assert.equal(area.contexts.length, 1, "base painted");
+        assert.equal(top.contexts.length, 0, "top held");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.length, 0, "partial paint arms nothing");
+        // Equivalent revision: the base layer's completed proof
+        // carries to the new stamp; the owed top retries on this
+        // update and still cannot paint while held.
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "102"));
+        assert.equal(area.contexts.length, 2, "retry repaints the base under the new stamp");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.length, 0);
+        top.holdRepaint = false;
+        top.queue_repaint();
+        pressCell(area, 1);
+        assert.equal(rig.submitted.length, 1);
+        assert.equal(rig.submitted[0]?.rendererInput.rev, "102");
+        rig.strip.dispose();
+    });
+
+    it("pre-creates slots for clipped row windows so clip-in creates no actor", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        rig.apps.set("win-2", new FakeApp("icon-b"));
+        attachMapped(rig);
+        // win-2's frame sits wholly outside the 1280-wide monitor:
+        // clipped out of the band, but still a row member.
+        rig.strip.updatePresentation(presentation(iconRows([
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", [2000, 0, 640, 360]],
+        ]), "101"));
+        assert.equal(binsOf(rig.strip).length, 1, "clipped window emits no miniature");
+        assert.equal(rig.calls.icon, 2, "both row windows resolved once");
+        assert.equal(Icon.instances.length, 2, "clipped slot's icon actor already exists");
+        // Dragging win-2 into view emits its miniature from the
+        // retained slot: no resolution, no new actor.
+        rig.strip.updatePresentation(presentation(iconRows([
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", [640, 360, 640, 360]],
+        ]), "102"));
+        assert.equal(binsOf(rig.strip).length, 2);
+        assert.equal(rig.calls.icon, 2);
+        assert.equal(Icon.instances.length, 2);
+        assert.equal(((binsOf(rig.strip)[1] as Widget).children[0] as Icon).gicon, "icon-b");
+        rig.strip.dispose();
+    });
+
+    it("refreshes miniature styles on a theme redraw, not on unchanged projections", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        // Accent changes underneath; an unchanged projection does
+        // not reread the theme, so styles stay.
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        rig.strip.updatePresentation(presentation(rows, "102", "win-1"));
+        assert.ok((bin.style ?? "").includes("box-shadow"), "no reread on unchanged projection");
+        // Shell's theme change emits style-changed on the
+        // styled base layer (which queues its own repaint);
+        // that event refreshes miniature styles (halo gone:
+        // the highlight no longer equals the accent).
+        areaOf(rig.strip).emitStyleChanged();
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        rig.strip.dispose();
+    });
+
+    it("refreshes miniature styles after an accent change while unmapped, on remap", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        // Unmapped: Shell defers the style recomputation to
+        // the mapped edge, so no style-changed reaches the
+        // strip while hidden.
+        surfaceOf(rig.strip).setMapped(false);
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        area.emitStyleChanged();
+        assert.ok((bin.style ?? "").includes("box-shadow"), "no restyle while unmapped");
+        // Remap drops the cached palette before processing
+        // the retained projection (halo gone: the highlight
+        // no longer equals the accent).
+        surfaceOf(rig.strip).setMapped(true);
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        rig.strip.dispose();
+    });
+
+    it("refreshes miniature styles after an accent change while the pager is off, on re-show", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        rig.strip.setVisibility(false, false);
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        area.emitStyleChanged();
+        assert.ok((bin.style ?? "").includes("box-shadow"), "no restyle while the pager is off");
+        rig.strip.setVisibility(true, false);
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        rig.strip.dispose();
+    });
+
+    it("refreshes miniature styles on an accent change while a stamp is pending", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        holdPaint(area, true);
+        const rows = iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        // The stamp is pending (its repaint is held): the
+        // style-changed handler restyles from the pending
+        // layout immediately, before any paint lands.
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        area.emitStyleChanged();
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        holdPaint(area, false);
+        flushPaint(area);
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        rig.strip.dispose();
+    });
+
+    it("dispose disconnects the base style-changed handler", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        assert.equal(area.handlerCount(), 2, "repaint and style-changed handlers connected");
+        rig.strip.dispose();
+        assert.equal(area.handlerCount(), 0, "dispose disconnects both base handlers");
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        area.emitStyleChanged();
+        assert.ok((bin.style ?? "").includes("box-shadow"), "disposed strip does not restyle");
+    });
+
+    it("destroys icon actors on unmap and opt-out while retaining boxes, recreating on show", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const firstIcon = bin.children[0] as Icon;
+        const surface = surfaceOf(rig.strip);
+        surface.setMapped(false);
+        assert.equal(firstIcon.destroyed, true, "unmap destroys the icon actor");
+        assert.equal(bin.destroyed, false, "box retained");
+        assert.deepEqual(binsOf(rig.strip), [bin], "box retained in the viewport");
+        assert.equal(Icon.instances.length, 1);
+        // No resolution or icon work while hidden.
+        rig.apps.set("win-1", new FakeApp("icon-b"));
+        assert.ok(rig.trackedHandler !== null);
+        (rig.trackedHandler as () => void)();
+        assert.equal(rig.calls.icon, 1);
+        assert.equal(Icon.instances.length, 1);
+        // Remap recreates the icon from the retained slot.
+        surface.setMapped(true);
+        const secondIcon = bin.children[0] as Icon;
+        assert.equal(secondIcon.destroyed, false);
+        assert.equal(secondIcon.gicon, "icon-b");
+        assert.equal(Icon.instances.length, 2);
+        // Opt-out destroys again; re-show recreates.
+        rig.strip.setVisibility(false, false);
+        assert.equal(secondIcon.destroyed, true);
+        assert.equal(bin.destroyed, false);
+        rig.strip.setVisibility(true, false);
+        const thirdIcon = bin.children[0] as Icon;
+        assert.equal(thirdIcon.destroyed, false);
+        assert.equal(thirdIcon.gicon, "icon-b");
+        assert.equal(Icon.instances.length, 3);
+        rig.strip.dispose();
     });
 });

@@ -37,12 +37,57 @@ export interface PagerOutputGeometry {
     readonly h: number;
 }
 
+export interface PagerMiniatureIconLayout {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+}
+
 export interface PagerMiniatureLayout {
     readonly x: number;
     readonly y: number;
     readonly w: number;
     readonly h: number;
     readonly focused: boolean;
+    // Stable sequence id of the row window this miniature paints.
+    // The strip keys icon resolution and retained actors by it, so
+    // miniature identity (not just pixels) reaches equality: two
+    // layouts with identical rectangles but different windows carry
+    // different artwork.
+    readonly win: string;
+    // Centred icon rectangle inside the miniature, or null when the
+    // miniature cannot fit a legible icon (see
+    // pagerIconRectForMiniature).
+    readonly icon: PagerMiniatureIconLayout | null;
+}
+
+// Windows miniature icon sizing (`pager_icons.rs`
+// `icon_rect_for_mini` at 96 DPI, i.e. logical px here): the usable
+// area is the miniature minus border plus padding (2px on every
+// side); artwork needs at least 8px and caps at 16px.
+const MINIATURE_ICON_INSET = 2;
+export const PAGER_ICON_MIN_SIDE = 8;
+export const PAGER_ICON_MAX_SIDE = 16;
+
+export function pagerIconRectForMiniature(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+): PagerMiniatureIconLayout | null {
+    const availW = w - MINIATURE_ICON_INSET * 2;
+    const availH = h - MINIATURE_ICON_INSET * 2;
+    if (availW < PAGER_ICON_MIN_SIDE || availH < PAGER_ICON_MIN_SIDE) {
+        return null;
+    }
+    const side = Math.min(PAGER_ICON_MAX_SIDE, availW, availH);
+    return {
+        x: x + Math.floor((w - side) / 2),
+        y: y + Math.floor((h - side) / 2),
+        w: side,
+        h: side,
+    };
 }
 
 export interface PagerCellLayout {
@@ -111,6 +156,16 @@ function compareRows(a: DecoratedRow, b: DecoratedRow, primary: string | undefin
     return compareIds(a.row.out, b.row.out);
 }
 
+function pagerIconRectsEqual(
+    a: PagerMiniatureIconLayout | null,
+    b: PagerMiniatureIconLayout | null,
+): boolean {
+    if (a === null || b === null) {
+        return a === b;
+    }
+    return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
 function layoutMiniatures(
     workspace: WorldPresentationPagerOutput["workspaces"][number],
     geometry: PagerOutputGeometry | undefined,
@@ -160,12 +215,16 @@ function layoutMiniatures(
         if (rightPx <= x || bottomPx <= y) {
             continue;
         }
+        const miniW = rightPx - x;
+        const miniH = bottomPx - y;
         miniatures.push({
             x,
             y,
-            w: rightPx - x,
-            h: bottomPx - y,
+            w: miniW,
+            h: miniH,
             focused: workspace.containsFocused && foreground !== "" && window.win === foreground,
+            win: window.win,
+            icon: pagerIconRectForMiniature(x, y, miniW, miniH),
         });
     }
     return miniatures;
@@ -213,12 +272,15 @@ export function buildPagerLayout(
     return { width: x, height: PAGER_HEIGHT, cells, separators };
 }
 
-// Pixel-only equality for the repaint fence: compares only what paints
-// (strip size, separator and cell positions, workspace numbers, current
-// marks, and miniature geometry/focus). Output, workspace, and window
-// identities and the issuing revision never reach this comparison, so
-// an identity-only respelling or a sub-pixel change that rounds to the
-// same extents repaints nothing.
+// Equality for the repaint fence: compares what paints (strip size,
+// separator and cell positions, workspace numbers, current marks, and
+// miniature geometry/focus/icon rect) plus miniature window identity,
+// because the retained icon actor for a miniature is keyed by its
+// window - identical pixels under a different window carry different
+// artwork and must repaint. Output and workspace identities and the
+// issuing revision never reach this comparison, so an identity-only
+// respelling or a sub-pixel change that rounds to the same extents
+// repaints nothing.
 export function pagerLayoutsEqual(a: PagerLayout, b: PagerLayout): boolean {
     if (a.width !== b.width || a.height !== b.height || a.separators.length !== b.separators.length) {
         return false;
@@ -251,6 +313,8 @@ export function pagerLayoutsEqual(a: PagerLayout, b: PagerLayout): boolean {
                 aMini.x !== bMini.x || aMini.y !== bMini.y
                 || aMini.w !== bMini.w || aMini.h !== bMini.h
                 || aMini.focused !== bMini.focused
+                || aMini.win !== bMini.win
+                || !pagerIconRectsEqual(aMini.icon, bMini.icon)
             ) {
                 return false;
             }

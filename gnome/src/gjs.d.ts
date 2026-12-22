@@ -339,12 +339,19 @@ declare module "gi://Clutter" {
 
     export function get_default_backend(): BackendLike;
 
-    // Clutter-51 GIR: PickMode none=0, reactive=1, all=2.
+    // Clutter 51 GIR: PickMode none=0, reactive=1, all=2.
     export const PickMode: {
         NONE: number;
         REACTIVE: number;
         ALL: number;
     };
+
+    // Clutter.FixedLayout (clutter-fixed-layout.c): allocates each
+    // child at its fixed position (set via Actor.set_position, which
+    // sets fixed-position-set) with its preferred size; width/height
+    // properties force min+natural requests, so set_width/set_height
+    // pin a child's allocation. Present 48.8-51.2.
+    export class FixedLayout {}
 
     // ClutterEvent accessor surface (methods in GJS).
     export interface ClutterEventLike {
@@ -368,6 +375,7 @@ declare module "gi://Clutter" {
 
     const ClutterDefault: {
         PickMode: typeof PickMode;
+        FixedLayout: typeof FixedLayout;
         get_current_event: typeof get_current_event;
         get_default_backend: typeof get_default_backend;
     };
@@ -375,6 +383,46 @@ declare module "gi://Clutter" {
 }
 
 declare module "gi://Shell" {
+    import type { WindowLike } from "gi://Meta";
+
+    // Shell.App icon actor surface (shell-app.c
+    // shell_app_create_icon_texture): an StIcon at the requested
+    // logical size with app "icon" bound to its "gicon"
+    // (G_BINDING_SYNC_CREATE), so later app icon changes repaint
+    // the actor with no further work. Present 48.8-51.2.
+    export interface ShellAppIconActorLike {
+        set_position(x: number, y: number): void;
+        set_opacity(opacity: number): void;
+        set_scale(scaleX: number, scaleY: number): void;
+        set_pivot_point(pivotX: number, pivotY: number): void;
+        set_reactive(reactive: boolean): void;
+        show(): void;
+        hide(): void;
+        destroy(): void;
+    }
+
+    // Shell.App (shell-app.h): `icon` is the GIcon (nullable: a
+    // window-backed fake app reports the generic fallback instead,
+    // which callers reject via is_window_backed).
+    export interface ShellAppLike {
+        readonly icon: unknown;
+        is_window_backed(): boolean;
+        create_icon_texture(size: number): ShellAppIconActorLike;
+    }
+
+    // Shell.WindowTracker (shell-window-tracker.h/c):
+    // get_window_app resolves a MetaWindow to its ShellApp (null
+    // for untracked windows); "tracked-windows-changed" fires on
+    // track/untrack and wm-class re-tracks. Present 48.8-51.2.
+    export interface ShellWindowTrackerLike {
+        get_window_app(win: WindowLike): ShellAppLike | null;
+        connect(signal: "tracked-windows-changed", callback: () => void): number;
+        disconnect(id: number): void;
+    }
+
+    export const WindowTracker: {
+        get_default(): ShellWindowTrackerLike | null;
+    };
     // ShellActionMode (gnome-shell src/shell-action-modes.h):
     // NONE=0, NORMAL=1<<0, OVERVIEW=1<<1, LOCK_SCREEN=1<<2,
     // UNLOCK_SCREEN=1<<3, LOGIN_SCREEN=1<<4, SYSTEM_MODAL=1<<5,
@@ -395,6 +443,7 @@ declare module "gi://Shell" {
 
     const ShellDefault: {
         ActionMode: typeof ActionMode;
+        WindowTracker: typeof WindowTracker;
     };
     export default ShellDefault;
 }
@@ -717,15 +766,48 @@ declare module "resource:///org/gnome/shell/extensions/extension.js" {
 
 // --- pager additions (delimited): St widget surface ---
 declare module "gi://St" {
+    // ClutterActor surface the pager strip drives on its own
+    // actors: fixed-position placement inside a FixedLayout
+    // container (set_position sets the fixed position), child
+    // add/remove for sibling paint order, and mapped/visibility
+    // reads. All public methods, present 48.8-51.2.
     export interface StWidgetLike {
         add_child(child: unknown): void;
+        remove_child(child: unknown): void;
+        insert_child_above(child: unknown, sibling: unknown): void;
+        set_child_above_sibling(child: unknown, sibling: unknown): void;
         destroy(): void;
+        set_position(x: number, y: number): void;
+        set_width(width: number): void;
+        set_height(height: number): void;
+        set_size(width: number, height: number): void;
+        set_reactive(reactive: boolean): void;
+        set_style(style: string | null): void;
+        show(): void;
+        hide(): void;
+        readonly visible: boolean;
+        readonly mapped: boolean;
+        connect(signal: string, callback: (...args: never[]) => void): number;
+        disconnect(id: number): void;
+        transform_stage_point(x: number, y: number): [boolean, number, number];
     }
 
     export interface StBoxLayoutLike extends StWidgetLike {}
 
+    // St.Bin: one-child container whose BinLayout centres the
+    // child (st-bin.c class-init sets the BinLayout type; for a
+    // non-expanding child without a fixed position BinLayout
+    // centres it, clutter-bin-layout.c allocate).
+    export interface StBinLike extends StWidgetLike {}
+
     export interface StIconLike {
         destroy(): void;
+        set_opacity(opacity: number): void;
+        set_scale(scaleX: number, scaleY: number): void;
+        set_pivot_point(pivotX: number, pivotY: number): void;
+        set_reactive(reactive: boolean): void;
+        show(): void;
+        hide(): void;
     }
 
     export interface StLabelLike {
@@ -736,6 +818,9 @@ declare module "gi://St" {
 
     export const BoxLayout: {
         new (params?: Record<string, unknown>): StBoxLayoutLike;
+    };
+    export const Bin: {
+        new (params?: Record<string, unknown>): StBinLike;
     };
     export const Icon: {
         new (params?: Record<string, unknown>): StIconLike;
@@ -826,6 +911,7 @@ declare module "gi://St" {
 
     const StDefault: {
         BoxLayout: typeof BoxLayout;
+        Bin: typeof Bin;
         Icon: typeof Icon;
         Label: typeof Label;
         Widget: typeof Widget;

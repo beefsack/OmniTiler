@@ -421,6 +421,19 @@ following steps, physical interactions and visual observations are user-owned.
    jank or the strip crowding the clock. When Shell reveals its top bar over
    a focused fullscreen fixture, that output's cells should remain visible
    without miniatures or any window-group overlay.
+   For an owned fixture whose Shell app has an icon, check that the artwork
+   is centred, square and half-opacity, with the 1px border and another
+   1px of padding clear on all sides. Resize the fixture so its miniature
+   crosses the 8px icon threshold; the icon should disappear below 8 logical
+   pixels, never grow beyond 16, and not change the miniature's geometry.
+   Check an owned fixture with no resolved icon keeps its plain rectangle.
+   Overlap owned floating fixtures and check that the front rectangle
+   covers the rear icon where they overlap, and that the workspace number
+   and halo remain above the artwork. Click through the artwork on a bound
+   cell and verify it still selects that workspace. If an existing output
+   uses fractional scaling, repeat the placement and resize checks there.
+   If the scoped fixtures cannot demonstrate resolved artwork, record those
+   checks as unverified; do not substitute unrelated windows.
    In the app icon menu, check the current-workspace tiling toggle and the
    new-workspace default choices separately. After changing the default,
    wait for the menu's workspace selection to become available again and
@@ -436,11 +449,13 @@ following steps, physical interactions and visual observations are user-owned.
    unlock. Switch **Replace Activities button** off: Activities should
    return immediately alongside the strip and still open the Overview.
    Switch replacement on again, then turn **Top-bar pager** off: the strip
-   should disappear immediately, Activities should return, and the app icon
-   menu should still list workspaces. Turn the pager back on: the strip
-   should return and replace Activities without reloading Shell. Finally,
-   disable OmniTiler with both settings on and check the strip is removed
-   and Activities returns.
+   and its artwork should disappear immediately, Activities should return,
+   and the app icon menu should still list workspaces. While the strip is
+   off, open or close an owned fixture, then turn the pager back on: the
+   strip should show only the current windows and artwork and replace
+   Activities without reloading Shell. Finally, disable OmniTiler with
+   both settings on and check the strip and its artwork are removed and
+   Activities returns.
 4. **Direct-scanout smoke.** Use a separate physical Wayland login with
    `MUTTER_DEBUG=kms` set before Shell starts, as in [Lock Screen And
    Direct Scanout](#lock-screen-and-direct-scanout). Reuse the exact same

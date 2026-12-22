@@ -1,8 +1,16 @@
 // Non-overlay top-bar pager strip (GNOME top-bar pager decision):
 // a menu-less PanelMenu.Button on the left of Main.panel holding
-// one St.DrawingArea that paints every output in one strip from
-// the accepted core presentation via buildPagerLayout. The
-// app-menu icon (pager.ts) is a separate, independent surface.
+// an outer Bin surface (the panel-allocated box) whose centred,
+// clipped FixedLayout viewport paints every output in one strip
+// from the accepted core presentation via buildPagerLayout.
+// Inside the viewport, in paint order: a base St.DrawingArea
+// (separators and current-cell fills), one FixedLayout miniature
+// widget per miniature in layout order (CSS box plus centred
+// app icon, interleaved exactly like the Windows painter so a
+// later miniature - iconless included - occludes earlier
+// artwork), and a final non-reactive St.DrawingArea (workspace
+// numbers with their halo above every icon). The app-menu icon
+// (pager.ts) is a separate, independent surface.
 // The current cell fills with the Shell accent, resolved through
 // the theme node from an inline `-omnitiler-accent-color:
 // -st-accent-color;` style (never the stored highlight); the
@@ -11,12 +19,23 @@
 // stamp can dispatch, through the captured (out, ws, rev)
 // identity and the host bound proof + submit sink. A PrimaryOnly
 // static secondary single cell never arms. While unmapped the
-// strip retains only the latest presentation reference (painted
-// authority is dropped on unmap) and does no other work. No
-// timers, subscriptions, or child churn.
+// strip retains only the latest presentation reference, the
+// miniature boxes and the icon resolutions: painted authority
+// and icon actors are dropped on the unmap/opt-out edge (a
+// staged StIcon can start loads with no mapped check) and icons
+// recreate from cache on remap, with no other work while hidden.
+// No timers or polls; the only subscription is the WindowTracker
+// invalidation lane below, detached at dispose.
 
-import St, { type CairoColorLike, type CairoContextLike, type DrawingAreaLike } from "gi://St";
-import type { ClutterEventLike } from "gi://Clutter";
+import St, {
+    type CairoColorLike,
+    type CairoContextLike,
+    type DrawingAreaLike,
+    type StBinLike,
+    type StWidgetLike,
+} from "gi://St";
+import Clutter, { type ClutterEventLike } from "gi://Clutter";
+import type { ShellAppIconActorLike, ShellAppLike } from "gi://Shell";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import {
@@ -31,7 +50,9 @@ import {
     buildPagerLayout,
     pagerLayoutsEqual,
     PAGER_CELL_WIDTH,
+    PAGER_ICON_MAX_SIDE,
     type PagerLayout,
+    type PagerMiniatureLayout,
     type PagerOutputGeometry,
 } from "./pager-layout";
 
@@ -60,6 +81,13 @@ const NUMBER_HALO_OFFSETS: readonly (readonly [number, number])[] = [
     [-1, -1], [-1, 1], [1, -1], [1, 1],
 ];
 const SEPARATOR_ALPHA = 0.35;
+// App artwork is created once at the maximum logical icon side
+// (16px) and scaled on the actor to each miniature's icon rect;
+// icon_size never changes during drags/resizes, so the shared
+// StTextureCache artwork is loaded once per app. Opacity 128/255
+// matches the Windows global icon translucency.
+const ICON_SOURCE_SIZE = PAGER_ICON_MAX_SIDE;
+const ICON_OPACITY = 128;
 
 interface StripInput {
     readonly rows: WorldPresentation["pager"];
@@ -111,6 +139,9 @@ function isPanelContainerLike(value: unknown): value is Main.PanelActorLike {
 export function gnomePagerStripReady(): boolean {
     try {
         return typeof St.DrawingArea === "function"
+            && typeof St.Widget === "function"
+            && typeof St.Bin === "function"
+            && typeof Clutter.FixedLayout === "function"
             && typeof PanelMenu.Button === "function"
             && typeof Main.panel?.addToStatusArea === "function";
     } catch (error) {
@@ -141,6 +172,49 @@ export interface GnomePagerStripOptions {
     readonly primaryOutput?: () => string | undefined;
     // Proved PrimaryOnly scope from the enable-time gates.
     readonly primaryOnly?: () => boolean;
+    // Window -> Shell.App icon resolution: the host resolves the
+    // window live (resolveWindowLive only), asks the public
+    // Shell.WindowTracker for its app, and returns the app only
+    // when it is not window-backed and carries a non-null icon;
+    // anything else (unknown window/app, miss, throw) is null and
+    // the miniature keeps its plain box. Called only for the
+    // presentation rows' membership on membership change or
+    // invalidation - never per drag frame.
+    readonly iconAppForWindow?: (winId: string) => ShellAppLike | null;
+    // WindowTracker "tracked-windows-changed" subscription: the
+    // host connects and returns an unsubscribe function. The
+    // strip handler does no work while hidden/unmapped/off; the
+    // invalidation lands on the next remap process instead.
+    readonly onTrackedWindowsChanged?: (handler: () => void) => (() => void) | null;
+}
+
+// One retained miniature actor pair: the CSS box is the bin, the
+// artwork (when the window's app resolved) is its single child.
+// Slots are keyed by row window id and retained across layouts
+// while membership is unchanged; a slot whose miniature stops
+// fitting an icon hides its actor at the fixed source size
+// instead of destroying it.
+interface MiniatureSlot {
+    readonly win: string;
+    readonly bin: StWidgetLike;
+    icon: ShellAppIconActorLike | null;
+    iconApp: ShellAppLike | null;
+    iconFailedFor: ShellAppLike | null;
+    lastStyle: string | null;
+    lastRect: string | null;
+    lastScale: number | null;
+    lastIconPos: string | null;
+    iconShown: boolean;
+    binShown: boolean;
+    inContainer: boolean;
+}
+
+interface MiniaturePalette {
+    readonly accent: RgbaColor;
+    readonly highlight: RgbaColor;
+    readonly focusedFill: RgbaColor;
+    readonly foreground: RgbaColor;
+    readonly highlightIsAccent: boolean;
 }
 
 export class GnomePagerStrip {
@@ -151,6 +225,8 @@ export class GnomePagerStrip {
     private readonly outputGeometries: GnomePagerStripOptions["outputGeometries"];
     private readonly primaryOutput: GnomePagerStripOptions["primaryOutput"];
     private readonly primaryOnly: GnomePagerStripOptions["primaryOnly"];
+    private readonly iconAppForWindow: GnomePagerStripOptions["iconAppForWindow"];
+    private readonly onTrackedWindowsChangedOption: GnomePagerStripOptions["onTrackedWindowsChanged"];
     private pagerEnabled: boolean;
     private replaceActivitiesRequested: boolean;
     private activitiesContainer: Main.PanelActorLike | null = null;
@@ -159,17 +235,35 @@ export class GnomePagerStrip {
     private sessionEmitter: Main.SessionModeLike | null = null;
     private sessionHandlerId: number | null = null;
     private button: PanelMenu.PanelButtonLike | null = null;
-    private area: DrawingAreaLike | null = null;
-    private handlerIds: number[] = [];
+    // Outer Bin receives the panel allocation; the viewport is
+    // its non-expanding, non-fixed FixedLayout child, centred by
+    // BinLayout and clipped to its allocation. Layers and
+    // miniature bins are viewport children at layout coords.
+    private viewport: StWidgetLike | null = null;
+    private base: DrawingAreaLike | null = null;
+    private top: DrawingAreaLike | null = null;
+    private viewportHandlerIds: number[] = [];
+    private baseHandlerIds: number[] = [];
+    private topHandlerIds: number[] = [];
+    private trackedUnsubscribe: (() => void) | null = null;
+    // Retained miniature actors and their cached app resolutions,
+    // keyed by row window id. Resolutions (null = cached miss) are
+    // rebuilt only when the rows' window membership changes or
+    // invalidation lands; drags/resizes reuse both untouched.
+    private slots = new Map<string, MiniatureSlot>();
+    private readonly iconResolutions = new Map<string, ShellAppLike | null>();
+    private iconResolutionsDirty = true;
+    private emittedOrder: readonly string[] = [];
+    private layerBaseDone: StripStamp | null = null;
+    private layerTopDone: StripStamp | null = null;
     private attached = false;
     private disposed = false;
     private highlightColor: string | null = null;
     private retained: StripInput | null = null;
     private pending: StripStamp | null = null;
     private painted: StripStamp | null = null;
-    private widthSet: number | null = null;
-    private paintedOffsetX = 0;
-    private paintedOffsetY = 0;
+    private sizeSet: { readonly width: number; readonly height: number } | null = null;
+    private cachedPalette: MiniaturePalette | null = null;
 
     constructor(options: GnomePagerStripOptions = {}) {
         this.logger = options.logger ?? silentLogger;
@@ -179,6 +273,8 @@ export class GnomePagerStrip {
         this.outputGeometries = options.outputGeometries;
         this.primaryOutput = options.primaryOutput;
         this.primaryOnly = options.primaryOnly;
+        this.iconAppForWindow = options.iconAppForWindow;
+        this.onTrackedWindowsChangedOption = options.onTrackedWindowsChanged;
         this.pagerEnabled = options.enabled === undefined ? true : options.enabled === true;
         this.replaceActivitiesRequested = options.replaceActivities === true;
     }
@@ -199,27 +295,64 @@ export class GnomePagerStrip {
             return false;
         }
         let button: PanelMenu.PanelButtonLike | null = null;
-        let area: DrawingAreaLike | null = null;
-        const handlerIds: number[] = [];
+        let surface: StBinLike | null = null;
+        let viewport: StWidgetLike | null = null;
+        let base: DrawingAreaLike | null = null;
+        let top: DrawingAreaLike | null = null;
+        const viewportHandlerIds: number[] = [];
+        const baseHandlerIds: number[] = [];
+        const topHandlerIds: number[] = [];
         try {
             button = new PanelMenu.Button(0.5, "OmniTiler Workspaces", true);
-            area = new St.DrawingArea({ reactive: true });
-            area.set_style(ACCENT_STYLE);
-            handlerIds.push(area.connect("repaint", (): void => {
-                this.onRepaint();
+            surface = new St.Bin({ reactive: false });
+            // Non-expanding and non-fixed: BinLayout centres it
+            // (factor 0.5) and clamps it to the available box;
+            // clip keeps overflow inside that allocation. Never
+            // set_position/set_width on the viewport: a fixed
+            // position would defeat centring.
+            viewport = new St.Widget({
+                layout_manager: new Clutter.FixedLayout(),
+                reactive: true,
+                x_expand: false,
+                y_expand: false,
+                clip_to_allocation: true,
+            });
+            base = new St.DrawingArea({ reactive: false });
+            base.set_style(ACCENT_STYLE);
+            base.set_position(0, 0);
+            top = new St.DrawingArea({ reactive: false });
+            top.set_position(0, 0);
+            const baseArea = base;
+            const topArea = top;
+            baseHandlerIds.push(baseArea.connect("repaint", (): void => {
+                this.onLayerRepaint("base", baseArea);
             }));
-            handlerIds.push(area.connect("button-press-event", (_area, event): boolean => {
+            baseHandlerIds.push(baseArea.connect("style-changed", (): void => {
+                this.onBaseStyleChanged();
+            }));
+            topHandlerIds.push(topArea.connect("repaint", (): void => {
+                this.onLayerRepaint("top", topArea);
+            }));
+            viewportHandlerIds.push(viewport.connect("button-press-event", (_actor, event): boolean => {
                 return this.onPress(event);
             }));
-            handlerIds.push(area.connect("notify::mapped", (): void => {
+            viewportHandlerIds.push(viewport.connect("notify::mapped", (): void => {
                 this.onMapped();
             }));
-            button.add_child(area);
+            viewport.add_child(base);
+            viewport.add_child(top);
+            surface.add_child(viewport);
+            button.add_child(surface);
             Main.panel.addToStatusArea(PAGER_STRIP_ROLE, button, 0, "left");
             this.button = button;
-            this.area = area;
-            this.handlerIds = handlerIds;
+            this.viewport = viewport;
+            this.base = base;
+            this.top = top;
+            this.viewportHandlerIds = viewportHandlerIds;
+            this.baseHandlerIds = baseHandlerIds;
+            this.topHandlerIds = topHandlerIds;
             this.attached = true;
+            this.subscribeTrackedWindows();
             // Session connection first (Shell's panel handler was
             // connected at Panel construction, long before any
             // extension enable, so ours always runs after it),
@@ -236,15 +369,22 @@ export class GnomePagerStrip {
         } catch (error) {
             void error;
             this.logger.warn("event=pager-strip-attach-failed");
-            if (area !== null) {
-                for (const id of handlerIds) {
+            this.unsubscribeTrackedWindows();
+            const disconnectAll = (actor: { disconnect(id: number): void } | null, ids: number[]): void => {
+                if (actor === null) {
+                    return;
+                }
+                for (const id of ids) {
                     try {
-                        area.disconnect(id);
+                        actor.disconnect(id);
                     } catch (disconnectError) {
                         void disconnectError;
                     }
                 }
-            }
+            };
+            disconnectAll(viewport, viewportHandlerIds);
+            disconnectAll(base, baseHandlerIds);
+            disconnectAll(top, topHandlerIds);
             if (button !== null) {
                 try {
                     button.destroy();
@@ -253,8 +393,12 @@ export class GnomePagerStrip {
                 }
             }
             this.button = null;
-            this.area = null;
-            this.handlerIds = [];
+            this.viewport = null;
+            this.base = null;
+            this.top = null;
+            this.viewportHandlerIds = [];
+            this.baseHandlerIds = [];
+            this.topHandlerIds = [];
             this.attached = false;
             this.disconnectSessionMode();
             this.clearActivitiesRecord();
@@ -288,8 +432,13 @@ export class GnomePagerStrip {
             if (!this.pagerEnabled) {
                 this.painted = null;
                 this.pending = null;
-                this.paintedOffsetX = 0;
-                this.paintedOffsetY = 0;
+                this.layerBaseDone = null;
+                this.layerTopDone = null;
+                // Hidden gate: no icon actor stays alive in the
+                // stage-attached subtree while off (StIcon can
+                // start loads on theme changes without a mapped
+                // check). Boxes and resolutions are retained.
+                this.destroySlotIcons();
                 this.setStripContainerVisible(false);
             } else {
                 this.setStripContainerVisible(true);
@@ -504,7 +653,7 @@ export class GnomePagerStrip {
     }
 
     updatePresentation(presentation: WorldPresentation): void {
-        if (this.disposed || !this.attached || this.area === null) {
+        if (this.disposed || !this.attached || this.viewport === null) {
             return;
         }
         this.retained = {
@@ -512,7 +661,7 @@ export class GnomePagerStrip {
             rev: presentation.rev,
             foreground: typeof presentation.foreground === "string" ? presentation.foreground : "",
         };
-        if (this.area.mapped && this.pagerEnabled) {
+        if (this.viewport.mapped && this.pagerEnabled) {
             this.process(this.retained);
         }
     }
@@ -525,6 +674,7 @@ export class GnomePagerStrip {
             return;
         }
         this.highlightColor = color;
+        this.cachedPalette = null;
         const stamp = this.pending ?? this.painted;
         if (stamp === null || !stamp.layout.cells.some((cell) => cell.miniatures.some((mini) => mini.focused))) {
             return;
@@ -535,17 +685,24 @@ export class GnomePagerStrip {
         if (this.pending === null) {
             this.pending = this.painted;
         }
+        // Focused miniature boxes are bin CSS, not Cairo: restyle
+        // them here so the new highlight lands with the repaint.
+        if (this.viewport !== null && this.viewport.mapped && this.pending !== null) {
+            this.safeSyncBins(this.pending.layout);
+        }
         this.queueRepaint();
     }
 
     clear(): void {
-        if (this.disposed || !this.attached || this.area === null) {
+        if (this.disposed || !this.attached || this.viewport === null) {
             return;
         }
         this.retained = EMPTY_INPUT;
         this.pending = null;
         this.painted = null;
-        if (this.area.mapped && this.pagerEnabled) {
+        this.layerBaseDone = null;
+        this.layerTopDone = null;
+        if (this.viewport.mapped && this.pagerEnabled) {
             this.process(EMPTY_INPUT);
         }
     }
@@ -559,12 +716,27 @@ export class GnomePagerStrip {
         this.retained = null;
         this.pending = null;
         this.painted = null;
-        const area = this.area;
+        this.layerBaseDone = null;
+        this.layerTopDone = null;
+        const viewport = this.viewport;
+        const base = this.base;
+        const top = this.top;
         const button = this.button;
-        const handlerIds = this.handlerIds;
-        this.area = null;
+        const viewportHandlerIds = this.viewportHandlerIds;
+        const baseHandlerIds = this.baseHandlerIds;
+        const topHandlerIds = this.topHandlerIds;
+        const slots = [...this.slots.values()];
+        this.viewport = null;
+        this.base = null;
+        this.top = null;
         this.button = null;
-        this.handlerIds = [];
+        this.viewportHandlerIds = [];
+        this.baseHandlerIds = [];
+        this.topHandlerIds = [];
+        this.slots = new Map();
+        this.iconResolutions.clear();
+        this.iconResolutionsDirty = true;
+        this.emittedOrder = [];
         // Activities restore precedes every other teardown step,
         // so a throwing disconnect/destroy below can never strand
         // it hidden; the record clears even when restore stands
@@ -577,15 +749,26 @@ export class GnomePagerStrip {
         } finally {
             this.clearActivitiesRecord();
         }
-        if (area !== null) {
-            for (const id of handlerIds) {
+        this.unsubscribeTrackedWindows();
+        const disconnectAll = (actor: { disconnect(id: number): void } | null, ids: number[]): void => {
+            if (actor === null) {
+                return;
+            }
+            for (const id of ids) {
                 try {
-                    area.disconnect(id);
+                    actor.disconnect(id);
                 } catch (error) {
                     void error;
                 }
             }
+        };
+        disconnectAll(viewport, viewportHandlerIds);
+        disconnectAll(base, baseHandlerIds);
+        disconnectAll(top, topHandlerIds);
+        for (const slot of slots) {
+            this.destroySlot(slot, viewport);
         }
+        this.cachedPalette = null;
         if (button !== null) {
             try {
                 button.destroy();
@@ -595,10 +778,15 @@ export class GnomePagerStrip {
         }
     }
 
-    // Layout + stamp for one mapped input. Pixel-identical
-    // layouts queue nothing: a pending stamp adopts the new
-    // identity for the owed paint; a painted stamp adopts it in
-    // place because the screen already shows those pixels.
+    // Layout + stamp for one mapped input. Icon resolutions are
+    // refreshed only on rows-membership change or invalidation,
+    // then miniature actors sync (retained slots move/resize/
+    // rescale; no actor is created for an unchanged membership).
+    // Pixel-identical layouts queue nothing: a pending stamp
+    // adopts the new identity for the owed paint; a painted
+    // stamp adopts it in place because the screen already shows
+    // those pixels (artwork-only changes still sync above, so
+    // the adopted stamp stays truthful for clicks).
     private process(input: StripInput): void {
         if (!this.pagerEnabled) {
             return;
@@ -629,42 +817,85 @@ export class GnomePagerStrip {
                 && this.workspaceIsBound(cell.out, cell.ws);
         });
         const stamp: StripStamp = { layout, rev: input.rev, renderGeneration, actionable };
+        this.resolveIconMembership(input.rows);
+        this.safeSyncBins(layout);
         const base = this.pending ?? this.painted;
         if (base !== null && pagerLayoutsEqual(base.layout, layout)) {
             if (this.pending !== null) {
+                // Equal layout, fresher identity: carry any
+                // completed-layer proof forward to the new stamp
+                // (the pixels are identical). If both layers
+                // already painted, promote now; otherwise retry
+                // the owed layer(s) on this valid update - no
+                // timer, no self-queue loop.
+                const oldPending = this.pending;
                 this.pending = stamp;
+                if (this.layerBaseDone === oldPending) {
+                    this.layerBaseDone = stamp;
+                }
+                if (this.layerTopDone === oldPending) {
+                    this.layerTopDone = stamp;
+                }
+                if (this.layerBaseDone === stamp && this.layerTopDone === stamp) {
+                    this.painted = stamp;
+                    this.pending = null;
+                    this.layerBaseDone = null;
+                    this.layerTopDone = null;
+                } else {
+                    this.queueRepaint();
+                }
             } else {
                 this.painted = stamp;
             }
             return;
         }
         this.pending = stamp;
-        this.requestWidth(layout.width);
+        this.layerBaseDone = null;
+        this.layerTopDone = null;
+        this.requestSize(layout.width, layout.height);
         this.queueRepaint();
     }
 
     private onMapped(): void {
-        const area = this.area;
-        if (this.disposed || !this.attached || area === null) {
+        const viewport = this.viewport;
+        if (this.disposed || !this.attached || viewport === null) {
             return;
         }
-        if (!area.mapped) {
-            // The buffer is gone while hidden: drop painted
-            // authority so no stale stamp can dispatch on reshow.
+        if (!viewport.mapped) {
+            // The buffers are gone while hidden: drop painted
+            // authority so no stale stamp can dispatch on reshow,
+            // and destroy icon actors (boxes and resolutions
+            // retained): a staged StIcon can start a load on a
+            // theme change with no mapped check, so no icon actor
+            // may outlive the visible edge. Remap recreates them
+            // from the retained resolutions.
             this.painted = null;
-            this.paintedOffsetX = 0;
-            this.paintedOffsetY = 0;
+            this.layerBaseDone = null;
+            this.layerTopDone = null;
+            this.destroySlotIcons();
             return;
         }
+        // The viewport mapped edge can run before the base
+        // child recomputes its style, so a theme change made
+        // while hidden never reached the base handler: drop
+        // the palette here, before process restyles the bins.
+        this.cachedPalette = null;
+        // Remap invalidates cached icon resolutions: tracked
+        // changes that landed while unmapped are picked up here,
+        // on this process, with no poll or timer.
+        this.iconResolutionsDirty = true;
         if (!this.pagerEnabled) {
             this.painted = null;
             this.pending = null;
-            this.paintedOffsetX = 0;
-            this.paintedOffsetY = 0;
+            this.layerBaseDone = null;
+            this.layerTopDone = null;
             return;
         }
         if (this.retained !== null) {
             this.process(this.retained);
+        } else if (this.pending !== null) {
+            this.safeSyncBins(this.pending.layout);
+            this.requestSize(this.pending.layout.width, this.pending.layout.height);
         }
         // Owed paints (retained layout, highlight-only changes
         // made while hidden) paint now that a buffer exists.
@@ -673,12 +904,35 @@ export class GnomePagerStrip {
         }
     }
 
+    // A theme/accent change recomputes the base area's style
+    // and queues its own repaint (st-drawing-area.c), so all
+    // we owe is dropping the cached palette and restyling
+    // the miniature bins against the pending or painted
+    // layout. Never restyle the base area here: that would
+    // re-enter the style machinery from its own signal.
+    private onBaseStyleChanged(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.cachedPalette = null;
+        const stamp = this.pending ?? this.painted;
+        if (stamp === null || !this.pagerEnabled) {
+            return;
+        }
+        if (this.viewport === null || !this.viewport.mapped) {
+            return;
+        }
+        this.safeSyncBins(stamp.layout);
+    }
+
     // The repaint signal carries only the actor; pull the
-    // context. A failed paint fails closed: painted authority
-    // is dropped, never armed over a cleared buffer.
-    private onRepaint(): void {
-        const area = this.area;
-        if (this.disposed || area === null || !area.mapped || !this.pagerEnabled) {
+    // context. Each layer paints its own slice of the pending
+    // stamp; the stamp arms only once both layers painted it.
+    // A failed paint in either layer fails closed: painted
+    // authority is dropped, never armed over a cleared buffer.
+    private onLayerRepaint(layer: "base" | "top", area: DrawingAreaLike): void {
+        const viewport = this.viewport;
+        if (this.disposed || viewport === null || !viewport.mapped || !this.pagerEnabled) {
             return;
         }
         const stamp = this.pending ?? this.painted;
@@ -686,14 +940,18 @@ export class GnomePagerStrip {
         let paintedOk = false;
         try {
             cr = area.get_context();
-            this.paint(area, cr, stamp);
+            if (layer === "base") {
+                this.paintBase(area, cr, stamp);
+            } else {
+                this.paintTop(area, cr, stamp);
+            }
             paintedOk = true;
         } catch (error) {
             void error;
             this.logger.warn("event=pager-strip-paint-failed");
             this.painted = null;
-            this.paintedOffsetX = 0;
-            this.paintedOffsetY = 0;
+            this.layerBaseDone = null;
+            this.layerTopDone = null;
         } finally {
             if (cr !== null) {
                 try {
@@ -703,25 +961,36 @@ export class GnomePagerStrip {
                 }
             }
         }
-        if (paintedOk && stamp !== null && stamp === this.pending) {
+        if (!paintedOk || stamp === null || stamp !== this.pending) {
+            return;
+        }
+        if (layer === "base") {
+            this.layerBaseDone = stamp;
+        } else {
+            this.layerTopDone = stamp;
+        }
+        if (this.layerBaseDone === stamp && this.layerTopDone === stamp) {
             this.painted = stamp;
             this.pending = null;
+            this.layerBaseDone = null;
+            this.layerTopDone = null;
         }
     }
 
-    private paint(area: DrawingAreaLike, cr: CairoContextLike, stamp: StripStamp | null): void {
+    // Base layer: separators and current-cell accent fills only.
+    // Miniature boxes and icons live in the interleaved bins
+    // between this layer and the top one; they are not painted
+    // here (painting them twice would diverge from that order).
+    // Layers are sized exactly to the layout inside the
+    // viewport, so paints need no centring offset: the surface
+    // origin is the layout origin.
+    private paintBase(area: DrawingAreaLike, cr: CairoContextLike, stamp: StripStamp | null): void {
         const layout = stamp?.layout ?? null;
-        const width = layout?.width ?? 0;
         const height = layout?.height ?? 0;
-        const [surfaceW, surfaceH] = area.get_surface_size();
-        const offsetX = surfaceW > 0 ? Math.max(0, Math.floor((surfaceW - width) / 2)) : 0;
-        const offsetY = surfaceH > 0 ? Math.max(0, Math.floor((surfaceH - height) / 2)) : 0;
         const accent = this.accentColor(area);
-        const highlight = this.concreteHighlight() ?? accent;
         const foreground = this.foregroundColor(area, accent);
         cr.save();
         try {
-            cr.translate(offsetX, offsetY);
             if (layout !== null) {
                 if (layout.separators.length > 0) {
                     cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a * SEPARATOR_ALPHA);
@@ -733,65 +1002,34 @@ export class GnomePagerStrip {
                     }
                     cr.stroke();
                 }
-                const focusedFill = dimAccent(highlight);
-                // Byte-granularity RGB equality, half a step apart:
-                // both colours are byte-quantised.
-                const highlightIsAccent = Math.abs(highlight.r - accent.r) <= 0.5 / 255
-                    && Math.abs(highlight.g - accent.g) <= 0.5 / 255
-                    && Math.abs(highlight.b - accent.b) <= 0.5 / 255;
-                if (layout.cells.length > 0) {
-                    cr.setFontSize(NUMBER_FONT_SIZE);
-                    cr.selectFontFace(NUMBER_FONT_FAMILY, NUMBER_FONT_SLANT_NORMAL, NUMBER_FONT_WEIGHT_BOLD);
-                }
                 for (const cell of layout.cells) {
                     if (cell.current) {
                         cr.setSourceRGBA(accent.r, accent.g, accent.b, accent.a);
                         cr.rectangle(cell.x + 1, 1, PAGER_CELL_WIDTH - 2, height - 2);
                         cr.fill();
                     }
-                    for (const mini of cell.miniatures) {
-                        // The highlight defaults to (or equals) the
-                        // accent that fills the current cell, so the
-                        // border would vanish there and a dark accent's
-                        // dimmed fill with it: halo the miniature with
-                        // the foreground colour outside the rectangle.
-                        // The body paints over the straight edges, so
-                        // the full-strength border inside it survives.
-                        if (mini.focused && cell.current && highlightIsAccent) {
-                            cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a);
-                            cr.setLineWidth(1);
-                            cr.rectangle(mini.x - 0.5, mini.y - 0.5, mini.w + 1, mini.h + 1);
-                            cr.stroke();
-                        }
-                        // Every miniature is bordered: fill the whole
-                        // rect with the border colour (unfocused grey
-                        // 215, focused full-strength highlight), then
-                        // the dimmed/grey fill inset 1px where both
-                        // dimensions leave an interior. A stroked
-                        // rectangle cannot border a 1px miniature; a
-                        // filled one always does.
-                        if (mini.focused) {
-                            cr.setSourceRGBA(highlight.r, highlight.g, highlight.b, highlight.a);
-                        } else {
-                            cr.setSourceRGBA(MINIATURE_BORDER_GRAY, MINIATURE_BORDER_GRAY, MINIATURE_BORDER_GRAY, 1);
-                        }
-                        cr.rectangle(mini.x, mini.y, mini.w, mini.h);
-                        cr.fill();
-                        if (mini.w > 2 && mini.h > 2) {
-                            if (mini.focused) {
-                                cr.setSourceRGBA(focusedFill.r, focusedFill.g, focusedFill.b, focusedFill.a);
-                            } else {
-                                cr.setSourceRGBA(MINIATURE_GRAY, MINIATURE_GRAY, MINIATURE_GRAY, 1);
-                            }
-                            cr.rectangle(mini.x + 1, mini.y + 1, mini.w - 2, mini.h - 2);
-                            cr.fill();
-                        }
-                    }
-                    // Workspace number centred over the miniatures:
-                    // place the ink box (bearing plus extents, real
-                    // on every supported GJS host) on the cell
-                    // centre, then the black halo copies at 1px,
-                    // then the final white glyph.
+                }
+            }
+        } finally {
+            cr.restore();
+        }
+    }
+
+    // Top layer: workspace numbers only, unchanged from the
+    // single-area painter (bold ink box centred on the cell,
+    // eight black halo copies at 1px, final white glyph). It is
+    // the last child and non-reactive, so numbers and their halo
+    // always land above every miniature icon while presses still
+    // reach the viewport.
+    private paintTop(_area: DrawingAreaLike, cr: CairoContextLike, stamp: StripStamp | null): void {
+        const layout = stamp?.layout ?? null;
+        const height = layout?.height ?? 0;
+        cr.save();
+        try {
+            if (layout !== null && layout.cells.length > 0) {
+                cr.setFontSize(NUMBER_FONT_SIZE);
+                cr.selectFontFace(NUMBER_FONT_FAMILY, NUMBER_FONT_SLANT_NORMAL, NUMBER_FONT_WEIGHT_BOLD);
+                for (const cell of layout.cells) {
                     const label = String(cell.number);
                     const extents = cr.textExtents(label);
                     const textX = cell.x + PAGER_CELL_WIDTH / 2 - extents.xBearing - extents.width / 2;
@@ -809,17 +1047,17 @@ export class GnomePagerStrip {
         } finally {
             cr.restore();
         }
-        this.paintedOffsetX = offsetX;
-        this.paintedOffsetY = offsetY;
     }
 
     // Presses resolve against the painted stamp only. Event
-    // coords are stage coords: transform into actor coords and
-    // reject failed transforms and non-primary buttons.
+    // coords are stage coords: transform against the viewport
+    // (BinLayout already centred it in the panel allocation, so
+    // viewport coords are layout coords) and reject failed
+    // transforms and non-primary buttons.
     private onPress(event: ClutterEventLike): boolean {
-        const area = this.area;
+        const viewport = this.viewport;
         const stamp = this.painted;
-        if (this.disposed || area === null || stamp === null || !this.pagerEnabled) {
+        if (this.disposed || viewport === null || stamp === null || !this.pagerEnabled) {
             return false;
         }
         if (event.get_button() !== 1) {
@@ -829,7 +1067,7 @@ export class GnomePagerStrip {
         let pressY: number;
         try {
             const [stageX, stageY] = event.get_coords();
-            const [ok, x, y] = area.transform_stage_point(stageX, stageY);
+            const [ok, x, y] = viewport.transform_stage_point(stageX, stageY);
             if (ok !== true || !Number.isFinite(x) || !Number.isFinite(y)) {
                 return true;
             }
@@ -839,14 +1077,12 @@ export class GnomePagerStrip {
             void error;
             return true;
         }
-        const localX = pressX - this.paintedOffsetX;
-        const localY = pressY - this.paintedOffsetY;
-        if (localX < 0 || localY < 0 || localX >= stamp.layout.width || localY >= stamp.layout.height) {
+        if (pressX < 0 || pressY < 0 || pressX >= stamp.layout.width || pressY >= stamp.layout.height) {
             return true;
         }
-        const index = Math.floor(localX / PAGER_CELL_WIDTH);
+        const index = Math.floor(pressX / PAGER_CELL_WIDTH);
         const cell = stamp.layout.cells[index];
-        if (cell === undefined || localX < cell.x || localX >= cell.x + PAGER_CELL_WIDTH) {
+        if (cell === undefined || pressX < cell.x || pressX >= cell.x + PAGER_CELL_WIDTH) {
             return true;
         }
         if (stamp.actionable[index] !== true || this.onWorkspaceActivate === undefined) {
@@ -876,30 +1112,465 @@ export class GnomePagerStrip {
         return true;
     }
 
-    private requestWidth(width: number): void {
-        const area = this.area;
-        if (area === null || this.widthSet === width) {
+    // Layers are sized exactly to the layout; the viewport's
+    // FixedLayout natural size follows them and BinLayout
+    // centres/clamps the viewport in the panel allocation. The
+    // viewport itself is never sized or positioned by us.
+    private requestSize(width: number, height: number): void {
+        if (this.viewport === null || (this.sizeSet?.width === width && this.sizeSet?.height === height)) {
             return;
         }
-        this.widthSet = width;
+        this.sizeSet = { width, height };
         try {
-            area.set_width(width);
+            this.base?.set_width(width);
+            this.base?.set_height(height);
+            this.top?.set_width(width);
+            this.top?.set_height(height);
         } catch (error) {
             void error;
         }
     }
 
     private queueRepaint(): void {
-        const area = this.area;
-        if (area === null || !area.mapped || !this.pagerEnabled) {
+        const viewport = this.viewport;
+        if (viewport === null || !viewport.mapped || !this.pagerEnabled) {
             return;
         }
         try {
-            area.queue_repaint();
+            this.base?.queue_repaint();
         } catch (error) {
             void error;
             this.logger.warn("event=pager-strip-repaint-failed");
         }
+        try {
+            this.top?.queue_repaint();
+        } catch (error) {
+            void error;
+            this.logger.warn("event=pager-strip-repaint-failed");
+        }
+    }
+
+    private subscribeTrackedWindows(): void {
+        if (this.disposed || this.trackedUnsubscribe !== null || this.onTrackedWindowsChangedOption === undefined) {
+            return;
+        }
+        try {
+            const unsubscribe = this.onTrackedWindowsChangedOption((): void => {
+                this.handleTrackedWindowsChanged();
+            });
+            if (typeof unsubscribe === "function") {
+                this.trackedUnsubscribe = unsubscribe;
+            }
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private unsubscribeTrackedWindows(): void {
+        const unsubscribe = this.trackedUnsubscribe;
+        this.trackedUnsubscribe = null;
+        if (unsubscribe !== null) {
+            try {
+                unsubscribe();
+            } catch (error) {
+                void error;
+            }
+        }
+    }
+
+    // Tracked-window changes (track/untrack, wm-class re-tracks)
+    // invalidate cached resolutions. While hidden, unmapped, or
+    // opted out that is all that happens - the invalidation lands
+    // on the next remap process, with no poll or timer. While
+    // live, reprocess the retained projection once.
+    private handleTrackedWindowsChanged(): void {
+        if (this.disposed || !this.attached) {
+            return;
+        }
+        this.iconResolutionsDirty = true;
+        const viewport = this.viewport;
+        if (!this.pagerEnabled || viewport === null || !viewport.mapped || this.retained === null) {
+            return;
+        }
+        this.process(this.retained);
+    }
+
+    // Resolve app icons for every window in the presentation
+    // rows (not only the emitted miniatures: a clip change can
+    // emit a previously clipped window without any membership
+    // change, and its resolution is then already cached). Runs
+    // only on membership change or invalidation; misses cache as
+    // null so drags never re-resolve. Slots for departed windows
+    // are destroyed here.
+    private resolveIconMembership(rows: StripInput["rows"]): void {
+        const seen = new Set<string>();
+        for (const row of rows) {
+            for (const workspace of row.workspaces) {
+                for (const { win } of workspace.windows) {
+                    if (typeof win !== "string" || win === "" || seen.has(win)) {
+                        continue;
+                    }
+                    seen.add(win);
+                    if (this.iconResolutionsDirty || !this.iconResolutions.has(win)) {
+                        this.iconResolutions.set(win, this.resolveIconFor(win));
+                        const slot = this.slots.get(win);
+                        if (slot !== undefined) {
+                            this.syncSlotIcon(slot);
+                        } else {
+                            // Reserve the actor even when the frame is clipped out,
+                            // so a subsequent drag into view only places it.
+                            const created = this.createSlot(win);
+                            if (created !== null) {
+                                this.slots.set(win, created);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        this.iconResolutionsDirty = false;
+        for (const win of this.iconResolutions.keys()) {
+            if (!seen.has(win)) {
+                this.iconResolutions.delete(win);
+                const slot = this.slots.get(win);
+                if (slot !== undefined) {
+                    this.slots.delete(win);
+                    this.destroySlot(slot, this.viewport);
+                }
+            }
+        }
+    }
+
+    private resolveIconFor(winId: string): ShellAppLike | null {
+        if (this.iconAppForWindow === undefined) {
+            return null;
+        }
+        try {
+            const app = this.iconAppForWindow(winId);
+            if (app === null || typeof app !== "object" || typeof app.create_icon_texture !== "function") {
+                return null;
+            }
+            return app;
+        } catch (error) {
+            void error;
+            return null;
+        }
+    }
+
+    private safeSyncBins(layout: PagerLayout): void {
+        if (this.viewport === null || this.base === null) {
+            return;
+        }
+        try {
+            this.syncBins(layout);
+        } catch (error) {
+            void error;
+            this.logger.warn("event=pager-strip-icon-sync-failed");
+        }
+    }
+
+    // Sync retained miniature actors to one layout, in layout
+    // order. Slots for all row windows already exist (created at
+    // membership resolution, emitted or clipped), so this only
+    // positions, restyles, rescales and inserts: unchanged
+    // membership creates and resolves nothing.
+    private syncBins(layout: PagerLayout): void {
+        const viewport = this.viewport;
+        const base = this.base;
+        if (viewport === null || base === null) {
+            return;
+        }
+        const palette = this.miniaturePalette(base);
+        const emitted: MiniatureSlot[] = [];
+        const emittedWins: string[] = [];
+        for (const cell of layout.cells) {
+            for (const mini of cell.miniatures) {
+                let slot = this.slots.get(mini.win);
+                if (slot === undefined) {
+                    const created = this.createSlot(mini.win);
+                    if (created === null) {
+                        continue;
+                    }
+                    slot = created;
+                    this.slots.set(mini.win, slot);
+                }
+                this.syncSlot(slot, mini, cell.current, palette);
+                emitted.push(slot);
+                emittedWins.push(mini.win);
+            }
+        }
+        const emittedSet = new Set(emittedWins);
+        for (const slot of this.slots.values()) {
+            if (emittedSet.has(slot.win)) {
+                continue;
+            }
+            if (slot.binShown) {
+                slot.bin.hide();
+                slot.binShown = false;
+            }
+            if (slot.icon !== null && slot.iconShown) {
+                slot.icon.hide();
+                slot.iconShown = false;
+            }
+            if (slot.inContainer) {
+                try {
+                    viewport.remove_child(slot.bin);
+                } catch (error) {
+                    void error;
+                }
+                slot.inContainer = false;
+            }
+        }
+        const orderChanged = emittedWins.length !== this.emittedOrder.length
+            || emittedWins.some((winId, index) => winId !== this.emittedOrder[index]);
+        if (orderChanged) {
+            this.syncBinOrder(viewport, base, emitted);
+            this.emittedOrder = emittedWins;
+        }
+    }
+
+    private syncSlot(
+        slot: MiniatureSlot,
+        mini: PagerMiniatureLayout,
+        cellCurrent: boolean,
+        palette: MiniaturePalette,
+    ): void {
+        const rect = `${mini.x},${mini.y},${mini.w},${mini.h}`;
+        if (slot.lastRect !== rect) {
+            slot.bin.set_position(mini.x, mini.y);
+            slot.bin.set_width(mini.w);
+            slot.bin.set_height(mini.h);
+            slot.lastRect = rect;
+        }
+        const style = this.miniatureStyle(mini, cellCurrent, palette);
+        if (slot.lastStyle !== style) {
+            slot.bin.set_style(style);
+            slot.lastStyle = style;
+        }
+        if (!slot.binShown) {
+            slot.bin.show();
+            slot.binShown = true;
+        }
+        if (slot.icon !== null) {
+            if (mini.icon !== null) {
+                const scale = mini.icon.w / ICON_SOURCE_SIZE;
+                if (slot.lastScale !== scale) {
+                    slot.icon.set_scale(scale, scale);
+                    slot.lastScale = scale;
+                }
+                // Bin-relative position of the layout icon rect
+                // (the bin sits at the miniature rect, so the
+                // icon's layout origin minus the bin's origin).
+                const iconX = mini.icon.x - mini.x;
+                const iconY = mini.icon.y - mini.y;
+                const iconPos = `${iconX},${iconY}`;
+                if (slot.lastIconPos !== iconPos) {
+                    slot.icon.set_position(iconX, iconY);
+                    slot.lastIconPos = iconPos;
+                }
+                if (!slot.iconShown) {
+                    slot.icon.show();
+                    slot.iconShown = true;
+                }
+            } else if (slot.iconShown) {
+                // Below the legible fit: retain the actor hidden
+                // at its fixed source size for the next resize.
+                slot.icon.hide();
+                slot.iconShown = false;
+            }
+        }
+    }
+
+    // Destroy only the icon actor (box and resolution retained):
+    // the hidden gate on unmap/opt-out, app replacement, and slot
+    // teardown all share this. Recreation is from the retained
+    // resolution when visible again.
+    private destroySlotIcon(slot: MiniatureSlot): void {
+        if (slot.icon === null) {
+            return;
+        }
+        try {
+            slot.icon.destroy();
+        } catch (error) {
+            void error;
+        }
+        slot.icon = null;
+        slot.iconApp = null;
+        slot.iconFailedFor = null;
+        slot.lastScale = null;
+        slot.lastIconPos = null;
+        slot.iconShown = false;
+    }
+
+    private destroySlotIcons(): void {
+        for (const slot of this.slots.values()) {
+            this.destroySlotIcon(slot);
+        }
+    }
+
+    private syncSlotIcon(slot: MiniatureSlot): void {
+        const app = this.iconResolutions.get(slot.win) ?? null;
+        if (slot.icon !== null && slot.iconApp !== app) {
+            this.destroySlotIcon(slot);
+        }
+        if (slot.icon === null && app !== null && slot.iconFailedFor !== app) {
+            const icon = this.createIconActor(app, slot);
+            if (icon !== null) {
+                slot.icon = icon;
+                slot.iconApp = app;
+                try {
+                    slot.bin.add_child(icon);
+                } catch (error) {
+                    void error;
+                    slot.iconFailedFor = app;
+                    slot.icon = null;
+                    slot.iconApp = null;
+                }
+            }
+        }
+    }
+
+    private createSlot(win: string): MiniatureSlot | null {
+        let bin: StWidgetLike;
+        try {
+            // FixedLayout miniature (not St.Bin): the icon keeps
+            // its 16px preferred allocation at the fixed origin,
+            // so zero-pivot scaling lands exactly on the layout
+            // icon rect at every size. BinLayout would allocate
+            // the icon the rest of the box and pivot-scale it
+            // off-rect below 16px.
+            bin = new St.Widget({
+                layout_manager: new Clutter.FixedLayout(),
+                reactive: false,
+            });
+        } catch (error) {
+            void error;
+            return null;
+        }
+        const slot: MiniatureSlot = {
+            win,
+            bin,
+            icon: null,
+            iconApp: null,
+            iconFailedFor: null,
+            lastStyle: null,
+            lastRect: null,
+            lastScale: null,
+            lastIconPos: null,
+            iconShown: false,
+            binShown: false,
+            inContainer: false,
+        };
+        this.syncSlotIcon(slot);
+        return slot;
+    }
+
+    // One actor per slot from the app's icon texture at the fixed
+    // source size (create_icon_texture binds app.icon to the
+    // actor's gicon, so a later app icon change repaints with no
+    // re-resolution; StTextureCache shares the artwork across
+    // slots of the same app and fills it in asynchronously).
+    // Opacity set once here. Pivot stays at the default (0,0):
+    // scaling about the fixed origin composes exactly onto the
+    // layout icon rect.
+    private createIconActor(app: ShellAppLike, slot: MiniatureSlot): ShellAppIconActorLike | null {
+        try {
+            const actor = app.create_icon_texture(ICON_SOURCE_SIZE);
+            actor.set_opacity(ICON_OPACITY);
+            actor.set_reactive(false);
+            actor.hide();
+            return actor;
+        } catch (error) {
+            void error;
+            slot.iconFailedFor = app;
+            return null;
+        }
+    }
+
+    private destroySlot(slot: MiniatureSlot, viewport: StWidgetLike | null): void {
+        this.destroySlotIcon(slot);
+        if (slot.inContainer && viewport !== null) {
+            try {
+                viewport.remove_child(slot.bin);
+            } catch (error) {
+                void error;
+            }
+            slot.inContainer = false;
+        }
+        try {
+            slot.bin.destroy();
+        } catch (error) {
+            void error;
+        }
+    }
+
+    // Clutter only inserts unparented children; use its reorder API for
+    // attached bins. Starting above the base leaves the top layer last.
+    private syncBinOrder(viewport: StWidgetLike, base: DrawingAreaLike, emitted: readonly MiniatureSlot[]): void {
+        let sibling: unknown = base;
+        for (const slot of emitted) {
+            if (slot.inContainer) {
+                viewport.set_child_above_sibling(slot.bin, sibling);
+            } else {
+                viewport.insert_child_above(slot.bin, sibling);
+                slot.inContainer = true;
+            }
+            sibling = slot.bin;
+        }
+    }
+
+    private miniaturePalette(base: DrawingAreaLike): MiniaturePalette {
+        if (this.cachedPalette !== null) {
+            return this.cachedPalette;
+        }
+        const accent = this.accentColor(base);
+        const highlight = this.concreteHighlight() ?? accent;
+        const foreground = this.foregroundColor(base, accent);
+        // Byte-granularity RGB equality, half a step apart: both
+        // colours are byte-quantised.
+        const highlightIsAccent = Math.abs(highlight.r - accent.r) <= 0.5 / 255
+            && Math.abs(highlight.g - accent.g) <= 0.5 / 255
+            && Math.abs(highlight.b - accent.b) <= 0.5 / 255;
+        const palette: MiniaturePalette = {
+            accent,
+            highlight,
+            focusedFill: dimAccent(highlight),
+            foreground,
+            highlightIsAccent,
+        };
+        this.cachedPalette = palette;
+        return palette;
+    }
+
+    // The miniature box as bin CSS, painted once by the bin (never
+    // also in Cairo): background fill under a 1px border. The
+    // focused contrast halo on a current cell whose highlight
+    // equals the accent is an outer box-shadow ring in the
+    // foreground colour (St parses box-shadow offsets/blur/spread
+    // and paints the outer ring outside the allocation,
+    // st-theme-node.c), matching the former Cairo halo stroke.
+    private miniatureStyle(mini: PagerMiniatureLayout, cellCurrent: boolean, palette: MiniaturePalette): string {
+        const fill = mini.focused ? palette.focusedFill : { r: MINIATURE_GRAY, g: MINIATURE_GRAY, b: MINIATURE_GRAY, a: 1 };
+        const border = mini.focused
+            ? palette.highlight
+            : { r: MINIATURE_BORDER_GRAY, g: MINIATURE_BORDER_GRAY, b: MINIATURE_BORDER_GRAY, a: 1 };
+        let style = `background-color: ${this.cssRgba(fill)}; border: 1px solid ${this.cssRgba(border)};`;
+        if (mini.focused && cellCurrent && palette.highlightIsAccent) {
+            style += ` box-shadow: 0px 0px 0px 1px ${this.cssRgba(palette.foreground)};`;
+        }
+        return style;
+    }
+
+    private cssRgba(color: RgbaColor): string {
+        const byte = (value: number): number => Math.min(255, Math.max(0, Math.round(value * 255)));
+        const r = byte(color.r);
+        const g = byte(color.g);
+        const b = byte(color.b);
+        if (color.a >= 1) {
+            return `rgb(${r}, ${g}, ${b})`;
+        }
+        const alpha = Math.min(1, Math.max(0, color.a));
+        return `rgba(${r}, ${g}, ${b}, ${Math.round(alpha * 1000) / 1000})`;
     }
 
     private nativeColor(color: CairoColorLike | null | undefined): RgbaColor | null {

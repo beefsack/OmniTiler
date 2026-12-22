@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
 import {
     buildPagerLayout,
+    pagerIconRectForMiniature,
     pagerLayoutsEqual,
     PAGER_CELL_WIDTH,
     PAGER_HEIGHT,
@@ -104,11 +105,11 @@ describe("buildPagerLayout miniatures", () => {
         // Partial frame: relative (1100,550) scaled, then clipped to
         // the fitted monitor's right/bottom edges (47, 26.9375).
         assert.deepEqual(cellAt(layout, 0).miniatures, [
-            { x: 1, y: 1, w: 23, h: 13, focused: false },
-            { x: 40, y: 20, w: 7, h: 7, focused: false },
+            { x: 1, y: 1, w: 23, h: 13, focused: false, win: "inside", icon: { x: 8, y: 3, w: 9, h: 9 } },
+            { x: 40, y: 20, w: 7, h: 7, focused: false, win: "partial", icon: null },
         ]);
         assert.deepEqual(cellAt(layout, 1).miniatures, [
-            { x: 1 + PAGER_CELL_WIDTH, y: 1, w: 23, h: 13, focused: false },
+            { x: 1 + PAGER_CELL_WIDTH, y: 1, w: 23, h: 13, focused: false, win: "inside-b", icon: { x: 56, y: 3, w: 9, h: 9 } },
         ]);
         assert.deepEqual(cellAt(layout, 2).miniatures, []);
     });
@@ -126,7 +127,7 @@ describe("buildPagerLayout miniatures", () => {
         // the 46x26 band at (1, 1), so the full frame rounds outward
         // to the whole band interior on every side.
         assert.deepEqual(cellAt(layout, 0).miniatures, [
-            { x: 1, y: 1, w: 46, h: 26, focused: false },
+            { x: 1, y: 1, w: 46, h: 26, focused: false, win: "full", icon: { x: 16, y: 6, w: 16, h: 16 } },
         ]);
     });
 
@@ -151,8 +152,8 @@ describe("buildPagerLayout miniatures", () => {
         // 14.625x26, centred horizontally in the 46px band at
         // x = 16.6875, y = 1, so the full frame rounds to x 16..32.
         assert.deepEqual(cellAt(layout, 0).miniatures, [
-            { x: 16, y: 1, w: 16, h: 26, focused: false },
-            { x: 24, y: 14, w: 8, h: 13, focused: false },
+            { x: 16, y: 1, w: 16, h: 26, focused: false, win: "full", icon: { x: 18, y: 8, w: 12, h: 12 } },
+            { x: 24, y: 14, w: 8, h: 13, focused: false, win: "quarter", icon: null },
         ]);
     });
 
@@ -295,6 +296,26 @@ describe("buildPagerLayout focus", () => {
     });
 });
 
+describe("pagerIconRectForMiniature", () => {
+    it("caps at 16, floors the centred offsets, and omits below the 8px fit", () => {
+        // Border+padding 2px per side: usable area is w-4 by h-4.
+        // 46x26: side caps at 16, centred with floor offsets.
+        assert.deepEqual(pagerIconRectForMiniature(1, 1, 46, 26), { x: 16, y: 6, w: 16, h: 16 });
+        // Odd slack floors toward the top-left (Windows integer
+        // centring): (23-9)/2 = 7, (13-9)/2 = 2.
+        assert.deepEqual(pagerIconRectForMiniature(0, 0, 23, 13), { x: 7, y: 2, w: 9, h: 9 });
+        // Exactly at the fit: 12x12 leaves 8x8 usable.
+        assert.deepEqual(pagerIconRectForMiniature(5, 5, 12, 12), { x: 7, y: 7, w: 8, h: 8 });
+        // One pixel under the fit in either dimension omits the icon.
+        assert.equal(pagerIconRectForMiniature(0, 0, 11, 26), null);
+        assert.equal(pagerIconRectForMiniature(0, 0, 26, 11), null);
+        assert.equal(pagerIconRectForMiniature(0, 0, 1, 1), null);
+        // Height-bound and width-bound sides follow the short axis.
+        assert.deepEqual(pagerIconRectForMiniature(0, 0, 40, 14), { x: 15, y: 2, w: 10, h: 10 });
+        assert.deepEqual(pagerIconRectForMiniature(0, 0, 14, 40), { x: 2, y: 15, w: 10, h: 10 });
+    });
+});
+
 describe("pagerLayoutsEqual", () => {
     const geometries = geoMap({ a: MONITOR, b: MONITOR });
 
@@ -318,7 +339,7 @@ describe("pagerLayoutsEqual", () => {
         );
     }
 
-    it("ignores identity-only respellings: output, workspace and window ids", () => {
+    it("ignores identity-only respellings: output and workspace ids", () => {
         const base = baseLayout();
         const renamed = buildPagerLayout(
             [
@@ -328,17 +349,43 @@ describe("pagerLayoutsEqual", () => {
                         ordinal: 2,
                         current: true,
                         containsFocused: true,
-                        windows: [win("win-other", [228, 122, 640, 360])],
+                        windows: [win("win-1", [228, 122, 640, 360])],
                     }),
                 ]),
                 row("b-renamed", [ws({ id: "ws-other-2", ordinal: 3 })]),
             ],
-            "win-other",
+            "win-1",
             geoMap({ "a-renamed": MONITOR, "b-renamed": MONITOR }),
             undefined,
         );
         assert.notDeepEqual(renamed.cells, base.cells);
         assert.equal(pagerLayoutsEqual(base, renamed), true);
+    });
+
+    it("sees a window change under identical pixels (different artwork)", () => {
+        const base = baseLayout();
+        const swapped = buildPagerLayout(
+            [
+                row("a", [
+                    ws({
+                        id: "ws-1",
+                        ordinal: 2,
+                        current: true,
+                        containsFocused: true,
+                        windows: [win("win-other", [228, 122, 640, 360])],
+                    }),
+                ]),
+                row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+            ],
+            "win-other",
+            geometries,
+            undefined,
+        );
+        assert.deepEqual(
+            swapped.cells.map((cell) => cell.miniatures.map((mini) => [mini.x, mini.y, mini.w, mini.h])),
+            base.cells.map((cell) => cell.miniatures.map((mini) => [mini.x, mini.y, mini.w, mini.h])),
+        );
+        assert.equal(pagerLayoutsEqual(base, swapped), false);
     });
 
     it("ignores equivalent quantised movement that rounds to the same extents", () => {

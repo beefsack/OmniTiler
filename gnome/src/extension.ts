@@ -232,6 +232,8 @@ export default class OmnitilerExtension extends Extension {
             outputGeometries: stripHost.outputGeometries,
             primaryOutput: stripHost.primaryOutput,
             primaryOnly: stripHost.primaryOnly,
+            iconAppForWindow: stripHost.iconAppForWindow,
+            onTrackedWindowsChanged: stripHost.onTrackedWindowsChanged,
         });
         // Live visibility lane, installed before attach: the
         // changed-signal handlers (and the read-after-wiring

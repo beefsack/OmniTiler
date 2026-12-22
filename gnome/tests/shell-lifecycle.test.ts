@@ -2976,19 +2976,25 @@ describe("deferred-commit Wayland resize through the real broker", () => {
         try {
             __appearPlanner(":1.42");
             ext.enable();
-            const area = DrawingArea.instances.at(-1);
-            assert.ok(area !== undefined, "strip drawing area created");
-            area.set_size(300, 36);
-            area.setMapped(true);
+            const [background, numbers] = DrawingArea.instances.slice(-2);
+            assert.ok(background !== undefined && numbers !== undefined, "both strip drawing layers created");
+            const viewport = numbers.parent;
+            assert.ok(viewport instanceof Widget && viewport === background.parent, "layers share the strip viewport");
+            const surface = viewport.parent;
+            assert.ok(surface instanceof Widget, "strip surface created");
+            surface.set_size(300, 36);
+            surface.setMapped(true);
+            const paints = (): [number, number] => [background.contexts.length, numbers.contexts.length];
             completeDisplayConfig();
             await drainPlannerToBroker(transport, replies);
             assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
-            assert.ok(area.contexts.length >= 1, "strip painted the accepted projection");
+            assert.ok(paints().every((count) => count >= 1), "both layers painted the accepted projection");
             assert.equal(lifecycleStripButton().container.visible, true);
             assert.equal(activities.visible, false, "default replace hides Activities at startup");
             assert.notEqual(panel.statusArea["omnitiler-pager"], undefined, "app menu surface mounted");
             const callsAfterBoot = gjsFake.plannerCalls.length;
-            const contextsAfterBoot = area.contexts.length;
+            const contextsAfterBoot = paints();
+            const contextsAfterReshow = contextsAfterBoot.map((count) => count + 1);
 
             const attachedStripButton = lifecycleStripButton();
             settings.set_boolean!("top-bar-pager", false);
@@ -2996,25 +3002,25 @@ describe("deferred-commit Wayland resize through the real broker", () => {
             assert.equal(activities.visible, true, "pager opt-out restores Activities");
             assert.notEqual(panel.statusArea["omnitiler-pager"], undefined, "app menu is independent of the strip preference");
             assert.equal(panel.statusArea["omnitiler-pager-strip"], attachedStripButton, "strip stays attached");
-            assert.equal(area.contexts.length, contextsAfterBoot, "opt-out paints nothing");
+            assert.deepEqual(paints(), contextsAfterBoot, "opt-out paints nothing");
 
             settings.set_boolean!("replace-activities-button", true);
             assert.equal(activities.visible, true, "replacement stays inert while the pager is opted out");
             settings.set_boolean!("top-bar-pager", true);
             assert.equal(lifecycleStripButton().container.visible, true);
             assert.equal(activities.visible, false, "re-enabled pager replaces Activities again");
-            assert.equal(area.contexts.length, contextsAfterBoot + 1, "re-show repaints the retained accepted projection with no new capture");
+            assert.deepEqual(paints(), contextsAfterReshow, "re-show repaints the retained accepted projection with no new capture");
 
             settings.set_boolean!("replace-activities-button", false);
             assert.equal(activities.visible, true, "replacement opt-out restores Activities live");
             settings.set_boolean!("replace-activities-button", true);
             assert.equal(activities.visible, false);
-            assert.equal(area.contexts.length, contextsAfterBoot + 1, "replacement-only edits do no strip container or paint work");
+            assert.deepEqual(paints(), contextsAfterReshow, "replacement-only edits do no strip container or paint work");
 
             __setSessionPanel({ left: ["activities"], center: [], right: [] });
             __fireSessionUpdated();
             assert.equal(activities.visible, false, "strip re-hides after Shell's session update");
-            assert.equal(area.contexts.length, contextsAfterBoot + 1, "session re-hide does no strip paint work");
+            assert.deepEqual(paints(), contextsAfterReshow, "session re-hide does no strip paint work");
 
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.length, callsAfterBoot, "visibility toggles never rebind or capture");

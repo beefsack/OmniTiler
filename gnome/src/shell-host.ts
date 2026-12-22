@@ -6,6 +6,7 @@
 // only resolves winners from it.
 
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
+import Shell, { type ShellAppLike } from "gi://Shell";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
 import {
@@ -388,6 +389,68 @@ export interface PagerStripHost {
     readonly outputGeometries: () => ReadonlyMap<string, PagerOutputGeometry>;
     readonly primaryOutput: () => string | undefined;
     readonly primaryOnly: () => boolean;
+    // Pager icon resolution: live window (resolveWindowLive only)
+    // -> public Shell.WindowTracker app. Window-backed fake apps
+    // and apps with a null icon resolve to null (their generic
+    // application-x-executable fallback is never painted); a
+    // missing tracker or any throw is likewise null.
+    readonly iconAppForWindow: (winId: string) => ShellAppLike | null;
+    // WindowTracker "tracked-windows-changed" subscription;
+    // returns an unsubscribe function, or null when unavailable.
+    readonly onTrackedWindowsChanged: (handler: () => void) => (() => void) | null;
+}
+
+function pagerIconApp(state: RuntimeState, winId: string): ShellAppLike | null {
+    try {
+        const win = resolveWindowLive(state, winId);
+        if (win === null) {
+            return null;
+        }
+        const tracker = Shell.WindowTracker?.get_default?.() ?? null;
+        if (tracker === null || typeof tracker.get_window_app !== "function") {
+            return null;
+        }
+        const app = tracker.get_window_app(win);
+        if (app === null || app === undefined || typeof app !== "object") {
+            return null;
+        }
+        if (typeof app.is_window_backed === "function" && app.is_window_backed() === true) {
+            return null;
+        }
+        if (app.icon === null || app.icon === undefined) {
+            return null;
+        }
+        if (typeof app.create_icon_texture !== "function") {
+            return null;
+        }
+        return app;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function onTrackerWindowsChanged(handler: () => void): (() => void) | null {
+    try {
+        const tracker = Shell.WindowTracker?.get_default?.() ?? null;
+        if (tracker === null || typeof tracker.connect !== "function" || typeof tracker.disconnect !== "function") {
+            return null;
+        }
+        const id = tracker.connect("tracked-windows-changed", handler);
+        if (typeof id !== "number" || !Number.isSafeInteger(id)) {
+            return null;
+        }
+        return (): void => {
+            try {
+                tracker.disconnect(id);
+            } catch (error) {
+                void error;
+            }
+        };
+    } catch (error) {
+        void error;
+        return null;
+    }
 }
 
 export function pagerStripHost(state: RuntimeState): PagerStripHost {
@@ -410,6 +473,8 @@ export function pagerStripHost(state: RuntimeState): PagerStripHost {
             }
         },
         primaryOnly: (): boolean => state.workspaceGates !== null && state.workspaceGates[0] === true,
+        iconAppForWindow: (winId: string): ShellAppLike | null => pagerIconApp(state, winId),
+        onTrackedWindowsChanged: onTrackerWindowsChanged,
     };
 }
 

@@ -7,8 +7,16 @@ import { gjsFake } from "./state";
 // FIFO filter can never see), and no other lane filters.
 const PickMode = { NONE: 0, REACTIVE: 1, ALL: 2 } as const;
 
+// Clutter.FixedLayout fake: a marker layout-manager class. The
+// allocation policy it would run (fixed position + preferred size
+// per child) is a Mutter behaviour; the fake only needs to be
+// constructible as the container's layout_manager so production
+// wiring can be asserted.
+export class FixedLayout {}
+
 const ClutterDefault: Record<string, unknown> = {
     PickMode,
+    FixedLayout,
     get_current_event(): unknown {
         return gjsFake.currentEvent;
     },

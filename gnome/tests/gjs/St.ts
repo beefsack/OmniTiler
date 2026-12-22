@@ -20,6 +20,12 @@ export class Widget {
     positionY = 0;
     widthValue = 0;
     heightValue = 0;
+    mapped = false;
+    stageX = 0;
+    stageY = 0;
+    readonly setWidthCalls: number[] = [];
+    readonly setHeightCalls: number[] = [];
+    readonly setPositionCalls: Array<readonly [number, number]> = [];
     private readonly handlers = new Map<string, Array<{ id: number; cb: (...args: never[]) => void }>>();
     private nextHandlerId = 1;
 
@@ -27,11 +33,64 @@ export class Widget {
         if (typeof params["style"] === "string") {
             this.style = params["style"] as string;
         }
+        if (typeof params["reactive"] === "boolean") {
+            this.reactive = params["reactive"] as boolean;
+        }
         Widget.instances.push(this);
     }
 
     add_child(child: unknown): void {
         this.children.push(child);
+        if (child !== null && typeof child === "object") {
+            (child as { parent: unknown }).parent = this;
+        }
+    }
+
+    remove_child(child: unknown): void {
+        const index = this.children.indexOf(child);
+        if (index >= 0) {
+            this.children.splice(index, 1);
+        }
+        if (child !== null && typeof child === "object" && (child as { parent: unknown }).parent === this) {
+            (child as { parent: unknown }).parent = null;
+        }
+    }
+
+    insert_child_above(child: Widget, sibling: Widget): void {
+        if (child.parent !== null || sibling.parent !== this) {
+            return;
+        }
+        this.children.splice(this.children.indexOf(sibling) + 1, 0, child);
+        child.parent = this;
+    }
+
+    set_child_above_sibling(child: Widget, sibling: Widget): void {
+        if (child.parent !== this || sibling.parent !== this || child === sibling) {
+            return;
+        }
+        this.children.splice(this.children.indexOf(child), 1);
+        this.children.splice(this.children.indexOf(sibling) + 1, 0, child);
+    }
+
+    setMapped(mapped: boolean): void {
+        if (this.mapped !== mapped) {
+            this.mapped = mapped;
+            this.fire("notify::mapped");
+        }
+        // Mapped derives from ancestors in Clutter: toggling a
+        // container maps/unmaps its whole subtree.
+        for (const child of this.children) {
+            if (child instanceof Widget) {
+                child.setMapped(mapped && child.visible);
+            }
+        }
+    }
+
+    transform_stage_point(x: number, y: number): [boolean, number, number] {
+        if (gjsFake.stripTransformFails) {
+            return [false, 0, 0];
+        }
+        return [true, x - this.stageX, y - this.stageY];
     }
 
     get_parent(): unknown {
@@ -51,11 +110,22 @@ export class Widget {
     set_position(x: number, y: number): void {
         this.positionX = x;
         this.positionY = y;
+        this.setPositionCalls.push([x, y]);
     }
 
     set_size(w: number, h: number): void {
         this.widthValue = w;
         this.heightValue = h;
+    }
+
+    set_width(width: number): void {
+        this.widthValue = width;
+        this.setWidthCalls.push(width);
+    }
+
+    set_height(height: number): void {
+        this.heightValue = height;
+        this.setHeightCalls.push(height);
     }
 
     set_reactive(reactive: boolean): void {
@@ -102,6 +172,13 @@ export class Widget {
 }
 
 export class BoxLayout extends Widget {}
+
+// St.Bin fake: a plain Widget container. The strip uses it as
+// the outer surface receiving the panel allocation; BinLayout
+// centring of the viewport child is Shell-side allocation
+// behaviour the fake does not reproduce (tests simulate the
+// centred origin explicitly).
+export class Bin extends Widget {}
 
 export interface RecordedCairoCall {
     readonly op: string;
@@ -164,20 +241,23 @@ export class CairoContext {
 // Offline St.DrawingArea fake mirroring the GNOME 48 surface
 // the strip uses: the repaint signal carries only the actor
 // (context pulled via get_context()), queue_repaint emits
-// synchronously only when sized, surface size is the test-set
-// allocation, mapped is a plain property, and the theme node
-// answers the inline accent property from the fake record with
-// native Clutter.Color channels.
+// synchronously only when sized, emitStyleChanged fires
+// style-changed only while mapped and queues a repaint,
+// surface size is the test-set allocation, mapped is a plain
+// property, and the theme node answers the inline accent
+// property from the fake record with native Clutter.Color
+// channels.
 export class DrawingArea extends Widget {
     static readonly instances: DrawingArea[] = [];
 
-    mapped = false;
-    stageX = 0;
-    stageY = 0;
-    readonly setWidthCalls: number[] = [];
     readonly contexts: CairoContext[] = [];
     readonly themeColorQueries: string[] = [];
     repaintRequests = 0;
+    // When true, queue_repaint records the request without
+    // emitting, modelling a pre-allocation repaint that only
+    // fires once the surface is sized (st-drawing-area.c returns
+    // early on a zero-size surface and re-emits from allocate).
+    holdRepaint = false;
 
     constructor(params: Record<string, unknown> = {}) {
         super(params);
@@ -185,17 +265,6 @@ export class DrawingArea extends Widget {
             throw new Error("St.DrawingArea unavailable");
         }
         DrawingArea.instances.push(this);
-    }
-
-    setMapped(mapped: boolean): void {
-        if (this.mapped !== mapped) {
-            this.mapped = mapped;
-            this.fire("notify::mapped");
-        }
-    }
-
-    set_width(width: number): void {
-        this.setWidthCalls.push(width);
     }
 
     get_surface_size(): [number, number] {
@@ -210,16 +279,25 @@ export class DrawingArea extends Widget {
 
     queue_repaint(): void {
         this.repaintRequests += 1;
-        if (this.widthValue > 0 && this.heightValue > 0) {
+        if (!this.holdRepaint && this.widthValue > 0 && this.heightValue > 0) {
             this.fire("repaint", this);
         }
     }
 
-    transform_stage_point(x: number, y: number): [boolean, number, number] {
-        if (gjsFake.stripTransformFails) {
-            return [false, 0, 0];
+    // A theme change recomputes the widget style and emits
+    // style-changed only while mapped (st-widget.c
+    // st_widget_style_changed_internal; st_widget_map ensures
+    // the style on map, so an unmapped change is deferred to
+    // the mapped edge), and StDrawingArea queues its own
+    // repaint from its style-changed handler
+    // (st-drawing-area.c). Mirroring both lets tests drive
+    // accent changes from the fake theme record.
+    emitStyleChanged(): void {
+        if (!this.mapped) {
+            return;
         }
-        return [true, x - this.stageX, y - this.stageY];
+        this.fire("style-changed", this);
+        this.queue_repaint();
     }
 
     get_theme_node(): {
@@ -238,13 +316,81 @@ export class DrawingArea extends Widget {
     }
 }
 
+// St.Icon fake, also returned by the Shell fake's
+// create_icon_texture: records the construction bag (gicon /
+// icon_size) and every actor mutation the strip drives (opacity,
+// scale, pivot, visibility) so tests can assert the fixed-16
+// source size and per-miniature scaling without a real texture.
 export class Icon {
-    destroyed = false;
+    static readonly instances: Icon[] = [];
 
-    constructor(readonly params: Record<string, unknown>) {}
+    destroyed = false;
+    visible = true;
+    opacityValue = 255;
+    scaleX = 1;
+    scaleY = 1;
+    pivotX = 0;
+    pivotY = 0;
+    positionX = 0;
+    positionY = 0;
+    reactive = true;
+    parent: unknown = null;
+
+    constructor(readonly params: Record<string, unknown> = {}) {
+        Icon.instances.push(this);
+    }
+
+    get gicon(): unknown {
+        return this.params["gicon"] ?? null;
+    }
+
+    set gicon(value: unknown) {
+        this.params["gicon"] = value;
+    }
+
+    get icon_size(): unknown {
+        return this.params["icon_size"] ?? null;
+    }
 
     destroy(): void {
         this.destroyed = true;
+        // Destroying a Clutter actor detaches it from its parent.
+        const parent = this.parent as Widget | null;
+        if (parent !== null && typeof parent === "object" && typeof parent.remove_child === "function") {
+            parent.remove_child(this);
+        }
+        this.parent = null;
+    }
+
+    set_opacity(opacity: number): void {
+        this.opacityValue = opacity;
+    }
+
+    set_scale(scaleX: number, scaleY: number): void {
+        this.scaleX = scaleX;
+        this.scaleY = scaleY;
+    }
+
+    set_pivot_point(pivotX: number, pivotY: number): void {
+        this.pivotX = pivotX;
+        this.pivotY = pivotY;
+    }
+
+    set_reactive(reactive: boolean): void {
+        this.reactive = reactive;
+    }
+
+    set_position(x: number, y: number): void {
+        this.positionX = x;
+        this.positionY = y;
+    }
+
+    show(): void {
+        this.visible = true;
+    }
+
+    hide(): void {
+        this.visible = false;
     }
 }
 
@@ -254,6 +400,6 @@ export class Label extends FakeLabel {
     }
 }
 
-const StDefault = { Widget, BoxLayout, Icon, Label, DrawingArea };
+const StDefault = { Widget, BoxLayout, Bin, Icon, Label, DrawingArea };
 
 export default StDefault;
