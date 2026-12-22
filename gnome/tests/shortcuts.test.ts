@@ -238,6 +238,7 @@ function makeBinder(overrides?: {
     readonly wmThrows?: readonly string[];
     readonly omitUngrabFailedCallback?: boolean;
     readonly onRefused?: GnomeShortcutBinderOptions["onRefused"];
+    readonly onBindPassComplete?: GnomeShortcutBinderOptions["onBindPassComplete"];
 }): BinderFixture {
     const events: string[] = [];
     const settings = new FakeSettings(events);
@@ -304,6 +305,7 @@ function makeBinder(overrides?: {
             failed.push(token);
         },
         ...(overrides?.onRefused === undefined ? {} : { onRefused: overrides.onRefused }),
+        ...(overrides?.onBindPassComplete === undefined ? {} : { onBindPassComplete: overrides.onBindPassComplete }),
         ...(overrides?.omitUngrabFailedCallback === true
             ? {}
             : {
@@ -493,6 +495,25 @@ describe("GnomeShortcutBinder binding", () => {
             fixture.events.slice(0, 71),
             GNOME_SHORTCUT_TOKENS.map((token) => `connect:${gnomeShortcutKeyForToken(token)}`),
         );
+        fixture.binder.dispose();
+    });
+
+    it("fires onBindPassComplete once per completed bind pass, including a delayed rebind", () => {
+        let passes = 0;
+        const fixture = makeBinder({
+            held: ["<Super>Left"],
+            onBindPassComplete: () => {
+                passes += 1;
+            },
+        });
+        fixture.binder.bindAll();
+        assert.equal(passes, 1);
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        fixture.display.held.delete("<Super>Left");
+        fixture.settings.foreignWrite("shortcut-backend-state", []);
+        fixture.runNativeIdle();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        assert.equal(passes, 2);
         fixture.binder.dispose();
     });
 

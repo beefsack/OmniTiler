@@ -93,6 +93,16 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
         onRefused: (status): void => {
             state.log.warn(`event=shortcut-refused token=${status.token} status=${status.status}`);
         },
+        // A completed bind pass settles the refusal record the
+        // app-menu conflict row reads; refresh in place (the
+        // pager no-ops when nothing visible moved).
+        onBindPassComplete: (): void => {
+            try {
+                state.menuRefresh?.();
+            } catch (error) {
+                void error;
+            }
+        },
         onUngrabFailed: (actionId): void => {
             state.log.warn(`event=shortcut-ungrab-failed idx=${actionId}`);
         },

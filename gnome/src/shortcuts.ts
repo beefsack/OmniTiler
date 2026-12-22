@@ -628,6 +628,11 @@ export interface GnomeShortcutBinderOptions {
     readonly submitCommand: (command: WorldCommand, token: string) => boolean;
     readonly onFailed?: (token: string) => void;
     readonly onRefused?: (status: GnomeShortcutActionStatus) => void;
+    // Fires once after each completed bind pass (bindAll and
+    // scheduled rebinds alike), when every recorded status is
+    // final for that pass. Hosts use it to refresh surfaces that
+    // read the refusal record, such as the app-menu conflict row.
+    readonly onBindPassComplete?: () => void;
     // Once per probe id whose release outcome stayed unknown
     // after bounded tries; without it the binder warns via
     // `console.warn` once per id.
@@ -675,6 +680,7 @@ export class GnomeShortcutBinder {
     private readonly submitCommand: (command: WorldCommand, token: string) => boolean;
     private readonly onFailed: ((token: string) => void) | undefined;
     private readonly onRefused: GnomeShortcutBinderOptions["onRefused"];
+    private readonly onBindPassComplete: GnomeShortcutBinderOptions["onBindPassComplete"];
     private readonly onUngrabFailed: GnomeShortcutBinderOptions["onUngrabFailed"];
     private readonly env: GnomeShortcutCommandEnv | undefined;
     private readonly scheduleAfterNativeUpdate: ((callback: () => void) => () => void) | undefined;
@@ -705,6 +711,7 @@ export class GnomeShortcutBinder {
         this.submitCommand = options.submitCommand;
         this.onFailed = options.onFailed;
         this.onRefused = options.onRefused;
+        this.onBindPassComplete = options.onBindPassComplete;
         this.onUngrabFailed = options.onUngrabFailed;
         this.env = options.env;
         this.scheduleAfterNativeUpdate = options.scheduleAfterNativeUpdate;
@@ -1083,6 +1090,11 @@ export class GnomeShortcutBinder {
             }
         } finally {
             this.releaseProbes(retainedProbes);
+        }
+        try {
+            this.onBindPassComplete?.();
+        } catch (error) {
+            void error;
         }
         return statuses;
     }

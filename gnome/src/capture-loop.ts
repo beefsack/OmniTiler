@@ -11,7 +11,9 @@
 import GLib from "gi://GLib";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
-import { MAX_INLINE_COMMANDS, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
+import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
+import { resolveSettingsAppInfo } from "../settings-launcher.js";
+import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
 import { stableSequenceId, windowLivenessOk, windowMatchesScope, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type DeferredCreationAttempt } from "./apply";
@@ -28,6 +30,7 @@ import {
     gnomeCapabilities,
     gnomeIdentity,
     readGnomeSettingsSnapshot,
+    readWorkspaceDefaultTiled,
     readWorkspaceGates,
     updateFullscreenSuspension,
     type GnomeSettingsSnapshot,
@@ -132,6 +135,15 @@ export function applyCapturePauseLane(state: RuntimeState): void {
     // stamp/settings checks still fail closed across generations.
     try {
         state.shortcutBinder?.setCapturePaused(paused);
+    } catch (error) {
+        void error;
+    }
+    // Status and current-tiling rows read this lane directly: a
+    // lease transition (or the pause that accompanies a
+    // generation change) re-renders the menu in place. The pager
+    // no-ops when the recomputed fingerprint is unchanged.
+    try {
+        state.menuRefresh?.();
     } catch (error) {
         void error;
     }
@@ -303,6 +315,100 @@ export function resolveToggleWorkspaceTilingTarget(
     } catch (error) {
         void error;
         return null;
+    }
+}
+
+// Like the shortcut, this uses the workspace proven current at press time.
+export function submitMenuToggleWorkspaceTiling(state: RuntimeState): boolean {
+    try {
+        const target = resolveToggleWorkspaceTilingTarget(state);
+        if (target === null) {
+            state.log.warn("event=app-menu-toggle-refused");
+            return false;
+        }
+        return submitInlineCommand(state, cmdToggleWorkspaceTiling(target.out, target.scope), "app-menu");
+    } catch (error) {
+        void error;
+        return false;
+    }
+}
+
+const APP_MENU_CONFLICT_LABEL = "Conflicting GNOME settings...";
+const APP_MENU_STATUS_RUNNING = "Status: Running";
+const APP_MENU_STATUS_PAUSED = "Status: Paused";
+
+// Host facts behind the shared app-menu rows, read fresh at every
+// pager render (and every menu refresh). Nothing here is
+// invented: the conflict row appears only when the binder records
+// a conflicting or duplicate chord. A generic registration failure
+// does not prove a conflict. The status line follows the bound client,
+// accepted settings generation and binder pause lane. The current toggle
+// follows the press-time resolver joined through the accepted
+// reply modes, and the default follows the writable-gated
+// GSettings tri-state. Unknowns stay null so their controls
+// disable. GNOME never supports Quit (the desktop owns the
+// extension lifecycle), so the row is omitted.
+export function readGnomeAppMenuState(state: RuntimeState): AppMenuHostState {
+    const unknown: AppMenuHostState = {
+        conflictLabel: null,
+        statusLabel: null,
+        currentTiled: null,
+        defaultTiled: null,
+        settingsAvailable: false,
+        quitSupported: false,
+    };
+    try {
+        if (state.disposed) {
+            return unknown;
+        }
+        let settingsAvailable = false;
+        try {
+            settingsAvailable = resolveSettingsAppInfo() !== null;
+        } catch (error) {
+            void error;
+            settingsAvailable = false;
+        }
+        let conflictLabel: string | null = null;
+        const binder = state.shortcutBinder;
+        if (binder !== null) {
+            try {
+                const conflicted = binder.snapshotReport().entries.some((entry) =>
+                    entry.status === "refused-conflict" || entry.status === "refused-duplicate");
+                conflictLabel = conflicted ? APP_MENU_CONFLICT_LABEL : null;
+            } catch (error) {
+                void error;
+                conflictLabel = null;
+            }
+        }
+        const client = state.client;
+        const captureReady = client !== null
+            && client.bound === true
+            && client.awaitingProof !== true
+            && state.settingsAcceptedGeneration === state.settingsGeneration;
+        const statusLabel = !captureReady
+            ? null
+            : binder?.isPaused === true
+                ? APP_MENU_STATUS_PAUSED
+                : APP_MENU_STATUS_RUNNING;
+        let currentTiled: boolean | null = null;
+        if (captureReady && state.workspaceBindingsGeneration === state.settingsGeneration) {
+            const target = resolveToggleWorkspaceTilingTarget(state);
+            if (target !== null) {
+                const mode = state.workspaceModes.get(workspaceBindingKey(target.out, target.scope));
+                currentTiled = mode === "tiled" ? true : mode === "floating" ? false : null;
+            }
+        }
+        return {
+            conflictLabel,
+            statusLabel,
+            currentTiled,
+            defaultTiled: readWorkspaceDefaultTiled(state),
+            settingsAvailable,
+            quitSupported: false,
+        };
+    } catch (error) {
+        void error;
+        return unknown;
     }
 }
 
@@ -1414,6 +1520,12 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // failed, unready, stale, or superseded reply broke or
             // continued before reaching it.
             publishWorkspaceBindings(state, value.reply.workspaces, generation);
+            // Modes publish with the bindings at this same point
+            // so the app-menu current-tiling check can never read
+            // a mode from a different reply than its proof.
+            state.workspaceModes = new Map(
+                value.reply.workspaces.map((row) => [workspaceBindingKey(row.out, row.id), row.mode] as const),
+            );
             const followup = applyOutcome(state, value.reply, snapshot);
             state.presentation?.acceptReply(value.reply);
             if (followup === "apply") {

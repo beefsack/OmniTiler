@@ -231,6 +231,36 @@ describe("extension enable/disable sequencing", () => {
         assert.equal((pagerState.updates[1] as WorldReply["presentation"]).border.visible, true);
     });
 
+    it("M3: accepted presentation projects to both pager surfaces; teardown disposes both independently", () => {
+        const { adapter, pagerState, stripState, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        // Either surviving surface receives the same accepted
+        // presentation; neither gates the other.
+        assert.equal(pagerState.updates.length, 1);
+        assert.equal(stripState.updates.length, 1);
+        assert.equal(stripState.updates[0], pagerState.updates[0]);
+        state.appearance = {
+            colors: { border: "#111111", underlay: "rgba(1, 2, 3, 0.4)", preview: "rgba(4, 5, 6, 0.25)", pagerHighlight: "#444444" },
+            dragPreviewEnabled: true,
+        };
+        adapter.restyleAppearance();
+        assert.ok(pagerState.highlights.includes("#444444"));
+        assert.ok(stripState.highlights.includes("#444444"));
+        adapter.dropGeneration();
+        assert.equal(pagerState.clears, 1);
+        assert.equal(stripState.clears, 1);
+        // A throwing menu dispose must not spare the strip (and
+        // vice versa on the next adapter).
+        pagerState.disposeThrows = true;
+        adapter.dispose();
+        assert.equal(stripState.disposed, true);
+    });
+
     it("M3: preview joins drag facts and fences every mismatch", () => {
         const { adapter, renderer, state } = makePreviewHarness();
         const manager = new FakeManager(1);
@@ -1352,8 +1382,12 @@ describe("extension enable/disable sequencing", () => {
                 },
             });
             await flushMicrotasks();
-            assert.equal(gjsFake.pagerButtonsCreated, 1);
-            assert.equal(gjsFake.pagerPanelAdds.length, 1);
+            // Two independent surfaces: the menu icon keeps its
+            // historical role, the strip mounts left at position 0.
+            assert.equal(gjsFake.pagerButtonsCreated, 2);
+            assert.deepEqual(gjsFake.pagerPanelAdds.map((add) => add.role), ["omnitiler-pager", "omnitiler-pager-strip"]);
+            assert.deepEqual(gjsFake.pagerPanelAdds[1], { role: "omnitiler-pager-strip", position: 0, box: "left" });
+            assert.ok(panel.statusArea["omnitiler-pager-strip"] !== undefined, "pager strip panel entry present");
             const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }> } } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
             assert.ok(entry.menu.items.length > 0, "pager menu projected");
@@ -1374,4 +1408,43 @@ describe("extension enable/disable sequencing", () => {
             cleanGlobal(scope);
         }
     });
+
+    for (const fails of ["app menu", "strip"] as const) {
+        it(`M3 lifecycle: ${fails} attach failure leaves the other panel item working`, async () => {
+            const { scope, ext } = m3Setup();
+            const menuRole = "omnitiler-pager";
+            const stripRole = "omnitiler-pager-strip";
+            const occupied = {};
+            const survivor = fails === "app menu" ? stripRole : menuRole;
+            try {
+                __setPagerSurfacePresent(true);
+                if (fails === "app menu") {
+                    panel.statusArea[menuRole] = occupied;
+                } else {
+                    gjsFake.drawingAreaThrows = true;
+                }
+                __appearPlanner(":1.42");
+                ext.enable();
+                await flushMicrotasks();
+                const hs = pendingPlannerBody("DiscoverWorld");
+                const caps = hs.capabilities as { nonOverlayPager: boolean };
+                assert.equal(caps.nonOverlayPager, fails === "app menu");
+                assert.deepEqual(gjsFake.pagerPanelAdds.map((add) => add.role), [survivor]);
+                const mounted = panel.statusArea[survivor] as { destroyed: boolean };
+                assert.equal(mounted.destroyed, false);
+
+                ext.disable();
+                assert.equal(mounted.destroyed, true);
+                assert.equal(panel.statusArea[survivor], undefined);
+                if (fails === "app menu") {
+                    assert.equal(panel.statusArea[menuRole], occupied);
+                }
+            } finally {
+                ext.disable();
+                __setPagerSurfacePresent(false);
+                delete scope.window_group;
+                cleanGlobal(scope);
+            }
+        });
+    }
 });

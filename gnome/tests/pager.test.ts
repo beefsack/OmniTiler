@@ -91,11 +91,22 @@ function rowItem(menu: FakePopupMenu, label: string): PopupMenuItem {
 function settingsItem(menu: FakePopupMenu): PopupMenuItem {
     const item = menu.items.find(
         (candidate): candidate is PopupMenuItem =>
-            candidate instanceof PopupMenuItem && candidate.label.text.startsWith("OmniTiler Settings"),
+            candidate instanceof PopupMenuItem && candidate.label.text.startsWith("Settings..."),
     );
     assert.ok(item !== undefined, "settings item missing");
     return item;
 }
+
+// The skeleton rows every rendered menu carries before any
+// output group (provider absent: unknown tiling state).
+const SKELETON_LABELS = [
+    "Status unavailable",
+    "(separator)",
+    "Tile current workspace",
+    "New workspaces: Tiled",
+    "New workspaces: Floating",
+    "(separator)",
+];
 
 describe("gnome top-bar pager", () => {
     it("reports not ready without the panel surface and refuses attach", () => {
@@ -137,6 +148,7 @@ describe("gnome top-bar pager", () => {
         pager.update(rows, "rev-1");
         const menu = menuOf(pager);
         assert.deepEqual(labels(menu), [
+            ...SKELETON_LABELS,
             "HDMI-A-1",
             "1",
             "2",
@@ -145,17 +157,25 @@ describe("gnome top-bar pager", () => {
             "1",
             "2 (new)",
             "(separator)",
-            "OmniTiler Settings (unavailable)",
+            "Settings...",
         ]);
-        const current = menu.items[1] as PopupMenuItem;
+        // Unknown host state: the current/default rows and the
+        // (always-labelled) Settings row render disabled.
+        for (const label of ["Status unavailable", "Tile current workspace", "New workspaces: Tiled", "New workspaces: Floating", "Settings..."]) {
+            const row = rowItem(menu, label);
+            assert.equal(row.params?.["reactive"], false, `${label} reactive`);
+            assert.equal(row.params?.["can_focus"], false, `${label} can_focus`);
+        }
+        const current = menu.items[7] as PopupMenuItem;
+        assert.equal(current.label.text, "1");
         assert.equal(current.ornament, 2);
         assert.equal(current.label.style, "font-weight: bold;");
         assert.equal(current.params?.["reactive"], false);
         assert.equal(current.params?.["can_focus"], false);
-        const inactive = menu.items[2] as PopupMenuItem;
+        const inactive = menu.items[8] as PopupMenuItem;
         assert.equal(inactive.ornament, 0);
         assert.equal(inactive.label.style, null);
-        const trailing = menu.items[6] as PopupMenuItem;
+        const trailing = menu.items[12] as PopupMenuItem;
         assert.equal(trailing.label.text, "2 (new)");
         pager.dispose();
     });
@@ -170,14 +190,14 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "7");
         const menu = menuOf(pager);
-        const current = menu.items[1] as PopupMenuItem;
+        const current = rowItem(menu, "1");
         assert.equal(current.label.style, "font-weight: bold;");
         pager.setHighlightStyle("#123456");
         // Immediate in-place repaint: same item, same menu, no
         // new reply/update needed, and no rebuild follows.
-        assert.equal(menu.items[1], current);
+        assert.equal(rowItem(menu, "1"), current);
         assert.equal(current.label.style, "font-weight: bold; color: #123456;");
-        assert.equal((menu.items[2] as PopupMenuItem).label.style, null);
+        assert.equal(rowItem(menu, "2").label.style, null);
         assert.deepEqual(submitted, []);
         current.__fireActivate();
         assert.deepEqual(submitted, [{
@@ -200,10 +220,10 @@ describe("gnome top-bar pager", () => {
         // Theme token passes through verbatim for St to resolve,
         // again in place on the same item.
         pager.setHighlightStyle("-st-accent-color");
-        assert.equal(menu.items[1], current);
+        assert.equal(rowItem(menu, "1"), current);
         assert.equal(current.label.style, "font-weight: bold; color: -st-accent-color;");
         pager.update(rows, "7");
-        assert.equal(menu.items[1], current);
+        assert.equal(rowItem(menu, "1"), current);
         pager.dispose();
     });
 
@@ -234,8 +254,8 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed", current: true })] },
         ];
         pager.update(changed, "rev-2");
-        assert.deepEqual(labels(menu), ["HDMI-A-1", "Renamed", "(separator)", "OmniTiler Settings (unavailable)"]);
-        assert.notEqual(menu.items[1], firstItems[1]);
+        assert.deepEqual(labels(menu), [...SKELETON_LABELS, "HDMI-A-1", "Renamed", "(separator)", "Settings..."]);
+        assert.notEqual(rowItem(menu, "Renamed"), firstItems[7]);
         pager.dispose();
     });
 
@@ -254,11 +274,12 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "rev-suspended");
         assert.deepEqual(labels(menuOf(pager)), [
+            ...SKELETON_LABELS,
             "HDMI-A-1",
             "1",
             "2",
             "(separator)",
-            "OmniTiler Settings (unavailable)",
+            "Settings...",
         ]);
         pager.dispose();
     });
@@ -272,9 +293,9 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "rev-1");
         pager.clear();
-        assert.deepEqual(labels(menuOf(pager)), ["OmniTiler Settings (unavailable)"]);
+        assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "Settings..."]);
         pager.update(rows, "rev-1");
-        assert.deepEqual(labels(menuOf(pager)), ["HDMI-A-1", "1", "(separator)", "OmniTiler Settings (unavailable)"]);
+        assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "HDMI-A-1", "1", "(separator)", "Settings..."]);
         pager.dispose();
     });
 
@@ -285,7 +306,7 @@ describe("gnome top-bar pager", () => {
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
         const unavailableAtAttach = settingsItem(menuOf(pager));
-        assert.equal(unavailableAtAttach.label.text, "OmniTiler Settings (unavailable)");
+        assert.equal(unavailableAtAttach.label.text, "Settings...");
         assert.equal(unavailableAtAttach.params?.["reactive"], false);
 
         gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
@@ -305,7 +326,7 @@ describe("gnome top-bar pager", () => {
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
         pager.update([], "rev-empty");
-        assert.deepEqual(labels(menuOf(pager)), ["OmniTiler Settings (unavailable)"]);
+        assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "Settings..."]);
         pager.dispose();
     });
 
@@ -319,7 +340,7 @@ describe("gnome top-bar pager", () => {
         // GioUnix present: resolved and launched through it first.
         gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
         pager.update(rows, "rev-1");
-        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "Settings...");
         gjsFake.pagerSettingsProbes.length = 0;
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
@@ -337,7 +358,7 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed", current: true })] },
         ];
         pager.update(changed, "rev-2");
-        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings (unavailable)");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "Settings...");
         assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
         // GioUnix member missing entirely: the Gio fallback resolves
         // and launches instead.
@@ -347,7 +368,7 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed again", current: true })] },
         ];
         pager.update(renamed, "rev-3");
-        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "Settings...");
         assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
@@ -365,7 +386,7 @@ describe("gnome top-bar pager", () => {
         gjsFake.pagerSettingsProbes.length = 0;
         gjsFake.pagerSettingsDesktop = "com.omnitiler.Settings.desktop";
         pager.update([], "rev-throw");
-        assert.equal(settingsItem(menuOf(pager)).label.text, "OmniTiler Settings (unavailable)");
+        assert.equal(settingsItem(menuOf(pager)).label.text, "Settings...");
         assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
         pager.dispose();
     });
@@ -674,6 +695,151 @@ describe("gnome top-bar pager", () => {
             ws: "ws-a",
             rendererInput: { rev: "2", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-a" } },
         });
+        pager.dispose();
+    });
+
+    it("renders host menu state and fires toggle, default radios, conflict and Settings", () => {
+        enablePagerSurface();
+        gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
+        const toggles: string[] = [];
+        const defaults: boolean[] = [];
+        const pager = new GnomeTopBarPager({
+            menuState: () => ({
+                conflictLabel: "Conflicting GNOME settings...",
+                statusLabel: "Status: Running",
+                currentTiled: true,
+                defaultTiled: false,
+                settingsAvailable: true,
+                quitSupported: false,
+            }),
+            onToggleCurrentWorkspace: (): boolean => {
+                toggles.push("toggle");
+                return true;
+            },
+            onSetDefaultTiled: (tiled: boolean): boolean => {
+                defaults.push(tiled);
+                return true;
+            },
+        });
+        assert.equal(pager.attach(), true);
+        const menu = menuOf(pager);
+        assert.deepEqual(labels(menu), [
+            "Conflicting GNOME settings...",
+            "Status: Running",
+            "(separator)",
+            "Tile current workspace",
+            "New workspaces: Tiled",
+            "New workspaces: Floating",
+            "(separator)",
+            "Settings...",
+        ]);
+        const current = rowItem(menu, "Tile current workspace");
+        assert.equal(current.ornament, 2);
+        assert.equal(current.params?.["reactive"], true);
+        assert.equal(rowItem(menu, "New workspaces: Tiled").ornament, 0);
+        assert.equal(rowItem(menu, "New workspaces: Floating").ornament, 1);
+        assert.equal(labels(menu).includes("Quit"), false);
+        current.__fireActivate();
+        assert.deepEqual(toggles, ["toggle"]);
+        rowItem(menu, "New workspaces: Tiled").__fireActivate();
+        assert.deepEqual(defaults, [true]);
+        rowItem(menu, "Conflicting GNOME settings...").__fireActivate();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, [
+            { id: "com.omnitiler.Settings.desktop", uris: [] },
+        ]);
+        settingsItem(menu).__fireActivate();
+        assert.equal(gjsFake.pagerSettingsLaunches.length, 2);
+        pager.dispose();
+    });
+
+    it("disables tiling controls and Settings when host state is unknown", () => {
+        enablePagerSurface();
+        const toggles: string[] = [];
+        const defaults: boolean[] = [];
+        const pager = new GnomeTopBarPager({
+            menuState: () => ({
+                conflictLabel: null,
+                statusLabel: null,
+                currentTiled: null,
+                defaultTiled: null,
+                settingsAvailable: false,
+                quitSupported: false,
+            }),
+            onToggleCurrentWorkspace: (): boolean => {
+                toggles.push("toggle");
+                return true;
+            },
+            onSetDefaultTiled: (tiled: boolean): boolean => {
+                defaults.push(tiled);
+                return true;
+            },
+        });
+        assert.equal(pager.attach(), true);
+        const menu = menuOf(pager);
+        assert.deepEqual(labels(menu), [...SKELETON_LABELS, "Settings..."]);
+        for (const label of ["Tile current workspace", "New workspaces: Tiled", "New workspaces: Floating", "Settings..."]) {
+            const row = rowItem(menu, label);
+            assert.equal(row.params?.["reactive"], false, label);
+            row.__fireActivate();
+        }
+        assert.deepEqual(toggles, []);
+        assert.deepEqual(defaults, []);
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
+        pager.dispose();
+    });
+
+    it("refreshMenu rebuilds on host state change keeping the rendered stamp and retiring old rows", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const toggles: string[] = [];
+        let hostState = {
+            conflictLabel: null,
+            statusLabel: "Status: Running" as string | null,
+            currentTiled: true as boolean | null,
+            defaultTiled: true as boolean | null,
+            settingsAvailable: true,
+            quitSupported: false,
+        };
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            menuState: () => hostState,
+            onToggleCurrentWorkspace: (): boolean => {
+                toggles.push("toggle");
+                return true;
+            },
+            onSetDefaultTiled: (): boolean => true,
+        });
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1", current: true })] },
+        ];
+        pager.update(rows, "7");
+        const menu = menuOf(pager);
+        const oldRow = rowItem(menu, "1");
+        oldRow.__fireActivate();
+        assert.equal(submitted.length, 1);
+        assert.equal(submitted[0]?.rendererInput.rev, "7");
+        // Host state flips with no new presentation: refresh
+        // re-renders it, retires the old row handler, and the
+        // replacement row keeps the rendered revision stamp.
+        hostState = { ...hostState, statusLabel: "Status: Paused", currentTiled: false, defaultTiled: false };
+        pager.refreshMenu();
+        const newRow = rowItem(menu, "1");
+        assert.notEqual(newRow, oldRow);
+        assert.equal(rowItem(menu, "Tile current workspace").ornament, 0);
+        assert.equal(rowItem(menu, "New workspaces: Floating").ornament, 1);
+        oldRow.__fireActivate();
+        assert.equal(submitted.length, 1);
+        newRow.__fireActivate();
+        assert.equal(submitted.length, 2);
+        assert.equal(submitted[1]?.rendererInput.rev, "7");
+        rowItem(menu, "Tile current workspace").__fireActivate();
+        assert.deepEqual(toggles, ["toggle"]);
         pager.dispose();
     });
 

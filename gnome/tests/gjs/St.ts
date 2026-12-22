@@ -1,3 +1,4 @@
+import { gjsFake } from "./state";
 import { FakeLabel } from "./popupMenu";
 
 // Offline St fake mirroring the widget surface pager.ts touches:
@@ -57,6 +58,10 @@ export class Widget {
         this.reactive = reactive;
     }
 
+    set_style(style: string | null): void {
+        this.style = style;
+    }
+
     connect(signal: string, cb: (...args: never[]) => void): number {
         const id = this.nextHandlerId;
         this.nextHandlerId += 1;
@@ -72,9 +77,9 @@ export class Widget {
         }
     }
 
-    fire(signal: string): void {
+    fire(signal: string, ...args: unknown[]): void {
         for (const h of [...(this.handlers.get(signal) ?? [])]) {
-            h.cb();
+            (h.cb as (...a: unknown[]) => void)(...args);
         }
     }
 
@@ -94,6 +99,128 @@ export class Widget {
 
 export class BoxLayout extends Widget {}
 
+export interface RecordedCairoCall {
+    readonly op: string;
+    readonly args: readonly unknown[];
+}
+
+// Recording Cairo context mirroring the GJS repaint surface the
+// strip paints through: every method appends to `calls`, text
+// extents are a stable 6px-per-character approximation, and
+// `$dispose()` counts disposals exactly like the native context
+// contract the strip honours.
+export class CairoContext {
+    readonly calls: RecordedCairoCall[] = [];
+    disposedCount = 0;
+
+    private record(op: string, args: readonly unknown[]): void {
+        this.calls.push({ op, args });
+        if (gjsFake.stripCairoThrows) {
+            throw new Error("cairo paint failed");
+        }
+    }
+
+    save(): void { this.record("save", []); }
+    restore(): void { this.record("restore", []); }
+    translate(x: number, y: number): void { this.record("translate", [x, y]); }
+    setSourceRGBA(r: number, g: number, b: number, a: number): void { this.record("setSourceRGBA", [r, g, b, a]); }
+    rectangle(x: number, y: number, w: number, h: number): void { this.record("rectangle", [x, y, w, h]); }
+    fill(): void { this.record("fill", []); }
+    setLineWidth(w: number): void { this.record("setLineWidth", [w]); }
+    newPath(): void { this.record("newPath", []); }
+    moveTo(x: number, y: number): void { this.record("moveTo", [x, y]); }
+    lineTo(x: number, y: number): void { this.record("lineTo", [x, y]); }
+    stroke(): void { this.record("stroke", []); }
+    setFontSize(size: number): void { this.record("setFontSize", [size]); }
+    textExtents(text: string): { width: number } {
+        this.record("textExtents", [text]);
+        return { width: text.length * 6 };
+    }
+    showText(text: string): void { this.record("showText", [text]); }
+    "$dispose"(): void {
+        this.disposedCount += 1;
+        this.record("$dispose", []);
+    }
+    dispose(): void { this["$dispose"](); }
+}
+
+// Offline St.DrawingArea fake mirroring the GNOME 48 surface
+// the strip uses: the repaint signal carries only the actor
+// (context pulled via get_context()), queue_repaint emits
+// synchronously only when sized, surface size is the test-set
+// allocation, mapped is a plain property, and the theme node
+// answers the inline accent property from the fake record with
+// native Clutter.Color channels.
+export class DrawingArea extends Widget {
+    static readonly instances: DrawingArea[] = [];
+
+    mapped = false;
+    stageX = 0;
+    stageY = 0;
+    readonly setWidthCalls: number[] = [];
+    readonly contexts: CairoContext[] = [];
+    readonly themeColorQueries: string[] = [];
+    repaintRequests = 0;
+
+    constructor(params: Record<string, unknown> = {}) {
+        super(params);
+        if (gjsFake.drawingAreaThrows) {
+            throw new Error("St.DrawingArea unavailable");
+        }
+        DrawingArea.instances.push(this);
+    }
+
+    setMapped(mapped: boolean): void {
+        if (this.mapped !== mapped) {
+            this.mapped = mapped;
+            this.fire("notify::mapped");
+        }
+    }
+
+    set_width(width: number): void {
+        this.setWidthCalls.push(width);
+    }
+
+    get_surface_size(): [number, number] {
+        return [this.widthValue, this.heightValue];
+    }
+
+    get_context(): CairoContext {
+        const cr = new CairoContext();
+        this.contexts.push(cr);
+        return cr;
+    }
+
+    queue_repaint(): void {
+        this.repaintRequests += 1;
+        if (this.widthValue > 0 && this.heightValue > 0) {
+            this.fire("repaint", this);
+        }
+    }
+
+    transform_stage_point(x: number, y: number): [boolean, number, number] {
+        if (gjsFake.stripTransformFails) {
+            return [false, 0, 0];
+        }
+        return [true, x - this.stageX, y - this.stageY];
+    }
+
+    get_theme_node(): {
+        lookup_color(name: string, inherit: boolean): [boolean, typeof gjsFake.stripAccentColor];
+        get_foreground_color(): typeof gjsFake.stripForegroundColor;
+    } {
+        return {
+            lookup_color: (name, inherit) => {
+                this.themeColorQueries.push(name);
+                const found = !inherit && !gjsFake.stripThemeColorMissing
+                    && name === "-omnitiler-accent-color" && this.style === `${name}: -st-accent-color;`;
+                return [found, gjsFake.stripAccentColor];
+            },
+            get_foreground_color: () => gjsFake.stripForegroundColor,
+        };
+    }
+}
+
 export class Icon {
     destroyed = false;
 
@@ -110,6 +237,6 @@ export class Label extends FakeLabel {
     }
 }
 
-const StDefault = { Widget, BoxLayout, Icon, Label };
+const StDefault = { Widget, BoxLayout, Icon, Label, DrawingArea };
 
 export default StDefault;

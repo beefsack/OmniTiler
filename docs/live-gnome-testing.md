@@ -408,12 +408,21 @@ following steps, physical interactions and visual observations are user-owned.
    the click reaches core. Check that an ordinal replacement is never
    selected. If the row disappears too quickly to deliver a stale click,
    record the UI check and mark the stale-click delivery unverified.
-   When Shell reveals its top bar over a focused fullscreen fixture, the
-   fullscreen output's logical workspace rows should remain visible
-   without any window-group overlay. The GNOME pager is a list, so this
-   is not a test of miniature suppression. If the Settings desktop entry
-   is installed, open it using the menu and verify it starts the Settings
-   app; otherwise verify the menu indicates it is unavailable.
+   Check the separate numbered pager on the left of the top bar. With
+   multiple outputs, confirm that the groups follow monitor position, have
+   separators, and show fixture rectangles in their positions on each
+   monitor. Check a bound cell selects its workspace; with workspaces on
+   the primary only, check a secondary's single cell does not switch the
+   primary. Drag a fixture and watch for redraw jank or the strip crowding
+   the clock. When Shell reveals its top bar over a focused fullscreen
+   fixture, the fullscreen output's cells should remain visible without
+   miniatures or any window-group overlay.
+   In the app icon menu, check the current-workspace tiling toggle and the
+   new-workspace default choices separately. After changing the default,
+   wait for the menu's workspace selection to become available again and
+   check that the next selection works. Restore the original default.
+   If the Settings desktop entry is installed, verify `Settings...`
+   launches it; otherwise verify the item is disabled.
 4. **Direct-scanout smoke.** Use a separate physical Wayland login with
    `MUTTER_DEBUG=kms` set before Shell starts, as in [Lock Screen And
    Direct Scanout](#lock-screen-and-direct-scanout). Reuse the exact same
@@ -441,9 +450,10 @@ rebuild and load it on a fresh login. Repeat the failing leg and verify the
 underlay stays hidden as `unrepresentable` even when core requests it; the
 border, preview and pager remain independent. Keep the underlay off on the
 affected build unless the stacking, Overview and scanout proof is restored.
-After the final disable, check that the pager and all owned overlay actors
-are gone, then use [Recovery and Teardown](#recovery-and-teardown). Record
-separate pass, failure or unverified results for each step.
+After the final disable, check that the app icon, pager and all owned
+overlay actors are gone, then use
+[Recovery and Teardown](#recovery-and-teardown). Record separate pass,
+failure or unverified results for each step.
 
 ## Real-Session M4 Acceptance
 
@@ -542,10 +552,12 @@ available diagnostics don't distinguish the two, mark that part unverified.
     settings. With the extension enabled, change the border and underlay
     colours and verify each changes on the appropriate visible surface
     without rebinding. Set different custom colours for the border and
-    current workspace label in the top-bar pager. Switch theme accent on
-    for one surface at a time, change the GNOME accent, and check only the
-    opted-in surface follows it. Open the menu before changing appearance;
-    check inactive rows stay unchanged and selection still works.
+    pager highlight. Check that the focused miniature uses the pager
+    highlight and that the current cell always uses the system accent.
+    Change the GNOME accent and check that the current cell and only the
+    opted-in border and focus colours follow it. Open the menu before
+    changing appearance; check inactive rows stay unchanged and selection
+    still works.
     During an owned fixture drag with a valid preview, change the preview
     colour, switch the preview off and back on, and verify no stale
     preview after cancel or release. With fullscreen suppressing the

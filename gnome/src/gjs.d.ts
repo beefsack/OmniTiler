@@ -351,6 +351,7 @@ declare module "gi://Clutter" {
         type(): number;
         get_key_symbol(): number;
         get_button(): number;
+        get_coords(): [number, number];
         get_flags(): number;
     }
 
@@ -405,6 +406,8 @@ declare module "gi://Gio" {
         get_double(key: string): number;
         get_string(key: string): string;
         get_strv(key: string): string[];
+        set_boolean(key: string, value: boolean): void;
+        is_writable(key: string): boolean;
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
@@ -728,11 +731,75 @@ declare module "gi://St" {
         new (params?: Record<string, unknown>): StWidgetLike;
     };
 
+    // --- pager strip additions (delimited): DrawingArea surface ---
+    import type { ClutterEventLike } from "gi://Clutter";
+
+    // Native Clutter.Color channels (GNOME 48 environment.js).
+    export interface CairoColorLike {
+        red: number;
+        green: number;
+        blue: number;
+        alpha: number;
+    }
+
+    export interface StThemeNodeLike {
+        lookup_color(property: string, inherit: boolean): [boolean, CairoColorLike];
+        get_foreground_color(): CairoColorLike | null;
+    }
+
+    // GJS Cairo context surface (modules/cairo-context.cpp):
+    // cairo_new_path is `newPath`; the context is disposed with
+    // `$dispose()`.
+    export interface CairoContextLike {
+        save(): void;
+        restore(): void;
+        translate(x: number, y: number): void;
+        setSourceRGBA(red: number, green: number, blue: number, alpha: number): void;
+        rectangle(x: number, y: number, width: number, height: number): void;
+        fill(): void;
+        setLineWidth(width: number): void;
+        newPath(): void;
+        moveTo(x: number, y: number): void;
+        lineTo(x: number, y: number): void;
+        stroke(): void;
+        setFontSize(size: number): void;
+        textExtents(text: string): { readonly width: number };
+        showText(text: string): void;
+        $dispose(): void;
+    }
+
+    // St.DrawingArea (st-drawing-area.c): the repaint signal
+    // carries only the actor; the context and surface size are
+    // pulled with get_context()/get_surface_size(). Actor shape
+    // is the native Clutter surface: mapped property, set_width,
+    // transform_stage_point returning [ok, x, y].
+    export interface DrawingAreaLike extends StWidgetLike {
+        connect(signal: "repaint", callback: (area: DrawingAreaLike) => void): number;
+        connect(signal: "button-press-event", callback: (area: DrawingAreaLike, event: ClutterEventLike) => boolean): number;
+        connect(signal: "notify::mapped", callback: (area: DrawingAreaLike) => void): number;
+        connect(signal: string, callback: (...args: never[]) => void): number;
+        disconnect(id: number): void;
+        get_context(): CairoContextLike;
+        get_surface_size(): [number, number];
+        queue_repaint(): void;
+        mapped: boolean;
+        set_width(width: number): void;
+        set_style(style: string | null): void;
+        transform_stage_point(x: number, y: number): [boolean, number, number];
+        get_theme_node(): StThemeNodeLike;
+    }
+
+    export const DrawingArea: {
+        new (params?: Record<string, unknown>): DrawingAreaLike;
+    };
+    // --- end pager strip additions ---
+
     const StDefault: {
         BoxLayout: typeof BoxLayout;
         Icon: typeof Icon;
         Label: typeof Label;
         Widget: typeof Widget;
+        DrawingArea: typeof DrawingArea;
     };
     export default StDefault;
 }
@@ -792,7 +859,7 @@ declare module "resource:///org/gnome/shell/ui/panelMenu.js" {
     }
 
     export const Button: {
-        new (menuAlignment: number, nameText: string): PanelButtonLike;
+        new (menuAlignment: number, nameText: string, dontCreateMenu?: boolean): PanelButtonLike;
     };
 }
 // --- end pager additions ---

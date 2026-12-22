@@ -39,6 +39,7 @@ import {
     type GnomeAppearance,
 } from "./appearance";
 import type { GnomeTopBarPager } from "./pager";
+import type { GnomePagerStrip } from "./pager-strip";
 import type { ActiveGrabFacts } from "./input";
 import { stableSequenceId, windowLivenessOk, type ObserveSnapshot } from "./observe";
 import type { OmnitilerLogger } from "./log";
@@ -440,6 +441,10 @@ export interface OverlayRendererLike {
 
 export interface GnomePresentationAdapterOptions {
     readonly createRenderer?: (host: GnomeOverlayHost) => OverlayRendererLike;
+    // Second pager surface (pager-strip.ts) projected alongside
+    // the menu pager; either may be absent or unready without
+    // affecting the other.
+    readonly strip?: GnomePagerStrip | null;
 }
 
 // --- pure ingress derivations (snapshot-only, unit-testable) -------
@@ -618,6 +623,7 @@ function bindPreview(reply: WorldReply): BoundPreview | null {
 export class GnomePresentationAdapter {
     private readonly port: PresentationAdapterPort;
     private readonly pager: GnomeTopBarPager | null;
+    private readonly strip: GnomePagerStrip | null;
     private readonly renderer: OverlayRendererLike;
     private disposed = false;
     private pendingWitness: WorldFrameWitnessFact | null = null;
@@ -643,6 +649,7 @@ export class GnomePresentationAdapter {
     ) {
         this.port = port;
         this.pager = pager;
+        this.strip = options.strip ?? null;
         const host: GnomeOverlayHost = {
             get windowGroup(): NativeWindowGroupLike {
                 // Boundary cast: the port returns the live Shell
@@ -861,6 +868,13 @@ export class GnomePresentationAdapter {
         if (this.pager !== null) {
             try {
                 this.pager.setHighlightStyle?.(this.currentAppearance().colors.pagerHighlight);
+            } catch (error) {
+                void error;
+            }
+        }
+        if (this.strip !== null) {
+            try {
+                this.strip.setHighlightStyle(this.currentAppearance().colors.pagerHighlight);
             } catch (error) {
                 void error;
             }
@@ -1085,6 +1099,13 @@ export class GnomePresentationAdapter {
                 void error;
             }
         }
+        if (this.strip !== null) {
+            try {
+                this.strip.clear();
+            } catch (error) {
+                void error;
+            }
+        }
     }
 
     dispose(): void {
@@ -1100,6 +1121,13 @@ export class GnomePresentationAdapter {
         if (this.pager !== null) {
             try {
                 this.pager.dispose();
+            } catch (error) {
+                void error;
+            }
+        }
+        if (this.strip !== null) {
+            try {
+                this.strip.dispose();
             } catch (error) {
                 void error;
             }
@@ -1127,15 +1155,27 @@ export class GnomePresentationAdapter {
     }
 
     private projectPager(presentation: WorldPresentation): void {
-        if (this.pager === null) {
-            return;
-        }
-        try {
-            if (this.pager.ready) {
-                this.pager.updatePresentation(presentation);
+        // Both pager surfaces project the same accepted
+        // presentation independently: either surviving surface
+        // receives the projection even when the other is absent,
+        // unready, or throws.
+        if (this.pager !== null) {
+            try {
+                if (this.pager.ready) {
+                    this.pager.updatePresentation(presentation);
+                }
+            } catch (error) {
+                void error;
             }
-        } catch (error) {
-            void error;
+        }
+        if (this.strip !== null) {
+            try {
+                if (this.strip.ready) {
+                    this.strip.updatePresentation(presentation);
+                }
+            } catch (error) {
+                void error;
+            }
         }
     }
 

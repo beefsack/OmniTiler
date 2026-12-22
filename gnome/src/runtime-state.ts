@@ -242,6 +242,18 @@ export interface RuntimeState {
     // cleared together with it, under the same generation stamp.
     workspaceBoundIdentities: Set<string>;
     workspaceBindingsGeneration: number;
+    // (out, logicalId) -> core tiling mode from the same accepted
+    // reply publication as the bindings above (capture-loop owns
+    // the write). The app menu reads the current workspace mode
+    // from here only behind the resolver's own generation and
+    // binding proofs; cleared together with the bindings.
+    workspaceModes: Map<string, "tiled" | "floating">;
+    // Pager menu re-render entry, installed by extension.ts once
+    // the panel surface exists. Capture/binder lanes call it
+    // after their own transitions so status and conflict rows
+    // track readiness without waiting for the next reply; the
+    // pager itself no-ops when its fingerprint is unchanged.
+    menuRefresh: (() => void) | null;
     waitEpoch: number;
     disposed: boolean;
     lastObserved: ObserveSnapshot | null;
@@ -343,6 +355,8 @@ export function createState(): RuntimeState {
         workspaceBindings: new Map<string, string>(),
         workspaceBoundIdentities: new Set<string>(),
         workspaceBindingsGeneration: -1,
+        workspaceModes: new Map<string, "tiled" | "floating">(),
+        menuRefresh: null,
         waitEpoch: 0,
         disposed: false,
         lastObserved: null,
@@ -377,6 +391,7 @@ export function clearRetained(state: RuntimeState): void {
     state.workspaceBindings.clear();
     state.workspaceBoundIdentities.clear();
     state.workspaceBindingsGeneration = -1;
+    state.workspaceModes.clear();
     // Generation loss: overlays strict-hide and the pager
     // projection clears with the retained lanes above.
     state.presentation?.dropGeneration();
@@ -511,6 +526,52 @@ export function extensionBoolTriIn(
     } catch (error) {
         void error;
         return null;
+    }
+}
+
+// The new-workspace default key, gated on writability: an
+// unreadable value, a missing settings object, or a key the
+// backend refuses to write (mandatory/locked) all read as
+// unknown (null), so the app-menu radios disable instead of
+// offering a write that cannot land. The changed signal from a
+// successful write re-enters through signal-wiring's existing
+// changed::workspace-default-tiled lane into the next capture.
+export function readWorkspaceDefaultTiled(state: RuntimeState): boolean | null {
+    const settings = state.extensionSettings;
+    if (settings === null) {
+        return null;
+    }
+    try {
+        if (typeof settings.is_writable !== "function" || settings.is_writable("workspace-default-tiled") !== true) {
+            return null;
+        }
+    } catch (error) {
+        void error;
+        return null;
+    }
+    return extensionBoolTriIn(settings, "workspace-default-tiled");
+}
+
+export function writeWorkspaceDefaultTiled(state: RuntimeState, tiled: boolean): boolean {
+    if (state.disposed) {
+        return false;
+    }
+    const settings = state.extensionSettings;
+    if (settings === null) {
+        return false;
+    }
+    try {
+        if (typeof settings.is_writable !== "function" || settings.is_writable("workspace-default-tiled") !== true) {
+            return false;
+        }
+        if (typeof settings.set_boolean !== "function") {
+            return false;
+        }
+        settings.set_boolean("workspace-default-tiled", tiled);
+        return true;
+    } catch (error) {
+        void error;
+        return false;
     }
 }
 

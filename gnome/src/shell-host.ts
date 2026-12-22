@@ -20,6 +20,7 @@ import {
 } from "./observe";
 import { compatAppendWorkspace, compatRemoveWorkspace, listWorkspaces, readFrameRect, readMaximized } from "./compat";
 import { primaryOutputId } from "./report";
+import type { PagerOutputGeometry } from "./pager-layout";
 import { createNativePresentationPort, type PresentationAdapterPort } from "./presentation";
 import type { ActiveGrabFacts } from "./input";
 import type { ApplyHost } from "./apply";
@@ -374,6 +375,41 @@ export function applyHost(state: RuntimeState): ApplyHost {
         nextFrameAttemptId: (): string => advanceCounter(state, "frame"),
         pendingWaylandResizes: state.pendingWaylandResizes,
         log: state.log,
+    };
+}
+
+// Host facts behind the pager strip, read fresh on every mapped
+// projection: full monitor geometries from the held output rows
+// (measured by buildOutputRows via get_monitor_geometry), the
+// proved primary join (report.ts primaryOutputId over the raw
+// primary monitor index, never an ordinal guess), and the proved
+// PrimaryOnly scope from the enable-time workspace gates.
+export interface PagerStripHost {
+    readonly outputGeometries: () => ReadonlyMap<string, PagerOutputGeometry>;
+    readonly primaryOutput: () => string | undefined;
+    readonly primaryOnly: () => boolean;
+}
+
+export function pagerStripHost(state: RuntimeState): PagerStripHost {
+    return {
+        outputGeometries: (): ReadonlyMap<string, PagerOutputGeometry> => {
+            const geometries = new Map<string, PagerOutputGeometry>();
+            for (const row of state.outputs) {
+                if (row.full !== null) {
+                    geometries.set(row.out, row.full);
+                }
+            }
+            return geometries;
+        },
+        primaryOutput: (): string | undefined => {
+            try {
+                return primaryOutputId(state.outputs, global.display.get_primary_monitor());
+            } catch (error) {
+                void error;
+                return undefined;
+            }
+        },
+        primaryOnly: (): boolean => state.workspaceGates !== null && state.workspaceGates[0] === true,
     };
 }
 

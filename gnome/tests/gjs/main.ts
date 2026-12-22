@@ -38,6 +38,9 @@ export const layoutManager = {
 // remove it; destroying the button clears the status area entry,
 // mirroring panel.js _addToPanelBox cleanup.
 function pagerAddToStatusArea(role: string, indicator: { parent: { remove_child(child: unknown): void } | null }, position?: number, box?: string): unknown {
+    if (panel.statusArea[role] !== undefined) {
+        throw new Error(`Panel role already occupied: ${role}`);
+    }
     gjsFake.pagerPanelAdds.push({ role, position, box });
     const parent = {
         remove_child(child: unknown): void {

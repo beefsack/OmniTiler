@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 
+import type { SettingsLike } from "gi://Gio";
 import type { WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../../src/extension";
 import { createOmnitilerLogger } from "../../src/log";
@@ -15,6 +16,7 @@ import type { ActiveGrabFacts } from "../../src/input";
 import { FALLBACK_APPEARANCE, type GnomeAppearance } from "../../src/appearance";
 import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
 import type { GnomeTopBarPager } from "../../src/pager";
+import type { GnomePagerStrip } from "../../src/pager-strip";
 import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
 import { BrokerEvalTransport, FakeCursorTracker, FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
 import { gjsFake } from "../gjs/state";
@@ -120,16 +122,59 @@ const SETTINGS_STRING_DEFAULTS: Record<string, string> = {
     "output-fresh-placement": "cursor-output-last-focused",
 };
 
-export function fakeSettings(): import("gi://Gio").SettingsLike {
-    return {
-        get_boolean: (k: string): boolean => k === "debug-logging" || SETTINGS_BOOL_DEFAULTS[k] === true,
+// One settings fake with a live boolean store and signal
+// registry: set_boolean writes through and emits
+// changed::<key> synchronously exactly like Gio.Settings, so
+// production write paths (app-menu default radios) drive the
+// real signal wiring offline. is_writable consults
+// gjsFake.settingsUnwritable (default writable).
+function liveFakeSettings(
+    booleans: Record<string, boolean>,
+    strvValues: Map<string, string[]>,
+): SettingsLike {
+    const boolValues = new Map<string, boolean>(Object.entries(SETTINGS_BOOL_DEFAULTS));
+    boolValues.set("debug-logging", true);
+    for (const [key, value] of Object.entries(booleans)) {
+        boolValues.set(key, value);
+    }
+    const handlers = new Map<number, { signal: string; callback: (...args: never[]) => void }>();
+    let nextHandlerId = 1;
+    const settings: SettingsLike = {
+        // Keys present in the caller's record read through live:
+        // tests mutate that record to simulate foreign writes.
+        get_boolean: (k: string): boolean => (k in booleans ? booleans[k] === true : boolValues.get(k) === true),
         get_int: (k: string): number => SETTINGS_INT_DEFAULTS[k] ?? 0,
         get_double: (k: string): number => SETTINGS_DOUBLE_DEFAULTS[k] ?? 0,
         get_string: (k: string): string => SETTINGS_STRING_DEFAULTS[k] ?? "",
-        get_strv: (): string[] => [],
-        connect: (): number => 1,
-        disconnect: (): void => undefined,
+        get_strv: (k: string): string[] => strvValues.get(k) ?? [],
+        set_boolean: (k: string, value: boolean): void => {
+            boolValues.set(k, value);
+            if (k in booleans) {
+                booleans[k] = value;
+            }
+            const signal = `changed::${k}`;
+            for (const handler of [...handlers.values()]) {
+                if (handler.signal === signal) {
+                    handler.callback(settings as never, k as never);
+                }
+            }
+        },
+        is_writable: (k: string): boolean => !gjsFake.settingsUnwritable.has(k),
+        connect: (signal: string, callback: (...args: never[]) => void): number => {
+            const id = nextHandlerId;
+            nextHandlerId += 1;
+            handlers.set(id, { signal, callback });
+            return id;
+        },
+        disconnect: (id: number): void => {
+            handlers.delete(id);
+        },
     };
+    return settings;
+}
+
+export function fakeSettings(): import("gi://Gio").SettingsLike {
+    return liveFakeSettings({}, new Map<string, string[]>());
 }
 
 // Extension settings carrying the binder catalog defaults (an
@@ -146,15 +191,7 @@ export function shortcutSettings(
     for (const [token, chords] of Object.entries(overrides)) {
         values.set(gnomeShortcutKeyForToken(token), chords);
     }
-    return {
-        get_boolean: (k: string): boolean => booleans[k] ?? (k === "debug-logging" || SETTINGS_BOOL_DEFAULTS[k] === true),
-        get_int: (k: string): number => SETTINGS_INT_DEFAULTS[k] ?? 0,
-        get_double: (k: string): number => SETTINGS_DOUBLE_DEFAULTS[k] ?? 0,
-        get_string: (k: string): string => SETTINGS_STRING_DEFAULTS[k] ?? "",
-        get_strv: (k: string): string[] => values.get(k) ?? [],
-        connect: (): number => 1,
-        disconnect: (): void => undefined,
-    };
+    return liveFakeSettings(booleans, values);
 }
 
 export async function bootParked(ext: OmnitilerExtension): Promise<void> {
@@ -521,7 +558,8 @@ export function makeAdapterHarness(): {
     adapter: GnomePresentationAdapter;
     renderer: FakeOverlayRenderer;
     state: AdapterHarnessState;
-    pagerState: { updates: unknown[]; clears: number; disposed: boolean; highlights: string[] };
+    pagerState: { updates: unknown[]; clears: number; disposed: boolean; highlights: string[]; disposeThrows: boolean };
+    stripState: { updates: unknown[]; clears: number; disposed: boolean; highlights: string[]; disposeThrows: boolean };
 } {
     const renderer = new FakeOverlayRenderer();
     const pagerState = {
@@ -529,14 +567,39 @@ export function makeAdapterHarness(): {
         clears: 0,
         disposed: false,
         highlights: [] as string[],
+        disposeThrows: false,
     };
     const pager = {
         ready: true,
         updatePresentation: (p: unknown): void => { pagerState.updates.push(p); },
         setHighlightStyle: (color: string): void => { pagerState.highlights.push(color); },
         clear: (): void => { pagerState.clears += 1; },
-        dispose: (): void => { pagerState.disposed = true; },
+        dispose: (): void => {
+            if (pagerState.disposeThrows) {
+                throw new Error("menu pager dispose failed");
+            }
+            pagerState.disposed = true;
+        },
     } as unknown as GnomeTopBarPager;
+    const stripState = {
+        updates: [] as unknown[],
+        clears: 0,
+        disposed: false,
+        highlights: [] as string[],
+        disposeThrows: false,
+    };
+    const strip = {
+        ready: true,
+        updatePresentation: (p: unknown): void => { stripState.updates.push(p); },
+        setHighlightStyle: (color: string): void => { stripState.highlights.push(color); },
+        clear: (): void => { stripState.clears += 1; },
+        dispose: (): void => {
+            if (stripState.disposeThrows) {
+                throw new Error("pager strip dispose failed");
+            }
+            stripState.disposed = true;
+        },
+    } as unknown as GnomePagerStrip;
     const state: AdapterHarnessState = {
         appearance: null,
         watermark: "1",
@@ -579,8 +642,9 @@ export function makeAdapterHarness(): {
     };
     const adapter = new GnomePresentationAdapter(port, pager, {
         createRenderer: (): OverlayRendererLike => renderer,
+        strip,
     });
-    return { adapter, renderer, state, pagerState };
+    return { adapter, renderer, state, pagerState, stripState };
 }
 
 export function adapterSnapshot(windows: FakeWindow[], focus: FakeWindow | null, manager: FakeManager): ObserveSnapshot {

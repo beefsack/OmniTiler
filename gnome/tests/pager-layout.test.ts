@@ -1,0 +1,415 @@
+// Pure pager layout: monitor-relative scaling into the shared cell
+// band, output ordering, the focus rule, and pixel-only equality.
+// Geometry cases use a 1280x720 monitor: the 26x11 band fits it at
+// scale 11/720, so the fitted monitor is 19.56x11px centered in the
+// band (fit origin x = cellX + 7.22, y = 13).
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
+import {
+    buildPagerLayout,
+    pagerLayoutsEqual,
+    PAGER_CELL_WIDTH,
+    PAGER_HEIGHT,
+    type PagerLayout,
+    type PagerOutputGeometry,
+} from "../src/pager-layout";
+
+type PagerWorkspace = WorldPresentationPagerOutput["workspaces"][number];
+type PagerWindow = PagerWorkspace["windows"][number];
+
+function ws(
+    partial: Partial<PagerWorkspace> & { id: string },
+): PagerWorkspace {
+    return {
+        ordinal: 1,
+        label: partial.id,
+        current: false,
+        occupied: false,
+        containsFocused: false,
+        trailing: false,
+        windows: [],
+        ...partial,
+    };
+}
+
+function win(id: string, frame: [number, number, number, number]): PagerWindow {
+    return { win: id, frame };
+}
+
+function row(out: string, workspaces: PagerWorkspace[]): WorldPresentationPagerOutput {
+    return { out, workspaces };
+}
+
+function cellAt(layout: PagerLayout, index: number) {
+    const cell = layout.cells[index];
+    assert.ok(cell !== undefined, `cell ${index} missing`);
+    return cell;
+}
+
+function geoMap(entries: Readonly<Record<string, PagerOutputGeometry>>): ReadonlyMap<string, PagerOutputGeometry> {
+    return new Map(Object.entries(entries));
+}
+
+const MONITOR: PagerOutputGeometry = { x: 100, y: 50, w: 1280, h: 720 };
+
+describe("buildPagerLayout miniatures", () => {
+    it("scales and offsets frames relative to their own monitor, clips to it, and drops invalid frames", () => {
+        const layout = buildPagerLayout(
+            [
+                row("out-a", [
+                    ws({
+                        id: "ws-a",
+                        windows: [
+                            win("inside", [100, 50, 640, 360]),
+                            win("partial", [1200, 600, 400, 300]),
+                            win("outside", [5000, 50, 100, 100]),
+                            win("degenerate", [200, 100, 0, 80]),
+                        ],
+                    }),
+                ]),
+                // Same relative frame on a monitor at a different origin:
+                // only the cell x moves it.
+                row("out-b", [
+                    ws({ id: "ws-b", windows: [win("inside-b", [5000, -200, 640, 360])] }),
+                ]),
+                // No geometry at all: the cell paints, no miniatures.
+                row("out-c", [
+                    ws({ id: "ws-c", windows: [win("orphan", [0, 0, 800, 600])] }),
+                ]),
+            ],
+            "",
+            geoMap({
+                "out-a": MONITOR,
+                "out-b": { x: 5000, y: -200, w: 1280, h: 720 },
+            }),
+            undefined,
+        );
+
+        assert.equal(layout.height, PAGER_HEIGHT);
+        assert.equal(layout.width, 3 * PAGER_CELL_WIDTH);
+        assert.deepEqual(layout.separators, [PAGER_CELL_WIDTH, 2 * PAGER_CELL_WIDTH]);
+        assert.deepEqual(
+            layout.cells.map((cell) => [cell.out, cell.ws, cell.x, cell.number, cell.current]),
+            [
+                ["out-a", "ws-a", 0, 1, false],
+                ["out-b", "ws-b", PAGER_CELL_WIDTH, 1, false],
+                ["out-c", "ws-c", 2 * PAGER_CELL_WIDTH, 1, false],
+            ],
+        );
+        // Inside frame: relative (0,0,640,360) at scale 11/720 from the
+        // fit origin (7.22, 13) rounds outward to a 10x6 rect.
+        // Partial frame: relative (1100,550) scaled, then clipped to the
+        // fitted monitor's right/bottom edges (26.78, 24).
+        assert.deepEqual(cellAt(layout, 0).miniatures, [
+            { x: 7, y: 13, w: 10, h: 6, focused: false },
+            { x: 24, y: 21, w: 3, h: 3, focused: false },
+        ]);
+        assert.deepEqual(cellAt(layout, 1).miniatures, [
+            { x: 7 + PAGER_CELL_WIDTH, y: 13, w: 10, h: 6, focused: false },
+        ]);
+        assert.deepEqual(cellAt(layout, 2).miniatures, []);
+    });
+
+    it("paints no miniatures for unreadable geometry", () => {
+        const layout = buildPagerLayout(
+            [
+                row("zero-width", [ws({ id: "ws-z", windows: [win("w", [0, 0, 100, 100])] })]),
+                row("nan", [ws({ id: "ws-n", windows: [win("w", [0, 0, 100, 100])] })]),
+            ],
+            "w",
+            geoMap({
+                "zero-width": { x: 0, y: 0, w: 0, h: 600 },
+                nan: { x: Number.NaN, y: 0, w: 800, h: 600 },
+            }),
+            undefined,
+        );
+        assert.deepEqual(layout.cells.map((cell) => cell.miniatures), [[], []]);
+    });
+
+    it("lays out an empty strip for no rows", () => {
+        const layout = buildPagerLayout([], "", geoMap({}), undefined);
+        assert.deepEqual(layout, { width: 0, height: PAGER_HEIGHT, cells: [], separators: [] });
+    });
+});
+
+describe("buildPagerLayout output order", () => {
+    it("sorts by geometry x then y, primary first on a tie, then code-unit id; unreadable last by id", () => {
+        const single = (out: string): WorldPresentationPagerOutput =>
+            row(out, [ws({ id: `${out}-ws` })]);
+        const layout = buildPagerLayout(
+            [
+                single("unknown-b"),
+                single("b"),
+                single("right"),
+                single("below"),
+                single("A"),
+                single("unknown-A"),
+                single("z-primary"),
+            ],
+            "",
+            geoMap({
+                // Same (0,0) tie: primary first despite its id, then
+                // code-unit order ("A" < "b").
+                "z-primary": { x: 0, y: 0, w: 800, h: 600 },
+                A: { x: 0, y: 0, w: 800, h: 600 },
+                b: { x: 0, y: 0, w: 800, h: 600 },
+                below: { x: 0, y: 600, w: 800, h: 600 },
+                right: { x: 800, y: 0, w: 800, h: 600 },
+                // unknown-A / unknown-b have no geometry: after every
+                // known output, code-unit order ("A" < "b").
+            }),
+            "z-primary",
+        );
+        assert.deepEqual(layout.cells.map((cell) => cell.out), [
+            "z-primary",
+            "A",
+            "b",
+            "below",
+            "right",
+            "unknown-A",
+            "unknown-b",
+        ]);
+        assert.deepEqual(
+            layout.cells.map((cell) => cell.x),
+            layout.cells.map((_, index) => index * PAGER_CELL_WIDTH),
+        );
+        assert.deepEqual(
+            layout.separators,
+            [1, 2, 3, 4, 5, 6].map((index) => index * PAGER_CELL_WIDTH),
+        );
+    });
+
+    it("empty output groups place no cells and introduce no orphan separator", () => {
+        const layout = buildPagerLayout(
+            [
+                row("out-a", [ws({ id: "ws-a" })]),
+                row("out-empty", []),
+                row("out-b", [ws({ id: "ws-b" })]),
+            ],
+            "",
+            geoMap({
+                "out-a": { x: 0, y: 0, w: 800, h: 600 },
+                "out-empty": { x: 400, y: 0, w: 800, h: 600 },
+                "out-b": { x: 800, y: 0, w: 800, h: 600 },
+            }),
+            undefined,
+        );
+        assert.equal(layout.width, 2 * PAGER_CELL_WIDTH);
+        assert.deepEqual(layout.cells.map((cell) => cell.out), ["out-a", "out-b"]);
+        assert.deepEqual(layout.separators, [PAGER_CELL_WIDTH]);
+    });
+});
+
+describe("buildPagerLayout focus", () => {
+    const rows: WorldPresentationPagerOutput[] = [
+        row("out-a", [
+            ws({ id: "token-only", windows: [win("fg-win", [100, 50, 320, 180])] }),
+            ws({
+                id: "flag-only",
+                containsFocused: true,
+                windows: [win("other-win", [100, 50, 320, 180])],
+            }),
+            ws({
+                id: "both",
+                containsFocused: true,
+                windows: [win("fg-win", [100, 50, 320, 180]), win("empty-win", [100, 50, 320, 180])],
+            }),
+        ]),
+    ];
+    const geometries = geoMap({ "out-a": MONITOR });
+
+    it("requires containsFocused plus an exact non-empty foreground token", () => {
+        const layout = buildPagerLayout(rows, "fg-win", geometries, undefined);
+        assert.deepEqual(
+            layout.cells.map((cell) => cell.miniatures.map((mini) => mini.focused)),
+            [[false], [false], [true, false]],
+        );
+    });
+
+    it("an empty foreground token focuses nothing, not even an empty window id", () => {
+        const layout = buildPagerLayout(rows, "", geometries, undefined);
+        assert.deepEqual(
+            layout.cells.map((cell) => cell.miniatures.map((mini) => mini.focused)),
+            [[false], [false], [false, false]],
+        );
+        const emptyTokenRow: WorldPresentationPagerOutput[] = [
+            row("out-a", [
+                ws({
+                    id: "both",
+                    containsFocused: true,
+                    windows: [win("", [100, 50, 320, 180])],
+                }),
+            ]),
+        ];
+        const emptyLayout = buildPagerLayout(emptyTokenRow, "", geometries, undefined);
+        assert.deepEqual(
+            emptyLayout.cells.map((cell) => cell.miniatures.map((mini) => mini.focused)),
+            [[false]],
+        );
+    });
+});
+
+describe("pagerLayoutsEqual", () => {
+    const geometries = geoMap({ a: MONITOR, b: MONITOR });
+
+    function baseLayout(): PagerLayout {
+        return buildPagerLayout(
+            [
+                row("a", [
+                    ws({
+                        id: "ws-1",
+                        ordinal: 2,
+                        current: true,
+                        containsFocused: true,
+                        windows: [win("win-1", [228, 122, 640, 360])],
+                    }),
+                ]),
+                row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+            ],
+            "win-1",
+            geometries,
+            undefined,
+        );
+    }
+
+    it("ignores identity-only respellings: output, workspace and window ids", () => {
+        const base = baseLayout();
+        const renamed = buildPagerLayout(
+            [
+                row("a-renamed", [
+                    ws({
+                        id: "ws-other",
+                        ordinal: 2,
+                        current: true,
+                        containsFocused: true,
+                        windows: [win("win-other", [228, 122, 640, 360])],
+                    }),
+                ]),
+                row("b-renamed", [ws({ id: "ws-other-2", ordinal: 3 })]),
+            ],
+            "win-other",
+            geoMap({ "a-renamed": MONITOR, "b-renamed": MONITOR }),
+            undefined,
+        );
+        assert.notDeepEqual(renamed.cells, base.cells);
+        assert.equal(pagerLayoutsEqual(base, renamed), true);
+    });
+
+    it("ignores equivalent quantised movement that rounds to the same extents", () => {
+        const base = baseLayout();
+        const shifted = buildPagerLayout(
+            [
+                row("a", [
+                    ws({
+                        id: "ws-1",
+                        ordinal: 2,
+                        current: true,
+                        containsFocused: true,
+                        // One source pixel on each axis: still inside the
+                        // same rounded pixel extents.
+                        windows: [win("win-1", [229, 123, 640, 360])],
+                    }),
+                ]),
+                row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+            ],
+            "win-1",
+            geometries,
+            undefined,
+        );
+        assert.equal(pagerLayoutsEqual(base, shifted), true);
+    });
+
+    it("sees number, current, focus, miniature, separator and position changes", () => {
+        const base = baseLayout();
+        const variants: Array<[string, WorldPresentationPagerOutput[], string]> = [
+            [
+                "number",
+                [
+                    row("a", [
+                        ws({
+                            id: "ws-1",
+                            ordinal: 9,
+                            current: true,
+                            containsFocused: true,
+                            windows: [win("win-1", [228, 122, 640, 360])],
+                        }),
+                    ]),
+                    row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+                ],
+                "win-1",
+            ],
+            [
+                "current",
+                [
+                    row("a", [
+                        ws({
+                            id: "ws-1",
+                            ordinal: 2,
+                            current: false,
+                            containsFocused: true,
+                            windows: [win("win-1", [228, 122, 640, 360])],
+                        }),
+                    ]),
+                    row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+                ],
+                "win-1",
+            ],
+            [
+                "focus",
+                [
+                    row("a", [
+                        ws({
+                            id: "ws-1",
+                            ordinal: 2,
+                            current: true,
+                            containsFocused: true,
+                            windows: [win("win-1", [228, 122, 640, 360])],
+                        }),
+                    ]),
+                    row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+                ],
+                "someone-else",
+            ],
+            [
+                "miniature moved",
+                [
+                    row("a", [
+                        ws({
+                            id: "ws-1",
+                            ordinal: 2,
+                            current: true,
+                            containsFocused: true,
+                            windows: [win("win-1", [500, 300, 640, 360])],
+                        }),
+                    ]),
+                    row("b", [ws({ id: "ws-2", ordinal: 3 })]),
+                ],
+                "win-1",
+            ],
+            [
+                "separator added",
+                [
+                    row("a", [
+                        ws({
+                            id: "ws-1",
+                            ordinal: 2,
+                            current: true,
+                            containsFocused: true,
+                            windows: [win("win-1", [228, 122, 640, 360])],
+                        }),
+                        ws({ id: "ws-2", ordinal: 3 }),
+                    ]),
+                ],
+                "win-1",
+            ],
+        ];
+        for (const [name, variantRows, foreground] of variants) {
+            const variant = buildPagerLayout(variantRows, foreground, geometries, undefined);
+            assert.equal(pagerLayoutsEqual(base, variant), false, name);
+        }
+        // Identical rebuilds stay equal.
+        assert.equal(pagerLayoutsEqual(base, baseLayout()), true);
+    });
+});

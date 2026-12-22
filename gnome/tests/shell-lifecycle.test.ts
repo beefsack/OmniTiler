@@ -543,8 +543,17 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(item.params?.["can_focus"], true);
             bindShortcutLane();
             await flushMicrotasks();
+            // The bind pass completes into a menu refresh: host
+            // state (status/conflict/current tiling) becomes
+            // readable, the menu re-renders at the same rendered
+            // revision, and the pre-bind row instance retires.
+            // The press names the row mounted after the pass;
+            // its stamp is still renderedRev.
+            const mounted = entry.menu.items.find((candidate) => candidate.label?.text === targetLabel);
+            assert.ok(mounted !== undefined, `pager row ${targetLabel} not mounted after the bind pass`);
+            assert.equal(mounted.params?.["reactive"], true);
             const repliesBeforeActivation = replies.length;
-            item.__fireActivate?.();
+            mounted.__fireActivate?.();
             __flushGlue();
             await flushMicrotasks();
             const call = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
@@ -571,6 +580,163 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(inlineResults?.[0]?.["outcome"], "ready", JSON.stringify(inlineResults));
             const outputs = after["outputs"] as Array<{ out: string; view: string }>;
             assert.equal(outputs.find((row) => row.out === targetOut)?.view, targetId);
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("app-menu default radio writes through the settings signal and the freshly mounted workspace click immediately after selects through the broker", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(88, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+
+            type MenuItemLike = {
+                label?: { text: string };
+                params?: Record<string, unknown>;
+                ornament?: number;
+                __fireActivate?: () => void;
+            };
+            const entry = panel.statusArea["omnitiler-pager"] as unknown as {
+                menu: { items: MenuItemLike[] };
+            } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            const findItem = (label: string): MenuItemLike => {
+                const item = entry.menu.items.find((candidate) => candidate.label?.text === label);
+                assert.ok(item !== undefined, `menu row "${label}" missing from ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
+                return item;
+            };
+            const pendingDescribe = (): Record<string, unknown> | undefined => {
+                const call = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
+                return call === undefined ? undefined : JSON.parse(call.body) as Record<string, unknown>;
+            };
+            const boundNonCurrent = (): { out: string; id: string; label: string } => {
+                const reply = lastCaptureReply(replies);
+                const presentation = reply["presentation"] as {
+                    pager: Array<{ out: string; workspaces: Array<{ id: string; label: string; current: boolean; trailing?: boolean }> }>;
+                };
+                const rowsNow = workspaceRows(reply);
+                for (const outRow of presentation.pager) {
+                    for (const wsRow of outRow.workspaces) {
+                        if (!wsRow.current && rowsNow.some((row) => row.id === wsRow.id && row.bind !== "")) {
+                            return {
+                                out: outRow.out,
+                                id: wsRow.id,
+                                label: wsRow.trailing === true ? `${wsRow.label} (new)` : wsRow.label,
+                            };
+                        }
+                    }
+                }
+                assert.fail(`no bound non-current workspace row: ${JSON.stringify(reply["presentation"])}`);
+            };
+
+            // Boot menu: running status, tiled default checked,
+            // workspace row live.
+            assert.ok(findItem("Status: Running") !== undefined);
+            assert.equal(findItem("New workspaces: Tiled").ornament, 1);
+            assert.equal(findItem("New workspaces: Floating").ornament, 0);
+            assert.equal(findItem("New workspaces: Floating").params?.["reactive"], true);
+            const beforeRadio = boundNonCurrent();
+            const preRadioItem = findItem(beforeRadio.label);
+            assert.equal(preRadioItem.params?.["reactive"], true);
+
+            // Radio press: the production handler writes the
+            // workspace-default-tiled key; the fake settings emit
+            // changed::workspace-default-tiled synchronously into
+            // the real signal wiring. Source check (signal-wiring
+            // .ts): this ordinary extension-settings path only
+            // calls noteSettingsChanged - it does NOT advance
+            // settingsGeneration (only retireAuthority, the
+            // mutter gate keys, a proved gate change, and
+            // onPlannerAppeared do that). The dirty ticket makes
+            // the next capture publish the diverged snapshot;
+            // its reply re-reads host state, the pager
+            // fingerprint flips on defaultTiled, and the rebuild
+            // retires the old stamps by menu-generation fence.
+            const repliesBeforeRadio = replies.length;
+            findItem("New workspaces: Floating").__fireActivate?.();
+            assert.equal(gjsFake.settings?.get_boolean("workspace-default-tiled"), false);
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            // The diverged snapshot really published on this
+            // ordinary path (no owner change involved).
+            const publishedValues: Array<Record<string, unknown>> = [];
+            for (const call of gjsFake.plannerCalls.slice(repliesBeforeRadio)) {
+                if (call.method !== "DiscoverWorld" || !call.completed) {
+                    continue;
+                }
+                const parsedBody: unknown = JSON.parse(call.body);
+                if (parsedBody !== null && typeof parsedBody === "object" && "values" in parsedBody) {
+                    const values: unknown = parsedBody.values;
+                    if (values !== null && typeof values === "object") {
+                        publishedValues.push(values as Record<string, unknown>);
+                    }
+                }
+            }
+            assert.ok(
+                publishedValues.some((values) => values["defaultTiled"] === false),
+                `no settings publication carried defaultTiled=false: ${JSON.stringify(publishedValues)}`,
+            );
+            assert.equal(findItem("New workspaces: Floating").ornament, 1);
+            assert.equal(findItem("New workspaces: Tiled").ornament, 0);
+            // The pre-radio row retired by the actual mechanism:
+            // the capture reply rebuilt the menu under a new
+            // menu generation, so firing the captured instance
+            // dispatches nothing and queues no capture.
+            assert.notEqual(findItem(beforeRadio.label), preRadioItem);
+            const callsBeforeOldFire = gjsFake.plannerCalls.length;
+            preRadioItem.__fireActivate?.();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsBeforeOldFire, "retired pre-radio row queued a planner call");
+            assert.equal(pendingDescribe(), undefined, "retired pre-radio row queued a capture");
+
+            // Immediately: the freshly mounted row, with no
+            // owner loss/appearance and no artificially
+            // introduced rebind in between, selects through the
+            // real broker on the very next click.
+            const target = boundNonCurrent();
+            const freshItem = findItem(target.label);
+            assert.equal(freshItem.params?.["reactive"], true, `fresh row for ${target.label} not reactive`);
+            const repliesBeforeActivation = replies.length;
+            freshItem.__fireActivate?.();
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingDescribe();
+            assert.ok(body !== undefined, "fresh workspace click queued no capture");
+            const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(inline?.length, 1, JSON.stringify(inline));
+            assert.equal(inline?.[0]?.["op"], "select-workspace");
+            assert.equal(inline?.[0]?.["out"], target.out);
+            assert.equal(inline?.[0]?.["ws"], target.id);
+            await drainPlannerToBroker(transport, replies);
+            const activationReply = replies.slice(repliesBeforeActivation).find((record) =>
+                record.method === "DescribeWorld" && Array.isArray(record.reply["inlineResults"]));
+            assert.ok(activationReply !== undefined, "no capture reply carried inlineResults");
+            const inlineResults = activationReply.reply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inlineResults?.[0]?.["outcome"], "ready", JSON.stringify(inlineResults));
+            const after = lastCaptureReply(replies);
+            const outputs = after["outputs"] as Array<{ out: string; view: string }>;
+            assert.equal(outputs.find((row) => row.out === target.out)?.view, target.id);
         } finally {
             ext.disable();
             __setPagerSurfacePresent(false);

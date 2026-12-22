@@ -1,0 +1,258 @@
+// Pure GNOME top-bar pager layout: turns core pager rows plus the
+// host's monitor geometries into drawing-area-local pixels. This module
+// owns no GNOME surface and no workspace policy; the pager renderer
+// paints exactly what it returns.
+//
+// Unlike the macOS pager painter, which aspect-fits the union of the
+// window frames into its miniature band, GNOME fits each output's full
+// monitor geometry into the same miniature band in every cell, so the
+// miniatures carry absolute monitor-relative positions. The per-window
+// focus rule matches the macOS/Windows painters: a miniature is focused
+// only when its workspace contains the focused window AND the reply
+// foreground token names exactly that window (a stale or empty token
+// marks nothing). Window frames are clipped against their own output;
+// unreadable geometry paints no miniatures rather than guessed ones.
+
+import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
+
+// Fixed logical cell width: every cell is exactly this wide, so hit
+// testing is plain division against PAGER_CELL_WIDTH.
+export const PAGER_CELL_WIDTH = 34;
+// Logical strip height in the same drawing-area pixels.
+export const PAGER_HEIGHT = 28;
+
+// The miniature band inside every cell, in drawing-area-local logical
+// pixels relative to the cell's left edge: a 4px inset on both sides,
+// below the workspace-number row at the top of the cell.
+const MINIATURE_BAND_INSET = 4;
+const MINIATURE_BAND_Y = 13;
+const MINIATURE_BAND_HEIGHT = 11;
+
+export interface PagerOutputGeometry {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+}
+
+export interface PagerMiniatureLayout {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+    readonly focused: boolean;
+}
+
+export interface PagerCellLayout {
+    readonly out: string;
+    readonly ws: string;
+    readonly x: number;
+    readonly number: number;
+    readonly current: boolean;
+    readonly miniatures: readonly PagerMiniatureLayout[];
+}
+
+export interface PagerLayout {
+    readonly width: number;
+    readonly height: number;
+    readonly cells: readonly PagerCellLayout[];
+    readonly separators: readonly number[];
+}
+
+interface DecoratedRow {
+    readonly row: WorldPresentationPagerOutput;
+    readonly geometry: PagerOutputGeometry | undefined;
+}
+
+// Code-unit string order (never locale-aware): the deterministic
+// fallback for every tie the geometry and the primary rank leave open.
+function compareIds(a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// A geometry is readable only when every extent is finite and the
+// monitor has positive area; anything else sorts after the known
+// geometries and paints no miniatures.
+function readableGeometry(
+    geometry: PagerOutputGeometry | undefined,
+): PagerOutputGeometry | undefined {
+    if (geometry === undefined) {
+        return undefined;
+    }
+    const { x, y, w, h } = geometry;
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0
+        ? geometry
+        : undefined;
+}
+
+function compareRows(a: DecoratedRow, b: DecoratedRow, primary: string | undefined): number {
+    if (a.geometry !== undefined && b.geometry !== undefined) {
+        if (a.geometry.x !== b.geometry.x) {
+            return a.geometry.x - b.geometry.x;
+        }
+        if (a.geometry.y !== b.geometry.y) {
+            return a.geometry.y - b.geometry.y;
+        }
+        const aPrimary = a.row.out === primary ? 0 : 1;
+        const bPrimary = b.row.out === primary ? 0 : 1;
+        if (aPrimary !== bPrimary) {
+            return aPrimary - bPrimary;
+        }
+        return compareIds(a.row.out, b.row.out);
+    }
+    if (a.geometry !== undefined) {
+        return -1;
+    }
+    if (b.geometry !== undefined) {
+        return 1;
+    }
+    return compareIds(a.row.out, b.row.out);
+}
+
+function layoutMiniatures(
+    workspace: WorldPresentationPagerOutput["workspaces"][number],
+    geometry: PagerOutputGeometry | undefined,
+    foreground: string,
+    cellX: number,
+): readonly PagerMiniatureLayout[] {
+    if (geometry === undefined || workspace.windows.length === 0) {
+        return [];
+    }
+    const bandX = cellX + MINIATURE_BAND_INSET;
+    const bandY = MINIATURE_BAND_Y;
+    const bandW = PAGER_CELL_WIDTH - MINIATURE_BAND_INSET * 2;
+    const bandH = MINIATURE_BAND_HEIGHT;
+    // Aspect-fit the full monitor geometry, centered, into the band.
+    const scale = Math.min(bandW / geometry.w, bandH / geometry.h);
+    const fitW = geometry.w * scale;
+    const fitH = geometry.h * scale;
+    const fitX = bandX + (bandW - fitW) / 2;
+    const fitY = bandY + (bandH - fitH) / 2;
+    const fitRight = fitX + fitW;
+    const fitBottom = fitY + fitH;
+    const miniatures: PagerMiniatureLayout[] = [];
+    for (const window of workspace.windows) {
+        const [frameX, frameY, frameW, frameH] = window.frame;
+        if (
+            !Number.isFinite(frameX) || !Number.isFinite(frameY)
+            || !Number.isFinite(frameW) || !Number.isFinite(frameH)
+            || frameW <= 0 || frameH <= 0
+        ) {
+            continue;
+        }
+        const scaledLeft = fitX + (frameX - geometry.x) * scale;
+        const scaledTop = fitY + (frameY - geometry.y) * scale;
+        const left = Math.max(scaledLeft, fitX);
+        const right = Math.min(scaledLeft + frameW * scale, fitRight);
+        const top = Math.max(scaledTop, fitY);
+        const bottom = Math.min(scaledTop + frameH * scale, fitBottom);
+        if (right <= left || bottom <= top) {
+            continue;
+        }
+        // Round the final pixel extents outward, then clip to the band:
+        // every surviving positive-area intersection paints at least 1px.
+        const x = Math.max(bandX, Math.floor(left));
+        const y = Math.max(bandY, Math.floor(top));
+        const rightPx = Math.min(bandX + bandW, Math.ceil(right));
+        const bottomPx = Math.min(bandY + bandH, Math.ceil(bottom));
+        if (rightPx <= x || bottomPx <= y) {
+            continue;
+        }
+        miniatures.push({
+            x,
+            y,
+            w: rightPx - x,
+            h: bottomPx - y,
+            focused: workspace.containsFocused && foreground !== "" && window.win === foreground,
+        });
+    }
+    return miniatures;
+}
+
+// Lay out one complete strip: outputs ordered left to right by monitor
+// geometry (known x, then y, then primary, then code-unit output id;
+// unreadable geometries last in code-unit id order), workspaces in the
+// core's given order with their 1-based ordinals verbatim, and one
+// separator x at the first cell of each output group after the first.
+// Empty output groups place no cells and introduce no separator.
+export function buildPagerLayout(
+    rows: readonly WorldPresentationPagerOutput[],
+    foreground: string,
+    geometries: ReadonlyMap<string, PagerOutputGeometry>,
+    primary: string | undefined,
+): PagerLayout {
+    const decorated = rows
+        .map((row) => ({ row, geometry: readableGeometry(geometries.get(row.out)) }))
+        .sort((a, b) => compareRows(a, b, primary));
+    const cells: PagerCellLayout[] = [];
+    const separators: number[] = [];
+    let x = 0;
+    let placedGroup = false;
+    for (const { row, geometry } of decorated) {
+        if (row.workspaces.length === 0) {
+            continue;
+        }
+        if (placedGroup) {
+            separators.push(x);
+        }
+        placedGroup = true;
+        for (const workspace of row.workspaces) {
+            cells.push({
+                out: row.out,
+                ws: workspace.id,
+                x,
+                number: workspace.ordinal,
+                current: workspace.current,
+                miniatures: layoutMiniatures(workspace, geometry, foreground, x),
+            });
+            x += PAGER_CELL_WIDTH;
+        }
+    }
+    return { width: x, height: PAGER_HEIGHT, cells, separators };
+}
+
+// Pixel-only equality for the repaint fence: compares only what paints
+// (strip size, separator and cell positions, workspace numbers, current
+// marks, and miniature geometry/focus). Output, workspace, and window
+// identities and the issuing revision never reach this comparison, so
+// an identity-only respelling or a sub-pixel change that rounds to the
+// same extents repaints nothing.
+export function pagerLayoutsEqual(a: PagerLayout, b: PagerLayout): boolean {
+    if (a.width !== b.width || a.height !== b.height || a.separators.length !== b.separators.length) {
+        return false;
+    }
+    for (const [index, separator] of a.separators.entries()) {
+        if (separator !== b.separators[index]) {
+            return false;
+        }
+    }
+    if (a.cells.length !== b.cells.length) {
+        return false;
+    }
+    for (const [index, left] of a.cells.entries()) {
+        const right = b.cells[index];
+        if (right === undefined) {
+            return false;
+        }
+        if (left.x !== right.x || left.number !== right.number || left.current !== right.current) {
+            return false;
+        }
+        if (left.miniatures.length !== right.miniatures.length) {
+            return false;
+        }
+        for (const [miniIndex, aMini] of left.miniatures.entries()) {
+            const bMini = right.miniatures[miniIndex];
+            if (bMini === undefined) {
+                return false;
+            }
+            if (
+                aMini.x !== bMini.x || aMini.y !== bMini.y
+                || aMini.w !== bMini.w || aMini.h !== bMini.h
+                || aMini.focused !== bMini.focused
+            ) {
+                return false;
+            }
+        }
+    }
+    return true;
+}

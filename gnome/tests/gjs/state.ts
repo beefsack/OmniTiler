@@ -8,6 +8,8 @@ export interface FakeSettings {
     get_double(key: string): number;
     get_string(key: string): string;
     get_strv(key: string): string[];
+    set_boolean?(key: string, value: boolean): void;
+    is_writable?(key: string): boolean;
     connect(signal: string, callback: (...args: never[]) => void): number;
     disconnect(id: number): void;
 }
@@ -150,6 +152,22 @@ export const gjsFake = {
     // When true the fake AppInfo.launch records nothing and
     // throws, exercising the launcher's failed-launch path.
     pagerSettingsLaunchThrows: false,
+    // Pager strip fake (St.DrawingArea shim): theme-node colours
+    // answered by the fake DrawingArea and the construction
+    // failure toggle for independent-attach tests.
+    stripAccentColor: { red: 17, green: 34, blue: 204, alpha: 255 } as { red: number; green: number; blue: number; alpha: number },
+    stripForegroundColor: { red: 238, green: 238, blue: 238, alpha: 255 } as { red: number; green: number; blue: number; alpha: number },
+    drawingAreaThrows: false,
+    // Theme-node accent lookup misses (missing-property modelling).
+    stripThemeColorMissing: false,
+    // transform_stage_point reports failure (off-stage modelling).
+    stripTransformFails: false,
+    // Every recorded Cairo call throws (paint-failure modelling).
+    stripCairoThrows: false,
+    // Keys the fake extension settings report as not writable
+    // (mandatory/locked): the app-menu default radios must
+    // disable for these. Empty by default (writable).
+    settingsUnwritable: new Set<string>(),
     prefsSettingValues: new Map<string, boolean | number>(),
     pagerSettingsProbes: [] as string[],
     pagerSettingsLaunches: [] as Array<{ id: string; uris: string[] }>,
@@ -197,6 +215,13 @@ export const gjsFake = {
         this.pagerSettingsUnixThrows = false;
         this.pagerSettingsLaunchResult = true;
         this.pagerSettingsLaunchThrows = false;
+        this.stripAccentColor = { red: 17, green: 34, blue: 204, alpha: 255 };
+        this.stripForegroundColor = { red: 238, green: 238, blue: 238, alpha: 255 };
+        this.drawingAreaThrows = false;
+        this.stripThemeColorMissing = false;
+        this.stripTransformFails = false;
+        this.stripCairoThrows = false;
+        this.settingsUnwritable = new Set<string>();
         this.prefsSettingValues = new Map<string, boolean | number>();
         this.pagerSettingsProbes = [];
         this.pagerSettingsLaunches = [];

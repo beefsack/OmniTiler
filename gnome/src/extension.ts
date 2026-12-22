@@ -17,6 +17,8 @@ import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
 import { GnomeWorldClient } from "./world-client";
 import { createGioDbusTransport } from "./dbus-client";
 import { GnomeTopBarPager, type PagerWorkspaceSelectionEntry } from "./pager";
+import { GnomePagerStrip } from "./pager-strip";
+import type { AppMenuHostState } from "./app-menu";
 import { GnomePresentationAdapter } from "./presentation";
 import { compatIsWaylandCompositor } from "./compat";
 import { normalizeScopeClassList, readBakedScopeClass } from "./observe";
@@ -33,6 +35,7 @@ import {
     readWorkspaceGates,
     refreshStateAppearance,
     updateFullscreenSuspension,
+    writeWorkspaceDefaultTiled,
     wireDebugLoggingGate,
     type RuntimeState,
 } from "./runtime-state";
@@ -41,12 +44,14 @@ import {
     buildLiveIndex,
     cancelCaptureWake,
     fenceLocalAuthority,
+    readGnomeAppMenuState,
     requestBind,
     setCapturePausedLane,
+    submitMenuToggleWorkspaceTiling,
     submitPagerWorkspaceSelection,
     unwireWindow,
 } from "./capture-loop";
-import { createPresentationPort } from "./shell-host";
+import { createPresentationPort, pagerStripHost } from "./shell-host";
 import { createInputTracker, unsubscribeCursorTracking } from "./grab-input";
 import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
@@ -158,48 +163,101 @@ export default class OmnitilerExtension extends Extension {
         // pager/adapter exist so the first paint uses the stored
         // values, not the defaults.
         refreshStateAppearance(state);
-        // Probe + attach the top-bar pager BEFORE the client is
-        // constructed: the declared nonOverlayPager capability is
-        // this attach verdict for the whole enable. Row activation
-        // resolves only through the accepted-reply binding snapshot
-        // and submits through the bounded inline FIFO.
-        const topBarPager = new GnomeTopBarPager({
-            logger: state.log,
-            workspaceBound: (out: string, wsId: string): boolean => {
-                try {
-                    if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
-                        return false;
-                    }
-                    return boundLogicalWorkspaceId(state, out, wsId) === wsId;
-                } catch (error) {
-                    void error;
+        // Probe + attach both top-bar pager surfaces BEFORE the
+        // client is constructed: the declared nonOverlayPager
+        // capability is the strip attach verdict for the whole
+        // enable. Both surfaces share the one stamp proof (the
+        // accepted-reply binding snapshot) and the one submit
+        // sink (the bounded inline FIFO); neither resolves a
+        // press any other way.
+        const pagerWorkspaceBound = (out: string, wsId: string): boolean => {
+            try {
+                if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
                     return false;
                 }
-            },
-            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean =>
-                submitPagerWorkspaceSelection(state, entry),
-            // Rendered-row generation fence: a broker/settings
-            // generation change retires stamps drawn before it,
-            // even if the replacement generation rebinds the same
-            // logical id on the same output.
-            generation: (): number => state.settingsGeneration,
+                return boundLogicalWorkspaceId(state, out, wsId) === wsId;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        };
+        const pagerOnWorkspaceActivate = (entry: PagerWorkspaceSelectionEntry): boolean =>
+            submitPagerWorkspaceSelection(state, entry);
+        // Rendered-row generation fence: a broker/settings
+        // generation change retires stamps drawn before it,
+        // even if the replacement generation rebinds the same
+        // logical id on the same output.
+        const pagerGeneration = (): number => state.settingsGeneration;
+        const topBarPager = new GnomeTopBarPager({
+            logger: state.log,
+            workspaceBound: pagerWorkspaceBound,
+            onWorkspaceActivate: pagerOnWorkspaceActivate,
+            generation: pagerGeneration,
+            // Shared app-menu host facts and presses: status,
+            // conflict, current and default tiling read live at
+            // every render; the toggle press re-enters the
+            // shortcut toggle path and the default radios write
+            // the existing workspace-default-tiled key, whose
+            // changed signal drives the next capture dispatch.
+            menuState: (): AppMenuHostState => readGnomeAppMenuState(state),
+            onToggleCurrentWorkspace: (): boolean => submitMenuToggleWorkspaceTiling(state),
+            onSetDefaultTiled: (tiled: boolean): boolean => writeWorkspaceDefaultTiled(state, tiled),
             ...(pagerIconPath !== undefined ? { iconPath: pagerIconPath } : {}),
         });
-        let pagerReady = false;
+        // Binder/capture lanes refresh the menu in place after
+        // their transitions (pause lease, completed bind pass);
+        // installed before attach so the skeleton render and
+        // every later rebuild share one entry point.
+        state.menuRefresh = (): void => {
+            try {
+                topBarPager.refreshMenu();
+            } catch (error) {
+                void error;
+            }
+        };
+        const stripHost = pagerStripHost(state);
+        const pagerStrip = new GnomePagerStrip({
+            logger: state.log,
+            workspaceBound: pagerWorkspaceBound,
+            onWorkspaceActivate: pagerOnWorkspaceActivate,
+            generation: pagerGeneration,
+            outputGeometries: stripHost.outputGeometries,
+            primaryOutput: stripHost.primaryOutput,
+            primaryOnly: stripHost.primaryOnly,
+        });
+        // Independent attach attempts: either surface may fail
+        // without taking the other down, and both are disposed
+        // on every teardown path below.
         try {
             topBarPager.attach();
-            pagerReady = topBarPager.ready;
         } catch (error) {
             void error;
-            pagerReady = false;
         }
+        let stripReady = false;
         try {
-            state.presentation = new GnomePresentationAdapter(createPresentationPort(state), topBarPager);
+            pagerStrip.attach();
+            stripReady = pagerStrip.ready;
+        } catch (error) {
+            void error;
+            stripReady = false;
+        }
+        // nonOverlayPager rides the strip alone (top-bar pager
+        // decision); the menu icon neither grants nor withholds it.
+        let pagerReady = stripReady;
+        try {
+            state.presentation = new GnomePresentationAdapter(createPresentationPort(state), topBarPager, {
+                strip: pagerStrip,
+            });
         } catch (error) {
             void error;
             state.presentation = null;
             try {
                 topBarPager.dispose();
+            } catch (disposeError) {
+                void disposeError;
+            }
+            try {
+                pagerStrip.dispose();
             } catch (disposeError) {
                 void disposeError;
             }
@@ -337,6 +395,7 @@ export default class OmnitilerExtension extends Extension {
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        state.menuRefresh = null;
         disconnectDebugLoggingGate(state);
         // Logind first: cancelling a pending acquisition and
         // unsubscribing fences every stale callback before any

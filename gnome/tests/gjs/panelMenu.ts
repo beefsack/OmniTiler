@@ -7,7 +7,7 @@ import { FakePopupMenu } from "./popupMenu";
 // Creation is recorded so enable/disable cycles can be audited.
 
 export class Button {
-    readonly menu: FakePopupMenu;
+    readonly menu: FakePopupMenu | null;
     readonly children: unknown[] = [];
     destroyed = false;
     parent: { remove_child(child: unknown): void } | null = null;
@@ -15,9 +15,10 @@ export class Button {
     constructor(
         readonly menuAlignment: number,
         readonly nameText: string,
+        readonly dontCreateMenu: boolean = false,
     ) {
         gjsFake.pagerButtonsCreated += 1;
-        this.menu = new FakePopupMenu();
+        this.menu = dontCreateMenu ? null : new FakePopupMenu();
     }
 
     add_child(child: unknown): void {
@@ -38,6 +39,6 @@ export class Button {
 
     destroy(): void {
         this.destroyed = true;
-        this.menu.destroy();
+        this.menu?.destroy();
     }
 }
