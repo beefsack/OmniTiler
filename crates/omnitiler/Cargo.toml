@@ -9,6 +9,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [dependencies]
 tiler-broker = { path = "../tiler-broker" }
+tiler-core = { path = "../tiler-core" }
 tiler-log = { path = "../tiler-log" }
 tiler-settings = { path = "../tiler-settings" }
 async-io = "2"

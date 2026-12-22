@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tiler_core::app_menu::{AppMenuInput, AppMenuRow, AppMenuRowKind, app_menu_rows};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, StructureBuilder, Type, Value};
 
@@ -68,8 +69,15 @@ where
     Ok(SettingsLaunchOutcome::Launched)
 }
 
+/// Baked absolute launcher path, if configured. Shared by command
+/// construction and the menu availability check so the latter builds
+/// no `Command` just to test availability.
+fn absolute_executable(executable: Option<&str>) -> Option<&str> {
+    executable.filter(|path| std::path::Path::new(path).is_absolute())
+}
+
 fn settings_command_for(executable: Option<&str>) -> Option<Command> {
-    let executable = executable.filter(|path| std::path::Path::new(path).is_absolute())?;
+    let executable = absolute_executable(executable)?;
     let mut command = Command::new(executable);
     command.arg(SETTINGS_MODULE);
     Some(command)
@@ -116,11 +124,10 @@ pub const KWIN_RECONFIGURE_IFACE: &str = "org.kde.KWin";
 pub const KWIN_RECONFIGURE_METHOD: &str = "reconfigure";
 
 /// DBusMenu item ids. Status (2) and Settings (1) retain their existing ids;
-/// new ids follow.
+/// id 4 retired with the removed new-workspace heading row.
 pub const MENU_ID_SETTINGS: i32 = 1;
 pub const MENU_ID_STATUS: i32 = 2;
 pub const MENU_ID_TILE_TOGGLE: i32 = 3;
-pub const MENU_ID_DEFAULT_HEADING: i32 = 4;
 pub const MENU_ID_DEFAULT_TILED: i32 = 5;
 pub const MENU_ID_DEFAULT_FLOATING: i32 = 6;
 pub const MENU_ID_CONFLICT: i32 = 7;
@@ -436,48 +443,17 @@ impl TrayProjection {
         }
     }
 
-    /// Fresh workspace menu state. `None` when stale/absent so the menu
-    /// never projects a wrong checkmark.
-    fn fresh_workspace_state(&self) -> Option<(bool, bool)> {
-        let view = self.view();
-        if !view.current {
-            return None;
-        }
-        let snapshot = view.snapshot?;
-        Some((snapshot.tiled, snapshot.default_tiled))
-    }
-
-    fn tile_toggle_checked(&self) -> bool {
-        self.has_fresh_workspace_scope()
-            && self.fresh_workspace_state().is_some_and(|(tiled, _)| tiled)
-    }
-
-    fn tile_toggle_enabled(&self) -> bool {
-        self.has_fresh_workspace_scope()
-    }
-
     /// Fresh non-empty scope gate for the toggle only.
     fn has_fresh_workspace_scope(&self) -> bool {
-        let view = self.view();
+        Self::scope_is_fresh(&self.view())
+    }
+
+    fn scope_is_fresh(view: &crate::tray_endpoint::StateView) -> bool {
         view.current
             && view
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| !snapshot.current_scope.is_empty())
-    }
-
-    fn default_radio_enabled(&self) -> bool {
-        self.fresh_workspace_state().is_some()
-    }
-
-    fn default_tiled_checked(&self) -> bool {
-        self.fresh_workspace_state()
-            .is_some_and(|(_, default_tiled)| default_tiled)
-    }
-
-    fn default_floating_checked(&self) -> bool {
-        self.fresh_workspace_state()
-            .is_some_and(|(_, default_tiled)| !default_tiled)
     }
 
     pub(crate) fn request_toggle(&self) -> zbus::fdo::Result<()> {
@@ -596,8 +572,7 @@ impl TrayProjection {
         lock_tray_state(&self.state).view(now_ms)
     }
 
-    fn status(&self) -> &'static str {
-        let view = self.view();
+    fn status_for_view(view: &crate::tray_endpoint::StateView) -> &'static str {
         if view.current
             && view
                 .snapshot
@@ -612,6 +587,10 @@ impl TrayProjection {
         }
     }
 
+    fn status(&self) -> &'static str {
+        Self::status_for_view(&self.view())
+    }
+
     fn status_label_for(status: &str) -> &'static str {
         match status {
             "Active" => "Enabled",
@@ -623,6 +602,15 @@ impl TrayProjection {
 
     fn status_label(&self) -> &'static str {
         Self::status_label_for(self.status())
+    }
+
+    /// Shared-menu `settingsAvailable` input: the baked absolute
+    /// launcher predicate `launch_settings` itself uses, so an
+    /// unconfigured build renders Settings (and the conflict link to
+    /// it) disabled instead of offering a route that only errors.
+    /// Independent of snapshot state; no filesystem/process probe.
+    fn settings_available_for(executable: Option<&str>) -> bool {
+        absolute_executable(executable).is_some()
     }
 
     fn should_emit_status(&self, status: &str) -> bool {
@@ -955,6 +943,20 @@ pub struct MenuLayout {
     pub children: Vec<OwnedValue>,
 }
 
+fn menu_id_for_kind(kind: AppMenuRowKind) -> i32 {
+    match kind {
+        AppMenuRowKind::Conflict => MENU_ID_CONFLICT,
+        AppMenuRowKind::Status => MENU_ID_STATUS,
+        AppMenuRowKind::Current => MENU_ID_TILE_TOGGLE,
+        AppMenuRowKind::DefaultTiled => MENU_ID_DEFAULT_TILED,
+        AppMenuRowKind::DefaultFloating => MENU_ID_DEFAULT_FLOATING,
+        AppMenuRowKind::Settings => MENU_ID_SETTINGS,
+        AppMenuRowKind::Output | AppMenuRowKind::Workspace | AppMenuRowKind::Quit => {
+            unreachable!("KDE adapter supplies no outputs and no Quit")
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DbusMenu {
     projection: TrayProjection,
@@ -967,127 +969,81 @@ impl DbusMenu {
         Self { projection }
     }
 
+    /// Host inputs for `tiler_core::app_menu::app_menu_rows`, derived
+    /// from a single state view so status, current and default can
+    /// never straddle an invalidation (unavailable status beside
+    /// actionable stale rows). Empty outputs and no Quit (the KDE
+    /// workspace list/switching route is a separate decision);
+    /// missing/invalidated state stays `None` so core disables the
+    /// stateful rows. The current row additionally needs a fresh
+    /// non-empty scope, matching the `request_toggle` refusal. Known
+    /// status labels stay host-supplied; unknown renders core's
+    /// `Status unavailable` fallback (SNI title/tooltip keep
+    /// `Unavailable` via `status_label`).
+    fn app_menu_input(&self) -> AppMenuInput {
+        let view = self.projection.view();
+        let status = TrayProjection::status_for_view(&view);
+        let fresh = if view.current {
+            view.snapshot.as_ref()
+        } else {
+            None
+        };
+        AppMenuInput {
+            conflict_label: self
+                .projection
+                .conflict_state()
+                .then(|| CONFLICT_LABEL.to_owned()),
+            status_label: if status == "NeedsAttention" {
+                None
+            } else {
+                Some(TrayProjection::status_label_for(status).to_owned())
+            },
+            current_tiled: if TrayProjection::scope_is_fresh(&view) {
+                fresh.map(|snapshot| snapshot.tiled)
+            } else {
+                None
+            },
+            default_tiled: fresh.map(|snapshot| snapshot.default_tiled),
+            outputs: Vec::new(),
+            settings_available: TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
+            quit_supported: false,
+        }
+    }
+
     pub fn layout(&self) -> MenuLayout {
+        let input = self.app_menu_input();
+        let rows = app_menu_rows(&input);
         MenuLayout {
             id: 0,
             properties: HashMap::new(),
-            children: vec![
-                menu_value(self.conflict_item()),
-                menu_value(self.status_item()),
-                menu_value(self.tile_toggle_item()),
-                menu_value(self.default_heading_item()),
-                menu_value(self.default_tiled_item()),
-                menu_value(self.default_floating_item()),
-                menu_value(self.menu_item()),
-            ],
+            children: rows
+                .iter()
+                .map(|row| menu_value(self.row_item(row)))
+                .collect(),
         }
     }
 
-    fn conflict_item(&self) -> MenuLayout {
-        let conflict = self.projection.conflict_state();
-        MenuLayout {
-            id: MENU_ID_CONFLICT,
-            properties: HashMap::from([
-                ("label".to_owned(), owned_string(CONFLICT_LABEL)),
-                ("enabled".to_owned(), OwnedValue::from(true)),
-                ("visible".to_owned(), OwnedValue::from(conflict)),
-            ]),
-            children: Vec::new(),
+    fn row_item(&self, row: &AppMenuRow<'_>) -> MenuLayout {
+        let mut properties = HashMap::from([
+            ("label".to_owned(), owned_string(row.label)),
+            ("enabled".to_owned(), OwnedValue::from(row.enabled)),
+            ("visible".to_owned(), OwnedValue::from(true)),
+        ]);
+        let toggle_type = match row.kind {
+            AppMenuRowKind::Current => Some("checkmark"),
+            AppMenuRowKind::DefaultTiled | AppMenuRowKind::DefaultFloating => Some("radio"),
+            _ => None,
+        };
+        if let Some(toggle_type) = toggle_type {
+            properties.insert("toggle-type".to_owned(), owned_string(toggle_type));
+            properties.insert(
+                "toggle-state".to_owned(),
+                OwnedValue::from(if row.checked { 1_i32 } else { 0_i32 }),
+            );
         }
-    }
-
-    fn status_item(&self) -> MenuLayout {
         MenuLayout {
-            id: MENU_ID_STATUS,
-            properties: HashMap::from([
-                (
-                    "label".to_owned(),
-                    owned_string(self.projection.status_label()),
-                ),
-                ("enabled".to_owned(), OwnedValue::from(false)),
-                ("visible".to_owned(), OwnedValue::from(true)),
-            ]),
-            children: Vec::new(),
-        }
-    }
-
-    fn tile_toggle_item(&self) -> MenuLayout {
-        let checked = self.projection.tile_toggle_checked();
-        let enabled = self.projection.tile_toggle_enabled();
-        MenuLayout {
-            id: MENU_ID_TILE_TOGGLE,
-            properties: HashMap::from([
-                ("label".to_owned(), owned_string("Tile current workspace")),
-                ("enabled".to_owned(), OwnedValue::from(enabled)),
-                ("visible".to_owned(), OwnedValue::from(true)),
-                ("toggle-type".to_owned(), owned_string("checkmark")),
-                (
-                    "toggle-state".to_owned(),
-                    OwnedValue::from(if checked { 1_i32 } else { 0_i32 }),
-                ),
-            ]),
-            children: Vec::new(),
-        }
-    }
-
-    fn default_heading_item(&self) -> MenuLayout {
-        MenuLayout {
-            id: MENU_ID_DEFAULT_HEADING,
-            properties: HashMap::from([
-                ("label".to_owned(), owned_string("New workspace behavior")),
-                ("enabled".to_owned(), OwnedValue::from(false)),
-                ("visible".to_owned(), OwnedValue::from(true)),
-            ]),
-            children: Vec::new(),
-        }
-    }
-
-    fn default_tiled_item(&self) -> MenuLayout {
-        let checked = self.projection.default_tiled_checked();
-        let enabled = self.projection.default_radio_enabled();
-        MenuLayout {
-            id: MENU_ID_DEFAULT_TILED,
-            properties: HashMap::from([
-                ("label".to_owned(), owned_string("Tiled")),
-                ("enabled".to_owned(), OwnedValue::from(enabled)),
-                ("visible".to_owned(), OwnedValue::from(true)),
-                ("toggle-type".to_owned(), owned_string("radio")),
-                (
-                    "toggle-state".to_owned(),
-                    OwnedValue::from(if checked { 1_i32 } else { 0_i32 }),
-                ),
-            ]),
-            children: Vec::new(),
-        }
-    }
-
-    fn default_floating_item(&self) -> MenuLayout {
-        let checked = self.projection.default_floating_checked();
-        let enabled = self.projection.default_radio_enabled();
-        MenuLayout {
-            id: MENU_ID_DEFAULT_FLOATING,
-            properties: HashMap::from([
-                ("label".to_owned(), owned_string("Floating")),
-                ("enabled".to_owned(), OwnedValue::from(enabled)),
-                ("visible".to_owned(), OwnedValue::from(true)),
-                ("toggle-type".to_owned(), owned_string("radio")),
-                (
-                    "toggle-state".to_owned(),
-                    OwnedValue::from(if checked { 1_i32 } else { 0_i32 }),
-                ),
-            ]),
-            children: Vec::new(),
-        }
-    }
-
-    fn menu_item(&self) -> MenuLayout {
-        MenuLayout {
-            id: MENU_ID_SETTINGS,
-            properties: HashMap::from([
-                ("label".to_owned(), owned_string("Settings")),
-                ("enabled".to_owned(), OwnedValue::from(true)),
-                ("visible".to_owned(), OwnedValue::from(true)),
-            ]),
+            id: menu_id_for_kind(row.kind),
+            properties,
             children: Vec::new(),
         }
     }
@@ -1133,16 +1089,18 @@ impl DbusMenu {
         recursion_depth: i32,
         _property_names: Vec<String>,
     ) -> zbus::fdo::Result<(u32, MenuLayout)> {
-        let mut layout = match parent_id {
-            0 => self.layout(),
-            MENU_ID_SETTINGS => self.menu_item(),
-            MENU_ID_CONFLICT => self.conflict_item(),
-            MENU_ID_STATUS => self.status_item(),
-            MENU_ID_TILE_TOGGLE => self.tile_toggle_item(),
-            MENU_ID_DEFAULT_HEADING => self.default_heading_item(),
-            MENU_ID_DEFAULT_TILED => self.default_tiled_item(),
-            MENU_ID_DEFAULT_FLOATING => self.default_floating_item(),
-            _ => return Err(zbus::fdo::Error::Failed("unknown menu item".to_owned())),
+        let mut layout = if parent_id == 0 {
+            self.layout()
+        } else {
+            let input = self.app_menu_input();
+            let item = app_menu_rows(&input)
+                .into_iter()
+                .find(|row| menu_id_for_kind(row.kind) == parent_id)
+                .map(|row| self.row_item(&row));
+            match item {
+                Some(item) => item,
+                None => return Err(zbus::fdo::Error::Failed("unknown menu item".to_owned())),
+            }
         };
         if recursion_depth == 0 {
             layout.children.clear();
@@ -1163,7 +1121,7 @@ impl DbusMenu {
         match id {
             MENU_ID_SETTINGS => self.projection.launch_settings(),
             MENU_ID_CONFLICT => {
-                // The row is hidden without conflict; ignore stray clicks.
+                // No conflict row is rendered; ignore stray clicks.
                 if !self.projection.conflict_state() {
                     return Ok(());
                 }
@@ -1474,117 +1432,132 @@ mod tests {
     #[test]
     fn menu_layout_has_status_toggle_default_radios_and_settings() {
         let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
-        assert_eq!(menu.layout().children.len(), 7);
-        // Conflict row stays hidden without conflict; old ids keep order.
-        let conflict = menu.conflict_item();
-        assert_eq!(conflict.id, MENU_ID_CONFLICT);
+        // No conflict: the optional row is absent. The retired heading
+        // (id 4) and Quit do not exist; retained ids keep their order.
         assert_eq!(
-            conflict.properties["visible"].downcast_ref::<bool>().ok(),
-            Some(false)
-        );
-        let status = menu.status_item();
-        assert_eq!(
-            status.properties["label"].downcast_ref::<String>().ok(),
-            Some("Enabled".to_owned())
-        );
-        assert_eq!(
-            status.properties["enabled"].downcast_ref::<bool>().ok(),
-            Some(false)
-        );
-        let toggle = menu.tile_toggle_item();
-        assert_eq!(toggle.id, MENU_ID_TILE_TOGGLE);
-        assert_eq!(
-            toggle.properties["label"].downcast_ref::<String>().ok(),
-            Some("Tile current workspace".to_owned())
-        );
-        assert_eq!(
-            toggle.properties["toggle-type"]
-                .downcast_ref::<String>()
-                .ok(),
-            Some("checkmark".to_owned())
-        );
-        assert_eq!(
-            toggle.properties["toggle-state"].downcast_ref::<i32>().ok(),
-            Some(1)
-        );
-        assert_eq!(
-            toggle.properties["enabled"].downcast_ref::<bool>().ok(),
-            Some(true)
-        );
-        let heading = menu.default_heading_item();
-        assert_eq!(heading.id, MENU_ID_DEFAULT_HEADING);
-        assert_eq!(
-            heading.properties["label"].downcast_ref::<String>().ok(),
-            Some("New workspace behavior".to_owned())
-        );
-        assert_eq!(
-            heading.properties["enabled"].downcast_ref::<bool>().ok(),
-            Some(false)
-        );
-        let tiled = menu.default_tiled_item();
-        assert_eq!(
-            tiled.properties["label"].downcast_ref::<String>().ok(),
-            Some("Tiled".to_owned())
-        );
-        assert_eq!(
-            tiled.properties["toggle-type"]
-                .downcast_ref::<String>()
-                .ok(),
-            Some("radio".to_owned())
-        );
-        assert_eq!(
-            tiled.properties["toggle-state"].downcast_ref::<i32>().ok(),
-            Some(1)
-        );
-        let floating = menu.default_floating_item();
-        assert_eq!(
-            floating.properties["toggle-state"]
-                .downcast_ref::<i32>()
-                .ok(),
-            Some(0)
-        );
-        let settings = menu.menu_item();
-        assert_eq!(
-            settings.properties["label"].downcast_ref::<String>().ok(),
-            Some("Settings".to_owned())
-        );
-        assert_eq!(
-            settings.properties["enabled"].downcast_ref::<bool>().ok(),
-            Some(true)
+            layout_rows(&menu),
+            vec![
+                (
+                    MENU_ID_STATUS,
+                    "Enabled".to_owned(),
+                    false,
+                    None,
+                    None,
+                    Some(true),
+                ),
+                (
+                    MENU_ID_TILE_TOGGLE,
+                    "Tile current workspace".to_owned(),
+                    true,
+                    Some(1),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_TILED,
+                    "New workspaces: Tiled".to_owned(),
+                    true,
+                    Some(1),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_FLOATING,
+                    "New workspaces: Floating".to_owned(),
+                    true,
+                    Some(0),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_SETTINGS,
+                    "Settings...".to_owned(),
+                    TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
+                    None,
+                    None,
+                    Some(true),
+                ),
+            ]
         );
         assert_eq!(<MenuLayout as Type>::SIGNATURE.to_string(), "(ia{sv}av)");
     }
 
     #[test]
+    fn settings_availability_follows_the_baked_launcher_predicate() {
+        // Pure seam over the compile-time launcher: no process starts.
+        assert!(!TrayProjection::settings_available_for(None));
+        assert!(!TrayProjection::settings_available_for(Some("kcmshell6")));
+        assert!(TrayProjection::settings_available_for(Some(
+            "/run/current-system/sw/bin/kcmshell6"
+        )));
+    }
+
+    #[test]
+    fn known_disabled_snapshot_keeps_toggle_and_default_state() {
+        // enabled=false is known state, not missing: status reads
+        // Disabled while current/default rows stay enabled from the
+        // fresh snapshot (unlike the missing-snapshot case below).
+        let menu = projection_full(Some(false), Some(false), Some(false), Instant::now()).menu();
+        assert_eq!(
+            layout_rows(&menu),
+            vec![
+                (
+                    MENU_ID_STATUS,
+                    "Disabled".to_owned(),
+                    false,
+                    None,
+                    None,
+                    Some(true),
+                ),
+                (
+                    MENU_ID_TILE_TOGGLE,
+                    "Tile current workspace".to_owned(),
+                    true,
+                    Some(0),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_TILED,
+                    "New workspaces: Tiled".to_owned(),
+                    true,
+                    Some(0),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_FLOATING,
+                    "New workspaces: Floating".to_owned(),
+                    true,
+                    Some(1),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_SETTINGS,
+                    "Settings...".to_owned(),
+                    TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
+                    None,
+                    None,
+                    Some(true),
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn menu_state_reflects_fresh_snapshot_tiled_and_default() {
         let tiled = projection_full(Some(true), Some(true), Some(false), Instant::now());
-        assert!(tiled.tile_toggle_checked());
-        assert!(!tiled.default_tiled_checked());
-        assert!(tiled.default_floating_checked());
-        let menu = tiled.menu();
-        assert_eq!(
-            menu.tile_toggle_item().properties["toggle-state"]
-                .downcast_ref::<i32>()
-                .ok(),
-            Some(1)
-        );
-        assert_eq!(
-            menu.default_tiled_item().properties["toggle-state"]
-                .downcast_ref::<i32>()
-                .ok(),
-            Some(0)
-        );
-        assert_eq!(
-            menu.default_floating_item().properties["toggle-state"]
-                .downcast_ref::<i32>()
-                .ok(),
-            Some(1)
-        );
+        let rows = layout_rows(&tiled.menu());
+        assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(1));
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(0));
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).3, Some(1));
 
         let floating = projection_full(Some(true), Some(false), Some(true), Instant::now());
-        assert!(!floating.tile_toggle_checked());
-        assert!(floating.default_tiled_checked());
-        assert!(!floating.default_floating_checked());
+        let rows = layout_rows(&floating.menu());
+        assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(1));
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).3, Some(0));
     }
 
     #[test]
@@ -1597,38 +1570,86 @@ mod tests {
             },
             Instant::now(),
         );
-        assert!(stale.fresh_workspace_state().is_none());
-        assert!(!stale.tile_toggle_enabled());
-        assert!(!stale.default_radio_enabled());
-        let menu = stale.menu();
+        // Unknown status renders the shared fallback; stateful rows are
+        // disabled and unchecked. Settings stays present, enabled only
+        // per the baked-launcher predicate, independent of snapshot.
         assert_eq!(
-            menu.tile_toggle_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(false)
-        );
-        assert_eq!(
-            menu.default_tiled_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(false)
-        );
-        assert_eq!(
-            menu.default_floating_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(false)
-        );
-        assert_eq!(
-            menu.menu_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(true)
+            layout_rows(&stale.menu()),
+            vec![
+                (
+                    MENU_ID_STATUS,
+                    "Status unavailable".to_owned(),
+                    false,
+                    None,
+                    None,
+                    Some(true),
+                ),
+                (
+                    MENU_ID_TILE_TOGGLE,
+                    "Tile current workspace".to_owned(),
+                    false,
+                    Some(0),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_TILED,
+                    "New workspaces: Tiled".to_owned(),
+                    false,
+                    Some(0),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_FLOATING,
+                    "New workspaces: Floating".to_owned(),
+                    false,
+                    Some(0),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_SETTINGS,
+                    "Settings...".to_owned(),
+                    TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
+                    None,
+                    None,
+                    Some(true),
+                ),
+            ]
         );
 
         let absent = projection_full(None, None, None, Instant::now());
-        assert!(absent.fresh_workspace_state().is_none());
-        assert!(!absent.tile_toggle_enabled());
+        assert!(!row_by_id(&layout_rows(&absent.menu()), MENU_ID_TILE_TOGGLE).2);
+
+        // Invalidated after publish: same unknown rendering, never the
+        // last snapshot's checks or enabled rows.
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner_changed(Some(":kwin"));
+            guard
+                .publish_snapshot(
+                    2,
+                    "generation".to_owned(),
+                    0,
+                    true,
+                    "ws-1".to_owned(),
+                    true,
+                    true,
+                    0,
+                )
+                .unwrap();
+            guard.owner_changed(None);
+        }
+        let invalidated = TrayProjection::new(state, Instant::now());
+        assert_eq!(invalidated.status(), "NeedsAttention");
+        let rows = layout_rows(&invalidated.menu());
+        assert_eq!(row_by_id(&rows, MENU_ID_STATUS).1, "Status unavailable");
+        assert!(!row_by_id(&rows, MENU_ID_TILE_TOGGLE).2);
+        assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
+        assert!(!row_by_id(&rows, MENU_ID_DEFAULT_TILED).2);
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(0));
     }
 
     #[test]
@@ -1642,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn title_uses_the_same_status_labels_as_the_menu() {
+    fn title_uses_the_sni_status_labels() {
         for (enabled, label) in [
             (Some(true), "Enabled"),
             (Some(false), "Disabled"),
@@ -1898,7 +1919,7 @@ mod tests {
         assert!(is_menu_event(MENU_ID_DEFAULT_TILED, "clicked"));
         assert!(is_menu_event(MENU_ID_DEFAULT_FLOATING, "clicked"));
         assert!(!is_menu_event(MENU_ID_STATUS, "clicked"));
-        assert!(!is_menu_event(MENU_ID_DEFAULT_HEADING, "clicked"));
+        assert!(!is_menu_event(4, "clicked"));
         assert!(!is_menu_event(0, "clicked"));
         assert!(!is_menu_event(MENU_ID_SETTINGS, "pressed"));
         assert!(!is_menu_event(MENU_ID_CONFLICT, "pressed"));
@@ -1908,10 +1929,8 @@ mod tests {
             menu.event(MENU_ID_STATUS, "clicked", owned_string("x"), 0)
                 .is_ok()
         );
-        assert!(
-            menu.event(MENU_ID_DEFAULT_HEADING, "clicked", owned_string("x"), 0)
-                .is_ok()
-        );
+        assert!(menu.event(4, "clicked", owned_string("x"), 0).is_ok());
+        assert!(menu.get_layout(4, -1, Vec::new()).is_err());
         assert!(
             menu.event(MENU_ID_SETTINGS, "pressed", owned_string("x"), 0)
                 .is_ok()
@@ -1954,8 +1973,10 @@ mod tests {
             assert!(!line.contains("ws-1"));
         }
         // No optimistic toggling: the fresh snapshot still projects tiled.
-        assert!(made.tile_toggle_checked());
-        assert_eq!(made.fresh_workspace_state(), Some((true, true)));
+        assert_eq!(
+            row_by_id(&layout_rows(&made.menu()), MENU_ID_TILE_TOGGLE).3,
+            Some(1)
+        );
     }
 
     #[test]
@@ -1995,7 +2016,10 @@ mod tests {
                 .any(|line| line.contains("outcome=invoke-failed"))
         );
         // Failed dispatch never flips the menu either.
-        assert!(!made.tile_toggle_checked());
+        assert_eq!(
+            row_by_id(&layout_rows(&made.menu()), MENU_ID_TILE_TOGGLE).3,
+            Some(0)
+        );
     }
 
     #[test]
@@ -2063,7 +2087,10 @@ mod tests {
             assert!(!line.contains('\n'));
         }
         // No optimistic radio flip: the snapshot still projects default true.
-        assert!(made.default_tiled_checked());
+        assert_eq!(
+            row_by_id(&layout_rows(&made.menu()), MENU_ID_DEFAULT_TILED).3,
+            Some(1)
+        );
     }
 
     #[test]
@@ -2285,33 +2312,14 @@ mod tests {
         state.lock().unwrap().owner_changed(Some(":kwin"));
         publish_fresh(&state, 0, "", true, true);
         let made = TrayProjection::new(Arc::clone(&state), Instant::now());
-        // Fresh snapshot still projects the persisted default.
-        assert_eq!(made.fresh_workspace_state(), Some((true, true)));
         assert!(!made.has_fresh_workspace_scope());
-        assert!(!made.tile_toggle_enabled());
-        assert!(!made.tile_toggle_checked());
-        assert!(made.default_radio_enabled());
-        assert!(made.default_tiled_checked());
-        assert!(!made.default_floating_checked());
-        let menu = made.menu();
-        assert_eq!(
-            menu.tile_toggle_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(false)
-        );
-        assert_eq!(
-            menu.default_tiled_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(true)
-        );
-        assert_eq!(
-            menu.default_floating_item().properties["enabled"]
-                .downcast_ref::<bool>()
-                .ok(),
-            Some(true)
-        );
+        let rows = layout_rows(&made.menu());
+        assert!(!row_by_id(&rows, MENU_ID_TILE_TOGGLE).2);
+        assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
+        assert!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).2);
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(1));
+        assert!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).2);
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).3, Some(0));
     }
 
     #[test]
@@ -2400,23 +2408,80 @@ mod tests {
         assert_eq!(KWRITECONFIG_EXECUTABLE, "kwriteconfig6");
     }
 
-    fn conflict_visible(menu: &DbusMenu) -> Option<bool> {
-        menu.conflict_item().properties["visible"]
-            .downcast_ref::<bool>()
-            .ok()
+    fn layout_ids(menu: &DbusMenu) -> Vec<i32> {
+        menu.layout()
+            .children
+            .iter()
+            .map(|child| {
+                child
+                    .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+                    .expect("layout child decodes")
+                    .0
+            })
+            .collect()
+    }
+
+    /// Decoded layout row: (id, label, enabled, toggle-state,
+    /// toggle-type, visible).
+    type LayoutRow = (i32, String, bool, Option<i32>, Option<String>, Option<bool>);
+
+    fn layout_rows(menu: &DbusMenu) -> Vec<LayoutRow> {
+        menu.layout()
+            .children
+            .iter()
+            .map(|child| {
+                let (id, properties, _children) = child
+                    .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+                    .expect("layout child decodes");
+                (
+                    id,
+                    properties["label"]
+                        .downcast_ref::<String>()
+                        .expect("label present"),
+                    properties["enabled"]
+                        .downcast_ref::<bool>()
+                        .expect("enabled present"),
+                    properties
+                        .get("toggle-state")
+                        .and_then(|value| value.downcast_ref::<i32>().ok()),
+                    properties
+                        .get("toggle-type")
+                        .and_then(|value| value.downcast_ref::<String>().ok()),
+                    properties
+                        .get("visible")
+                        .and_then(|value| value.downcast_ref::<bool>().ok()),
+                )
+            })
+            .collect()
+    }
+
+    fn row_by_id(rows: &[LayoutRow], id: i32) -> LayoutRow {
+        rows.iter()
+            .find(|row| row.0 == id)
+            .expect("row present")
+            .clone()
     }
 
     #[test]
     fn conflict_overlay_menu_and_status() {
         let made = projection(Some(true), Instant::now());
         assert_eq!(made.status_notifier_item().overlay_icon_name(), "");
-        assert_eq!(conflict_visible(&made.menu()), Some(false));
+        // Absent conflict: no conflict row in the rendered layout.
+        assert!(!layout_ids(&made.menu()).contains(&MENU_ID_CONFLICT));
         made.set_conflict(true);
         assert_eq!(
             made.status_notifier_item().overlay_icon_name(),
             OVERLAY_ICON_WARNING
         );
-        assert_eq!(conflict_visible(&made.menu()), Some(true));
+        let rows = layout_rows(&made.menu());
+        assert_eq!(rows.first().map(|row| row.0), Some(MENU_ID_CONFLICT));
+        let conflict = row_by_id(&rows, MENU_ID_CONFLICT);
+        assert_eq!(conflict.1, CONFLICT_LABEL);
+        assert_eq!(
+            conflict.2,
+            TrayProjection::settings_available_for(SETTINGS_EXECUTABLE)
+        );
+        assert_eq!(conflict.5, Some(true));
         assert_eq!(made.status(), "Active");
         // A stale snapshot keeps the warning without changing status.
         let stale = projection(None, Instant::now());
@@ -2426,10 +2491,13 @@ mod tests {
             stale.status_notifier_item().overlay_icon_name(),
             OVERLAY_ICON_WARNING
         );
-        assert_eq!(conflict_visible(&stale.menu()), Some(true));
+        assert_eq!(
+            layout_rows(&stale.menu()).first().map(|row| row.0),
+            Some(MENU_ID_CONFLICT)
+        );
         made.set_conflict(false);
         assert_eq!(made.status_notifier_item().overlay_icon_name(), "");
-        assert_eq!(conflict_visible(&made.menu()), Some(false));
+        assert!(!layout_ids(&made.menu()).contains(&MENU_ID_CONFLICT));
     }
 
     #[test]
@@ -2506,17 +2574,21 @@ mod tests {
     fn conflict_row_routes_to_settings() {
         assert!(is_menu_event(MENU_ID_CONFLICT, "clicked"));
         assert!(!is_menu_event(MENU_ID_CONFLICT, "pressed"));
-        let menu = projection(Some(true), Instant::now()).menu();
+        let made = projection(Some(true), Instant::now());
+        made.set_conflict(true);
+        let menu = made.menu();
         assert!(menu.get_layout(MENU_ID_CONFLICT, -1, Vec::new()).is_ok());
     }
 
     #[test]
-    fn hidden_conflict_click_is_ignored() {
-        // No conflict: the row is hidden, so a stray click must not route
-        // to Settings (in dev this would otherwise surface a launcher
-        // error; with a baked launcher it would spawn).
+    fn absent_conflict_click_is_ignored() {
+        // No conflict: the row is absent from the layout, so a stray
+        // direct click must not route to Settings (in dev this would
+        // otherwise surface a launcher error; with a baked launcher it
+        // would spawn).
         let menu = projection(Some(true), Instant::now()).menu();
-        assert_eq!(conflict_visible(&menu), Some(false));
+        assert!(!layout_ids(&menu).contains(&MENU_ID_CONFLICT));
+        assert!(menu.get_layout(MENU_ID_CONFLICT, -1, Vec::new()).is_err());
         assert!(
             menu.event(MENU_ID_CONFLICT, "clicked", owned_string("x"), 0)
                 .is_ok()
