@@ -658,3 +658,21 @@ real-session M4 legs.
 | Settings to preferences | Pass at [`f3e51979`](https://github.com/beefsack/OmniTiler/commit/f3e519792c) with a local build: open preferences updated without reopening. Full Settings shows an external settings write only after Reload. |
 | Debug logging toggle | Pass at `f3e51979` by keyboard, off/on/off, followed by an ordinary save without a revision conflict. |
 | Diagnostics export | Pass at `f3e51979`: archive members matched the preview, no home path, user name or host name was found, and a second save to the same path was refused. |
+
+### 2026-12-22: Private devkit, inactive-workspace writes
+
+Direct `move_resize_frame` calls on owned windows, bypassing the extension's
+deferral. Private sessions start in the overview, whose live thumbnails can
+keep hidden windows drawing: close it before each trial and record its state
+with every write.
+
+| Host and client | Result |
+| --- | --- |
+| Mutter 51.1, Wayland client waiting on a frame callback | Five real resizes with the overview closed and a callback outstanding for about 3 s. All five were acknowledged promptly; two committed while still inactive (about 2.3 s and 3.9 s later) and three only after the workspace was shown. The callbacks were requested before hiding, so a request made while hidden is untested. |
+| Mutter 51.1, moves on an inactive workspace | Settled in the sampled frames with no focus, active-workspace or stacking change. Visible jumps and MRU order were not checked. |
+| Mutter 51.1, XWayland resize | Unverified: no real in-range resize was recorded with proof of the normal view. |
+| Mutter 48.3.1 | Inconclusive: the overview was open in the sampled states and no callback was outstanding at any write. |
+
+From source, Mutter flushes a hidden client's pending callback on configure in
+49.6-49.8 and from 50.1, but not in 48.0-48.8, 49.0-49.5 or 50.0. The 51.1
+result shows that this flush does not guarantee settlement.
