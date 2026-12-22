@@ -9,12 +9,17 @@
 //! Effective reads preserve the former `--include-globals` cascade:
 //! user `kwinrc`, user `kdeglobals`, then each `$XDG_CONFIG_DIRS`
 //! directory's `kwinrc`, then each directory's `kdeglobals`, with KConfig
-//! `[$i]`/`[$d]` marker precedence across the whole chain. Only the
+//! `[$i]`/`[$d]` marker precedence across the whole chain: key markers,
+//! group `[$i]` section locks (installed when their file finishes), and
+//! file-level `[$i]` suppression of later same-kind files. Only the
 //! user `kwinrc` parent directory is watched (the baseline mtime poll
 //! likewise noticed only that file), so a change confined to a global
-//! file is picked up on the next user-file event or restart.
+//! file is picked up on the next user-file event or restart. Entries
+//! before any section header, and directly under a bare `[$i]` header,
+//! belong to no group and are ignored: KConfig's unnamed default
+//! group is intentionally not modelled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -46,13 +51,41 @@ fn config_home_dir_for(xdg_config_home: Option<&str>, home: Option<&str>) -> Pat
     PathBuf::from(home.unwrap_or_default()).join(".config")
 }
 
+/// Whether a cascade file comes from the user or a system directory.
+/// The scope decides how an inherited group lock applies: user files
+/// are blocked entirely, system files may still overwrite or delete a
+/// pre-existing unlocked entry (but may not insert a missing key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KwinrcCascadeScope {
+    User,
+    System,
+}
+
+/// Which cascade file a path is. A file-level `[$i]` marker suppresses
+/// only later files of the same kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KwinrcCascadeKind {
+    Kwinrc,
+    Globals,
+}
+
+/// One file of the effective cascade, tagged with its scope and kind.
+/// Opaque outside this module: the `kwinrc_cascade_paths` builders are
+/// the sole constructors, so callers only pass the list through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KwinrcCascadeFile {
+    path: PathBuf,
+    scope: KwinrcCascadeScope,
+    kind: KwinrcCascadeKind,
+}
+
 /// The effective `kwinrc` cascade, highest priority first: user
 /// `kwinrc`, user `kdeglobals`, each global directory's `kwinrc`, then
 /// each global directory's `kdeglobals` — the order the former
 /// `kreadconfig6 --include-globals` reads resolved. Global directories
 /// come from `$XDG_CONFIG_DIRS` (`/etc/xdg` when unset or empty; empty
 /// and relative entries are ignored, per the XDG basedir spec).
-pub fn kwinrc_cascade_paths() -> Vec<PathBuf> {
+pub fn kwinrc_cascade_paths() -> Vec<KwinrcCascadeFile> {
     kwinrc_cascade_paths_for(
         std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
@@ -64,15 +97,23 @@ pub fn kwinrc_cascade_paths_for(
     xdg_config_home: Option<&str>,
     home: Option<&str>,
     xdg_config_dirs: Option<&str>,
-) -> Vec<PathBuf> {
+) -> Vec<KwinrcCascadeFile> {
+    use KwinrcCascadeKind::{Globals, Kwinrc};
+    use KwinrcCascadeScope::{System, User};
     let config_home = config_home_dir_for(xdg_config_home, home);
     let global_dirs = global_config_dirs(xdg_config_dirs);
-    let mut paths = vec![config_home.join("kwinrc"), config_home.join("kdeglobals")];
+    let file = |path: PathBuf, scope: KwinrcCascadeScope, kind: KwinrcCascadeKind| {
+        KwinrcCascadeFile { path, scope, kind }
+    };
+    let mut paths = vec![
+        file(config_home.join("kwinrc"), User, Kwinrc),
+        file(config_home.join("kdeglobals"), User, Globals),
+    ];
     for dir in &global_dirs {
-        paths.push(dir.join("kwinrc"));
+        paths.push(file(dir.join("kwinrc"), System, Kwinrc));
     }
     for dir in &global_dirs {
-        paths.push(dir.join("kdeglobals"));
+        paths.push(file(dir.join("kdeglobals"), System, Globals));
     }
     paths
 }
@@ -96,14 +137,21 @@ pub struct KwinrcConfig {
 }
 
 impl KwinrcConfig {
-    /// Parse `kwinrc` text as a single-file cascade. Blank lines and
-    /// `#`/`;` comments are skipped, unknown or malformed lines are
-    /// ignored, and entries before any section header belong to no group.
-    /// Inline `#`/`;` inside a value is kept, as KConfig does not strip
-    /// it. `[$i]`/`[$d]` markers apply within the file exactly as across
-    /// files.
+    /// Parse `kwinrc` text as a standalone user file (user scope, no
+    /// cascade). Blank lines and `#`/`;` comments are skipped, unknown
+    /// or malformed lines are ignored, and entries before any section
+    /// header belong to no group. Inline `#`/`;` inside a value is
+    /// kept, as KConfig does not strip it. Key `[$i]`/`[$d]` markers
+    /// and group/file `[$i]` markers apply within the text: entries in
+    /// a locked section are immutable at once, while the group lock
+    /// itself installs only at the end of the text, so a reopened plain
+    /// section in the same text can still add or change unlocked keys.
+    /// Text without group/file markers parses exactly as before.
     pub fn parse(text: &str) -> Self {
-        config_from_cascade([parse_entries(text)])
+        config_from_cascade([CascadeInput {
+            scope: KwinrcCascadeScope::User,
+            parsed: parse_entries(text),
+        }])
     }
 
     /// Read and parse `path`. A missing file parses as empty (every lookup
@@ -122,19 +170,42 @@ impl KwinrcConfig {
     /// from [`kwinrc_cascade_paths`]) into one effective config. Missing
     /// files are skipped; an existing but unreadable file fails the whole
     /// read (`None`). Marker precedence follows KConfig across the chain:
-    /// files apply lowest-priority first, a `[$i]` entry locks its key
-    /// against every later (higher-priority) entry including `[$d]`, and
-    /// `[$d]` deletes lower-priority values so the key reads as absent.
-    pub fn read_cascaded(paths: &[PathBuf]) -> Option<Self> {
+    /// files apply lowest-priority first, a key `[$i]` locks its key
+    /// against every later entry including `[$d]`, and `[$d]` deletes
+    /// lower-priority values so the key reads as absent. A group `[$i]`
+    /// section additionally locks its exact group for later files once
+    /// its own file has been read: user files then cannot touch the
+    /// group at all, while system files may still overwrite or delete
+    /// a pre-existing unlocked entry but cannot insert a missing key.
+    /// A file-level `[$i]` suppresses every later (higher-priority)
+    /// file of the same kind, which is skipped before it is read.
+    pub fn read_cascaded(paths: &[KwinrcCascadeFile]) -> Option<Self> {
         let mut files = Vec::with_capacity(paths.len());
-        for path in paths.iter().rev() {
-            match std::fs::read(path) {
-                Ok(bytes) => files.push(parse_entries(&String::from_utf8_lossy(&bytes))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    files.push(Vec::new());
-                }
-                Err(_) => return None,
+        let mut suppress_globals = false;
+        let mut suppress_kwinrc = false;
+        for file in paths.iter().rev() {
+            let suppressed = match file.kind {
+                KwinrcCascadeKind::Globals => suppress_globals,
+                KwinrcCascadeKind::Kwinrc => suppress_kwinrc,
+            };
+            if suppressed {
+                continue;
             }
+            let parsed = match std::fs::read(&file.path) {
+                Ok(bytes) => parse_entries(&String::from_utf8_lossy(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => ParsedFile::default(),
+                Err(_) => return None,
+            };
+            if parsed.file_immutable {
+                match file.kind {
+                    KwinrcCascadeKind::Globals => suppress_globals = true,
+                    KwinrcCascadeKind::Kwinrc => suppress_kwinrc = true,
+                }
+            }
+            files.push(CascadeInput {
+                scope: file.scope,
+                parsed,
+            });
         }
         Some(config_from_cascade(files))
     }
@@ -181,7 +252,7 @@ impl KwinrcConfig {
 /// Effective `[Windows]` conflict over a cascaded file list (see
 /// [`KwinrcConfig::read_cascaded`]): `Some` when the cascade read
 /// succeeded, `None` when it did not.
-pub fn read_window_conflicts_cascaded(paths: &[PathBuf]) -> Option<bool> {
+pub fn read_window_conflicts_cascaded(paths: &[KwinrcCascadeFile]) -> Option<bool> {
     KwinrcConfig::read_cascaded(paths).and_then(|config| config.window_conflicts())
 }
 
@@ -202,11 +273,24 @@ struct RawEntry {
     key: String,
     marker: EntryMarker,
     value: String,
+    /// The entry appeared in a locked section (`[G][$i]`, or any section
+    /// after a file-level `[$i]`), so it applies as immutable at once.
+    locked: bool,
 }
 
-fn parse_entries(text: &str) -> Vec<RawEntry> {
-    let mut entries = Vec::new();
+/// One parsed file: its entries, whether a file-level `[$i]` appeared,
+/// and the groups whose lock installs when the file ends.
+#[derive(Default)]
+struct ParsedFile {
+    entries: Vec<RawEntry>,
+    file_immutable: bool,
+    immutable_groups: Vec<String>,
+}
+
+fn parse_entries(text: &str) -> ParsedFile {
+    let mut parsed = ParsedFile::default();
     let mut group: Option<String> = None;
+    let mut group_locked = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
@@ -215,7 +299,24 @@ fn parse_entries(text: &str) -> Vec<RawEntry> {
         if trimmed.starts_with('[') {
             // A malformed header ends the current group so following
             // keys are never misattributed to the previous section.
-            group = parse_group_header(trimmed);
+            match parse_group_header(trimmed, parsed.file_immutable) {
+                Some(header) if header.file_marker => {
+                    parsed.file_immutable = true;
+                    group = None;
+                    group_locked = false;
+                }
+                Some(header) => {
+                    if header.locked {
+                        parsed.immutable_groups.push(header.group.clone());
+                    }
+                    group = Some(header.group);
+                    group_locked = header.locked;
+                }
+                None => {
+                    group = None;
+                    group_locked = false;
+                }
+            }
             continue;
         }
         let Some(group) = group.as_deref() else {
@@ -227,11 +328,12 @@ fn parse_entries(text: &str) -> Vec<RawEntry> {
                 if key.is_empty() {
                     continue;
                 }
-                entries.push(RawEntry {
+                parsed.entries.push(RawEntry {
                     group: group.to_owned(),
                     key: key.to_owned(),
                     marker,
                     value: unescape_value(trimmed[equal + 1..].trim()),
+                    locked: group_locked,
                 });
             }
             None => {
@@ -239,17 +341,18 @@ fn parse_entries(text: &str) -> Vec<RawEntry> {
                 // a bare `key[$d]` line.
                 let (key, marker) = parse_key_marker(trimmed);
                 if marker == EntryMarker::Delete && !key.is_empty() {
-                    entries.push(RawEntry {
+                    parsed.entries.push(RawEntry {
                         group: group.to_owned(),
                         key: key.to_owned(),
                         marker,
                         value: String::new(),
+                        locked: group_locked,
                     });
                 }
             }
         }
     }
-    entries
+    parsed
 }
 
 /// Effective value of one cascaded key.
@@ -259,29 +362,80 @@ struct EffectiveEntry {
     immutable: bool,
 }
 
+/// One parsed file plus the scope it was read with.
+struct CascadeInput {
+    scope: KwinrcCascadeScope,
+    parsed: ParsedFile,
+}
+
 /// Merge entry files given lowest-priority first (see
-/// [`KwinrcConfig::read_cascaded`]).
-fn config_from_cascade(files: impl IntoIterator<Item = Vec<RawEntry>>) -> KwinrcConfig {
+/// [`KwinrcConfig::read_cascaded`]). Group locks install at the end of
+/// the file that declared them: entries in a locked section are
+/// immutable at once, but a plain reopen within the same file still
+/// applies until the lock installs. Once installed, user entries in
+/// the group are blocked entirely, while system entries may still
+/// overwrite or delete a pre-existing unlocked entry but may not
+/// insert a missing key.
+fn config_from_cascade(files: impl IntoIterator<Item = CascadeInput>) -> KwinrcConfig {
+    use std::collections::hash_map::Entry;
     let mut effective: HashMap<(String, String), EffectiveEntry> = HashMap::new();
-    for entries in files {
-        for entry in &entries {
-            let slot = effective
-                .entry((entry.group.clone(), entry.key.clone()))
-                .or_default();
+    let mut locked_groups: HashSet<String> = HashSet::new();
+    for input in files {
+        let scope = input.scope;
+        for entry in input.parsed.entries {
+            let RawEntry {
+                group,
+                key,
+                marker,
+                value,
+                locked,
+            } = entry;
+            let group_locked = locked_groups.contains(&group);
+            if group_locked && scope == KwinrcCascadeScope::User {
+                continue;
+            }
+            let slot = match effective.entry((group, key)) {
+                Entry::Occupied(occupied) => occupied.into_mut(),
+                Entry::Vacant(vacant) => {
+                    // A system entry may not create a slot in a locked
+                    // group (user files already continued above). A
+                    // plain system deletion of a never-present key is
+                    // a default-only tombstone with no observable
+                    // state, so it is not inserted either; a locked
+                    // deletion still inserts its immutable tombstone.
+                    if group_locked
+                        || (scope == KwinrcCascadeScope::System
+                            && marker == EntryMarker::Delete
+                            && !locked)
+                    {
+                        continue;
+                    }
+                    vacant.insert(EffectiveEntry::default())
+                }
+            };
             if slot.immutable {
                 continue;
             }
-            match entry.marker {
-                EntryMarker::Delete => slot.value = None,
+            match marker {
+                EntryMarker::Delete => {
+                    slot.value = None;
+                    if locked {
+                        slot.immutable = true;
+                    }
+                }
                 EntryMarker::Immutable => {
-                    slot.value = Some(entry.value.clone());
+                    slot.value = Some(value);
                     slot.immutable = true;
                 }
                 EntryMarker::Plain | EntryMarker::Encoded => {
-                    slot.value = Some(entry.value.clone());
+                    slot.value = Some(value);
+                    if locked {
+                        slot.immutable = true;
+                    }
                 }
             }
         }
+        locked_groups.extend(input.parsed.immutable_groups);
     }
     let mut config = KwinrcConfig::default();
     for ((group, key), entry) in effective {
@@ -292,21 +446,72 @@ fn config_from_cascade(files: impl IntoIterator<Item = Vec<RawEntry>>) -> Kwinrc
     config
 }
 
+/// Parsed section header outcome.
+struct GroupHeader {
+    group: String,
+    /// Entries under this header are locked (terminal `[$i]` segment,
+    /// or a file-level `[$i]` appeared earlier in the file).
+    locked: bool,
+    /// The header was a bare `[$i]`: a file-level marker, not a group.
+    file_marker: bool,
+}
+
 /// Section header → group name. Consecutive bracketed segments
 /// (`[Colors][View]`) join with `\u{1}` so subgroups never merge into
-/// their parent group.
-fn parse_group_header(line: &str) -> Option<String> {
+/// their parent group. A terminal `[$i]` segment locks the exact
+/// group it trails (`[A][B][$i]` locks only `A`/`B`); a lone `[$i]`
+/// (or one trailing only raw-empty segments, matching upstream's
+/// empty group-name buffer) is the file-level marker. A non-terminal
+/// `[$i]` segment stays a literal group segment. Marker admission
+/// follows upstream strictly: only a literal `[$i]` that ends the
+/// trimmed header line counts, and only when every bracket segment
+/// sits directly against the previous `]` with no gap, so
+/// `[G][$i] junk`, `[G] [$i]`, `[G] [Sub][$i]`, and `[G][ $i ]` are
+/// plain literal-segment groups.
+fn parse_group_header(line: &str, file_immutable: bool) -> Option<GroupHeader> {
     let mut rest = line;
     let mut segments = Vec::new();
+    let mut raw_empty = Vec::new();
+    let mut adjacent = true;
     while let Some(after_open) = rest.strip_prefix('[') {
         let close = after_open.find(']')?;
-        segments.push(after_open[..close].trim());
-        rest = after_open[close + 1..].trim_start();
+        let raw = &after_open[..close];
+        raw_empty.push(raw.is_empty());
+        segments.push(raw.trim());
+        let tail = &after_open[close + 1..];
+        rest = tail.trim_start();
+        if rest.len() != tail.len() {
+            adjacent = false;
+        }
     }
     if segments.is_empty() {
-        None
+        return None;
+    }
+    let terminal_immutable = adjacent
+        && segments.last() == Some(&"$i")
+        && line
+            .strip_suffix("[$i]")
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(']'));
+    let (group_segments, locked) = if terminal_immutable {
+        (&segments[..segments.len() - 1], true)
     } else {
-        Some(segments.join("\u{1}"))
+        (&segments[..], file_immutable)
+    };
+    let group = group_segments.join("\u{1}");
+    let prefix_raw_empty = raw_empty[..raw_empty.len() - 1].iter().all(|empty| *empty);
+    if terminal_immutable && prefix_raw_empty {
+        // `[$i]` alone: trailing marker with no group before it.
+        Some(GroupHeader {
+            group,
+            locked: false,
+            file_marker: true,
+        })
+    } else {
+        Some(GroupHeader {
+            group,
+            locked,
+            file_marker: false,
+        })
     }
 }
 
@@ -944,10 +1149,17 @@ mod tests {
 
     #[test]
     fn read_missing_file_yields_defaults_and_present_file_parses() {
+        use KwinrcCascadeKind::Kwinrc;
+        use KwinrcCascadeScope::User;
         let dir = temp_dir("read");
         let path = dir.join("kwinrc");
+        let file = KwinrcCascadeFile {
+            path: path.clone(),
+            scope: User,
+            kind: Kwinrc,
+        };
         assert_eq!(
-            read_window_conflicts_cascaded(std::slice::from_ref(&path)),
+            read_window_conflicts_cascaded(std::slice::from_ref(&file)),
             Some(true)
         );
         std::fs::write(
@@ -955,22 +1167,30 @@ mod tests {
             "[Windows]\nElectricBorderTiling=false\nElectricBorderMaximize=false\nElectricBorders=0\n",
         )
         .unwrap();
-        assert_eq!(read_window_conflicts_cascaded(&[path]), Some(false));
+        assert_eq!(read_window_conflicts_cascaded(&[file]), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cascade_paths_match_include_globals_order() {
+        use KwinrcCascadeKind::{Globals, Kwinrc};
+        use KwinrcCascadeScope::{System, User};
+        let file =
+            |path: &str, scope: KwinrcCascadeScope, kind: KwinrcCascadeKind| KwinrcCascadeFile {
+                path: PathBuf::from(path),
+                scope,
+                kind,
+            };
         let paths = kwinrc_cascade_paths_for(Some("/home"), Some("/h"), Some("/g1:/g2"));
         assert_eq!(
             paths,
             vec![
-                PathBuf::from("/home/kwinrc"),
-                PathBuf::from("/home/kdeglobals"),
-                PathBuf::from("/g1/kwinrc"),
-                PathBuf::from("/g2/kwinrc"),
-                PathBuf::from("/g1/kdeglobals"),
-                PathBuf::from("/g2/kdeglobals"),
+                file("/home/kwinrc", User, Kwinrc),
+                file("/home/kdeglobals", User, Globals),
+                file("/g1/kwinrc", System, Kwinrc),
+                file("/g2/kwinrc", System, Kwinrc),
+                file("/g1/kdeglobals", System, Globals),
+                file("/g2/kdeglobals", System, Globals),
             ]
         );
         // Unset or empty XDG_CONFIG_DIRS falls back to /etc/xdg; empty
@@ -978,17 +1198,17 @@ mod tests {
         for dirs in [None, Some("")] {
             let paths = kwinrc_cascade_paths_for(Some("/home"), None, dirs);
             assert_eq!(paths.len(), 4);
-            assert_eq!(paths[2], PathBuf::from("/etc/xdg/kwinrc"));
-            assert_eq!(paths[3], PathBuf::from("/etc/xdg/kdeglobals"));
+            assert_eq!(paths[2], file("/etc/xdg/kwinrc", System, Kwinrc));
+            assert_eq!(paths[3], file("/etc/xdg/kdeglobals", System, Globals));
         }
         let paths = kwinrc_cascade_paths_for(Some("/home"), None, Some("rel:/g1:"));
         assert_eq!(
             paths,
             vec![
-                PathBuf::from("/home/kwinrc"),
-                PathBuf::from("/home/kdeglobals"),
-                PathBuf::from("/g1/kwinrc"),
-                PathBuf::from("/g1/kdeglobals"),
+                file("/home/kwinrc", User, Kwinrc),
+                file("/home/kdeglobals", User, Globals),
+                file("/g1/kwinrc", System, Kwinrc),
+                file("/g1/kdeglobals", System, Globals),
             ]
         );
     }
@@ -1002,17 +1222,14 @@ mod tests {
         for sub in [&local, &g1, &g2] {
             std::fs::create_dir_all(sub).unwrap();
         }
-        // Highest priority first, as kwinrc_cascade_paths_for builds it.
-        let paths = vec![
-            local.join("kwinrc"),
-            local.join("kdeglobals"),
-            g1.join("kwinrc"),
-            g2.join("kwinrc"),
-            g1.join("kdeglobals"),
-            g2.join("kdeglobals"),
-        ];
+        // Highest priority first, built by the production builder.
+        let paths = kwinrc_cascade_paths_for(
+            Some(local.to_str().unwrap()),
+            None,
+            Some(&format!("{}:{}", g1.display(), g2.display())),
+        );
         let write = |path: &Path, text: &str| std::fs::write(path, text).unwrap();
-        let borders = |paths: &[PathBuf]| {
+        let borders = |paths: &[KwinrcCascadeFile]| {
             KwinrcConfig::read_cascaded(paths).unwrap().get_int(
                 WINDOW_CONFLICT_GROUP,
                 ELECTRIC_BORDERS_KEY,
@@ -1020,56 +1237,502 @@ mod tests {
             )
         };
         // Peel the cascade: each file in turn outranks every later file.
-        for (index, path) in paths.iter().enumerate() {
+        for (index, file) in paths.iter().enumerate() {
             write(
-                path,
+                &file.path,
                 &format!("[Windows]\nElectricBorders={}\n", index + 11),
             );
         }
-        for (index, path) in paths.iter().enumerate() {
+        for (index, file) in paths.iter().enumerate() {
             assert_eq!(
                 borders(&paths),
                 i64::try_from(index).unwrap() + 11,
                 "winner must be file {index}"
             );
-            std::fs::remove_file(path).unwrap();
+            std::fs::remove_file(&file.path).unwrap();
         }
         // A global [$i] beats a plain local value.
-        write(&paths[0], "[Windows]\nElectricBorders=1\n");
-        write(&paths[2], "[Windows]\nElectricBorders[$i]=5\n");
+        write(&paths[0].path, "[Windows]\nElectricBorders=1\n");
+        write(&paths[2].path, "[Windows]\nElectricBorders[$i]=5\n");
         assert_eq!(borders(&paths), 5);
         // A local [$d] deletes a plain global value back to absence;
         // the no-value `key[$d]` line form deletes the same way.
-        write(&paths[2], "[Windows]\nElectricBorders=5\n");
-        write(&paths[0], "[Windows]\nElectricBorders[$d]=\n");
+        write(&paths[2].path, "[Windows]\nElectricBorders=5\n");
+        write(&paths[0].path, "[Windows]\nElectricBorders[$d]=\n");
         assert_eq!(
             KwinrcConfig::read_cascaded(&paths)
                 .unwrap()
                 .get(WINDOW_CONFLICT_GROUP, ELECTRIC_BORDERS_KEY),
             None
         );
-        write(&paths[0], "[Windows]\nElectricBorders[$d]\n"); // no-value delete form
+        write(&paths[0].path, "[Windows]\nElectricBorders[$d]\n"); // no-value delete form
         assert_eq!(
             KwinrcConfig::read_cascaded(&paths)
                 .unwrap()
                 .get(WINDOW_CONFLICT_GROUP, ELECTRIC_BORDERS_KEY),
             None
         );
-        write(&paths[2], "[Windows]\nElectricBorders[$i]=7\n");
+        write(&paths[2].path, "[Windows]\nElectricBorders[$i]=7\n");
         assert_eq!(borders(&paths), 7);
         // A mid-cascade [$d] suppresses lower-priority globals only.
-        std::fs::remove_file(&paths[0]).unwrap();
-        std::fs::remove_file(&paths[2]).unwrap();
-        write(&paths[2], "[Windows]\nElectricBorders[$d]=\n");
-        write(&paths[3], "[Windows]\nElectricBorders=9\n");
+        std::fs::remove_file(&paths[0].path).unwrap();
+        std::fs::remove_file(&paths[2].path).unwrap();
+        write(&paths[2].path, "[Windows]\nElectricBorders[$d]=\n");
+        write(&paths[3].path, "[Windows]\nElectricBorders=9\n");
         assert_eq!(
             KwinrcConfig::read_cascaded(&paths)
                 .unwrap()
                 .get(WINDOW_CONFLICT_GROUP, ELECTRIC_BORDERS_KEY),
             None
         );
-        write(&paths[0], "[Windows]\nElectricBorders=3\n");
+        write(&paths[0].path, "[Windows]\nElectricBorders=3\n");
         assert_eq!(borders(&paths), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write `(path, text)` files under a layout mirroring the production
+    /// cascade (`user/`, `sys1/`, `sys2/`) and read them back through
+    /// `kwinrc_cascade_paths_for`, so fixtures always use the real file
+    /// order. Unwritten production files are simply missing.
+    fn oracle_config(tag: &str, files: &[(&str, &str)]) -> KwinrcConfig {
+        let dir = temp_dir(tag);
+        for (name, text) in files {
+            let path = dir.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, text).unwrap();
+        }
+        let cascade = kwinrc_cascade_paths_for(
+            Some(dir.join("user").to_str().unwrap()),
+            None,
+            Some(&format!(
+                "{}:{}",
+                dir.join("sys1").display(),
+                dir.join("sys2").display()
+            )),
+        );
+        let config = KwinrcConfig::read_cascaded(&cascade).expect("cascade read");
+        let _ = std::fs::remove_dir_all(&dir);
+        config
+    }
+
+    #[test]
+    fn marker_oracle_locked_section_entries_are_immediately_immutable() {
+        // Locked section first: its entries win over a later plain reopen.
+        let config = KwinrcConfig::parse("[G][$i]\nK=first\n[G]\nK=second\n");
+        assert_eq!(config.get("G", "K"), Some("first"));
+        // Plain entry first: a locked section may still overwrite it, and
+        // a plain reopen after that may not.
+        let config = KwinrcConfig::parse("[G]\nK=plain\n[G][$i]\nK=locked\n[G]\nK=third\n");
+        assert_eq!(config.get("G", "K"), Some("locked"));
+    }
+
+    #[test]
+    fn marker_oracle_reopened_plain_sections_apply_until_eof_install() {
+        // Header-only lock first, then a plain reopen: the group marker
+        // installs only at EOF, so the plain section applies normally.
+        let config = KwinrcConfig::parse("[G][$i]\n[G]\nK=v\nNEW=x\n");
+        assert_eq!(config.get("G", "K"), Some("v"));
+        assert_eq!(config.get("G", "NEW"), Some("x"));
+        // Plain entry, header-only lock, plain reopen: the reopen may
+        // change the still-unlocked key and add new keys.
+        let config = KwinrcConfig::parse("[G]\nK=1\n[G][$i]\n[G]\nK=2\nNEW=x\n");
+        assert_eq!(config.get("G", "K"), Some("2"));
+        assert_eq!(config.get("G", "NEW"), Some("x"));
+        // Locked entry, then plain reopen: the locked key is immutable,
+        // but the reopen can still add a new key before EOF.
+        let config = KwinrcConfig::parse("[G][$i]\nK=locked\n[G]\nK=plain\nNEW=x\n");
+        assert_eq!(config.get("G", "K"), Some("locked"));
+        assert_eq!(config.get("G", "NEW"), Some("x"));
+    }
+
+    #[test]
+    fn marker_oracle_inherited_lock_blocks_user_and_limits_system() {
+        let low_locked = "[G]\nMUT=lowmut\n[G][$i]\nIMM=lowimm\n";
+        // System override: an existing unlocked slot may be overwritten,
+        // an immutable entry may not, and a missing key may not be added.
+        let config = oracle_config(
+            "oracle-sys-override",
+            &[
+                (
+                    "sys1/kwinrc",
+                    "[G]\nMUT=sys1mut\nIMM=sys1imm\nNEW=sys1new\n",
+                ),
+                ("sys2/kwinrc", low_locked),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("sys1mut"));
+        assert_eq!(config.get("G", "IMM"), Some("lowimm"));
+        assert_eq!(config.get("G", "NEW"), None);
+        // User override: the inherited lock blocks every entry, so the
+        // earlier unmarked value survives untouched.
+        let config = oracle_config(
+            "oracle-user-override",
+            &[
+                (
+                    "user/kwinrc",
+                    "[G]\nMUT=usermut\nIMM=userimm\nNEW=usernew\n",
+                ),
+                ("sys2/kwinrc", low_locked),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("lowmut"));
+        assert_eq!(config.get("G", "IMM"), Some("lowimm"));
+        assert_eq!(config.get("G", "NEW"), None);
+        // Header-only lock in the low file: same limits, and missing keys
+        // stay missing even though the locked section had no entries.
+        let low_header_only = "[G]\nMUT=lowmut\n[G][$i]\n";
+        let config = oracle_config(
+            "oracle-sys-headeronly",
+            &[
+                ("sys1/kwinrc", "[G]\nMUT=sys1mut\nNEW=n\n"),
+                ("sys2/kwinrc", low_header_only),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("sys1mut"));
+        assert_eq!(config.get("G", "NEW"), None);
+        let config = oracle_config(
+            "oracle-user-headeronly",
+            &[
+                ("user/kwinrc", "[G]\nMUT=usermut\nNEW=n\n"),
+                ("sys2/kwinrc", low_header_only),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("lowmut"));
+        assert_eq!(config.get("G", "NEW"), None);
+        // Cross-kind, in real cascade order (system kdeglobals, then
+        // system kwinrc, then user kdeglobals): a group lock installed
+        // by the lowest system kdeglobals constrains every later file.
+        // The later system kwinrc may overwrite the pre-existing
+        // unlocked MUT (after sys1 kdeglobals already did), may not
+        // touch IMM or insert NEW, and may not resurrect TOMB: a plain
+        // system deletion of a never-present key leaves no effective
+        // slot for the locked group to accept. The user kdeglobals
+        // entry is blocked entirely.
+        let config = oracle_config(
+            "oracle-lock-cross-kind",
+            &[
+                (
+                    "sys2/kdeglobals",
+                    "[G]\nMUT=low\nTOMB[$d]\n[G][$i]\nIMM=low\n",
+                ),
+                ("sys1/kdeglobals", "[G]\nMUT=sys1kde\n"),
+                (
+                    "sys1/kwinrc",
+                    "[G]\nMUT=sys\nIMM=sysimm\nNEW=n\nTOMB=tomb\n",
+                ),
+                ("user/kdeglobals", "[G]\nMUT=userkde\nTOMB=user\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("sys"));
+        assert_eq!(config.get("G", "IMM"), Some("low"));
+        assert_eq!(config.get("G", "NEW"), None);
+        assert_eq!(config.get("G", "TOMB"), None);
+        // Deleting an existing effective slot under the lock keeps the
+        // slot: a later system file (system kwinrc parses after system
+        // kdeglobals) may set it again.
+        let config = oracle_config(
+            "oracle-lock-slot-survives-delete",
+            &[
+                ("sys2/kdeglobals", low_header_only),
+                ("sys1/kdeglobals", "[G]\nMUT[$d]=\n"),
+                ("sys2/kwinrc", "[G]\nMUT=resurrected\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("resurrected"));
+    }
+
+    #[test]
+    fn marker_oracle_deletes_under_lock() {
+        let low = "[G]\nMUT=lowmut\n[G][$i]\n";
+        // System delete of a pre-existing unlocked slot is permitted.
+        let config = oracle_config(
+            "oracle-sys-delete",
+            &[("sys1/kwinrc", "[G]\nMUT[$d]=\n"), ("sys2/kwinrc", low)],
+        );
+        assert_eq!(config.get("G", "MUT"), None);
+        // User delete of the same slot is blocked by the inherited lock.
+        let config = oracle_config(
+            "oracle-user-delete",
+            &[("user/kwinrc", "[G]\nMUT[$d]=\n"), ("sys2/kwinrc", low)],
+        );
+        assert_eq!(config.get("G", "MUT"), Some("lowmut"));
+        // A higher delete cannot clear an immutable key, whether the
+        // immutability came from a locked section or a key marker.
+        let config = oracle_config(
+            "oracle-delete-group-immutable",
+            &[
+                ("user/kwinrc", "[G]\nK[$d]=\n"),
+                ("sys2/kwinrc", "[G][$i]\nK=locked\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "K"), Some("locked"));
+        let config = oracle_config(
+            "oracle-delete-key-locked",
+            &[
+                ("sys1/kwinrc", "[G]\nK[$d]=\n"),
+                ("sys2/kwinrc", "[G]\nK[$i]=keylocked\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "K"), Some("keylocked"));
+    }
+
+    #[test]
+    fn marker_oracle_group_marked_deletion_stays_absent() {
+        // Same file: the locked deletion is immutable, a plain reopen
+        // cannot resurrect the key, but may add other keys.
+        let config = KwinrcConfig::parse("[G][$i]\nK[$d]=\nJ=kept\n[G]\nK=v\nNEWK=newval\n");
+        assert_eq!(config.get("G", "K"), None);
+        assert_eq!(config.get("G", "J"), Some("kept"));
+        assert_eq!(config.get("G", "NEWK"), Some("newval"));
+        // Same file, plain value first: the locked deletion wins over
+        // both the earlier value and a later plain reopen.
+        let config = KwinrcConfig::parse("[G]\nK=plain\n[G][$i]\nK[$d]=\n[G]\nK=v\n");
+        assert_eq!(config.get("G", "K"), None);
+        // Cascade: neither a system nor a user plain entry resurrects a
+        // group-marked deletion from a lower file.
+        let config = oracle_config(
+            "oracle-del-cascade-sys",
+            &[
+                ("sys1/kwinrc", "[G]\nK=sys1\n"),
+                ("sys2/kwinrc", "[G][$i]\nK[$d]=\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "K"), None);
+        let config = oracle_config(
+            "oracle-del-cascade-user",
+            &[
+                ("user/kwinrc", "[G]\nK=user\n"),
+                ("sys2/kwinrc", "[G][$i]\nK[$d]=\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "K"), None);
+        // A system file may not insert a missing key into the locked
+        // group, and the user file after it still cannot either.
+        let config = oracle_config(
+            "oracle-del-cascade-mut2",
+            &[
+                ("user/kwinrc", "[G]\nMUT2=usermut2\n"),
+                ("sys1/kwinrc", "[G]\nMUT2=sys1mut2\n"),
+                ("sys2/kwinrc", "[G][$i]\nK[$d]=\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "MUT2"), None);
+        assert_eq!(config.get("G", "K"), None);
+    }
+
+    #[test]
+    fn marker_oracle_nested_group_lock_is_exact_and_mid_marker_literal() {
+        let child = "A\u{1}B";
+        // Exact nested lock: `[A][B][$i]` locks only A/B; user entries
+        // there are blocked, the parent group stays free.
+        let config = oracle_config(
+            "oracle-nested-exact",
+            &[
+                (
+                    "user/kwinrc",
+                    "[A][B]\nK=high\nNEWK=highnew\n[A]\nP=highp\n",
+                ),
+                ("sys2/kwinrc", "[A][B][$i]\nK=low\n[A]\nP=lowp\n"),
+            ],
+        );
+        assert_eq!(config.get(child, "K"), Some("low"));
+        assert_eq!(config.get(child, "NEWK"), None);
+        assert_eq!(config.get("A", "P"), Some("highp"));
+        // Parent lock does not reach children: `[A][$i]` still lets a
+        // higher file insert into A/B, while A itself stays locked.
+        let config = oracle_config(
+            "oracle-nested-parent",
+            &[
+                ("user/kwinrc", "[A][B]\nK=high\n[A]\nP=highp\n"),
+                ("sys2/kwinrc", "[A][$i]\nP=lowp\n"),
+            ],
+        );
+        assert_eq!(config.get(child, "K"), Some("high"));
+        assert_eq!(config.get("A", "P"), Some("lowp"));
+        // Header-only nested lock blocks missing child keys.
+        let config = oracle_config(
+            "oracle-nested-headeronly",
+            &[
+                ("user/kwinrc", "[A][B]\nK=high\n"),
+                ("sys2/kwinrc", "[A][B][$i]\n"),
+            ],
+        );
+        assert_eq!(config.get(child, "K"), None);
+        // Non-terminal [$i] is a literal group segment, not a lock: the
+        // entries land in A/$i/B and a plain reopen can overwrite them.
+        let literal = "A\u{1}$i\u{1}B";
+        let config = KwinrcConfig::parse("[A][$i][B]\nK=first\n[A][$i][B]\nK=second\n");
+        assert_eq!(config.get(literal, "K"), Some("second"));
+        assert_eq!(config.get(child, "K"), None);
+        // Locked nested entry is immutable at once; a plain reopen in
+        // the same file can still add a new key before the lock installs.
+        let config = KwinrcConfig::parse("[A][B][$i]\nK=first\n[A][B]\nK=second\nNEW=added\n");
+        assert_eq!(config.get(child, "K"), Some("first"));
+        assert_eq!(config.get(child, "NEW"), Some("added"));
+    }
+
+    #[test]
+    fn marker_oracle_file_marker_suppresses_later_same_kind_only() {
+        // Each file writes a TAG key in its own group, so the matrix
+        // isolates file-level suppression from group locks; the marked
+        // variant carries a file-level [$i] before its group. The
+        // helper reads the files through the production cascade order.
+        let specs: [(&str, &str); 6] = [
+            ("user/kwinrc", "ukw"),
+            ("user/kdeglobals", "ukde"),
+            ("sys1/kwinrc", "s1kw"),
+            ("sys2/kwinrc", "s2kw"),
+            ("sys1/kdeglobals", "s1kde"),
+            ("sys2/kdeglobals", "s2kde"),
+        ];
+        let run = |marked: &str| {
+            let texts: [String; 6] = std::array::from_fn(|index| {
+                let tag = specs[index].1;
+                if tag == marked {
+                    format!("[$i]\n[{tag}]\nTAG=present\n")
+                } else {
+                    format!("[{tag}]\nTAG=present\n")
+                }
+            });
+            let refs: [(&str, &str); 6] =
+                std::array::from_fn(|index| (specs[index].0, texts[index].as_str()));
+            oracle_config(&format!("oracle-file-{marked}"), &refs)
+        };
+        let present = |config: &KwinrcConfig, tag: &str| {
+            assert_eq!(
+                config.get(tag, "TAG"),
+                Some("present"),
+                "TAG in group {tag} must be present"
+            );
+        };
+        let absent = |config: &KwinrcConfig, tag: &str| {
+            assert_eq!(
+                config.get(tag, "TAG"),
+                None,
+                "TAG in group {tag} must be absent"
+            );
+        };
+        // System globals marker (lowest): suppresses higher system and
+        // user globals, never any kwinrc file.
+        let config = run("s2kde");
+        present(&config, "s2kde");
+        absent(&config, "s1kde");
+        absent(&config, "ukde");
+        present(&config, "s2kw");
+        present(&config, "s1kw");
+        present(&config, "ukw");
+        // System globals marker (higher dir): lower system globals were
+        // already applied; higher globals are suppressed.
+        let config = run("s1kde");
+        present(&config, "s2kde");
+        present(&config, "s1kde");
+        absent(&config, "ukde");
+        present(&config, "ukw");
+        // System kwinrc marker (lowest): suppresses higher system and
+        // user kwinrc, never any kdeglobals.
+        let config = run("s2kw");
+        present(&config, "s2kw");
+        absent(&config, "s1kw");
+        absent(&config, "ukw");
+        present(&config, "s2kde");
+        present(&config, "s1kde");
+        present(&config, "ukde");
+        // System kwinrc marker (higher dir): lower system kwinrc stands.
+        let config = run("s1kw");
+        present(&config, "s2kw");
+        present(&config, "s1kw");
+        absent(&config, "ukw");
+        present(&config, "ukde");
+        // User globals marker does not stop the user kwinrc.
+        let config = run("ukde");
+        present(&config, "ukde");
+        present(&config, "ukw");
+        // User kwinrc is last: its own marker still applies its groups.
+        let config = run("ukw");
+        present(&config, "ukw");
+        // The marked file's own later groups are immutable against a
+        // higher file of the other kind.
+        let config = oracle_config(
+            "oracle-file-own-immutable",
+            &[
+                ("user/kwinrc", "[G]\nK=user\n"),
+                ("sys2/kdeglobals", "[$i]\n[G]\nK=low\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "K"), Some("low"));
+        // Single-file parse: a leading [$i] locks the file's own groups.
+        let config = KwinrcConfig::parse("[$i]\n[G]\nK=first\n[G]\nK=second\n");
+        assert_eq!(config.get("G", "K"), Some("first"));
+    }
+
+    #[test]
+    fn marker_oracle_loose_immutable_spellings_are_not_markers() {
+        // Only a literal adjacent `[$i]` ending the trimmed header line
+        // is a marker (upstream group parsing); looser spellings stay
+        // plain literal-segment groups and lock nothing.
+        for header in ["[G][$i] junk", "[G] [$i]", "[G][ $i ]"] {
+            let config = KwinrcConfig::parse(&format!("{header}\nK=first\n{header}\nK=second\n"));
+            assert_eq!(
+                config.get("G\u{1}$i", "K"),
+                Some("second"),
+                "{header} must not lock"
+            );
+            assert_eq!(config.get("G", "K"), None, "{header} must not form group G");
+        }
+        // The exact spelling still locks.
+        let config = KwinrcConfig::parse("[G][$i]\nK=first\n[G]\nK=second\n");
+        assert_eq!(config.get("G", "K"), Some("first"));
+        // A loose file-level spelling does not suppress later files.
+        let config = oracle_config(
+            "oracle-loose-file-marker",
+            &[
+                ("sys2/kdeglobals", "[$i] junk\n[G]\nK=low\n"),
+                ("sys1/kdeglobals", "[G]\nK=high\n"),
+            ],
+        );
+        assert_eq!(config.get("G", "K"), Some("high"));
+        // A gap before an earlier segment also breaks admission, even
+        // when the final [$i] itself is adjacent.
+        let config = KwinrcConfig::parse("[G] [Sub][$i]\nK=first\n[G] [Sub][$i]\nK=second\n");
+        assert_eq!(config.get("G\u{1}Sub\u{1}$i", "K"), Some("second"));
+        assert_eq!(config.get("G\u{1}Sub", "K"), None);
+        // Fully adjacent nested spelling still locks the exact group.
+        let config = KwinrcConfig::parse("[G][Sub][$i]\nK=first\n[G][Sub]\nK=second\n");
+        assert_eq!(config.get("G\u{1}Sub", "K"), Some("first"));
+        // Only raw-empty segments before [$i] still count as the
+        // file-level marker (upstream empty name buffer).
+        let config = KwinrcConfig::parse("[][][$i]\n[G]\nK=first\n[G]\nK=second\n");
+        assert_eq!(config.get("G", "K"), Some("first"));
+    }
+
+    #[test]
+    fn marker_oracle_suppressed_files_are_not_read() {
+        let dir = temp_dir("oracle-suppressed-unread");
+        for sub in ["user", "sys1", "sys2"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let cascade = kwinrc_cascade_paths_for(
+            Some(dir.join("user").to_str().unwrap()),
+            None,
+            Some(&format!(
+                "{}:{}",
+                dir.join("sys1").display(),
+                dir.join("sys2").display()
+            )),
+        );
+        let mut sys_globals = cascade.iter().filter(|file| {
+            file.scope == KwinrcCascadeScope::System && file.kind == KwinrcCascadeKind::Globals
+        });
+        let high = sys_globals.next().unwrap();
+        let low = sys_globals.next().unwrap();
+        std::fs::write(&low.path, "[$i]\n[G]\nK=low\n").unwrap();
+        // A directory where the suppressed file would be: reading it
+        // would fail the whole cascade, skipping it before read cannot.
+        std::fs::create_dir(&high.path).unwrap();
+        let config = KwinrcConfig::read_cascaded(&cascade).expect("cascade read");
+        assert_eq!(config.get("G", "K"), Some("low"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
