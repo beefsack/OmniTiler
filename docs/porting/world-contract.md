@@ -260,7 +260,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=22 entries. |
 | | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
-| | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS and GNOME (when the top-bar pager is mounted) declare true; KDE and Windows declare false. |
+| | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS, KDE (for the tray workspace list) and GNOME (when the top-bar pager is mounted) declare true; Windows declares false. |
 
 - `maximize` selects native actuation, not command availability: true uses the
   existing native overlay; false permits core-composed maximize through available

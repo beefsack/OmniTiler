@@ -77,7 +77,7 @@
 - Evidence: [tray implementation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-settings-core-catalog.md), [live J1 evidence](../changes/kde-event-driven-idle.md).
 
 ### Shared app menu
-- Decision: Every platform uses the same items, order and labels: conflict warning (only when there is one), status, `Tile current workspace`, `New workspaces: Tiled` / `New workspaces: Floating`, workspaces grouped by output, `Settings...`, and `Quit` where supported. Only the conflict label may name the platform. An item is disabled when its state is unknown. Core defines the labels, order and state rules; GNOME's copy is tested against the same fixture. Windows `Stop` becomes `Quit`; the `omnitiler stop` command is unchanged. The KDE workspace list needs a new tray route and is decided separately.
+- Decision: Every platform uses the same items, order and labels: conflict warning (only when there is one), status, `Tile current workspace`, `New workspaces: Tiled` / `New workspaces: Floating`, workspaces grouped by output, `Settings...`, and `Quit` where supported. Only the conflict label may name the platform. An item is disabled when its state is unknown. Core defines the labels, order and state rules; GNOME's copy is tested against the same fixture. Windows `Stop` becomes `Quit`; the `omnitiler stop` command is unchanged. KDE workspace selection follows [KDE tray workspace list](#kde-tray-workspace-list).
 - Quit: Windows and macOS only. KDE and GNOME omit it because the desktop owns the component's lifecycle: KWin reloads enabled scripts on config changes, and disabling a GNOME extension persists across logins. Use the desktop's own extension or script settings there.
 - Labels: with two or more displays listed, head each group `Display N`, numbered left to right, then top to bottom, then primary first, then by stable identity. Displays with unknown positions come last. With one display listed, show no heading. Never show a native output name, or use a display number as identity. Label workspaces `Workspace N` using their real number. Append ` (occupancy unknown)` when occupancy is unknown, otherwise ` (spare)` for a proven trailing spare. An action that adds a workspace is `New workspace`; when occupancy is unknown it gains the same suffix and is disabled. A native fullscreen space without a number is `Fullscreen`.
 - Why: [Consistency](../principles.md#consistency); separately maintained menus had already drifted in wording, order and content.
@@ -85,6 +85,13 @@
 - Assumes / revisit if: either Linux host gains a session-only stop.
 - Status: active, User 2026-12-22; labels User 2026-12-23.
 - Evidence: KWin `v6.8.1:src/scripting/scripting.cpp` connects `Workspace::configChanged` to `Scripting::start`, which loads every enabled script.
+
+### KDE tray workspace list
+- Decision: The KDE tray menu lists workspaces under the [shared app menu](#shared-app-menu)'s grouping and labels. The KWin script sends the list with its existing tray snapshot, and only when something in the menu changes: no polling, and no extra request when the menu opens. The new snapshot format replaces the old one, with no compatibility path.
+- Selection: A click sends the exact display and workspace shown through the existing command route, never one worked out from the cursor, active display or row position. An outdated menu row, or a workspace that has gone or moved to another display, is refused. If a listed workspace loses its KDE desktop before the click, core recreates it. A spare with no desktop yet is shown disabled. The checkmark moves once the switch is accepted, not when the click is queued.
+- Fullscreen: Every display and its workspaces stay listed and selectable, including a display showing a fullscreen window. Selecting one is an explicit command, the same as using its keyboard shortcut.
+- Why: The tray becomes another view of the same workspaces, with no recurring work while gaming.
+- Status: active, User 2026-12-23
 
 ### User-visible text and localisation
 - Decision: English only for now. Keep new text translatable: define it in a shared table or in one place per surface, not inline in layout code. Use whole phrases with named values, not joined fragments. Code acts on typed values, never on displayed text. Protocols carry codes and values, not UI sentences. Layouts allow for longer text. Logs, diagnostics and command-line output stay in English.
