@@ -10,6 +10,7 @@
 
 pub mod active_group;
 pub(crate) mod admission;
+pub mod app_menu;
 pub mod app_rules;
 pub mod born_maximized;
 pub mod boundary;

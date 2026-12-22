@@ -1,0 +1,128 @@
+{
+  "description": "Shared app menu conformance (docs/decisions/settings.md#shared-app-menu): input state to ordered flattened rows {kind,label,enabled,checked}. Conflict, status, output and workspace labels are host-supplied example text rendered verbatim; core mints only the platform-neutral current, default, Settings and Quit labels plus the Status unavailable fallback. Hosts map dynamic output/workspace rows in order.",
+  "cases": [
+    {
+      "name": "known-tiled-multiple-outputs",
+      "input": {
+        "conflictLabel": null,
+        "statusLabel": "Status: Enabled (example)",
+        "currentTiled": true,
+        "defaultTiled": true,
+        "outputs": [
+          {
+            "label": "Example output 1",
+            "workspaces": [
+              { "label": "Example workspace 1", "active": true, "selectable": true },
+              { "label": "Example workspace 2", "active": false, "selectable": true },
+              { "label": "Example workspace 3", "active": false, "selectable": false }
+            ]
+          },
+          {
+            "label": "Example output 2",
+            "workspaces": [
+              { "label": "Example workspace 1", "active": false, "selectable": true },
+              { "label": "Example workspace 2", "active": true, "selectable": false }
+            ]
+          }
+        ],
+        "settingsAvailable": true,
+        "quitSupported": false
+      },
+      "expected": [
+        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": true },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false },
+        { "kind": "output", "label": "Example output 1", "enabled": false, "checked": false },
+        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": true },
+        { "kind": "workspace", "label": "Example workspace 2", "enabled": true, "checked": false },
+        { "kind": "workspace", "label": "Example workspace 3", "enabled": false, "checked": false },
+        { "kind": "output", "label": "Example output 2", "enabled": false, "checked": false },
+        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": false },
+        { "kind": "workspace", "label": "Example workspace 2", "enabled": false, "checked": true },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false }
+      ]
+    },
+    {
+      "name": "conflict-floating-default-with-quit",
+      "input": {
+        "conflictLabel": "Conflicting example settings...",
+        "statusLabel": "Status: Enabled (example)",
+        "currentTiled": false,
+        "defaultTiled": false,
+        "outputs": [
+          {
+            "label": "Example output 1",
+            "workspaces": [
+              { "label": "Example workspace 1", "active": true, "selectable": true }
+            ]
+          }
+        ],
+        "settingsAvailable": true,
+        "quitSupported": true
+      },
+      "expected": [
+        { "kind": "conflict", "label": "Conflicting example settings...", "enabled": true, "checked": false },
+        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": false },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": true },
+        { "kind": "output", "label": "Example output 1", "enabled": false, "checked": false },
+        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": true },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false },
+        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false }
+      ]
+    },
+    {
+      "name": "unknown-state-settings-unavailable",
+      "input": {
+        "conflictLabel": "Conflicting example settings...",
+        "statusLabel": null,
+        "currentTiled": null,
+        "defaultTiled": null,
+        "outputs": [
+          {
+            "label": "Example output 1",
+            "workspaces": [
+              { "label": "Example workspace 1", "active": true, "selectable": true },
+              { "label": "Example workspace 2", "active": false, "selectable": false }
+            ]
+          }
+        ],
+        "settingsAvailable": false,
+        "quitSupported": false
+      },
+      "expected": [
+        { "kind": "conflict", "label": "Conflicting example settings...", "enabled": false, "checked": false },
+        { "kind": "status", "label": "Status unavailable", "enabled": false, "checked": false },
+        { "kind": "current", "label": "Tile current workspace", "enabled": false, "checked": false },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": false, "checked": false },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": false, "checked": false },
+        { "kind": "output", "label": "Example output 1", "enabled": false, "checked": false },
+        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": true },
+        { "kind": "workspace", "label": "Example workspace 2", "enabled": false, "checked": false },
+        { "kind": "settings", "label": "Settings...", "enabled": false, "checked": false }
+      ]
+    },
+    {
+      "name": "unknown-status-tiled-default-no-outputs-with-quit",
+      "input": {
+        "conflictLabel": null,
+        "statusLabel": null,
+        "currentTiled": false,
+        "defaultTiled": true,
+        "outputs": [],
+        "settingsAvailable": true,
+        "quitSupported": true
+      },
+      "expected": [
+        { "kind": "status", "label": "Status unavailable", "enabled": false, "checked": false },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false },
+        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false }
+      ]
+    }
+  ]
+}
