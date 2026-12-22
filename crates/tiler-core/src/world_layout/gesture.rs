@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::admission::tree_admits_candidate;
 use crate::bounds::is_opaque_id;
 use crate::contract::MAX_REVISION;
 use crate::cursor_targeting::FreshPlacement;
@@ -26,16 +27,16 @@ use super::observation::{domain_observed_known_match, valid_observed_shapes};
 use super::outcome::{DragDropOutcome, DragPreviewOutcome, LayoutFailure, PairOperationFailure};
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::pair_operation::{
-    PairOperationContext, hints_from_observed, pair_geometry_covers_domains, pair_known_windows,
-    pair_observed_known_match, project_pair_geometry, settle_pair_focus_and_prune,
-    sync_pair_source_focus_from_window,
+    PairOperationContext, hidden_for_pair, hints_from_observed, pair_geometry_covers_domains,
+    pair_known_windows, pair_observed_known_match, project_pair_geometry,
+    settle_pair_focus_and_prune, sync_pair_source_focus_from_window,
 };
 use super::projection::project_borrowed_geometry;
 use super::state::{DomainLayout, LayoutConfig, WorldLayout};
 use super::topology::{
-    collect_leaves, validate_domain_topology, validate_domain_topology_with_focus,
+    collect_leaves, collect_node_ids, validate_domain_topology, validate_domain_topology_with_focus,
 };
-use super::tree_edit::remove_leaf_from_tree;
+use super::tree_edit::{insert_tiled, remove_leaf_from_tree};
 
 impl WorldLayout {
     /// Resolve one read-only local drag preview without installing preview
@@ -462,6 +463,145 @@ impl WorldLayout {
                 source_window: mover.clone(),
                 revision: base,
                 prior: resolved.next_prior,
+                prior_domain: target_key,
+            },
+        })
+    }
+
+    /// Resolve one cross-output drag preview against a genuinely empty
+    /// destination: the singleton the explicit send admission commits
+    /// there, without installing a destination session. The caller owns
+    /// the staged fences (readable, unheld, effective tiled view, no
+    /// staged destination windows); this operation re-checks the
+    /// retained side (no observed or retained destination occupant) and
+    /// mirrors the tiled send's ordinary admission gate, so a mover
+    /// whose hints or fixed-size shape the destination does not admit
+    /// as its sole tile previews nothing. The assembled pair is
+    /// converged as a discarded candidate only: no retained layout is
+    /// installed on success or refusal (group allocator burns on the
+    /// trial survive, as everywhere).
+    pub(crate) fn run_empty_pair_drag_preview(
+        &self,
+        ctx: &PairOperationContext<'_>,
+        mover: &WindowId,
+    ) -> Result<DragPreviewOutcome, PairOperationFailure> {
+        let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
+        let source_key = ctx.source_domain.key();
+        let target_key = ctx.target_domain.key();
+        if source_key == target_key {
+            return Err(refuse(RefusalKind::CrossDomainMismatch));
+        }
+        if ctx
+            .observed
+            .iter()
+            .any(|w| w.output == target_key.output && w.workspace == target_key.workspace)
+        {
+            return Err(PairOperationFailure::Assembly(
+                PairAssemblyFailure::TargetUnusable,
+            ));
+        }
+        if let Some(target) = self.domain(&target_key)
+            && (!domain_is_empty(target)
+                || target.bounds != ctx.target_domain.bounds
+                || target.gap != ctx.target_domain.gap)
+        {
+            return Err(PairOperationFailure::Assembly(
+                PairAssemblyFailure::TargetUnusable,
+            ));
+        }
+
+        let mut pair = self.assemble_pair(ctx.source_domain, ctx.target_domain, false)?;
+        let observed: Vec<ObservedWindow> = ctx
+            .observed
+            .iter()
+            .map(observed_window_from_engine)
+            .collect();
+        let hidden = hidden_for_pair(&pair, &observed, ctx.closed);
+        let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
+        self.converge_pair(&mut pair, &observed, focus, &hidden)?;
+        for window in ctx.closed {
+            pair.forget_minimized_slot(window);
+        }
+        if !domain_is_empty(&pair.target) {
+            return Err(PairOperationFailure::Assembly(
+                PairAssemblyFailure::TargetUnusable,
+            ));
+        }
+        sync_pair_source_focus_from_window(&mut pair, ctx.observed_focus);
+        sync_pair_source_focus_from_window(&mut pair, mover);
+
+        let hints = hints_from_observed(&observed);
+        let (source_leaf, base) = begin_pair_drag_validated(
+            &pair,
+            mover,
+            &observed,
+            &hints,
+            self.config.fixed_size_admission,
+        )
+        .map_err(PairOperationFailure::Layout)?;
+
+        let source_key = pair.source_key();
+        let target_key = pair.target_key();
+
+        // Ordinary singleton admission exactly as the tiled send tail:
+        // insert the mover leaf into the empty target tree and require
+        // the hinted projection to admit it. Anything else (fixed-size
+        // or infeasible hints) previews nothing rather than a shape the
+        // committed drop would not publish as the sole tile.
+        let mut node_ids = BTreeSet::new();
+        if let Some(tree) = &pair.source.tree {
+            collect_node_ids(tree, &mut node_ids);
+        }
+        let axis = self.policy.admission_axis_for_rect(&pair.target.bounds);
+        let singleton_tree = insert_tiled(
+            self.policy.as_ref(),
+            &self.group_alloc,
+            None,
+            None,
+            source_leaf.clone(),
+            axis,
+            &mut node_ids,
+        )
+        .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
+        let target_links = BTreeMap::from([(source_leaf.clone(), mover.clone())]);
+        if !tree_admits_candidate(
+            &singleton_tree,
+            pair.target.bounds,
+            pair.target.gap,
+            &hints,
+            &target_links,
+        ) {
+            return Err(refuse(RefusalKind::NotTiled));
+        }
+
+        let preview_leaves = BTreeMap::from([(mover.clone(), source_leaf.clone())]);
+        let desired_geometry = project_borrowed_geometry(
+            &target_key,
+            &singleton_tree,
+            &preview_leaves,
+            pair.target.bounds,
+            pair.target.gap,
+            &hints,
+        )
+        .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
+        let proposed_rect = desired_geometry
+            .iter()
+            .find(|g| g.leaf == source_leaf)
+            .map(|g| g.rect)
+            .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
+
+        Ok(DragPreviewOutcome {
+            base_revision: base,
+            domain: target_key.clone(),
+            source_domain: source_key.clone(),
+            target_window: mover.clone(),
+            proposed_rect,
+            hover: DragHoverPrior {
+                domain: source_key,
+                source_leaf,
+                source_window: mover.clone(),
+                revision: base,
+                prior: None,
                 prior_domain: target_key,
             },
         })

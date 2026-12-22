@@ -60,9 +60,9 @@ class BrokerEvalTransport implements GnomeDbusTransport {
         });
     }
 
-    static start(): BrokerEvalTransport {
+    static start(host: "kde" | "gnome" = "kde"): BrokerEvalTransport {
         return new BrokerEvalTransport(
-            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval"], {
+            spawn("cargo", ["run", "--offline", "-q", "-p", "tiler-broker", "--example", "broker_world_eval", "--", "--host", host], {
                 cwd: repoRoot(),
                 stdio: ["pipe", "pipe", "pipe"],
             }),
@@ -945,6 +945,73 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             assert.equal(settled?.ws, secondaryWs);
             const boundRow = cap3.value.reply.workspaces.find((w) => w.out === "out-b" && w.id === secondaryWs);
             assert.equal(boundRow?.bind, "native-a", "landing binds the formerly empty secondary to the observed proxy");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("previews a drag onto an empty secondary once Mutter rehomes the mover", async () => {
+        const transport = BrokerEvalTransport.start("gnome");
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only", nativeDynamicRoster: true }));
+            assert.equal((await client.handshake()).status, "ok");
+            const st = await client.settings([["mode", "per-output-local"], ["focusFollowsCursor", false]]);
+            assert.equal(st.status, "ok", JSON.stringify(st));
+            const emptyReport = twoOutputReport(EMPTY_SECONDARY_NATIVE);
+            const winA = emptyReport.windows[0];
+            assert.ok(winA !== undefined);
+            const start = [winA.rectV4.x, winA.rectV4.y, winA.rectV4.w, winA.rectV4.h] as const;
+            const capture = async (
+                report: WorldReportV4Input,
+                phase: "updated" | "released" | null,
+                cursor: readonly [number, number],
+            ) => {
+                const inner = buildWorldReportV4InnerJson(phase === null ? report : {
+                    ...report,
+                    gestureIngress: {
+                        win: "win-a", kind: "move", phase, id: "1", cursor,
+                        startCursor: [40, 40], esc: false, modal: false, start,
+                    },
+                });
+                assert.ok(inner !== null);
+                const outcome = await client.capture(inner);
+                assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+                if (outcome.status !== "ok") {
+                    throw new Error("capture refused");
+                }
+                return outcome.value.reply;
+            };
+            await capture(emptyReport, null, [40, 40]);
+            await capture(emptyReport, "updated", [40, 40]);
+
+            // The scoped static row names the mover's proxy desktop but
+            // never a current one.
+            const crossed = twoOutputReport(
+                { out: "out-b", order: ["native-a"], current: "", occupancy: [{ native: "native-a", count: null }] },
+                {
+                    windows: [{
+                        ...winA,
+                        out: "out-b",
+                        rectV4: { ...winA.rectV4, x: SECONDARY_FULL.x + 100, y: SECONDARY_FULL.y + 100 },
+                        nativeWsV4: "native-a",
+                        onAllDesktops: null,
+                    }],
+                },
+            );
+            await capture(crossed, "updated", [2500, 500]);
+            const hover = await capture(crossed, "updated", [2510, 500]);
+            const preview = hover.dragPreview;
+            assert.ok(preview !== null, "the empty secondary publishes a preview");
+            assert.equal(preview.domainOut, "out-b");
+            assert.equal(preview.win, "win-a");
+            const row = hover.workspaces.find((w) => w.out === "out-b" && w.id === preview.domainWs);
+            assert.equal(row?.bind, "native-a", "the adapter can prove the destination workspace");
+
+            const released = await capture(crossed, "released", [2510, 500]);
+            assert.equal(released.gestureSettled?.committed, true);
+            const dropped = released.windows.find((w) => w.win === "win-a");
+            assert.equal(dropped?.out, "out-b");
+            assert.deepEqual(dropped.frame, preview.rect, "the preview is where the drop lands");
         } finally {
             await transport.close();
         }

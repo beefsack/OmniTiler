@@ -1371,9 +1371,21 @@ impl WorldTransaction<'_> {
             return;
         }
         let target = &preview.target;
+        // Cross-output empty-destination previews target the mover
+        // itself: the shielded homing keeps the mover on the source
+        // until release, so the destination-neighbor checks cannot
+        // hold. The empty eligibility fences are rechecked on every
+        // prune (including omitted-ingress reports), so a destination
+        // that filled, turned floating, or lost mover focus since the
+        // preview published clears it. Every other neighbor fence
+        // (live fact, derived eligibility) still applies below.
+        let self_target = preview.domain != retained.home
+            && *target == retained.window
+            && self.gesture_empty_dest_eligible(retained, &preview.domain, held_scopes);
         let neighbor_valid = !self.world.staged.closes.contains(target)
-            && self.world.staged.homing.get(target) == Some(&preview.domain)
-            && domain_report.windows.iter().any(|w| &w.window == target)
+            && (self_target
+                || (self.world.staged.homing.get(target) == Some(&preview.domain)
+                    && domain_report.windows.iter().any(|w| &w.window == target)))
             && self
                 .world
                 .staged
@@ -1396,9 +1408,115 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Whether the pointer destination may preview as the genuine empty
+    /// singleton the send drop commits: a readable, unheld, effective
+    /// tiled view with no staged occupant (no windows, minimized, or
+    /// unreadable facts), the mover as the source's effective operation
+    /// focus (the send admission's focus fence), the primary-only
+    /// static follow fence the send head applies, and no outstanding
+    /// window flight for the mover or migration owning the destination
+    /// cell. Every other pair refusal keeps the session held with no
+    /// overlay; the prune rechecks this on self-target previews.
+    fn gesture_empty_dest_eligible(
+        &self,
+        retained: &RetainedGesture,
+        pointer_key: &DomainKey,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> bool {
+        if *pointer_key == retained.home
+            || held_scopes.contains(pointer_key)
+            || held_scopes.contains(&retained.home)
+            || self.world.workspace.is_floating(pointer_key)
+        {
+            return false;
+        }
+        if self.effective_view(&pointer_key.output).as_deref()
+            != Some(pointer_key.workspace.0.as_str())
+        {
+            return false;
+        }
+        let Some(domain) = self
+            .world
+            .staged
+            .domains
+            .iter()
+            .find(|d| d.key == *pointer_key)
+        else {
+            return false;
+        };
+        if !domain.readable
+            || !domain.windows.is_empty()
+            || !domain.minimized.is_empty()
+            || !domain.unreadable.is_empty()
+        {
+            return false;
+        }
+        // The send admission requires the mover to be the source's
+        // effective operation focus; the occupied pair route syncs
+        // focus to the mover, but that authority must not be invented
+        // for the empty send-shaped drop.
+        let Some(source_domain) = self
+            .world
+            .staged
+            .domains
+            .iter()
+            .find(|d| d.key == retained.home)
+        else {
+            return false;
+        };
+        if self.effective_operation_focus(&retained.home, &source_domain.focused) != retained.window
+        {
+            return false;
+        }
+        // Primary-only static follow fence, mirroring the send head:
+        // a follow drop onto a static secondary commits only when the
+        // destination is already shown (a matching echo, or the proved
+        // static shape with no dispatch-time binding change).
+        if self.primary_only_static_output(&pointer_key.output.0) {
+            let retained_view = self.world.workspace.views.get(&pointer_key.output.0);
+            let native_view = self.world.staged.echoes.get(&pointer_key.output.0);
+            let shown = retained_view.map(String::as_str) == Some(pointer_key.workspace.0.as_str())
+                && match native_view.map(String::as_str) {
+                    Some(echo) => echo == pointer_key.workspace.0.as_str(),
+                    None => {
+                        !self
+                            .scratch
+                            .static_bindings_changed
+                            .contains(&pointer_key.output)
+                            && self.static_follow_view_shown(
+                                &pointer_key.output,
+                                &pointer_key.workspace.0,
+                            )
+                    }
+                };
+            if !shown {
+                return false;
+            }
+        }
+        if self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| match &r.target.kind {
+                TransferKind::Window(w) => w == &retained.window,
+                TransferKind::View | TransferKind::Migration => false,
+            })
+        {
+            return false;
+        }
+        !self.world.settlement.retained.iter().any(|r| {
+            matches!(&r.target.kind, TransferKind::Migration)
+                && r.target.target_output == pointer_key.output
+                && r.target.target_workspace == pointer_key.workspace.0
+        })
+    }
+
     /// Resolve one cross-output preview through the shared pair operation:
     /// read-only, never commits preview topology. `None` holds the session
-    /// with no overlay, exactly as before.
+    /// with no overlay, exactly as before. A genuinely empty destination
+    /// (the occupied pair refuses it before resolution) falls back to
+    /// the empty singleton preview the send drop commits.
     fn gesture_pair_preview(
         &mut self,
         retained: &RetainedGesture,
@@ -1440,8 +1558,21 @@ impl WorldTransaction<'_> {
         ) {
             Ok(outcome) => Some(Self::drag_preview_from_outcome(retained.id, outcome)),
             Err(_) => {
-                self.set_drag_preview_trace_reason("pair-engine-refused");
-                None
+                if !self.gesture_empty_dest_eligible(retained, pointer_key, held_scopes) {
+                    self.set_drag_preview_trace_reason("pair-engine-refused");
+                    return None;
+                }
+                match self
+                    .world
+                    .layout
+                    .run_empty_pair_drag_preview(&ctx, &retained.window)
+                {
+                    Ok(outcome) => Some(Self::drag_preview_from_outcome(retained.id, outcome)),
+                    Err(_) => {
+                        self.set_drag_preview_trace_reason("pair-engine-refused");
+                        None
+                    }
+                }
             }
         }
     }

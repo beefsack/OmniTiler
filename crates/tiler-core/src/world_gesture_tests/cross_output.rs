@@ -929,6 +929,736 @@ fn cross_release_to_empty_destination_keeps_send_admission() {
     );
 }
 
+fn engine_with_gap_and_outer(gap: f64, outer: f64) -> WorldEngine {
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![
+            (
+                "gap".to_owned(),
+                crate::connection::RawSettingValue::Number(gap),
+            ),
+            (
+                "outer".to_owned(),
+                crate::connection::RawSettingValue::Number(outer),
+            ),
+        ],
+    )
+    .expect("valid generation")
+}
+
+fn hinted_row(row: &WindowFact) -> WindowFact {
+    let mut row = row.clone();
+    row.hints = Some(crate::size_hints::WindowSizeHints {
+        min_w: Some(400),
+        min_h: Some(300),
+        max_w: None,
+        max_h: None,
+    });
+    row
+}
+
+#[test]
+fn cross_empty_preview_mover_reported_on_source_matches_drop() {
+    // Gapped rig (inner gap 8, outer gap 12): out-b stages no windows.
+    // The preview must name the committed send-drop geometry exactly:
+    // the destination work area inset once by the destination outer
+    // gap, with the mover's hints carried through. The mover fact
+    // stays reported on the source output throughout the hover.
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let seed_facts = vec![
+        fact("win-1", "out-a", r1),
+        hinted_row(&fact("win-2", "out-a", r2)),
+    ];
+    let mut engine = engine_with_gap_and_outer(8.0, 12.0);
+    accepted(
+        &mut engine,
+        &mixed_report(1, 1, seed_facts.clone(), "", None, vec![], true),
+    );
+    accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    let cursor = (3000, 500);
+    let expected = rect(2084, 84, 1872, 992);
+    let previewed = accepted(
+        &mut engine,
+        &mixed_report(
+            3,
+            3,
+            seed_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    let preview = previewed
+        .drag_preview
+        .clone()
+        .expect("empty destination publishes a preview");
+    assert_eq!(preview.domain.output.0, "out-b");
+    assert_eq!(preview.source.output.0, "out-a");
+    assert_eq!(preview.target.0, "win-2");
+    assert_eq!(preview.rect, expected, "preview names the inset singleton");
+    assert!(
+        !engine.world.layout.contains_domain(&preview.domain),
+        "preview creates no destination session"
+    );
+    assert!(
+        previewed
+            .transfers
+            .iter()
+            .all(|t| !matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-2")),
+        "preview creates no transfer"
+    );
+    // Commandless persistence: an omitted-ingress report revalidates
+    // the retained preview through the prune fences and keeps it.
+    let kept = accepted(
+        &mut engine,
+        &mixed_report(4, 4, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    assert_eq!(
+        kept.drag_preview.as_ref(),
+        Some(&preview),
+        "empty preview survives a commandless report"
+    );
+    // Release at the same coordinates with the natively moved frame on
+    // the destination: the committed allocation equals the preview.
+    let mut moved_row = seed_facts[1].clone();
+    moved_row.output = Some(OutputId("out-b".to_owned()));
+    moved_row.rect = Some(rect(2900, 400, r2.w, r2.h));
+    let release_facts = vec![seed_facts[0].clone(), moved_row];
+    let released = accepted(
+        &mut engine,
+        &mixed_report(
+            5,
+            5,
+            release_facts,
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Released,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    assert_eq!(
+        released.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, true)),
+        "empty-destination release commits"
+    );
+    assert_eq!(
+        row_of(&released, "win-2").allocation,
+        Some(expected),
+        "committed drop equals the empty preview"
+    );
+    let transfer = released
+        .transfers
+        .iter()
+        .find(|t| matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-2"))
+        .expect("empty-destination release retains a window transfer");
+    assert_eq!(transfer.target_output.0, "out-b");
+    assert!(transfer.follow, "empty-destination drop follows");
+    // Arrival receipt retires the transfer on the previewed geometry.
+    let mut arrived_row = seed_facts[1].clone();
+    arrived_row.output = Some(OutputId("out-b".to_owned()));
+    arrived_row.rect = Some(expected);
+    let settled = accepted(
+        &mut engine,
+        &mixed_report(
+            6,
+            6,
+            vec![seed_facts[0].clone(), arrived_row],
+            "win-2",
+            None,
+            vec![],
+            true,
+        ),
+    );
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-2")),
+        "arrival receipt retires the empty-destination transfer"
+    );
+    assert_eq!(row_of(&settled, "win-2").allocation, Some(expected));
+}
+
+#[test]
+fn cross_empty_preview_mover_reported_on_destination_matches_drop() {
+    // Same empty destination, but the adapter already reports the
+    // native frame on the destination output mid-hover (the frame
+    // follows the pointer). The preview must still name the singleton
+    // the send drop commits, and the release allocation must equal it.
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let seed_facts = vec![fact("win-1", "out-a", r1), fact("win-2", "out-a", r2)];
+    let mut engine = seed_mixed(seed_facts.clone());
+    accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    let cursor = (3000, 500);
+    let expected = mixed_work("out-b");
+    let mut hover_facts = seed_facts.clone();
+    hover_facts[1].output = Some(OutputId("out-b".to_owned()));
+    hover_facts[1].rect = Some(rect(2900, 400, r2.w, r2.h));
+    let previewed = accepted(
+        &mut engine,
+        &mixed_report(
+            3,
+            3,
+            hover_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    let preview = previewed
+        .drag_preview
+        .clone()
+        .expect("empty destination publishes a preview when reported on it");
+    assert_eq!(preview.domain.output.0, "out-b");
+    assert_eq!(preview.source.output.0, "out-a");
+    assert_eq!(preview.target.0, "win-2");
+    assert_eq!(preview.rect, expected, "preview names the singleton");
+    assert!(
+        !engine.world.layout.contains_domain(&preview.domain),
+        "preview creates no destination session"
+    );
+    assert!(
+        previewed
+            .transfers
+            .iter()
+            .all(|t| !matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-2")),
+        "preview creates no transfer"
+    );
+    let kept = accepted(
+        &mut engine,
+        &mixed_report(4, 4, hover_facts.clone(), "win-2", None, vec![], true),
+    );
+    assert_eq!(
+        kept.drag_preview.as_ref(),
+        Some(&preview),
+        "empty preview survives a commandless report"
+    );
+    let released = accepted(
+        &mut engine,
+        &mixed_report(
+            5,
+            5,
+            hover_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Released,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    assert_eq!(
+        released.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, true)),
+        "empty-destination release commits"
+    );
+    assert_eq!(
+        row_of(&released, "win-2").allocation,
+        Some(expected),
+        "committed drop equals the empty preview"
+    );
+    let mut arrived = hover_facts[1].clone();
+    arrived.rect = Some(expected);
+    let settled = accepted(
+        &mut engine,
+        &mixed_report(
+            6,
+            6,
+            vec![hover_facts[0].clone(), arrived],
+            "win-2",
+            None,
+            vec![],
+            true,
+        ),
+    );
+    assert!(
+        settled
+            .transfers
+            .iter()
+            .all(|t| !matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-2")),
+        "arrival receipt retires the empty-destination transfer"
+    );
+    assert_eq!(row_of(&settled, "win-2").allocation, Some(expected));
+}
+
+#[test]
+fn cross_empty_preview_hover_prior_empty_source_occupied() {
+    // Hover prior sequencing across one gesture: empty out-b, back to
+    // the occupied source, then occupied out-c. Each leg must resolve
+    // its own geometry with no prior steering across destinations,
+    // and the occupied release must land on its previewed slot.
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let r3 = rect(3980, 20, 40, 90);
+    let seed_facts = vec![
+        fact("win-1", "out-a", r1),
+        fact("win-2", "out-a", r2),
+        fact("win-3", "out-c", r3),
+    ];
+    let mut engine = engine_without_gaps();
+    accepted(
+        &mut engine,
+        &migration_report(1, 1, seed_facts.clone(), "", None),
+    );
+    let synced = accepted(
+        &mut engine,
+        &migration_report(2, 2, seed_facts.clone(), "win-2", None),
+    );
+    let empty_cursor = (3000, 500);
+    let empty_reply = accepted(
+        &mut engine,
+        &migration_report(
+            3,
+            3,
+            seed_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(empty_cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+        ),
+    );
+    let empty_preview = empty_reply.drag_preview.expect("empty leg previews");
+    assert_eq!(empty_preview.domain.output.0, "out-b");
+    assert_eq!(empty_preview.rect, mixed_work("out-b"));
+    assert_eq!(empty_preview.target.0, "win-2");
+    let source_alloc = row_of(&synced, "win-1").allocation.expect("win-1 alloc");
+    let source_cursor = (
+        source_alloc.x + source_alloc.w - 2,
+        source_alloc.y + source_alloc.h / 2,
+    );
+    let source_reply = accepted(
+        &mut engine,
+        &migration_report(
+            4,
+            4,
+            seed_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(source_cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+        ),
+    );
+    let source_preview = source_reply.drag_preview.expect("source leg previews");
+    assert_eq!(source_preview.domain.output.0, "out-a");
+    assert_eq!(source_preview.rect, source_alloc);
+    let occ_alloc = row_of(&synced, "win-3").allocation.expect("win-3 alloc");
+    let occ_cursor = (occ_alloc.x + 2, occ_alloc.y + occ_alloc.h / 2);
+    let occ_reply = accepted(
+        &mut engine,
+        &migration_report(
+            5,
+            5,
+            seed_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(occ_cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+        ),
+    );
+    let occ_preview = occ_reply.drag_preview.expect("occupied leg previews");
+    let occ_slot = rect(occ_alloc.x, occ_alloc.y, occ_alloc.w / 2, occ_alloc.h);
+    assert_eq!(occ_preview.domain.output.0, "out-c");
+    assert_eq!(
+        occ_preview.rect, occ_slot,
+        "occupied leg resolves its own slot, unsteered by the empty prior"
+    );
+    assert!(
+        occ_preview
+            .hover
+            .as_ref()
+            .and_then(|h| h.prior.as_ref())
+            .is_none(),
+        "no group-edge prior survives across destinations"
+    );
+    let mut release_facts = seed_facts.clone();
+    release_facts[1].output = Some(OutputId("out-c".to_owned()));
+    release_facts[1].rect = Some(rect(occ_alloc.x + 100, occ_alloc.y + 100, r2.w, r2.h));
+    let released = accepted(
+        &mut engine,
+        &migration_report(
+            6,
+            6,
+            release_facts,
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(occ_cursor),
+                GesturePhase::Released,
+                r2,
+            )),
+        ),
+    );
+    assert_eq!(
+        released.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, true)),
+        "occupied release commits"
+    );
+    assert_eq!(
+        row_of(&released, "win-2").allocation,
+        Some(occ_slot),
+        "occupied release lands on the previewed slot"
+    );
+}
+
+#[test]
+fn cross_empty_preview_refuses_held_destination() {
+    // The empty destination screen row is held: no preview publishes,
+    // and the matching release refuses with the same fence.
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let seed_facts = vec![fact("win-1", "out-a", r1), fact("win-2", "out-a", r2)];
+    let mut engine = seed_mixed(seed_facts.clone());
+    accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    let cursor = (3000, 500);
+    let mut held = mixed_report(
+        3,
+        3,
+        seed_facts.clone(),
+        "win-2",
+        Some(ingress(
+            "win-2",
+            GestureKind::Move,
+            Some(cursor),
+            GesturePhase::Updated,
+            r2,
+        )),
+        vec![],
+        true,
+    );
+    held.screens.retain(|screen| screen.output.0 == "out-a");
+    held.held_screens = vec![crate::world_report::HeldScreenRow {
+        output: OutputId("out-b".to_owned()),
+        ordinal: 1,
+        diagnostic: crate::world_report::RowDiagnostic {
+            scope: crate::world_report::AuthorityScope::Output(OutputId("out-b".to_owned())),
+            row: crate::world_report::RowDiagnosticLane::Screen,
+            id: Some("out-b".to_owned()),
+            kind: crate::world_report::RowDiagnosticKind::Unreadable,
+        },
+    }];
+    let previewed = accepted(&mut engine, &held);
+    assert!(
+        previewed.drag_preview.is_none(),
+        "held destination publishes no empty preview"
+    );
+    let mut release = held.clone();
+    release.request_seq = 4;
+    release.observation_seq = 4;
+    release.request_id = "req-4".to_owned();
+    release.gesture = Some(ingress(
+        "win-2",
+        GestureKind::Move,
+        Some(cursor),
+        GesturePhase::Released,
+        r2,
+    ));
+    release.windows[1].output = Some(OutputId("out-b".to_owned()));
+    release.windows[1].rect = Some(rect(2900, 400, r2.w, r2.h));
+    let released = accepted(&mut engine, &release);
+    assert_eq!(
+        released.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, false)),
+        "held destination release refuses like its preview"
+    );
+}
+
+#[test]
+fn cross_empty_preview_refuses_floating_destination() {
+    // The empty destination workspace is in floating mode: the drop
+    // refuses as floating-dest, so no empty preview may publish.
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let seed_facts = vec![fact("win-1", "out-a", r1), fact("win-2", "out-a", r2)];
+    let mut engine = seed_mixed(seed_facts.clone());
+    let synced = accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    let dest_ws = synced
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-b")
+        .and_then(|row| row.logical_view.clone())
+        .expect("out-b names its view");
+    let dest_key = crate::session::DomainKey {
+        output: OutputId("out-b".to_owned()),
+        workspace: crate::directional::WorkspaceId(dest_ws),
+    };
+    engine.world.floating_scopes.insert(dest_key.clone());
+    engine
+        .world
+        .workspace
+        .tiling
+        .insert(dest_key, crate::world_report::TilingMode::Floating);
+    let cursor = (3000, 500);
+    let previewed = accepted(
+        &mut engine,
+        &mixed_report(
+            3,
+            3,
+            seed_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    assert!(
+        previewed.drag_preview.is_none(),
+        "floating destination publishes no empty preview"
+    );
+    let mut release_facts = seed_facts.clone();
+    release_facts[1].output = Some(OutputId("out-b".to_owned()));
+    release_facts[1].rect = Some(rect(2900, 400, r2.w, r2.h));
+    let released = accepted(
+        &mut engine,
+        &mixed_report(
+            4,
+            4,
+            release_facts,
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Released,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    assert_eq!(
+        released.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, false)),
+        "floating destination release refuses like its preview"
+    );
+}
+
+#[test]
+fn cross_empty_preview_refuses_unfocused_mover() {
+    // The send admission the empty drop falls back to requires the
+    // mover to be the source's effective operation focus. An
+    // unfocused mover must publish no empty preview, and its release
+    // refuses on the same fence.
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let seed_facts = vec![fact("win-1", "out-a", r1), fact("win-2", "out-a", r2)];
+    let mut engine = seed_mixed(seed_facts.clone());
+    accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    let cursor = (3000, 500);
+    let previewed = accepted(
+        &mut engine,
+        &mixed_report(
+            3,
+            3,
+            seed_facts.clone(),
+            "win-1",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    assert!(
+        previewed.drag_preview.is_none(),
+        "unfocused mover publishes no empty preview"
+    );
+    let mut release_facts = seed_facts.clone();
+    release_facts[1].output = Some(OutputId("out-b".to_owned()));
+    release_facts[1].rect = Some(rect(2900, 400, r2.w, r2.h));
+    let released = accepted(
+        &mut engine,
+        &mixed_report(
+            4,
+            4,
+            release_facts,
+            "win-1",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Released,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    assert_eq!(
+        released.gesture_settled.map(|t| (t.id, t.committed)),
+        Some((1, false)),
+        "unfocused mover release refuses like its preview"
+    );
+}
+
+fn seeded_empty_preview() -> (WorldEngine, Vec<WindowFact>, Rect, Rect) {
+    let r1 = rect(10, 50, 40, 90);
+    let r2 = rect(200, 50, 40, 90);
+    let seed_facts = vec![fact("win-1", "out-a", r1), fact("win-2", "out-a", r2)];
+    let mut engine = seed_mixed(seed_facts.clone());
+    accepted(
+        &mut engine,
+        &mixed_report(2, 2, seed_facts.clone(), "win-2", None, vec![], true),
+    );
+    let cursor = (3000, 500);
+    let previewed = accepted(
+        &mut engine,
+        &mixed_report(
+            3,
+            3,
+            seed_facts.clone(),
+            "win-2",
+            Some(ingress(
+                "win-2",
+                GestureKind::Move,
+                Some(cursor),
+                GesturePhase::Updated,
+                r2,
+            )),
+            vec![],
+            true,
+        ),
+    );
+    let preview = previewed.drag_preview.expect("empty preview establishes");
+    assert_eq!(preview.domain.output.0, "out-b");
+    (engine, seed_facts, r1, r2)
+}
+
+#[test]
+fn cross_empty_preview_prune_clears_on_focus_change_without_ingress() {
+    // Commandless persistence is revalidated, not sticky: when focus
+    // moves off the mover, the send drop would refuse, so the next
+    // omitted-ingress report prunes the empty preview.
+    let (mut engine, seed_facts, _r1, _r2) = seeded_empty_preview();
+    let cleared = accepted(
+        &mut engine,
+        &mixed_report(4, 4, seed_facts, "win-1", None, vec![], true),
+    );
+    assert!(
+        cleared.drag_preview.is_none(),
+        "focus change prunes the empty preview with no ingress"
+    );
+}
+
+#[test]
+fn cross_empty_preview_prune_clears_when_destination_occupied_without_ingress() {
+    // A window arriving on the destination mid-gesture makes the
+    // omitted-ingress prune recheck fail: the destination is no
+    // longer genuinely empty.
+    let (mut engine, mut seed_facts, _r1, _r2) = seeded_empty_preview();
+    // A known sibling moves externally onto the destination: its
+    // retained source homing no longer matches the observed screen,
+    // so it homes to the destination's effective view.
+    seed_facts[0].output = Some(OutputId("out-b".to_owned()));
+    seed_facts[0].rect = Some(rect(2100, 90, 40, 90));
+    let cleared = accepted(
+        &mut engine,
+        &mixed_report(4, 4, seed_facts, "win-2", None, vec![], true),
+    );
+    assert!(
+        cleared.drag_preview.is_none(),
+        "occupied destination prunes the empty preview with no ingress"
+    );
+}
+
+#[test]
+fn cross_empty_preview_prune_clears_when_destination_turns_floating_without_ingress() {
+    // The destination workspace flipping to floating mode mid-gesture
+    // likewise prunes the empty preview on the next omitted report.
+    let (mut engine, seed_facts, _r1, _r2) = seeded_empty_preview();
+    let dest_key = crate::session::DomainKey {
+        output: OutputId("out-b".to_owned()),
+        workspace: crate::directional::WorkspaceId(
+            engine
+                .tx_ro(|tx| tx.effective_view(&OutputId("out-b".to_owned())))
+                .expect("out-b names its view"),
+        ),
+    };
+    engine.world.floating_scopes.insert(dest_key.clone());
+    engine
+        .world
+        .workspace
+        .tiling
+        .insert(dest_key, crate::world_report::TilingMode::Floating);
+    let cleared = accepted(
+        &mut engine,
+        &mixed_report(4, 4, seed_facts, "win-2", None, vec![], true),
+    );
+    assert!(
+        cleared.drag_preview.is_none(),
+        "floating destination prunes the empty preview with no ingress"
+    );
+}
+
 #[test]
 fn cross_output_sticky_scope_survives_same_dest_and_clears_on_dest_change() {
     let mut engine = WorldEngine::new_test_bound_with_initial_settings(

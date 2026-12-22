@@ -679,6 +679,61 @@ fn pair_drag_refuses_missing_target_and_preserves_unusable_vs_absent_priority() 
 }
 
 #[test]
+fn empty_pair_preview_never_installs_source_convergence() {
+    // The empty preview is a discarded trial: converging the source
+    // candidate (here the mover's departure from the combined
+    // observation) must not install into retained layout, on success
+    // or on the refusal that follows it.
+    let bounds_a = Rect {
+        x: 0,
+        y: 0,
+        w: 800,
+        h: 400,
+    };
+    let bounds_b = Rect {
+        x: 800,
+        y: 0,
+        w: 800,
+        h: 400,
+    };
+    let key_a = ws_key("out-a", "ws-1");
+    let key_b = ws_key("out-b", "ws-1");
+    let desc_a = domain_desc(&key_a, bounds_a, 0);
+    let desc_b = domain_desc(&key_b, bounds_b, 0);
+
+    let mut layout = WorldLayout::new();
+    let d_a = two_tile_domain(bounds_a, 0, "g-a", [("w1", "a1"), ("w2", "a2")], 2);
+    let orig_a_tree = d_a.tree.clone();
+    layout.domains.insert(key_a.clone(), d_a);
+
+    let obs = vec![eng("w1", &key_a, 0, 400)];
+    let ctx = PairOperationContext {
+        source_domain: &desc_a,
+        target_domain: &desc_b,
+        source_outer_gap: 0,
+        target_outer_gap: Some(0),
+        observed_focus: &win("w1"),
+        observed: &obs,
+        closed: &[],
+    };
+    let err = layout
+        .run_empty_pair_drag_preview(&ctx, &win("w2"))
+        .unwrap_err();
+    assert!(
+        matches!(err, PairOperationFailure::Layout(_)),
+        "absent mover refuses the empty preview, got {err:?}"
+    );
+    let retained = layout.domain(&key_a).expect("source retained");
+    assert_eq!(retained.tree, orig_a_tree, "source topology not installed");
+    assert!(
+        retained.leaves.contains_key(&win("w2")),
+        "source convergence trial discarded"
+    );
+    assert_eq!(retained.accepted_revision, 2);
+    assert!(!layout.contains_domain(&key_b));
+}
+
+#[test]
 fn fresh_empty_cross_source_singleton_preview_and_drop_preserve_ordinary_projection() {
     let mut layout = WorldLayout::new();
     let key_a = ws_key("out-a", "ws-1");
