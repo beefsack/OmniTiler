@@ -604,10 +604,10 @@ impl WorldTransaction<'_> {
             }
         }
     }
-    /// Re-arm after an accepted core frame-lane transition (float,
-    /// unfloat, sticky on/off/clear, or a new composed float overlay).
-    /// The budget bounds client drift against an unchanged core target.
-    /// Observation gaps, native fact flaps, refusals and no-ops keep it.
+    /// Re-arm for an explicit user correction or an accepted core frame-lane
+    /// transition (float, unfloat, sticky on/off/clear, or a new composed
+    /// float overlay). Observation gaps and native fact flaps keep the
+    /// budget that bounds client drift against an unchanged core target.
     pub(crate) fn reset_frame_burst(&mut self, window: &WindowId) {
         self.world.settlement.frame_bursts.remove(window);
     }

@@ -302,6 +302,267 @@ fn preview_of(reply: &crate::world_report::WorldReplyV4) -> Rect {
     rect
 }
 
+fn secondary_snap_back(phase: GesturePhase, escape: bool) {
+    use crate::connection::{HostCapabilities, NativeSelectorScope, RawSettingValue};
+    use crate::world_report::{
+        FrameAttempt, FramePurpose, FrameSetter, HoldReason, NativeObservation, NativeOccupancy,
+        NativeWorkspaceFact, ScopeAuthority,
+    };
+
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            native_dynamic_roster: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![
+            ("gap".to_owned(), RawSettingValue::Number(0.0)),
+            ("outer".to_owned(), RawSettingValue::Number(0.0)),
+        ],
+    )
+    .expect("valid generation");
+    let start = rect(800, 0, 800, 600);
+    let capture = |seq, ms, output, frame, gesture: Option<GestureIngress>, receipt| {
+        let on_secondary = output == "out-b";
+        let native_fact = |window, output, frame| {
+            let mut row = fact(window, output, frame);
+            row.native_workspace = NativeWorkspaceFact::Value("ws".to_owned());
+            row
+        };
+        let native = |output: &str, count, current: bool| NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: if count > 0 {
+                vec!["ws".to_owned()]
+            } else {
+                vec![]
+            },
+            current_native: current.then(|| "ws".to_owned()),
+            occupancy: if count > 0 {
+                vec![NativeOccupancy {
+                    native: "ws".to_owned(),
+                    count: Some(count),
+                }]
+            } else {
+                vec![]
+            },
+            current_known: current,
+            detached_current: None,
+        };
+        let barrier = gesture
+            .as_ref()
+            .is_some_and(|row| matches!(row.phase, GesturePhase::Started | GesturePhase::Updated));
+        let mut report = report(
+            seq,
+            seq,
+            vec![
+                native_fact("a", "out-a", rect(0, 0, 400, 600)),
+                native_fact("b", "out-a", rect(400, 0, 400, 600)),
+                native_fact("c", output, frame),
+            ],
+            "c",
+            gesture,
+            vec![],
+            true,
+        );
+        report.screens[0].scale = 1.25;
+        report.native = vec![
+            native("out-a", if on_secondary { 2 } else { 3 }, true),
+            native("out-b", u32::from(on_secondary), false),
+        ];
+        report.primary_output = Some(OutputId("out-a".to_owned()));
+        report.gesture_barrier = barrier;
+        report.monotonic_ms = ms;
+        report.frames = receipt;
+        report
+    };
+    let receipt = |id, ms, readback| {
+        vec![FrameAttempt {
+            window: WindowId("c".to_owned()),
+            target: start,
+            disposition: FrameSetter::Accepted,
+            readback: Some(readback),
+            dpi_before: None,
+            dpi_after: None,
+            attempt_id: id,
+            attempt_ms: Some(ms),
+            purpose: FramePurpose::Layout,
+        }]
+    };
+
+    let initial = accepted(
+        &mut engine,
+        &capture(1, 900, "out-b", rect(900, 50, 500, 400), None, vec![]),
+    );
+    assert_eq!(row_of(&initial, "c").effective_frame, Some(start));
+    assert_eq!(
+        row_of(&initial, "c").frame_authority,
+        ScopeAuthority::Controlled
+    );
+    let cancellation = phase == GesturePhase::Cancelled;
+    let first_observed = if cancellation {
+        // Exact readback followed by drift, not a stable client clamp.
+        rect(900, 50, 500, 400)
+    } else {
+        start
+    };
+    let first_readback = accepted(
+        &mut engine,
+        &capture(
+            2,
+            910,
+            "out-b",
+            first_observed,
+            None,
+            receipt(1, 905, start),
+        ),
+    );
+
+    let mut seq = 2;
+    if cancellation {
+        // Spend both writes before the cancelled drag so its regression
+        // cannot pass solely because the refused-release path re-arms.
+        assert_eq!(
+            row_of(&first_readback, "c").frame_authority,
+            ScopeAuthority::Controlled
+        );
+        seq += 1;
+        accepted(
+            &mut engine,
+            &capture(seq, 930, "out-b", start, None, receipt(2, 920, start)),
+        );
+    }
+    // For two refused drags, the first snap-back used to spend the second
+    // write. Exact readback clears pair suppression but not the burst count.
+    for (id, time, release_at, terminal) in [
+        (1, 1000, 1900, GesturePhase::Released),
+        (2, 6000, 10000, phase),
+    ]
+    .into_iter()
+    .skip(usize::from(cancellation))
+    {
+        let moved = rect(840, 25, 740, 550);
+        for (ms, output, frame, cursor, sample_phase) in [
+            (time, "out-b", start, (1200, 300), GesturePhase::Started),
+            (
+                time + 100,
+                "out-a",
+                rect(50, 20, 640, 480),
+                (60, 280),
+                GesturePhase::Updated,
+            ),
+            (
+                release_at - 20,
+                "out-b",
+                moved,
+                (1180, 310),
+                GesturePhase::Updated,
+            ),
+            (release_at, "out-b", moved, (1180, 310), terminal),
+        ] {
+            seq += 1;
+            let mut gesture = ingress_id(
+                "c",
+                GestureKind::Move,
+                Some(cursor),
+                sample_phase,
+                start,
+                id,
+            );
+            gesture.start_cursor = Some((1200, 300));
+            if escape && sample_phase == terminal {
+                let mut stale = gesture.clone();
+                stale.id -= 1;
+                stale.phase = GesturePhase::Updated;
+                stale.esc = true;
+                let ignored = accepted(
+                    &mut engine,
+                    &capture(seq, ms - 5, output, frame, Some(stale), vec![]),
+                );
+                assert_eq!(
+                    row_of(&ignored, "c").frame_authority,
+                    ScopeAuthority::Hold(HoldReason::ConstraintClamp),
+                    "stale Escape must not re-arm the active mover"
+                );
+                seq += 1;
+                gesture.esc = true;
+            }
+            let reply = accepted(
+                &mut engine,
+                &capture(seq, ms, output, frame, Some(gesture), vec![]),
+            );
+            if sample_phase == terminal {
+                assert_eq!(
+                    reply.gesture_settled.map(|row| (row.id, row.committed)),
+                    Some((id, false))
+                );
+                let row = row_of(&reply, "c");
+                assert_eq!(row.output.0, "out-b");
+                assert_eq!(row.effective_frame, Some(start));
+                assert_eq!(
+                    row.frame_authority,
+                    ScopeAuthority::Controlled,
+                    "drag {id} must snap back in its terminal reply"
+                );
+            }
+        }
+        seq += 1;
+        let observed = if id == 2 && !cancellation {
+            rect(start.x, start.y, start.w - 75, start.h)
+        } else {
+            start
+        };
+        // The adapter writes the terminal target and reports its readback.
+        let subsequent = accepted(
+            &mut engine,
+            &capture(
+                seq,
+                release_at + 20,
+                "out-b",
+                observed,
+                None,
+                receipt(id + 1, release_at + 10, observed),
+            ),
+        );
+        if observed != start {
+            // One write after release establishes a real stable clamp. It
+            // must hold even on later captures after the burst quiet period.
+            assert_eq!(
+                row_of(&subsequent, "c").frame_authority,
+                ScopeAuthority::Hold(HoldReason::ConstraintClamp)
+            );
+            let quiet = accepted(
+                &mut engine,
+                &capture(seq + 1, release_at + 1500, "out-b", observed, None, vec![]),
+            );
+            assert_eq!(row_of(&quiet, "c").effective_frame, Some(start));
+            assert_eq!(
+                row_of(&quiet, "c").frame_authority,
+                ScopeAuthority::Hold(HoldReason::ConstraintClamp)
+            );
+        }
+    }
+}
+
+#[test]
+fn refused_cross_output_gesture_rearms_snap_back_and_still_settles_clamp() {
+    secondary_snap_back(GesturePhase::Released, false);
+}
+
+#[test]
+fn cancelled_cross_output_gesture_rearms_snap_back() {
+    secondary_snap_back(GesturePhase::Cancelled, false);
+}
+
+#[test]
+fn escaped_cross_output_gesture_rearms_snap_back() {
+    secondary_snap_back(GesturePhase::Cancelled, true);
+}
+
 // --- Pure release-intent derivation (moved Windows policy) ---
 
 #[test]

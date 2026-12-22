@@ -93,6 +93,38 @@ impl WorldTransaction<'_> {
         format!("gesture-{}", retained.id)
     }
 
+    /// Escape unshields before the sweep, but its snap-back re-arms after
+    /// frame settlement so a delayed pre-gesture receipt cannot veto it.
+    pub(crate) fn gesture_cancel_esc(&mut self) -> Option<WindowId> {
+        let ingress = self
+            .world
+            .staged
+            .observation
+            .gesture
+            .as_ref()
+            .filter(|ingress| ingress.esc)?;
+        let id = ingress.id;
+        let cancelled = self
+            .world
+            .gesture
+            .retained
+            .take_if(|retained| retained.window == ingress.window && retained.id == id);
+        self.record_gesture_terminal(id, false);
+        if let Some(retained) = cancelled {
+            self.world.gesture.drag_preview = None;
+            self.set_drag_preview_trace_reason("esc-clear");
+            Some(retained.window)
+        } else {
+            let reason = if self.world.gesture.drag_preview.is_some() {
+                "esc-stale-preserved"
+            } else {
+                "esc-stale"
+            };
+            self.set_drag_preview_trace_reason(reason);
+            None
+        }
+    }
+
     /// Bind one report's normalized gesture ingress to a retained session
     /// (stage 4a, observation half). Runs after staging but before
     /// settlement and the sweep, so the sweep converges with the shielded
@@ -119,27 +151,15 @@ impl WorldTransaction<'_> {
     ///   and records without binding (no shield for a dead gesture).
     pub(crate) fn gesture_bind(&mut self, held_scopes: &BTreeSet<DomainKey>) -> bool {
         let staged_seq = self.world.staged.observation.observation_seq;
-        let ingress_owned = self.world.staged.observation.gesture.clone();
-        let ingress = match ingress_owned.as_ref() {
-            Some(ingress) if ingress.esc => {
-                // Host-owned Esc/cancel fact clears only the matching
-                // retained session, immediately, even before the sweep. A
-                // stale Esc for another id never clears a newer session,
-                // but still consumes its own id so a retry stays dead.
-                if let Some(retained) = self.world.gesture.retained.clone()
-                    && retained.window == ingress.window
-                    && retained.id == ingress.id
-                {
-                    self.world.gesture.retained = None;
-                    self.world.gesture.drag_preview = None;
-                    self.record_gesture_terminal(ingress.id, false);
-                } else {
-                    self.record_gesture_terminal(ingress.id, false);
-                }
-                return false;
-            }
-            Some(ingress) => ingress,
-            None => return false,
+        let Some(ingress) = self
+            .world
+            .staged
+            .observation
+            .gesture
+            .clone()
+            .filter(|row| !row.esc)
+        else {
+            return false;
         };
         if self.gesture_replayed(ingress.id) {
             // Consumed replay, terminal or not (id 0 included: the
@@ -189,7 +209,7 @@ impl WorldTransaction<'_> {
             self.set_drag_preview_trace_reason("bind-no-home");
             return false;
         };
-        if !self.gesture_start_valid(ingress, &home, held_scopes) {
+        if !self.gesture_start_valid(&ingress, &home, held_scopes) {
             if matches!(
                 ingress.phase,
                 GesturePhase::Released | GesturePhase::Cancelled
@@ -249,33 +269,10 @@ impl WorldTransaction<'_> {
         issue: &crate::world_engine::EventIssue,
         held_scopes: &mut BTreeSet<DomainKey>,
     ) -> GestureOutcome {
-        let ingress = match self.world.staged.observation.gesture.clone() {
-            Some(ingress) if ingress.esc => {
-                // Host-owned Esc/cancel fact: clears only the matching
-                // session regardless of phase. Never commits; the native
-                // move already restored. A stale Esc still consumes its
-                // own id so a retry stays dead, but never clears newer.
-                if let Some(retained) = self.world.gesture.retained.clone()
-                    && retained.window == ingress.window
-                    && retained.id == ingress.id
-                {
-                    self.world.gesture.retained = None;
-                    self.world.gesture.drag_preview = None;
-                    self.record_gesture_terminal(ingress.id, false);
-                    self.set_drag_preview_trace_reason("esc-clear");
-                    return GestureOutcome::Settled { committed: false };
-                }
-                self.record_gesture_terminal(ingress.id, false);
-                if self.world.gesture.drag_preview.is_some() {
-                    self.set_drag_preview_trace_reason("esc-stale-preserved");
-                } else {
-                    self.set_drag_preview_trace_reason("esc-stale");
-                }
-                return GestureOutcome::Absent;
-            }
-            Some(ingress) => Some(ingress),
-            None => None,
-        };
+        let ingress = self.world.staged.observation.gesture.clone();
+        if ingress.as_ref().is_some_and(|row| row.esc) {
+            return GestureOutcome::Absent;
+        }
         match (self.world.gesture.retained.clone(), ingress) {
             (None, None) => {
                 self.world.gesture.drag_preview = None;
@@ -361,17 +358,35 @@ impl WorldTransaction<'_> {
                     GesturePhase::Started | GesturePhase::Updated => {
                         self.gesture_updated(&ingress, held_scopes)
                     }
-                    GesturePhase::Released => self.gesture_released(issue, &ingress, held_scopes),
+                    GesturePhase::Released => {
+                        let outcome = self.gesture_released(issue, &ingress, held_scopes);
+                        if matches!(outcome, GestureOutcome::Settled { committed: false }) {
+                            self.rearm_gesture_snap_back(&retained.window);
+                        }
+                        outcome
+                    }
                     GesturePhase::Cancelled => {
                         self.world.gesture.retained = None;
                         self.world.gesture.drag_preview = None;
                         self.record_gesture_terminal(retained.id, false);
                         self.set_drag_preview_trace_reason("cancelled");
+                        self.rearm_gesture_snap_back(&retained.window);
                         GestureOutcome::Settled { committed: false }
                     }
                 }
             }
         }
+    }
+
+    pub(crate) fn rearm_gesture_snap_back(&mut self, window: &WindowId) {
+        if self.world.staged.closes.contains(window) {
+            return;
+        }
+        // User motion starts a new correction, not client drift in the
+        // previous frame burst. Fresh snap-back feedback can still clamp;
+        // keep learned minima and the consumed-attempt watermark intact.
+        self.world.settlement.frames.remove(window);
+        self.reset_frame_burst(window);
     }
 
     /// Validate one gesture start: exact known lifetime, readable fact,

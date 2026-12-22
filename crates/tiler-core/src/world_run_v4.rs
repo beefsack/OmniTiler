@@ -374,6 +374,7 @@ impl WorldTransaction<'_> {
         self.converge_logical_pre();
         self.settle_views_pre();
         self.build_staged_domains();
+        let escaped = self.gesture_cancel_esc();
         self.gesture_bind(&BTreeSet::new());
         self.settle_rest(report.command.as_ref(), issue, consumed);
         self.build_staged_domains();
@@ -384,6 +385,9 @@ impl WorldTransaction<'_> {
             predecessor,
         });
         self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::Frames);
+        if let Some(window) = escaped {
+            self.rearm_gesture_snap_back(&window);
+        }
         self.world.floating_scopes = self
             .world
             .staged
