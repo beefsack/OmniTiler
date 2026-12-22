@@ -113,7 +113,13 @@ fn serve_gnome_capture_endpoint(
     std::path::PathBuf,
 ) {
     let root = fresh_intent_root().expect("create capture-pause intent root");
-    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone());
+    // Keep handshakes on the test shortcut backend and an isolated
+    // ledger: these tests assert bootstrap ordering only, and the
+    // production reapply would do real-session/GSettings work before
+    // the reply.
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone())
+        .with_shortcut_preimage_path(shortcut_ledger_path(&root))
+        .with_shortcut_backend_for_test(Arc::new(|_, _, _| Ok(())));
     let capture = endpoint.capture_pause.clone();
     let (server, auth, observer) = serve_world_armed(bus, endpoint);
     (server, auth, observer, capture, root)
