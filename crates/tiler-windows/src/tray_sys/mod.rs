@@ -14,8 +14,8 @@
 //!
 //! Menu commands: the top conflict row and Settings spawn the existing
 //! `omnitiler settings` UI as a detached child (the per-user singleton
-//! mutex brings an open window forward instead); Stop sets an atomic the
-//! owner loop polls next to its own stop request, so Stop follows the normal
+//! mutex brings an open window forward instead); Quit sets an atomic the
+//! owner loop polls next to its own stop request, so Quit follows the normal
 //! owner cleanup (ledger reveal, Snap restore, watcher stop). Proof owners
 //! never create this window.
 //!
@@ -27,7 +27,7 @@
 //! at most one live owner (hence at most one live icon).
 //!
 //! Stable automation surface: window class `OmniTilerTray`, menu ids
-//! 1001 (conflict), 1003 (Settings), 1004 (Stop), first-run prompt title
+//! 1001 (conflict), 1003 (Settings), 1004 (Quit), first-run prompt title
 //! `OmniTiler - First Run`.
 //!
 //! GUID cross-process semantics (Microsoft Learn, `NOTIFYICONDATAW` plus the
@@ -298,18 +298,22 @@ mod tests {
     fn menu_model_projects_cached_conflict_visibility() {
         use crate::tray::{WorkspaceMenu, status_line};
         let workspace = WorkspaceMenu::new(Some(true), true);
-        let shown = menu_items(true, &status_line("saved:2"), workspace);
-        let hidden = menu_items(false, &status_line("saved:2"), workspace);
-        let visible_of = |items: &Vec<crate::tray::MenuItem>| {
-            items.iter().find_map(|item| match item {
-                crate::tray::MenuItem::Command { id, visible, .. } if *id == MENU_ID_CONFLICT => {
-                    Some(*visible)
-                }
-                _ => None,
+        let shown = menu_items(true, &status_line("saved:2"), workspace, &[], true);
+        let hidden = menu_items(false, &status_line("saved:2"), workspace, &[], true);
+        let has_conflict = |items: &Vec<crate::tray::MenuItem>| {
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    crate::tray::MenuItem::Command {
+                        id: MENU_ID_CONFLICT,
+                        ..
+                    }
+                )
             })
         };
-        assert_eq!(visible_of(&shown), Some(true));
-        assert_eq!(visible_of(&hidden), Some(false));
+        // The conflict row exists only while conflicts are unresolved.
+        assert!(has_conflict(&shown));
+        assert!(!has_conflict(&hidden));
         assert!(shown.iter().any(|item| matches!(
             item,
             crate::tray::MenuItem::Command {

@@ -8,17 +8,17 @@
 //! the icon add/remove gate (duplicate-add refusal plus MODIFY-first
 //! TaskbarCreated recovery).
 //!
-//! KDE parity sources: `crates/omnitiler/src/tray.rs` (disabled
-//! status row, conflict warning overlay plus a top `Conflicting KDE
-//! settings...` row opening Settings, left-click opens the menu) and
-//! `docs/reference-cosmic-tray-menu.md` (status/menu/Settings shape). Windows
-//! differences are explicit:
+//! The popup menu follows the shared app menu
+//! (`docs/decisions/settings.md#shared-app-menu`): the portable model
+//! builds its rows through core `app_menu_rows`, so labels, order and
+//! enabled/checked rules match every platform. Windows differences are
+//! explicit:
 //!
-//! - KDE parity: a current-workspace tiled checkbox plus new-workspace
-//!   Tiled/Floating default choices. The checkbox reflects the core logical
-//!   tiling mode for the current view; a missing current scope disables only
-//!   the checkbox while the default choices stay usable. Only the default
-//!   persists.
+//! - The current-workspace checkbox reflects the core logical tiling
+//!   mode for the current view; a missing current scope disables only
+//!   the checkbox while the default choices stay usable. Only the
+//!   default persists. `Quit` is the graceful stop row (the same
+//!   internal stop routing the CLI `stop` command uses).
 //! - The conflict row names Windows OS shortcut conflicts (there is no
 //!   `kwinrc [Windows]` edge-key analogue on Windows).
 //! - The warning fires only for kept effective bindings with known-unresolved
@@ -35,6 +35,10 @@
 //! removes it with `NIM_DELETE`, recovery deletes a crash ghost by the stable
 //! project GUID under the lease, and the single-owner ledger lease guarantees
 //! at most one live owner (hence at most one live icon).
+
+use tiler_core::app_menu::{
+    AppMenuInput, AppMenuOutput, AppMenuRow, AppMenuRowKind, AppMenuWorkspace, app_menu_rows,
+};
 
 use crate::settings::{Settings, apply_preset, effective_bindings};
 
@@ -60,7 +64,8 @@ pub const MENU_ID_CONFLICT: u32 = 1001;
 pub const MENU_ID_STATUS: u32 = 1002;
 /// Menu command: open the existing native Settings window.
 pub const MENU_ID_SETTINGS: u32 = 1003;
-/// Menu command: graceful owner stop through the normal cleanup path.
+/// Menu command: the `Quit` row; graceful owner stop through the normal
+/// cleanup path.
 pub const MENU_ID_STOP: u32 = 1004;
 /// Menu command: toggle tiling for the current workspace (session-only).
 pub const MENU_ID_WORKSPACE_TOGGLE: u32 = 1005;
@@ -69,18 +74,11 @@ pub const MENU_ID_DEFAULT_TILED: u32 = 1006;
 /// Menu command: new workspaces start floating (persisted default).
 pub const MENU_ID_DEFAULT_FLOATING: u32 = 1007;
 
-/// Top conflict row label (KDE names its `[Windows]` edge keys here; Windows
-/// names OS shortcut conflicts instead).
+/// Top conflict row label, the one platform-named label the shared menu
+/// allows (KDE names its `[Windows]` edge keys here; Windows names OS
+/// shortcut conflicts instead). Every other row label is minted by core
+/// `app_menu_rows`.
 pub const CONFLICT_LABEL: &str = "Conflicting Windows settings...";
-/// Settings row label.
-pub const SETTINGS_LABEL: &str = "Settings...";
-/// Stop row label.
-pub const STOP_LABEL: &str = "Stop";
-/// Current-workspace tiling checkbox label (checked means tiled).
-pub const WORKSPACE_TOGGLE_LABEL: &str = "Tiling for current workspace";
-/// New-workspace default choice labels (exactly one checked).
-pub const DEFAULT_TILED_LABEL: &str = "New workspaces: Tiled";
-pub const DEFAULT_FLOATING_LABEL: &str = "New workspaces: Floating";
 
 /// Generated notification-icon raster sizes (square, px): 16 at 100%
 /// DPI, then the 125%/150%/200% steps. See the tiling-glyph section.
@@ -574,18 +572,71 @@ pub fn unresolved_conflicts(
 // Menu model.
 // ---------------------------------------------------------------------------
 
-/// One popup-menu entry in top-to-bottom order.
+/// One popup-menu entry in top-to-bottom order. Absent rows (no conflict,
+/// no output groups) simply never appear; there is no hidden-row state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuItem {
     Command {
         id: u32,
         label: String,
         enabled: bool,
-        visible: bool,
-        /// Checked presentation (tiled checkbox, default radios).
+        /// Checked presentation (tiled checkbox, default radios, active
+        /// workspace rows).
         checked: bool,
     },
+    /// Disabled output heading naming the group below it (not a command;
+    /// menu tracking never returns it).
+    Heading {
+        label: String,
+    },
     Separator,
+}
+
+/// One workspace row of a tray-menu output group: the opaque workspace id
+/// (routing identity, never displayed), whether it is the active row
+/// (checked), and whether it is selectable (enabled). Display labels are
+/// minted `Workspace N` within the group by [`menu_items`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceMenuRow {
+    pub id: String,
+    pub active: bool,
+    pub selectable: bool,
+}
+
+/// One output group of the tray menu: the opaque output id (the routing
+/// identity of its workspace rows), the heading label rendered verbatim
+/// above them, and the workspace rows in menu order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputMenuGroup {
+    pub output: String,
+    pub heading: String,
+    pub workspaces: Vec<WorkspaceMenuRow>,
+}
+
+/// Total workspace rows across the groups: the flat render-order count
+/// the pick resolver bounds pager ids against.
+#[must_use]
+pub fn workspace_row_count(outputs: &[OutputMenuGroup]) -> usize {
+    outputs.iter().map(|group| group.workspaces.len()).sum()
+}
+
+/// `(output, workspace)` identity of flat render-order workspace row
+/// `flat_index` across the groups, or `None` when out of range. A menu
+/// pick routes through this mapping, so its order must match the order
+/// [`menu_items`] assigns native workspace ids in.
+#[must_use]
+pub fn workspace_identity_at(
+    outputs: &[OutputMenuGroup],
+    flat_index: usize,
+) -> Option<(&str, &str)> {
+    let mut rest = flat_index;
+    for group in outputs {
+        if rest < group.workspaces.len() {
+            return Some((&group.output, &group.workspaces[rest].id));
+        }
+        rest -= group.workspaces.len();
+    }
+    None
 }
 
 /// Workspace section of the tray menu: the current-workspace tiled state
@@ -645,99 +696,99 @@ pub fn verify_toggle_scope(rendered: Option<(&str, &str)>, live: Option<(&str, &
     }
 }
 
-/// Build the tray menu: the conflict row (top, only with unresolved
-/// conflicts), the disabled live-status row, the current-workspace tiling
+/// Build the tray menu through the shared app-menu rules
+/// (`tiler_core::app_menu::app_menu_rows`): conflict row (top, only when
+/// `conflict_visible`; enabled exactly when `settings_available`, its
+/// link target), the disabled live-status row, the current-workspace
 /// checkbox (disabled without a readable scope), the new-workspace
-/// Tiled/Floating choices (exactly one checked), then Settings and Stop.
+/// Tiled/Floating choices (exactly one checked; the persisted Windows
+/// default is always known), one disabled heading plus its workspace
+/// rows per output group, Settings, then `Quit` (still `MENU_ID_STOP`
+/// internally, same graceful-stop routing). Workspace rows take native
+/// ids in flat render order across the groups (`1100 + flat index`, see
+/// `crate::tray_pager`); [`workspace_identity_at`] maps a flat index
+/// back to its `(output, workspace)` identity for scoped-select
+/// routing (stale renders refuse at dispatch, like the toggle fence).
+/// Separators are host presentation only: after the status row, before
+/// each output group, and before Settings.
 #[must_use]
 pub fn menu_items(
     conflict_visible: bool,
     status_line: &str,
     workspace: WorkspaceMenu,
+    outputs: &[OutputMenuGroup],
+    settings_available: bool,
 ) -> Vec<MenuItem> {
-    menu_items_with_pager(conflict_visible, status_line, workspace, &[], None)
-}
-
-/// Build the tray menu with the focused-output pager section: one plain row
-/// per workspace id in order, 1-based tentative `Workspace N` labels, with
-/// the active workspace radio-checked. The section sits after the
-/// toggle/default rows and before Settings; it is omitted entirely when
-/// `pager_ids` is empty (unknown focused output). Clicking a row selects
-/// that exact workspace through a scoped select request (stale renders
-/// refuse at dispatch, like the toggle fence).
-#[must_use]
-pub fn menu_items_with_pager(
-    conflict_visible: bool,
-    status_line: &str,
-    workspace: WorkspaceMenu,
-    pager_ids: &[String],
-    pager_active: Option<&str>,
-) -> Vec<MenuItem> {
-    let mut items = vec![
-        MenuItem::Command {
-            id: MENU_ID_CONFLICT,
-            label: CONFLICT_LABEL.to_owned(),
-            enabled: true,
-            visible: conflict_visible,
-            checked: false,
-        },
-        MenuItem::Command {
-            id: MENU_ID_STATUS,
-            label: status_line.to_owned(),
-            enabled: false,
-            visible: true,
-            checked: false,
-        },
-        MenuItem::Separator,
-        MenuItem::Command {
-            id: MENU_ID_WORKSPACE_TOGGLE,
-            label: WORKSPACE_TOGGLE_LABEL.to_owned(),
-            enabled: workspace.current_tiled.is_some(),
-            visible: true,
-            checked: workspace.current_tiled.unwrap_or(false),
-        },
-        MenuItem::Command {
-            id: MENU_ID_DEFAULT_TILED,
-            label: DEFAULT_TILED_LABEL.to_owned(),
-            enabled: true,
-            visible: true,
-            checked: workspace.default_tiled,
-        },
-        MenuItem::Command {
-            id: MENU_ID_DEFAULT_FLOATING,
-            label: DEFAULT_FLOATING_LABEL.to_owned(),
-            enabled: true,
-            visible: true,
-            checked: !workspace.default_tiled,
-        },
-    ];
-    if !pager_ids.is_empty() {
-        items.push(MenuItem::Separator);
-        for (index, id) in pager_ids.iter().enumerate() {
-            items.push(MenuItem::Command {
-                id: crate::tray_pager::menu_id_for_index(index),
-                label: tiler_core::world_presentation::pager_workspace_label(index as u32 + 1),
-                enabled: true,
-                visible: true,
-                checked: pager_active.is_some_and(|active| active == id),
-            });
+    let input = AppMenuInput {
+        conflict_label: conflict_visible.then(|| CONFLICT_LABEL.to_owned()),
+        status_label: Some(status_line.to_owned()),
+        current_tiled: workspace.current_tiled,
+        default_tiled: Some(workspace.default_tiled),
+        outputs: outputs
+            .iter()
+            .map(|group| AppMenuOutput {
+                label: group.heading.clone(),
+                workspaces: group
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| AppMenuWorkspace {
+                        label: tiler_core::world_presentation::pager_workspace_label(
+                            index as u32 + 1,
+                        ),
+                        active: row.active,
+                        selectable: row.selectable,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        settings_available,
+        quit_supported: true,
+    };
+    let command = |id: u32, row: &AppMenuRow<'_>| MenuItem::Command {
+        id,
+        label: row.label.to_owned(),
+        enabled: row.enabled,
+        checked: row.checked,
+    };
+    let fixed_id = |kind: AppMenuRowKind| match kind {
+        AppMenuRowKind::Conflict => MENU_ID_CONFLICT,
+        AppMenuRowKind::Status => MENU_ID_STATUS,
+        AppMenuRowKind::Current => MENU_ID_WORKSPACE_TOGGLE,
+        AppMenuRowKind::DefaultTiled => MENU_ID_DEFAULT_TILED,
+        AppMenuRowKind::DefaultFloating => MENU_ID_DEFAULT_FLOATING,
+        AppMenuRowKind::Settings => MENU_ID_SETTINGS,
+        AppMenuRowKind::Quit => MENU_ID_STOP,
+        AppMenuRowKind::Output | AppMenuRowKind::Workspace => {
+            unreachable!("headings and workspace rows take the grouped path below")
+        }
+    };
+    let mut workspace_flat = 0usize;
+    let mut items = Vec::new();
+    for row in app_menu_rows(&input) {
+        match row.kind {
+            AppMenuRowKind::Status => {
+                items.push(command(MENU_ID_STATUS, &row));
+                items.push(MenuItem::Separator);
+            }
+            AppMenuRowKind::Output => {
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::Heading {
+                    label: row.label.to_owned(),
+                });
+            }
+            AppMenuRowKind::Workspace => {
+                let id = crate::tray_pager::menu_id_for_index(workspace_flat);
+                workspace_flat += 1;
+                items.push(command(id, &row));
+            }
+            AppMenuRowKind::Settings => {
+                items.push(MenuItem::Separator);
+                items.push(command(MENU_ID_SETTINGS, &row));
+            }
+            kind => items.push(command(fixed_id(kind), &row)),
         }
     }
-    items.push(MenuItem::Separator);
-    items.push(MenuItem::Command {
-        id: MENU_ID_SETTINGS,
-        label: SETTINGS_LABEL.to_owned(),
-        enabled: true,
-        visible: true,
-        checked: false,
-    });
-    items.push(MenuItem::Command {
-        id: MENU_ID_STOP,
-        label: STOP_LABEL.to_owned(),
-        enabled: true,
-        visible: true,
-        checked: false,
-    });
     items
 }
 
@@ -764,7 +815,8 @@ pub enum MenuPickOutcome {
     ToggleWorkspace,
     /// Persist the new-workspace default (never a session override).
     PersistDefault { default_tiled: bool },
-    /// Select one pager workspace row (0-based row in the rendered pager).
+    /// Select one workspace row (0-based flat render-order row across the
+    /// output groups).
     SelectWorkspace { index: usize },
     /// Dismissal, disabled status row, unknown id, or a pick discarded by a
     /// racing graceful stop: no spawn, no toggle, no write.
@@ -776,7 +828,7 @@ pub enum MenuPickOutcome {
 /// graceful stop was observed while the menu was open, and
 /// `toggle_available` whether the rendered scope can carry a toggle (live
 /// current scope present, the same fence the native side enforces). A stop
-/// wins over any racing pick except the Stop pick itself (already stopping):
+/// wins over any racing pick except the Quit pick itself (already stopping):
 /// settings spawns, workspace toggles and default persists are discarded so
 /// teardown mutates nothing. Dismissal, the disabled status row and unknown
 /// ids are always noop.
@@ -789,10 +841,12 @@ pub const fn resolve_menu_pick(
     resolve_menu_pick_with_pager(picked, stop_during, toggle_available, 0)
 }
 
-/// Pure post-tracking decision with the pager section: `pager_count` is the
-/// rendered pager row count. Pager rows resolve to `SelectWorkspace` by row;
-/// out-of-range ids stay noop, and a racing stop discards pager picks like
-/// every other pick except Stop itself.
+/// Pure post-tracking decision with the workspace section: `pager_count`
+/// is the rendered workspace row count across all output groups (flat
+/// render order, see [`workspace_identity_at`]). Workspace rows resolve
+/// to `SelectWorkspace` by flat row; out-of-range ids stay noop, and a
+/// racing stop discards workspace picks like every other pick except
+/// Quit itself.
 #[must_use]
 pub const fn resolve_menu_pick_with_pager(
     picked: u32,
@@ -1686,37 +1740,39 @@ mod tests {
     }
 
     #[test]
-    fn menu_hides_conflict_row_without_conflicts() {
+    fn menu_conflict_row_present_only_with_conflicts() {
         let tiled = WorkspaceMenu::new(Some(true), true);
         let with = menu_items(
             !unresolved_conflicts(&authentic(), true, false).is_empty(),
             "Status: Enabled (saved:1)",
             tiled,
+            &[],
+            true,
         );
-        let conflict = with.iter().find_map(|item| match item {
-            MenuItem::Command { id, visible, .. } if *id == MENU_ID_CONFLICT => Some(*visible),
-            _ => None,
-        });
-        assert_eq!(conflict, Some(true));
-        let without = menu_items(false, "Status: Enabled (saved:1)", tiled);
-        let conflict = without.iter().find_map(|item| match item {
-            MenuItem::Command { id, visible, .. } if *id == MENU_ID_CONFLICT => Some(*visible),
-            _ => None,
-        });
-        assert_eq!(conflict, Some(false));
-        // Status row is present but disabled; Settings and Stop are enabled.
-        let status_enabled = without.iter().find_map(|item| match item {
-            MenuItem::Command { id, enabled, .. } if *id == MENU_ID_STATUS => Some(*enabled),
-            _ => None,
-        });
-        assert_eq!(status_enabled, Some(false));
+        // The conflict row is first, platform-named, and enabled (its
+        // target, Settings, is available).
+        assert_eq!(
+            with.first(),
+            Some(&MenuItem::Command {
+                id: MENU_ID_CONFLICT,
+                label: CONFLICT_LABEL.to_owned(),
+                enabled: true,
+                checked: false,
+            })
+        );
+        let without = menu_items(false, "Status: Enabled (saved:1)", tiled, &[], true);
+        // No conflict row at all without conflicts; the shared order is
+        // status, current, both defaults, Settings, Quit.
+        assert!(!without.iter().any(|item| matches!(
+            item,
+            MenuItem::Command { id, .. } if *id == MENU_ID_CONFLICT
+        )));
         let mut ids = Vec::new();
+        let mut labels = Vec::new();
         for item in &without {
-            if let MenuItem::Command {
-                id, visible: true, ..
-            } = item
-            {
+            if let MenuItem::Command { id, label, .. } = item {
                 ids.push(*id);
+                labels.push(label.clone());
             }
         }
         assert_eq!(
@@ -1730,6 +1786,46 @@ mod tests {
                 MENU_ID_STOP
             ]
         );
+        // Exact shared labels: core mints the toggle and Quit rows.
+        assert_eq!(labels[1], "Tile current workspace");
+        assert_eq!(labels[3], "New workspaces: Floating");
+        assert_eq!(labels[4], "Settings...");
+        assert_eq!(labels[5], "Quit");
+        // Status row is present but disabled.
+        let status_enabled = without.iter().find_map(|item| match item {
+            MenuItem::Command { id, enabled, .. } if *id == MENU_ID_STATUS => Some(*enabled),
+            _ => None,
+        });
+        assert_eq!(status_enabled, Some(false));
+    }
+
+    #[test]
+    fn menu_settings_unavailable_disables_conflict_and_settings() {
+        // Shared rule: the conflict row links to Settings, so without
+        // Settings both rows disable; the workspace rows are unaffected.
+        let items = menu_items(
+            true,
+            "Status: Enabled (saved:1)",
+            WorkspaceMenu::new(Some(false), false),
+            &[],
+            false,
+        );
+        let row = |id: u32| {
+            items.iter().find_map(|item| match item {
+                MenuItem::Command {
+                    id: found,
+                    enabled,
+                    checked,
+                    ..
+                } if *found == id => Some((*enabled, *checked)),
+                _ => None,
+            })
+        };
+        assert_eq!(row(MENU_ID_CONFLICT), Some((false, false)));
+        assert_eq!(row(MENU_ID_SETTINGS), Some((false, false)));
+        assert_eq!(row(MENU_ID_WORKSPACE_TOGGLE), Some((true, false)));
+        assert_eq!(row(MENU_ID_DEFAULT_FLOATING), Some((true, true)));
+        assert_eq!(row(MENU_ID_STOP), Some((true, false)));
     }
 
     #[test]
@@ -1740,9 +1836,8 @@ mod tests {
                     id: found,
                     enabled,
                     checked,
-                    visible,
                     ..
-                } if *found == id => Some((*enabled, *checked, *visible)),
+                } if *found == id => Some((*enabled, *checked)),
                 _ => None,
             })
         };
@@ -1751,56 +1846,48 @@ mod tests {
             false,
             "Status: Enabled (saved:1)",
             WorkspaceMenu::new(Some(true), true),
+            &[],
+            true,
         );
-        assert_eq!(
-            entry(&tiled, MENU_ID_WORKSPACE_TOGGLE),
-            Some((true, true, true))
-        );
-        assert_eq!(
-            entry(&tiled, MENU_ID_DEFAULT_TILED),
-            Some((true, true, true))
-        );
-        assert_eq!(
-            entry(&tiled, MENU_ID_DEFAULT_FLOATING),
-            Some((true, false, true))
-        );
+        assert_eq!(entry(&tiled, MENU_ID_WORKSPACE_TOGGLE), Some((true, true)));
+        assert_eq!(entry(&tiled, MENU_ID_DEFAULT_TILED), Some((true, true)));
+        assert_eq!(entry(&tiled, MENU_ID_DEFAULT_FLOATING), Some((true, false)));
         // Floating scope with a floating default: checkbox enabled,
         // unchecked; Floating default checked.
         let floating = menu_items(
             false,
             "Status: Enabled (saved:1)",
             WorkspaceMenu::new(Some(false), false),
+            &[],
+            true,
         );
         assert_eq!(
             entry(&floating, MENU_ID_WORKSPACE_TOGGLE),
-            Some((true, false, true))
+            Some((true, false))
         );
-        assert_eq!(
-            entry(&floating, MENU_ID_DEFAULT_TILED),
-            Some((true, false, true))
-        );
+        assert_eq!(entry(&floating, MENU_ID_DEFAULT_TILED), Some((true, false)));
         assert_eq!(
             entry(&floating, MENU_ID_DEFAULT_FLOATING),
-            Some((true, true, true))
+            Some((true, true))
         );
-        // Missing scope disables only the checkbox; the default choices
-        // stay usable and exactly one stays checked.
+        // Missing scope (unknown current state) disables only the
+        // checkbox; the default choices stay usable and exactly one
+        // stays checked.
         let missing = menu_items(
             false,
             "Status: Enabled (saved:1)",
             WorkspaceMenu::new(None, true),
+            &[],
+            true,
         );
         assert_eq!(
             entry(&missing, MENU_ID_WORKSPACE_TOGGLE),
-            Some((false, false, true))
+            Some((false, false))
         );
-        assert_eq!(
-            entry(&missing, MENU_ID_DEFAULT_TILED),
-            Some((true, true, true))
-        );
+        assert_eq!(entry(&missing, MENU_ID_DEFAULT_TILED), Some((true, true)));
         assert_eq!(
             entry(&missing, MENU_ID_DEFAULT_FLOATING),
-            Some((true, false, true))
+            Some((true, false))
         );
     }
 
@@ -2149,25 +2236,78 @@ mod tests {
         }
     }
 
+    fn output_group(output: &str, heading: &str, rows: &[(&str, bool, bool)]) -> OutputMenuGroup {
+        OutputMenuGroup {
+            output: output.to_owned(),
+            heading: heading.to_owned(),
+            workspaces: rows
+                .iter()
+                .map(|(id, active, selectable)| WorkspaceMenuRow {
+                    id: (*id).to_owned(),
+                    active: *active,
+                    selectable: *selectable,
+                })
+                .collect(),
+        }
+    }
+
     #[test]
-    fn pager_section_orders_rows_with_single_active_radio() {
-        let ids = vec!["ws-a".to_owned(), "ws-b".to_owned(), "ws-c".to_owned()];
-        let items = menu_items_with_pager(
+    fn grouped_outputs_render_headings_and_flat_rows() {
+        // Two groups: an active+selectable and an inactive+unselectable
+        // row on the first, an inactive+selectable and an
+        // active+unselectable row on the second.
+        let groups = vec![
+            output_group(
+                "mon-a",
+                "mon-a",
+                &[
+                    ("ws-a", true, true),
+                    ("ws-b", false, true),
+                    ("ws-c", false, false),
+                ],
+            ),
+            output_group(
+                "mon-b",
+                "mon-b",
+                &[("ws-d", false, true), ("ws-e", true, false)],
+            ),
+        ];
+        let items = menu_items(
             false,
             "Status: Enabled (saved:1)",
             WorkspaceMenu::new(Some(true), true),
-            &ids,
-            Some("ws-b"),
+            &groups,
+            true,
         );
-        // Visible command order: status, toggle, defaults, pager rows in
-        // workspace order, then Settings and Stop (conflict hidden here).
+        let first = crate::tray_pager::MENU_ID_WORKSPACE_FIRST;
+        // Command order: status, toggle, defaults, flat workspace rows
+        // across both groups, Settings, Quit (no conflict here).
         let mut order = Vec::new();
+        let mut headings = Vec::new();
+        let mut workspace_labels = Vec::new();
+        let mut checked_ids = Vec::new();
+        let mut disabled_ids = Vec::new();
         for item in &items {
-            if let MenuItem::Command {
-                id, visible: true, ..
-            } = item
-            {
-                order.push(*id);
+            match item {
+                MenuItem::Heading { label } => headings.push(label.clone()),
+                MenuItem::Command {
+                    id,
+                    label,
+                    enabled,
+                    checked,
+                } => {
+                    order.push(*id);
+                    if *id >= first {
+                        workspace_labels.push(label.clone());
+                        if *checked {
+                            checked_ids.push(*id);
+                        }
+                        if !*enabled {
+                            disabled_ids.push(*id);
+                        }
+                    }
+                }
+                MenuItem::Separator => {}
             }
         }
         assert_eq!(
@@ -2177,51 +2317,61 @@ mod tests {
                 MENU_ID_WORKSPACE_TOGGLE,
                 MENU_ID_DEFAULT_TILED,
                 MENU_ID_DEFAULT_FLOATING,
-                crate::tray_pager::MENU_ID_WORKSPACE_FIRST,
-                crate::tray_pager::MENU_ID_WORKSPACE_FIRST + 1,
-                crate::tray_pager::MENU_ID_WORKSPACE_FIRST + 2,
+                first,
+                first + 1,
+                first + 2,
+                first + 3,
+                first + 4,
                 MENU_ID_SETTINGS,
                 MENU_ID_STOP,
             ]
         );
-        // Exactly the active row is checked, with tentative labels.
-        let mut checked_ids = Vec::new();
-        let mut labels = Vec::new();
-        for item in &items {
-            if let MenuItem::Command {
-                id,
-                checked: is_checked,
-                label,
-                ..
-            } = item
-                && *id >= crate::tray_pager::MENU_ID_WORKSPACE_FIRST
-            {
-                if *is_checked {
-                    checked_ids.push(*id);
-                }
-                labels.push(label.clone());
-            }
-        }
+        assert_eq!(headings, vec!["mon-a", "mon-b"]);
+        // Labels restart per group; exactly each group's active row is
+        // checked, and the unselectable rows are disabled (the second
+        // group's active row is both checked and disabled).
         assert_eq!(
-            checked_ids,
-            vec![crate::tray_pager::MENU_ID_WORKSPACE_FIRST + 1]
+            workspace_labels,
+            vec![
+                "Workspace 1",
+                "Workspace 2",
+                "Workspace 3",
+                "Workspace 1",
+                "Workspace 2"
+            ]
         );
-        assert_eq!(labels, vec!["Workspace 1", "Workspace 2", "Workspace 3"]);
-        // Empty pager omits the section without a stray separator: the
-        // legacy order is unchanged.
-        let legacy = menu_items(
-            false,
-            "Status: Enabled (saved:1)",
-            WorkspaceMenu::new(None, true),
-        );
-        let bare = menu_items_with_pager(
+        assert_eq!(checked_ids, vec![first, first + 4]);
+        assert_eq!(disabled_ids, vec![first + 2, first + 4]);
+        // Flat render order maps back to exact (output, workspace)
+        // identities for scoped-select routing.
+        assert_eq!(workspace_row_count(&groups), 5);
+        for (flat, expected) in [
+            (0, ("mon-a", "ws-a")),
+            (1, ("mon-a", "ws-b")),
+            (2, ("mon-a", "ws-c")),
+            (3, ("mon-b", "ws-d")),
+            (4, ("mon-b", "ws-e")),
+        ] {
+            assert_eq!(workspace_identity_at(&groups, flat), Some(expected));
+        }
+        assert_eq!(workspace_identity_at(&groups, 5), None);
+        // No groups: no headings and no workspace rows at all.
+        let bare = menu_items(
             false,
             "Status: Enabled (saved:1)",
             WorkspaceMenu::new(None, true),
             &[],
-            None,
+            true,
         );
-        assert_eq!(bare, legacy);
+        assert!(
+            !bare
+                .iter()
+                .any(|item| matches!(item, MenuItem::Heading { .. }))
+        );
+        assert!(!bare.iter().any(|item| matches!(
+            item,
+            MenuItem::Command { id, .. } if *id >= first
+        )));
     }
 
     #[test]

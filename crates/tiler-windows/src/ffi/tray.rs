@@ -82,8 +82,9 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::core::GUID;
 
 use crate::tray::{
-    FIRST_RUN_TITLE, TASKBAR_CREATED_MESSAGE, TRAY_CALLBACK_MESSAGE, TRAY_WINDOW_CLASS,
-    ToggleScope, TrayIconState, WorkspaceMenu, first_run_body, menu_items_with_pager, status_line,
+    FIRST_RUN_TITLE, OutputMenuGroup, TASKBAR_CREATED_MESSAGE, TRAY_CALLBACK_MESSAGE,
+    TRAY_WINDOW_CLASS, ToggleScope, TrayIconState, WorkspaceMenu, WorkspaceMenuRow, first_run_body,
+    menu_items, status_line,
 };
 use crate::tray_pager::SelectScope;
 
@@ -915,9 +916,12 @@ struct MenuSnapshot {
     status: String,
     workspace_current: Option<bool>,
     workspace_default: bool,
-    pager_output: Option<String>,
-    pager_ids: Vec<String>,
-    pager_active: Option<String>,
+    /// Output groups for the shared menu, captured from the focused-output
+    /// pager state: at most one group (the genuine focused output, the
+    /// current selection limit), omitted entirely when that output is
+    /// unknown. The heading label is the output key verbatim, matching
+    /// the GNOME host's heading supply.
+    groups: Vec<OutputMenuGroup>,
     stop: Arc<AtomicBool>,
     stop_poll: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     toggle: Arc<Mutex<Option<ToggleScope>>>,
@@ -929,14 +933,33 @@ struct MenuSnapshot {
 }
 
 fn snapshot_of(inner: &Inner) -> MenuSnapshot {
+    // Focused-output selection limit preserved: the synced pager state
+    // names one output (or none), so the snapshot carries that single
+    // group. Every rendered row is selectable (existing behaviour); the
+    // active row is the synced pager-active workspace. Ids without an
+    // output cannot route a pick, so they render no group.
+    let groups = match (&inner.pager_output, inner.pager_ids.is_empty()) {
+        (Some(output), false) => vec![OutputMenuGroup {
+            output: output.clone(),
+            heading: output.clone(),
+            workspaces: inner
+                .pager_ids
+                .iter()
+                .map(|id| WorkspaceMenuRow {
+                    id: id.clone(),
+                    active: inner.pager_active.as_deref() == Some(id.as_str()),
+                    selectable: true,
+                })
+                .collect(),
+        }],
+        _ => Vec::new(),
+    };
     MenuSnapshot {
         conflict_empty: inner.conflict_empty,
         status: inner.status.clone(),
         workspace_current: inner.workspace_current,
         workspace_default: inner.workspace_default,
-        pager_output: inner.pager_output.clone(),
-        pager_ids: inner.pager_ids.clone(),
-        pager_active: inner.pager_active.clone(),
+        groups,
         stop: Arc::clone(&inner.stop),
         stop_poll: inner.stop_poll.clone(),
         toggle: Arc::clone(&inner.toggle),
@@ -950,8 +973,8 @@ fn snapshot_of(inner: &Inner) -> MenuSnapshot {
 
 fn show_menu(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer, MF_BYCOMMAND,
-        MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
+        AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer,
+        MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
         SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
     };
     let tracking_enter = with_inner(hwnd, |inner| inner.menu_tracking);
@@ -965,57 +988,49 @@ fn show_menu(hwnd: HWND) {
         return;
     };
     let cached_workspace = WorkspaceMenu::new(snap.workspace_current, snap.workspace_default);
-    let items = menu_items_with_pager(
+    // Settings is always reachable from this owner (the detached
+    // same-executable Settings window), so the shared menu's Settings
+    // rows stay enabled, as before.
+    let items = menu_items(
         !snap.conflict_empty,
         &status_line(&snap.status),
         cached_workspace,
-        &snap.pager_ids,
-        snap.pager_active.as_deref(),
+        &snap.groups,
+        true,
     );
+    let workspace_count = crate::tray::workspace_row_count(&snap.groups);
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;
     }
     for item in &items {
-        let crate::tray::MenuItem::Command {
-            id,
-            label,
-            enabled,
-            visible,
-            checked,
-        } = item
-        else {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                    menu,
-                    MF_SEPARATOR,
-                    0,
-                    std::ptr::null(),
-                );
+        let (id, flags, text) = match item {
+            crate::tray::MenuItem::Command {
+                id,
+                label,
+                enabled,
+                checked,
+            } => {
+                let pager_row = id
+                    .checked_sub(crate::tray_pager::MENU_ID_WORKSPACE_FIRST)
+                    .is_some_and(|index| (index as usize) < workspace_count);
+                let mut flags = MF_STRING;
+                if *checked && !pager_row {
+                    flags |= MF_CHECKED;
+                }
+                if !enabled {
+                    flags |= MF_DISABLED | MF_GRAYED;
+                }
+                (*id, flags, Some(wide(label)))
             }
-            continue;
+            crate::tray::MenuItem::Heading { label } => {
+                (0, MF_STRING | MF_DISABLED | MF_GRAYED, Some(wide(label)))
+            }
+            crate::tray::MenuItem::Separator => (0, MF_SEPARATOR, None),
         };
-        if !visible {
-            continue;
-        }
-        let pager_row = *id >= crate::tray_pager::MENU_ID_WORKSPACE_FIRST
-            && (((*id - crate::tray_pager::MENU_ID_WORKSPACE_FIRST) as usize)
-                < snap.pager_ids.len());
-        let mut flags = MF_STRING;
-        if *checked && !pager_row {
-            flags |= MF_CHECKED;
-        }
-        if !enabled {
-            flags |= MF_DISABLED | MF_GRAYED;
-        }
-        let text = wide(label);
+        let text_ptr = text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
         unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                menu,
-                flags,
-                *id as usize,
-                text.as_ptr(),
-            );
+            AppendMenuW(menu, flags, id as usize, text_ptr);
         }
     }
     let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -1025,22 +1040,26 @@ fn show_menu(hwnd: HWND) {
         }
         return;
     }
-    if !snap.pager_ids.is_empty()
-        && let Some(active) = snap
-            .pager_active
-            .as_deref()
-            .and_then(|active| snap.pager_ids.iter().position(|id| id == active))
-    {
-        let first = crate::tray_pager::MENU_ID_WORKSPACE_FIRST;
-        unsafe {
-            CheckMenuRadioItem(
-                menu,
-                first,
-                first + snap.pager_ids.len() as u32 - 1,
-                first + active as u32,
-                MF_BYCOMMAND,
-            );
+    // One radio range per output group, over its flat render-order ids:
+    // the active row (if any) carries the bullet, exactly as before for
+    // the single focused-output group.
+    let mut flat_offset = 0u32;
+    for group in &snap.groups {
+        if !group.workspaces.is_empty()
+            && let Some(active) = group.workspaces.iter().position(|row| row.active)
+        {
+            let first = crate::tray_pager::MENU_ID_WORKSPACE_FIRST + flat_offset;
+            unsafe {
+                CheckMenuRadioItem(
+                    menu,
+                    first,
+                    first + group.workspaces.len() as u32 - 1,
+                    first + active as u32,
+                    MF_BYCOMMAND,
+                );
+            }
         }
+        flat_offset += group.workspaces.len() as u32;
     }
     with_inner_mut(hwnd, |inner| {
         inner.menu_tracking = true;
@@ -1119,7 +1138,7 @@ fn show_menu(hwnd: HWND) {
         picked,
         stop_during,
         toggle_available,
-        snap.pager_ids.len(),
+        workspace_count,
     );
     match decision {
         crate::tray::MenuPickOutcome::SpawnSettings => {
@@ -1161,10 +1180,14 @@ fn show_menu(hwnd: HWND) {
             });
         }
         crate::tray::MenuPickOutcome::SelectWorkspace { index } => {
-            if let (Some(output), Some(workspace)) = (snap.pager_output, snap.pager_ids.get(index))
+            // Flat render-order index back to its exact (output,
+            // workspace) identity; the stale-scope fence at dispatch
+            // refuses anything the live state no longer matches.
+            if let Some((output, workspace)) =
+                crate::tray::workspace_identity_at(&snap.groups, index)
                 && let Ok(mut guard) = snap.select.lock()
             {
-                *guard = Some(SelectScope::new(&output, workspace, index as u32 + 1));
+                *guard = Some(SelectScope::new(output, workspace, index as u32 + 1));
             }
         }
         crate::tray::MenuPickOutcome::Noop => {}
