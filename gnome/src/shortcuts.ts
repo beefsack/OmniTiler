@@ -687,7 +687,7 @@ export class GnomeShortcutBinder {
     private readonly unknownProbeReleases = new Map<number, string>();
     private readonly claimedBy = new Map<string, string>();
     private readonly lastStatus = new Map<string, GnomeShortcutActionStatus>();
-    private readonly changedIds: Array<{ readonly token: string; readonly id: number }> = [];
+    private readonly changedIds: number[] = [];
     private readonly handlers = new Map<string, (...args: readonly unknown[]) => void>();
     private readonly commandContext: ShortcutCommandContext;
     private paused = false;
@@ -747,10 +747,21 @@ export class GnomeShortcutBinder {
                     const id = this.settings.connect(`changed::${gnomeShortcutKeyForToken(entry.token)}`, () => {
                         this.onSettingsChanged(entry.token);
                     });
-                    this.changedIds.push({ token: entry.token, id });
+                    this.changedIds.push(id);
                 } catch (error) {
                     void error;
                 }
+            }
+            // Settings Apply can free a host chord without changing any
+            // shortcut key here. It writes this payload last, after every
+            // host key, so its change means refused chords can be retried.
+            try {
+                const id = this.settings.connect("changed::shortcut-backend-state", () => {
+                    this.retryConflicts();
+                });
+                this.changedIds.push(id);
+            } catch (error) {
+                void error;
             }
         }
     }
@@ -888,7 +899,7 @@ export class GnomeShortcutBinder {
         this.disposed = true;
         this.cancelPendingRebinds();
         if (typeof this.settings.disconnect === "function") {
-            for (const { id } of this.changedIds) {
+            for (const id of this.changedIds) {
                 try {
                     this.settings.disconnect(id);
                 } catch (error) {
@@ -980,6 +991,17 @@ export class GnomeShortcutBinder {
         }
         if (!ok) {
             this.fail(token);
+        }
+    }
+
+    private retryConflicts(): void {
+        if (this.disposed || this.paused) {
+            return;
+        }
+        for (const [token, status] of this.lastStatus) {
+            if (status.status === "refused-conflict") {
+                this.scheduleRebindToken(token);
+            }
         }
     }
 

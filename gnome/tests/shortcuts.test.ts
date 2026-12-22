@@ -517,6 +517,22 @@ describe("GnomeShortcutBinder binding", () => {
         fixture.binder.dispose();
     });
 
+    it("binds a refused chord once Apply frees it without touching its key", () => {
+        const fixture = makeBinder({ held: ["<Super>Left"] });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        fixture.display.held.delete("<Super>Left");
+        fixture.events.length = 0;
+        fixture.settings.foreignWrite("shortcut-backend-state", []);
+        fixture.runNativeIdle();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        // Already-bound shortcuts are left alone.
+        assert.deepEqual(
+            fixture.events.filter((event) => event.startsWith("add:") || event.startsWith("remove:")),
+            [`add:${gnomeShortcutKeyForToken("focus-left")}`],
+        );
+    });
+
     it("refuses the whole action on a probe conflict without registering", () => {
         const fixture = makeBinder({ held: ["<Super>h"] });
         fixture.binder.bindAll();
@@ -651,7 +667,7 @@ describe("GnomeShortcutBinder binding", () => {
         const handler = fixture.wm.actions.get("omnitiler-focus-left")?.handler;
         assert.ok(handler !== undefined);
         fixture.binder.dispose();
-        assert.equal(fixture.settings.disconnected.length, 71);
+        assert.equal(fixture.settings.disconnected.length, 72);
         assert.equal(fixture.wm.actions.size, 0);
         handler();
         assert.equal(fixture.submitted.length, 0, "disposed presses never submit");
