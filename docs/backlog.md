@@ -198,6 +198,7 @@ Explicitly excluded from `v0.1.0` to protect release scope and quality:
 
 Unprioritised ideas; not scheduled.
 
+- `[host: any]` **Core consistency pass against the Tier 1 input tilers**: once every platform is in place, compare shared core behavior with the [Tier 1 tilers](decisions.md#reference-tiers), so that their users feel at home straight away. Check defaults and everyday actions first, and record each deliberate difference. First case: a pinned (sticky) window that was dragged returns to its earlier saved floating position, or the centre, when unpinned and pinned again ([evidence](live-gnome-testing.md#2026-12-22-real-session-pinned-window-size)).
 <a id="pinned-persistent-workspaces"></a>
 - **Pinned/persistent workspaces** (COSMIC pin, Hyprland `persistent`, niri named workspaces), coordinated with a shared restart store.
 - **Gap-drag anchor** for positive gaps (gap zero remains edge-drag).
