@@ -105,6 +105,14 @@ export interface ApplyEnv {
     log: (message: string) => void;
     // Native setters through public KWin state only.
     isStillListed: (ref: object) => boolean;
+    // Production pass-local roster index brackets: applyWorldReply
+    // opens one pass around the whole apply (roster callbacks included)
+    // and closes it on every exit. The host scopes its index to roster
+    // reads only, within mutation-free segments between native setters;
+    // ordinary listing fences keep their original fresh enumeration.
+    // Absent on offline doubles, where every read enumerates fresh.
+    beginWindowListPass?: () => void;
+    endWindowListPass?: () => void;
     // Fresh exact native foreground id for focus pre/post correlation:
     // the live active window translated through the stable internalId, or
     // null when unreadable/absent (unknown, never a guess). Optional only
@@ -3057,10 +3065,31 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
     return result;
 }
 
+export function applyWorldReply(env: ApplyEnv): ApplyResult {
+    let windowListPass = false;
+    try {
+        env.beginWindowListPass?.();
+        windowListPass = true;
+    } catch (error) {
+        void error;
+    }
+    try {
+        return applyWorldReplyPass(env);
+    } finally {
+        if (windowListPass) {
+            try {
+                env.endWindowListPass?.();
+            } catch (error) {
+                void error;
+            }
+        }
+    }
+}
+
 // Complete a pre-focus stop with a terminal safety no-call only when no
 // new evidence needs core adjudication. The stamp is captured before
 // reentrant native work.
-export function applyWorldReply(env: ApplyEnv): ApplyResult {
+function applyWorldReplyPass(env: ApplyEnv): ApplyResult {
     // Original broker dispatch-clock reading, never wall-clock; "0" means
     // unreported (mapped to null for frame attempts; other lanes keep "0").
     // Captured before native setters can reenter and move it.

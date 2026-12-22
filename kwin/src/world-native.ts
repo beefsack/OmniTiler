@@ -522,27 +522,99 @@ export function createWorldApplyHost(
         const name = readProp(output, "name");
         return isOpaqueId(name) ? name as string : null;
     };
-    return {
-        resolveRosterWindow: (win) => {
+    // Reuse the roster index only between setters in an apply pass.
+    // Re-entrant reads during a setter and reads outside a pass never
+    // populate it. Witness and removal reads always enumerate afresh.
+    interface ListedSnapshot {
+        byId: Map<string, object>;
+        duplicates: Set<string>;
+    }
+    let listedPassDepth = 0;
+    let listedSnapshot: ListedSnapshot | null = null;
+    let mutationDepth = 0;
+    const invalidateListed = (): void => {
+        listedSnapshot = null;
+    };
+    const mutating = <Args extends unknown[], Result>(fn: (...args: Args) => Result) =>
+        (...args: Args): Result => {
+            mutationDepth += 1;
+            invalidateListed();
             try {
-                const windowList = readProp(surface, "windowList");
-                if (typeof windowList !== "function") return null;
-                const windows = decodeList(Reflect.apply(windowList, surface, []), MAX_NATIVE_WINDOWS);
-                if (windows === null) return null;
-                let found: object | null = null;
-                for (const ref of windows) {
-                    if (typeof ref !== "object" || ref === null || liveWindowId(readProp, ref) !== win) continue;
-                    if (found !== null) return null;
-                    found = ref;
-                }
-                return found;
-            } catch (_error) {
-                return null;
+                return fn(...args);
+            } finally {
+                mutationDepth -= 1;
+                invalidateListed();
             }
+        };
+    const freshListedSnapshot = (): ListedSnapshot | null => {
+        try {
+            const windowList = readProp(surface, "windowList");
+            if (typeof windowList !== "function") return null;
+            const list = decodeList(
+                Reflect.apply(windowList as (...a: ReadonlyArray<never>) => unknown, surface, []),
+                MAX_NATIVE_WINDOWS,
+            );
+            if (list === null) return null;
+            const byId = new Map<string, object>();
+            const duplicates = new Set<string>();
+            for (const item of list) {
+                if (typeof item !== "object" || item === null) continue;
+                const id = liveWindowId(readProp, item);
+                if (id === null) continue;
+                if (byId.has(id)) {
+                    duplicates.add(id);
+                } else {
+                    byId.set(id, item);
+                }
+            }
+            return { byId, duplicates };
+        } catch (error) {
+            void error;
+            return null;
+        }
+    };
+    const listedSnapshotNow = (): ListedSnapshot | null => {
+        if (mutationDepth === 0 && listedPassDepth > 0 && listedSnapshot !== null) {
+            return listedSnapshot;
+        }
+        const fresh = freshListedSnapshot();
+        if (fresh === null) {
+            listedSnapshot = null;
+            return null;
+        }
+        if (listedPassDepth > 0 && mutationDepth === 0) {
+            listedSnapshot = fresh;
+        }
+        return fresh;
+    };
+    const hostIsListed = (ref: object): boolean => {
+        const id = liveWindowId(readProp, ref);
+        if (id === null) {
+            return false;
+        }
+        const snapshot = listedSnapshotNow();
+        return snapshot !== null && snapshot.byId.has(id);
+    };
+    return {
+        beginWindowListPass: () => {
+            listedPassDepth += 1;
+        },
+        endWindowListPass: () => {
+            if (listedPassDepth > 0) {
+                listedPassDepth -= 1;
+            }
+            if (listedPassDepth === 0) {
+                listedSnapshot = null;
+            }
+        },
+        resolveRosterWindow: (win) => {
+            const snapshot = listedSnapshotNow();
+            if (snapshot === null || snapshot.duplicates.has(win)) return null;
+            return snapshot.byId.get(win) ?? null;
         },
         readRosterHome: (ref) => {
             try {
-                if (!isLiveWindowListed(surface, readProp, ref) || readProp(ref, "onAllDesktops") !== false) {
+                if (!hostIsListed(ref) || readProp(ref, "onAllDesktops") !== false) {
                     return null;
                 }
                 const out = windowOutput(ref);
@@ -554,7 +626,7 @@ export function createWorldApplyHost(
         },
         rosterMemberWritable: (ref) => {
             try {
-                return isLiveWindowListed(surface, readProp, ref) &&
+                return hostIsListed(ref) &&
                     readProp(ref, "managed") !== false && readProp(ref, "deleted") !== true &&
                     readProp(ref, "modal") !== true && readProp(ref, "transient") !== true &&
                     readProp(ref, "transientFor") == null && readProp(ref, "onAllDesktops") === false &&
@@ -566,12 +638,24 @@ export function createWorldApplyHost(
         },
         readRosterWitness: () => {
             try {
+                // Only a successful fresh witness can replace the index.
+                invalidateListed();
                 const desktops = decodeList(readProp(surface, "desktops"), MAX_NATIVE_DESKTOPS);
                 const screens = decodeList(readProp(surface, "screens"), MAX_NATIVE_SCREENS);
                 const windowList = readProp(surface, "windowList");
                 if (desktops === null || screens === null || typeof windowList !== "function") return null;
                 const windows = decodeList(Reflect.apply(windowList, surface, []), MAX_NATIVE_WINDOWS);
                 if (windows === null) return null;
+                const indexById = new Map<string, object>();
+                const indexDuplicates = new Set<string>();
+                const indexAdd = (id: string | null, ref: object): void => {
+                    if (id === null) return;
+                    if (indexById.has(id)) {
+                        indexDuplicates.add(id);
+                    } else {
+                        indexById.set(id, ref);
+                    }
+                };
                 const order: string[] = [];
                 const occupants = new Map<string, Map<string, string>>();
                 for (const desktop of desktops) {
@@ -594,7 +678,10 @@ export function createWorldApplyHost(
                 for (const window of windows) {
                     if (typeof window !== "object" || window === null) return null;
                     const sticky = readProp(window, "onAllDesktops");
-                    if (sticky === true) continue;
+                    if (sticky === true) {
+                        indexAdd(liveWindowId(readProp, window), window);
+                        continue;
+                    }
                     if (sticky !== false) return null;
                     const win = liveWindowId(readProp, window);
                     const out = windowOutput(window);
@@ -602,11 +689,15 @@ export function createWorldApplyHost(
                     if (win === null || out === null || ids === null || ids.length === 0 ||
                         classified.has(win)) return null;
                     classified.add(win);
+                    indexAdd(win, window);
                     for (const native of ids) {
                         const homes = occupants.get(native);
                         if (homes === undefined) return null;
                         homes.set(win, out);
                     }
+                }
+                if (listedPassDepth > 0 && mutationDepth === 0) {
+                    listedSnapshot = { byId: indexById, duplicates: indexDuplicates };
                 }
                 return { order, currents, occupants };
             } catch (_error) {
@@ -615,7 +706,8 @@ export function createWorldApplyHost(
         },
         isStillListed: (ref) => {
             // Stable-id liveness (see isLiveWindowListed): ref identity
-            // never survives a scripting-engine enumeration.
+            // never survives a scripting-engine enumeration. Ordinary
+            // fences keep the original short-circuit enumeration.
             return isLiveWindowListed(surface, readProp, ref);
         },
         readActiveWindowId: () => {
@@ -785,7 +877,7 @@ export function createWorldApplyHost(
                 return null;
             }
         },
-        setGeometry: (ref, rect) => {
+        setGeometry: mutating((ref, rect) => {
             // Setter throws propagate to the apply loop, which
             // holds the attempt ambiguous (a throw may have
             // acted); only an explicit false with fresh proof
@@ -793,15 +885,15 @@ export function createWorldApplyHost(
             const setter = readProp(ref, "frameGeometry");
             void setter;
             return Reflect.set(ref, "frameGeometry", { x: rect.x, y: rect.y, width: rect.w, height: rect.h });
-        },
-        setMembership: (ref, wsNativeId, wsRef) => {
+        }),
+        setMembership: mutating((ref, wsNativeId, wsRef) => {
             if (wsRef === null) {
                 return false;
             }
             void wsNativeId;
             return Reflect.set(ref, "desktops", [wsRef]);
-        },
-        sendToOutput: (ref, outRef) => {
+        }),
+        sendToOutput: mutating((ref, outRef) => {
             if (outRef === null) {
                 return false;
             }
@@ -811,7 +903,7 @@ export function createWorldApplyHost(
             }
             Reflect.apply(fn as (...a: ReadonlyArray<never>) => unknown, surface, [ref, outRef]);
             return true;
-        },
+        }),
         resolveOutput: (out) => {
             try {
                 const screens = decodeList(readProp(surface, "screens"), MAX_NATIVE_SCREENS);
@@ -846,15 +938,15 @@ export function createWorldApplyHost(
                 return null;
             }
         },
-        switchView: (desktopRef, outRef, nativePerOutput) => {
+        switchView: mutating((desktopRef, outRef, nativePerOutput) => {
             try {
                 return writeDesktopForOutput(surface, desktopRef, outRef, nativePerOutput, optionsSource, log);
             } catch (error) {
                 void error;
                 return false;
             }
-        },
-        createDesktop: (position, name) => {
+        }),
+        createDesktop: mutating((position, name) => {
             const fn = readProp(surface, "createDesktop");
             if (typeof fn !== "function") {
                 throw new Error("createDesktop-unavailable");
@@ -865,7 +957,7 @@ export function createWorldApplyHost(
             // setter and either proves causally same-turn or defers the
             // execution evidence; no return value is ever read.
             Reflect.apply(fn as (...a: ReadonlyArray<unknown>) => unknown, surface, [position, name]);
-        },
+        }),
         listDesktops: () => {
             try {
                 const all = decodeList(readProp(surface, "desktops"), MAX_NATIVE_DESKTOPS);
@@ -890,7 +982,7 @@ export function createWorldApplyHost(
                 return null;
             }
         },
-        renameDesktop: (nativeId, name) => {
+        renameDesktop: mutating((nativeId, name) => {
             // Scripted rename through the writable `VirtualDesktop.name`
             // Q_PROPERTY (WRITE `setName`, pinned v6.7.5
             // `src/virtualdesktops.h:60`): the apply loop calls this only
@@ -928,8 +1020,8 @@ export function createWorldApplyHost(
                 void error;
                 return false;
             }
-        },
-        removeDesktop: (nativeId) => {
+        }),
+        removeDesktop: mutating((nativeId) => {
             try {
                 const fn = readProp(surface, "removeDesktop");
                 const all = decodeList(readProp(surface, "desktops"), MAX_NATIVE_DESKTOPS);
@@ -947,10 +1039,10 @@ export function createWorldApplyHost(
                 void error;
                 return false;
             }
-        },
-        focusWindow: (ref) => {
+        }),
+        focusWindow: mutating((ref) => {
             return Reflect.set(surface, "activeWindow", ref) || false;
-        },
+        }),
         desktopOccupants: (nativeId) => {
             try {
                 const fn = readProp(surface, "windowList");
@@ -1088,7 +1180,7 @@ export function createWorldApplyHost(
                 return null;
             }
         },
-        clearMaximized: (ref) => {
+        clearMaximized: mutating((ref) => {
             // Exact KWin nonactivating maximize clear through the pinned
             // v6.7.4 Q_INVOKABLE (`src/window.h:1107`
             // `setMaximize(bool, bool, const RectF &)`; maximizeMode is
@@ -1102,7 +1194,7 @@ export function createWorldApplyHost(
             }
             Reflect.apply(method as (...a: ReadonlyArray<unknown>) => unknown, ref, [false, false]);
             return true;
-        },
+        }),
         minDesktops: 2,
     };
 }

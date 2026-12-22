@@ -70,6 +70,7 @@ interface FakeWorld {
     screens: Array<{ name: string; geometry: { x: number; y: number; width: number; height: number } }>;
     desktops: FakeDesktop[];
     wins: FakeWindow[];
+    windowListReads: number;
     activeScreen: { name: string };
     activeWindow: FakeWindow | null;
     currentDesktop: FakeDesktop;
@@ -162,6 +163,7 @@ function makeHarness(mode: "shared" | "per-output-local" | "global-unique" = "sh
         screens: [{ name: "out", geometry: { x: 0, y: 0, width: 1920, height: 1080 } }],
         desktops: [ws1, ws2, ws3],
         wins: [w1, w2],
+        windowListReads: 0,
         activeScreen: { name: "out" },
         activeWindow: w1,
         currentDesktop: ws1,
@@ -196,7 +198,10 @@ function makeHarness(mode: "shared" | "per-output-local" | "global-unique" = "sh
         }
     };
     const surface = {
-        windowList: () => world.wins,
+        windowList: () => {
+            world.windowListReads += 1;
+            return world.wins;
+        },
         get screens() { return world.screens; },
         get desktops() { return world.desktops; },
         get activeScreen() { return world.activeScreen; },
@@ -2015,5 +2020,95 @@ describe("world admission focus on settled floats", () => {
         assert.equal(result.effects, 0);
         assert.equal(setters, 0, "no geometry/membership/view writes around a focus effect");
         assert.equal(setup.state.isDispatched("af-win-b"), false, "effects never dispatch-record; at-most-once comes from the spent set");
+    });
+});
+
+// Roster windowList counts at the real entry boundary (Track 2B): one
+// production apply flight moves every ws1 window to ws2 and switches the
+// view, through startWorldAdapterEntry -> applyWorldReply -> roster.
+// The counter is reset after the capture flight is built and before the
+// reply callback, so it counts apply-path enumerations only. The roster
+// index is scoped to roster reads inside the pass; witness cuts stay
+// raw. Exact counts pin both the reduction and its single-pass limit:
+// nothing is reused across flights or setters.
+describe("roster windowList counts in production apply passes", () => {
+    const countPass = (windowCount: number): number => {
+        const h = makeHarness("per-output-local");
+        // Two-output native start, as the displaced scenario: win-b
+        // lives on out-2/ws2 and stays put while the out movers land.
+        h.world.screens.push({ name: "out-2", geometry: { x: 1920, y: 0, width: 1920, height: 1080 } });
+        const winB = h.world.wins.find((w) => w.internalId === "win-b") as FakeWindow;
+        winB.output = { name: "out-2" };
+        const ws1 = h.world.desktops.find((d) => d.id === "ws1") as FakeDesktop;
+        const movers = ["win-a"];
+        for (let i = 2; i < windowCount; i += 1) {
+            const id = `win-${i}`;
+            h.world.wins.push(win(id, "out", ws1, 0));
+            movers.push(id);
+        }
+        discover(h);
+        h.fire("screensChanged");
+        const rev = { n: 0 };
+        dispatchAndReply(h, rev, {});
+        const existing = (native: string) => ({ kind: "existing" as const, native });
+        const order = ["ws1", "ws2", "ws3"];
+        const projections = [
+            { out: "out", rows: ["a", "b", "c"] },
+            { out: "out-2", rows: ["a", "b", "c"] },
+        ];
+        const rosterPlan: WorldRosterPlan = {
+            op: "op-count", gen: "gen-1", rev: String(rev.n + 1), obs: "1",
+            baseline: { epoch: "1", order, projections },
+            slots: order.map(existing),
+            removals: [], focus: null,
+            currents: [
+                { out: "out", native: "ws1" },
+                { out: "out-2", native: "ws1" },
+            ],
+            occupants: [
+                { native: "ws1", windows: movers.map((winId) => ({ win: winId, out: "out" })) },
+                { native: "ws2", windows: [{ win: "win-b", out: "out-2" }] },
+                { native: "ws3", windows: [] },
+            ],
+            projections,
+            members: movers.map((winId) => ({
+                step: `m-${winId}`, win: winId,
+                before: { out: "out", native: "ws1" },
+                out: "out", target: existing("ws2"), deps: [],
+            })),
+            views: [{
+                step: "v1", out: "out", before: "ws1", target: existing("ws2"),
+                deps: movers.map((winId) => `m-${winId}`),
+            }],
+        };
+        h.fire("screensChanged");
+        h.runTimers();
+        const call = lastDescribe(h);
+        const body = JSON.parse(call.payload) as Record<string, unknown>;
+        rev.n += 1;
+        assert.equal(String(rev.n), rosterPlan.rev);
+        h.world.windowListReads = 0;
+        call.callback(acceptedReply(
+            "gen-1", body["source"] as string, body["nativeInvalid"] as string, String(rev.n),
+            { rosterPlan }, body["inlineCommands"],
+        ));
+        const reads = h.world.windowListReads;
+        assert.equal(h.world.membershipCalls.length, 1, "harness-recorded win-a membership call");
+        for (const winId of movers) {
+            const landed = h.world.wins.find((w) => w.internalId === winId);
+            assert.equal(landed?.desktops[0]?.id, "ws2", `${winId} lands on ws2`);
+        }
+        assert.deepEqual(h.world.viewTargets, ["out=>ws2"]);
+        return reads;
+    };
+
+    it("10-window roster pass enumerations", () => {
+        // 4 enumerations per mover plus 8 pass-level cuts, measured on
+        // this fixture; before indexing the same pass read 718.
+        assert.equal(countPass(10), 44);
+    });
+
+    it("30-window roster pass enumerations", () => {
+        assert.equal(countPass(30), 124);
     });
 });
