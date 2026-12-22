@@ -584,7 +584,7 @@ export function witnessReceiptMatches(
 
 interface BoundPreview {
     readonly row: WorldDragPreview;
-    readonly sourceBind: string;
+    readonly sourceBind: string | null;
     readonly domainBind: string;
 }
 
@@ -604,11 +604,15 @@ function bindPreview(reply: WorldReply): BoundPreview | null {
         return null;
     }
     // The preview carries logical workspaces; Shell reports native ids.
+    // The destination bind must always resolve. The source bind may
+    // be empty once the source workspace empties (its sole window
+    // rehomed cross-output); validatePreview then only accepts via
+    // the crossed-output arm against the proved domain bind.
     const sourceBind = previewWorkspaceBind(reply.workspaces, row.sourceOut, row.sourceWs);
     const domainBind = row.sourceOut === row.domainOut && row.sourceWs === row.domainWs
         ? sourceBind
         : previewWorkspaceBind(reply.workspaces, row.domainOut, row.domainWs);
-    return sourceBind !== null && domainBind !== null ? { row, sourceBind, domainBind } : null;
+    return domainBind !== null ? { row, sourceBind, domainBind } : null;
 }
 
 export class GnomePresentationAdapter {
@@ -1188,7 +1192,7 @@ export class GnomePresentationAdapter {
             }
             // Core retains the grab's source home. Mutter may already
             // report the mover on the destination output before release.
-            const atSource = moverHome.out === preview.sourceOut && moverHome.ws === sourceBind;
+            const atSource = sourceBind !== null && moverHome.out === preview.sourceOut && moverHome.ws === sourceBind;
             const crossedToDomain = preview.domainOut !== preview.sourceOut
                 && moverHome.out === preview.domainOut && moverHome.ws === domainBind;
             if (!atSource && !crossedToDomain) {

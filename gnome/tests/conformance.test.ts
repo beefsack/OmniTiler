@@ -22,6 +22,7 @@ import {
     type ApplicationIdentity,
     type HostCapabilities,
     type WorldCommand,
+    type WorldReply,
     type WorldReportV4Input,
 } from "../../ts/world-client/src/index";
 import {
@@ -29,6 +30,13 @@ import {
     checkGnomeProcessIdDeclarations,
 } from "../src/world-client";
 import type { GnomeDbusTransport } from "../src/dbus-client";
+import { FALLBACK_APPEARANCE } from "../src/appearance";
+import type { ActiveGrabFacts } from "../src/input";
+import {
+    GnomePresentationAdapter,
+    type PresentationAdapterPort,
+} from "../src/presentation";
+import { FakeOverlayRenderer } from "./support/shell-harness";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -1012,6 +1020,187 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             const dropped = released.windows.find((w) => w.win === "win-a");
             assert.equal(dropped?.out, "out-b");
             assert.deepEqual(dropped.frame, preview.rect, "the preview is where the drop lands");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("previews a drag from a static secondary into the primary once Mutter rehomes the mover", async () => {
+        // Reverse of the empty-secondary test above: win-c starts
+        // alone on the static secondary; win-a|win-b tile the
+        // primary (2048x1112 @1.25). Hover both halves of both
+        // primary tiles before and after Mutter rehomes win-c:
+        // core must publish, the adapter must show.
+        const transport = BrokerEvalTransport.start("gnome");
+        try {
+            const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only", nativeDynamicRoster: true }));
+            assert.equal((await client.handshake()).status, "ok");
+            assert.equal((await client.settings([["mode", "per-output-local"], ["focusFollowsCursor", false]])).status, "ok");
+
+            const renderer = new FakeOverlayRenderer();
+            const homes = new Map<string, { readonly out: string; readonly ws: string }>([
+                ["win-a", { out: "out-a", ws: "native-a" }],
+                ["win-b", { out: "out-a", ws: "native-a" }],
+            ]);
+            const port: PresentationAdapterPort = {
+                windowGroup: (): unknown => null,
+                current: (): null => null,
+                liveHome: (win: string): { out: string; ws: string } | null => homes.get(win) ?? null,
+                outputPaintable: (): boolean => true,
+                activeGrab: (): ActiveGrabFacts | null => ({ id: "1", token: "win-c", kind: "move", keyboard: false, stale: false }),
+                focusedWindow: (): string | null => "win-c",
+                invalidWatermark: (): string => "1",
+                structuralWatermark: (): string => "0",
+                tokenOfActor: (): string | null => null,
+                stage: (): unknown => null,
+                appearance: (): typeof FALLBACK_APPEARANCE => FALLBACK_APPEARANCE,
+                log: {
+                    debug: (): void => undefined, info: (): void => undefined,
+                    warn: (): void => undefined, error: (): void => undefined,
+                } as unknown as PresentationAdapterPort["log"],
+            };
+            const adapter = new GnomePresentationAdapter(port, null, { createRenderer: () => renderer });
+
+            // `moverOnSecondary` mirrors Mutter's rehome: the
+            // reported output flips and the scoped secondary row
+            // goes from occupied (order [ws], current "") to
+            // empty (order []).
+            const reverseReport = (moverOnSecondary: boolean): WorldReportV4Input => {
+                const base = twoOutputReport(
+                    moverOnSecondary
+                        ? { out: "out-b", order: ["native-a"], current: "", occupancy: [{ native: "native-a", count: 1 }] }
+                        : EMPTY_SECONDARY_NATIVE,
+                );
+                const winA = base.windows[0] as WorldReportV4Input["windows"][number];
+                const mover = {
+                    ...winA, win: "win-c", title: "Secondary mover", nativeWsV4: "native-a",
+                    out: moverOnSecondary ? "out-b" : "out-a",
+                    rectV4: moverOnSecondary
+                        ? { x: SECONDARY_FULL.x + 100, y: SECONDARY_FULL.y + 100, w: 800, h: 600 }
+                        : { x: 600, y: 300, w: 800, h: 600 },
+                    onAllDesktops: moverOnSecondary ? null : false,
+                };
+                return {
+                    ...base,
+                    windows: [
+                        { ...winA, win: "win-a", rectV4: { x: 8, y: 8, w: 800, h: 600 }, title: "Primary left" },
+                        { ...winA, win: "win-b", rectV4: { x: 820, y: 8, w: 800, h: 600 }, title: "Primary right" },
+                        mover,
+                    ],
+                    focusedGlobal: "win-c",
+                    actionForeground: "win-c",
+                    presentation: {
+                        ...base.presentation, foreground: "win-c",
+                        pagerOrder: ["win-a", "win-b", "win-c"],
+                        pagerFrames: [
+                            { win: "win-a", live: { x: 8, y: 8, w: 800, h: 600 } },
+                            { win: "win-b", live: { x: 820, y: 8, w: 800, h: 600 } },
+                            { win: "win-c", live: { ...mover.rectV4 } },
+                        ],
+                    },
+                };
+            };
+            const start = reverseReport(true).windows[2]?.rectV4;
+            assert.ok(start !== undefined, "fixture carries the mover row");
+            const capture = async (report: WorldReportV4Input, phase: "updated" | null, cursor: readonly [number, number]): Promise<WorldReply> => {
+                const inner = buildWorldReportV4InnerJson(phase === null ? report : {
+                    ...report,
+                    gestureIngress: {
+                        win: "win-c", kind: "move", phase, id: "1", cursor,
+                        startCursor: [start.x + 200, start.y + 300], esc: false, modal: false,
+                        start: [start.x, start.y, start.w, start.h] as const,
+                    },
+                });
+                assert.ok(inner !== null);
+                const outcome = await client.capture(inner);
+                assert.equal(outcome.status, "ok", JSON.stringify(outcome));
+                if (outcome.status !== "ok") throw new Error("capture refused");
+                return outcome.value.reply;
+            };
+
+            const adopted = await capture(reverseReport(true), null, [0, 0]);
+            const primaryWs = adopted.windows.find((w) => w.win === "win-a")?.ws ?? "";
+            assert.ok(primaryWs !== "", "fixture: primary workspace id known");
+            const tiles = adopted.windows.filter((w) => w.win === "win-a" || w.win === "win-b");
+            assert.equal(tiles.length, 2, "fixture: both primary tiles published");
+
+            const beforeReport = reverseReport(true);
+            const afterReport = reverseReport(false);
+            const phases: Array<{
+                readonly label: string;
+                readonly report: WorldReportV4Input;
+                readonly bind: string;
+                readonly home: { readonly out: string; readonly ws: string };
+            }> = [
+                { label: "before rehome", report: beforeReport, bind: "native-a", home: { out: "out-b", ws: "native-a" } },
+                { label: "after rehome", report: afterReport, bind: "", home: { out: "out-a", ws: "native-a" } },
+            ];
+            // One gesture across both phases: started on the
+            // occupied secondary, rehomes mid-gesture.
+            for (const [index, phase] of phases.entries()) {
+                if (index === 0) {
+                    await capture(phase.report, "updated", [start.x + 200, start.y + 300]);
+                }
+                for (const tile of tiles) {
+                    const frame = tile.frame;
+                    assert.ok(frame !== null, `${phase.label} ${tile.win}: tile published with a frame`);
+                    const rects: Array<[number, number, number, number]> = [];
+                    for (const frac of [0.05, 0.95] as const) {
+                        const cursor: readonly [number, number] = [
+                            Math.round(frame[0] + frame[2] * frac),
+                            Math.round(frame[1] + frame[3] / 2),
+                        ];
+                        const reply = await capture(phase.report, "updated", cursor);
+                        const where = `${phase.label} ${tile.win}@${frac}`;
+                        // Core first, on the raw reply: hover names
+                        // the mover, top-level win the neighbour.
+                        const preview = reply.dragPreview;
+                        assert.ok(preview !== null, `${where}: core publishes a preview`);
+                        assert.equal(preview.hover?.win, "win-c", `${where}: hover mover`);
+                        assert.equal(preview.win, tile.win, `${where}: hovered neighbour`);
+                        assert.equal(preview.domainOut, "out-a", `${where}: domain primary`);
+                        assert.equal(preview.domainWs, primaryWs, `${where}: domain workspace`);
+                        assert.equal(preview.sourceOut, "out-b", `${where}: source secondary`);
+                        assert.equal(
+                            preview.sourceWs,
+                            reply.workspaces.find((w) => w.out === "out-b")?.id,
+                            `${where}: source workspace is the secondary row`,
+                        );
+                        assert.equal(
+                            reply.workspaces.find((w) => w.out === "out-b")?.bind, phase.bind,
+                            `${where}: secondary bind`,
+                        );
+                        assert.ok(
+                            preview.rect[0] >= 0 && preview.rect[1] >= 0
+                            && preview.rect[0] + preview.rect[2] <= 2048 && preview.rect[1] + preview.rect[3] <= 1112,
+                            `${where}: rect ${JSON.stringify(preview.rect)} on the primary work area`,
+                        );
+                        rects.push(preview.rect);
+                        // Adapter second, on the renderer input:
+                        // the fence must hand the core preview
+                        // through verbatim. The mover's live home
+                        // follows the phase rehome.
+                        homes.set("win-c", phase.home);
+                        adapter.deriveIngress({
+                            windows: [], native: phase.report.native,
+                            focusedGlobal: "win-c", foregroundKnown: true, complete: true,
+                            workspaceCount: 1, primaryOnly: true,
+                            displayConfig: { kind: "unavailable" }, outputs: [],
+                        }, [], adapter.beginFence());
+                        const renders = renderer.accepts.length;
+                        adapter.acceptReply(reply);
+                        assert.equal(renderer.accepts.length, renders + 1, `${where}: adapter renders once`);
+                        assert.deepEqual(
+                            renderer.accepts.at(-1)?.preview, preview,
+                            `${where}: adapter shows the core preview, core=${JSON.stringify(preview)}`,
+                        );
+                    }
+                    assert.notDeepEqual(rects.at(0), rects.at(1), `${phase.label} ${tile.win}: left/right zones publish distinct slots`);
+                }
+                if (index === 0) {
+                    await capture(afterReport, "updated", [600, 500]);
+                }
+            }
         } finally {
             await transport.close();
         }

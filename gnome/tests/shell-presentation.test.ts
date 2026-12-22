@@ -389,9 +389,78 @@ describe("extension enable/disable sequencing", () => {
         acceptPreview(preview, crossWorkspaces);
         assert.deepEqual(renderer.accepts.at(-1)?.preview, preview, "the pointer has returned to the source domain");
 
+        // Emptied source: the secondary source row's native bind
+        // is empty and its native roster row is empty once its
+        // sole window (the mover) rehomes cross-output, while
+        // the destination bind still resolves. The preview
+        // survives only from the crossed arm: the mover's live
+        // home is already the proved domain.
+        const emptiedCrossWorkspaces = [
+            previewWorkspaceRow("ws-1", row.out, ""),
+            previewWorkspaceRow("ws-2", "o-DST", "w9", 1),
+        ];
+        const emptiedSnap = {
+            ...crossSnap,
+            native: [
+                { out: row.out, order: [], current: "", occupancy: [] },
+                { out: "o-DST", order: ["w9"], current: "w9", occupancy: [] },
+            ],
+        };
+        adapter.deriveIngress(emptiedSnap, [], adapter.beginFence());
+        state.homes.set("71", { out: "o-DST", ws: "w9" });
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        acceptPreview(crossPreview, emptiedCrossWorkspaces);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "the mover has crossed to the proved domain from an emptied source");
+        for (const [label, home] of [
+            ["wrong workspace", { out: "o-DST", ws: row.nativeWs }],
+            ["wrong output", { out: "o-THIRD", ws: "w9" }],
+            ["at source with unproved source bind", { out: row.out, ws: row.nativeWs }],
+        ] as const) {
+            state.homes.set("71", home);
+            acceptPreview(crossPreview, emptiedCrossWorkspaces);
+            assert.equal(renderer.accepts.at(-1)?.preview, null, label);
+        }
+        state.homes.set("71", { out: "o-DST", ws: "w9" });
+        // Stale or replaced-id live grab fences the crossed join.
+        state.grab = grabFacts("move", "71", true);
+        acceptPreview(crossPreview, emptiedCrossWorkspaces);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "stale grab");
+        state.grab = grabFacts("move", "71", false, "g2");
+        acceptPreview(crossPreview, emptiedCrossWorkspaces);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "replaced grab id");
+        state.grab = grabFacts("move", "71");
+        // Unproved destination (empty bind) fences even crossed.
+        acceptPreview(crossPreview, [
+            previewWorkspaceRow("ws-1", row.out, ""),
+            previewWorkspaceRow("ws-2", "o-DST", "", 1),
+        ]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "unproved destination");
+
         state.homes.set("72", { out: "o-DST", ws: "w9" });
         state.paintable = (out: string): boolean => out !== "o-DST";
         acceptPreview(crossPreview, crossWorkspaces);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.paintable = null;
+        // Same output never bypasses the source bind: moving
+        // within one output to a proved domain workspace still
+        // needs the explicit at-source proof.
+        const sameOutSnap = {
+            ...crossSnap,
+            native: [
+                { out: row.out, order: [row.nativeWs, "w9"], current: row.nativeWs, occupancy: [] },
+                { out: "o-DST", order: ["w9"], current: "w9", occupancy: [] },
+            ],
+        };
+        adapter.deriveIngress(sameOutSnap, [], adapter.beginFence());
+        state.homes.set("71", { out: row.out, ws: "w9" });
+        state.homes.set("72", { out: row.out, ws: "w9" });
+        acceptPreview({
+            ...preview, domainWs: "ws-1d", win: "72",
+            hover: { ...preview.hover, domainWs: "ws-1d", priorOut: row.out, priorWs: "ws-1" },
+        }, [
+            previewWorkspaceRow("ws-1", row.out, ""),
+            previewWorkspaceRow("ws-1d", row.out, "w9", 1),
+        ]);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
     });
 
