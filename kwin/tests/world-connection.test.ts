@@ -71,7 +71,7 @@ describe("v4 connection codecs (handshake + settings)", () => {
         assert.equal(caps.birthClear, true);
         assert.equal(caps.warp, false);
         assert.equal(caps.tiledFloatTransfer, true);
-        assert.equal(caps.nonOverlayPager, false);
+        assert.equal(caps.nonOverlayPager, true, "the OS-hosted tray workspace list is a non-overlay pager");
         // No independent recoverable per-window hide actuator exists
         // (minimized holds fail closed; hidden only aliases eligibility),
         // so suppression stays false and selection rides the host-owned
@@ -114,7 +114,7 @@ describe("v4 connection codecs (handshake + settings)", () => {
             "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
         ]);
         assert.equal(caps["detachedFullscreenView"], false, "KDE declares no detached fullscreen view");
-        assert.equal(caps["nonOverlayPager"], false, "the KDE panel pager can be covered by fullscreen content");
+        assert.equal(caps["nonOverlayPager"], true, "the KDE tray workspace list stays listed under fullscreen");
         assert.equal(caps["nativeDynamicRoster"], false, "KDE declares no host-owned native dynamic roster");
         // A request never parses as a reply (exact type tag).
         assert.equal(parseHandshakeReply(text as string), null);
@@ -241,7 +241,7 @@ describe("v4 connection codecs (handshake + settings)", () => {
             const emitted = body["capabilities"] as Record<string, unknown>;
             assert.equal(emitted["nativeSelectorScope"], scope);
             assert.equal(emitted["detachedFullscreenView"], false);
-            assert.equal(emitted["nonOverlayPager"], false);
+            assert.equal(emitted["nonOverlayPager"], true);
         }
         for (const token of ["independent", "PrimaryOnly", "", "primary-only "]) {
             assert.equal(

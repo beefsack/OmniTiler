@@ -74,7 +74,11 @@ export function defaultKwinCapabilities(nativePerOutput: boolean = false): HostC
         above: true,
         warp: false,
         tiledFloatTransfer: true,
-        nonOverlayPager: false,
+        // The tray workspace list is an OS-hosted panel surface that never
+        // draws over fullscreen content, so core retains every output's
+        // ring under focused-fullscreen suspension (world-contract lists
+        // KDE true for the tray workspace list).
+        nonOverlayPager: true,
         nativeDynamicRoster: false,
         unavailableFacts: [...KWIN_UNAVAILABLE_FACTS],
     };

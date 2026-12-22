@@ -919,7 +919,7 @@ mod tests {
             .sender(":1.7")
             .expect("sender sets")
             .serial(NonZeroU32::new(9).expect("nonzero serial"))
-            .build(&(2, "alpha", 0, true, "", true, true))
+            .build(&(3, "alpha", 0, true, "", true, true, "null"))
             .expect("message builds");
         let position = message.recv_position();
         let ticket = super::TrayAuth::register_request(&auth, &message).expect("ticket registers");
@@ -1001,6 +1001,7 @@ mod tests {
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
+            roster: None,
         };
         let message = zbus::Message::method_call(super::super::OBJECT, super::super::METHOD)
             .expect("method call builds")
@@ -1009,7 +1010,7 @@ mod tests {
             .sender(holder_unique.as_str())
             .expect("sender sets")
             .serial(NonZeroU32::new(9).expect("nonzero serial"))
-            .build(&(2, "alpha", 0, true, "", true, true))
+            .build(&(3, "alpha", 0, true, "", true, true, "null"))
             .expect("message builds");
         let ticket = super::TrayAuth::register_request(&auth, &message).expect("ticket registers");
         auth.mark_processed(message.recv_position());
@@ -1024,7 +1025,7 @@ mod tests {
             &holder_unique,
             target,
             proven_latest,
-            2,
+            3,
             snapshot(),
             &emitter,
         ));
@@ -1053,7 +1054,7 @@ mod tests {
                 "later transition must refuse stale adoption"
             );
         }
-        let (result, _) = endpoint2.publish_authenticated_snapshot(&holder_unique, 2, snapshot());
+        let (result, _) = endpoint2.publish_authenticated_snapshot(&holder_unique, 3, snapshot());
         assert_eq!(
             result.unwrap_err(),
             super::super::TrayError::UnauthorizedPublisher
@@ -1125,6 +1126,7 @@ mod tests {
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
+            roster: None,
         };
         let make_message = |serial: u32| {
             zbus::Message::method_call(super::super::OBJECT, super::super::METHOD)
@@ -1134,7 +1136,7 @@ mod tests {
                 .sender(holder_unique.as_str())
                 .expect("sender sets")
                 .serial(NonZeroU32::new(serial).expect("nonzero serial"))
-                .build(&(2, "alpha", 0, true, "", true, true))
+                .build(&(3, "alpha", 0, true, "", true, true, "null"))
                 .expect("message builds")
         };
         let emitter =
@@ -1191,7 +1193,7 @@ mod tests {
             &holder_unique,
             target,
             proven_latest,
-            2,
+            3,
             snapshot(),
             &emitter,
         ));
@@ -1216,7 +1218,7 @@ mod tests {
             &holder_unique,
             target,
             proven_latest,
-            2,
+            3,
             snapshot(),
             &emitter,
         ));

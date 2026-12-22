@@ -8,7 +8,7 @@ use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::message::Message;
 
-use crate::tray::{DbusMenu, StatusNotifierItem, TrayProjection};
+use crate::tray::{StatusNotifierItem, TrayProjection, menu_object_path_for};
 
 use super::auth::{
     TrayAuth, arm, capture_kwin_baseline, is_name_owner_changed_signal, subscribe_owner_changes,
@@ -117,7 +117,15 @@ pub fn run() -> zbus::Result<()> {
     // watcher poll run on their own threads, never on the drainer.
     let (auth, messages) = arm(&connection)?;
     let our_unique = connection.unique_name().map(|name| name.to_string());
-    let endpoint = TrayEndpoint::new(None).with_serving_auth(Arc::clone(&auth));
+    // The menu object lives at this connection incarnation's unique-name
+    // path: the well-known SNI service name is reused across restarts, so
+    // a shared `/Menu` address would let a stale panel route menu calls
+    // into a new incarnation. The SNI `Menu` property exposes this path.
+    let endpoint = TrayEndpoint::new_with_menu_path(
+        None,
+        menu_object_path_for(our_unique.as_deref().unwrap_or_default()),
+    )
+    .with_serving_auth(Arc::clone(&auth));
     let projection = endpoint.projection();
     let registered_watcher_owner = Arc::new(Mutex::new(WatcherState::default()));
     let observer = spawn_tray_observer(
@@ -579,7 +587,7 @@ fn register_tray_objects_and_request_name(
     )?;
     connection
         .object_server()
-        .at(DbusMenu::OBJECT, projection.menu())?;
+        .at(projection.menu_path(), projection.menu())?;
     let Some(our_unique) = connection.unique_name() else {
         return Err(zbus::Error::Failure(
             "tray serving connection has no unique name; dispatch readiness cannot be proven"
@@ -1308,6 +1316,172 @@ mod tests {
         assert_eq!(state.registered.as_deref(), Some(":watcher"));
     }
 
+    struct FakePlanner {
+        recorded: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "com.omnitiler.Planner1")]
+    impl FakePlanner {
+        fn queue_world_command(&self, request: String) -> String {
+            self.recorded.lock().unwrap().push(request);
+            r#"{"v":4,"gen":"gen-1","outcome":"queued","kind":"command","message":""}"#.to_owned()
+        }
+    }
+
+    #[test]
+    fn private_bus_workspace_click_dispatches_exact_queue_envelope() {
+        // End to end over a private bus: publish a roster snapshot
+        // through the real endpoint, click the rendered workspace row
+        // through the served DBusMenu at its incarnation path, and
+        // capture the exact envelope a fake planner receives on the
+        // real planner name. The legacy shared `/Menu` address stays
+        // uncallable on the same incarnation.
+        let bus = PrivateBus::start();
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let planner = bus.session();
+        planner
+            .object_server()
+            .at(
+                "/com/omnitiler/Planner",
+                FakePlanner {
+                    recorded: Arc::clone(&recorded),
+                },
+            )
+            .expect("fake planner registers");
+        planner
+            .request_name_with_flags(
+                "com.omnitiler.Planner",
+                zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+            )
+            .expect("fake planner acquires the planner name");
+        let holder = bus.session();
+        holder
+            .request_name_with_flags(
+                super::super::KWIN_SERVICE,
+                zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+            )
+            .expect("holder acquires the KWin name");
+        let serving = bus.session();
+        let (auth, messages) = super::super::auth::arm(&serving).expect("arm serving connection");
+        let serving_unique = serving
+            .unique_name()
+            .map(|name| name.to_string())
+            .expect("serving connection has a unique name");
+        let menu_path = crate::tray::menu_object_path_for(&serving_unique);
+        let endpoint = super::super::TrayEndpoint::new_with_menu_path(None, menu_path.clone())
+            .with_serving_auth(Arc::clone(&auth));
+        let projection = endpoint.projection();
+        assert_eq!(projection.menu_path(), menu_path.as_str());
+        let watcher_owner = Arc::new(Mutex::new(WatcherState::default()));
+        let _observer = super::spawn_tray_observer(
+            &serving,
+            messages,
+            endpoint.clone(),
+            Arc::clone(&auth),
+            Some(serving_unique),
+            Arc::clone(&watcher_owner),
+        )
+        .expect("spawn drainer");
+        super::super::auth::subscribe_owner_changes(&serving).expect("subscribe owner changes");
+        assert!(!super::super::auth::capture_kwin_baseline(&serving, &auth));
+        let baseline_owner = auth.latest_owner().expect("baseline captured");
+        endpoint.owner_changed(baseline_owner.as_deref());
+        let acquired =
+            super::register_tray_objects_and_request_name(&serving, &endpoint, &projection, &auth)
+                .expect("startup registration succeeds");
+        assert_eq!(acquired, super::NameAcquire::Acquired);
+
+        let roster_json = r#"{"generation":"gen-1","revision":"7","outputs":[{"key":"out-a","origin":[0,0],"primary":true,"workspaces":[{"id":"wl-1","ordinal":1,"active":true,"spare":false,"selectable":true,"occupancyUnknown":false},{"id":"wl-2","ordinal":2,"active":false,"spare":true,"selectable":true,"occupancyUnknown":false}]}]}"#;
+        holder
+            .call_method(
+                Some(super::super::SERVICE),
+                super::super::OBJECT,
+                Some(super::super::INTERFACE),
+                super::super::METHOD,
+                &(3, "alpha", 0, true, "ws-1", true, true, roster_json),
+            )
+            .expect("roster publish accepted");
+
+        let menu = projection.menu();
+        let workspace_id = menu
+            .layout()
+            .children
+            .iter()
+            .find_map(|child| {
+                let (id, properties, _children) = child
+                    .downcast_ref::<(
+                        i32,
+                        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+                        Vec<zbus::zvariant::OwnedValue>,
+                    )>()
+                    .ok()?;
+                if properties
+                    .get("label")
+                    .and_then(|value| value.downcast_ref::<String>().ok())
+                    .is_some_and(|label| label == "Workspace 2 (spare)")
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .expect("workspace 2 row rendered");
+        assert!(workspace_id >= crate::tray::FIRST_DYNAMIC_MENU_ID);
+
+        holder
+            .call_method(
+                Some(super::super::SERVICE),
+                menu_path.as_str(),
+                Some("com.canonical.dbusmenu"),
+                "GetLayout",
+                &(0, -1, Vec::<String>::new()),
+            )
+            .expect("GetLayout answered at the incarnation path");
+        assert!(
+            holder
+                .call_method(
+                    Some(super::super::SERVICE),
+                    "/Menu",
+                    Some("com.canonical.dbusmenu"),
+                    "GetLayout",
+                    &(0, -1, Vec::<String>::new()),
+                )
+                .is_err(),
+            "legacy shared /Menu path must stay uncallable"
+        );
+
+        let data: zbus::zvariant::OwnedValue = zbus::zvariant::Value::from(String::new())
+            .try_into()
+            .expect("event data owned");
+        holder
+            .call_method(
+                Some(super::super::SERVICE),
+                menu_path.as_str(),
+                Some("com.canonical.dbusmenu"),
+                "Event",
+                &(workspace_id, "clicked", data, 0_u32),
+            )
+            .expect("workspace click queues the selection");
+
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "exactly one planner command");
+        let parsed: serde_json::Value = serde_json::from_str(&recorded[0]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "v": 4,
+                "gen": "gen-1",
+                "client": "omnitiler-kde-tray",
+                "clientCmd": "1",
+                "command": {"op": "select-workspace", "out": "out-a", "ws": "wl-2"},
+                "rendererInput": {
+                    "rev": "7",
+                    "target": {"kind": "workspace", "out": "out-a", "ws": "wl-2"}
+                }
+            })
+        );
+    }
+
     #[test]
     fn private_bus_second_request_surfaces_name_taken() {
         // End-to-end proof of the zbus 5.19 behavior the single-instance
@@ -1404,7 +1578,7 @@ mod tests {
         // and snapshot stand (no elapsed expiry, no heartbeat needed).
         let (result, _) = endpoint.publish_authenticated_snapshot(
             &h2_unique,
-            2,
+            3,
             super::super::Snapshot {
                 generation: "alpha".to_owned(),
                 revision: 0,
@@ -1412,6 +1586,7 @@ mod tests {
                 current_scope: String::new(),
                 tiled: true,
                 default_tiled: true,
+                roster: None,
             },
         );
         result.unwrap();
@@ -1527,7 +1702,16 @@ mod tests {
                         super::super::OBJECT,
                         Some(super::super::INTERFACE),
                         super::super::METHOD,
-                        &(super::super::TRAY_SCHEMA, "alpha", 0, true, "", true, true),
+                        &(
+                            super::super::TRAY_SCHEMA,
+                            "alpha",
+                            0,
+                            true,
+                            "",
+                            true,
+                            true,
+                            "null",
+                        ),
                     )
                     .map(|_| ())
                     .map_err(|error| format!("first PublishSnapshot failed: {error:?}"))

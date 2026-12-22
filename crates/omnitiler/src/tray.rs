@@ -2,21 +2,56 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tiler_core::app_menu::{AppMenuInput, AppMenuRow, AppMenuRowKind, app_menu_rows};
+use tiler_broker::planner_service::{
+    INTERFACE as PLANNER_INTERFACE, OBJECT as PLANNER_OBJECT, SERVICE as PLANNER_SERVICE,
+};
+use tiler_broker::world_broker::BROKER_VERSION;
+use tiler_broker::world_service::QUEUE_METHOD;
+use tiler_core::app_menu::{
+    AppMenuInput, AppMenuOutput, AppMenuRowKind, AppMenuWorkspace, AppMenuWorkspaceTarget,
+    app_menu_rows,
+};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, StructureBuilder, Type, Value};
 
 use crate::tray_endpoint::{
-    TrayState, emit_tray_diag, lock_tray_state, menu_projected_line, status_projected_line,
+    Roster, TrayState, emit_tray_diag, lock_tray_state, menu_projected_line, status_projected_line,
 };
 
 pub const STATUS_NOTIFIER_ITEM_OBJECT: &str = "/StatusNotifierItem";
+/// Legacy shared menu path. No longer served: the menu lives at the
+/// connection-incarnation path from [`menu_object_path_for`], because the
+/// well-known SNI service name is reused across restarts while `DbusMenu`
+/// object paths are not owned. Kept only as the literal old address tests
+/// assert stays uncallable.
 pub const MENU_OBJECT: &str = "/Menu";
+
+/// DBusMenu object path for one bus-connection incarnation: the unique
+/// connection name hex-encoded injectively after a fixed prefix. Unique
+/// names are never reused by the daemon, so a stale complete menu address
+/// from a previous incarnation is uncallable after restart. No clock,
+/// randomness, or disk state is involved.
+#[must_use]
+pub fn menu_object_path_for(unique_name: &str) -> String {
+    let mut path = String::with_capacity(6 + unique_name.len() * 2);
+    path.push_str("/Menu_");
+    for byte in unique_name.bytes() {
+        path.push_str(&format!("{byte:02x}"));
+    }
+    path
+}
+
+/// Deterministic menu path for unit-constructed projections (tests and
+/// endpoints without a serving connection).
+#[must_use]
+pub(crate) fn unit_menu_path() -> String {
+    menu_object_path_for(":unit")
+}
 pub const ICON_NAME: &str = "omnitiler";
 pub const ICON_PIXMAP_WIDTH: i32 = 32;
 pub const ICON_PIXMAP_HEIGHT: i32 = 32;
@@ -132,11 +167,114 @@ pub const MENU_ID_DEFAULT_TILED: i32 = 5;
 pub const MENU_ID_DEFAULT_FLOATING: i32 = 6;
 pub const MENU_ID_CONFLICT: i32 = 7;
 pub const CONFLICT_LABEL: &str = "Conflicting KDE settings...";
+#[cfg(test)]
 const MENU_ID_SEPARATOR_CURRENT: i32 = 8;
+#[cfg(test)]
 const MENU_ID_SEPARATOR_SETTINGS: i32 = 9;
+/// First dynamic menu id. Static rows keep ids 0-7 (and retired 8/9 stay
+/// unused); headings, separators, and workspace rows allocate from here.
+pub const FIRST_DYNAMIC_MENU_ID: i32 = 100;
 /// Idiomatic KDE/Freedesktop warning overlay for the SNI `OverlayIconName`
 /// while the `[Windows]` edge settings conflict. Empty otherwise.
 pub const OVERLAY_ICON_WARNING: &str = "dialog-warning";
+
+/// One captured workspace selection resolved from the current render:
+/// rendered-world generation/revision plus the exact output/workspace
+/// pair. Logical ids only; native ids never cross.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceSelectRequest {
+    pub generation: String,
+    pub revision: String,
+    pub out: String,
+    pub ws: String,
+}
+
+const WORKSPACE_SELECT_CLIENT: &str = "omnitiler-kde-tray";
+
+#[derive(Serialize)]
+struct WorkspaceSelectEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "gen")]
+    generation: &'a str,
+    client: &'a str,
+    #[serde(rename = "clientCmd")]
+    client_cmd: &'a str,
+    command: WorkspaceSelectCommand<'a>,
+    #[serde(rename = "rendererInput")]
+    renderer_input: RendererInputProof<'a>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceSelectCommand<'a> {
+    op: &'static str,
+    out: &'a str,
+    ws: &'a str,
+}
+
+#[derive(Serialize)]
+struct RendererInputProof<'a> {
+    rev: &'a str,
+    target: WorkspaceSelectTarget<'a>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceSelectTarget<'a> {
+    kind: &'static str,
+    out: &'a str,
+    ws: &'a str,
+}
+
+fn select_outcome_line(outcome: &str) -> String {
+    format!(
+        "omnitiler:route-diag component=tray-endpoint stage=select event=invoke outcome={outcome}"
+    )
+}
+
+/// Admit a planner reply only for the bound generation with a
+/// `queued` or `duplicate` outcome; anything else (including
+/// `superseded`, `rejected`, or a foreign generation) refuses.
+fn workspace_select_reply_accepted(reply: &str, generation: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return false;
+    };
+    value.get("gen").and_then(|value| value.as_str()) == Some(generation)
+        && matches!(
+            value.get("outcome").and_then(|outcome| outcome.as_str()),
+            Some("queued" | "duplicate")
+        )
+}
+
+fn workspace_select_reply_outcome(reply: &str) -> &'static str {
+    match serde_json::from_str::<serde_json::Value>(reply)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("outcome")
+                .and_then(|outcome| outcome.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .as_deref()
+    {
+        Some("duplicate") => "duplicate",
+        _ => "queued",
+    }
+}
+
+async fn send_workspace_select(
+    connection: &zbus::Connection,
+    envelope: &str,
+) -> zbus::Result<String> {
+    let reply = connection
+        .call_method(
+            Some(PLANNER_SERVICE),
+            PLANNER_OBJECT,
+            Some(PLANNER_INTERFACE),
+            QUEUE_METHOD,
+            &(envelope,),
+        )
+        .await?;
+    reply.body().deserialize::<String>()
+}
 
 fn toggle_outcome_line(outcome: &str) -> String {
     format!(
@@ -358,17 +496,84 @@ fn lock_poisoned_option<T>(mutex: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_
     }
 }
 
+/// Identity of one rendered tray snapshot for dynamic menu-row id
+/// allocation: outer publisher generation/revision plus the rendered
+/// roster generation/revision (`""` when no roster is published).
+type SnapshotMenuKey = (String, String, String, String);
+
+/// Menu fingerprint: scope, tiled, default, and the full roster. Any
+/// roster-only change (active workspace, occupancy, output order)
+/// changes the fingerprint and drives `LayoutUpdated`.
+type MenuFingerprint = (String, bool, bool, Option<Roster>);
+
+/// Retained render identity of one dynamic menu row. The allocator
+/// prunes entries when the snapshot key changes and never recycles an
+/// id for a different target within one incarnation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DynRowKey {
+    Workspace {
+        output_key: String,
+        workspace_id: String,
+    },
+    Heading {
+        index: usize,
+    },
+    Separator {
+        position: usize,
+    },
+}
+
+#[derive(Debug)]
+struct DynRowIds {
+    snapshot_key: Option<SnapshotMenuKey>,
+    next: i64,
+    by_key: HashMap<DynRowKey, i32>,
+}
+
+/// Allocate (or reuse within the same rendered snapshot) the dynamic
+/// menu id for one retained row identity, under the caller's allocator
+/// guard. A snapshot-key change prunes every retained identity; the
+/// counter only moves forward. At `i32` exhaustion a new identity
+/// gets `None` (the caller omits that dynamic row; static rows still
+/// render and stale clicks refuse) instead of wrapping into reuse
+/// for a different target. Already-assigned ids remain reusable
+/// within their snapshot.
+fn alloc_dyn_row_id(
+    rows: &mut DynRowIds,
+    snapshot_key: &SnapshotMenuKey,
+    key: DynRowKey,
+) -> Option<i32> {
+    if rows.snapshot_key.as_ref() != Some(snapshot_key) {
+        rows.by_key.clear();
+        rows.snapshot_key = Some(snapshot_key.clone());
+    }
+    if let Some(id) = rows.by_key.get(&key) {
+        return Some(*id);
+    }
+    let next = rows.next;
+    if next > i32::MAX as i64 {
+        return None;
+    }
+    rows.next = next.saturating_add(1);
+    let id = next as i32;
+    rows.by_key.insert(key, id);
+    Some(id)
+}
+
 #[derive(Clone, Debug)]
 pub struct TrayProjection {
     state: Arc<Mutex<TrayState>>,
     started: Instant,
     last_status: Arc<Mutex<Option<String>>>,
-    last_menu: Arc<Mutex<Option<(String, bool, bool)>>>,
+    last_menu: Arc<Mutex<Option<MenuFingerprint>>>,
     conflict: Arc<AtomicBool>,
     last_conflict: Arc<Mutex<Option<bool>>>,
     notification_lock: Arc<async_lock::Mutex<()>>,
     menu_revision: Arc<AtomicU32>,
     settings_process: Arc<Mutex<Option<Child>>>,
+    menu_path: String,
+    dyn_rows: Arc<Mutex<DynRowIds>>,
+    workspace_select_counter: Arc<AtomicU64>,
 }
 
 impl TrayProjection {
@@ -377,10 +582,20 @@ impl TrayProjection {
         Self::with_last_status(state, started, Arc::new(Mutex::new(None)))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_last_status(
         state: Arc<Mutex<TrayState>>,
         started: Instant,
         last_status: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self::with_menu_path(state, started, last_status, unit_menu_path())
+    }
+
+    pub(crate) fn with_menu_path(
+        state: Arc<Mutex<TrayState>>,
+        started: Instant,
+        last_status: Arc<Mutex<Option<String>>>,
+        menu_path: String,
     ) -> Self {
         Self {
             state,
@@ -394,7 +609,36 @@ impl TrayProjection {
             notification_lock: Arc::new(async_lock::Mutex::new(())),
             menu_revision: Arc::new(AtomicU32::new(0)),
             settings_process: Arc::new(Mutex::new(None)),
+            menu_path,
+            dyn_rows: Arc::new(Mutex::new(DynRowIds {
+                snapshot_key: None,
+                next: FIRST_DYNAMIC_MENU_ID as i64,
+                by_key: HashMap::new(),
+            })),
+            workspace_select_counter: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// This incarnation's DBusMenu object path, exposed through the SNI
+    /// `Menu` property and served with every menu call and signal.
+    pub fn menu_path(&self) -> &str {
+        &self.menu_path
+    }
+
+    /// Lock the dynamic-id allocator, recovering a poisoned mutex by
+    /// dropping retained ids while keeping the monotonic counter, so
+    /// no id is ever recycled for a different target. Callers hold this
+    /// guard across one whole render (view capture plus every id
+    /// assignment for that view) and drop it before any bus I/O.
+    /// Lock order is allocator-then-state (`view` clone); no path
+    /// takes them in the reverse order.
+    fn lock_dyn_rows(&self) -> std::sync::MutexGuard<'_, DynRowIds> {
+        self.dyn_rows.lock().unwrap_or_else(|poisoned| {
+            let mut recovered = poisoned.into_inner();
+            recovered.by_key.clear();
+            recovered.snapshot_key = None;
+            recovered
+        })
     }
 
     /// Latest `[Windows]` conflict from the caller. Pure store; emission and
@@ -558,7 +802,7 @@ impl TrayProjection {
         lock_poisoned_option(&self.last_status)
     }
 
-    fn lock_last_menu(&self) -> std::sync::MutexGuard<'_, Option<(String, bool, bool)>> {
+    fn lock_last_menu(&self) -> std::sync::MutexGuard<'_, Option<MenuFingerprint>> {
         lock_poisoned_option(&self.last_menu)
     }
 
@@ -637,8 +881,10 @@ impl TrayProjection {
     }
 
     /// Fresh menu fingerprint for LayoutUpdated idempotence: `None` when
-    /// stale/absent, otherwise the live triple. Scope is never logged.
-    fn menu_fingerprint(&self) -> Option<(String, bool, bool)> {
+    /// stale/absent, otherwise the live scope/tiled/default plus the full
+    /// roster, so a roster-only change updates the layout. Scope and
+    /// roster ids are never logged.
+    fn menu_fingerprint(&self) -> Option<MenuFingerprint> {
         let view = self.view();
         if !view.current {
             return None;
@@ -648,14 +894,15 @@ impl TrayProjection {
             snapshot.current_scope,
             snapshot.tiled,
             snapshot.default_tiled,
+            snapshot.roster.clone(),
         ))
     }
 
-    fn should_emit_menu(&self, fingerprint: &Option<(String, bool, bool)>) -> bool {
+    fn should_emit_menu(&self, fingerprint: &Option<MenuFingerprint>) -> bool {
         *self.lock_last_menu() != *fingerprint
     }
 
-    fn remember_menu(&self, fingerprint: Option<(String, bool, bool)>) {
+    fn remember_menu(&self, fingerprint: Option<MenuFingerprint>) {
         *self.lock_last_menu() = fingerprint;
     }
 
@@ -680,7 +927,7 @@ impl TrayProjection {
     /// menu, and conflict only on success; steady state stays silent.
     async fn emit_guarded<F, Fut>(&self, timeout: Duration, send: F) -> zbus::Result<()>
     where
-        F: FnOnce(String, Option<(String, bool, bool)>, bool, bool, bool, bool) -> Fut,
+        F: FnOnce(String, Option<MenuFingerprint>, bool, bool, bool, bool) -> Fut,
         Fut: Future<Output = zbus::Result<()>>,
     {
         let _notification_guard = self.notification_lock.lock().await;
@@ -709,7 +956,7 @@ impl TrayProjection {
         // Best-effort projection lines for the emitted signals only.
         let status_line = status_changed.then(|| status_projected_line(&status));
         let menu_line = menu_changed.then(|| match &menu {
-            Some((_, tiled, default_tiled)) => {
+            Some((_, tiled, default_tiled, _)) => {
                 menu_projected_line(*tiled, *default_tiled)
             }
             None => "omnitiler:route-diag component=tray-endpoint stage=projection event=projected outcome=menu-updated stale=true"
@@ -759,7 +1006,7 @@ impl TrayProjection {
                     connection
                         .emit_signal(
                             None::<&str>,
-                            MENU_OBJECT,
+                            self.menu_path(),
                             DBUS_PROPERTIES_INTERFACE,
                             PROPERTIES_CHANGED_SIGNAL,
                             &(
@@ -813,7 +1060,7 @@ impl TrayProjection {
                     connection
                         .emit_signal(
                             None::<&str>,
-                            MENU_OBJECT,
+                            self.menu_path(),
                             DBUS_MENU_INTERFACE,
                             LAYOUT_UPDATED_SIGNAL,
                             &(self.next_menu_revision(), 0_i32),
@@ -824,6 +1071,75 @@ impl TrayProjection {
             },
         )
         .await
+    }
+
+    /// Build the strict v4 queue envelope for one captured workspace
+    /// selection: stored world generation, a fresh monotonic
+    /// `clientCmd` in this sender's namespace, the exact
+    /// `select-workspace` command, and the sibling renderer-input proof
+    /// bound to the captured rendered revision and exact target.
+    /// Allocates the client command only when a send is about to happen.
+    fn workspace_select_envelope(&self, request: &WorkspaceSelectRequest) -> String {
+        let client_cmd = self
+            .workspace_select_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .to_string();
+        let envelope = WorkspaceSelectEnvelope {
+            v: BROKER_VERSION,
+            generation: &request.generation,
+            client: WORKSPACE_SELECT_CLIENT,
+            client_cmd: &client_cmd,
+            command: WorkspaceSelectCommand {
+                op: "select-workspace",
+                out: &request.out,
+                ws: &request.ws,
+            },
+            renderer_input: RendererInputProof {
+                rev: &request.revision,
+                target: WorkspaceSelectTarget {
+                    kind: "workspace",
+                    out: &request.out,
+                    ws: &request.ws,
+                },
+            },
+        };
+        serde_json::to_string(&envelope).expect("select envelope serializes")
+    }
+
+    /// Send one captured selection through `send` and admit only a bound
+    /// `queued`/`duplicate` reply for the captured generation. Every
+    /// other outcome refuses without touching tray state: the rendered
+    /// checkmark never flips optimistically; it follows the next
+    /// published snapshot. No tray lock is held across the send.
+    async fn request_workspace_select_with<F, Fut>(
+        &self,
+        request: WorkspaceSelectRequest,
+        send: F,
+    ) -> zbus::fdo::Result<()>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = zbus::Result<String>>,
+    {
+        let envelope = self.workspace_select_envelope(&request);
+        match send(envelope).await {
+            Ok(reply) if workspace_select_reply_accepted(&reply, &request.generation) => {
+                emit_tray_diag(&select_outcome_line(workspace_select_reply_outcome(&reply)));
+                Ok(())
+            }
+            Ok(_) => {
+                emit_tray_diag(&select_outcome_line("rejected"));
+                Err(zbus::fdo::Error::Failed(
+                    "workspace selection was not queued".to_owned(),
+                ))
+            }
+            Err(_) => {
+                emit_tray_diag(&select_outcome_line("transport-failed"));
+                Err(zbus::fdo::Error::Failed(
+                    "workspace selection transport failed".to_owned(),
+                ))
+            }
+        }
     }
 
     fn next_menu_revision(&self) -> u32 {
@@ -846,7 +1162,10 @@ impl StatusNotifierItem {
     pub const OBJECT: &str = STATUS_NOTIFIER_ITEM_OBJECT;
 
     pub fn menu_path(&self) -> OwnedObjectPath {
-        MENU_OBJECT.try_into().expect("static D-Bus object path")
+        self.projection
+            .menu_path()
+            .try_into()
+            .expect("incarnation menu path is a valid object path")
     }
 }
 
@@ -966,10 +1285,26 @@ fn menu_id_for_kind(kind: AppMenuRowKind) -> i32 {
         AppMenuRowKind::DefaultTiled => MENU_ID_DEFAULT_TILED,
         AppMenuRowKind::DefaultFloating => MENU_ID_DEFAULT_FLOATING,
         AppMenuRowKind::Settings => MENU_ID_SETTINGS,
-        AppMenuRowKind::Output | AppMenuRowKind::Workspace | AppMenuRowKind::Quit => {
-            unreachable!("KDE adapter supplies no outputs and no Quit")
+        AppMenuRowKind::Output | AppMenuRowKind::Workspace => {
+            unreachable!("heading and workspace rows allocate dynamic ids")
+        }
+        AppMenuRowKind::Quit => {
+            unreachable!("KDE adapter supplies no Quit")
         }
     }
+}
+
+/// One rendered menu entry with its resolved id: `kind: None` marks a
+/// separator. Owned so a render can be completed under the allocator
+/// lock and used after it drops.
+#[derive(Clone, Debug)]
+struct RenderedRow {
+    id: i32,
+    kind: Option<AppMenuRowKind>,
+    label: String,
+    enabled: bool,
+    checked: bool,
+    workspace_index: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -985,24 +1320,52 @@ impl DbusMenu {
     }
 
     /// Host inputs for `tiler_core::app_menu::app_menu_rows`, derived
-    /// from a single state view so status, current and default can
-    /// never straddle an invalidation (unavailable status beside
-    /// actionable stale rows). Empty outputs and no Quit (the KDE
-    /// workspace list/switching route is a separate decision);
-    /// missing/invalidated state stays `None` so core disables the
-    /// stateful rows. The current row additionally needs a fresh
-    /// non-empty scope, matching the `request_toggle` refusal. Known
-    /// status labels stay host-supplied; unknown renders core's
-    /// `Status unavailable` fallback (SNI title/tooltip keep
-    /// `Unavailable` via `status_label`).
-    fn app_menu_input(&self) -> AppMenuInput {
-        let view = self.projection.view();
-        let status = TrayProjection::status_for_view(&view);
+    /// from a single state view so status, current, default, and the
+    /// workspace roster can never straddle an invalidation
+    /// (unavailable status beside actionable stale rows). Outputs come
+    /// only from a current snapshot's published roster, in source
+    /// order, each workspace a numbered row at its published ordinal;
+    /// no append or fullscreen slot is minted (the trailing spare is
+    /// a numbered row and fullscreen contributes no row). Missing,
+    /// invalidated, or roster-less state stays empty/`None` so core
+    /// disables the stateful rows and no workspace rows render. The
+    /// current row additionally needs a fresh non-empty scope,
+    /// matching the `request_toggle` refusal. Known status labels
+    /// stay host-supplied; unknown renders core's `Status
+    /// unavailable` fallback (SNI title/tooltip keep `Unavailable`
+    /// via `status_label`).
+    fn app_menu_input(&self, view: &crate::tray_endpoint::StateView) -> AppMenuInput {
+        let status = TrayProjection::status_for_view(view);
         let fresh = if view.current {
             view.snapshot.as_ref()
         } else {
             None
         };
+        let outputs = fresh
+            .and_then(|snapshot| snapshot.roster.as_ref())
+            .map(|roster| {
+                roster
+                    .outputs
+                    .iter()
+                    .map(|output| AppMenuOutput {
+                        key: output.key.clone(),
+                        origin: output.origin,
+                        primary: output.primary,
+                        workspaces: output
+                            .workspaces
+                            .iter()
+                            .map(|workspace| AppMenuWorkspace {
+                                target: AppMenuWorkspaceTarget::Numbered(workspace.ordinal),
+                                occupancy_unknown: workspace.occupancy_unknown,
+                                spare: workspace.spare,
+                                active: workspace.active,
+                                selectable: workspace.selectable,
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         AppMenuInput {
             conflict_label: self
                 .projection
@@ -1013,33 +1376,150 @@ impl DbusMenu {
             } else {
                 Some(TrayProjection::status_label_for(status).to_owned())
             },
-            current_tiled: if TrayProjection::scope_is_fresh(&view) {
+            current_tiled: if TrayProjection::scope_is_fresh(view) {
                 fresh.map(|snapshot| snapshot.tiled)
             } else {
                 None
             },
             default_tiled: fresh.map(|snapshot| snapshot.default_tiled),
-            outputs: Vec::new(),
+            outputs,
             settings_available: TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
             quit_supported: false,
         }
     }
 
-    pub fn layout(&self) -> MenuLayout {
-        let input = self.app_menu_input();
-        let rows = app_menu_rows(&input);
-        let mut children = Vec::with_capacity(rows.len() + 2);
+    /// Dynamic-row allocation identity of the view being rendered.
+    fn snapshot_key(view: &crate::tray_endpoint::StateView) -> SnapshotMenuKey {
+        match view.snapshot.as_ref() {
+            Some(snapshot) => (
+                snapshot.generation.clone(),
+                snapshot.revision.to_string(),
+                snapshot
+                    .roster
+                    .as_ref()
+                    .map(|roster| roster.generation.clone())
+                    .unwrap_or_default(),
+                snapshot
+                    .roster
+                    .as_ref()
+                    .map(|roster| roster.revision.clone())
+                    .unwrap_or_default(),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        }
+    }
+
+    /// Render the current menu rows with dynamic ids resolved, in
+    /// render order; separators carry `kind: None`. Workspace ids key
+    /// on the exact published output/workspace pair named by the
+    /// row's `workspace_index`; headings key on display position.
+    /// Allocation prunes/reuses per the projection allocator, so
+    /// re-rendering the same snapshot is stable and a refreshed
+    /// snapshot never reuses an id for a different target.
+    fn render(&self) -> (crate::tray_endpoint::StateView, Vec<RenderedRow>) {
+        // One allocator critical section covers obtaining the current
+        // view and assigning every dynamic id for that view, so
+        // concurrent renders can never alternate snapshot keys
+        // mid-render or invalidate ids just assigned for the newer
+        // snapshot. Lock order: allocator, then state (inside
+        // `view`); the guard drops on return, before any bus I/O.
+        let mut allocator = self.projection.lock_dyn_rows();
+        let view = self.projection.view();
+        let input = self.app_menu_input(&view);
+        let core_rows = app_menu_rows(&input);
+        let key = Self::snapshot_key(&view);
+        let roster = view
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.roster.as_ref());
+        let mut rendered = Vec::with_capacity(core_rows.len() + 2);
         let mut rendered_any = false;
-        for row in &rows {
-            if row.separator_before && rendered_any {
-                let separator_id = match row.kind {
-                    AppMenuRowKind::Settings => MENU_ID_SEPARATOR_SETTINGS,
-                    _ => MENU_ID_SEPARATOR_CURRENT,
-                };
-                children.push(menu_value(Self::separator_item(separator_id)));
+        let mut display_index = 0_usize;
+        for row in &core_rows {
+            // Resolve the row's id first: at dynamic-id exhaustion the
+            // row (and its separator) is omitted while static rows
+            // still render, so the menu stays readable.
+            let id = match row.kind {
+                AppMenuRowKind::Output => {
+                    let id = alloc_dyn_row_id(
+                        &mut allocator,
+                        &key,
+                        DynRowKey::Heading {
+                            index: display_index,
+                        },
+                    );
+                    display_index += 1;
+                    id
+                }
+                AppMenuRowKind::Workspace => {
+                    // Rows were minted from this same view's roster, so
+                    // the exact pair always resolves; there is no
+                    // synthetic fallback target.
+                    let (group, within) = row
+                        .workspace_index
+                        .expect("workspace row from this render carries its index");
+                    let output = roster
+                        .and_then(|roster| roster.outputs.get(group))
+                        .expect("workspace group from this render resolves");
+                    let workspace = output
+                        .workspaces
+                        .get(within)
+                        .expect("workspace row from this render resolves");
+                    alloc_dyn_row_id(
+                        &mut allocator,
+                        &key,
+                        DynRowKey::Workspace {
+                            output_key: output.key.clone(),
+                            workspace_id: workspace.id.clone(),
+                        },
+                    )
+                }
+                kind => Some(menu_id_for_kind(kind)),
+            };
+            let Some(id) = id else {
+                continue;
+            };
+            if row.separator_before
+                && rendered_any
+                && let Some(separator_id) = alloc_dyn_row_id(
+                    &mut allocator,
+                    &key,
+                    DynRowKey::Separator {
+                        position: rendered.len(),
+                    },
+                )
+            {
+                rendered.push(RenderedRow {
+                    id: separator_id,
+                    kind: None,
+                    label: String::new(),
+                    enabled: true,
+                    checked: false,
+                    workspace_index: None,
+                });
             }
-            children.push(menu_value(self.row_item(row)));
+            rendered.push(RenderedRow {
+                id,
+                kind: Some(row.kind),
+                label: row.label.as_ref().to_owned(),
+                enabled: row.enabled,
+                checked: row.checked,
+                workspace_index: row.workspace_index,
+            });
             rendered_any = true;
+        }
+        (view, rendered)
+    }
+
+    pub fn layout(&self) -> MenuLayout {
+        let (_view, rows) = self.render();
+        let mut children = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let item = match row.kind {
+                Some(_) => self.row_item(row),
+                None => Self::separator_item(row.id),
+            };
+            children.push(menu_value(item));
         }
         MenuLayout {
             id: 0,
@@ -1059,15 +1539,18 @@ impl DbusMenu {
         }
     }
 
-    fn row_item(&self, row: &AppMenuRow<'_>) -> MenuLayout {
+    fn row_item(&self, row: &RenderedRow) -> MenuLayout {
         let mut properties = HashMap::from([
-            ("label".to_owned(), owned_string(row.label.as_ref())),
+            ("label".to_owned(), owned_string(&row.label)),
             ("enabled".to_owned(), OwnedValue::from(row.enabled)),
             ("visible".to_owned(), OwnedValue::from(true)),
         ]);
+        // Checkmarks strictly mirror published state: workspace rows
+        // carry `active` from the roster and the current row its
+        // tiled state. Nothing flips on click; the next snapshot does.
         let toggle_type = match row.kind {
-            AppMenuRowKind::Current => Some("checkmark"),
-            AppMenuRowKind::DefaultTiled | AppMenuRowKind::DefaultFloating => Some("radio"),
+            Some(AppMenuRowKind::Current | AppMenuRowKind::Workspace) => Some("checkmark"),
+            Some(AppMenuRowKind::DefaultTiled | AppMenuRowKind::DefaultFloating) => Some("radio"),
             _ => None,
         };
         if let Some(toggle_type) = toggle_type {
@@ -1078,13 +1561,105 @@ impl DbusMenu {
             );
         }
         MenuLayout {
-            id: menu_id_for_kind(row.kind),
+            id: row.id,
             properties,
             children: Vec::new(),
         }
     }
+
+    /// Resolve one dynamic workspace row id against the *current*
+    /// render only. Any mismatch - stale or superseded id, disabled
+    /// row, no current roster, invalidated snapshot - refuses without
+    /// sending. The returned request captures the rendered world
+    /// generation/revision and the exact published pair.
+    fn resolve_workspace_click(
+        &self,
+        view: &crate::tray_endpoint::StateView,
+        rows: &[RenderedRow],
+        id: i32,
+    ) -> Option<WorkspaceSelectRequest> {
+        if !view.current {
+            return None;
+        }
+        let roster = view
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.roster.as_ref())?;
+        let row = rows.iter().find(|row| row.id == id)?;
+        if row.kind != Some(AppMenuRowKind::Workspace) || !row.enabled {
+            return None;
+        }
+        let (group, within) = row.workspace_index?;
+        let output = roster.outputs.get(group)?;
+        let workspace = output.workspaces.get(within)?;
+        if !workspace.selectable {
+            return None;
+        }
+        Some(WorkspaceSelectRequest {
+            generation: roster.generation.clone(),
+            revision: roster.revision.clone(),
+            out: output.key.clone(),
+            ws: workspace.id.clone(),
+        })
+    }
+
+    /// Menu `Event` dispatch. Static rows keep their existing routes;
+    /// dynamic workspace rows resolve against the current render and
+    /// queue the exact selection on the serving connection, refusing
+    /// fail-closed on stale, disabled, heading, or separator ids. No
+    /// tray lock is held across the planner send, and no checkmark
+    /// flips optimistically.
+    async fn dispatch_event(
+        &self,
+        id: i32,
+        event_id: &str,
+        connection: Option<&zbus::Connection>,
+    ) -> zbus::fdo::Result<()> {
+        if event_id != "clicked" {
+            return Ok(());
+        }
+        match id {
+            MENU_ID_SETTINGS => return self.projection.launch_settings(),
+            MENU_ID_CONFLICT => {
+                // No conflict row is rendered; ignore stray clicks.
+                if !self.projection.conflict_state() {
+                    return Ok(());
+                }
+                return self.projection.launch_settings();
+            }
+            MENU_ID_TILE_TOGGLE => return self.projection.request_toggle(),
+            MENU_ID_DEFAULT_TILED => return self.projection.request_default(true),
+            MENU_ID_DEFAULT_FLOATING => return self.projection.request_default(false),
+            _ => {}
+        }
+        if id < FIRST_DYNAMIC_MENU_ID {
+            return Ok(());
+        }
+        // Dynamic row: resolve against one atomic render only. The
+        // allocator guard drops inside `render`, before any send.
+        let (view, rows) = self.render();
+        let Some(request) = self.resolve_workspace_click(&view, &rows, id) else {
+            emit_tray_diag(&select_outcome_line("stale-refused"));
+            return Err(zbus::fdo::Error::Failed(
+                "workspace selection is stale; refused".to_owned(),
+            ));
+        };
+        let Some(connection) = connection else {
+            emit_tray_diag(&select_outcome_line("transport-failed"));
+            return Err(zbus::fdo::Error::Failed(
+                "workspace selection transport unavailable".to_owned(),
+            ));
+        };
+        self.projection
+            .request_workspace_select_with(request, |envelope| {
+                let connection = connection.clone();
+                async move { send_workspace_select(&connection, &envelope).await }
+            })
+            .await
+    }
 }
 
+#[cfg(test)]
 fn is_menu_event(id: i32, event_id: &str) -> bool {
     event_id == "clicked"
         && matches!(
@@ -1127,15 +1702,18 @@ impl DbusMenu {
     ) -> zbus::fdo::Result<(u32, MenuLayout)> {
         let mut layout = if parent_id == 0 {
             self.layout()
-        } else if parent_id == MENU_ID_SEPARATOR_CURRENT || parent_id == MENU_ID_SEPARATOR_SETTINGS
-        {
-            Self::separator_item(parent_id)
         } else {
-            let input = self.app_menu_input();
-            let item = app_menu_rows(&input)
-                .into_iter()
-                .find(|row| menu_id_for_kind(row.kind) == parent_id)
-                .map(|row| self.row_item(&row));
+            // Resolve against the current render only: an id from a
+            // superseded snapshot (or a retired separator id) refuses
+            // instead of answering for a different row.
+            let (_view, rows) = self.render();
+            let item = rows
+                .iter()
+                .find(|row| row.id == parent_id)
+                .map(|row| match row.kind {
+                    Some(_) => self.row_item(row),
+                    None => Self::separator_item(row.id),
+                });
             match item {
                 Some(item) => item,
                 None => return Err(zbus::fdo::Error::Failed("unknown menu item".to_owned())),
@@ -1147,30 +1725,16 @@ impl DbusMenu {
         Ok((self.projection.current_menu_revision(), layout))
     }
 
-    fn event(
+    async fn event(
         &self,
         id: i32,
         event_id: &str,
         _data: OwnedValue,
         _timestamp: u32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        if !is_menu_event(id, event_id) {
-            return Ok(());
-        }
-        match id {
-            MENU_ID_SETTINGS => self.projection.launch_settings(),
-            MENU_ID_CONFLICT => {
-                // No conflict row is rendered; ignore stray clicks.
-                if !self.projection.conflict_state() {
-                    return Ok(());
-                }
-                self.projection.launch_settings()
-            }
-            MENU_ID_TILE_TOGGLE => self.projection.request_toggle(),
-            MENU_ID_DEFAULT_TILED => self.projection.request_default(true),
-            MENU_ID_DEFAULT_FLOATING => self.projection.request_default(false),
-            _ => Ok(()),
-        }
+        self.dispatch_event(id, event_id, Some(emitter.connection()))
+            .await
     }
 
     fn about_to_show(&self, _id: i32) -> bool {
@@ -1208,6 +1772,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::tray_endpoint::{RosterOutput, RosterWorkspace};
 
     type IconPixmap = Vec<(i32, i32, Vec<u8>)>;
     type ToolTip = (String, IconPixmap, String, String);
@@ -1228,13 +1793,14 @@ mod tests {
         if let (Some(enabled), Some(tiled), Some(default_tiled)) = (enabled, tiled, default_tiled) {
             guard
                 .publish_snapshot(
-                    2,
+                    3,
                     "generation".to_owned(),
                     0,
                     enabled,
                     "ws-1".to_owned(),
                     tiled,
                     default_tiled,
+                    "null".to_owned(),
                     0,
                 )
                 .unwrap();
@@ -1265,13 +1831,14 @@ mod tests {
             guard.owner_changed(Some(":kwin"));
             guard
                 .publish_snapshot(
-                    2,
+                    3,
                     "generation".to_owned(),
                     0,
                     true,
                     "ws-1".to_owned(),
                     true,
                     true,
+                    "null".to_owned(),
                     0,
                 )
                 .unwrap();
@@ -1290,13 +1857,14 @@ mod tests {
             guard.owner_changed(Some(":kwin"));
             guard
                 .publish_snapshot(
-                    2,
+                    3,
                     "generation".to_owned(),
                     0,
                     true,
                     "ws-1".to_owned(),
                     true,
                     true,
+                    "null".to_owned(),
                     0,
                 )
                 .unwrap();
@@ -1367,13 +1935,14 @@ mod tests {
             .lock()
             .unwrap()
             .publish_snapshot(
-                2,
+                3,
                 "generation".to_owned(),
                 1,
                 true,
                 "ws-1".to_owned(),
                 true,
                 true,
+                "null".to_owned(),
                 0,
             )
             .expect("next fresh publish converges");
@@ -1669,13 +2238,14 @@ mod tests {
             guard.owner_changed(Some(":kwin"));
             guard
                 .publish_snapshot(
-                    2,
+                    3,
                     "generation".to_owned(),
                     0,
                     true,
                     "ws-1".to_owned(),
                     true,
                     true,
+                    "null".to_owned(),
                     0,
                 )
                 .unwrap();
@@ -1979,20 +2549,14 @@ mod tests {
         assert!(!is_menu_event(MENU_ID_CONFLICT, "pressed"));
         assert!(!is_menu_event(MENU_ID_SETTINGS, ""));
         let menu = projection(Some(true), Instant::now()).menu();
-        assert!(
-            menu.event(MENU_ID_STATUS, "clicked", owned_string("x"), 0)
-                .is_ok()
-        );
-        assert!(menu.event(4, "clicked", owned_string("x"), 0).is_ok());
+        assert!(zbus::block_on(menu.dispatch_event(MENU_ID_STATUS, "clicked", None)).is_ok());
+        assert!(zbus::block_on(menu.dispatch_event(4, "clicked", None)).is_ok());
         assert!(menu.get_layout(4, -1, Vec::new()).is_err());
         for id in [MENU_ID_SEPARATOR_CURRENT, MENU_ID_SEPARATOR_SETTINGS] {
             assert!(!is_menu_event(id, "clicked"));
-            assert!(menu.event(id, "clicked", owned_string("x"), 0).is_ok());
+            assert!(zbus::block_on(menu.dispatch_event(id, "clicked", None)).is_ok());
         }
-        assert!(
-            menu.event(MENU_ID_SETTINGS, "pressed", owned_string("x"), 0)
-                .is_ok()
-        );
+        assert!(zbus::block_on(menu.dispatch_event(MENU_ID_SETTINGS, "pressed", None)).is_ok());
         assert!(menu.get_layout(99, -1, Vec::new()).is_err());
     }
 
@@ -2185,19 +2749,22 @@ mod tests {
     fn get_layout_orders_separators_before_current_and_settings() {
         let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
         let (_, layout) = menu.get_layout(0, -1, Vec::new()).unwrap();
-        assert_eq!(
-            child_ids(&layout),
-            vec![
-                MENU_ID_STATUS,
-                MENU_ID_SEPARATOR_CURRENT,
-                MENU_ID_TILE_TOGGLE,
-                MENU_ID_DEFAULT_TILED,
-                MENU_ID_DEFAULT_FLOATING,
-                MENU_ID_SEPARATOR_SETTINGS,
-                MENU_ID_SETTINGS,
-            ]
-        );
+        let ids = child_ids(&layout);
+        assert_eq!(ids.len(), 7);
+        assert_eq!(ids[0], MENU_ID_STATUS);
+        assert_eq!(ids[2], MENU_ID_TILE_TOGGLE);
+        assert_eq!(ids[3], MENU_ID_DEFAULT_TILED);
+        assert_eq!(ids[4], MENU_ID_DEFAULT_FLOATING);
+        assert_eq!(ids[6], MENU_ID_SETTINGS);
+        // Separators carry unique dynamic ids (retired 8/9 never render);
+        // each resolves only to itself through GetLayout.
+        let separator_ids = [ids[1], ids[5]];
+        assert!(separator_ids.iter().all(|id| *id >= FIRST_DYNAMIC_MENU_ID));
+        assert_ne!(separator_ids[0], separator_ids[1]);
         for id in [MENU_ID_SEPARATOR_CURRENT, MENU_ID_SEPARATOR_SETTINGS] {
+            assert!(menu.get_layout(id, -1, Vec::new()).is_err());
+        }
+        for id in separator_ids {
             let (_, separator) = menu.get_layout(id, -1, Vec::new()).unwrap();
             assert_eq!(separator.id, id);
             assert!(separator.children.is_empty());
@@ -2288,13 +2855,14 @@ mod tests {
             .lock()
             .unwrap()
             .publish_snapshot(
-                2,
+                3,
                 "generation".to_owned(),
                 revision,
                 true,
                 scope.to_owned(),
                 tiled,
                 default_tiled,
+                "null".to_owned(),
                 0,
             )
             .unwrap();
@@ -2309,7 +2877,7 @@ mod tests {
         publish_fresh(&state, 0, "ws-1", true, true);
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-1".to_owned(), true, true))
+            Some(("ws-1".to_owned(), true, true, None))
         );
         // Same Active status, different tiled: fingerprint must differ so the
         // menu emits even though SNI stays Active.
@@ -2317,17 +2885,17 @@ mod tests {
         assert_eq!(made.status(), "Active");
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-1".to_owned(), false, true))
+            Some(("ws-1".to_owned(), false, true, None))
         );
         publish_fresh(&state, 2, "ws-2", false, true);
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-2".to_owned(), false, true))
+            Some(("ws-2".to_owned(), false, true, None))
         );
         publish_fresh(&state, 3, "ws-2", false, false);
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-2".to_owned(), false, false))
+            Some(("ws-2".to_owned(), false, false, None))
         );
     }
 
@@ -2342,7 +2910,7 @@ mod tests {
             made.emit_guarded(Duration::from_secs(2), |status, menu, _, _, _, _| {
                 sends += 1;
                 assert_eq!(status, "Active");
-                assert_eq!(menu, Some(("ws-1".to_owned(), true, true)));
+                assert_eq!(menu, Some(("ws-1".to_owned(), true, true, None)));
                 async { Ok(()) }
             }),
         )
@@ -2366,7 +2934,7 @@ mod tests {
             made.emit_guarded(Duration::from_secs(2), |status, menu, _, _, _, _| {
                 menu_sends += 1;
                 assert_eq!(status, "Active");
-                assert_eq!(menu, Some(("ws-1".to_owned(), false, true)));
+                assert_eq!(menu, Some(("ws-1".to_owned(), false, true, None)));
                 async { Ok(()) }
             }),
         )
@@ -2387,7 +2955,7 @@ mod tests {
         zbus::block_on(
             made.emit_guarded(Duration::from_secs(2), |_, menu, _, _, _, _| {
                 scope_sends += 1;
-                assert_eq!(menu, Some(("ws-2".to_owned(), false, true)));
+                assert_eq!(menu, Some(("ws-2".to_owned(), false, true, None)));
                 async { Ok(()) }
             }),
         )
@@ -2511,7 +3079,7 @@ mod tests {
         .unwrap();
         let (status, menu, status_changed, menu_changed) = second.expect("menu-only emits");
         assert_eq!(status, "Active");
-        assert_eq!(menu, Some(("ws-1".to_owned(), false, true)));
+        assert_eq!(menu, Some(("ws-1".to_owned(), false, true, None)));
         assert!(!status_changed, "Active unchanged must not re-emit status");
         assert!(menu_changed);
     }
@@ -2735,9 +3303,482 @@ mod tests {
         let menu = projection(Some(true), Instant::now()).menu();
         assert!(!layout_ids(&menu).contains(&MENU_ID_CONFLICT));
         assert!(menu.get_layout(MENU_ID_CONFLICT, -1, Vec::new()).is_err());
+        assert!(zbus::block_on(menu.dispatch_event(MENU_ID_CONFLICT, "clicked", None)).is_ok());
+    }
+
+    fn roster_wire_json(roster: &Roster) -> String {
+        serde_json::json!({
+            "generation": roster.generation,
+            "revision": roster.revision,
+            "outputs": roster.outputs.iter().map(|output| serde_json::json!({
+                "key": output.key,
+                "origin": output.origin,
+                "primary": output.primary,
+                "workspaces": output.workspaces.iter().map(|workspace| serde_json::json!({
+                    "id": workspace.id,
+                    "ordinal": workspace.ordinal,
+                    "active": workspace.active,
+                    "spare": workspace.spare,
+                    "selectable": workspace.selectable,
+                    "occupancyUnknown": workspace.occupancy_unknown,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    fn publish_roster(state: &Arc<Mutex<TrayState>>, revision: i32, roster: &Roster) {
+        state
+            .lock()
+            .unwrap()
+            .publish_snapshot(
+                3,
+                "generation".to_owned(),
+                revision,
+                true,
+                "ws-1".to_owned(),
+                true,
+                true,
+                roster_wire_json(roster),
+                0,
+            )
+            .unwrap();
+    }
+
+    fn sample_roster(revision: &str) -> Roster {
+        Roster {
+            generation: "gen-1".to_owned(),
+            revision: revision.to_owned(),
+            outputs: vec![RosterOutput {
+                key: "out-a".to_owned(),
+                origin: Some((0, 0)),
+                primary: true,
+                workspaces: vec![
+                    RosterWorkspace {
+                        id: "wl-1".to_owned(),
+                        ordinal: 1,
+                        active: true,
+                        spare: false,
+                        selectable: true,
+                        occupancy_unknown: false,
+                    },
+                    RosterWorkspace {
+                        id: "wl-2".to_owned(),
+                        ordinal: 2,
+                        active: false,
+                        spare: true,
+                        selectable: false,
+                        occupancy_unknown: false,
+                    },
+                    RosterWorkspace {
+                        id: "wl-3".to_owned(),
+                        ordinal: 3,
+                        active: false,
+                        spare: false,
+                        selectable: true,
+                        occupancy_unknown: true,
+                    },
+                ],
+            }],
+        }
+    }
+
+    fn roster_projection(
+        revision: i32,
+        roster: &Roster,
+    ) -> (Arc<Mutex<TrayState>>, TrayProjection) {
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        state.lock().unwrap().owner_changed(Some(":kwin"));
+        publish_roster(&state, revision, roster);
+        let projection = TrayProjection::new(Arc::clone(&state), Instant::now());
+        (state, projection)
+    }
+
+    fn dynamic_rows(menu: &DbusMenu) -> Vec<LayoutRow> {
+        layout_rows(menu)
+            .into_iter()
+            .filter(|row| row.0 >= FIRST_DYNAMIC_MENU_ID)
+            .collect()
+    }
+
+    #[test]
+    fn workspace_rows_render_roster_labels_checkmarks_and_unique_dynamic_ids() {
+        let (_state, made) = roster_projection(0, &sample_roster("1"));
+        let menu = made.menu();
+        assert_eq!(menu.layout().id, 0);
+        let ids = child_ids(&menu.layout());
         assert!(
-            menu.event(MENU_ID_CONFLICT, "clicked", owned_string("x"), 0)
-                .is_ok()
+            ids.windows(2).all(|pair| pair[0] != pair[1]),
+            "every rendered id is unique at its position: {ids:?}"
         );
+        let rows = dynamic_rows(&menu);
+        assert_eq!(rows.len(), 3, "single output renders no heading");
+        assert_eq!(rows[0].1, "Workspace 1");
+        assert!(rows[0].2, "active row is enabled");
+        assert_eq!(rows[0].3, Some(1), "active row is checked");
+        assert_eq!(rows[0].4.as_deref(), Some("checkmark"));
+        assert_eq!(rows[1].1, "Workspace 2 (spare)");
+        assert!(!rows[1].2, "unselectable spare renders disabled");
+        assert_eq!(rows[1].3, Some(0));
+        assert_eq!(rows[2].1, "Workspace 3 (occupancy unknown)");
+        assert!(rows[2].2);
+        assert_eq!(rows[2].3, Some(0));
+
+        // Null roster: no workspace rows at all.
+        let plain = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
+        assert!(dynamic_rows(&plain).is_empty());
+    }
+
+    #[test]
+    fn workspace_display_order_headings_and_exact_click_resolution() {
+        let roster = Roster {
+            generation: "gen-1".to_owned(),
+            revision: "5".to_owned(),
+            outputs: vec![
+                RosterOutput {
+                    key: "out-b".to_owned(),
+                    origin: Some((1920, 0)),
+                    primary: false,
+                    workspaces: vec![RosterWorkspace {
+                        id: "wl-b1".to_owned(),
+                        ordinal: 1,
+                        active: false,
+                        spare: false,
+                        selectable: true,
+                        occupancy_unknown: false,
+                    }],
+                },
+                RosterOutput {
+                    key: "out-a".to_owned(),
+                    origin: Some((0, 0)),
+                    primary: false,
+                    workspaces: vec![RosterWorkspace {
+                        id: "wl-a1".to_owned(),
+                        ordinal: 1,
+                        active: true,
+                        spare: false,
+                        selectable: true,
+                        occupancy_unknown: false,
+                    }],
+                },
+            ],
+        };
+        let (_state, made) = roster_projection(0, &roster);
+        let menu = made.menu();
+        let rows = dynamic_rows(&menu);
+        let labels: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Display 1", "Workspace 1", "Display 2", "Workspace 1"],
+            "known origins sort by x before heading numbering"
+        );
+        assert!(!rows[0].2 && !rows[2].2, "headings render disabled");
+        // The displayed-first workspace resolves exactly (no connection
+        // in this unit seam, so resolution success surfaces as the
+        // transport refusal, distinct from a stale refusal).
+        let workspace_id = rows[1].0;
+        let error = zbus::block_on(menu.dispatch_event(workspace_id, "clicked", None)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("transport unavailable"),
+            "exact pair resolved, got: {error:?}"
+        );
+        let heading_id = rows[0].0;
+        let error = zbus::block_on(menu.dispatch_event(heading_id, "clicked", None)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("stale"),
+            "heading click refuses as stale, got: {error:?}"
+        );
+        // Exact pair identity behind the resolution.
+        let (view, rendered) = menu.render();
+        let request = menu
+            .resolve_workspace_click(&view, &rendered, workspace_id)
+            .unwrap();
+        assert_eq!(
+            request,
+            WorkspaceSelectRequest {
+                generation: "gen-1".to_owned(),
+                revision: "5".to_owned(),
+                out: "out-a".to_owned(),
+                ws: "wl-a1".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn workspace_click_refuses_stale_disabled_and_superseded_rows() {
+        let (state, made) = roster_projection(0, &sample_roster("1"));
+        let menu = made.menu();
+        let rows = dynamic_rows(&menu);
+        let spare_id = rows[1].0;
+        let error = zbus::block_on(menu.dispatch_event(spare_id, "clicked", None)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("stale"),
+            "disabled spare refuses without sending, got: {error:?}"
+        );
+        let stale_id = rows[0].0;
+        publish_roster(&state, 1, &sample_roster("2"));
+        let refreshed = dynamic_rows(&menu);
+        let fresh_id = refreshed[0].0;
+        assert_ne!(stale_id, fresh_id, "refresh never recycles an id");
+        let error = zbus::block_on(menu.dispatch_event(stale_id, "clicked", None)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("stale"),
+            "superseded row refuses, got: {error:?}"
+        );
+        assert!(menu.get_layout(stale_id, -1, Vec::new()).is_err());
+        assert!(menu.get_layout(fresh_id, -1, Vec::new()).is_ok());
+        // Re-rendering the same snapshot keeps ids stable.
+        assert_eq!(dynamic_rows(&menu)[0].0, fresh_id);
+    }
+
+    #[test]
+    fn workspace_select_envelope_is_exact_and_never_flips_state() {
+        let (state, made) = roster_projection(0, &sample_roster("7"));
+        let request = WorkspaceSelectRequest {
+            generation: "gen-1".to_owned(),
+            revision: "7".to_owned(),
+            out: "out-a".to_owned(),
+            ws: "wl-2".to_owned(),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&made.workspace_select_envelope(&request)).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "v": 4,
+                "gen": "gen-1",
+                "client": "omnitiler-kde-tray",
+                "clientCmd": "1",
+                "command": {"op": "select-workspace", "out": "out-a", "ws": "wl-2"},
+                "rendererInput": {
+                    "rev": "7",
+                    "target": {"kind": "workspace", "out": "out-a", "ws": "wl-2"}
+                }
+            })
+        );
+        let second: serde_json::Value =
+            serde_json::from_str(&made.workspace_select_envelope(&request)).unwrap();
+        assert_eq!(second["clientCmd"], "2", "clientCmd is monotonic");
+
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&sent);
+        let result = zbus::block_on(made.request_workspace_select_with(
+            request.clone(),
+            move |envelope| {
+                let record = Arc::clone(&record);
+                async move {
+                    record.lock().unwrap().push(envelope);
+                    Ok(
+                        r#"{"v":4,"gen":"gen-1","outcome":"queued","kind":"command","message":""}"#
+                            .to_owned(),
+                    )
+                }
+            },
+        ));
+        assert!(result.is_ok());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        // No optimistic checkmark: published active state is untouched
+        // until the next snapshot arrives.
+        let view = state.lock().unwrap().view(0);
+        let roster = view.snapshot.unwrap().roster.unwrap();
+        assert!(roster.outputs[0].workspaces[0].active);
+        assert!(!roster.outputs[0].workspaces[1].active);
+
+        let duplicate = zbus::block_on(made.request_workspace_select_with(
+            request.clone(),
+            |_| async {
+                Ok(
+                    r#"{"v":4,"gen":"gen-1","outcome":"duplicate","kind":"command","message":""}"#
+                        .to_owned(),
+                )
+            },
+        ));
+        assert!(duplicate.is_ok(), "exact replay duplicate admits");
+        let rejected = zbus::block_on(made.request_workspace_select_with(
+            request.clone(),
+            |_| async {
+                Ok(
+                    r#"{"v":4,"gen":"gen-1","outcome":"rejected","kind":"command","message":"no"}"#
+                        .to_owned(),
+                )
+            },
+        ));
+        assert!(rejected.is_err());
+        let foreign = zbus::block_on(made.request_workspace_select_with(request, |_| async {
+            Ok(
+                r#"{"v":4,"gen":"gen-2","outcome":"queued","kind":"command","message":""}"#
+                    .to_owned(),
+            )
+        }));
+        assert!(foreign.is_err(), "foreign-generation reply refuses");
+    }
+
+    #[test]
+    fn menu_path_is_incarnation_scoped_injective_and_exposed_by_sni() {
+        assert_ne!(menu_object_path_for(":1.1"), menu_object_path_for(":1.11"));
+        assert_ne!(menu_object_path_for(":1.1"), MENU_OBJECT);
+        assert!(menu_object_path_for(":1.1").starts_with("/Menu_"));
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        let made = TrayProjection::with_menu_path(
+            Arc::clone(&state),
+            Instant::now(),
+            Arc::new(Mutex::new(None)),
+            menu_object_path_for(":9.9"),
+        );
+        assert_eq!(made.menu_path(), menu_object_path_for(":9.9"));
+        assert_eq!(
+            made.status_notifier_item().menu_path().as_str(),
+            menu_object_path_for(":9.9")
+        );
+    }
+
+    #[test]
+    fn roster_only_change_updates_the_menu_fingerprint() {
+        let (state, made) = roster_projection(0, &sample_roster("1"));
+        let before = made.menu_fingerprint();
+        assert!(before.is_some());
+        publish_roster(&state, 1, &sample_roster("2"));
+        assert_ne!(made.menu_fingerprint(), before);
+    }
+
+    #[test]
+    fn dynamic_id_exhaustion_degrades_to_static_menu_without_reuse() {
+        let (state, made) = roster_projection(0, &sample_roster("1"));
+        let menu = made.menu();
+        let assigned = dynamic_rows(&menu);
+        assert!(!assigned.is_empty());
+        let old_id = assigned[0].0;
+        made.dyn_rows.lock().unwrap().next = i32::MAX as i64 + 1;
+        // Same snapshot: already-assigned ids remain valid.
+        assert_eq!(dynamic_rows(&menu)[0].0, old_id);
+        // Refresh prunes retained ids; exhausted, every dynamic row
+        // is omitted but the static menu still renders.
+        publish_roster(&state, 1, &sample_roster("2"));
+        assert!(
+            dynamic_rows(&menu).is_empty(),
+            "no new dynamic ids at exhaustion"
+        );
+        assert!(child_ids(&menu.layout()).contains(&MENU_ID_STATUS));
+        // The retired id cannot select a different target.
+        let error = zbus::block_on(menu.dispatch_event(old_id, "clicked", None)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("stale"),
+            "retired id refuses, got: {error:?}"
+        );
+        assert!(menu.get_layout(old_id, -1, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn concurrent_renders_and_publications_keep_ids_consistent() {
+        // Publishers advance snapshots while renderers run full
+        // renders: every render completes under one allocator
+        // critical section, so ids inside one render are unique and
+        // no render deadlocks against publication.
+        let (state, made) = roster_projection(0, &sample_roster("0"));
+        let menu = made.menu();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let menu = menu.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let (_view, rows) = menu.render();
+                    let mut ids: Vec<i32> = rows.iter().map(|row| row.id).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    assert_eq!(ids.len(), rows.len(), "ids unique within one render");
+                }
+            }));
+        }
+        let publisher_state = Arc::clone(&state);
+        handles.push(std::thread::spawn(move || {
+            for revision in 1..=50 {
+                publish_roster(
+                    &publisher_state,
+                    revision,
+                    &sample_roster(&revision.to_string()),
+                );
+            }
+        }));
+        for handle in handles {
+            handle.join().expect("worker finished");
+        }
+    }
+
+    #[test]
+    fn rendered_workspace_rows_match_the_shared_app_menu_fixture() {
+        // Producer rosters carry numbered targets only; fixture cases
+        // using append/fullscreen slots have no roster equivalent and
+        // are skipped. Numbered cases compare labels, enabled, and
+        // checked state through the production adapter render.
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test-fixtures/app-menu.json")).unwrap();
+        let mut tested = 0_usize;
+        for case in fixture["cases"].as_array().expect("fixture cases") {
+            let outputs = &case["input"]["outputs"];
+            let mut roster_outputs = Vec::new();
+            let mut numbered_only = true;
+            for output in outputs.as_array().expect("fixture outputs") {
+                let key = output["key"].as_str().expect("output key");
+                let mut workspaces = Vec::new();
+                for workspace in output["workspaces"].as_array().expect("workspaces") {
+                    let Some(ordinal) = workspace["target"].as_u64() else {
+                        numbered_only = false;
+                        break;
+                    };
+                    workspaces.push(RosterWorkspace {
+                        id: format!("{key}-w{ordinal}"),
+                        ordinal: u32::try_from(ordinal).expect("ordinal fits"),
+                        active: workspace["active"].as_bool().unwrap_or(false),
+                        spare: workspace["spare"].as_bool().unwrap_or(false),
+                        selectable: workspace["selectable"].as_bool().unwrap_or(false),
+                        occupancy_unknown: workspace["occupancyUnknown"].as_bool().unwrap_or(false),
+                    });
+                }
+                if !numbered_only {
+                    break;
+                }
+                let origin = output["origin"].as_array().map(|pair| {
+                    (
+                        pair[0].as_i64().expect("origin x") as i32,
+                        pair[1].as_i64().expect("origin y") as i32,
+                    )
+                });
+                roster_outputs.push(RosterOutput {
+                    key: key.to_owned(),
+                    origin,
+                    primary: output["primary"].as_bool().unwrap_or(false),
+                    workspaces,
+                });
+            }
+            if !numbered_only {
+                continue;
+            }
+            tested += 1;
+            let roster = Roster {
+                generation: "gen-1".to_owned(),
+                revision: "1".to_owned(),
+                outputs: roster_outputs,
+            };
+            let (_state, made) = roster_projection(0, &roster);
+            let actual: Vec<(String, bool, bool)> = dynamic_rows(&made.menu())
+                .iter()
+                .map(|row| (row.1.clone(), row.2, row.3 == Some(1)))
+                .collect();
+            let expected: Vec<(String, bool, bool)> = case["expected"]
+                .as_array()
+                .expect("expected rows")
+                .iter()
+                .filter(|row| matches!(row["kind"].as_str(), Some("workspace" | "output")))
+                .map(|row| {
+                    (
+                        row["label"].as_str().expect("label").to_owned(),
+                        row["enabled"].as_bool().expect("enabled"),
+                        row["checked"].as_bool().expect("checked"),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "fixture case {}", case["name"]);
+        }
+        assert!(tested > 0, "at least one numbered fixture case exercised");
     }
 }

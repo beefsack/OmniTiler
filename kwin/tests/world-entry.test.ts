@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { startWorldAdapterEntry, mintAdapterIncarnation } from "../src/world-entry";
+import { TrayPublisher } from "../src/tray-publisher";
 import { captureWorldObservation } from "../src/world-observe";
 import { isSeparateWorkspaceMode } from "../src/workspace-native";
 import { createMiniBroker, DISABLED_PRESENTATION, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
@@ -149,6 +150,11 @@ function makeWorld(): FakeWorld {
     };
 }
 
+interface TrayCapture {
+    tilingChanged: Array<{ scope: string; tiled: boolean; defaultTiled: boolean }>;
+    resyncs: number;
+}
+
 interface Harness {
     world: FakeWorld;
     calls: CapturedCall[];
@@ -160,6 +166,8 @@ interface Harness {
     runTimers: (maxDelay?: number) => void;
     lastCall: (method: string) => CapturedCall;
     intentWriteFlights: Array<{ payload: string; callback: (reply: unknown) => void }>;
+    trayCapture?: TrayCapture | undefined;
+    cursorPos: { x: number; y: number };
 }
 
 interface FakeSignal {
@@ -185,7 +193,7 @@ function fakeSignal(): FakeSignal {
     };
 }
 
-function makeHarness(mode: unknown = "per-output-local", gesture = false, defaultTiled: unknown = true, refillFn?: () => unknown, optionsValue?: unknown, perOutputSeam = true, entryFn: typeof startWorldAdapterEntry = startWorldAdapterEntry, throwOnProbeLog = false, floatIntentSeam = false, holdReads?: { value: boolean }, scopeClass?: string | readonly string[]): Harness {
+function makeHarness(mode: unknown = "per-output-local", gesture = false, defaultTiled: unknown = true, refillFn?: () => unknown, optionsValue?: unknown, perOutputSeam = true, entryFn: typeof startWorldAdapterEntry = startWorldAdapterEntry, throwOnProbeLog = false, floatIntentSeam = false, holdReads?: { value: boolean }, scopeClass?: string | readonly string[], trayCapture?: TrayCapture): Harness {
     const world = makeWorld();
     const calls: CapturedCall[] = [];
     const timers: Array<{ delay: number; cb: () => void }> = [];
@@ -207,12 +215,13 @@ function makeHarness(mode: unknown = "per-output-local", gesture = false, defaul
         activeScreenChanged: fakeSignal(),
     };
 
+    const cursorPos = { x: 2, y: 100 };
     const surface = {
         windowList: () => world.wins,
         screens: world.screens,
         desktops: world.desktops,
         activeScreen: world.activeScreen,
-        cursorPos: { x: 2, y: 100 },
+        cursorPos,
         windowAdded: (signals.windowAdded as FakeSignal).signal,
         windowRemoved: (signals.windowRemoved as FakeSignal).signal,
         windowActivated: (signals.windowActivated as FakeSignal).signal,
@@ -468,6 +477,14 @@ function makeHarness(mode: unknown = "per-output-local", gesture = false, defaul
         options: optionsValue === undefined ? (perOutputSeam ? { perOutputVirtualDesktops: true } : {}) : optionsValue,
         ...(floatIntentSeam ? { floatIntent: true } : {}),
         ...(scopeClass !== undefined ? { scopeClass } : {}),
+        ...(trayCapture !== undefined ? {
+            onWorkspaceTilingChanged: (snapshot: { scope: string; tiled: boolean; defaultTiled: boolean }) => {
+                trayCapture.tilingChanged.push(snapshot);
+            },
+            onTraySnapshotResync: () => {
+                trayCapture.resyncs += 1;
+            },
+        } : {}),
     });
     assert.ok(handle !== null);
     const runTimers = (maxDelay = 120): void => {
@@ -481,7 +498,7 @@ function makeHarness(mode: unknown = "per-output-local", gesture = false, defaul
         }
     };
     return {
-        world, calls, timers, logs, shortcuts, signals, handle, intentWriteFlights,
+        world, calls, timers, logs, shortcuts, signals, handle, intentWriteFlights, trayCapture, cursorPos,
         runTimers,
         lastCall: (method: string): CapturedCall => {
             const found = [...calls].reverse().find((c) => c.method === method);
@@ -816,6 +833,248 @@ describe("world entry discovery and observation", () => {
         assert.equal(snapshot?.defaultTiled, false);
         assert.equal(snapshot?.tiled, false);
         floating.handle?.stop();
+    });
+
+    // Production tray-seam coverage: a real TrayPublisher wired exactly
+    // like entry.ts (tiling snapshot + getTrayMenuSnapshot reads, tiling
+    // callback -> notify, resync callback -> resync) over the production
+    // entry harness. Tray events are pumped explicitly instead of racing
+    // the entry's synchronous callbacks.
+    function trayHarness(gesture = false): Harness {
+        const capture: TrayCapture = { tilingChanged: [], resyncs: 0 };
+        return makeHarness("per-output-local", gesture, true, undefined, undefined, true, startWorldAdapterEntry, false, false, undefined, undefined, capture);
+    }
+
+    function trayPublisherFor(h: Harness): { publisher: TrayPublisher; snapshots: Array<Record<string, unknown>> } {
+        const capture = h.trayCapture;
+        assert.ok(capture !== undefined);
+        capture.tilingChanged.length = 0;
+        capture.resyncs = 0;
+        const snapshots: Array<Record<string, unknown>> = [];
+        let trayGen = 0;
+        const publisher = new TrayPublisher({
+            isEnabled: () => true,
+            getScope: () => h.handle?.getWorkspaceTilingSnapshot().scope ?? "",
+            isTiled: () => h.handle?.getWorkspaceTilingSnapshot().tiled ?? true,
+            getDefaultTiled: () => h.handle?.getWorkspaceTilingSnapshot().defaultTiled ?? true,
+            getMenuSnapshot: () => h.handle?.getTrayMenuSnapshot() ?? null,
+            publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuJson) => {
+                snapshots.push({ schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menu: menuJson });
+            },
+            createGeneration: () => {
+                trayGen += 1;
+                return `tray-gen-${trayGen}`;
+            },
+        });
+        publisher.start();
+        return { publisher, snapshots };
+    }
+
+    function pumpTray(h: Harness, publisher: TrayPublisher): void {
+        const capture = h.trayCapture;
+        assert.ok(capture !== undefined);
+        while (capture.tilingChanged.length > 0) {
+            capture.tilingChanged.shift();
+            publisher.notifyWorkspaceChanged();
+        }
+        if (capture.resyncs > 0) {
+            capture.resyncs = 0;
+            publisher.resync();
+        }
+    }
+
+    function wsRow(id: string, out: string, bind: string, order: number): Record<string, unknown> {
+        return { id, out, bind, scope: { kind: "output", out }, order, mode: "tiled", exist: true, hold: "" };
+    }
+
+    function pagerRow(id: string, ordinal: number, current: boolean, trailing = false): Record<string, unknown> {
+        return {
+            id, ordinal, label: String(ordinal), current, occupied: current, containsFocused: false,
+            windows: [], ...(trailing ? { trailing: true } : {}),
+        };
+    }
+
+    function feedTrayReply(h: Harness, rev: string, presentationRev: string, pagerRows: Array<Record<string, unknown>>, workspaceRows: Array<Record<string, unknown>>, pendingView = "ws1"): void {
+        h.handle?.requestWorkspaceRelative(1);
+        h.runTimers();
+        const req = requestOf(h);
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, rev, {
+            presentation: {
+                ...DISABLED_PRESENTATION,
+                rev: presentationRev,
+                pager: [{ out: "out", workspaces: pagerRows }],
+            },
+            workspaces: workspaceRows,
+            outputs: [{ out: "out", view: pendingView, mode: "tiled", hold: "" }],
+        }));
+    }
+
+    // Signal-driven capture answer: no fresh command is filed; the
+    // pending DescribeWorld (flushed by the debounce timers) receives
+    // the accepted reply, exactly as a native-event capture would.
+    function answerPendingTrayCapture(
+        h: Harness, rev: string, presentationRev: string,
+        pagerRows: Array<Record<string, unknown>>, workspaceRows: Array<Record<string, unknown>>,
+        presentationExtra: Record<string, unknown> = {},
+    ): void {
+        h.runTimers();
+        const req = requestOf(h);
+        h.lastCall("DescribeWorld").callback(acceptedReply("gen-1", req["source"] as string, req["nativeInvalid"] as string, rev, {
+            presentation: {
+                ...DISABLED_PRESENTATION,
+                rev: presentationRev,
+                pager: [{ out: "out", workspaces: pagerRows }],
+                ...presentationExtra,
+            },
+            workspaces: workspaceRows,
+            outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
+        }));
+    }
+
+    function fireActivated(h: Harness, win: FakeWindow): void {
+        for (const handler of [...(h.signals.windowActivated as FakeSignal).handlers]) {
+            (handler as (...args: Array<unknown>) => void)(win);
+        }
+    }
+
+    function menuOf(snapshot: Record<string, unknown>): { generation: string; revision: string; outputs: Array<{ workspaces: Array<{ id: string; active: boolean }> }> } {
+        return JSON.parse(snapshot["menu"] as string) as { generation: string; revision: string; outputs: Array<{ workspaces: Array<{ id: string; active: boolean }> }> };
+    }
+
+    it("publishes tray menu facts once and stays silent on incidental reply activity", () => {
+        const h = trayHarness();
+        discover(h);
+        const { publisher, snapshots } = trayPublisherFor(h);
+        const twoRows = [pagerRow("wl-1", 1, true), pagerRow("wl-2", 2, false, true)];
+        const bothBound = [wsRow("wl-1", "out", "ws1", 0), wsRow("wl-2", "out", "ws2", 1)];
+        feedTrayReply(h, "1", "5", twoRows, bothBound);
+        pumpTray(h, publisher);
+        assert.equal(snapshots.length, 2, "startup null-menu snapshot plus first menu facts");
+        assert.equal(menuOf(snapshots[1] as Record<string, unknown>).revision, "5");
+        assert.deepEqual(menuOf(snapshots[1] as Record<string, unknown>).outputs[0]?.workspaces, [
+            { id: "wl-1", ordinal: 1, active: true, spare: false, selectable: true, occupancyUnknown: false },
+            { id: "wl-2", ordinal: 2, active: false, spare: true, selectable: true, occupancyUnknown: false },
+        ]);
+        // Cursor/frame-class activity: newer presentation revision, a
+        // foreground subject, and pager window frames - same pager facts.
+        const framed = [
+            { ...pagerRow("wl-1", 1, true), windows: [{ win: "win-a", frame: [10, 10, 100, 100] }] },
+            pagerRow("wl-2", 2, false, true),
+        ];
+        feedTrayReply(h, "2", "6", framed, bothBound);
+        assert.equal(h.handle?.getTrayMenuSnapshot()?.revision, "6", "entry accepted the newer reply");
+        pumpTray(h, publisher);
+        assert.equal(snapshots.length, 2, "identical menu facts publish nothing");
+
+        // Real cursor + frame path: the cursor seam moves, win-b's frame
+        // is rewritten by the drag, and the activation signal drives a
+        // fresh signal-shaped capture (no command filed) whose accepted
+        // reply carries the same pager facts under a newer revision.
+        const winA = h.world.wins[0] as FakeWindow;
+        const winB = h.world.wins[1] as FakeWindow;
+        h.cursorPos.x = 400;
+        h.cursorPos.y = 300;
+        winB.frameGeometry = { x: 60, y: 10, width: 200, height: 200 };
+        fireActivated(h, winB);
+        answerPendingTrayCapture(h, "3", "7", framed, bothBound);
+        assert.equal(h.handle?.getTrayMenuSnapshot()?.revision, "7", "signal-driven reply applied");
+        pumpTray(h, publisher);
+        assert.equal(snapshots.length, 2, "cursor/frame activity publishes nothing");
+        // Same-reference read after that apply: the memoised snapshot is
+        // stable, so the publisher shortcut also sees no change.
+        pumpTray(h, publisher);
+        assert.equal(snapshots.length, 2);
+
+        // Real fullscreen game path: win-b goes fullscreen and win-a is
+        // activated; the signal-driven capture answers with the output
+        // suspended in presentation and the same retained pager facts.
+        winB.fullScreen = true;
+        fireActivated(h, winA);
+        answerPendingTrayCapture(h, "4", "8", framed, bothBound, { suspendedOutput: "out" });
+        assert.equal(h.handle?.getTrayMenuSnapshot()?.revision, "8", "fullscreen-period reply applied");
+        pumpTray(h, publisher);
+        assert.equal(snapshots.length, 2, "fullscreen activity publishes nothing");
+        publisher.dispose();
+        h.handle?.stop();
+    });
+
+    it("stays silent under gesture drag movement on the real capture path", () => {
+        const h = trayHarness(true);
+        discover(h);
+        const { publisher, snapshots } = trayPublisherFor(h);
+        const twoRows = [pagerRow("wl-1", 1, true), pagerRow("wl-2", 2, false, true)];
+        const bothBound = [wsRow("wl-1", "out", "ws1", 0), wsRow("wl-2", "out", "ws2", 1)];
+        feedTrayReply(h, "1", "5", twoRows, bothBound);
+        pumpTray(h, publisher);
+        assert.equal(snapshots.length, 2);
+        // Drag under the gesture barrier: frame rewritten, cursor moved,
+        // activation signal drives a gesture capture; the accepted reply
+        // carries identical pager facts at a newer presentation revision.
+        const winB = h.world.wins[1] as FakeWindow;
+        h.cursorPos.x = 500;
+        h.cursorPos.y = 260;
+        winB.frameGeometry = { x: 140, y: 40, width: 200, height: 200 };
+        fireActivated(h, winB);
+        answerPendingTrayCapture(h, "2", "6", twoRows, bothBound);
+        assert.equal(h.handle?.getTrayMenuSnapshot()?.revision, "6", "gesture-period reply applied");
+        pumpTray(h, publisher);
+        // The gesture barrier may hold the tiling callback; notify
+        // explicitly so the tray-side suppression is asserted either way.
+        publisher.notifyWorkspaceChanged();
+        assert.equal(snapshots.length, 2, "drag movement publishes nothing");
+        publisher.dispose();
+        h.handle?.stop();
+    });
+
+    it("checkmark follows the accepted pager current, not the pending output view", () => {
+        const h = trayHarness();
+        discover(h);
+        const { publisher, snapshots } = trayPublisherFor(h);
+        const bothBound = [wsRow("wl-1", "out", "ws1", 0), wsRow("wl-2", "out", "ws2", 1)];
+        // Pending desire already points at ws2; accepted current is wl-1.
+        feedTrayReply(h, "1", "5", [pagerRow("wl-1", 1, true), pagerRow("wl-2", 2, false, true)], bothBound, "ws2");
+        pumpTray(h, publisher);
+        const first = menuOf(snapshots[snapshots.length - 1] as Record<string, unknown>);
+        assert.deepEqual(first.outputs[0]?.workspaces.map((w) => w.active), [true, false], "accepted-only checkmark");
+        // Acceptance moves the pager current to wl-2.
+        feedTrayReply(h, "2", "6", [pagerRow("wl-1", 1, false), pagerRow("wl-2", 2, true, true)], bothBound, "ws2");
+        pumpTray(h, publisher);
+        const second = menuOf(snapshots[snapshots.length - 1] as Record<string, unknown>);
+        assert.deepEqual(second.outputs[0]?.workspaces.map((w) => w.active), [false, true]);
+        publisher.dispose();
+        h.handle?.stop();
+    });
+
+    it("next tray snapshot drops a logically vanished row after roster contraction", () => {
+        const h = trayHarness();
+        discover(h);
+        const { publisher, snapshots } = trayPublisherFor(h);
+        feedTrayReply(
+            h, "1", "5",
+            [pagerRow("wl-1", 1, true), pagerRow("wl-2", 2, false, true)],
+            [wsRow("wl-1", "out", "ws1", 0), wsRow("wl-2", "out", "ws2", 1)],
+        );
+        pumpTray(h, publisher);
+        assert.deepEqual(
+            menuOf(snapshots[snapshots.length - 1] as Record<string, unknown>).outputs[0]?.workspaces.map((w) => w.id),
+            ["wl-1", "wl-2"],
+        );
+        // Real KDE roster contraction at the reply seam: the bound desktop
+        // is gone, so the next accepted reply lists neither the wl-2 pager
+        // row nor its workspace row. The producer must drop the row from
+        // the next tray snapshot - never carry it forward as stale facts.
+        feedTrayReply(h, "2", "6", [pagerRow("wl-1", 1, true)], [wsRow("wl-1", "out", "ws1", 0)]);
+        assert.deepEqual(
+            h.handle?.getTrayMenuSnapshot()?.outputs[0]?.workspaces.map((w) => w.id),
+            ["wl-1"],
+            "entry menu facts contract with the accepted reply",
+        );
+        pumpTray(h, publisher);
+        const last = snapshots[snapshots.length - 1] as Record<string, unknown>;
+        assert.deepEqual(menuOf(last).outputs[0]?.workspaces.map((w) => w.id), ["wl-1"]);
+        assert.ok(!(last["menu"] as string).includes("wl-2"), "vanished row leaves the wire payload");
+        publisher.dispose();
+        h.handle?.stop();
     });
 
     it("applies per-property geometry diffs and ignores stale revisions", () => {
@@ -2264,7 +2523,7 @@ describe("world entry all-mode native coverage", () => {
         };
         return {
             world, calls, timers, logs, shortcuts, signals, handle,
-            currents, surface,
+            currents, surface, cursorPos: surface.cursorPos,
             runTimers,
             intentWriteFlights: [] as Harness["intentWriteFlights"],
             lastCall: (method: string): CapturedCall => {

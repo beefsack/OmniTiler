@@ -83,7 +83,8 @@ const trayPublisher = new TrayPublisher({
     getScope: () => planHandle?.getWorkspaceTilingSnapshot().scope ?? "",
     isTiled: () => planHandle?.getWorkspaceTilingSnapshot().tiled ?? true,
     getDefaultTiled: () => planHandle?.getWorkspaceTilingSnapshot().defaultTiled ?? true,
-    publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled) => {
+    getMenuSnapshot: () => planHandle?.getTrayMenuSnapshot() ?? null,
+    publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuJson) => {
         callDBus(
             "com.omnitiler.Tray",
             "/com/omnitiler/Tray",
@@ -96,6 +97,7 @@ const trayPublisher = new TrayPublisher({
             currentScope,
             tiled,
             defaultTiled,
+            menuJson,
         );
     },
 });

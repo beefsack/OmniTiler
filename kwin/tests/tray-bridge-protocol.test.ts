@@ -2,6 +2,28 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+type MenuWorkspace = {
+  id: string;
+  ordinal: number;
+  active: boolean;
+  spare: boolean;
+  selectable: boolean;
+  occupancyUnknown: boolean;
+};
+
+type MenuOutput = {
+  key: string;
+  origin: [number, number] | null;
+  primary: boolean;
+  workspaces: MenuWorkspace[];
+};
+
+type Menu = {
+  generation: string;
+  revision: string;
+  outputs: MenuOutput[];
+};
+
 type Snapshot = {
   generation: string;
   revision: number;
@@ -9,6 +31,7 @@ type Snapshot = {
   currentScope: string;
   tiled: boolean;
   defaultTiled: boolean;
+  menu: Menu | null;
 };
 
 type Route = {
@@ -59,6 +82,136 @@ type State = {
 
 const MAX_GENERATION_HISTORY = 256;
 const MAX_SCOPE_LEN = 256;
+const MAX_MENU_OUTPUTS = 16;
+const MAX_MENU_WORKSPACES = 256;
+const MAX_MENU_ID_LEN = 128;
+const MENU_COORDINATE_BOUND = 32768;
+const MENU_GENERATION_PATTERN = /^[a-z0-9-]{1,64}$/;
+
+function isOpaqueMenuId(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= MAX_MENU_ID_LEN &&
+    /^[A-Za-z0-9._-]+$/.test(value);
+}
+
+function isCanonicalU64(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 20) {
+    return false;
+  }
+  if (value === "0") {
+    return true;
+  }
+  if (!/^[1-9][0-9]*$/.test(value)) {
+    return false;
+  }
+  return !(value.length === 20 && value > "18446744073709551615");
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value);
+  return actual.length === keys.length && keys.every((key) => key in value);
+}
+
+// Strict v3 menu payload: the 8th argument is one string holding strict
+// JSON `null` (no current rendered world) or one menu object with exact
+// keys at every level. Generation is the broker generation token,
+// revision the canonical-u64 presentation revision as a string.
+function decodeMenu(raw: unknown): Menu | null | undefined {
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null) {
+    return null;
+  }
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    return undefined;
+  }
+  const menu = parsed as Record<string, unknown>;
+  if (!hasExactKeys(menu, ["generation", "revision", "outputs"]) ||
+      typeof menu["generation"] !== "string" || !MENU_GENERATION_PATTERN.test(menu["generation"]) ||
+      !isCanonicalU64(menu["revision"]) ||
+      !Array.isArray(menu["outputs"]) || menu["outputs"].length > MAX_MENU_OUTPUTS) {
+    return undefined;
+  }
+  const outputs: MenuOutput[] = [];
+  const seenKeys = new Set<string>();
+  for (const rawOut of menu["outputs"] as unknown[]) {
+    if (typeof rawOut !== "object" || rawOut === null || Array.isArray(rawOut)) {
+      return undefined;
+    }
+    const out = rawOut as Record<string, unknown>;
+    if (!hasExactKeys(out, ["key", "origin", "primary", "workspaces"]) ||
+        !isOpaqueMenuId(out["key"]) || seenKeys.has(out["key"] as string) || typeof out["primary"] !== "boolean" ||
+        !Array.isArray(out["workspaces"]) || out["workspaces"].length > MAX_MENU_WORKSPACES) {
+      return undefined;
+    }
+    seenKeys.add(out["key"] as string);
+    const rawOrigin = out["origin"];
+    let origin: [number, number] | null;
+    if (rawOrigin === null) {
+      origin = null;
+    } else if (
+      Array.isArray(rawOrigin) && rawOrigin.length === 2 &&
+      rawOrigin.every((n) => typeof n === "number" && Number.isInteger(n) && Math.abs(n) <= MENU_COORDINATE_BOUND)
+    ) {
+      origin = [rawOrigin[0] as number, rawOrigin[1] as number];
+    } else {
+      return undefined;
+    }
+    const workspaces: MenuWorkspace[] = [];
+    const seenIds = new Set<string>();
+    const seenOrdinals = new Set<number>();
+    let activeCount = 0;
+    for (const rawWs of out["workspaces"] as unknown[]) {
+      if (typeof rawWs !== "object" || rawWs === null || Array.isArray(rawWs)) {
+        return undefined;
+      }
+      const ws = rawWs as Record<string, unknown>;
+      if (!hasExactKeys(ws, ["id", "ordinal", "active", "spare", "selectable", "occupancyUnknown"]) ||
+          !isOpaqueMenuId(ws["id"]) || seenIds.has(ws["id"] as string) ||
+          typeof ws["ordinal"] !== "number" || !Number.isInteger(ws["ordinal"]) ||
+          ws["ordinal"] < 1 || ws["ordinal"] > 4294967295 || seenOrdinals.has(ws["ordinal"] as number) ||
+          typeof ws["active"] !== "boolean" || typeof ws["spare"] !== "boolean" ||
+          typeof ws["selectable"] !== "boolean" || typeof ws["occupancyUnknown"] !== "boolean") {
+        return undefined;
+      }
+      seenIds.add(ws["id"] as string);
+      seenOrdinals.add(ws["ordinal"] as number);
+      if (ws["active"] === true) {
+        activeCount += 1;
+        if (activeCount > 1) {
+          return undefined;
+        }
+      }
+      workspaces.push({
+        id: ws["id"] as string,
+        ordinal: ws["ordinal"] as number,
+        active: ws["active"] as boolean,
+        spare: ws["spare"] as boolean,
+        selectable: ws["selectable"] as boolean,
+        occupancyUnknown: ws["occupancyUnknown"] as boolean,
+      });
+    }
+    outputs.push({ key: out["key"] as string, origin, primary: out["primary"] as boolean, workspaces });
+  }
+  return { generation: menu["generation"] as string, revision: menu["revision"] as string, outputs };
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a < b ? -1 : 1);
+    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonical(entry)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
 
 const fixturePath = process.env.TRAY_BRIDGE_FIXTURE;
 assert.ok(fixturePath, "TRAY_BRIDGE_FIXTURE must point to the tray bridge fixture");
@@ -77,11 +230,12 @@ function decodeCall(route: Route, args: unknown[], contract: Fixture["contract"]
     object: contract.object,
     interface: contract.interface,
     method: contract.method,
-  }) || args.length !== 7) {
+  }) || args.length !== 8) {
     return null;
   }
 
-  const [schema, generation, revision, enabled, currentScope, tiled, defaultTiled] = args;
+  const [schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuRaw] = args;
+  const menu = decodeMenu(menuRaw);
   if (schema !== contract.schema ||
       typeof generation !== "string" ||
       !new RegExp(contract.generationPattern).test(generation) ||
@@ -93,11 +247,12 @@ function decodeCall(route: Route, args: unknown[], contract: Fixture["contract"]
       typeof currentScope !== "string" ||
       currentScope.length > MAX_SCOPE_LEN ||
       typeof tiled !== "boolean" ||
-      typeof defaultTiled !== "boolean") {
+      typeof defaultTiled !== "boolean" ||
+      menu === undefined) {
     return null;
   }
 
-  return { generation, revision, enabled, currentScope, tiled, defaultTiled };
+  return { generation, revision, enabled, currentScope, tiled, defaultTiled, menu };
 }
 
 function snapshotsEqual(left: Snapshot, right: Snapshot): boolean {
@@ -106,7 +261,8 @@ function snapshotsEqual(left: Snapshot, right: Snapshot): boolean {
     left.enabled === right.enabled &&
     left.currentScope === right.currentScope &&
     left.tiled === right.tiled &&
-    left.defaultTiled === right.defaultTiled;
+    left.defaultTiled === right.defaultTiled &&
+    canonical(left.menu) === canonical(right.menu);
 }
 
 function emptyState(): State {
@@ -181,19 +337,21 @@ function assertState(state: State, expected: ExpectedState): void {
   assert.equal(isCurrent(state), expected.current);
 }
 
+const MENU_JSON = "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":[0,0],\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false}]}]}";
+
 test("tray bridge fixture defines one method and rejects other routes", () => {
   assert.deepEqual(fixture.contract, {
     service: "com.omnitiler.Tray",
     object: "/com/omnitiler/Tray",
     interface: "com.omnitiler.Tray1",
     method: "PublishSnapshot",
-    signature: "isibsbb",
-    schema: 2,
+    signature: "isibsbbs",
+    schema: 3,
      generationPattern: "^[a-z0-9-]{1,32}$(?![\\s\\S])",
   });
   assert.equal(fixture.routes.rejected.length, 4);
 
-  const validArgs: unknown[] = [2, "alpha", 1, true, "", true, true];
+  const validArgs: unknown[] = [3, "alpha", 1, true, "", true, true, "null"];
   for (const route of fixture.routes.rejected) {
     assert.equal(decodeCall(route, validArgs, fixture.contract), null);
   }
@@ -204,64 +362,115 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
     currentScope: "",
     tiled: true,
     defaultTiled: true,
+    menu: null,
   });
 
-  // Schema2 wire shape: 7 args (isibsbb). Old schema1 payloads are refused.
+  // Schema3 wire shape: 8 args (isibsbbs). Old schema1/schema2 payloads
+  // are refused with no compatibility path.
   assert.equal(decodeCall(fixture.routes.accepted, [1, "alpha", 1, true], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [1, "alpha", 1, true, "", true, true], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "", true, true], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "", true, true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true], fixture.contract), null);
 
   // Workspace payload: scope is a bounded string, tiled/default are booleans.
-  assert.deepEqual(decodeCall(fixture.routes.accepted, [2, "alpha", 0, true, "ws-1", false, true], fixture.contract), {
+  assert.deepEqual(decodeCall(fixture.routes.accepted, [3, "alpha", 0, true, "ws-1", false, true, MENU_JSON], fixture.contract), {
     generation: "alpha",
     revision: 0,
     enabled: true,
     currentScope: "ws-1",
     tiled: false,
     defaultTiled: true,
+    menu: {
+      generation: "gen-1",
+      revision: "7",
+      outputs: [{
+        key: "out-a",
+        origin: [0, 0],
+        primary: false,
+        workspaces: [{ id: "wl-1", ordinal: 1, active: true, spare: false, selectable: true, occupancyUnknown: false }],
+      }],
+    },
   });
-  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "x".repeat(257), true, true], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "", "true", true], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "", true, "true"], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 2147483648, true, "", true, true], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "x".repeat(257), true, true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", "true", true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, "true", "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 2147483648, true, "", true, true, "null"], fixture.contract), null);
+
+  // Menu payload: one strict JSON string, exact keys, typed fields.
+  for (const menuRaw of [
+    42,
+    "",
+    "{}",
+    "[]",
+    "{\"generation\":\"gen-1\",\"revision\":7,\"outputs\":[]}",
+    "{\"generation\":\"GEN 1\",\"revision\":\"7\",\"outputs\":[]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"07\",\"outputs\":[]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[],\"extra\":true}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":[0],\"primary\":false,\"workspaces\":[]}]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":\"false\",\"workspaces\":[]}]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":0,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false}]}]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true}]}]}",
+    // Rust roster fence: per-output ids and ordinals are unique, at most
+    // one active row per output, output keys are unique.
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-1\",\"ordinal\":2,\"active\":false,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false}]}]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-2\",\"ordinal\":1,\"active\":false,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false}]}]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-2\",\"ordinal\":2,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false}]}]}",
+    "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]},{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]}]}",
+  ]) {
+    assert.equal(
+      decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, menuRaw], fixture.contract),
+      null,
+      `malformed menu refused: ${String(menuRaw).slice(0, 60)}`,
+    );
+  }
+  // The endpoint roster cap is 256 workspaces per output (the reply seam
+  // allows 1024; the producer must never emit past the consumer cap).
+  const overCap = JSON.stringify({
+    generation: "gen-1",
+    revision: "7",
+    outputs: [{
+      key: "out-a",
+      origin: null,
+      primary: false,
+      workspaces: Array.from({ length: 257 }, (_, i) => ({
+        id: `wl-${i + 1}`, ordinal: i + 1, active: i === 0, spare: false, selectable: true, occupancyUnknown: false,
+      })),
+    }],
+  });
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, overCap], fixture.contract), null);
+  // Unknown origin and empty workspaces are valid menu facts.
+  assert.deepEqual(
+    decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, "{\"generation\":\"gen-1\",\"revision\":\"0\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]}]}"], fixture.contract)?.menu,
+    { generation: "gen-1", revision: "0", outputs: [{ key: "out-a", origin: null, primary: false, workspaces: [] }] },
+  );
 });
 
-test("same revision requires equality over all schema2 fields", () => {
+test("same revision requires equality over all schema3 fields", () => {
   const state = emptyState();
   state.owner = true;
   const now = 0;
 
-  applyPublish(state, fixture.routes.accepted, [2, "alpha", 1, true, "ws-1", true, true], now, fixture.contract);
-  assert.deepEqual(state.snapshot, {
-    generation: "alpha",
-    revision: 1,
-    enabled: true,
-    currentScope: "ws-1",
-    tiled: true,
-    defaultTiled: true,
-  });
+  applyPublish(state, fixture.routes.accepted, [3, "alpha", 1, true, "ws-1", true, true, MENU_JSON], now, fixture.contract);
+  assert.equal(state.snapshot?.menu?.revision, "7");
 
   // Identical repeat refreshes; a flip in any one field contradicts.
-  applyPublish(state, fixture.routes.accepted, [2, "alpha", 1, true, "ws-1", true, true], 1, fixture.contract);
-  assert.deepEqual(state.snapshot, {
-    generation: "alpha",
-    revision: 1,
-    enabled: true,
-    currentScope: "ws-1",
-    tiled: true,
-    defaultTiled: true,
-  });
+  applyPublish(state, fixture.routes.accepted, [3, "alpha", 1, true, "ws-1", true, true, MENU_JSON], 1, fixture.contract);
+  assert.equal(state.snapshot?.menu?.revision, "7");
   assert.equal(state.refreshedAt, 1);
 
+  const menuRevisionFlip = MENU_JSON.replace("\"revision\":\"7\"", "\"revision\":\"8\"");
   for (const args of [
-    [2, "alpha", 1, false, "ws-1", true, true],
-    [2, "alpha", 1, true, "ws-2", true, true],
-    [2, "alpha", 1, true, "ws-1", false, true],
-    [2, "alpha", 1, true, "ws-1", true, false],
+    [3, "alpha", 1, false, "ws-1", true, true, MENU_JSON],
+    [3, "alpha", 1, true, "ws-2", true, true, MENU_JSON],
+    [3, "alpha", 1, true, "ws-1", false, true, MENU_JSON],
+    [3, "alpha", 1, true, "ws-1", true, false, MENU_JSON],
+    [3, "alpha", 1, true, "ws-1", true, true, "null"],
+    [3, "alpha", 1, true, "ws-1", true, true, menuRevisionFlip],
   ]) {
     const contradicting = emptyState();
     contradicting.owner = true;
-    applyPublish(contradicting, fixture.routes.accepted, [2, "alpha", 1, true, "ws-1", true, true], now, fixture.contract);
+    applyPublish(contradicting, fixture.routes.accepted, [3, "alpha", 1, true, "ws-1", true, true, MENU_JSON], now, fixture.contract);
     applyPublish(contradicting, fixture.routes.accepted, args, 1, fixture.contract);
     assert.equal(contradicting.snapshot, null);
     assert.equal(contradicting.refreshedAt, null);

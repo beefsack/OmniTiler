@@ -1552,3 +1552,465 @@ fn proofed_command_reparks_on_failed_capture_then_drains_with_inline_proof() {
     assert_eq!(taken["outcome"], "failed", "{taken}");
     assert_eq!(taken["kind"], "stale-render-target", "{taken}");
 }
+
+// --- Tray select-workspace proof regressions (GlobalUnique) ---
+//
+// Production route only: `QueueWorldCommand` (sibling `rendererInput`
+// proof) -> fresh capture drain -> `TakeCommandResult`. Seeded state
+// comes from accepted captures, never direct engine state.
+
+fn tray_window_json(win: &str, out: &str, x: i32) -> String {
+    format!(
+        "{{\"win\":\"{win}\",\"out\":\"{out}\",\"rect\":[{x},0,200,200],\
+        \"fullscreen\":false,\"maximized\":false,\"sticky\":false,\"minimized\":false,\
+        \"hints\":{{\"minW\":null,\"minH\":null,\"maxW\":null,\"maxH\":null}},\
+        \"hostHidden\":false,\"privileged\":false,\"managed\":true,\"acceptsInput\":true,\
+        \"activationInhibited\":false,\"toolWindow\":false,\"owned\":false,\"transient\":false,\
+        \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
+        \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
+        \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
+        \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
+        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+    )
+}
+
+fn tray_two_output_env(adapter: &str, generation: &str, source_seq: u64) -> String {
+    let win_a = tray_window_json("win-a", "DP-1", 0);
+    let win_b = tray_window_json("win-b", "DP-1", 200);
+    let win_c = tray_window_json("win-c", "DP-2", 1920);
+    let inner = format!(
+        "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":[0,0,1920,1080],\
+        \"work\":[0,0,1920,1040],\"complete\":true,\"scale\":1,\
+        \"identity\":{{\"manufacturer\":null,\"model\":null,\"serial\":null,\"connector\":null}}}},\
+        {{\"out\":\"DP-2\",\"full\":[1920,0,1920,1080],\
+        \"work\":[1920,0,1920,1040],\"complete\":true,\"scale\":1,\
+        \"identity\":{{\"manufacturer\":null,\"model\":null,\"serial\":null,\"connector\":null}}}}],\
+        \"windows\":[{win_a},{win_b},{win_c}],\"closed\":[],\"native\":[],\"focused\":\"win-a\",\"foregroundKnown\":true,\
+        \"complete\":true,\"gesture\":false,\"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\
+        \"actionCached\":null,\"actionOutputs\":[\"DP-1\",\"DP-2\"],\
+        \"presentation\":{{\"foreground\":\"\",\"minimized\":false,\"maximized\":false,\
+        \"fullscreen\":false,\"hostHidden\":false,\"hiddenWorkspace\":false,\"frame\":null,\
+        \"chordHeld\":false,\"moveWindow\":\"\",\"pagerOrder\":[\"win-a\",\"win-b\",\"win-c\"],\
+        \"pagerFrames\":[{{\"win\":\"win-a\",\"live\":[0,0,200,200]}},{{\"win\":\"win-b\",\"live\":[200,0,200,200]}},{{\"win\":\"win-c\",\"live\":[1920,0,200,200]}}],\
+        \"witness\":null,\"foregroundOut\":null}},\
+        \"intentRecords\":[],\"propertyAttempts\":[],\"focusFeedback\":[],\
+        \"focusChanges\":null,\"rendererInput\":null,\
+        \"gestureIngress\":null,\"nativeGesture\":null,\"cursorWindow\":null,\"nativeInvalidWitness\":null}}"
+    );
+    format!(
+        "{{\"v\":4,\"adapter\":\"{adapter}\",\"gen\":\"{generation}\",\
+        \"source\":\"src-{source_seq}-t\",\"sourceSeq\":\"{source_seq}\",\"nativeInvalid\":\"{source_seq}\",\
+        \"report\":{inner}}}"
+    )
+}
+
+fn tray_global_broker() -> (WorldBroker, &'static str, String) {
+    let mut broker = WorldBroker::with_host(Host::Kde);
+    let adapter = "kwin-stamp-gate-1";
+    let hs = format!(
+        "{{\"type\":\"handshake\",\"v\":4,\"adapter\":\"{adapter}\",\"req\":\"hs-1\",\
+          \"applicationIdentity\":{{\"appId\":null,\"executable\":\"/usr/bin/kwin\",\
+          \"processId\":\"pid-own-1\"}},\
+          \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
+          \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
+          \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false}}}}"
+    );
+    let _ = broker.discover_connection(&hs).expect("handshake");
+    let generation = broker.generation().to_owned();
+    let settings = format!(
+        "{{\"type\":\"settings\",\"v\":4,\"adapter\":\"{adapter}\",\"gen\":\"{generation}\",\
+          \"req\":\"set-1\",\"rev\":\"1\",\"values\":{{\"mode\":\"global-unique\"}}}}"
+    );
+    let _ = broker.discover_connection(&settings).expect("settings");
+    (broker, adapter, generation)
+}
+
+fn tray_view_of(reply: &serde_json::Value, out: &str) -> String {
+    reply["outputs"]
+        .as_array()
+        .expect("outputs")
+        .iter()
+        .find(|row| row["out"] == out)
+        .unwrap_or_else(|| panic!("output row {out} in {reply}"))["view"]
+        .as_str()
+        .expect("view id")
+        .to_owned()
+}
+
+fn tray_workspace_row<'a>(reply: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    reply["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("workspace row {id} in {reply}"))
+}
+
+fn tray_presentation_rev(reply: &serde_json::Value) -> String {
+    reply["presentation"]["rev"]
+        .as_str()
+        .expect("presentation rev")
+        .to_owned()
+}
+
+fn tray_seed_global_pair(
+    broker: &mut WorldBroker,
+    adapter: &str,
+    generation: &str,
+) -> (String, String, String) {
+    let seed: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&tray_two_output_env(adapter, generation, 1))
+            .expect("seed capture"),
+    )
+    .expect("seed reply JSON");
+    assert!(broker.engine.is_ready(), "seed must reach readiness");
+    let view_a = tray_view_of(&seed, "DP-1");
+    let view_b = tray_view_of(&seed, "DP-2");
+    assert!(!view_a.is_empty() && !view_b.is_empty(), "views seeded: {seed}");
+    assert_ne!(view_a, view_b, "distinct views per output: {seed}");
+    assert_eq!(
+        tray_workspace_row(&seed, &view_a)["out"], "DP-1",
+        "rendered row homes X on DP-1: {seed}"
+    );
+    assert_eq!(
+        tray_workspace_row(&seed, &view_b)["out"], "DP-2",
+        "rendered row homes Y on DP-2: {seed}"
+    );
+    (view_a, view_b, tray_presentation_rev(&seed))
+}
+
+fn tray_queue(
+    broker: &mut WorldBroker,
+    generation: &str,
+    sender: &str,
+    client_cmd: &str,
+    body: &str,
+) {
+    let req = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"{client_cmd}\",{body}}}"
+    );
+    let reply: serde_json::Value =
+        serde_json::from_str(&broker.queue_command(sender, &req).expect("queue"))
+            .expect("queue reply JSON");
+    assert_eq!(reply["outcome"], "queued", "{reply}");
+}
+
+fn tray_take(
+    broker: &mut WorldBroker,
+    generation: &str,
+    sender: &str,
+    client_cmd: &str,
+) -> serde_json::Value {
+    let req = format!(
+        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"{client_cmd}\"}}"
+    );
+    serde_json::from_str(&broker.take_result(sender, &req).expect("take"))
+        .expect("take JSON")
+}
+
+#[test]
+fn proofed_select_workspace_refuses_when_earlier_queued_swap_moves_target() {
+    let (mut broker, adapter, generation) = tray_global_broker();
+    let (x, y, seed_rev) = tray_seed_global_pair(&mut broker, adapter, &generation);
+    let sender = ":1.42";
+
+    // Earlier queued command: select X on DP-2. X is visible on DP-1, so
+    // the GlobalUnique swap moves X and its complete unit to DP-2.
+    tray_queue(
+        &mut broker,
+        &generation,
+        sender,
+        "1",
+        &format!(
+            "\"command\":{{\"op\":\"select-workspace\",\"out\":\"DP-2\",\"ws\":\"{x}\"}}"
+        ),
+    );
+    // Proofed tray select rendered as (DP-1, X) at the seed revision.
+    tray_queue(
+        &mut broker,
+        &generation,
+        sender,
+        "2",
+        &format!(
+            "\"command\":{{\"op\":\"select-workspace\",\"out\":\"DP-1\",\"ws\":\"{x}\"}},\
+             \"rendererInput\":{{\"rev\":\"{seed_rev}\",\"target\":{{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"{x}\"}}}}"
+        ),
+    );
+
+    // One fresh capture drains both entries in queue order. The proof
+    // validates per-entry after the earlier swap has rehomed X to DP-2,
+    // so the rendered (DP-1, X) row no longer survives.
+    let reply: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&tray_two_output_env(adapter, &generation, 2))
+            .expect("drain capture"),
+    )
+    .expect("drain reply JSON");
+    assert_ne!(reply["outcome"], "rejected", "{reply}");
+
+    let first = tray_take(&mut broker, &generation, sender, "1");
+    assert_eq!(first["outcome"], "ready", "earlier swap executes: {first}");
+    let second = tray_take(&mut broker, &generation, sender, "2");
+    assert_eq!(second["outcome"], "failed", "{second}");
+    assert_eq!(second["kind"], "stale-render-target", "{second}");
+
+    // No second swap ran for the refused select: the earlier swap's
+    // views and homes stand (a proof-dropping select on DP-1 would have
+    // swapped both back).
+    assert_eq!(tray_view_of(&reply, "DP-1"), y, "{reply}");
+    assert_eq!(tray_view_of(&reply, "DP-2"), x, "{reply}");
+    assert_eq!(tray_workspace_row(&reply, &x)["out"], "DP-2", "{reply}");
+    assert_eq!(tray_workspace_row(&reply, &y)["out"], "DP-1", "{reply}");
+}
+
+#[test]
+fn proofed_select_workspace_accepts_older_rev_with_surviving_home() {
+    let (mut broker, adapter, generation) = tray_global_broker();
+    let (x, y, seed_rev) = tray_seed_global_pair(&mut broker, adapter, &generation);
+    let sender = ":1.42";
+
+    // Publish a newer revision with no commands so the rendered proof
+    // becomes genuinely older while X still homes on DP-1.
+    let newer: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&tray_two_output_env(adapter, &generation, 2))
+            .expect("second capture"),
+    )
+    .expect("second reply JSON");
+    let newer_rev: u64 = tray_presentation_rev(&newer).parse().expect("rev u64");
+    let seed_rev_n: u64 = seed_rev.parse().expect("seed rev u64");
+    assert!(newer_rev > seed_rev_n, "older proof setup: {seed_rev} -> {newer_rev}");
+
+    // Proofed select at the older rendered revision: the rendered row
+    // (DP-1, X) survives, so validation passes and the command executes
+    // its GlobalUnique swap to DP-2.
+    tray_queue(
+        &mut broker,
+        &generation,
+        sender,
+        "1",
+        &format!(
+            "\"command\":{{\"op\":\"select-workspace\",\"out\":\"DP-2\",\"ws\":\"{x}\"}},\
+             \"rendererInput\":{{\"rev\":\"{seed_rev}\",\"target\":{{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"{x}\"}}}}"
+        ),
+    );
+    let reply: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&tray_two_output_env(adapter, &generation, 3))
+            .expect("drain capture"),
+    )
+    .expect("drain reply JSON");
+    assert_ne!(reply["outcome"], "rejected", "{reply}");
+
+    let taken = tray_take(&mut broker, &generation, sender, "1");
+    assert_eq!(taken["outcome"], "ready", "older surviving proof executes: {taken}");
+    assert_eq!(tray_view_of(&reply, "DP-1"), y, "{reply}");
+    assert_eq!(tray_view_of(&reply, "DP-2"), x, "{reply}");
+    assert_eq!(tray_workspace_row(&reply, &x)["out"], "DP-2", "{reply}");
+}
+
+
+// --- Lost native desktop bind in the real KDE roster lane ---
+//
+// Current KDE behaviour (user decision pending): with
+// `sharedNativeRoster:true` + a per-output selector, slot observation
+// drops the vanished logical from the mapping before per-entry proof
+// validation, so a select proofed against the pre-loss rendered row
+// refuses as stale-render-target. No selection, swap, or creation runs
+// for the old logical; the roster may still append a fresh spare
+// logical, which is not a recreation of the lost one.
+
+fn tray_roster_broker() -> (WorldBroker, &'static str, String) {
+    let mut broker = WorldBroker::with_host(Host::Kde);
+    let adapter = "kwin-stamp-gate-1";
+    // Real KDE capabilities on the per-output roster lane.
+    let hs = format!(
+        "{{\"type\":\"handshake\",\"v\":4,\"adapter\":\"{adapter}\",\"req\":\"hs-1\",\
+          \"applicationIdentity\":{{\"appId\":null,\"executable\":\"/usr/bin/kwin\",\
+          \"processId\":\"pid-own-1\"}},\
+          \"capabilities\":{{\"hostOwned\":true,\"equalCount\":true,\"sharedNativeRoster\":true,\"birthClear\":true,\
+          \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
+          \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":true,\
+          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false}}}}"
+    );
+    let _ = broker.discover_connection(&hs).expect("handshake");
+    let generation = broker.generation().to_owned();
+    let settings = format!(
+        "{{\"type\":\"settings\",\"v\":4,\"adapter\":\"{adapter}\",\"gen\":\"{generation}\",\
+          \"req\":\"set-1\",\"rev\":\"1\",\"values\":{{\"mode\":\"global-unique\"}}}}"
+    );
+    let _ = broker.discover_connection(&settings).expect("settings");
+    (broker, adapter, generation)
+}
+
+fn tray_host_window_json(win: &str, x: i32) -> String {
+    format!(
+        "{{\"win\":\"{win}\",\"out\":\"DP-1\",\"nativeWs\":\"native-1\",\"rect\":[{x},0,200,200],\
+        \"fullscreen\":false,\"maximized\":false,\"sticky\":false,\"minimized\":false,\
+        \"hints\":{{\"minW\":null,\"minH\":null,\"maxW\":null,\"maxH\":null}},\
+        \"hostHidden\":false,\"privileged\":false,\"managed\":true,\"acceptsInput\":true,\
+        \"activationInhibited\":false,\"toolWindow\":false,\"owned\":false,\"transient\":false,\
+        \"modal\":false,\"resizable\":true,\"above\":false,\"below\":false,\"owner\":null,\
+        \"parent\":null,\"role\":null,\"appId\":null,\"executable\":null,\
+        \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
+        \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
+        \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
+        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+    )
+}
+
+fn tray_native_capture_env(
+    adapter: &str,
+    generation: &str,
+    source_seq: u64,
+    native_order: &[&str],
+    occupancy: &[u64],
+    current: &str,
+) -> String {
+    let win_a = tray_host_window_json("win-a", 0);
+    let win_b = tray_host_window_json("win-b", 200);
+    let order = native_order
+        .iter()
+        .map(|id| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let occ = native_order
+        .iter()
+        .zip(occupancy)
+        .map(|(id, count)| format!("{{\"native\":\"{id}\",\"count\":{count}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let inner = format!(
+        "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":[0,0,1920,1080],\
+        \"work\":[0,0,1920,1040],\"complete\":true,\"scale\":1,\
+        \"identity\":{{\"manufacturer\":null,\"model\":null,\"serial\":null,\"connector\":null}}}}],\
+        \"windows\":[{win_a},{win_b}],\"closed\":[],\
+        \"native\":[{{\"out\":\"DP-1\",\"order\":[{order}],\"current\":\"{current}\",\
+        \"occupancy\":[{occ}],\"currentKnown\":true,\"detachedCurrent\":null}}],\
+        \"focused\":\"win-a\",\"foregroundKnown\":true,\
+        \"complete\":true,\"gesture\":false,\"cursor\":null,\"pointerActivity\":null,\"warpSpent\":null,\"actionForeground\":null,\
+        \"actionCached\":null,\"actionOutputs\":[\"DP-1\"],\
+        \"presentation\":{{\"foreground\":\"\",\"minimized\":false,\"maximized\":false,\
+        \"fullscreen\":false,\"hostHidden\":false,\"hiddenWorkspace\":false,\"frame\":null,\
+        \"chordHeld\":false,\"moveWindow\":\"\",\"pagerOrder\":[\"win-a\",\"win-b\"],\
+        \"pagerFrames\":[{{\"win\":\"win-a\",\"live\":[0,0,200,200]}},{{\"win\":\"win-b\",\"live\":[200,0,200,200]}}],\
+        \"witness\":null,\"foregroundOut\":null}},\
+        \"intentRecords\":[],\"propertyAttempts\":[],\"focusFeedback\":[],\
+        \"focusChanges\":null,\"rendererInput\":null,\
+        \"gestureIngress\":null,\"nativeGesture\":null,\"cursorWindow\":null,\"nativeInvalidWitness\":null}}"
+    );
+    format!(
+        "{{\"v\":4,\"adapter\":\"{adapter}\",\"gen\":\"{generation}\",\
+        \"source\":\"src-{source_seq}-t\",\"sourceSeq\":\"{source_seq}\",\"nativeInvalid\":\"{source_seq}\",\
+        \"report\":{inner}}}"
+    )
+}
+
+#[test]
+fn proofed_select_of_lost_bind_workspace_refuses_stale_in_roster_lane() {
+    let (mut broker, adapter, generation) = tray_roster_broker();
+    let sender = ":1.42";
+
+    // Seed: native-2 backs a listed, bound, empty workspace.
+    let seed: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&tray_native_capture_env(
+                adapter,
+                &generation,
+                1,
+                &["native-1", "native-2"],
+                &[2, 0],
+                "native-1",
+            ))
+            .expect("seed capture"),
+    )
+    .expect("seed reply JSON");
+    assert!(broker.engine.is_ready(), "seed must reach readiness: {seed}");
+    let lost = seed["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .find(|row| row["bind"] == "native-2" && row["exist"] == true)
+        .unwrap_or_else(|| panic!("bound native-2 row in {seed}"))["id"]
+        .as_str()
+        .expect("bound workspace id")
+        .to_owned();
+    let seed_view = tray_view_of(&seed, "DP-1");
+    let seed_rev = tray_presentation_rev(&seed);
+
+    // Tray select of the listed bound row, proofed at the rendered rev.
+    tray_queue(
+        &mut broker,
+        &generation,
+        sender,
+        "1",
+        &format!(
+            "\"command\":{{\"op\":\"select-workspace\",\"out\":\"DP-1\",\"ws\":\"{lost}\"}},\
+             \"rendererInput\":{{\"rev\":\"{seed_rev}\",\"target\":{{\"kind\":\"workspace\",\"out\":\"DP-1\",\"ws\":\"{lost}\"}}}}"
+        ),
+    );
+
+    // Fresh capture: native-2 is gone (desktop deleted externally);
+    // both windows still report on native-1. Slot observation drops
+    // the lost logical from the mapping before validation.
+    let reply: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&tray_native_capture_env(
+                adapter,
+                &generation,
+                2,
+                &["native-1"],
+                &[2],
+                "native-1",
+            ))
+            .expect("drain capture"),
+    )
+    .expect("drain reply JSON");
+    assert_ne!(reply["outcome"], "rejected", "{reply}");
+
+    let taken = tray_take(&mut broker, &generation, sender, "1");
+    assert_eq!(taken["outcome"], "failed", "{taken}");
+    assert_eq!(taken["kind"], "stale-render-target", "{taken}");
+
+    // No selection or swap ran for the old logical, and no creation
+    // desire names it (a fresh spare append for a new logical may
+    // remain in the roster plan; that is not a recreation).
+    assert_eq!(tray_view_of(&reply, "DP-1"), seed_view, "{reply}");
+    let creations = reply["nativeCreations"]
+        .as_array()
+        .expect("nativeCreations");
+    assert!(
+        !creations.iter().any(|row| row["ws"] == lost),
+        "no creation for lost workspace in {reply}"
+    );
+
+    // The next published pager ring drops the lost workspace, and no
+    // live workspace row survives for it.
+    let pager_ring: Vec<&str> = reply["presentation"]["pager"]
+        .as_array()
+        .expect("pager")
+        .iter()
+        .find(|screen| screen["out"] == "DP-1")
+        .expect("DP-1 pager screen")["workspaces"]
+        .as_array()
+        .expect("pager workspaces")
+        .iter()
+        .map(|row| row["id"].as_str().expect("pager id"))
+        .collect();
+    assert!(
+        !pager_ring.contains(&lost.as_str()),
+        "lost workspace dropped from pager ring {pager_ring:?}: {reply}"
+    );
+    assert!(
+        !reply["workspaces"]
+            .as_array()
+            .expect("workspaces")
+            .iter()
+            .any(|row| row["id"] == lost && row["exist"] == true),
+        "no live workspace row for lost workspace: {reply}"
+    );
+}
+

@@ -4,8 +4,8 @@
     "object": "/com/omnitiler/Tray",
     "interface": "com.omnitiler.Tray1",
     "method": "PublishSnapshot",
-    "signature": "isibsbb",
-    "schema": 2,
+    "signature": "isibsbbs",
+    "schema": 3,
     "generationPattern": "^[a-z0-9-]{1,32}$(?![\\s\\S])"
   },
   "routes": {
@@ -49,13 +49,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "alpha",
             1,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": false,
@@ -76,13 +77,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "alpha",
             1,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -92,7 +94,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 0,
             "current": true
@@ -101,13 +104,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "alpha\n",
             2,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -117,7 +121,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 0,
             "current": true
@@ -134,7 +139,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 0,
             "current": true
@@ -151,7 +157,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 0,
             "current": true
@@ -160,13 +167,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "alpha",
             1,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -176,7 +184,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30000,
             "current": true
@@ -193,7 +202,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30000,
             "current": true
@@ -202,13 +212,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "alpha",
             2,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -218,7 +229,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -227,13 +239,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             0,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -243,7 +256,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -252,13 +266,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             0,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -270,13 +285,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             1,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -286,7 +302,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -295,13 +312,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             1,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -313,13 +331,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             2,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -329,7 +348,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -338,13 +358,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "gamma",
             0,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -354,7 +375,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -363,13 +385,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "alpha",
             0,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -379,7 +402,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -395,7 +419,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -404,13 +429,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             2,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -420,7 +446,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -429,13 +456,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "BAD",
             2,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -445,7 +473,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -454,13 +483,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             2147483648,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -470,7 +500,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -479,13 +510,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "beta",
             2,
             "false",
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -495,7 +527,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -522,13 +555,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "gamma",
             1,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -538,7 +572,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -565,13 +600,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "gamma",
             1,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -581,7 +617,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 30001,
             "current": true
@@ -604,13 +641,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "limits",
             -2147483648,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -620,7 +658,8 @@
               "enabled": true,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 0,
             "current": true
@@ -629,13 +668,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "limits",
             2147483647,
             false,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -645,7 +685,8 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
             },
             "refreshedAt": 0,
             "current": true
@@ -654,13 +695,14 @@
         {
           "op": "publish",
           "args": [
-            2,
+            3,
             "limits",
             2147483646,
             true,
             "",
             true,
-            true
+            true,
+            "null"
           ],
           "expected": {
             "owner": true,
@@ -670,7 +712,251 @@
               "enabled": false,
               "currentScope": "",
               "tiled": true,
-              "defaultTiled": true
+              "defaultTiled": true,
+              "menu": null
+            },
+            "refreshedAt": 0,
+            "current": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "menu payload equality null fence and rebind",
+      "events": [
+        {
+          "op": "owner-acquired",
+          "expected": {
+            "owner": true,
+            "snapshot": null,
+            "refreshedAt": null,
+            "current": false
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            3,
+            "alpha",
+            0,
+            true,
+            "",
+            true,
+            true,
+            "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":[0,0],\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-2\",\"ordinal\":2,\"active\":false,\"spare\":true,\"selectable\":false,\"occupancyUnknown\":false}]}]}"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "alpha",
+              "revision": 0,
+              "enabled": true,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": {
+                "generation": "gen-1",
+                "revision": "7",
+                "outputs": [
+                  {
+                    "key": "out-a",
+                    "origin": [
+                      0,
+                      0
+                    ],
+                    "primary": false,
+                    "workspaces": [
+                      {
+                        "id": "wl-1",
+                        "ordinal": 1,
+                        "active": true,
+                        "spare": false,
+                        "selectable": true,
+                        "occupancyUnknown": false
+                      },
+                      {
+                        "id": "wl-2",
+                        "ordinal": 2,
+                        "active": false,
+                        "spare": true,
+                        "selectable": false,
+                        "occupancyUnknown": false
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "refreshedAt": 0,
+            "current": true
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            3,
+            "alpha",
+            0,
+            true,
+            "",
+            true,
+            true,
+            "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":[0,0],\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-2\",\"ordinal\":2,\"active\":false,\"spare\":true,\"selectable\":false,\"occupancyUnknown\":false}]}]}"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "alpha",
+              "revision": 0,
+              "enabled": true,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": {
+                "generation": "gen-1",
+                "revision": "7",
+                "outputs": [
+                  {
+                    "key": "out-a",
+                    "origin": [
+                      0,
+                      0
+                    ],
+                    "primary": false,
+                    "workspaces": [
+                      {
+                        "id": "wl-1",
+                        "ordinal": 1,
+                        "active": true,
+                        "spare": false,
+                        "selectable": true,
+                        "occupancyUnknown": false
+                      },
+                      {
+                        "id": "wl-2",
+                        "ordinal": 2,
+                        "active": false,
+                        "spare": true,
+                        "selectable": false,
+                        "occupancyUnknown": false
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "refreshedAt": 0,
+            "current": true
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            3,
+            "alpha",
+            0,
+            true,
+            "",
+            true,
+            true,
+            "{\"generation\":\"gen-1\",\"revision\":\"8\",\"outputs\":[{\"key\":\"out-a\",\"origin\":[0,0],\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-2\",\"ordinal\":2,\"active\":false,\"spare\":true,\"selectable\":false,\"occupancyUnknown\":false}]}]}"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": null,
+            "refreshedAt": null,
+            "current": false
+          }
+        },
+        {
+          "op": "owner-acquired",
+          "expected": {
+            "owner": true,
+            "snapshot": null,
+            "refreshedAt": null,
+            "current": false
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            3,
+            "alpha",
+            0,
+            true,
+            "",
+            true,
+            true,
+            "null"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "alpha",
+              "revision": 0,
+              "enabled": true,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": null
+            },
+            "refreshedAt": 0,
+            "current": true
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            3,
+            "alpha",
+            1,
+            true,
+            "",
+            true,
+            true,
+            "{\"generation\":\"gen-2\",\"revision\":\"3\",\"outputs\":[{\"key\":\"out-a\",\"origin\":[0,0],\"primary\":false,\"workspaces\":[{\"id\":\"wl-1\",\"ordinal\":1,\"active\":true,\"spare\":false,\"selectable\":true,\"occupancyUnknown\":false},{\"id\":\"wl-2\",\"ordinal\":2,\"active\":false,\"spare\":true,\"selectable\":false,\"occupancyUnknown\":false}]}]}"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "alpha",
+              "revision": 1,
+              "enabled": true,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": {
+                "generation": "gen-2",
+                "revision": "3",
+                "outputs": [
+                  {
+                    "key": "out-a",
+                    "origin": [
+                      0,
+                      0
+                    ],
+                    "primary": false,
+                    "workspaces": [
+                      {
+                        "id": "wl-1",
+                        "ordinal": 1,
+                        "active": true,
+                        "spare": false,
+                        "selectable": true,
+                        "occupancyUnknown": false
+                      },
+                      {
+                        "id": "wl-2",
+                        "ordinal": 2,
+                        "active": false,
+                        "spare": true,
+                        "selectable": false,
+                        "occupancyUnknown": false
+                      }
+                    ]
+                  }
+                ]
+              }
             },
             "refreshedAt": 0,
             "current": true

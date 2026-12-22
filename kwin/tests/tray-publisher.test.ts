@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dirname, resolve } from "node:path";
-import { MAX_SIGNED_REVISION, TrayPublisher } from "../src/tray-publisher";
+import { MAX_SIGNED_REVISION, TrayPublisher, trayMenuFromReply, type TrayMenuReplyLike, type TrayMenuSnapshot } from "../src/tray-publisher";
 
 interface TrayFixture {
     readonly contract: {
@@ -23,6 +23,7 @@ interface Snapshot {
     readonly currentScope: string;
     readonly tiled: boolean;
     readonly defaultTiled: boolean;
+    readonly menu: string;
 }
 
 function fixture(): TrayFixture {
@@ -44,19 +45,22 @@ function setup(initialEnabled = true, generations = ["first", "second"]): {
     readonly setScope: (value: string) => void;
     readonly setTiled: (value: boolean) => void;
     readonly setDefaultTiled: (value: boolean) => void;
+    readonly setMenu: (value: TrayMenuSnapshot | null) => void;
 } {
     let enabled = initialEnabled;
     let scope = "";
     let tiled = true;
     let defaultTiled = true;
+    let menu: TrayMenuSnapshot | null = null;
     const snapshots: Snapshot[] = [];
     const publisher = new TrayPublisher({
         isEnabled: () => enabled,
         getScope: () => scope,
         isTiled: () => tiled,
         getDefaultTiled: () => defaultTiled,
-        publishSnapshot: (schema, generation, revision, currentEnabled, currentScope, currentTiled, currentDefault) => {
-            snapshots.push({ schema, generation, revision, enabled: currentEnabled, currentScope, tiled: currentTiled, defaultTiled: currentDefault });
+        getMenuSnapshot: () => menu,
+        publishSnapshot: (schema, generation, revision, currentEnabled, currentScope, currentTiled, currentDefault, menuJson) => {
+            snapshots.push({ schema, generation, revision, enabled: currentEnabled, currentScope, tiled: currentTiled, defaultTiled: currentDefault, menu: menuJson });
         },
         createGeneration: () => {
             const generation = generations.shift();
@@ -80,6 +84,9 @@ function setup(initialEnabled = true, generations = ["first", "second"]): {
         setDefaultTiled: (value) => {
             defaultTiled = value;
         },
+        setMenu: (value) => {
+            menu = value;
+        },
     };
 }
 
@@ -87,7 +94,7 @@ test("publishes the startup snapshot once and only republishes on resync", () =>
     const contract = fixture().contract;
     const state = setup();
 
-    assert.deepEqual(state.snapshots, [{ schema: 2, generation: "first", revision: 0, enabled: true, currentScope: "", tiled: true, defaultTiled: true }]);
+    assert.deepEqual(state.snapshots, [{ schema: 3, generation: "first", revision: 0, enabled: true, currentScope: "", tiled: true, defaultTiled: true, menu: "null" }]);
     assert.match("first", new RegExp(contract.generationPattern));
 
     // No recurring publication: an environment-only change publishes
@@ -99,13 +106,14 @@ test("publishes the startup snapshot once and only republishes on resync", () =>
     // replacement tray seeds without waiting for a state change.
     state.publisher.resync();
     assert.deepEqual(state.snapshots[state.snapshots.length - 1], {
-        schema: 2,
+        schema: 3,
         generation: "first",
         revision: 0,
         enabled: true,
         currentScope: "",
         tiled: true,
         defaultTiled: true,
+        menu: "null",
     });
     assert.equal(state.snapshots.length, 2);
 });
@@ -115,24 +123,26 @@ test("increments revision only when enabled changes", () => {
 
     state.publisher.notifyEnabledChanged(false);
     assert.deepEqual(state.snapshots[state.snapshots.length - 1], {
-        schema: 2,
+        schema: 3,
         generation: "first",
         revision: 1,
         enabled: false,
         currentScope: "",
         tiled: true,
         defaultTiled: true,
+        menu: "null",
     });
 
     state.publisher.notifyEnabledChanged(false);
     assert.deepEqual(state.snapshots[state.snapshots.length - 1], {
-        schema: 2,
+        schema: 3,
         generation: "first",
         revision: 1,
         enabled: false,
         currentScope: "",
         tiled: true,
         defaultTiled: true,
+        menu: "null",
     });
 });
 
@@ -144,9 +154,9 @@ test("publishes both immediate enabled transitions without duplicate same-state 
     state.publisher.notifyEnabledChanged(false);
 
     assert.deepEqual(state.snapshots, [
-        { schema: 2, generation: "first", revision: 0, enabled: false, currentScope: "", tiled: true, defaultTiled: true },
-        { schema: 2, generation: "first", revision: 1, enabled: true, currentScope: "", tiled: true, defaultTiled: true },
-        { schema: 2, generation: "first", revision: 2, enabled: false, currentScope: "", tiled: true, defaultTiled: true },
+        { schema: 3, generation: "first", revision: 0, enabled: false, currentScope: "", tiled: true, defaultTiled: true, menu: "null" },
+        { schema: 3, generation: "first", revision: 1, enabled: true, currentScope: "", tiled: true, defaultTiled: true, menu: "null" },
+        { schema: 3, generation: "first", revision: 2, enabled: false, currentScope: "", tiled: true, defaultTiled: true, menu: "null" },
     ]);
 });
 
@@ -159,13 +169,14 @@ test("rolls generation when an enabled transition reaches the signed revision li
     state.publisher.notifyEnabledChanged(false);
 
     assert.deepEqual(state.snapshots[state.snapshots.length - 1], {
-        schema: 2,
+        schema: 3,
         generation: "second",
         revision: 0,
         enabled: false,
         currentScope: "",
         tiled: true,
         defaultTiled: true,
+        menu: "null",
     });
 });
 
@@ -228,6 +239,8 @@ test("entry tray hookup uses no timer and wires resync only to tray seeding even
     assert.match(source, /onTraySnapshotResync: \(\) => \{[\s\S]*trayHolder\.current\?\.resync\(\);/);
     assert.match(source, /onWorkspaceTilingChanged: \(\) => \{[\s\S]*trayHolder\.current\?\.notifyWorkspaceChanged\(\);/);
     assert.ok(!/onWorkspaceTilingChanged: \(\) => \{[^}]*resync\(\)/.test(source), "ordinary replies must not resync");
+    assert.match(source, /getMenuSnapshot: \(\) => planHandle\?\.getTrayMenuSnapshot\(\)/);
+    assert.match(source, /"PublishSnapshot",[\s\S]*menuJson,/);
 });
 
 function setupWithLog(initialEnabled = true, generations = ["first", "second"]): {
@@ -241,8 +254,8 @@ function setupWithLog(initialEnabled = true, generations = ["first", "second"]):
     const lines: string[] = [];
     const publisher = new TrayPublisher({
         isEnabled: () => enabled,
-        publishSnapshot: (schema, generation, revision, currentEnabled, currentScope, currentTiled, currentDefault) => {
-            snapshots.push({ schema, generation, revision, enabled: currentEnabled, currentScope, tiled: currentTiled, defaultTiled: currentDefault });
+        publishSnapshot: (schema, generation, revision, currentEnabled, currentScope, currentTiled, currentDefault, menuJson) => {
+            snapshots.push({ schema, generation, revision, enabled: currentEnabled, currentScope, tiled: currentTiled, defaultTiled: currentDefault, menu: menuJson });
         },
         createGeneration: () => {
             const generation = generations.shift();
@@ -482,8 +495,8 @@ test("a throwing log sink never interferes with publication", () => {
     const snapshots: Snapshot[] = [];
     const publisher = new TrayPublisher({
         isEnabled: () => true,
-        publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled) => {
-            snapshots.push({ schema, generation, revision, enabled, currentScope, tiled, defaultTiled });
+        publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuJson) => {
+            snapshots.push({ schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menu: menuJson });
         },
         createGeneration: () => "first",
         log: () => {
@@ -495,8 +508,8 @@ test("a throwing log sink never interferes with publication", () => {
     publisher.notifyEnabledChanged(false);
     publisher.dispose();
     assert.deepEqual(snapshots, [
-        { schema: 2, generation: "first", revision: 0, enabled: true, currentScope: "", tiled: true, defaultTiled: true },
-        { schema: 2, generation: "first", revision: 1, enabled: false, currentScope: "", tiled: true, defaultTiled: true },
+        { schema: 3, generation: "first", revision: 0, enabled: true, currentScope: "", tiled: true, defaultTiled: true, menu: "null" },
+        { schema: 3, generation: "first", revision: 1, enabled: false, currentScope: "", tiled: true, defaultTiled: true, menu: "null" },
     ]);
 });
 test("does not publish after disposal", () => {
@@ -510,14 +523,15 @@ test("does not publish after disposal", () => {
     assert.equal(state.snapshots.length, 1);
 });
 
-test("publishes schema v2 with scope, tiled, and default; empty scope when none", () => {
+test("publishes schema v3 with scope, tiled, default, and null menu; empty scope when none", () => {
     const state = setup();
     const first = state.snapshots[0];
     assert.ok(first !== undefined);
-    assert.equal(first.schema, 2);
+    assert.equal(first.schema, 3);
     assert.equal(first.currentScope, "");
     assert.equal(first.tiled, true);
     assert.equal(first.defaultTiled, true);
+    assert.equal(first.menu, "null", "no current rendered world yet");
 
     state.setScope("ws-1");
     state.setTiled(false);
@@ -525,8 +539,8 @@ test("publishes schema v2 with scope, tiled, and default; empty scope when none"
     const changed = state.snapshots[state.snapshots.length - 1];
     assert.ok(changed !== undefined);
     assert.deepEqual(
-        [changed.schema, changed.generation, changed.revision, changed.enabled, changed.currentScope, changed.tiled, changed.defaultTiled],
-        [2, "first", 1, true, "ws-1", false, true],
+        [changed.schema, changed.generation, changed.revision, changed.enabled, changed.currentScope, changed.tiled, changed.defaultTiled, changed.menu],
+        [3, "first", 1, true, "ws-1", false, true, "null"],
     );
 
     // No duplicate revision for identical workspace state.
@@ -562,4 +576,168 @@ test("default change bumps revision without touching scope", () => {
     assert.equal(changed.revision, revision + 1);
     assert.equal(changed.currentScope, "ws-1");
     assert.equal(changed.defaultTiled, false);
+});
+
+function pagerWs(id: string, ordinal: number, current: boolean, trailing = false) {
+    return { id, ordinal, current, occupied: current, trailing };
+}
+
+test("menu builder maps pager facts, exact-row selectability, and never leaks the native bind", () => {
+    const reply: TrayMenuReplyLike = {
+        gen: "gen-1",
+        workspaces: [
+            { id: "wl-1", out: "out-a", bind: "native-secret-1", exist: true },
+            { id: "wl-2", out: "out-a", bind: "", exist: true },
+            { id: "wl-9", out: "out-b", bind: "native-secret-9", exist: true },
+        ],
+        presentation: {
+            rev: "7",
+            pager: [
+                {
+                    out: "out-a",
+                    workspaces: [pagerWs("wl-1", 1, true), pagerWs("wl-2", 2, false, true), pagerWs("wl-3", 3, false)],
+                },
+                { out: "out-b", workspaces: [pagerWs("wl-9", 1, true)] },
+            ],
+        },
+    };
+    const origins = new Map<string, readonly [number, number] | null>([["out-a", [0, 0]]]);
+    const menu = trayMenuFromReply(reply, "gen-1", origins);
+    assert.deepEqual(menu, {
+        generation: "gen-1",
+        revision: "7",
+        outputs: [
+            {
+                key: "out-a",
+                origin: [0, 0],
+                primary: false,
+                workspaces: [
+                    { id: "wl-1", ordinal: 1, active: true, spare: false, selectable: true, occupancyUnknown: false },
+                    { id: "wl-2", ordinal: 2, active: false, spare: true, selectable: false, occupancyUnknown: false },
+                    { id: "wl-3", ordinal: 3, active: false, spare: false, selectable: false, occupancyUnknown: true },
+                ],
+            },
+            {
+                key: "out-b",
+                origin: null,
+                primary: false,
+                workspaces: [
+                    { id: "wl-9", ordinal: 1, active: true, spare: false, selectable: true, occupancyUnknown: false },
+                ],
+            },
+        ],
+    });
+    const wire = JSON.stringify(menu);
+    assert.ok(!wire.includes("native-secret"), "native bind ids never cross the tray wire");
+});
+
+test("menu builder fences stale generations, malformed revisions, and roster-cap violations", () => {
+    const base: TrayMenuReplyLike = {
+        gen: "gen-1",
+        workspaces: [],
+        presentation: { rev: "7", pager: [{ out: "out-a", workspaces: [pagerWs("wl-1", 1, true)] }] },
+    };
+    assert.equal(trayMenuFromReply(base, "gen-2"), null, "stale generation");
+    assert.equal(trayMenuFromReply(base, null), null, "unbound generation");
+    assert.equal(trayMenuFromReply(null, "gen-1"), null, "no accepted reply");
+    assert.equal(
+        trayMenuFromReply({ ...base, presentation: { rev: "07", pager: base.presentation.pager } }, "gen-1"),
+        null,
+        "non-canonical presentation revision",
+    );
+    assert.equal(
+        trayMenuFromReply({
+            ...base,
+            presentation: { rev: "7", pager: [{ out: "out-a", workspaces: [pagerWs("wl-1", 1, true), pagerWs("wl-2", 1, false)] }] },
+        }, "gen-1"),
+        null,
+        "duplicate ordinal per output refuses like the endpoint roster fence",
+    );
+    assert.equal(
+        trayMenuFromReply({
+            ...base,
+            presentation: { rev: "7", pager: [{ out: "out-a", workspaces: [pagerWs("wl-1", 1, true), pagerWs("wl-2", 2, true)] }] },
+        }, "gen-1"),
+        null,
+        "two active rows per output refuses",
+    );
+    assert.equal(
+        trayMenuFromReply({
+            ...base,
+            presentation: {
+                rev: "7",
+                pager: [{
+                    out: "out-a",
+                    workspaces: Array.from({ length: 257 }, (_, i) => pagerWs(`wl-${i + 1}`, i + 1, i === 0)),
+                }],
+            },
+        }, "gen-1"),
+        null,
+        "past the 256-per-output consumer cap reads as no menu",
+    );
+});
+
+test("menu changes publish once, revision-only advances stay silent, and the retained revision replays", () => {
+    const state = setup();
+    const menuA: TrayMenuSnapshot = {
+        generation: "gen-1",
+        revision: "7",
+        outputs: [{
+            key: "out-a",
+            origin: [0, 0],
+            primary: false,
+            workspaces: [{ id: "wl-1", ordinal: 1, active: true, spare: false, selectable: true, occupancyUnknown: false }],
+        }],
+    };
+    const menuA2: TrayMenuSnapshot = { ...menuA, revision: "9" };
+    const menuB: TrayMenuSnapshot = {
+        generation: "gen-2",
+        revision: "3",
+        outputs: [{
+            key: "out-a",
+            origin: [0, 0],
+            primary: false,
+            workspaces: [{ id: "wl-2", ordinal: 1, active: true, spare: false, selectable: true, occupancyUnknown: false }],
+        }],
+    };
+
+    state.setMenu(menuA);
+    state.publisher.notifyWorkspaceChanged();
+    assert.equal(state.snapshots.length, 2);
+    assert.equal(state.snapshots[1]?.revision, 1);
+    assert.deepEqual(JSON.parse(state.snapshots[1]?.menu ?? "null"), menuA);
+
+    // Same facts under a newer presentation revision: nothing publishes.
+    state.setMenu(menuA2);
+    state.publisher.notifyWorkspaceChanged();
+    assert.equal(state.snapshots.length, 2, "revision-only menu advance is suppressed");
+
+    // Resync replays the retained first-sent menu revision, not the newer one.
+    state.publisher.resync();
+    assert.equal(state.snapshots.length, 3);
+    assert.equal(state.snapshots[2]?.revision, 1);
+    assert.deepEqual(JSON.parse(state.snapshots[2]?.menu ?? "null"), menuA);
+
+    // A scope change carries the retained menu facts and revision along.
+    state.setScope("ws-9");
+    state.publisher.notifyWorkspaceChanged();
+    assert.equal(state.snapshots.length, 4);
+    assert.equal(state.snapshots[3]?.revision, 2);
+    assert.deepEqual(JSON.parse(state.snapshots[3]?.menu ?? "null"), menuA);
+
+    // Rebind fence: null menu publishes at a bumped revision, then the new
+    // generation's facts adopt.
+    state.setMenu(null);
+    state.publisher.notifyWorkspaceChanged();
+    assert.equal(state.snapshots.length, 5);
+    assert.equal(state.snapshots[4]?.revision, 3);
+    assert.equal(state.snapshots[4]?.menu, "null");
+    state.setMenu(menuA2);
+    state.publisher.notifyWorkspaceChanged();
+    assert.equal(state.snapshots.length, 6);
+    assert.deepEqual(JSON.parse(state.snapshots[5]?.menu ?? "null"), menuA2);
+    state.setMenu(menuB);
+    state.publisher.notifyWorkspaceChanged();
+    assert.equal(state.snapshots.length, 7);
+    assert.deepEqual(JSON.parse(state.snapshots[6]?.menu ?? "null"), menuB);
 });

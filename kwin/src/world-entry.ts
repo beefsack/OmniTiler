@@ -156,6 +156,7 @@ import {
     parseSetupError,
 } from "../../ts/world-client/src/index";
 import { defaultKwinCapabilities, ownApplicationIdentity } from "./world-connection";
+import { trayMenuFromReply, type TrayMenuSnapshot } from "./tray-publisher";
 import { normalizeScopeClassList, readBakedScopeClass, windowMatchesScopeClass } from "./scope-class";
 
 export const WORLD_DBUS_SERVICE = "com.omnitiler.Planner";
@@ -298,6 +299,10 @@ export interface WorldEntryHandle {
     readonly requestSendToOutput: (direction: unknown, follow?: unknown) => void;
     readonly requestWorkspaceMigrate: (direction: unknown) => void;
     readonly getWorkspaceTilingSnapshot: () => { scope: string; tiled: boolean; defaultTiled: boolean };
+    // Tray menu facts (schema v3 payload) derived from the last accepted
+    // reply for the bound broker generation: null before a current
+    // rendered world exists (no accepted reply, or a rebind cleared it).
+    readonly getTrayMenuSnapshot: () => TrayMenuSnapshot | null;
     readonly requestWorkspaceTilingToggle: () => void;
 }
 
@@ -4084,6 +4089,40 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         return { scope, tiled: saved, defaultTiled: saved };
     };
 
+    // Tray menu snapshot (schema v3): roster facts from the last accepted
+    // reply - cleared on every discovery bind, so a rebind reads null
+    // until its first accepted reply fences old rows - plus screen
+    // origins from the topology the apply lane already captured for
+    // that reply (retained at capture time below). Reading the menu
+    // never initiates a new observation: before the apply capture (or
+    // on a lane that stored no topology) origins read unknown. The
+    // builder fences a reply whose generation is no longer bound. The
+    // built snapshot is memoised by (reply, origins) identity: steady
+    // tray reads on unchanged replies return the same immutable object
+    // without rebuilding or copying facts.
+    let trayReplyOrigins = new Map<string, readonly [number, number] | null>();
+    let trayReplyForOrigins: WorldReply | null = null;
+    const trayNoOrigins = new Map<string, readonly [number, number] | null>();
+    let trayMenuCache: {
+        reply: WorldReply;
+        origins: Map<string, readonly [number, number] | null>;
+        snapshot: TrayMenuSnapshot | null;
+    } | null = null;
+    const getTrayMenuSnapshot = (): TrayMenuSnapshot | null => {
+        const reply = state.lastReply;
+        if (reply === null || state.boundGen === null) {
+            return null;
+        }
+        const origins = trayReplyForOrigins === reply ? trayReplyOrigins : trayNoOrigins;
+        const cache = trayMenuCache;
+        if (cache !== null && cache.reply === reply && cache.origins === origins) {
+            return cache.snapshot;
+        }
+        const snapshot = trayMenuFromReply(reply, state.boundGen, origins);
+        trayMenuCache = { reply, origins, snapshot };
+        return snapshot;
+    };
+
     // Bind outcomes already included in the accepted publication before
     // convergence, native actuation and drain scheduling.
     const postAcceptCapture = (
@@ -4319,6 +4358,18 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         log("omnitiler:world:observe-invalid recovery=on-next-event");
                         if (drain !== null) resolveDrainUnapplied(drain, "apply-fresh-invalid");
                         return;
+                    }
+                    // Retain this apply's topology origins for tray menu
+                    // reads (see getTrayMenuSnapshot): the capture above
+                    // already paid for the observation, so the tray seam
+                    // never observes on its own.
+                    {
+                        const nextOrigins = new Map<string, readonly [number, number] | null>();
+                        for (const row of fresh.topology) {
+                            nextOrigins.set(row.out, row.rect === null ? null : [row.rect.x, row.rect.y] as const);
+                        }
+                        trayReplyOrigins = nextOrigins;
+                        trayReplyForOrigins = parsed;
                     }
                     if (flight.subjectGuard !== null && (flight.subjectGuard !== subjectGuard ||
                         flight.watermark !== state.currentInvalid)) {
@@ -7259,6 +7310,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             }
         },
         getWorkspaceTilingSnapshot: () => getWorkspaceTilingSnapshot(),
+        getTrayMenuSnapshot: () => getTrayMenuSnapshot(),
         requestWorkspaceTilingToggle: () => {
             const out = activeOutputName();
             const scope = currentScopeId();

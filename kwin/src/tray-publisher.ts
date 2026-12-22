@@ -1,4 +1,4 @@
-export const TRAY_SCHEMA = 2;
+export const TRAY_SCHEMA = 3;
 export const MAX_SIGNED_REVISION = 2147483647;
 // Join-identity gate: mirrors the tray-bridge contract generation pattern
 // ([a-z0-9-]{1,32}). Only locally owned generations matching this pattern
@@ -13,6 +13,186 @@ const GENERATION_PATTERN = /^[a-z0-9-]{1,32}$/;
 // tray-startup reconfigure resync or the next generation bind, never by a
 // heartbeat. Resync republishes the identical snapshot at the same
 // revision, which the endpoint accepts as an identical replay.
+//
+// Schema 3 appends one string argument: strict JSON `null` before a
+// current rendered world exists for the bound broker generation, else the
+// menu facts below. The menu revision is the presentation revision of the
+// reply those facts came from, retained from the first publication of
+// those facts: a later reply carrying identical facts under a newer
+// presentation revision republishes nothing, and a resync replay carries
+// the retained revision, never the newer one. A broker generation change
+// (including the null read between rebind and the next accepted reply)
+// always counts as a menu change, fencing rows from the old generation.
+export interface TrayMenuWorkspace {
+    readonly id: string;
+    readonly ordinal: number;
+    readonly active: boolean;
+    readonly spare: boolean;
+    readonly selectable: boolean;
+    readonly occupancyUnknown: boolean;
+}
+
+export interface TrayMenuOutput {
+    readonly key: string;
+    readonly origin: readonly [number, number] | null;
+    readonly primary: boolean;
+    readonly workspaces: readonly TrayMenuWorkspace[];
+}
+
+export interface TrayMenuSnapshot {
+    readonly generation: string;
+    readonly revision: string;
+    readonly outputs: readonly TrayMenuOutput[];
+}
+
+// Minimal accepted-reply shape the menu facts derive from. The production
+// caller passes its accepted WorldReply, which satisfies this structurally.
+export interface TrayMenuReplyLike {
+    readonly gen: string;
+    readonly workspaces: readonly {
+        readonly id: string;
+        readonly out: string;
+        readonly bind: string;
+        readonly exist: boolean;
+    }[];
+    readonly presentation: {
+        readonly rev: string;
+        readonly pager: readonly {
+            readonly out: string;
+            readonly workspaces: readonly {
+                readonly id: string;
+                readonly ordinal: number;
+                readonly current: boolean;
+                readonly occupied: boolean;
+                readonly trailing: boolean;
+            }[];
+        }[];
+    };
+}
+
+const MENU_GENERATION_PATTERN = /^[a-z0-9-]{1,64}$/;
+const COORDINATE_BOUND = 32768;
+// Consumer roster bounds (omnitiler tray_endpoint): the producer fails
+// closed to no menu rather than emit a payload the endpoint would refuse
+// wholesale. Counts ride the proven world maxima (reply: 16 outputs,
+// 1024 workspaces/output) narrowed to the endpoint's roster caps.
+const MENU_MAX_OUTPUTS = 16;
+const MENU_MAX_WORKSPACES_PER_OUTPUT = 256;
+const MENU_OPAQUE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+function isCanonicalU64(value: unknown): value is string {
+    if (typeof value !== "string" || value.length === 0 || value.length > 20) {
+        return false;
+    }
+    if (value === "0") {
+        return true;
+    }
+    const first = value.charCodeAt(0);
+    if (first < 49 || first > 57) {
+        return false;
+    }
+    for (let i = 1; i < value.length; i += 1) {
+        const c = value.charCodeAt(i);
+        if (c < 48 || c > 57) {
+            return false;
+        }
+    }
+    return !(value.length === 20 && value > "18446744073709551615");
+}
+
+// Derive the v3 menu payload from an accepted reply. Null unless the reply
+// is the current rendered world for the bound broker generation: no reply,
+// an unbound or stale generation, or a malformed presentation revision all
+// read as no menu (`null` on the wire). Roster, ordinal, trailing, and
+// occupancy come from `presentation.pager`; the exact (out, id) binding
+// row in `workspaces` decides selectability (bound and existing only - the
+// native bind id itself never crosses) and whether occupancy is known (an
+// existing exact row: pager occupancy is core-proven from membership).
+// `active` is pager `current` - the core accepted logical view - never
+// `outputs[].view`, which folds in a pending desired view. Primary is
+// always false: KWin exposes no truthful primary (the topology flag is the
+// active screen), and cursor/active output never substitute. Origins ride
+// the caller-supplied live screen rects; unreadable reads null.
+export function trayMenuFromReply(
+    reply: TrayMenuReplyLike | null,
+    boundGeneration: string | null,
+    origins?: ReadonlyMap<string, readonly [number, number] | null>,
+): TrayMenuSnapshot | null {
+    if (reply === null || boundGeneration === null || boundGeneration === "" || reply.gen !== boundGeneration) {
+        return null;
+    }
+    if (!MENU_GENERATION_PATTERN.test(boundGeneration) || !isCanonicalU64(reply.presentation.rev)) {
+        return null;
+    }
+    if (reply.presentation.pager.length > MENU_MAX_OUTPUTS) {
+        return null;
+    }
+    // One O(W) pass indexing exact (out, id) bindings in nested maps -
+    // no string-keyjoining (collision-free) and no per-row scans. A
+    // present entry means an existing exact row; `bound` additionally
+    // requires a non-empty native bind (the bind value itself never
+    // leaves the builder).
+    const bindings = new Map<string, Map<string, { bound: boolean }>>();
+    for (const row of reply.workspaces) {
+        if (row.exist !== true) {
+            continue;
+        }
+        let byId = bindings.get(row.out);
+        if (byId === undefined) {
+            byId = new Map<string, { bound: boolean }>();
+            bindings.set(row.out, byId);
+        }
+        const prior = byId.get(row.id);
+        byId.set(row.id, { bound: (prior?.bound ?? false) || row.bind !== "" });
+    }
+    const outputs: TrayMenuOutput[] = [];
+    const seenKeys = new Set<string>();
+    for (const pagerOut of reply.presentation.pager) {
+        if (!MENU_OPAQUE_ID_PATTERN.test(pagerOut.out) || seenKeys.has(pagerOut.out) ||
+            pagerOut.workspaces.length > MENU_MAX_WORKSPACES_PER_OUTPUT) {
+            return null;
+        }
+        seenKeys.add(pagerOut.out);
+        const rawOrigin = origins?.get(pagerOut.out) ?? null;
+        const origin: readonly [number, number] | null =
+            rawOrigin !== null &&
+            Number.isInteger(rawOrigin[0]) && Number.isInteger(rawOrigin[1]) &&
+            Math.abs(rawOrigin[0]) <= COORDINATE_BOUND && Math.abs(rawOrigin[1]) <= COORDINATE_BOUND
+                ? [rawOrigin[0], rawOrigin[1]]
+                : null;
+        const workspaces: TrayMenuWorkspace[] = [];
+        const seenIds = new Set<string>();
+        const seenOrdinals = new Set<number>();
+        let activeCount = 0;
+        for (const ws of pagerOut.workspaces) {
+            if (!MENU_OPAQUE_ID_PATTERN.test(ws.id) || seenIds.has(ws.id) ||
+                !Number.isInteger(ws.ordinal) || ws.ordinal < 1 || ws.ordinal > 4294967295 ||
+                seenOrdinals.has(ws.ordinal)) {
+                return null;
+            }
+            seenIds.add(ws.id);
+            seenOrdinals.add(ws.ordinal);
+            if (ws.current === true) {
+                activeCount += 1;
+                if (activeCount > 1) {
+                    return null;
+                }
+            }
+            const binding = bindings.get(pagerOut.out)?.get(ws.id);
+            workspaces.push({
+                id: ws.id,
+                ordinal: ws.ordinal,
+                active: ws.current === true,
+                spare: ws.trailing === true,
+                selectable: binding?.bound ?? false,
+                occupancyUnknown: binding === undefined,
+            });
+        }
+        outputs.push({ key: pagerOut.out, origin, primary: false, workspaces });
+    }
+    return { generation: boundGeneration, revision: reply.presentation.rev, outputs };
+}
+
 export interface TrayPublisherEnvironment {
     readonly isEnabled: () => boolean;
     readonly publishSnapshot: (
@@ -23,11 +203,13 @@ export interface TrayPublisherEnvironment {
         currentScope: string,
         tiled: boolean,
         defaultTiled: boolean,
+        menuJson: string,
     ) => void;
     readonly createGeneration?: () => string;
     readonly getScope?: () => string;
     readonly isTiled?: () => boolean;
     readonly getDefaultTiled?: () => boolean;
+    readonly getMenuSnapshot?: () => TrayMenuSnapshot | null;
     readonly log?: (message: string) => void;
 }
 
@@ -65,6 +247,28 @@ function readDefaultTiled(env: TrayPublisherEnvironment): boolean {
     }
 }
 
+// The menu read fails closed to no current world: a throwing getter, a
+// missing seam, or a structurally unusable snapshot all read as `null` on
+// the wire, never as the last retained facts under a new identity claim.
+function readMenu(env: TrayPublisherEnvironment): TrayMenuSnapshot | null {
+    try {
+        const menu = env.getMenuSnapshot?.();
+        if (menu === null || menu === undefined) {
+            return null;
+        }
+        if (typeof menu.generation !== "string" || !MENU_GENERATION_PATTERN.test(menu.generation)) {
+            return null;
+        }
+        if (!isCanonicalU64(menu.revision) || !Array.isArray(menu.outputs)) {
+            return null;
+        }
+        return menu;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
 export class TrayPublisher {
     private generation: string | undefined;
     private revision = 0;
@@ -74,6 +278,22 @@ export class TrayPublisher {
     private defaultTiled = true;
     private started = false;
     private disposed = false;
+    // Retained menu wire facts: the JSON last adopted for publication and
+    // the (broker generation, outputs) identity it was adopted under.
+    // Identical facts keep the retained JSON - and with it the retained
+    // presentation revision - even when a newer reply carries the same
+    // facts under a newer presentation revision. Undefined facts key means
+    // no menu has been read yet; the first read always adopts.
+    private menuJson = "null";
+    private menuGeneration: string | null = null;
+    private menuFactsKey: string | undefined;
+    // Last snapshot object returned by the menu seam. Producer snapshots
+    // are immutable and memoised at the seam, so an identical reference
+    // cannot carry new facts: skip the facts serialisation on the common
+    // unchanged-notify path (cursor/drag/frame replies). A fresh object
+    // with identical facts still takes the full comparison below.
+    private lastMenuRead: TrayMenuSnapshot | null = null;
+    private lastMenuReadSet = false;
     // Change-driven bridge failure memory only: the snapshot identity key of
     // the last emitted send failure, or undefined when the last attempt
     // succeeded. Resync failures for an already-reported snapshot stay
@@ -93,6 +313,7 @@ export class TrayPublisher {
         this.currentScope = readScope(this.environment);
         this.tiled = readTiled(this.environment);
         this.defaultTiled = readDefaultTiled(this.environment);
+        this.refreshMenu();
         this.diag("tray", "started", "ok");
         this.publish(true);
     }
@@ -107,14 +328,18 @@ export class TrayPublisher {
         this.publish(true);
     }
 
-    // Workspace menu state changed (scope, tiled, or default). Advances the
-    // revision and publishes immediately. Ordinary per-reply notification:
-    // change-filtered, so steady-state replies publish nothing.
+    // Workspace menu state changed (scope, tiled, default, or menu facts).
+    // Advances the revision and publishes immediately. Ordinary per-reply
+    // notification: change-filtered, so steady-state replies - cursor,
+    // drag, frame, and fullscreen-game activity included - publish
+    // nothing, even when their presentation revision advanced.
     notifyWorkspaceChanged(): void {
         if (!this.started || this.disposed) {
             return;
         }
-        if (!this.refreshWorkspace()) {
+        const workspaceChanged = this.refreshWorkspace();
+        const menuChanged = this.refreshMenu();
+        if (!workspaceChanged && !menuChanged) {
             return;
         }
         this.advanceRevision();
@@ -134,7 +359,9 @@ export class TrayPublisher {
         if (!this.started || this.disposed) {
             return;
         }
-        if (this.refreshWorkspace()) {
+        const workspaceChanged = this.refreshWorkspace();
+        const menuChanged = this.refreshMenu();
+        if (workspaceChanged || menuChanged) {
             this.advanceRevision();
             this.diag("tray", "workspace-changed", "ok");
             this.publish(true);
@@ -153,6 +380,32 @@ export class TrayPublisher {
         this.currentScope = scope;
         this.tiled = tiled;
         this.defaultTiled = defaultTiled;
+        return true;
+    }
+
+    // Adopt the currently read menu facts when they differ from the
+    // retained ones under the same broker generation. Presentation
+    // revision alone never adopts: identical facts keep the retained JSON
+    // (and its original revision) for replay. A generation change - to a
+    // new broker generation or to no current world - always adopts, so a
+    // rebind fences rows published under the old generation.
+    private refreshMenu(): boolean {
+        const menu = readMenu(this.environment);
+        if (this.lastMenuReadSet && menu === this.lastMenuRead) {
+            return false;
+        }
+        this.lastMenuReadSet = true;
+        this.lastMenuRead = menu;
+        const generation = menu?.generation ?? null;
+        const factsKey = menu === null ? "null" : JSON.stringify(menu.outputs);
+        if (this.menuFactsKey !== undefined && generation === this.menuGeneration && factsKey === this.menuFactsKey) {
+            return false;
+        }
+        this.menuGeneration = generation;
+        this.menuFactsKey = factsKey;
+        this.menuJson = menu === null
+            ? "null"
+            : JSON.stringify({ generation: menu.generation, revision: menu.revision, outputs: menu.outputs });
         return true;
     }
 
@@ -204,9 +457,11 @@ export class TrayPublisher {
         return `${generationPart} revision=${this.revision} enabled=${this.enabled} tiled=${this.tiled} defaultTiled=${this.defaultTiled}`;
     }
 
-    // Internal dedupe key only, never logged.
+    // Internal dedupe key only, never logged. The menu JSON rides the key
+    // (never the log) so a failure for one menu payload does not silence a
+    // different payload's first failure.
     private failureKey(): string {
-        return `${this.generation ?? ""}|${this.revision}|${this.enabled}|${this.currentScope}|${this.tiled}|${this.defaultTiled}`;
+        return `${this.generation ?? ""}|${this.revision}|${this.enabled}|${this.currentScope}|${this.tiled}|${this.defaultTiled}|${this.menuJson}`;
     }
 
     private publish(announce: boolean): void {
@@ -224,6 +479,7 @@ export class TrayPublisher {
                 this.currentScope,
                 this.tiled,
                 this.defaultTiled,
+                this.menuJson,
             );
             // Bridge outcome for state-change sends only; identical resync
             // sends stay silent to avoid resync spam, except the recovery
