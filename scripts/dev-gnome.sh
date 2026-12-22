@@ -271,7 +271,13 @@ fg_teardown() {
     printf 'warning: could not disable %s in the running Shell\n' "$uuid" >&2; ok=1
   fi
   if [[ "$debug_armed" == 1 ]] && ! reset_debug_if_owned; then printf 'warning: could not reset debug-logging for %s\n' "$debug_schema" >&2; ok=1; fi
-  stop_pid "$broker_pid"; stop_pid "$journal_pid"; stop_pid "$tail_pid"
+  stop_pid "$broker_pid"
+  # The extension's own restore request is fire-and-forget and can lose
+  # to the broker stop above, so finish it synchronously.
+  if [[ "$enable_attempted" == 1 ]] && ! "$broker_bin" gnome-shortcuts-recover; then
+    printf 'warning: could not restore GNOME shortcuts; retry with: %s gnome-shortcuts-recover\n' "$broker_bin" >&2; ok=1
+  fi
+  stop_pid "$journal_pid"; stop_pid "$tail_pid"
   if [[ -n "$tee_pid" ]]; then exec 3>&-; wait "$tee_pid" 2>/dev/null || true; tee_pid=; fi
   if [[ "$ok" -eq 0 ]]; then
     printf 'just dev-gnome: stopped; combined log: %s\n' "$combined_log"

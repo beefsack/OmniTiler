@@ -134,6 +134,9 @@ case "${1:-}" in
       cat > "__FAKE_TARGET__/debug/omnitiler" <<'BROKER_EOF'
 #!/usr/bin/env bash
 state="$DEV_GNOME_TEST_STATE"
+if [[ "${1:-}" == gnome-shortcuts-recover ]]; then
+  printf 'shortcuts-recover\n' >> "$state/order.log"; [[ ! -f "$state/recover-fail" ]]; exit
+fi
 printf 'broker-start pid=%s args=%s trace=%s scope=%s\n' "$$" "$*" "${OMNITILER_TRACE:-}" "${OMNITILER_SCOPE_CLASS:-}" >> "$state/broker.log"
 printf '%s\n' "$$" > "$state/broker.pid"; printf 'broker-started\n' >> "$state/order.log"
 trap 'printf "broker-term\n" >> "$state/order.log"; exit 0' TERM INT
@@ -1040,8 +1043,11 @@ if grep -Fq -- 'unrelated shell line' "$COMBINED"; then fail 'combined log conta
 : > "$FG_STATE/order.log"; fg_stop
 assert_contains "$OUT" "stopped; combined log: $COMBINED"
 assert_order "$FG_STATE/order.log" 'gnome-extensions disable' 'broker-term' 'Ctrl+C order'
+assert_order "$FG_STATE/order.log" 'broker-term' 'shortcuts-recover' 'Ctrl+C shortcut restore order'
 debug_reset || fail "debug-logging was not reset on Ctrl+C (got $(debug_value))"
 if enabled_uuid; then fail 'extension still enabled after Ctrl+C'; fi
+fg_up; : > "$FG_STATE/recover-fail"; fg_stop; rm -f -- "$FG_STATE/recover-fail"
+assert_contains "$OUT" 'warning: could not restore GNOME shortcuts'; assert_contains "$OUT" 'teardown incomplete'
 fg_up; fg_stop
 export DEV_GNOME_TEST_RUST_VERSION=2; fg_up; unset DEV_GNOME_TEST_RUST_VERSION; fg_stop
 if grep -Fq -- 'Log out and back in' "$OUT"; then fail 'Rust-only rerun asked for a relogin'; fi
