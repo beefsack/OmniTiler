@@ -244,6 +244,44 @@ fn native_sticky_on_from_tile_takes_centered_sixty_percent_placement() {
         engine.world.layout.retained_float_geometry(&key, &id),
         Some(expected)
     );
+    // GNOME handoff: the placement authority is `Untouched` frame
+    // authority beside the one-shot op plus the Controlled sticky state
+    // target. A fresh true sticky fact with a correlated successful
+    // native-state receipt (no frame attempt yet) must keep the same
+    // frame/op available on the next reply.
+    assert_eq!(
+        row.frame_authority,
+        ScopeAuthority::Untouched,
+        "sticky placement rides the op, not frame authority: {row:?}"
+    );
+    let rev = binding_rev(&engine, "win-a");
+    let mut proof = observe(3, vec![sticky_fact("win-a", "out-a", 0, Some(true))]);
+    proof.state_attempts = vec![sticky_attempt(
+        "win-a",
+        true,
+        rev,
+        FrameSetter::Accepted,
+        Some(false),
+        Some(true),
+    )];
+    let after = accepted(&mut engine, &proof);
+    let held = desire(&after, "win-a");
+    assert!(held.floating, "still sticky float: {held:?}");
+    assert_eq!(
+        held.effective_frame,
+        Some(expected),
+        "same centered frame after state receipt: {held:?}"
+    );
+    assert_eq!(
+        held.frame_operation.as_deref(),
+        Some("op-1"),
+        "same op still available after state receipt: {held:?}"
+    );
+    assert_eq!(
+        engine.world.settlement.retained_floats.len(),
+        1,
+        "no frame attempt yet: placement still outstanding"
+    );
 }
 
 #[test]

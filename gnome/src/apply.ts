@@ -271,7 +271,7 @@ export function applyWorldReply(
             stateSpent.add(row.win);
             pending?.delete(row.win);
         }
-        if (row.frame !== null && row.frame_auth === "controlled" && row.frame_hold === "" && !stateSpent.has(row.win)) {
+        if (row.frame !== null && (row.frame_auth === "controlled" || (row.frame_auth === "untouched" && row.frame_op !== "")) && row.frame_hold === "" && !stateSpent.has(row.win)) {
             const liveNow = host.readLiveFrame(win);
             let prior = pending?.get(row.win);
             if (prior !== undefined && liveNow !== null && (prior.preW !== liveNow.w || prior.preH !== liveNow.h)) {
