@@ -38,8 +38,15 @@
           ./Cargo.lock
           ./crates
           ./test-fixtures
-          ./assets/icons/omnitiler.svg
-          ./assets/icons/omnitiler-32.rgba
+          # Whole directory: crates embed several rasters at compile time.
+          ./assets/icons
+          # Settings and broker tests read the shipped GNOME schema.
+          ./gnome/schemas
+          # KDE settings exporter drift tests compare these.
+          ./kwin/contents/config/main.xml
+          ./kwin/native-effect/activeborderconfig.kcfg
+          ./kwin/native-effect/generated/kde_settings_descriptors.h
+          ./kwin/native-effect/unifiedsettings.ui
           ./packaging/desktop/com.omnitiler.Settings.desktop
           ./home-manager-module.nix
         ];
@@ -290,6 +297,9 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "omnitiler" "-p" "tiler-settings-ui" ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
+          # Workspace tests start a private dbus-daemon, run gsettings on
+          # compiled schemas, and use jq for scenario fixtures.
+          nativeCheckInputs = [ pkgs.dbus.out pkgs.glib.bin pkgs.glib.dev pkgs.jq ];
           buildInputs = [ pkgs.kdePackages.kcmutils ];
           dontWrapQtApps = true;
           env.OMNITILER_KCMSHELL6 =
