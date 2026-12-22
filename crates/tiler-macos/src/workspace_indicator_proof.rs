@@ -836,10 +836,10 @@ mod live {
     use super::{
         CleanupState, CleanupStep, PostDownRelease, ProofLeg, ProofLegRecord, SegmentHitProof,
         bundle_layout_ok, cleanup_focus_verdict, cleanup_plan, cleanup_step_token, decide_up_point,
-        domain_occupied, expected_titles, leg_token, proof_report, report_complete_for,
-        require_occupied_off_current, resolve_proof_click, segment_click_point_cg,
-        step_needs_gates, validate_proof_args, verify_focus_held, verify_frame_fresh,
-        verify_segment_hit_identity, verify_teardown_absent,
+        domain_occupied, expected_menu_titles, expected_titles, leg_token, proof_report,
+        report_complete_for, require_occupied_off_current, resolve_proof_click,
+        segment_click_point_cg, step_needs_gates, validate_proof_args, verify_focus_held,
+        verify_frame_fresh, verify_segment_hit_identity, verify_teardown_absent,
     };
     use crate::ffi::{self, SessionLock};
     use crate::mc_probe::{ActionBudget, GhosttyWindow};
