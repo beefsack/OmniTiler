@@ -132,6 +132,8 @@ pub const MENU_ID_DEFAULT_TILED: i32 = 5;
 pub const MENU_ID_DEFAULT_FLOATING: i32 = 6;
 pub const MENU_ID_CONFLICT: i32 = 7;
 pub const CONFLICT_LABEL: &str = "Conflicting KDE settings...";
+const MENU_ID_SEPARATOR_CURRENT: i32 = 8;
+const MENU_ID_SEPARATOR_SETTINGS: i32 = 9;
 /// Idiomatic KDE/Freedesktop warning overlay for the SNI `OverlayIconName`
 /// while the `[Windows]` edge settings conflict. Empty otherwise.
 pub const OVERLAY_ICON_WARNING: &str = "dialog-warning";
@@ -502,6 +504,16 @@ impl TrayProjection {
         persist: impl FnOnce(bool) -> (Result<(), &'static str>, Result<(), &'static str>),
         mut diag: impl FnMut(&str),
     ) -> zbus::fdo::Result<()> {
+        if !self.view().current {
+            diag(&default_outcome_line(
+                "persist",
+                "stale-refused",
+                default_tiled,
+            ));
+            return Err(zbus::fdo::Error::Failed(
+                "workspace state is stale; default change refused".to_owned(),
+            ));
+        }
         // No optimistic flip: KWin publishes the default after configChanged.
         diag(&default_outcome_line("persist", "intent", default_tiled));
         let (write, reconfigure) = persist(default_tiled);
@@ -1016,13 +1028,34 @@ impl DbusMenu {
     pub fn layout(&self) -> MenuLayout {
         let input = self.app_menu_input();
         let rows = app_menu_rows(&input);
+        let mut children = Vec::with_capacity(rows.len() + 2);
+        let mut rendered_any = false;
+        for row in &rows {
+            if row.separator_before && rendered_any {
+                let separator_id = match row.kind {
+                    AppMenuRowKind::Settings => MENU_ID_SEPARATOR_SETTINGS,
+                    _ => MENU_ID_SEPARATOR_CURRENT,
+                };
+                children.push(menu_value(Self::separator_item(separator_id)));
+            }
+            children.push(menu_value(self.row_item(row)));
+            rendered_any = true;
+        }
         MenuLayout {
             id: 0,
             properties: HashMap::new(),
-            children: rows
-                .iter()
-                .map(|row| menu_value(self.row_item(row)))
-                .collect(),
+            children,
+        }
+    }
+
+    fn separator_item(id: i32) -> MenuLayout {
+        MenuLayout {
+            id,
+            properties: HashMap::from([
+                ("type".to_owned(), owned_string("separator")),
+                ("visible".to_owned(), OwnedValue::from(true)),
+            ]),
+            children: Vec::new(),
         }
     }
 
@@ -1094,6 +1127,9 @@ impl DbusMenu {
     ) -> zbus::fdo::Result<(u32, MenuLayout)> {
         let mut layout = if parent_id == 0 {
             self.layout()
+        } else if parent_id == MENU_ID_SEPARATOR_CURRENT || parent_id == MENU_ID_SEPARATOR_SETTINGS
+        {
+            Self::separator_item(parent_id)
         } else {
             let input = self.app_menu_input();
             let item = app_menu_rows(&input)
@@ -1949,6 +1985,10 @@ mod tests {
         );
         assert!(menu.event(4, "clicked", owned_string("x"), 0).is_ok());
         assert!(menu.get_layout(4, -1, Vec::new()).is_err());
+        for id in [MENU_ID_SEPARATOR_CURRENT, MENU_ID_SEPARATOR_SETTINGS] {
+            assert!(!is_menu_event(id, "clicked"));
+            assert!(menu.event(id, "clicked", owned_string("x"), 0).is_ok());
+        }
         assert!(
             menu.event(MENU_ID_SETTINGS, "pressed", owned_string("x"), 0)
                 .is_ok()
@@ -2112,6 +2152,75 @@ mod tests {
     }
 
     #[test]
+    fn stale_default_click_refuses_without_persisting() {
+        // `request_default_with` is the production seam: `event` routes
+        // both default ids through `request_default`, which delegates
+        // here with `persist_default_tiled`. Injecting persistence
+        // keeps the fake above the real writer/reconfigure.
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        state.lock().unwrap().owner_changed(Some(":kwin"));
+        publish_fresh(&state, 0, "ws-1", true, true);
+        let made = TrayProjection::new(Arc::clone(&state), Instant::now());
+        assert!(made.menu().get_layout(0, -1, Vec::new()).is_ok());
+        state.lock().unwrap().owner_changed(None);
+        for default_tiled in [true, false] {
+            let mut persisted = None;
+            let mut lines = Vec::new();
+            let result = made.request_default_with(
+                default_tiled,
+                |value| {
+                    persisted = Some(value);
+                    (Ok(()), Ok(()))
+                },
+                |line| lines.push(line.to_owned()),
+            );
+            assert!(result.is_err());
+            assert_eq!(persisted, None);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("outcome=stale-refused"));
+        }
+    }
+
+    #[test]
+    fn get_layout_orders_separators_before_current_and_settings() {
+        let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
+        let (_, layout) = menu.get_layout(0, -1, Vec::new()).unwrap();
+        assert_eq!(
+            child_ids(&layout),
+            vec![
+                MENU_ID_STATUS,
+                MENU_ID_SEPARATOR_CURRENT,
+                MENU_ID_TILE_TOGGLE,
+                MENU_ID_DEFAULT_TILED,
+                MENU_ID_DEFAULT_FLOATING,
+                MENU_ID_SEPARATOR_SETTINGS,
+                MENU_ID_SETTINGS,
+            ]
+        );
+        for id in [MENU_ID_SEPARATOR_CURRENT, MENU_ID_SEPARATOR_SETTINGS] {
+            let (_, separator) = menu.get_layout(id, -1, Vec::new()).unwrap();
+            assert_eq!(separator.id, id);
+            assert!(separator.children.is_empty());
+            assert_eq!(
+                separator
+                    .properties
+                    .get("type")
+                    .and_then(|value| value.downcast_ref::<String>().ok())
+                    .as_deref(),
+                Some("separator")
+            );
+            assert!(!separator.properties.contains_key("label"));
+            assert_eq!(
+                separator
+                    .properties
+                    .get("visible")
+                    .and_then(|value| value.downcast_ref::<bool>().ok()),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
     fn default_write_failure_returns_err_without_reconfigure() {
         let made = projection_full(Some(true), Some(true), Some(true), Instant::now());
         let mut reconfig_called = false;
@@ -2153,6 +2262,8 @@ mod tests {
             toggle_outcome_line("invoke-failed"),
             default_outcome_line("persist", "intent", true),
             default_outcome_line("persist", "written", false),
+            default_outcome_line("persist", "stale-refused", true),
+            default_outcome_line("persist", "stale-refused", false),
             default_outcome_line("reconfigure", "sent-unconfirmed", true),
             default_outcome_line("reconfigure", "reconfigure-failed", false),
         ] {
@@ -2443,32 +2554,49 @@ mod tests {
     /// toggle-type, visible).
     type LayoutRow = (i32, String, bool, Option<i32>, Option<String>, Option<bool>);
 
+    fn child_ids(layout: &MenuLayout) -> Vec<i32> {
+        layout
+            .children
+            .iter()
+            .map(|child| {
+                child
+                    .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+                    .expect("layout child decodes")
+                    .0
+            })
+            .collect()
+    }
+
     fn layout_rows(menu: &DbusMenu) -> Vec<LayoutRow> {
         menu.layout()
             .children
             .iter()
-            .map(|child| {
+            .filter_map(|child| {
                 let (id, properties, _children) = child
                     .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
                     .expect("layout child decodes");
-                (
-                    id,
-                    properties["label"]
-                        .downcast_ref::<String>()
-                        .expect("label present"),
-                    properties["enabled"]
-                        .downcast_ref::<bool>()
-                        .expect("enabled present"),
-                    properties
-                        .get("toggle-state")
-                        .and_then(|value| value.downcast_ref::<i32>().ok()),
-                    properties
-                        .get("toggle-type")
-                        .and_then(|value| value.downcast_ref::<String>().ok()),
-                    properties
-                        .get("visible")
-                        .and_then(|value| value.downcast_ref::<bool>().ok()),
-                )
+                if properties.contains_key("label") {
+                    Some((
+                        id,
+                        properties["label"]
+                            .downcast_ref::<String>()
+                            .expect("label present"),
+                        properties["enabled"]
+                            .downcast_ref::<bool>()
+                            .expect("enabled present"),
+                        properties
+                            .get("toggle-state")
+                            .and_then(|value| value.downcast_ref::<i32>().ok()),
+                        properties
+                            .get("toggle-type")
+                            .and_then(|value| value.downcast_ref::<String>().ok()),
+                        properties
+                            .get("visible")
+                            .and_then(|value| value.downcast_ref::<bool>().ok()),
+                    ))
+                } else {
+                    None
+                }
             })
             .collect()
     }
