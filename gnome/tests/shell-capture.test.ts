@@ -1228,6 +1228,105 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("paints a cross-output preview after Mutter rehomes the grab onto a static secondary", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const mover = new FakeWindow(71, "App", { x: 20, y: 30, width: 200, height: 150 }, workspace);
+        const neighbour = new FakeWindow(72, "Neighbour", { x: 1920, y: 0, width: 1280, height: 1024 }, workspace);
+        neighbour.monitor = 1;
+        neighbour.onAllWorkspaces = true;
+        const display = new FakeDisplay(manager, [mover, neighbour], mover);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const group = new FakeWindowGroup();
+        const moverActor = mover.get_compositor_private() as never;
+        const neighbourActor = neighbour.get_compositor_private() as never;
+        group.insert_child_above(neighbourActor, null);
+        group.insert_child_above(moverActor, neighbourActor);
+        scope.window_group = group;
+        let pointer: [number, number] = [40, 40];
+        scope.get_pointer = (): [number, number] => pointer;
+        const widgetsBefore = FakeStWidget.instances.length;
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await acceptPlannerBind();
+            await acceptCapture();
+
+            display.fire("grab-op-begin", display as never, mover as never, 1 as never);
+            __flushGlue();
+            await flushMicrotasks();
+            await acceptCapture();
+            pointer = [1960, 400];
+            mover.rect = { ...mover.rect, x: 1940, y: 390 };
+            mover.monitor = 1;
+            mover.onAllWorkspaces = true;
+            display.fire("window-left-monitor", display as never, 0 as never, mover as never);
+            display.fire("window-entered-monitor", display as never, 1 as never, mover as never);
+            mover.fire("position-changed", mover as never);
+            // The second monitor signal supersedes the capture started by the first.
+            await acceptCapture();
+
+            const report = pendingPlannerBody("DescribeWorld").report as {
+                native: Array<{ out: string; current: string }>;
+                windows: Array<{ win: string; out: string; nativeWs: string; sticky: boolean | null }>;
+                gestureIngress?: { id: string; phase: string };
+            };
+            const [source, domain] = report.native;
+            assert.ok(source && domain, "the capture has both native rosters");
+            assert.ok(report.gestureIngress, "the capture has an active gesture update");
+            assert.equal(report.gestureIngress.phase, "updated");
+            const observed = report.windows.find((row) => row.win === "71");
+            assert.equal(observed?.out, domain.out);
+            assert.equal(observed.nativeWs, domain.current);
+            assert.equal(observed.sticky, null);
+            const rect: [number, number, number, number] = [1920, 0, 640, 1024];
+            await acceptCapture({
+                workspaces: [source, domain].map(({ out, current }, index) => ({
+                    id: index === 0 ? "source-ws" : "domain-ws", out, bind: current, scope: { kind: "output", out },
+                    order: 0, mode: "tiled", exist: true, hold: "", trailing: false,
+                })),
+                presentation: {
+                    foreground: "71",
+                    border: { visible: false, reason: "no-target", subject: null, outsets: null, width: null, radius: null, witness: null },
+                    underlay: { status: "hidden", reason: "idle", baseRev: null },
+                    rev: "1", suspendedOutput: null, pager: [],
+                },
+                dragPreview: {
+                    id: report.gestureIngress.id, rev: "1",
+                    sourceOut: source.out, sourceWs: "source-ws", domainOut: domain.out, domainWs: "domain-ws",
+                    rect, win: "72",
+                    hover: {
+                        domainOut: source.out, domainWs: "source-ws", leaf: "71", win: "71",
+                        rev: "1", prior: null, priorOut: domain.out, priorWs: "domain-ws",
+                    },
+                },
+            });
+            const widget = m3PreviewWidget(widgetsBefore);
+            assert.ok(widget?.visible, "the fresh preview paints despite the native monitor change");
+            assert.deepEqual([widget.positionX, widget.positionY, widget.widthValue, widget.heightValue], rect);
+            const children = group.get_children() as unknown[];
+            const moverIndex = children.indexOf(moverActor);
+            const neighbourIndex = children.indexOf(neighbourActor);
+            assert.ok(neighbourIndex >= 0 && moverIndex > neighbourIndex && children.indexOf(widget) > moverIndex);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     async function checkPreviewTerminal(terminal: "Escape" | "mover close"): Promise<void> {
         gjsFake.reset();
         __resetMain();

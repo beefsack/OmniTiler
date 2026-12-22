@@ -353,11 +353,42 @@ describe("extension enable/disable sequencing", () => {
         };
         acceptPreview(crossPreview, crossWorkspaces);
         assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview);
+        state.homes.set("71", { out: "o-DST", ws: "w9" });
+        acceptPreview(crossPreview, crossWorkspaces);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "the mover has crossed onto the destination");
+
+        for (const home of [
+            { out: "o-DST", ws: row.nativeWs },
+            { out: "o-THIRD", ws: "w9" },
+            null,
+        ]) {
+            if (home === null) {
+                state.homes.delete("71");
+            } else {
+                state.homes.set("71", home);
+            }
+            acceptPreview(crossPreview, crossWorkspaces);
+            assert.equal(renderer.accepts.at(-1)?.preview, null);
+        }
+
+        state.homes.set("71", { out: "o-DST", ws: "w9" });
+        state.grab = grabFacts("move", "71", true);
+        acceptPreview(crossPreview, crossWorkspaces);
+        assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.grab = grabFacts("move", "71");
         // Bad target home cross-output: the neighbour at the
         // mover's source home is not in the destination domain.
         state.homes.set("72", { out: row.out, ws: row.nativeWs });
         acceptPreview(crossPreview, crossWorkspaces);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        state.homes.set("71", { out: row.out, ws: row.nativeWs });
+        acceptPreview(crossPreview, crossWorkspaces);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "the mover is back on the source");
+        state.homes.set("72", { out: row.out, ws: row.nativeWs });
+        acceptPreview(preview, crossWorkspaces);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, preview, "the pointer has returned to the source domain");
+
         state.homes.set("72", { out: "o-DST", ws: "w9" });
         state.paintable = (out: string): boolean => out !== "o-DST";
         acceptPreview(crossPreview, crossWorkspaces);

@@ -1183,7 +1183,15 @@ export class GnomePresentationAdapter {
                 return null;
             }
             const moverHome = this.port.liveHome(mover);
-            if (moverHome === null || moverHome.out !== preview.sourceOut || moverHome.ws !== sourceBind) {
+            if (moverHome === null) {
+                return null;
+            }
+            // Core retains the grab's source home. Mutter may already
+            // report the mover on the destination output before release.
+            const atSource = moverHome.out === preview.sourceOut && moverHome.ws === sourceBind;
+            const crossedToDomain = preview.domainOut !== preview.sourceOut
+                && moverHome.out === preview.domainOut && moverHome.ws === domainBind;
+            if (!atSource && !crossedToDomain) {
                 return null;
             }
             const targetHome = preview.win === mover ? moverHome : this.port.liveHome(preview.win);
