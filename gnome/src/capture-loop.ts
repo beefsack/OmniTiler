@@ -1349,6 +1349,13 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 break;
             }
             const value = outcome.value;
+            const ingress = pendingGesture?.row;
+            if (state.debugLoggingEnabled && (ingress?.phase === "released" || ingress?.phase === "cancelled")) {
+                const settled = value.reply.gestureSettled;
+                const result = settled?.id !== ingress.id ? "none" : settled.committed ? "committed" : "refused";
+                const mover = value.reply.windows.find((row) => row.win === ingress.win);
+                state.log.debug(`event=gesture-terminal win=${ingress.win} phase=${ingress.phase} kind=${ingress.kind} settled=${result} stale=${value.staleReply} round=${round + 1} capturePending=${state.capturePending} row=${mover !== undefined} frame=${mover != null && mover.frame !== null} auth=${mover?.frame_auth ?? "none"} hold=${mover?.frame_hold || "none"}`);
+            }
             if (proofCapture) {
                 // Proof committed on this correlated accepted
                 // capture: active authority (bindings, writes,
@@ -1408,7 +1415,17 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 continue;
             }
             if (state.capturePending) {
-                state.capturePending = false;
+                // Spend the ticket on another round - except on
+                // the final round with a terminal at the tracker
+                // FIFO head, where continuing would exit the loop
+                // and strand that terminal: preserve the ticket
+                // and let finally replay it as a fresh run.
+                const headPhase = round >= MAX_CAPTURE_ROUNDS - 1
+                    ? tracker?.pendingIngress()?.row.phase
+                    : undefined;
+                if (headPhase !== "released" && headPhase !== "cancelled") {
+                    state.capturePending = false;
+                }
                 continue;
             }
             break;

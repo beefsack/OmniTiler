@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 
 import OmnitilerExtension from "../src/extension";
 import { gjsFake } from "./gjs/state";
-import { __appearPlanner } from "./gjs/Gio";
+import { __appearPlanner, __completeNextPlannerCall } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
 import { __resetMain, layoutManager } from "./gjs/main";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
@@ -23,6 +23,7 @@ interface Rig {
     readonly scope: Record<string, unknown>;
     mover: FakeWindow;
     neighbour: FakeWindow;
+    readonly windows: FakeWindow[];
     readonly pointerState: { value: [number, number] };
     startRect: Rect;
     neighbourStartRect: Rect;
@@ -81,10 +82,9 @@ async function park(rig: Rig): Promise<void> {
     await drainPlannerToBroker(rig.transport, rig.replies);
 }
 
-// Two sticky windows on the static secondary (workspaces-only-on-
-// primary). The fake workspace must name the secondary work area
+// The fake workspace must name the static secondary's work area
 // (default x=0 would home the tiles on the primary geometry).
-async function bootRig(): Promise<Rig> {
+async function bootRig(threeTiles = false): Promise<Rig> {
     gjsFake.reset();
     __resetMain();
     layoutManager.monitors = [{}, {}];
@@ -93,16 +93,21 @@ async function bootRig(): Promise<Rig> {
     const manager = new FakeManager(1);
     const workspace = manager.workspaces[0]!;
     workspace.workAreas.set(1, { x: 1920, y: 0, width: 1920, height: 1045 });
-    const first = new FakeWindow(71, "App", { x: 1920, y: 8, width: 948, height: 1029 }, workspace);
-    const second = new FakeWindow(72, "Neighbour", { x: 2884, y: 8, width: 948, height: 1029 }, workspace);
-    for (const win of [first, second]) {
+    const tileW = threeTiles ? 632 : 948;
+    const first = new FakeWindow(71, "App", { x: 1920, y: 8, width: tileW, height: 1029 }, workspace);
+    const second = new FakeWindow(72, "Neighbour", { x: 1920 + tileW + 16, y: 8, width: tileW, height: 1029 }, workspace);
+    const all = [first, second];
+    if (threeTiles) {
+        all.push(new FakeWindow(73, "Far", { x: 1920 + 2 * (tileW + 16), y: 8, width: tileW, height: 1029 }, workspace));
+    }
+    for (const win of all) {
         win.monitor = 1;
         // Policy-sticky: effective on-all true, no always-sticky
         // surface, so the wire sticky fact is ambiguous null.
         win.onAllWorkspaces = true;
         win.alwaysOnAll = false;
     }
-    const display = new FakeDisplay(manager, [first, second], first);
+    const display = new FakeDisplay(manager, all, first);
     display.monitorGeometries = [
         { x: 0, y: 0, width: 1920, height: 1080 },
         { x: 1920, y: 0, width: 1920, height: 1080 },
@@ -117,7 +122,7 @@ async function bootRig(): Promise<Rig> {
     const replies: BrokerReplyRecord[] = [];
     const rig: Rig = {
         ext, transport, replies, display, scope,
-        mover: first, neighbour: second, pointerState,
+        mover: first, neighbour: second, windows: all, pointerState,
         startRect: cloneRect(first.rect), neighbourStartRect: cloneRect(second.rect),
     };
     try {
@@ -133,11 +138,14 @@ async function bootRig(): Promise<Rig> {
         }
         rig.startRect = cloneRect(rig.mover.rect);
         rig.neighbourStartRect = cloneRect(rig.neighbour.rect);
-        const diag = JSON.stringify({ mover: rig.mover.rect, neighbour: rig.neighbour.rect });
+        const diag = JSON.stringify({ mover: rig.mover.rect, neighbour: rig.neighbour.rect, windows: rig.windows.map((w) => w.rect) });
         assert.equal(rig.mover.monitor, 1, diag);
         assert.equal(rig.neighbour.monitor, 1, diag);
-        assert.equal(rig.mover.rect.width, 948, diag);
+        // The boot capture tiles the roster onto the secondary work
+        // area, so the seated natives are broker-derived: the seeded
+        // gap is absorbed when the tiles fill the output exactly.
         assert.equal(rig.mover.rect.height, 1029, diag);
+        assert.ok(rig.mover.rect.width > 0 && rig.neighbour.rect.width > 0, diag);
         assert.ok(rig.mover.rect.x >= 1920 && rig.neighbour.rect.x >= 1920, diag);
         return rig;
     } catch (error) {
@@ -176,6 +184,143 @@ async function heldMoveStep(rig: Rig): Promise<void> {
     rig.pointerState.value = centreOf(rig.mover.rect);
     await flushMicrotasks();
     await park(rig);
+}
+
+type PendingCall = (typeof gjsFake.plannerCalls)[number];
+
+function pendingCaptureCall(): PendingCall | undefined {
+    return gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === "DescribeWorld");
+}
+
+function bodyIngress(body: Record<string, unknown>): Ingress | undefined {
+    const report = body["report"] as { gestureIngress?: Ingress } | undefined;
+    return report?.gestureIngress;
+}
+
+// Forward one held planner call to the real broker, then deliver
+// its reply into the adapter. The call stays in flight until
+// delivery, exactly like a broker reply landing late in the shell.
+async function forwardHeldCall(rig: Rig, call: PendingCall): Promise<Record<string, unknown>> {
+    const replyText = await rig.transport.call(call.method, call.body);
+    let parsed: Record<string, unknown> = {};
+    try {
+        parsed = JSON.parse(replyText) as Record<string, unknown>;
+    } catch (error) {
+        void error;
+    }
+    rig.replies.push({ method: call.method, reply: parsed });
+    assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    return parsed;
+}
+
+// One Mutter-order held step whose capture is left in flight:
+// centre sample, frame +dx, position-changed, warp to the new
+// centre, then the coalesced wake idle (which starts the capture
+// run, or parks `capturePending` behind the in-flight one). A
+// second step while a capture is in flight also bumps the native
+// invalidation watermark through the ordinary signal handler, so
+// the in-flight reply lands stale - no synthetic cursor, no
+// pre-cooked reply.
+async function heldStepInFlight(rig: Rig, dx = 10): Promise<PendingCall> {
+    const before = cloneRect(rig.mover.rect);
+    rig.pointerState.value = centreOf(before);
+    rig.mover.rect = { ...before, x: before.x + dx };
+    rig.mover.fire("position-changed", rig.mover as never);
+    rig.pointerState.value = centreOf(rig.mover.rect);
+    await flushMicrotasks();
+    __flushGlue();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const call = pendingCaptureCall();
+    assert.ok(call, "held step produced no in-flight capture");
+    return call;
+}
+
+// Begin a keyboard move on the mover (the observed focus, or
+// drag admission refuses on focus mismatch) and walk parked
+// centre-warp steps until a reply proves a preview: east
+// warm-up first (no truthful preview while the lagged centre
+// crosses the middle thirds), then diagonal into the bottom
+// sibling's top band.
+async function grabAndWalkToPreview(rig: Rig): Promise<Ingress | undefined> {
+    const { mover, display } = rig;
+    display.focus = mover;
+    rig.pointerState.value = centreOf(mover.rect);
+    display.fire("grab-op-begin", display as never, mover as never, 257 as never);
+    __flushGlue();
+    await park(rig);
+    const grabIngress = lastIngress();
+    assert.equal(grabIngress?.kind, "move");
+    assert.equal(grabIngress?.modal, true);
+    for (let step = 0; step < 26; step += 1) {
+        await heldMoveStep(rig);
+    }
+    assert.ok(mover.rect.x + mover.rect.width > rig.neighbourStartRect.x, `mover overlaps neighbour after warm-up: ${JSON.stringify({ mover: mover.rect, neighbourStart: rig.neighbourStartRect })}`);
+    let previewReply: Record<string, unknown> | undefined;
+    for (let step = 0; step < 90 && previewReply === undefined; step += 1) {
+        const before = cloneRect(mover.rect);
+        const dy = before.y + before.height >= 1045 ? 0 : 10;
+        rig.pointerState.value = centreOf(before);
+        mover.rect = { ...before, x: before.x + 10, y: before.y + dy };
+        mover.fire("position-changed", mover as never);
+        rig.pointerState.value = centreOf(mover.rect);
+        await flushMicrotasks();
+        await park(rig);
+        const reply = lastCaptureReply(rig.replies);
+        if (reply["dragPreview"] !== null && reply["dragPreview"] !== undefined) {
+            previewReply = reply;
+        }
+    }
+    assert.ok(previewReply !== undefined, `preview proven before the in-flight leg: ${JSON.stringify({ mover: mover.rect, windows: rig.windows.map((w) => w.rect), grab: grabIngress })}`);
+    return grabIngress;
+}
+
+// Drive `count` stale rounds inside one capture run: the first
+// step starts the run in flight; each bump while a reply is held
+// makes it land stale (barrier continue spends the round) and
+// the loop immediately offers the next round's body. Returns
+// the next round's in-flight call. No glue flush during bumps.
+async function driveStaleRounds(rig: Rig, count: number): Promise<PendingCall> {
+    const mover = rig.mover;
+    let call = await heldStepInFlight(rig, 10);
+    for (let i = 0; i < count; i += 1) {
+        const before = cloneRect(mover.rect);
+        rig.pointerState.value = centreOf(before);
+        mover.rect = { ...before, x: before.x + 10 };
+        mover.fire("position-changed", mover as never);
+        rig.pointerState.value = centreOf(mover.rect);
+        await flushMicrotasks();
+        const staleReply = await forwardHeldCall(rig, call);
+        assert.equal(staleReply["gestureSettled"], null, `stale round settles nothing (round ${i + 1}): ${JSON.stringify({ i, staleReply })}`);
+        await flushMicrotasks();
+        await flushMicrotasks();
+        const next = pendingCaptureCall();
+        assert.ok(next, `round ${i + 2} offered a body`);
+        call = next;
+    }
+    return call;
+}
+
+// The committed-terminal contract shared by the held-move legs:
+// owned released row at the pre-Return cursor, broker-committed,
+// terminal wire frames equal to the promptly actuated natives,
+// mover not snapped home.
+function assertCommittedTerminal(rig: Rig, t: Terminal, grabIngress: Ingress | undefined, pointerBeforeReturn: readonly number[], diag: string): void {
+    assert.equal(t.ingress.phase, "released", diag);
+    assert.equal(t.ingress.kind, "move", diag);
+    assert.equal(t.ingress.esc, false, diag);
+    assert.equal(t.ingress.modal, true, diag);
+    assert.equal(t.ingress.id, grabIngress?.id, diag);
+    assert.deepEqual(t.ingress.cursor, pointerBeforeReturn, `terminal cursor is the pre-Return warped centre: ${diag}`);
+    assert.equal(t.settled.committed, true, diag);
+    const rows = t.reply["windows"] as Array<{ win: string; frame: [number, number, number, number] | null }>;
+    for (const w of rig.windows) {
+        const expected: [number, number, number, number] = [w.rect.x, w.rect.y, w.rect.width, w.rect.height];
+        assert.deepEqual(rows.find((row) => row.win === String(w.stableSequence))?.frame, expected, `terminal row frame for win${w.stableSequence}: ${diag}`);
+    }
+    assert.notDeepEqual(cloneRect(rig.mover.rect), rig.startRect, `mover did not snap home: ${diag}`);
 }
 
 function endGrab(rig: Rig, keycode: number, restore: Rect | null, kind: "move" | "resize"): void {
@@ -276,6 +421,113 @@ describe("keyboard grab regressions (real broker)", () => {
             assert.notEqual(bare.ingress.id, t.ingress.id, "unwitnessed end belongs to the second grab");
             assert.equal(bare.settled.committed, false, bareDiag);
             assert.deepEqual(cloneRect(mover.rect), start, bareDiag);
+        } finally {
+            await teardownRig(rig);
+        }
+    });
+
+    it("held Alt+F7 Return commits a three-tile overlap while a stale updated capture is in flight", async () => {
+        const rig = await bootRig(true);
+        try {
+            const { mover } = rig;
+            const grabIngress = await grabAndWalkToPreview(rig);
+
+            // Last updated capture in flight: one discrete step
+            // starts a capture; a second step (real
+            // position-changed through the production handlers)
+            // bumps the native invalidation watermark, so the
+            // in-flight updated reply lands stale.
+            const inflight = await heldStepInFlight(rig, 10);
+            // The in-flight capture must carry the held `updated`
+            // row (before Return replaced it), and a visible
+            // preview must already be proven by then.
+            const inflightBody = JSON.parse(inflight.body) as Record<string, unknown>;
+            const inflightIngress = bodyIngress(inflightBody);
+            assert.equal(inflightIngress?.phase, "updated", `in-flight row is updated: ${JSON.stringify(inflightIngress)}`);
+            assert.equal(inflightIngress?.id, grabIngress?.id);
+            const staleStep = await heldStepInFlight(rig, 10);
+            assert.equal(staleStep, inflight, "second step parks behind the in-flight capture");
+            const moverBeforeReturn = cloneRect(mover.rect);
+            const pointerBeforeReturn = [...rig.pointerState.value] as [number, number];
+
+            // The terminal replaces the queued update, and its idle
+            // runs while the older (now stale) capture is still in flight.
+            endGrab(rig, 0xff0d, null, "move");
+            const inflightReply = await forwardHeldCall(rig, inflight);
+            assert.equal(inflightReply["gestureSettled"], null, "the older update settles nothing");
+            assert.deepEqual(cloneRect(mover.rect), moverBeforeReturn, "the stale reply does not move the window");
+            const t = await drainToTerminal(rig);
+            assertCommittedTerminal(rig, t, grabIngress, pointerBeforeReturn, JSON.stringify({ ingress: t.ingress, settled: t.settled }));
+        } finally {
+            await teardownRig(rig);
+        }
+    });
+
+    it("held Alt+F7 Return at the 32-round capture cap still commissions the terminal", async () => {
+        const rig = await bootRig(true);
+        try {
+            const { mover } = rig;
+            const grabIngress = await grabAndWalkToPreview(rig);
+
+            // Spend 31 rounds stale inside one capture run, so
+            // the next body in flight is round 32.
+            const repliesBefore = rig.replies.length;
+            const round32 = await driveStaleRounds(rig, 31);
+            assert.equal(rig.replies.length, repliesBefore + 31, "31 stale barrier replies spent");
+            const round32Ingress = bodyIngress(JSON.parse(round32.body) as Record<string, unknown>);
+            assert.equal(round32Ingress?.phase, "updated", `round 32 carries updated: ${JSON.stringify(round32Ingress)}`);
+            assert.equal(round32Ingress?.id, grabIngress?.id);
+            const moverBeforeReturn = cloneRect(mover.rect);
+            const pointerBeforeReturn = [...rig.pointerState.value] as [number, number];
+
+            // Return replaces the in-flight round-32 handle in the
+            // tracker queue. endGrab flushes the wake idle BEFORE
+            // the round-32 reply is delivered (capturePending is
+            // set behind the in-flight run), and Return alone does
+            // not bump the native watermark, so the round-32 reply
+            // lands fresh.
+            endGrab(rig, 0xff0d, null, "move");
+            const lastReply = await forwardHeldCall(rig, round32);
+            assert.equal(lastReply["gestureSettled"], null, "round 32 still carries the update, not the terminal");
+            assert.deepEqual(cloneRect(mover.rect), moverBeforeReturn, "round 32 does not move the window");
+
+            // The queued Return must reach the broker without another native event.
+            const t = await drainToTerminal(rig);
+            assertCommittedTerminal(rig, t, grabIngress, pointerBeforeReturn, JSON.stringify({ ingress: t.ingress, settled: t.settled }));
+        } finally {
+            await teardownRig(rig);
+        }
+    });
+
+    it("capture cap without a terminal head keeps the old fallthrough (no replay)", async () => {
+        const rig = await bootRig(true);
+        try {
+            const { mover } = rig;
+            const grabIngress = await grabAndWalkToPreview(rig);
+            const repliesBefore = rig.replies.length;
+            const round32 = await driveStaleRounds(rig, 31);
+            assert.equal(rig.replies.length, repliesBefore + 31, "31 stale barrier replies spent");
+            const round32Ingress = bodyIngress(JSON.parse(round32.body) as Record<string, unknown>);
+            assert.equal(round32Ingress?.phase, "updated", `round 32 carries updated: ${JSON.stringify(round32Ingress)}`);
+            assert.equal(round32Ingress?.id, grabIngress?.id);
+
+            // Resolve round 32 fresh (no bump after its body was
+            // sent, no Return): the ticket earned during the stale
+            // rounds meets a non-terminal FIFO head, so the old
+            // clear stands, the loop exits at the cap, and finally
+            // must not replay - no 33rd body without a new event.
+            // (No glue flush here: queued wake idles are a later
+            // external wake, not part of this control.)
+            await forwardHeldCall(rig, round32);
+            assert.equal(rig.replies.length - repliesBefore, 32, "round 32 spent the run");
+            assert.equal(pendingCaptureCall(), undefined, "no replay past the cap");
+
+            // Clean finish: Escape cancels the still-held grab.
+            endGrab(rig, 0xff1b, rig.startRect, "move");
+            const t = await drainToTerminal(rig);
+            const endDiag = JSON.stringify({ ingress: t.ingress, settled: t.settled, mover: mover.rect });
+            assert.equal(t.ingress.phase, "cancelled", endDiag);
+            assert.equal(t.settled.committed, false, endDiag);
         } finally {
             await teardownRig(rig);
         }
