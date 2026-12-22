@@ -34,7 +34,7 @@
 //! windows/writer), `measure123` (one bounded leg per invocation, own
 //! fixture server, own run dir).
 //!
-//! Non-Windows builds compile to a stub; all logic below is `cfg(windows)`.
+//! Non-Windows builds compile to a stub; all probe logic below is `cfg(windows)`.
 
 #[cfg(not(windows))]
 fn main() {
@@ -46,6 +46,90 @@ fn main() {
 fn main() {
     let code = probe::run(std::env::args().skip(1).collect());
     std::process::exit(code);
+}
+
+// Normalized values 0..=65535 partition the extent pixels: pixel offset k
+// owns [ceil(k*65536/extent), ceil((k+1)*65536/extent)); encode its midpoint
+// and forward-check inline (origin + norm*extent/65536 == coord).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn abs_norm_for_pixel(coord: i32, origin: i32, extent: i32) -> Result<i32, String> {
+    if extent <= 0 {
+        return Err("degenerate virtual desktop".to_string());
+    }
+    let offset = coord as i64 - origin as i64;
+    if offset < 0 || offset >= extent as i64 {
+        return Err(format!(
+            "target {coord} outside virtual desktop [{origin}, {})",
+            origin as i64 + extent as i64
+        ));
+    }
+    let extent = extent as i64;
+    let lo = (offset * 65536 + extent - 1) / extent;
+    let hi = ((offset + 1) * 65536 + extent - 1) / extent - 1;
+    if hi < lo {
+        return Err(format!(
+            "pixel {coord} has no normalized value that round-trips over extent {extent}"
+        ));
+    }
+    let norm = ((lo + hi) / 2) as i32;
+    if origin as i64 + norm as i64 * extent / 65536 != coord as i64 {
+        return Err(format!("pixel {coord} does not round-trip"));
+    }
+    Ok(norm)
+}
+
+#[cfg(test)]
+mod abs_move_tests {
+    use super::*;
+
+    // Model decode asserted directly: origin + norm * extent / 65536.
+    fn decode(norm: i32, origin: i32, extent: i32) -> i32 {
+        (origin as i64 + norm as i64 * extent as i64 / 65536) as i32
+    }
+
+    #[test]
+    fn every_pixel_round_trips_per_axis() {
+        // Monitor dimensions and multi-monitor extents, negative origins;
+        // each axis exhausted independently (no Cartesian grid).
+        for (origin, extent) in [
+            (0, 3),
+            (0, 1920),
+            (0, 1080),
+            (-1920, 3840),
+            (-1080, 2160),
+            (-2560, 5760),
+            (0, 999),
+        ] {
+            for offset in 0..extent {
+                let coord = origin + offset;
+                let norm = abs_norm_for_pixel(coord, origin, extent).unwrap();
+                assert_eq!(
+                    decode(norm, origin, extent),
+                    coord,
+                    "origin {origin} extent {extent} offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn known_midpoint_old_off_by_one() {
+        // Old truncating encoding at extent 1920, offset 1 gave 34 -> pixel 0.
+        assert_eq!(decode(34, 0, 1920), 0);
+        assert_eq!(abs_norm_for_pixel(1, 0, 1920).unwrap(), 51);
+        assert_eq!(decode(51, 0, 1920), 1);
+    }
+
+    #[test]
+    fn rejects_boundaries_and_unrepresentable() {
+        assert!(abs_norm_for_pixel(-1, 0, 1920).is_err());
+        assert!(abs_norm_for_pixel(1920, 0, 1920).is_err());
+        assert!(abs_norm_for_pixel(-1921, -1920, 3840).is_err());
+        assert!(abs_norm_for_pixel(0, 0, 0).is_err());
+        assert!(abs_norm_for_pixel(0, 0, -1920).is_err());
+        // Empty interval past 65536: nothing decodes to offset 15 at extent 70000.
+        assert!(abs_norm_for_pixel(15, 0, 70000).is_err());
+    }
 }
 
 #[cfg(windows)]
@@ -5632,11 +5716,8 @@ mod probe {
         };
         let (vx, vy, vw, vh) =
             ffi_ext::virtual_desktop_px().ok_or_else(|| "no virtual desktop".to_string())?;
-        if vw <= 1 || vh <= 1 {
-            return Err("degenerate virtual desktop".to_string());
-        }
-        let nx = ((x as i64 - vx as i64) * 65535 / (vw as i64 - 1)).clamp(0, 65535) as i32;
-        let ny = ((y as i64 - vy as i64) * 65535 / (vh as i64 - 1)).clamp(0, 65535) as i32;
+        let nx = crate::abs_norm_for_pixel(x, vx, vw)?;
+        let ny = crate::abs_norm_for_pixel(y, vy, vh)?;
         Ok(ffi_ext::send_mouse_input(
             nx,
             ny,

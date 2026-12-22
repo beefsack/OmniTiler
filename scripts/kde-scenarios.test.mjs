@@ -2145,7 +2145,9 @@ test("RR-PENDING: missing/unknown facts never PASS", async () => {
   assert.match(res2.divergence || "", /resize-step1/);
 });
 
-test("RR-CLI: liveMain runs resize-refusal end to end and the mismatch tripwire holds", async () => {
+test("RR-CLI: liveMain runs resize-refusal end to end and the mismatch tripwire holds", {
+  skip: process.platform === "win32" ? "requires POSIX evidence-dir paths (checkEvidenceDir uses platform path.resolve)" : false,
+}, async () => {
   const rr = await liveMainFake(["--live", "--evidence-dir", EVID, "--input", "--scenario", "resize-refusal"]);
   assert.equal(rr.rc, 0, rr.out);
   assert.equal(rr.result.requestedScenario, "resize-refusal");
@@ -2446,7 +2448,9 @@ test("RB-PENDING: missing/unknown facts never PASS", async () => {
   assert.match(res2.divergence || "", /rapid-burst/);
 });
 
-test("RB-CLI: rapid-burst parses, requires --input before io, and runs end to end", async () => {
+test("RB-CLI: rapid-burst parses, requires --input before io, and runs end to end", {
+  skip: process.platform === "win32" ? "requires POSIX evidence-dir paths (checkEvidenceDir uses platform path.resolve)" : false,
+}, async () => {
   assert.equal(parseArgs(["--scenario", "rapid-burst"]).scenario, "rapid-burst");
   assert.equal(parseArgs(["--scenario=rapid-burst"]).scenario, "rapid-burst");
   assert.ok(helpText().indexOf("rapid-burst") >= 0, "help documents rapid-burst");
@@ -2497,7 +2501,9 @@ test("RB-CLI: rapid-burst parses, requires --input before io, and runs end to en
 // tiling: numbered Meta+N chords across the selection, then close/reflow)
 // ---------------------------------------------------------------------------
 
-test("SEL-CLI: selection parses, is documented, and requires --input before io", async () => {
+test("SEL-CLI: selection parses, is documented, and requires --input before io", {
+  skip: process.platform === "win32" ? "requires POSIX evidence-dir paths (checkEvidenceDir uses platform path.resolve)" : false,
+}, async () => {
   assert.equal(parseArgs(["--scenario", "selection"]).scenario, "selection");
   assert.equal(parseArgs(["--scenario=selection"]).scenario, "selection");
   assert.ok(helpText().indexOf("selection") >= 0, "help documents selection");
@@ -2959,7 +2965,9 @@ test("RMDIR: real io removes an empty dir, tolerates absence via code, refuses a
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
-test("LIVEIO: real exec status/stdout and real background spawn (waitLine, kill, exit, identity)", async () => {
+test("LIVEIO: real exec status/stdout and real background spawn (waitLine, kill, exit, identity)", {
+  skip: process.platform === "win32" ? "requires POSIX process signals (exit signal SIGTERM)" : false,
+}, async () => {
   const io = createLiveIo();
   const ok = await io.exec([process.execPath, "-e", "process.stdout.write('hi')"], { timeoutMs: 20000 });
   assert.deepEqual([ok.status, ok.stdout], [0, "hi"]);
@@ -3383,7 +3391,9 @@ async function liveMainFake(argv, extra) {
   return { rc, f, out: stdoutSink.join("\n"), result: raw ? JSON.parse(raw.data) : null };
 }
 
-test("G: CLI --scenario reaches runScenario; result.json names the scenario that ran", async () => {
+test("G: CLI --scenario reaches runScenario; result.json names the scenario that ran", {
+  skip: process.platform === "win32" ? "requires POSIX evidence-dir paths (checkEvidenceDir uses platform path.resolve)" : false,
+}, async () => {
   const st = await liveMainFake(["--live", "--evidence-dir", EVID, "--input", "--scenario", "state-targets"]);
   assert.equal(st.rc, 0, st.out);
   assert.equal(st.result.requestedScenario, "state-targets");
@@ -3405,7 +3415,9 @@ test("G: CLI --scenario reaches runScenario; result.json names the scenario that
   assert.equal(tr2.result.scenarioRan, "tiling-reflow");
 });
 
-test("G: a ran-vs-requested scenario mismatch fails the run and is recorded", async () => {
+test("G: a ran-vs-requested scenario mismatch fails the run and is recorded", {
+  skip: process.platform === "win32" ? "requires POSIX evidence-dir paths (checkEvidenceDir uses platform path.resolve)" : false,
+}, async () => {
   const f = makeFake({});
   f.dirs.delete(EVID);
   const wrong = async (opts) => {
@@ -3431,7 +3443,9 @@ test("G: a ran-vs-requested scenario mismatch fails the run and is recorded", as
   assert.equal(result.scenarioRan, "tiling-reflow");
 });
 
-test("G: existing evidence dir is refused without mutation", async () => {
+test("G: existing evidence dir is refused without mutation", {
+  skip: process.platform === "win32" ? "requires POSIX evidence-dir paths (checkEvidenceDir uses platform path.resolve)" : false,
+}, async () => {
   const f = makeFake();
   let mkdirCalls = 0;
   const io = Object.assign({}, f.io, { mkdir: async () => { mkdirCalls++; } });

@@ -765,7 +765,7 @@ function realDevIo() {
 }
 
 test("dev off collects raw helper state paths through filesystem resolution",
-  { skip: process.platform === "win32" }, async () => {
+  { skip: process.platform === "win32" ? "requires bash and POSIX symlink/.. path resolution" : false }, async () => {
     const tmp = await mkdtemp(path.join(tmpdir(), "omnitiler-dev-logs-"));
     try {
       await mkdir(path.join(tmp, "real", "nested"), { recursive: true });
