@@ -28,7 +28,8 @@ pub use chord::{
 };
 pub use profiles::{ShortcutProfile, profile_defaults};
 pub use resolve::{
-    ConflictMode, ConflictReport, ConflictSeverity, DuplicateConflict, HostConflict, KeepOsPolicy,
-    ResolveError, ResolveRequest, ResolvedKeymap, ShortcutHostCapabilities, ShortcutOverrides,
-    StaticConflictRule, detect_duplicates, resolve_keymap,
+    ConflictMode, ConflictReport, ConflictSeverity, DuplicateConflict, HostConflict,
+    HostConflictRemediation, KeepOsPolicy, ResolveError, ResolveRequest, ResolvedKeymap,
+    ShortcutHostCapabilities, ShortcutOverrides, StaticConflictRule, detect_duplicates,
+    resolve_keymap,
 };

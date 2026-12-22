@@ -68,9 +68,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use tiler_core::shortcuts::ShortcutProfile;
 use tiler_core::shortcuts::{
-    ActionId, Chord, ConflictMode, ConflictReport, ConflictSeverity, HostConflict, KeyCode,
-    PhysicalChord, PhysicalModifiers, PrimaryModifierRole, ResolveRequest, ResolvedKeymap,
-    StaticConflictRule, detect_duplicates, profile_defaults, resolve_keymap,
+    ActionId, Chord, ConflictMode, ConflictReport, ConflictSeverity, HostConflict,
+    HostConflictRemediation, KeyCode, PhysicalChord, PhysicalModifiers, PrimaryModifierRole,
+    ResolveRequest, ResolvedKeymap, StaticConflictRule, detect_duplicates, profile_defaults,
+    resolve_keymap,
 };
 
 use crate::host_backend::{
@@ -198,6 +199,7 @@ fn host_conflict_for(
             action,
             chord,
             severity: rule.severity,
+            remediation: HostConflictRemediation::ChangeBinding,
             holder_label: holder_label(holder),
             consequence: rule.consequence.to_owned(),
             safe_fallback: rule.fallback,
@@ -216,6 +218,7 @@ fn host_conflict_for(
         action,
         chord,
         severity: ConflictSeverity::Overrideable,
+        remediation: HostConflictRemediation::ChangeBinding,
         holder_label: holder_label(holder),
         consequence: consequence.to_owned(),
         safe_fallback: None,
@@ -445,9 +448,10 @@ fn compute_parts(
                         action,
                         chord,
                         severity: ConflictSeverity::Blocker,
+                        remediation: HostConflictRemediation::ChangeBinding,
                         holder_label: holder_label(holder),
                         consequence: format!(
-                            "Keep OS is on, so OmniTiler will not clear {} from {} for this custom binding. Turn on Override OS, run Restore first, or choose another chord.",
+                            "Keep OS is on, so OmniTiler will not clear {} from {} for this custom binding. Turn on Override OS or choose another chord.",
                             accel_display(*physical),
                             holder_label(holder)
                         ),
@@ -522,6 +526,7 @@ fn compute_parts(
                 action,
                 chord,
                 severity: ConflictSeverity::Blocker,
+                remediation: HostConflictRemediation::RestoreFirst,
                 holder_label: holder_label(holder),
                 consequence: format!(
                     "OmniTiler still owns the stripped {} binding on {}. Run Restore first, then Apply again to release it.",
@@ -550,10 +555,14 @@ fn compute_parts(
                 if let Some(physical) = physical
                     && let Some((action, chord)) = causing(&physical)
                 {
+                    // Ambiguous, preserved: Restore alone preserves the
+                    // external edit; it completes this remedy only after
+                    // the holder is returned to its original value.
                     blockers.push(HostConflict {
                         action,
                         chord,
                         severity: ConflictSeverity::Blocker,
+                        remediation: HostConflictRemediation::RestoreAfterExternalRevert,
                         holder_label: holder_label(holder),
                         consequence: format!(
                             "{} changed outside OmniTiler and OmniTiler will not overwrite it. Choose a different chord, or return the holder to its original value, then run Restore before Apply.",
@@ -623,6 +632,7 @@ fn compute_parts(
             action,
             chord,
             severity: ConflictSeverity::Blocker,
+            remediation: HostConflictRemediation::RestoreFirst,
             holder_label: label.clone(),
             consequence: if drifted {
                 format!(
@@ -656,6 +666,7 @@ fn format_blockers(target: &ResolvedKeymap) -> Vec<HostConflict> {
                     action,
                     chord,
                     severity: ConflictSeverity::Blocker,
+                    remediation: HostConflictRemediation::ChangeBinding,
                     holder_label: "GNOME accelerator".to_owned(),
                     consequence: format!(
                         "OmniTiler cannot bind {chord} on GNOME: {error}. Choose a different binding."
@@ -676,6 +687,7 @@ fn duplicate_blockers(target: &ResolvedKeymap) -> Vec<HostConflict> {
             action: duplicate.second_action,
             chord: duplicate.chord,
             severity: ConflictSeverity::Blocker,
+            remediation: HostConflictRemediation::ChangeBinding,
             holder_label: "OmniTiler keybindings".to_owned(),
             consequence: format!(
                 "Duplicate binding: {} and {} both use this chord. Remove it from one action before applying.",

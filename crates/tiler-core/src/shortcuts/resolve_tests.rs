@@ -39,6 +39,7 @@ fn live_conflict(
         action,
         chord: c(chord),
         severity,
+        remediation: HostConflictRemediation::ChangeBinding,
         holder_label: "Live Host Holder".to_owned(),
         consequence: "Live host evidence.".to_owned(),
         safe_fallback: fallback.map(c),
@@ -603,6 +604,8 @@ fn unoverrideable_rules_never_assign_defaults_but_preserve_overrides() {
             find_conflict(&keymap, ActionId::FocusRight, c("Primary+L")).expect("override warning");
         assert_eq!(lock.severity, ConflictSeverity::Blocker);
         assert!(lock.is_blocker());
+        assert_eq!(lock.remediation, HostConflictRemediation::ChangeBinding);
+        assert!(!lock.offers_restore());
     }
 }
 

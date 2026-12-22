@@ -129,16 +129,36 @@ pub enum ConflictSeverity {
     Blocker,
 }
 
+/// How the user clears this conflict. Branch on this, never on the
+/// presentation strings, to decide whether Restore helps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostConflictRemediation {
+    /// Run Restore first, then Apply again: it reverts the host
+    /// bindings OmniTiler still owns stripped and/or revokes the
+    /// saved approvals (revocation alone, with no host writes, can be
+    /// the whole remedy), after which the same Apply can proceed.
+    RestoreFirst,
+    /// The holder changed outside OmniTiler: return it to its original
+    /// value first, then run Restore, then Apply again. Restore alone
+    /// preserves the external edit, so it cannot clear this by itself.
+    RestoreAfterExternalRevert,
+    /// Restore does not clear this: change the chord (or, where the
+    /// consequence says so, switch the OS-conflict mode).
+    ChangeBinding,
+}
+
 /// One effective host conflict on an action's resolved chord.
 ///
 /// The string fields are presentation payload from the host policy. Code must
-/// branch on [`ConflictSeverity`] and [`Self::safe_fallback`], never parse
-/// these strings.
+/// branch on [`ConflictSeverity`], [`Self::safe_fallback`], and
+/// [`Self::remediation`], never parse these strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostConflict {
     pub action: ActionId,
     pub chord: Chord,
     pub severity: ConflictSeverity,
+    /// Typed remedy for this conflict.
+    pub remediation: HostConflictRemediation,
     /// Plain-English holder name.
     pub holder_label: String,
     /// Plain-English explanation of what overriding does.
@@ -158,6 +178,17 @@ impl HostConflict {
     #[must_use]
     pub fn is_blocker(&self) -> bool {
         self.severity == ConflictSeverity::Blocker
+    }
+
+    /// True when the apply preview should offer the Restore path for
+    /// this conflict.
+    #[must_use]
+    pub fn offers_restore(&self) -> bool {
+        matches!(
+            self.remediation,
+            HostConflictRemediation::RestoreFirst
+                | HostConflictRemediation::RestoreAfterExternalRevert
+        )
     }
 }
 
@@ -619,6 +650,7 @@ fn push_live_conflict(
         existing.action == action
             && existing.chord == chord
             && existing.severity == live.severity
+            && existing.remediation == live.remediation
             && existing.holder_label == live.holder_label
             && existing.consequence == live.consequence
             && existing.safe_fallback == live.safe_fallback
@@ -638,6 +670,7 @@ fn host_conflict_from_rule(
         action,
         chord,
         severity: rule.severity,
+        remediation: HostConflictRemediation::ChangeBinding,
         holder_label: rule.holder_label.to_owned(),
         consequence: rule.consequence.to_owned(),
         safe_fallback: rule.fallback,
@@ -650,6 +683,7 @@ fn host_conflict_from_live(action: ActionId, chord: Chord, live: &HostConflict) 
         action,
         chord,
         severity: live.severity,
+        remediation: live.remediation,
         holder_label: live.holder_label.clone(),
         consequence: live.consequence.clone(),
         safe_fallback: live.safe_fallback,

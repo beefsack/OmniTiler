@@ -1073,18 +1073,22 @@ fn apply_card(
                         .style(danger_text),
                 );
             }
-            body = body
-                .push(help_text(
-                    "Resolve these blockers before applying. If a blocker asks you to \
-                     restore first, confirm the Restore preview. OmniTiler will then \
-                     prepare a new Apply preview without applying it.",
-                ))
-                .push(action_button(
-                    "Preview Restore",
-                    kb(KbMessage::PreviewRestore),
-                    !editable,
-                    Tone::Normal,
-                ));
+            if plan.offers_restore() {
+                body = body
+                    .push(help_text(
+                        "Resolve these blockers before applying. If a blocker asks you to \
+                         restore first, confirm the Restore preview. OmniTiler will then \
+                         prepare a new Apply preview without applying it.",
+                    ))
+                    .push(action_button(
+                        "Preview Restore",
+                        kb(KbMessage::PreviewRestore),
+                        !editable,
+                        Tone::Normal,
+                    ));
+            } else {
+                body = body.push(help_text("Resolve these blockers before applying."));
+            }
         }
 
         if plan.requires_confirmation {

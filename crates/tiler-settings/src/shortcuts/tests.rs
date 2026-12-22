@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use tiler_core::shortcuts::{
-    ActionId, Chord, ConflictMode, ConflictSeverity, HostConflict, PhysicalChord,
-    PrimaryModifierRole, ResolveError, ResolveRequest, ResolvedKeymap, ShortcutHostCapabilities,
-    ShortcutOverrides, ShortcutProfile, detect_duplicates, profile_defaults, resolve_keymap,
+    ActionId, Chord, ConflictMode, ConflictSeverity, HostConflict, HostConflictRemediation,
+    PhysicalChord, PrimaryModifierRole, ResolveError, ResolveRequest, ResolvedKeymap,
+    ShortcutHostCapabilities, ShortcutOverrides, ShortcutProfile, detect_duplicates,
+    profile_defaults, resolve_keymap,
 };
 
 use super::HostPlatform;
@@ -93,6 +94,7 @@ fn live_conflict(
         action,
         chord: c(chord),
         severity,
+        remediation: HostConflictRemediation::ChangeBinding,
         holder_label: "Live Host Holder".to_owned(),
         consequence: "Live host evidence.".to_owned(),
         safe_fallback: fallback.map(c),

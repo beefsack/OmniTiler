@@ -602,7 +602,7 @@ impl State {
                 self.refresh_apply_after_restore = self
                     .apply_plan
                     .as_ref()
-                    .is_some_and(|plan| !plan.blockers.is_empty());
+                    .is_some_and(|plan| plan.offers_restore());
                 // A fresh restore preview supersedes any older one,
                 // even if this planning then fails. (A showing apply
                 // plan survives until the restore preview lands.)

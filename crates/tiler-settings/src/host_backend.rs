@@ -227,6 +227,15 @@ pub struct ApplyPlan {
     pub requires_confirmation: bool,
 }
 
+impl ApplyPlan {
+    /// True when at least one blocker offers the Restore path, so the
+    /// apply preview should show Preview Restore for this plan.
+    #[must_use]
+    pub fn offers_restore(&self) -> bool {
+        self.blockers.iter().any(|blocker| blocker.offers_restore())
+    }
+}
+
 /// Human-readable row describing precisely what will be restored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreEntryPreview(pub String);

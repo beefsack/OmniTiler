@@ -565,6 +565,17 @@ fn releasing_owned_strip_blocks_until_explicit_restore() {
         "blockers: {:?}",
         plan2.blockers
     );
+    let restore_first = plan2
+        .blockers
+        .iter()
+        .find(|b| b.holder_label.contains("minimize"))
+        .expect("restore-first blocker");
+    assert_eq!(
+        restore_first.remediation,
+        HostConflictRemediation::RestoreFirst
+    );
+    assert!(restore_first.offers_restore());
+    assert!(plan2.offers_restore());
     fixture.fake.clear_calls();
     assert!(fixture.backend.execute_apply(&plan2).is_err());
     assert!(fixture.fake.set_calls().is_empty());
@@ -632,6 +643,75 @@ fn keep_os_never_strips_and_blocks_conflicting_explicit_override() {
         plan2.blockers
     );
     assert!(plan2.host_mutations.is_empty());
+}
+
+#[test]
+fn fresh_keep_os_explicit_collision_offers_no_restore() {
+    let fixture = fixture();
+    // Nothing applied yet: the ledger is empty, so a Restore preview
+    // has nothing to revert or revoke.
+    let restore_plan = fixture.backend.plan_restore().expect("fresh restore plan");
+    assert!(
+        restore_plan.entries.is_empty(),
+        "fresh restore preview must be empty: {:?}",
+        restore_plan.entries
+    );
+
+    let mut explicit = ShortcutSettings {
+        conflict_mode: ConflictMode::KeepOs,
+        ..default_intent()
+    };
+    explicit
+        .overrides
+        .insert(ActionId::FocusLeft, vec![chord("Primary+H")]);
+    let plan = fixture
+        .backend
+        .plan_apply(&explicit)
+        .expect("fresh KeepOs explicit plan");
+    let blocker = plan
+        .blockers
+        .iter()
+        .find(|b| b.consequence.contains("Keep OS is on"))
+        .expect("fresh KeepOs blocker");
+    assert!(
+        !blocker.consequence.contains("Restore"),
+        "fresh collision must not advise Restore: {}",
+        blocker.consequence
+    );
+    assert!(
+        blocker.consequence.contains("Override OS")
+            && blocker.consequence.contains("choose another chord"),
+        "fresh collision must offer Override OS or another chord: {}",
+        blocker.consequence
+    );
+    assert_eq!(blocker.remediation, HostConflictRemediation::ChangeBinding);
+    assert!(!blocker.offers_restore());
+    assert!(!plan.offers_restore());
+}
+
+#[test]
+fn duplicate_blocker_does_not_offer_restore() {
+    let fixture = fixture();
+    let mut duplicate = default_intent();
+    duplicate
+        .overrides
+        .insert(ActionId::FocusLeft, vec![chord("Primary+H")]);
+    duplicate
+        .overrides
+        .insert(ActionId::FocusRight, vec![chord("Primary+H")]);
+    let plan = fixture
+        .backend
+        .plan_apply(&duplicate)
+        .expect("duplicate plan");
+    let dup = plan
+        .blockers
+        .iter()
+        .find(|b| b.consequence.contains("Duplicate binding"))
+        .expect("duplicate blocker");
+    assert!(dup.is_blocker());
+    assert_eq!(dup.remediation, HostConflictRemediation::ChangeBinding);
+    assert!(!dup.offers_restore());
+    assert!(!plan.offers_restore());
 }
 
 #[test]
@@ -2093,6 +2173,11 @@ fn drift_blocker_guides_restore_before_apply() {
         "guidance must say return to original then Restore before Apply: {}",
         drift_blocker.consequence
     );
+    assert_eq!(
+        drift_blocker.remediation,
+        HostConflictRemediation::RestoreAfterExternalRevert
+    );
+    assert!(drift_blocker.offers_restore());
 }
 
 #[test]

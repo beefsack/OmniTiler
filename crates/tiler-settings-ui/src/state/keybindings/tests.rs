@@ -1,8 +1,9 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use tiler_core::shortcuts::{
-    ActionId, Chord, ConflictMode, ConflictSeverity, HostConflict, KeyCode, LogicalModifier,
-    ModifierMask, PhysicalModifiers, PrimaryModifierRole, ResolvedKeymap, ShortcutProfile,
+    ActionId, Chord, ConflictMode, ConflictSeverity, HostConflict, HostConflictRemediation,
+    KeyCode, LogicalModifier, ModifierMask, PhysicalModifiers, PrimaryModifierRole, ResolvedKeymap,
+    ShortcutProfile,
 };
 use tiler_settings::host_backend::{ApplyPlan, RestoreEntryPreview, RestorePlan, SnapshotToken};
 use tiler_settings::schema_v2::ShortcutSettings;
@@ -146,6 +147,7 @@ fn blocker() -> HostConflict {
             key: KeyCode::KeyH,
         },
         severity: ConflictSeverity::Blocker,
+        remediation: HostConflictRemediation::RestoreFirst,
         holder_label: "GNOME Shell".to_owned(),
         consequence: "Held by GNOME Shell.".to_owned(),
         safe_fallback: None,
@@ -391,6 +393,31 @@ fn blocked_apply_cannot_confirm_but_restore_refreshes_preview_only() {
         "only the explicit confirm executes the rebuilt plan"
     );
     assert!(state.busy());
+}
+
+#[test]
+fn change_binding_blocker_does_not_refresh_apply_after_restore() {
+    let mut state = loaded_state();
+    accept_new_chord(&mut state, ActionId::FocusLeft);
+    let mut held = blocker();
+    held.remediation = HostConflictRemediation::ChangeBinding;
+    showing_apply_plan(&mut state, apply_plan(vec![held]));
+
+    // Still blocked for Apply...
+    assert!(
+        state
+            .apply(Message::ConfirmApply(state.confirmation_generation()))
+            .is_empty()
+    );
+    // ...but Restore is not its remedy, so previewing Restore must
+    // not queue an apply re-preview afterwards.
+    let effects = state.apply(Message::PreviewRestore);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::PlanRestore { .. }))
+    );
+    assert!(!state.refresh_apply_after_restore);
 }
 
 #[test]
