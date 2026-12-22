@@ -85,6 +85,9 @@ exact `path:line` references so the reviewer can jump straight to the code:
    - For each change: root cause or intent, key `path:line` references,
      invariants relied on (broker/host ordering, capability gates, bounds),
      and any call-site audits or edge-case checks performed.
+   - Cross-host impact: for any behaviour fix or user-visible change, name the
+     other hosts with the same code path or failure mode, and say whether they
+     were fixed or where the gap is tracked in `docs/backlog.md`.
 
 4. **Decisions Inventory (All Statuses)**
    List every decision touched, relied on, or raised in this pass across all
