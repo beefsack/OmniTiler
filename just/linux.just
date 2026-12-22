@@ -1621,7 +1621,6 @@ dev-kde *args:
         # name after this exit. Stop only the directly launched PID when
         # it still proves as this worktree tray with the launch start
         # identity. Any fork/ambiguity logs unresolved without signaling.
-        TRAY_LAUNCH_STOPPED=1
         if [[ "${TRAY_LAUNCH_PID:-}" =~ ^[0-9]+$ && -n "${TRAY_LAUNCH_START:-}" ]]; then
           if kill -0 "$TRAY_LAUNCH_PID" 2>/dev/null; then
             TRAY_LAUNCH_REVERIFY=""
@@ -1648,6 +1647,11 @@ dev-kde *args:
         else
           echo "just dev: tray launch identity unresolved (launch hint ${TRAY_LAUNCH_PID:-unknown}); not touching any PID; a hung tray may still be starting"
         fi
+        # Only now has the timeout kill/wait (or no-touch decision)
+        # completed. Marking the launch stopped any earlier would make
+        # an INT landing during the wait above skip cleanup's stop of
+        # the pinned launch child, leaving a hung tray running.
+        TRAY_LAUNCH_STOPPED=1
         echo "error: just dev: tray name $TRAY_BUS was not owned by a verified worktree tray within the bounded window (launch hint ${TRAY_LAUNCH_PID:-unknown}); see $TRAY_LOG" >&2
         exit 1
       fi

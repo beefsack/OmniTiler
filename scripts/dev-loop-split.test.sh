@@ -199,7 +199,18 @@ case "$*" in
     printf '{"type":"u","data":[%s]}\n' "$pid" ;;
   *"GetNameOwner s com.omnitiler.Tray"*)
     if [[ -f "$state/block-tray-owner" ]] && grep -Fq " tray" "${FAKE_CALL_LOG:?}" 2>/dev/null; then
-      for _ in $(seq 1 100); do sleep 0.2; done
+      # Blocked-probe mode (early-INT case only), mirroring the planner
+      # probe above: announce this pid, emit the owner reply the
+      # unblocked path below returns after its delay, then replace this
+      # shell with one sleeper. Caught SIGINT resets to default on exec
+      # and there are no loop iterations or child forks left to absorb
+      # a group INT, so the sleeper dies at once and the recipe's
+      # command substitution unblocks. The pid is the same before and
+      # after exec, so readiness must check /proc cmdline, not merely
+      # this pid file (written pre-exec).
+      printf '%s\n' "$$" > "$state/blocked-tray-probe.pid"
+      printf 's ":1.60"\n'
+      exec sleep 20
     elif [[ -f "$state/tray-never-owned" ]]; then
       exit 1
     elif [[ -f "$state/tray-owned" ]]; then
@@ -382,6 +393,21 @@ case " $* " in
     fi
     ;;
   *" tray "*)
+    if [[ -f "${FAKE_STATE_DIR:?}/block-tray-launch-term2" ]]; then
+      # Timeout-interrupt mode: ignore INT, count TERMs in the state
+      # file and exit on the second. The production timeout branch
+      # sends the first TERM and waits; cleanup after a group INT must
+      # send the second, which only happens if the timeout branch has
+      # not already marked the launch stopped. The counter and TERM
+      # trap are installed before the pid is published, so the pid
+      # file is an exact readiness signal (no TERM can be counted
+      # before the trap exists or missed by an uninitialised counter).
+      trap '' INT
+      printf '0\n' > "${FAKE_STATE_DIR:?}/blocked-tray-term-count"
+      trap 'n="$(cat "${FAKE_STATE_DIR:?}/blocked-tray-term-count" 2>/dev/null || printf 0)"; n=$((n + 1)); printf "%s\n" "$n" > "${FAKE_STATE_DIR:?}/blocked-tray-term-count"; if [[ "$n" -ge 2 ]]; then exit 0; fi' TERM
+      printf '%s\n' "$$" > "${FAKE_STATE_DIR:?}/blocked-tray-term2.pid"
+      while :; do sleep 0.2; done
+    fi
     if [[ -f "${FAKE_STATE_DIR:?}/block-tray-launch" ]]; then
       trap '' INT
       printf '%s\n' "$$" > "${FAKE_STATE_DIR:?}/blocked-tray.pid"
@@ -682,7 +708,7 @@ reset_state() {
   rm -f "$WORK/state/planner-owned" "$WORK/state/owner-pid" "$WORK/state/loaded-malformed" "$WORK/state/loaded-call-fail" "$WORK/state/start-fails" "$WORK/state/stop-fails" "$WORK/state/cargo-fails" "$WORK/state/npm-fails" "$WORK/state/cmake-fails"
   rm -f "$WORK/state/kwin-unowned" "$WORK/state/effect-supported-fail" "$WORK/state/effect-supported-malformed" "$WORK/state/effect-loaded-fail" "$WORK/state/effect-loaded-malformed" "$WORK/state/effect-load-fail" "$WORK/state/effect-unload-fail"
   rm -f "$WORK/state/tray-owned" "$WORK/state/tray-owner-pid" "$WORK/state/tray-never-owned" "$WORK/state/next-owner-pid"
-  rm -f "$WORK/state/block-planner-launch" "$WORK/state/block-tray-launch" "$WORK/state/blocked-planner.pid" "$WORK/state/blocked-planner-probe.pid" "$WORK/state/blocked-tray.pid" "$WORK/state/block-planner-owner" "$WORK/state/block-tray-owner"
+  rm -f "$WORK/state/block-planner-launch" "$WORK/state/block-tray-launch" "$WORK/state/blocked-planner.pid" "$WORK/state/blocked-planner-probe.pid" "$WORK/state/blocked-tray.pid" "$WORK/state/blocked-tray-probe.pid" "$WORK/state/block-tray-launch-term2" "$WORK/state/blocked-tray-term2.pid" "$WORK/state/blocked-tray-term-count" "$WORK/state/block-planner-owner" "$WORK/state/block-tray-owner"
   printf '// fake kwin bundle\n' > "$WORK/fake-kwin/contents/code/main.js"
   printf 'cmake_minimum_required(VERSION 3.19)\nproject(fake)\n' > "$WORK/fake-native-source/CMakeLists.txt"
   export FAKE_STATE_DIR="$WORK/state"
@@ -3017,7 +3043,11 @@ rm -f "$WORK/state/block-planner-launch" "$WORK/state/block-planner-owner" "$WOR
 
 # Early Ctrl-C before D-Bus proof: a blocked, still-unproven detached tray
 # child must be stopped by dev-kde cleanup, while the installed/changed
-# owner path keeps its proven no-touch behaviour above.
+# owner path keeps its proven no-touch behaviour above. Readiness also
+# requires the blocking probe's /proc cmdline to be the single
+# `sleep 20` it execs, mirroring the planner probe above: the pid file
+# is written by the fake busctl shell before exec, so pid presence
+# alone would let the INT land while it is still a shell.
 reset_state
 set_controller false
 sleep 300 &
@@ -3032,13 +3062,24 @@ JUST_PID="$JUST_ASYNC_PID"
 
 READY=0
 for _ in $(seq 1 50); do
-  if [[ -s "$WORK/state/blocked-tray.pid" ]] && just_async_group_verified; then READY=1; break; fi
+  if [[ -s "$WORK/state/blocked-tray.pid" && -s "$WORK/state/blocked-tray-probe.pid" ]] && just_async_group_verified; then
+    probe_pid="$(cat "$WORK/state/blocked-tray-probe.pid" 2>/dev/null || true)"
+    probe_cmd=""
+    if [[ "$probe_pid" =~ ^[0-9]+$ ]]; then
+      probe_cmd="$(tr '\0' ' ' 2>/dev/null < "/proc/$probe_pid/cmdline" || true)"
+    fi
+    # Pid file is written pre-exec; cmdline equal to the sleeper is the
+    # exec-completed proof, so the INT below cannot land in the shell.
+    if [[ "${probe_cmd% }" == "sleep 20" ]]; then READY=1; break; fi
+  fi
   if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
   sleep 0.2
 done
 BLOCKED_TRAY_PID=""
 [[ -f "$WORK/state/blocked-tray.pid" ]] && BLOCKED_TRAY_PID="$(cat "$WORK/state/blocked-tray.pid")"
-if [[ "$READY" -ne 1 || ! "$BLOCKED_TRAY_PID" =~ ^[0-9]+$ ]]; then
+BLOCKED_TRAY_PROBE_PID=""
+[[ -f "$WORK/state/blocked-tray-probe.pid" ]] && BLOCKED_TRAY_PROBE_PID="$(cat "$WORK/state/blocked-tray-probe.pid")"
+if [[ "$READY" -ne 1 || ! "$BLOCKED_TRAY_PID" =~ ^[0-9]+$ || ! "$BLOCKED_TRAY_PROBE_PID" =~ ^[0-9]+$ ]]; then
   echo "FAIL [dev early tray INT setup missing blocked tray child]" >&2
   cat "$OUTPUT" >&2
   cat "$WORK/calls.log" >&2
@@ -3049,6 +3090,7 @@ if [[ "$READY" -ne 1 || ! "$BLOCKED_TRAY_PID" =~ ^[0-9]+$ ]]; then
 
 else
   if kill -0 "$BLOCKED_TRAY_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev early tray INT blocked tray setup not alive]" >&2; FAIL=$((FAIL + 1)); fi
+  if kill -0 "$BLOCKED_TRAY_PROBE_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev early tray INT blocked probe setup not alive]" >&2; FAIL=$((FAIL + 1)); fi
   signal_just_async INT
   set +e
   N=0
@@ -3068,7 +3110,95 @@ fi
 signal_just_async KILL
 kill "$EARLY_TRAY_PLANNER_PID" 2>/dev/null || true
 wait "$EARLY_TRAY_PLANNER_PID" 2>/dev/null || true
-rm -f "$WORK/state/block-tray-launch" "$WORK/state/block-tray-owner"
+rm -f "$WORK/state/block-tray-launch" "$WORK/state/block-tray-owner" "$WORK/state/blocked-tray.pid" "$WORK/state/blocked-tray-probe.pid"
+
+# Timeout-window Ctrl-C: INT lands while the tray readiness-timeout
+# branch is waiting for its first TERM to take effect (the fake tray
+# ignores INT, counts TERMs and exits on the second). The launch must
+# not be marked stopped before that wait completes, or dev_cleanup
+# would skip the pinned launch child and leave it running; cleanup
+# after the INT sends the second TERM that stops it.
+reset_state
+set_controller false
+touch "$WORK/state/tray-never-owned"
+touch "$WORK/state/block-tray-launch-term2"
+sleep 300 &
+TIMEOUT_INT_PLANNER_PID=$!
+make_planner_proc "$TIMEOUT_INT_PLANNER_PID" 777042
+printf '%s\n' "$TIMEOUT_INT_PLANNER_PID" > "$WORK/state/owner-pid"
+: > "$OUTPUT"
+run_just_async dev-kde
+JUST_PID="$JUST_ASYNC_PID"
+
+READY=0
+BLOCKED_TRAY_TERM2_PID=""
+BLOCKED_TRAY_TERM2_START=""
+for _ in $(seq 1 50); do
+  if [[ -s "$WORK/state/blocked-tray-term2.pid" ]] && just_async_group_verified; then
+    BLOCKED_TRAY_TERM2_PID="$(cat "$WORK/state/blocked-tray-term2.pid" 2>/dev/null || true)"
+    if [[ "$BLOCKED_TRAY_TERM2_PID" =~ ^[0-9]+$ ]]; then
+      BLOCKED_TRAY_TERM2_START="$(awk '{print $22}' "/proc/$BLOCKED_TRAY_TERM2_PID/stat" 2>/dev/null || true)"
+      if [[ "$BLOCKED_TRAY_TERM2_START" =~ ^[0-9]+$ ]]; then
+        # Fake-proc identity for the launch pid with its real start, so
+        # the timeout branch's reverify passes and sends TERM #1.
+        make_tray_proc "$BLOCKED_TRAY_TERM2_PID" "$BLOCKED_TRAY_TERM2_START"
+        READY=1; break
+      fi
+    fi
+  fi
+  if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+if [[ "$READY" -eq 1 ]]; then
+  READY=0
+  for _ in $(seq 1 150); do
+    if [[ "$(cat "$WORK/state/blocked-tray-term-count" 2>/dev/null || true)" == "1" ]] && just_async_group_verified; then READY=1; break; fi
+    if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+fi
+if [[ "$READY" -ne 1 || ! "$BLOCKED_TRAY_TERM2_PID" =~ ^[0-9]+$ ]]; then
+  echo "FAIL [dev tray timeout INT setup missing first timeout TERM]" >&2
+  cat "$OUTPUT" >&2
+  cat "$WORK/calls.log" >&2
+  FAIL=$((FAIL + 1))
+  signal_just_async TERM
+  signal_just_async KILL
+  set +e; wait "$JUST_PID" 2>/dev/null; set -e
+else
+  if kill -0 "$BLOCKED_TRAY_TERM2_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev tray timeout INT fake tray setup not alive]" >&2; FAIL=$((FAIL + 1)); fi
+  signal_just_async INT
+  set +e
+  N=0
+  while kill -0 "$JUST_PID" 2>/dev/null; do
+    N=$((N + 1))
+    if [[ "$N" -gt 75 ]]; then signal_just_async KILL; break; fi
+    sleep 0.2
+  done
+  wait "$JUST_PID" 2>/dev/null
+  EXIT=$?
+  set -e
+  check_exit 0 "dev tray timeout INT exit"
+  assert_calls_contain "dogfood enable" "dev tray timeout INT dev-off rollback"
+  assert_not_contains "stopped hung tray launch" "dev tray timeout INT interrupted before timeout stop claim"
+  TERM_COUNT="$(cat "$WORK/state/blocked-tray-term-count" 2>/dev/null || true)"
+  if [[ "$TERM_COUNT" =~ ^[0-9]+$ && "$TERM_COUNT" -ge 2 ]]; then PASS=$((PASS + 1)); else echo "FAIL [dev tray timeout INT cleanup TERM missing: count=$TERM_COUNT]" >&2; FAIL=$((FAIL + 1)); fi
+  if kill -0 "$BLOCKED_TRAY_TERM2_PID" 2>/dev/null; then echo "FAIL [dev tray timeout INT fake tray survived]" >&2; FAIL=$((FAIL + 1)); else PASS=$((PASS + 1)); fi
+fi
+signal_just_async KILL
+# Fallback leak cleanup only: this test shell has no BASH_ENV kill
+# shim, so never signal a bare pid from the file. Re-match the real
+# start identity captured at readiness immediately before killing;
+# a dead or reused pid (empty/mismatched start) is left untouched.
+if [[ "${BLOCKED_TRAY_TERM2_PID:-}" =~ ^[0-9]+$ && -n "${BLOCKED_TRAY_TERM2_START:-}" ]]; then
+  term2_now_start="$(awk '{print $22}' "/proc/$BLOCKED_TRAY_TERM2_PID/stat" 2>/dev/null || true)"
+  if [[ "$term2_now_start" == "$BLOCKED_TRAY_TERM2_START" ]]; then
+    kill -KILL "$BLOCKED_TRAY_TERM2_PID" 2>/dev/null || true
+  fi
+fi
+kill "$TIMEOUT_INT_PLANNER_PID" 2>/dev/null || true
+wait "$TIMEOUT_INT_PLANNER_PID" 2>/dev/null || true
+rm -f "$WORK/state/tray-never-owned" "$WORK/state/block-tray-launch-term2" "$WORK/state/blocked-tray-term2.pid" "$WORK/state/blocked-tray-term-count"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" -eq 0 ]]
