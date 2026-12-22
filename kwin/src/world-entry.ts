@@ -778,6 +778,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             ref: { readonly gen: string; readonly rev: string };
             gen: string; req: string; rev: string; obs: string;
         }>();
+        // Canonical broker/reply clock stamps only (rev, nativeInvalid,
+        // local watermark, attemptMs share the u64 shape).
+        const traceDiagStamp = (value: unknown): string => (
+            typeof value === "string" && isCanonicalU64(value) ? value : "-"
+        );
         const traceEmitSettlementSnapshot = (phase: "receipt" | "apply", parsed: WorldReply): void => {
             const gen = traceDiagId(parsed.gen);
             const req = traceDiagId(parsed.req);
@@ -1054,11 +1059,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             }
             return `${kind}/${traceDiagId(rec["out"])}/${traceDiagId(rec["ws"])}`;
         };
-        // Canonical broker/reply clock stamps only (rev, nativeInvalid,
-        // local watermark, attemptMs share the u64 shape).
-        const traceDiagStamp = (value: unknown): string => (
-            typeof value === "string" && isCanonicalU64(value) ? value : "-"
-        );
         // Six fields in wire sample order; null stays unknown.
         const traceArrivalSample = (sample: WorldVisibilitySample): string =>
             `${traceDiagStamp(sample.obs)}/${traceDiagBool(sample.lifetimeMatched)}/${traceDiagBool(sample.visible)}/` +
@@ -1303,6 +1303,33 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             }
             return rows;
         };
+        // Emit one attempt row. Caller bounds volume and attribution; the
+        // label carries the delivery boundary (applySrc/flushSrc).
+        const traceDiagEmitAttempt = (label: string, parsedRow: Record<string, unknown>): void => {
+            const disposition = parsedRow["disposition"];
+            const setter = typeof disposition === "object" && disposition !== null
+                && (disposition as Record<string, unknown>)["kind"] === "called"
+                ? (disposition as Record<string, unknown>)["setter"]
+                : undefined;
+            if (typeof parsedRow["target"] === "boolean" || typeof parsedRow["property"] === "string") {
+                log(`omnitiler:world:trace ev=state-attempt ${label} win=${traceDiagId(parsedRow["win"])} ` +
+                    `property=${traceDiagProperty(parsedRow["property"])} target=${traceDiagBool(parsedRow["target"])} ` +
+                    `rev=${traceDiagId(parsedRow["rev"])} setter=${traceDiagId(setter)} ` +
+                    `pre=${traceDiagBool(parsedRow["pre"])} post=${traceDiagBool(parsedRow["post"])} ` +
+                    `attemptMs=${traceDiagAttemptMs(parsedRow["attemptMs"])}`);
+            } else {
+                const purpose = parsedRow["purpose"];
+                const isFloat = typeof purpose === "object" && purpose !== null
+                    && (purpose as Record<string, unknown>)["kind"] === "float-placement";
+                const op = isFloat ? (purpose as Record<string, unknown>)["op"] : undefined;
+                const pre = isFloat ? (purpose as Record<string, unknown>)["pre"] : undefined;
+                log(`omnitiler:world:trace ev=frame-attempt ${label} win=${traceDiagId(parsedRow["win"])} ` +
+                    `target=${traceDiagRect(parsedRow["target"])} setter=${traceDiagId(setter)} ` +
+                    `readback=${traceDiagRect(parsedRow["readback"])} pre=${traceDiagRect(pre)} ` +
+                    `op=${traceDiagId(op)} attemptMs=${traceDiagAttemptMs(parsedRow["attemptMs"])} ` +
+                    `dpi=${traceDiagDpi(parsedRow["dpiBefore"])}/${traceDiagDpi(parsedRow["dpiAfter"])}`);
+            }
+        };
         // Emit rows that are new since the last snapshot, then advance the
         // snapshot to the current rows. The label names the delivery
         // boundary that first observed them (applySrc for rows proven
@@ -1334,33 +1361,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 }
                 emitted += 1;
                 traceDiagEmitAttempt(label, parsedRow);
-            }
-        };
-        // Emit one attempt row. Caller bounds volume and attribution; the
-        // label carries the delivery boundary (applySrc/flushSrc).
-        const traceDiagEmitAttempt = (label: string, parsedRow: Record<string, unknown>): void => {
-            const disposition = parsedRow["disposition"];
-            const setter = typeof disposition === "object" && disposition !== null
-                && (disposition as Record<string, unknown>)["kind"] === "called"
-                ? (disposition as Record<string, unknown>)["setter"]
-                : undefined;
-            if (typeof parsedRow["target"] === "boolean" || typeof parsedRow["property"] === "string") {
-                log(`omnitiler:world:trace ev=state-attempt ${label} win=${traceDiagId(parsedRow["win"])} ` +
-                    `property=${traceDiagProperty(parsedRow["property"])} target=${traceDiagBool(parsedRow["target"])} ` +
-                    `rev=${traceDiagId(parsedRow["rev"])} setter=${traceDiagId(setter)} ` +
-                    `pre=${traceDiagBool(parsedRow["pre"])} post=${traceDiagBool(parsedRow["post"])} ` +
-                    `attemptMs=${traceDiagAttemptMs(parsedRow["attemptMs"])}`);
-            } else {
-                const purpose = parsedRow["purpose"];
-                const isFloat = typeof purpose === "object" && purpose !== null
-                    && (purpose as Record<string, unknown>)["kind"] === "float-placement";
-                const op = isFloat ? (purpose as Record<string, unknown>)["op"] : undefined;
-                const pre = isFloat ? (purpose as Record<string, unknown>)["pre"] : undefined;
-                log(`omnitiler:world:trace ev=frame-attempt ${label} win=${traceDiagId(parsedRow["win"])} ` +
-                    `target=${traceDiagRect(parsedRow["target"])} setter=${traceDiagId(setter)} ` +
-                    `readback=${traceDiagRect(parsedRow["readback"])} pre=${traceDiagRect(pre)} ` +
-                    `op=${traceDiagId(op)} attemptMs=${traceDiagAttemptMs(parsedRow["attemptMs"])} ` +
-                    `dpi=${traceDiagDpi(parsedRow["dpiBefore"])}/${traceDiagDpi(parsedRow["dpiAfter"])}`);
             }
         };
         const traceDiagEmitApplied = (
@@ -2296,16 +2296,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // event-gated difference (see world-close-tracker). The removal payload
     // is never read; core treats bare absence as minimize, never close.
     const closeTracker = createWorldCloseTracker();
-    // Preserve the user's startup preference for core settings. Observation
-    // uses the scope that was accepted for this connection.
-    const readRequestedMode = (): unknown => {
-        try {
-            return settings.readMode();
-        } catch (error) {
-            void error;
-            return "per-output-local";
-        }
-    };
     const optionsSource: unknown = overrides.options !== undefined ? overrides.options : (() => {
         try {
             return options;
@@ -2320,14 +2310,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     let rosterSpend = createWorldRosterSpendState();
     let rosterFeedback: WorldRosterFeedback | undefined;
     let lastPerOutputWarnKey = "";
-    const notePerOutputStatus = (status: PerOutputDesktopStatus): void => {
-        const requested = readRequestedMode();
-        const key = status === "disabled" && isSeparateWorkspaceMode(requested) ? requested as string : "";
-        if (key !== "" && key !== lastPerOutputWarnKey) {
-            log(`omnitiler:world:per-output-unavailable mode=${token(key)} reason=kwin-per-output-off`);
-        }
-        lastPerOutputWarnKey = key;
-    };
     // Adapter-owned intentional-float membership (observation input only):
     // converged from accepted Planner exception rows, pruned to live ids.
     // Opaque core intent rides the intent store below; these sets never
@@ -2495,6 +2477,30 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             underlayExtension: effectSnapshot.underlayExtension,
         },
     }, isolatedSettings);
+    const token = (value: unknown): string => {
+        if (typeof value === "string" && value.length > 0 && value.length <= 64 && /^[a-z0-9-]+$/.test(value)) {
+            return value;
+        }
+        return "unknown";
+    };
+    // Preserve the user's startup preference for core settings. Observation
+    // uses the scope that was accepted for this connection.
+    const readRequestedMode = (): unknown => {
+        try {
+            return settings.readMode();
+        } catch (error) {
+            void error;
+            return "per-output-local";
+        }
+    };
+    const notePerOutputStatus = (status: PerOutputDesktopStatus): void => {
+        const requested = readRequestedMode();
+        const key = status === "disabled" && isSeparateWorkspaceMode(requested) ? requested as string : "";
+        if (key !== "" && key !== lastPerOutputWarnKey) {
+            log(`omnitiler:world:per-output-unavailable mode=${token(key)} reason=kwin-per-output-off`);
+        }
+        lastPerOutputWarnKey = key;
+    };
     let devOmitNextGestureIngress = false;
     let devSkipNextPreviewReply = false;
     let devSkipNextWorldReply = false;
@@ -2548,11 +2554,40 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             (gestureSnapshot.phase === "started" || gestureSnapshot.phase === "updated");
     };
 
+    // Observation-derived local command context (workspace refs,
+    // retention, resize signature) lives in world-command-context; the
+    // core owns all topology selection, so no target derivation lives
+    // here. Lifecycle state stays here.
+    const route = createWorldCommandContext({
+        observe: () => capture(),
+        isDirection,
+        isCreationBound: (nativeId) => {
+            // A fresh native id named by an outstanding local creation
+            // receipt (causal created id, a same-turn after-image delta,
+            // or a deferred receipt completed at the next capture)
+            // carries adapter-retained intent against core cleanup until the
+            // core incorporates the binding. Never a logical mapping.
+            for (const attempt of state.creationAttempts.values()) {
+                if (attempt.created !== null && attempt.created === nativeId) {
+                    return true;
+                }
+                if (attempt.created === null && !attempt.before.includes(nativeId) && attempt.after.includes(nativeId)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        // Retention sees every unsent queued intent (union, press order
+        // irrelevant): direction-only commands name no workspace, sends
+        // and migrations name their workspace refs.
+        activeCommands: () => state.observationOnlyCatchup ? [] : pendingInline.map((q) => q.command),
+    });
+
     // The raw native snapshot rides the capture verbatim: the broker maps
     // it (plus the same-capture script cursor/windowAt facts the observer
     // reads live) to the core ingress lane. Script signals never mint
     // here; terminal snapshots freeze the native finish cursor upstream.
-    const capture = (): WorldObservation | null => {
+    function capture(): WorldObservation | null {
         // Witness fence: the local watermark is namespaced apart from the
         // native effect counter and the broker obs. Native getters can
         // reenter synchronously, so the retained start mark fails closed
@@ -2584,7 +2619,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         gestureActive,
         knownClosed: () => closeTracker.snapshotClosed(),
         ...(visibilityWindows === undefined ? {} : { visibilityWindows }),
-        scopeClass,
+        scopeClass: scopeClass as readonly string[],
         logicalBindingOf: (nativeId, out) => {
             // Core-owned bindings only: the converged core mapping published
             // through accepted replies is authoritative. The adapter keeps
@@ -2663,14 +2698,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         observation.localInvalidWatermark = watermark;
         return observation;
-    };
-
-    const token = (value: unknown): string => {
-        if (typeof value === "string" && value.length > 0 && value.length <= 64 && /^[a-z0-9-]+$/.test(value)) {
-            return value;
-        }
-        return "unknown";
-    };
+    }
 
     // Bound generation-mismatch in the connection-error shape on the
     // report route: the broker binds every rejection (including
@@ -2681,6 +2709,36 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     const isGenerationMismatch = (reply: string): boolean => {
         const failure = parseConnectionError(reply);
         return failure !== null && failure.kind === "generation-mismatch";
+    };
+
+    const applyHostBase = createWorldApplyHost(surface, readProp, optionsSource, log);
+    const desktopIdOf = (value: unknown): string | null => {
+        try {
+            if (typeof value === "object" && value !== null) {
+                const id = readProp(value as object, "id");
+                return isOpaqueId(id) ? (id as string) : null;
+            }
+            if (typeof value === "string" && isOpaqueId(value)) {
+                return value;
+            }
+        } catch (error) {
+            void error;
+        }
+        return null;
+    };
+    const outputNameOf = (value: unknown): string | null => {
+        try {
+            if (typeof value === "object" && value !== null) {
+                const name = readProp(value as object, "name");
+                return isOpaqueId(name) ? (name as string) : null;
+            }
+            if (typeof value === "string" && isOpaqueId(value)) {
+                return value;
+            }
+        } catch (error) {
+            void error;
+        }
+        return null;
     };
 
     const provesCrossingArrival = (ref: object, arrival: AwaitingCrossingArrival): boolean => {
@@ -2932,7 +2990,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         return null;
     };
 
-    const activeWindowId = (): string | null => {
+    function activeWindowId(): string | null {
         try {
             const active = readProp(surface, "activeWindow");
             if (typeof active === "object" && active !== null) {
@@ -2944,7 +3002,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (id === null) {
                     return null;
                 }
-                if (scopeClass.length !== 0 && !windowMatchesScopeClass(readProp, active as object, scopeClass)) {
+                if (scopeClass!.length !== 0 && !windowMatchesScopeClass(readProp, active as object, scopeClass!)) {
                     return null;
                 }
                 return id;
@@ -2953,36 +3011,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             void error;
         }
         return null;
-    };
-
-    // Observation-derived local command context (workspace refs,
-    // retention, resize signature) lives in world-command-context; the
-    // core owns all topology selection, so no target derivation lives
-    // here. Lifecycle state stays here.
-    const route = createWorldCommandContext({
-        observe: () => capture(),
-        isDirection,
-        isCreationBound: (nativeId) => {
-            // A fresh native id named by an outstanding local creation
-            // receipt (causal created id, a same-turn after-image delta,
-            // or a deferred receipt completed at the next capture)
-            // carries adapter-retained intent against core cleanup until the
-            // core incorporates the binding. Never a logical mapping.
-            for (const attempt of state.creationAttempts.values()) {
-                if (attempt.created !== null && attempt.created === nativeId) {
-                    return true;
-                }
-                if (attempt.created === null && !attempt.before.includes(nativeId) && attempt.after.includes(nativeId)) {
-                    return true;
-                }
-            }
-            return false;
-        },
-        // Retention sees every unsent queued intent (union, press order
-        // irrelevant): direction-only commands name no workspace, sends
-        // and migrations name their workspace refs.
-        activeCommands: () => state.observationOnlyCatchup ? [] : pendingInline.map((q) => q.command),
-    });
+    }
 
     const liveRefById = (id: string): object | null => {
         // Window-list cap mirrors the observer bound.
@@ -3035,7 +3064,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     let homingSuppressDepth = 0;
     let homingSuppressRef: object | null = null;
     let deferredOwnHoming = false;
-    const applyHostBase = createWorldApplyHost(surface, readProp, optionsSource, log);
     let ownRosterChange: { before: readonly string[]; remove: string | null } | null = null;
     const ownRosterEcho = (): boolean => {
         if (ownRosterChange === null) return false;
@@ -3081,34 +3109,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         | { kind: "focus"; win: string; ref: object; out: string; ws: string; viewBefore: string; activationAt: string | null; activationEvidence: number | null };
     let viewFocusScope: ViewFocusScope | null = null;
     let deferredOwnViewFocus = false;
-    const desktopIdOf = (value: unknown): string | null => {
-        try {
-            if (typeof value === "object" && value !== null) {
-                const id = readProp(value as object, "id");
-                return isOpaqueId(id) ? (id as string) : null;
-            }
-            if (typeof value === "string" && isOpaqueId(value)) {
-                return value;
-            }
-        } catch (error) {
-            void error;
-        }
-        return null;
-    };
-    const outputNameOf = (value: unknown): string | null => {
-        try {
-            if (typeof value === "object" && value !== null) {
-                const name = readProp(value as object, "name");
-                return isOpaqueId(name) ? (name as string) : null;
-            }
-            if (typeof value === "string" && isOpaqueId(value)) {
-                return value;
-            }
-        } catch (error) {
-            void error;
-        }
-        return null;
-    };
     const readNativeViews = (): Array<{ out: string; native: string }> | null => {
         try {
             const screens = decodeList(readProp(surface, "screens"), 64);
@@ -3292,6 +3292,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         return result;
     };
+    const finishOwnScope = (): void => {
+        ownScopeDepth -= 1;
+        if (ownScopeDepth === 0 && pendingInline.length > 0) {
+            cancelScheduledDispatch();
+            scheduleDrain();
+        }
+    };
     const withViewSuppression = (desktopRef: object, outRef: object, run: () => boolean): boolean => {
         let scope: Extract<ViewFocusScope, { kind: "view" }> | null = null;
         try {
@@ -3447,15 +3454,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             finishOwnScope();
         }
         return result;
-    };
-
-    const finishOwnScope = (): void => {
-        ownScopeDepth -= 1;
-        if (ownScopeDepth === 0 && pendingInline.length > 0) {
-            cancelScheduledDispatch();
-            scheduleDrain();
-        }
-    };
+    }
 
     // Scoped command fence: a window-carrying command whose live subject
     // is provably foreign never rides the wire (observation filtering
@@ -3849,6 +3848,34 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         },
         true,
     );
+
+    // Revisioned connection settings (strict v4, same discovery method):
+    // the independent per-lifetime settings revision, starting at "1" per
+    // producer lifetime and never reset except on generation rotation. The
+    // settings message precedes the first report on the wire AND the first
+    // report waits for the accepted settings reply, so initial reports are
+    // authoritative: accepted settings (correlated by generation, request,
+    // and revision) gate dispatch; the core owns revision rules
+    // (stale/revision-reused never reset here). Steady-state resends ride
+    // configChanged edges only, never polling. A send already outstanding
+    // for the bound generation owns the wire: overlapping changes coalesce
+    // into one dirty retry after it settles. Equal content never bumps the
+    // revision: a lost send retries the same revision, and only changed
+    // content advances it.
+    let settingsRev = "0";
+    let lastSettingsValuesKey: string | null = null;
+    let settingsDirty = false;
+    let settingsCounter = 0;
+    // Outstanding settings send for the bound generation (fences every
+    // callback and timeout: a stale completion never clears newer state,
+    // never marks a replacement generation dirty, and never triggers a
+    // duplicate handshake), plus the generation whose settings the broker
+    // accepted (dispatch stays gated until this equals the bound
+    // generation). Both reset on generation rotation and on stop.
+    let pendingSettings: { gen: string; req: string; rev: string } | null = null;
+    let settingsAcceptedGen: string | null = null;
+    let settingsAcceptedRev: string | null = null;
+    let settingsTimeoutCancel: (() => void) | null = null;
     const nativeRecovery = createNativeRecoveryCoordinator({
         store: nativePreimageStore,
         getFences: () => ({
@@ -4229,33 +4256,201 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         },
     });
 
-    // Revisioned connection settings (strict v4, same discovery method):
-    // the independent per-lifetime settings revision, starting at "1" per
-    // producer lifetime and never reset except on generation rotation. The
-    // settings message precedes the first report on the wire AND the first
-    // report waits for the accepted settings reply, so initial reports are
-    // authoritative: accepted settings (correlated by generation, request,
-    // and revision) gate dispatch; the core owns revision rules
-    // (stale/revision-reused never reset here). Steady-state resends ride
-    // configChanged edges only, never polling. A send already outstanding
-    // for the bound generation owns the wire: overlapping changes coalesce
-    // into one dirty retry after it settles. Equal content never bumps the
-    // revision: a lost send retries the same revision, and only changed
-    // content advances it.
-    let settingsRev = "0";
-    let lastSettingsValuesKey: string | null = null;
-    let settingsDirty = false;
-    let settingsCounter = 0;
-    // Outstanding settings send for the bound generation (fences every
-    // callback and timeout: a stale completion never clears newer state,
-    // never marks a replacement generation dirty, and never triggers a
-    // duplicate handshake), plus the generation whose settings the broker
-    // accepted (dispatch stays gated until this equals the bound
-    // generation). Both reset on generation rotation and on stop.
-    let pendingSettings: { gen: string; req: string; rev: string } | null = null;
-    let settingsAcceptedGen: string | null = null;
-    let settingsAcceptedRev: string | null = null;
-    let settingsTimeoutCancel: (() => void) | null = null;
+    // External-command wait lifecycle (B1): one outstanding long-held
+    // WaitWorldWake per generation. waitCursor is the last delivered wake
+    // cursor ("0" before the first wake): it advances only on a delivered
+    // wake, persists across same-generation rediscovery, and resets on a
+    // new generation, so a lost reply re-armed with the old cursor can
+    // never skip unseen work. waitHoldForDiscovery blocks re-arming while
+    // a generation-mismatch recovery is outstanding. wakePendingCapture
+    // marks a wake owed a capture when it arrived mid-flight; sendCapture
+    // consumes it on start and wakeFollowup drains it at flight end, so no
+    // wake is lost to single-flight contention.
+    let waitCursor = "0";
+    let waitNonceCounter = 0;
+    let waitNonce = "";
+    let waitGen: string | null = null;
+    let waitOutstanding = false;
+    let waitWatchdogCancel: (() => void) | null = null;
+    let waitRetryCancel: (() => void) | null = null;
+    let discoverHostCancel: (() => void) | null = null;
+    // Host-deadline discovery chain: set on every discover send, cleared
+    // only when a handshake binds, on a local invariant build failure, or
+    // on stop.
+    let discoverChainActive = false;
+    let waitHoldForDiscovery = false;
+    let wakePendingCapture = false;
+    let effectWaiterOutstanding = false;
+    let effectWaiterNonce = 0;
+    let effectWaiterGen: string | null = null;
+    let effectWatchdogCancel: (() => void) | null = null;
+    let effectRetryCancel: (() => void) | null = null;
+    let presentationProof: "none" | "queued" | "sampling" | "resample" = "none";
+    let presentationProbeCancel: (() => void) | null = null;
+    // Presentation renderer reset/reseed event (finding H, Stage 5): the
+    // raw presentation-facts instance/availability is already read every
+    // generation; an instance change (effect restart) or loss (teardown)
+    // means the native paint is gone, so the subscriber forgets its painted
+    // projection (clear first, then reseed read on the ordered channel) and
+    // re-reads. The fire-and-forget renderer call succeeds vacuously while
+    // the endpoint is down and the same-projection dedupe would otherwise
+    // never resend: without this explicit event a restarted effect stays
+    // blank. Silence is handled by the subscriber watchdog deadline. No
+    // polling; the identity folds instance only (rev bumps already flow
+    // through capture invalidation).
+    let lastEffectIdentityForPresentation = "unknown";
+    // Last proven non-null facts instance. Unknown intervals never clear
+    // this: only a proven different instance is a stream replacement.
+    // Reset on generation rotation and stop.
+    let lastKnownEffectInstance: string | null = null;
+    interface IntentPendingApply {
+        readonly run: () => void;
+        readonly gen: string;
+        readonly watermark: string;
+        readonly rev: string;
+        readonly settingsRev: string | null;
+        readonly drain: DrainState | null;
+    }
+    let intentPendingApply: IntentPendingApply | null = null;
+    let terminalCaptureRetry: {
+        envelope: string; source: string; watermark: string;
+        gesture: { instance: string; serial: string; win: string };
+        closedToken: ClosedEvidenceToken | null;
+        focusChangesCut: FocusChangesCut | null;
+        delivered: WorldAttemptLanes;
+        attempts: number;
+        timerCancel: (() => void) | null;
+    } | null = null;
+    const TERMINAL_CAPTURE_MAX_RETRIES = 2;
+    // Last envelope source resolved by a VALID definitive broker reply
+    // (accepted, stale-but-parsed, or in-band rejection). Transport loss
+    // and invalid data (non-string, oversize, malformed) never resolve
+    // the replay obligation: the same terminal stays pending and the
+    // bounded cadence above still recovers it. Reset on generation
+    // rotation and stop.
+    let lastResolvedCaptureSource: string | null = null;
+
+    const cancelGestureAckTimer = (): void => {
+        try {
+            gestureAckTimeoutCancel?.();
+        } catch (error) {
+            void error;
+        }
+        gestureAckTimeoutCancel = null;
+    };
+    const clearGestureAck = (): void => {
+        cancelGestureAckTimer();
+        gestureAckPending = null;
+    };
+    const cancelDiscoverChain = (): void => {
+        discoverChainActive = false;
+        try {
+            discoverHostCancel?.();
+        } catch (error) {
+            void error;
+        }
+        discoverHostCancel = null;
+    };
+    const cancelEffectRecovery = (): void => {
+        try {
+            effectRetryCancel?.();
+        } catch (error) {
+            void error;
+        }
+        effectRetryCancel = null;
+    };
+    const cancelGestureRecovery = (): void => {
+        try {
+            gestureRetryCancel?.();
+        } catch (error) {
+            void error;
+        }
+        gestureRetryCancel = null;
+    };
+    const cancelWaitRecovery = (): void => {
+        try {
+            waitRetryCancel?.();
+        } catch (error) {
+            void error;
+        }
+        waitRetryCancel = null;
+    };
+    const clearTerminalCaptureRetry = (): void => {
+        try {
+            terminalCaptureRetry?.timerCancel?.();
+        } catch (error) {
+            void error;
+        }
+        terminalCaptureRetry = null;
+    };
+    const setEffectSnapshot = (next: PresentationSnapshot | null): void => {
+        effectSnapshot = next;
+        if (next === null) {
+            presentationProof = "none";
+            presentationDispatchReady = false;
+            presentationProbeCancel?.();
+            presentationProbeCancel = null;
+            // Unknown facts (unavailable/malformed/timeout/teardown, or a
+            // generation rotation whose reset rides the generation lane):
+            // hide display-only. Unknown is not a proven stream
+            // replacement, so the painted point and the last known
+            // instance are retained.
+            const identity = "unknown";
+            if (identity !== lastEffectIdentityForPresentation) {
+                lastEffectIdentityForPresentation = identity;
+                try {
+                    presentationSubscriber.notifyEffectUnknown();
+                } catch (error) {
+                    void error;
+                }
+            }
+            return;
+        }
+        const identity = `known:${next.instance}`;
+        if (identity !== lastEffectIdentityForPresentation) {
+            lastEffectIdentityForPresentation = identity;
+        }
+        // Only a proven different instance resets the stream (effect
+        // restart with a new instance). A same-instance return after an
+        // unknown interval recovers without reset.
+        if (lastKnownEffectInstance !== null && next.instance !== lastKnownEffectInstance) {
+            try {
+                presentationSubscriber.notifyEffectReset();
+            } catch (error) {
+                void error;
+            }
+        }
+        lastKnownEffectInstance = next.instance;
+    };
+    // Dead-generation intent drop: pending inline intents, the held
+    // capacity-drain segment, and every flight batch belong to the
+    // superseded generation and drop with one diagnostic, never reminted
+    // into the replacement namespace. The presentation paint belongs to
+    // the dead generation too: unbind the subscriber now (immediate hide,
+    // in-flight reads fenced off) so no stale paint survives into the
+    // replacement; the successful rediscovery re-seeds it. Callers
+    // rediscover (or continue, for discovery itself).
+    const dropDeadGenerationIntents = (): void => {
+        // The held drain intents already belong to pendingInline.
+        const dropped = pendingInline.length;
+        pendingInline.length = 0;
+        queueFullDrain = null;
+        cancelScheduledDrain();
+        flightBatches.clear();
+        captureReplay = null;
+        intentPendingApply = null;
+        sealResetRequired = false;
+        rendererSealFence = null;
+        subjectGuard += 1;
+        if (dropped > 0) {
+            log(`omnitiler:world:inline-dropped reason=generation-mismatch depth=${dropped}`);
+        }
+        try {
+            presentationSubscriber.notifyGeneration(null);
+        } catch (error) {
+            void error;
+        }
+    };
 
     // Authenticated discovery (strict v4 handshake): the handshake binds
     // the sole adapter producer lifetime and the serving core generation.
@@ -4560,7 +4755,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // sends while unbound; never resets the revision except on generation
     // rotation; a revision-exhausted counter only marks retry (same safe
     // failure convention as every other settings loss), never a handshake.
-    const sendSettings = (reason: string, force: boolean): void => {
+    function sendSettings(reason: string, force: boolean): void {
         if (stopped || state.boundGen === null) {
             return;
         }
@@ -4608,7 +4803,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const sentRev = settingsRev;
         settingsCounter += 1;
         const reqId = `set-${settingsCounter}`;
-        const payload = buildSettingsRequest(adapter, gen, reqId, sentRev, values);
+        const payload = buildSettingsRequest(adapter!, gen, reqId, sentRev, values);
         if (payload === null) {
             log("omnitiler:world:settings-invalid recovery=on-next-event");
             settingsDirty = true;
@@ -4753,50 +4948,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 settingsDirty = true;
             }
         }
-    };
-
-    // Deferred B9 attempt lifetime: any terminal report failure ends the
-    // attempt narrowly (no retry, no replay); a later explicit press may
-    // retry. Stale replies are excluded (no report arrived; the boundary
-    // report is still ahead and its guards decide). `native` is declared
-    // below; every call below runs after initialization.
-    const killPending = (cause: string): void => {
-        try {
-            native.cancelPendingUnfloat(cause);
-        } catch (error) {
-            void error;
-        }
-    };
-
-    // Dead-generation intent drop: pending inline intents, the held
-    // capacity-drain segment, and every flight batch belong to the
-    // superseded generation and drop with one diagnostic, never reminted
-    // into the replacement namespace. The presentation paint belongs to
-    // the dead generation too: unbind the subscriber now (immediate hide,
-    // in-flight reads fenced off) so no stale paint survives into the
-    // replacement; the successful rediscovery re-seeds it. Callers
-    // rediscover (or continue, for discovery itself).
-    const dropDeadGenerationIntents = (): void => {
-        // The held drain intents already belong to pendingInline.
-        const dropped = pendingInline.length;
-        pendingInline.length = 0;
-        queueFullDrain = null;
-        cancelScheduledDrain();
-        flightBatches.clear();
-        captureReplay = null;
-        intentPendingApply = null;
-        sealResetRequired = false;
-        rendererSealFence = null;
-        subjectGuard += 1;
-        if (dropped > 0) {
-            log(`omnitiler:world:inline-dropped reason=generation-mismatch depth=${dropped}`);
-        }
-        try {
-            presentationSubscriber.notifyGeneration(null);
-        } catch (error) {
-            void error;
-        }
-    };
+    }
 
     // Fresh per-capture source correlation (opaque, bounded): every
     // capture mints a new source; byte-identical redelivery replays exactly
@@ -4823,46 +4975,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         sourceSeq = next;
         return next;
     };
-    // External-command wait lifecycle (B1): one outstanding long-held
-    // WaitWorldWake per generation. waitCursor is the last delivered wake
-    // cursor ("0" before the first wake): it advances only on a delivered
-    // wake, persists across same-generation rediscovery, and resets on a
-    // new generation, so a lost reply re-armed with the old cursor can
-    // never skip unseen work. waitHoldForDiscovery blocks re-arming while
-    // a generation-mismatch recovery is outstanding. wakePendingCapture
-    // marks a wake owed a capture when it arrived mid-flight; sendCapture
-    // consumes it on start and wakeFollowup drains it at flight end, so no
-    // wake is lost to single-flight contention.
-    let waitCursor = "0";
-    let waitNonceCounter = 0;
-    let waitNonce = "";
-    let waitGen: string | null = null;
-    let waitOutstanding = false;
-    let waitWatchdogCancel: (() => void) | null = null;
-    let waitRetryCancel: (() => void) | null = null;
-    let discoverHostCancel: (() => void) | null = null;
-    // Host-deadline discovery chain: set on every discover send, cleared
-    // only when a handshake binds, on a local invariant build failure, or
-    // on stop.
-    let discoverChainActive = false;
-    const cancelDiscoverChain = (): void => {
-        discoverChainActive = false;
-        try {
-            discoverHostCancel?.();
-        } catch (error) {
-            void error;
-        }
-        discoverHostCancel = null;
-    };
-    let waitHoldForDiscovery = false;
-    let wakePendingCapture = false;
-    let effectWaiterOutstanding = false;
-    let effectWaiterNonce = 0;
-    let effectWaiterGen: string | null = null;
-    let effectWatchdogCancel: (() => void) | null = null;
-    let effectRetryCancel: (() => void) | null = null;
-    let presentationProof: "none" | "queued" | "sampling" | "resample" = "none";
-    let presentationProbeCancel: (() => void) | null = null;
 
     const queuePresentationProof = (): void => {
         presentationProof = "queued";
@@ -4892,62 +5004,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         presentationDispatchReady = false;
         if (presentationProof === "none") queuePresentationProof();
         else if (presentationProof === "sampling") presentationProof = "resample";
-    };
-
-    // Presentation renderer reset/reseed event (finding H, Stage 5): the
-    // raw presentation-facts instance/availability is already read every
-    // generation; an instance change (effect restart) or loss (teardown)
-    // means the native paint is gone, so the subscriber forgets its painted
-    // projection (clear first, then reseed read on the ordered channel) and
-    // re-reads. The fire-and-forget renderer call succeeds vacuously while
-    // the endpoint is down and the same-projection dedupe would otherwise
-    // never resend: without this explicit event a restarted effect stays
-    // blank. Silence is handled by the subscriber watchdog deadline. No
-    // polling; the identity folds instance only (rev bumps already flow
-    // through capture invalidation).
-    let lastEffectIdentityForPresentation = "unknown";
-    // Last proven non-null facts instance. Unknown intervals never clear
-    // this: only a proven different instance is a stream replacement.
-    // Reset on generation rotation and stop.
-    let lastKnownEffectInstance: string | null = null;
-    const setEffectSnapshot = (next: PresentationSnapshot | null): void => {
-        effectSnapshot = next;
-        if (next === null) {
-            presentationProof = "none";
-            presentationDispatchReady = false;
-            presentationProbeCancel?.();
-            presentationProbeCancel = null;
-            // Unknown facts (unavailable/malformed/timeout/teardown, or a
-            // generation rotation whose reset rides the generation lane):
-            // hide display-only. Unknown is not a proven stream
-            // replacement, so the painted point and the last known
-            // instance are retained.
-            const identity = "unknown";
-            if (identity !== lastEffectIdentityForPresentation) {
-                lastEffectIdentityForPresentation = identity;
-                try {
-                    presentationSubscriber.notifyEffectUnknown();
-                } catch (error) {
-                    void error;
-                }
-            }
-            return;
-        }
-        const identity = `known:${next.instance}`;
-        if (identity !== lastEffectIdentityForPresentation) {
-            lastEffectIdentityForPresentation = identity;
-        }
-        // Only a proven different instance resets the stream (effect
-        // restart with a new instance). A same-instance return after an
-        // unknown interval recovers without reset.
-        if (lastKnownEffectInstance !== null && next.instance !== lastKnownEffectInstance) {
-            try {
-                presentationSubscriber.notifyEffectReset();
-            } catch (error) {
-                void error;
-            }
-        }
-        lastKnownEffectInstance = next.instance;
     };
 
     // Strict versioned parse of one effect facts reply: v:1 with an
@@ -5028,106 +5084,26 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // a killed call to unknown (hide) and re-arms with the same identity,
     // so an enabled-later effect is adopted without polling and a
     // removed effect hides without wedging the capture lane.
-    const armEffectWaiter = (samplePresentation = false): void => {
-        if (stopped || effectWaiterOutstanding) {
+    // Single host-bound effect-facts recovery chain: at most one live 25 s
+    // timer; arming while one lives keeps the original deadline (never
+    // overwritten). On fire the waiter re-arms if the generation still
+    // holds it; an unbound generation waits for discovery, which arms
+    // directly. Superseded and malformed lanes converge here, so neither
+    // can hot-loop: at most one waiter flight per host deadline.
+    const scheduleEffectRecovery = (): void => {
+        if (stopped || effectRetryCancel !== null) {
             return;
         }
-        if (state.boundGen === null || discoverOutstanding) {
-            return;
-        }
-        // The facts lane is opt-in transport: without the effect seam the
-        // lane stays unknown (hide) and nothing is armed, so offline
-        // doubles without an effect service observe zero lane impact.
-        const effectCall = overrides.effectCallDbus;
-        if (effectCall === undefined) {
-            return;
-        }
-        const gen = state.boundGen;
-        effectWaiterNonce += 1;
-        const nonce = effectWaiterNonce;
-        effectWaiterGen = gen;
-        effectWaiterOutstanding = true;
-        const request = JSON.stringify({
-            instance: samplePresentation ? "" : effectSnapshot?.instance ?? "",
-            rev: samplePresentation ? "" : effectSnapshot?.rev ?? "",
-            leaseMs: EFFECT_FACTS_LEASE_MS,
-        });
-        let settled = false;
-        effectWatchdogCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
-            if (settled || stopped || nonce !== effectWaiterNonce) {
+        effectRetryCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
+            effectRetryCancel = null;
+            if (stopped || effectWaiterOutstanding) {
                 return;
             }
-            settled = true;
-            effectWaiterOutstanding = false;
-            effectWaiterGen = null;
-            effectWatchdogCancel = null;
-            // Content-gated unknown transition: the snapshot clear is
-            // mandatory (stale facts must never ride another capture) but
-            // the follow-up capture publishes only a known->unknown
-            // transition. An already-unknown watchdog re-arms silently for
-            // enabled-later recovery at the same host cadence.
-            const hadEffectFacts = effectSnapshot !== null;
-            if (hadEffectFacts) {
-                log("omnitiler:world:effect-facts-host-timeout recovery=rearm-unknown");
-            }
-            setEffectSnapshot(null);
-            if (hadEffectFacts) {
-                state.invalidate();
-                scheduleDispatch();
+            if (state.boundGen === null || discoverOutstanding) {
+                return;
             }
             armEffectWaiter();
         });
-        try {
-            (effectCall as NonNullable<WorldEntryOverrides["effectCallDbus"]>)(
-                EFFECT_FACTS_SERVICE, EFFECT_FACTS_OBJECT, EFFECT_FACTS_INTERFACE,
-                EFFECT_FACTS_WAIT_METHOD, request, (reply: unknown) => {
-                    if (settled) {
-                        return;
-                    }
-                    if (nonce !== effectWaiterNonce || gen !== effectWaiterGen) {
-                        // Stale completion (superseded arm or rotated
-                        // generation): never clears the current slot and
-                        // never cancels its watchdog. The orphaned waiter
-                        // is terminal here; the live arm keeps its timeout.
-                        settled = true;
-                        log("omnitiler:world:effect-facts-stale recovery=ignore");
-                        return;
-                    }
-                    settled = true;
-                    const cancel = effectWatchdogCancel;
-                    effectWatchdogCancel = null;
-                    try {
-                        cancel?.();
-                    } catch (error) {
-                        void error;
-                    }
-                    onEffectFactsReply(nonce, gen, reply, samplePresentation);
-                },
-            );
-        } catch (error) {
-            void error;
-            settled = true;
-            effectWaiterOutstanding = false;
-            effectWaiterGen = null;
-            try {
-                effectWatchdogCancel?.();
-            } catch (discardError) {
-                void discardError;
-            }
-            effectWatchdogCancel = null;
-            // Synchronous transport throw: drop any retained snapshot (a
-            // stale chord or style must never ride another capture) with one
-            // follow-up capture only when something was known, then stand
-            // down to the single host-deadline recovery chain: no hot loop
-            // on a synchronously throwing transport.
-            if (effectSnapshot !== null) {
-                setEffectSnapshot(null);
-                state.invalidate();
-                scheduleDispatch();
-            }
-            log("omnitiler:world:effect-facts-transport recovery=host-deadline-unknown");
-            scheduleEffectRecovery();
-        }
     };
     // Terminal reply of one held effect-facts call. The nonce plus
     // generation fence stale completions first (a retried waiter owns the
@@ -5262,36 +5238,107 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
     };
 
-    // Single host-bound effect-facts recovery chain: at most one live 25 s
-    // timer; arming while one lives keeps the original deadline (never
-    // overwritten). On fire the waiter re-arms if the generation still
-    // holds it; an unbound generation waits for discovery, which arms
-    // directly. Superseded and malformed lanes converge here, so neither
-    // can hot-loop: at most one waiter flight per host deadline.
-    const cancelEffectRecovery = (): void => {
-        try {
-            effectRetryCancel?.();
-        } catch (error) {
-            void error;
-        }
-        effectRetryCancel = null;
-    };
-    const scheduleEffectRecovery = (): void => {
-        if (stopped || effectRetryCancel !== null) {
+    function armEffectWaiter(samplePresentation = false): void {
+        if (stopped || effectWaiterOutstanding) {
             return;
         }
-        effectRetryCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
-            effectRetryCancel = null;
-            if (stopped || effectWaiterOutstanding) {
+        if (state.boundGen === null || discoverOutstanding) {
+            return;
+        }
+        // The facts lane is opt-in transport: without the effect seam the
+        // lane stays unknown (hide) and nothing is armed, so offline
+        // doubles without an effect service observe zero lane impact.
+        const effectCall = overrides.effectCallDbus;
+        if (effectCall === undefined) {
+            return;
+        }
+        const gen = state.boundGen;
+        effectWaiterNonce += 1;
+        const nonce = effectWaiterNonce;
+        effectWaiterGen = gen;
+        effectWaiterOutstanding = true;
+        const request = JSON.stringify({
+            instance: samplePresentation ? "" : effectSnapshot?.instance ?? "",
+            rev: samplePresentation ? "" : effectSnapshot?.rev ?? "",
+            leaseMs: EFFECT_FACTS_LEASE_MS,
+        });
+        let settled = false;
+        effectWatchdogCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
+            if (settled || stopped || nonce !== effectWaiterNonce) {
                 return;
             }
-            if (state.boundGen === null || discoverOutstanding) {
-                return;
+            settled = true;
+            effectWaiterOutstanding = false;
+            effectWaiterGen = null;
+            effectWatchdogCancel = null;
+            // Content-gated unknown transition: the snapshot clear is
+            // mandatory (stale facts must never ride another capture) but
+            // the follow-up capture publishes only a known->unknown
+            // transition. An already-unknown watchdog re-arms silently for
+            // enabled-later recovery at the same host cadence.
+            const hadEffectFacts = effectSnapshot !== null;
+            if (hadEffectFacts) {
+                log("omnitiler:world:effect-facts-host-timeout recovery=rearm-unknown");
+            }
+            setEffectSnapshot(null);
+            if (hadEffectFacts) {
+                state.invalidate();
+                scheduleDispatch();
             }
             armEffectWaiter();
         });
-    };
-
+        try {
+            (effectCall as NonNullable<WorldEntryOverrides["effectCallDbus"]>)(
+                EFFECT_FACTS_SERVICE, EFFECT_FACTS_OBJECT, EFFECT_FACTS_INTERFACE,
+                EFFECT_FACTS_WAIT_METHOD, request, (reply: unknown) => {
+                    if (settled) {
+                        return;
+                    }
+                    if (nonce !== effectWaiterNonce || gen !== effectWaiterGen) {
+                        // Stale completion (superseded arm or rotated
+                        // generation): never clears the current slot and
+                        // never cancels its watchdog. The orphaned waiter
+                        // is terminal here; the live arm keeps its timeout.
+                        settled = true;
+                        log("omnitiler:world:effect-facts-stale recovery=ignore");
+                        return;
+                    }
+                    settled = true;
+                    const cancel = effectWatchdogCancel;
+                    effectWatchdogCancel = null;
+                    try {
+                        cancel?.();
+                    } catch (error) {
+                        void error;
+                    }
+                    onEffectFactsReply(nonce, gen, reply, samplePresentation);
+                },
+            );
+        } catch (error) {
+            void error;
+            settled = true;
+            effectWaiterOutstanding = false;
+            effectWaiterGen = null;
+            try {
+                effectWatchdogCancel?.();
+            } catch (discardError) {
+                void discardError;
+            }
+            effectWatchdogCancel = null;
+            // Synchronous transport throw: drop any retained snapshot (a
+            // stale chord or style must never ride another capture) with one
+            // follow-up capture only when something was known, then stand
+            // down to the single host-deadline recovery chain: no hot loop
+            // on a synchronously throwing transport.
+            if (effectSnapshot !== null) {
+                setEffectSnapshot(null);
+                state.invalidate();
+                scheduleDispatch();
+            }
+            log("omnitiler:world:effect-facts-transport recovery=host-deadline-unknown");
+            scheduleEffectRecovery();
+        }
+    }
     // Gesture-facts transport: the explicit override first, else the
     // production default wrapper around the global callDBus (same
     // service/path/iface/method plus one JSON payload string shape as every
@@ -5333,7 +5380,108 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // watchdog drops a killed call to unknown (omit) and re-arms, so an
     // unavailable interval recovers without reset (mapping persists, the
     // broker owns it).
-    const armGestureWaiter = (): void => {
+    const scheduleGestureRecovery = (): void => {
+        if (stopped || gestureRetryCancel !== null) {
+            return;
+        }
+        gestureRetryCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
+            gestureRetryCancel = null;
+            if (stopped || gestureWaiterOutstanding || gestureTerminalPending !== null) {
+                return;
+            }
+            if (state.boundGen === null || discoverOutstanding) {
+                return;
+            }
+            armGestureWaiter();
+        });
+    };
+    const onGestureFactsReply = (nonce: number, gen: string, reply: unknown): void => {
+        if (stopped) {
+            return;
+        }
+        if (nonce !== gestureWaiterNonce || gen !== gestureWaiterGen) {
+            log("omnitiler:world:gesture-facts-stale recovery=ignore");
+            return;
+        }
+        gestureWaiterOutstanding = false;
+        gestureWaiterGen = null;
+        if (gen !== state.boundGen) {
+            log("omnitiler:world:gesture-facts-stale recovery=ignore");
+            return;
+        }
+        const parsed = parseNativeGesture(reply);
+        if (parsed === null) {
+            const hadGestureFacts = gestureSnapshot !== null;
+            if (hadGestureFacts) {
+                log("omnitiler:world:gesture-facts-malformed recovery=host-deadline-unknown");
+            }
+            gestureSnapshot = null;
+            if (hadGestureFacts) {
+                state.invalidate();
+                scheduleDispatch();
+            }
+            scheduleGestureRecovery();
+            return;
+        }
+        if (!parsed.available) {
+            // Terminal bookkeeping clears unconditionally; publish only a
+            // known->unknown (or pending-terminal->unknown) transition.
+            const hadGestureFacts = gestureSnapshot !== null || gestureTerminalPending !== null;
+            gestureSnapshot = null;
+            gestureTerminalPending = null;
+            clearTerminalCaptureRetry();
+            if (hadGestureFacts) {
+                log("omnitiler:world:gesture-facts-unavailable recovery=host-deadline-unknown");
+                state.invalidate();
+                scheduleDispatch();
+            }
+            scheduleGestureRecovery();
+            return;
+        }
+        if (parsed.superseded) {
+            log("omnitiler:world:gesture-facts-superseded recovery=host-deadline");
+            scheduleGestureRecovery();
+            return;
+        }
+        // Every gesture update advances the watermark and dispatches a
+        // capture with the fresh cursor so the core owns the next preview.
+        // No entry-side motion classification: the native witness
+        // distinguishes motion from structure (the facts lane carries each
+        // bump), and a superseded in-flight reply may still drive a
+        // preview read while the native per-surface gates decide.
+        gestureSnapshot = parsed;
+        const terminal = parsed.phase === "released" || parsed.phase === "cancelled";
+        if (terminal) {
+            gestureTerminalPending = { instance: parsed.instance, serial: parsed.serial, win: parsed.win };
+            // Terminals always dispatch (even with changed:0): the waiter
+            // never holds past an unacked terminal, so no hot loop is
+            // possible and no terminal is ever lost to a quiet flag. The
+            // exact pending ack is never abandoned while core-settled: fast
+            // retries yield to the host-deadline cadence instead.
+            log(`omnitiler:world:gesture-facts-terminal phase=${parsed.phase} serial=${parsed.serial} cursor=${parsed.cursor === null ? "-" : `${parsed.cursor[0]},${parsed.cursor[1]}`}`);
+            state.invalidate();
+            scheduleDispatch();
+            return;
+        }
+        gestureTerminalPending = null;
+        armGestureWaiter();
+        if (parsed.changed) {
+            // Per-motion changed lines would flood the log on every
+            // pointer move: log only identity/phase transitions (open,
+            // phase change, new serial), never pure cursor progress. The
+            // generation prefix keeps rotations diagnosable.
+            const gestureChangeKey =
+                `${state.boundGen ?? ""}\u0000${parsed.instance}\u0000${parsed.serial}\u0000${parsed.phase}`;
+            if (gestureChangeKey !== lastGestureChangedLog) {
+                lastGestureChangedLog = gestureChangeKey;
+                log(`omnitiler:world:gesture-facts-changed phase=${parsed.phase} serial=${parsed.serial}`);
+            }
+            state.invalidate();
+            scheduleDispatch();
+        }
+    };
+
+    function armGestureWaiter(): void {
         if (stopped || gestureWaiterOutstanding) {
             return;
         }
@@ -5424,213 +5572,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             log("omnitiler:world:gesture-facts-transport recovery=host-deadline-unknown");
             scheduleGestureRecovery();
         }
-    };
-    const onGestureFactsReply = (nonce: number, gen: string, reply: unknown): void => {
-        if (stopped) {
-            return;
-        }
-        if (nonce !== gestureWaiterNonce || gen !== gestureWaiterGen) {
-            log("omnitiler:world:gesture-facts-stale recovery=ignore");
-            return;
-        }
-        gestureWaiterOutstanding = false;
-        gestureWaiterGen = null;
-        if (gen !== state.boundGen) {
-            log("omnitiler:world:gesture-facts-stale recovery=ignore");
-            return;
-        }
-        const parsed = parseNativeGesture(reply);
-        if (parsed === null) {
-            const hadGestureFacts = gestureSnapshot !== null;
-            if (hadGestureFacts) {
-                log("omnitiler:world:gesture-facts-malformed recovery=host-deadline-unknown");
-            }
-            gestureSnapshot = null;
-            if (hadGestureFacts) {
-                state.invalidate();
-                scheduleDispatch();
-            }
-            scheduleGestureRecovery();
-            return;
-        }
-        if (!parsed.available) {
-            // Terminal bookkeeping clears unconditionally; publish only a
-            // known->unknown (or pending-terminal->unknown) transition.
-            const hadGestureFacts = gestureSnapshot !== null || gestureTerminalPending !== null;
-            gestureSnapshot = null;
-            gestureTerminalPending = null;
-            clearTerminalCaptureRetry();
-            if (hadGestureFacts) {
-                log("omnitiler:world:gesture-facts-unavailable recovery=host-deadline-unknown");
-                state.invalidate();
-                scheduleDispatch();
-            }
-            scheduleGestureRecovery();
-            return;
-        }
-        if (parsed.superseded) {
-            log("omnitiler:world:gesture-facts-superseded recovery=host-deadline");
-            scheduleGestureRecovery();
-            return;
-        }
-        // Every gesture update advances the watermark and dispatches a
-        // capture with the fresh cursor so the core owns the next preview.
-        // No entry-side motion classification: the native witness
-        // distinguishes motion from structure (the facts lane carries each
-        // bump), and a superseded in-flight reply may still drive a
-        // preview read while the native per-surface gates decide.
-        gestureSnapshot = parsed;
-        const terminal = parsed.phase === "released" || parsed.phase === "cancelled";
-        if (terminal) {
-            gestureTerminalPending = { instance: parsed.instance, serial: parsed.serial, win: parsed.win };
-            // Terminals always dispatch (even with changed:0): the waiter
-            // never holds past an unacked terminal, so no hot loop is
-            // possible and no terminal is ever lost to a quiet flag. The
-            // exact pending ack is never abandoned while core-settled: fast
-            // retries yield to the host-deadline cadence instead.
-            log(`omnitiler:world:gesture-facts-terminal phase=${parsed.phase} serial=${parsed.serial} cursor=${parsed.cursor === null ? "-" : `${parsed.cursor[0]},${parsed.cursor[1]}`}`);
-            state.invalidate();
-            scheduleDispatch();
-            return;
-        }
-        gestureTerminalPending = null;
-        armGestureWaiter();
-        if (parsed.changed) {
-            // Per-motion changed lines would flood the log on every
-            // pointer move: log only identity/phase transitions (open,
-            // phase change, new serial), never pure cursor progress. The
-            // generation prefix keeps rotations diagnosable.
-            const gestureChangeKey =
-                `${state.boundGen ?? ""}\u0000${parsed.instance}\u0000${parsed.serial}\u0000${parsed.phase}`;
-            if (gestureChangeKey !== lastGestureChangedLog) {
-                lastGestureChangedLog = gestureChangeKey;
-                log(`omnitiler:world:gesture-facts-changed phase=${parsed.phase} serial=${parsed.serial}`);
-            }
-            state.invalidate();
-            scheduleDispatch();
-        }
-    };
-    const cancelGestureRecovery = (): void => {
-        try {
-            gestureRetryCancel?.();
-        } catch (error) {
-            void error;
-        }
-        gestureRetryCancel = null;
-    };
-    const scheduleGestureRecovery = (): void => {
-        if (stopped || gestureRetryCancel !== null) {
-            return;
-        }
-        gestureRetryCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
-            gestureRetryCancel = null;
-            if (stopped || gestureWaiterOutstanding || gestureTerminalPending !== null) {
-                return;
-            }
-            if (state.boundGen === null || discoverOutstanding) {
-                return;
-            }
-            armGestureWaiter();
-        });
-    };
-    // Exact pending ack plumbing: one outstanding ack, generation- plus
-    // nonce-fenced. Retries are idempotent (the native side retires the
-    // head terminal on exact {instance, serial} match only; a mismatch is a
-    // no-op returning the current snapshot), so a retried ack can never
-    // double-retire.
-    const cancelGestureAckTimer = (): void => {
-        try {
-            gestureAckTimeoutCancel?.();
-        } catch (error) {
-            void error;
-        }
-        gestureAckTimeoutCancel = null;
-    };
-    const clearGestureAck = (): void => {
-        cancelGestureAckTimer();
-        gestureAckPending = null;
-    };
-    const sendGestureAck = (): void => {
-        const ack = gestureAckPending;
-        if (ack === null || stopped) {
-            return;
-        }
-        if (state.boundGen === null || state.boundGen !== ack.gen) {
-            return;
-        }
-        // Every send owns a fresh nonce: a superseded attempt's late
-        // callback can never adopt beside the live attempt.
-        gestureAckNonce += 1;
-        ack.nonce = gestureAckNonce;
-        const nonce = ack.nonce;
-        if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
-            worldTraceProbes.get(state)?.noteGestureAckSend(ack, nonce);
-        }
-        const gestureCall = resolveGestureCallDbus();
-        if (gestureCall === null) {
-            noteGestureAckFailed();
-            return;
-        }
-        cancelGestureAckTimer();
-        gestureAckTimeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
-            gestureAckTimeoutCancel = null;
-            onGestureAckTimeout(nonce);
-        });
-        try {
-            gestureCall(
-                GESTURE_SERVICE, GESTURE_OBJECT, GESTURE_INTERFACE,
-                GESTURE_ACK_METHOD, gestureAckRequest(ack.instance, ack.serial), (reply: unknown) => {
-                    onGestureAckReply(nonce, reply);
-                },
-            );
-        } catch (error) {
-            void error;
-            // Synchronous transport throw counts as a failed attempt (never
-            // a silent wedge): retry on the timeout cadence while attempts
-            // remain, else abandon as unknown.
-            cancelGestureAckTimer();
-            noteGestureAckFailed();
-        }
-    };
-    // One failed ack attempt (timeout or synchronous throw): retry the
-    // exact identity on the fast cadence while attempts remain, then retain
-    // the exact pending ack and retry at the host-deadline cadence (never
-    // abandoned while core-settled, never a hot loop).
-    const noteGestureAckFailed = (): void => {
-        const ack = gestureAckPending;
-        if (ack === null || stopped) {
-            return;
-        }
-        if (state.boundGen === null || state.boundGen !== ack.gen) {
-            return;
-        }
-        ack.attempts += 1;
-        if (ack.attempts > GESTURE_ACK_MAX_ATTEMPTS) {
-            scheduleGestureAckHostRetry();
-            return;
-        }
-        cancelGestureAckTimer();
-        gestureAckTimeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
-            gestureAckTimeoutCancel = null;
-            onGestureAckTimeout(ack.nonce);
-        });
-    };
-    const onGestureAckTimeout = (nonce: number): void => {
-        const ack = gestureAckPending;
-        if (ack === null || stopped || nonce !== ack.nonce) {
-            return;
-        }
-        if (state.boundGen === null || state.boundGen !== ack.gen) {
-            return;
-        }
-        log("omnitiler:world:gesture-ack-timeout recovery=retry-bounded");
-        ack.attempts += 1;
-        if (ack.attempts > GESTURE_ACK_MAX_ATTEMPTS) {
-            scheduleGestureAckHostRetry();
-            return;
-        }
-        sendGestureAck();
-    };
+    }
     // Fast attempts exhausted with no native answer: the native FIFO head
     // still blocks future gestures, so the exact pending ack persists and
     // retries at the existing 25 s host-deadline cadence until the native
@@ -5657,6 +5599,45 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // Host-cadence retry keeps the exact pending identity: attempts
             // stay past the fast bound so every later failure returns here.
             sendGestureAck();
+        });
+    };
+    const onGestureAckTimeout = (nonce: number): void => {
+        const ack = gestureAckPending;
+        if (ack === null || stopped || nonce !== ack.nonce) {
+            return;
+        }
+        if (state.boundGen === null || state.boundGen !== ack.gen) {
+            return;
+        }
+        log("omnitiler:world:gesture-ack-timeout recovery=retry-bounded");
+        ack.attempts += 1;
+        if (ack.attempts > GESTURE_ACK_MAX_ATTEMPTS) {
+            scheduleGestureAckHostRetry();
+            return;
+        }
+        sendGestureAck();
+    };
+    // One failed ack attempt (timeout or synchronous throw): retry the
+    // exact identity on the fast cadence while attempts remain, then retain
+    // the exact pending ack and retry at the host-deadline cadence (never
+    // abandoned while core-settled, never a hot loop).
+    const noteGestureAckFailed = (): void => {
+        const ack = gestureAckPending;
+        if (ack === null || stopped) {
+            return;
+        }
+        if (state.boundGen === null || state.boundGen !== ack.gen) {
+            return;
+        }
+        ack.attempts += 1;
+        if (ack.attempts > GESTURE_ACK_MAX_ATTEMPTS) {
+            scheduleGestureAckHostRetry();
+            return;
+        }
+        cancelGestureAckTimer();
+        gestureAckTimeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
+            gestureAckTimeoutCancel = null;
+            onGestureAckTimeout(ack.nonce);
         });
     };
     // Terminal ack reply: adopt the returned next snapshot regardless of
@@ -5756,6 +5737,54 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         state.invalidate();
         scheduleDispatch();
     };
+
+    // Exact pending ack plumbing: one outstanding ack, generation- plus
+    // nonce-fenced. Retries are idempotent (the native side retires the
+    // head terminal on exact {instance, serial} match only; a mismatch is a
+    // no-op returning the current snapshot), so a retried ack can never
+    // double-retire.
+    function sendGestureAck(): void {
+        const ack = gestureAckPending;
+        if (ack === null || stopped) {
+            return;
+        }
+        if (state.boundGen === null || state.boundGen !== ack.gen) {
+            return;
+        }
+        // Every send owns a fresh nonce: a superseded attempt's late
+        // callback can never adopt beside the live attempt.
+        gestureAckNonce += 1;
+        ack.nonce = gestureAckNonce;
+        const nonce = ack.nonce;
+        if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
+            worldTraceProbes.get(state)?.noteGestureAckSend(ack, nonce);
+        }
+        const gestureCall = resolveGestureCallDbus();
+        if (gestureCall === null) {
+            noteGestureAckFailed();
+            return;
+        }
+        cancelGestureAckTimer();
+        gestureAckTimeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
+            gestureAckTimeoutCancel = null;
+            onGestureAckTimeout(nonce);
+        });
+        try {
+            gestureCall(
+                GESTURE_SERVICE, GESTURE_OBJECT, GESTURE_INTERFACE,
+                GESTURE_ACK_METHOD, gestureAckRequest(ack.instance, ack.serial), (reply: unknown) => {
+                    onGestureAckReply(nonce, reply);
+                },
+            );
+        } catch (error) {
+            void error;
+            // Synchronous transport throw counts as a failed attempt (never
+            // a silent wedge): retry on the timeout cadence while attempts
+            // remain, else abandon as unknown.
+            cancelGestureAckTimer();
+            noteGestureAckFailed();
+        }
+    }
     // Exact-identity + response-binding match between the core-retained
     // gesture terminal plus broker-pinned terminal association and the
     // CURRENT pending native FIFO head (never flight.gesture or current
@@ -5973,15 +6002,17 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // auto-retries and never applies, waiting for the next accepted reply.
     // Obsolete and old-generation replies grant nothing.
     let intentWriteBusy = false;
-    interface IntentPendingApply {
-        readonly run: () => void;
-        readonly gen: string;
-        readonly watermark: string;
-        readonly rev: string;
-        readonly settingsRev: string | null;
-        readonly drain: DrainState | null;
-    }
-    let intentPendingApply: IntentPendingApply | null = null;
+    // A wake owed a capture drains at flight end: every sendCapture tail
+    // calls this after its existing recovery. It fires only when no
+    // flight owns the wire anymore; sendCapture consumes the flag on start
+    // (exactly one follow-up capture per owed wake, never a retry storm).
+    const wakeFollowup = (): void => {
+        if (!stopped && state.inFlight === null && (wakePendingCapture || readyCrossing() !== undefined)) {
+            wakePendingCapture = false;
+            scheduleDispatch();
+        }
+    };
+
     // Freshness gate for the dependent native write: revalidate the exact
     // accepted reply still owns the current generation, settings, revision,
     // and native watermark. False drops the apply with the same catchup
@@ -6068,6 +6099,117 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         return true;
     };
+    // A held sealed cut may be resent only after a new complete observation
+    // proves this exact subject/selector roster; any accepted capture that
+    // advanced the broker floor voids the frozen cut under that rule.
+    const sealSubject = (observation: WorldObservation): string | null => {
+        if (observation.localInvalidWatermark === null || !observation.complete || !observation.foregroundKnown ||
+            observation.topology.some((view) => !view.complete)) return null;
+        return JSON.stringify([
+            observation.focusedGlobal, observation.actionForeground, observation.mode, observation.hostOwned,
+            observation.topology.map(({ out, order, current }) => [out, order, current]),
+            observation.windowFacts.map((win) => [win.win, win.out, win.desktops, win.minimized, win.hidden,
+                win.onAllDesktops, win.wantsInput, win.managed, win.deleted, win.normalWindow, win.transient,
+                win.transientFor, win.dialog, win.modal, win.fullScreen, win.maximizeMode]),
+        ]);
+    };
+    // Prove the press-time subject/selector cut still matches a fresh
+    // complete observation before a fresh send at the current fence. Any
+    // accepted capture that advanced the broker's native watermark floor
+    // voids the frozen cut's original binding.
+    const proveSealContinuity = (seal: Seal): boolean => {
+        if (seal.subject === null || !subjectSignalsCovered || seal.prefix.interrupted || subjectGuard !== seal.guard ||
+            state.focusChanges.mark() !== seal.prefix.through) return false;
+        const originalGen = state.boundGen;
+        ownScopeDepth += 1; // Hold every file/send while proof getters can reenter.
+        try {
+            const fresh = capture();
+            return fresh !== null && state.boundGen === originalGen &&
+                subjectGuard === seal.guard && state.focusChanges.mark() === seal.prefix.through &&
+                sealSubject(fresh) === seal.subject;
+        } finally {
+            ownScopeDepth -= 1;
+        }
+    };
+    const dropSealIntents = (seal: Seal, reason: string): void => {
+        let count = 0;
+        for (let index = pendingInline.length - 1; index >= 0; index -= 1) {
+            if (pendingInline[index]?.seal === seal) {
+                pendingInline.splice(index, 1);
+                count += 1;
+            }
+        }
+        if (count > 0) log(`omnitiler:world:inline-dropped reason=${reason} seal=${seal.foreground} count=${count}`);
+    };
+    // A sealed cut the broker provably never admitted drops alone, never
+    // rotating the generation. Every later held seal's frozen cut was formed
+    // behind the dropped one, so it owes a fresh subject proof before send.
+    const oweHeldSealProofs = (): void => {
+        for (const entry of pendingInline) {
+            if (entry.seal !== undefined) entry.seal.proofOwed = true;
+        }
+    };
+    const dropSealAlone = (seal: Seal, reason: string): void => {
+        dropSealIntents(seal, reason);
+        oweHeldSealProofs();
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+    const resolveDrainUnapplied = (drain: DrainState, reason: string): void => {
+        if (queueFullDrain !== drain) return;
+        queueFullDrain = null;
+        cancelScheduledDrain();
+        if (drain.flightSource !== null) flightBatches.delete(drain.flightSource);
+        drain.flightSource = null;
+        if (stopped) return;
+        if (drain.seal !== null) {
+            // The refused press cut was never admitted: queue-full refused
+            // the whole capture and this drain never applied it. The held
+            // cut drops alone; later cuts owe a fresh proof before send.
+            log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=seal-drop`);
+            dropSealAlone(drain.seal, `drain-unapplied-${reason}`);
+            return;
+        }
+        for (const intent of drain.intents) intent.sent = false;
+        log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=fresh-capture intents=${drain.intents.length}`);
+        state.dirty = true;
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+    const resolveDrainApplied = (drain: DrainState): void => {
+        if (queueFullDrain !== drain) return;
+        queueFullDrain = null;
+        cancelScheduledDrain();
+        if (drain.flightSource !== null) flightBatches.delete(drain.flightSource);
+        drain.flightSource = null;
+        const seals: Seal[] = [];
+        for (const entry of pendingInline) {
+            if (entry.seal !== undefined && !seals.includes(entry.seal)) seals.push(entry.seal);
+        }
+        for (const seal of seals) {
+            if (!proveSealContinuity(seal)) {
+                if (seal === drain.seal) {
+                    // The refused press cut can no longer be proven, but the
+                    // broker definitively refused its capture: drop it alone
+                    // and keep checking every later held cut.
+                    log(`omnitiler:world:inline-drain-unproven seal=${seal.foreground} recovery=seal-drop`);
+                    dropSealAlone(seal, "drain-unproven");
+                    continue;
+                }
+                // A later unsent seal's own cut is unproven; drop only it.
+                dropSealAlone(seal, "drain-tail-unproven");
+                continue;
+            }
+            seal.proofOwed = true;
+            log(`omnitiler:world:inline-drain-applied seal=${seal.foreground} proof=first-subject-unchanged`);
+        }
+        if (drain.seal !== null) drain.seal.fullDrained = true;
+        for (const intent of drain.intents) {
+            intent.fullDrained = true;
+            intent.sent = false;
+        }
+        state.dirty = true;
+        if (pendingInline.length > 0) scheduleDrain();
+    };
+
     // A drain resolution must survive exactly as long as the held apply it
     // anchored; replacing or dropping that apply abandons the drain first.
     const holdIntentApply = (next: IntentPendingApply | null): void => {
@@ -6130,6 +6272,66 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             resumeIntentApply();
         });
     };
+    const currentScopeId = (): string => {
+        const out = activeOutputName();
+        if (out === null) {
+            return "";
+        }
+        const obs = route.observeForCommand();
+        const topo = obs?.topology.find((t) => t.out === out);
+        const native = topo?.current ?? "";
+        if (native === "") {
+            return "";
+        }
+        // Stable core logical id for commands (v4 commands name logical
+        // workspaces, never native desktop ids): resolve through the
+        // converged core mapping only. Unmapped natives fail closed (never
+        // an invented logical); outstanding local receipts prove nothing
+        // until the core publishes the bind.
+        try {
+            const key = bindingKey(out, native);
+            const bound = logicalOfNative.get(key);
+            if (bound !== undefined && bound.logical !== "") {
+                return bound.logical;
+            }
+        } catch (error) {
+            void error;
+        }
+        return "";
+    };
+    // Planner-owned tiling snapshot (D2): the last ready reply's tiling mode
+    // for the current scope plus the live saved default. No TS policy:
+    // without an accepted reply the scope reports the saved default as the
+    // tiled seed.
+    const getWorkspaceTilingSnapshot = (): { scope: string; tiled: boolean; defaultTiled: boolean } => {
+        const scope = currentScopeId();
+        const saved = settings.readDefaultTiled();
+        if (scope === "") {
+            return { scope: "", tiled: saved, defaultTiled: saved };
+        }
+        const out = activeOutputName();
+        const last = state.lastReply;
+        if (last !== null) {
+            for (const ws of last.workspaces) {
+                // One native binding may repeat per output: scope
+                // the match to the active output, never a same-native row
+                // from another output. Rows are keyed by stable core
+                // logical id, never the native binding.
+                if (ws.id === scope && (out === null || ws.out === out)) {
+                    return { scope, tiled: ws.mode !== "floating", defaultTiled: saved };
+                }
+            }
+            if (out !== null) {
+                for (const o of last.outputs) {
+                    if (o.out === out && (o.view === scope || o.view === "")) {
+                        return { scope, tiled: o.mode !== "floating", defaultTiled: saved };
+                    }
+                }
+            }
+        }
+        return { scope, tiled: saved, defaultTiled: saved };
+    };
+
     // Bind outcomes already included in the accepted publication before
     // convergence, native actuation and drain scheduling.
     const postAcceptCapture = (
@@ -6871,11 +7073,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     // cancel). Full-state remains the policy path: this
                     // only submits a core command, never tiles. Scope and
                     // gesture come from the actual current capture.
-                    try {
-                        native.pollPendingUnfloat(fresh, gestureActive());
-                    } catch (error) {
-                        void error;
-                    }
+                    pollPendingUnfloat(fresh);
                     if (overrides.onWorkspaceTilingChanged !== undefined) {
                         try {
                             overrides.onWorkspaceTilingChanged(getWorkspaceTilingSnapshot());
@@ -6984,31 +7182,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // (WAIT_HOST_DEADLINE_MS) and persists the exact pending envelope
     // until the same terminal settles, rotates, or stops. No busy loop:
     // at most one retry timer lives at a time.
-    let terminalCaptureRetry: {
-        envelope: string; source: string; watermark: string;
-        gesture: { instance: string; serial: string; win: string };
-        closedToken: ClosedEvidenceToken | null;
-        focusChangesCut: FocusChangesCut | null;
-        delivered: WorldAttemptLanes;
-        attempts: number;
-        timerCancel: (() => void) | null;
-    } | null = null;
-    const TERMINAL_CAPTURE_MAX_RETRIES = 2;
-    // Last envelope source resolved by a VALID definitive broker reply
-    // (accepted, stale-but-parsed, or in-band rejection). Transport loss
-    // and invalid data (non-string, oversize, malformed) never resolve
-    // the replay obligation: the same terminal stays pending and the
-    // bounded cadence above still recovers it. Reset on generation
-    // rotation and stop.
-    let lastResolvedCaptureSource: string | null = null;
-    const clearTerminalCaptureRetry = (): void => {
-        try {
-            terminalCaptureRetry?.timerCancel?.();
-        } catch (error) {
-            void error;
-        }
-        terminalCaptureRetry = null;
-    };
 
     // One capture flight: the inner report is ALWAYS commandless (the broker
     // stamps the drained queued command itself). Fresh-source correlation
@@ -7060,40 +7233,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             ? { instance: raw.instance, serial: raw.serial, win: raw.win } : null;
     };
 
-    // A held sealed cut may be resent only after a new complete observation
-    // proves this exact subject/selector roster; any accepted capture that
-    // advanced the broker floor voids the frozen cut under that rule.
-    const sealSubject = (observation: WorldObservation): string | null => {
-        if (observation.localInvalidWatermark === null || !observation.complete || !observation.foregroundKnown ||
-            observation.topology.some((view) => !view.complete)) return null;
-        return JSON.stringify([
-            observation.focusedGlobal, observation.actionForeground, observation.mode, observation.hostOwned,
-            observation.topology.map(({ out, order, current }) => [out, order, current]),
-            observation.windowFacts.map((win) => [win.win, win.out, win.desktops, win.minimized, win.hidden,
-                win.onAllDesktops, win.wantsInput, win.managed, win.deleted, win.normalWindow, win.transient,
-                win.transientFor, win.dialog, win.modal, win.fullScreen, win.maximizeMode]),
-        ]);
-    };
-
-    // Prove the press-time subject/selector cut still matches a fresh
-    // complete observation before a fresh send at the current fence. Any
-    // accepted capture that advanced the broker's native watermark floor
-    // voids the frozen cut's original binding.
-    const proveSealContinuity = (seal: Seal): boolean => {
-        if (seal.subject === null || !subjectSignalsCovered || seal.prefix.interrupted || subjectGuard !== seal.guard ||
-            state.focusChanges.mark() !== seal.prefix.through) return false;
-        const originalGen = state.boundGen;
-        ownScopeDepth += 1; // Hold every file/send while proof getters can reenter.
-        try {
-            const fresh = capture();
-            return fresh !== null && state.boundGen === originalGen &&
-                subjectGuard === seal.guard && state.focusChanges.mark() === seal.prefix.through &&
-                sealSubject(fresh) === seal.subject;
-        } finally {
-            ownScopeDepth -= 1;
-        }
-    };
-
     // The broker raises its per-adapter native watermark floor on every
     // accepted capture, ready:false bootstraps included. A held sealed cut
     // frozen below the accepted fence can no longer ride its press-time
@@ -7109,7 +7248,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
     };
 
-    const sealRegisteredPress = (expected: string | undefined): Seal | undefined => {
+    function sealRegisteredPress(expected: string | undefined): Seal | undefined {
         const gen = state.boundGen;
         if (gen === null || !pressIsCurrent()) return undefined;
         const tail = pendingInline[pendingInline.length - 1]?.seal;
@@ -7132,7 +7271,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const maxClock = "18446744073709551615";
         const inner = frozen.report.encode({ events, after: maxClock });
         if (inner === null) return undefined;
-        const bytes = utf8ByteLength(buildCaptureEnvelope(adapter, gen, "src-00000000000-0000000", maxClock, watermark, inner));
+        const bytes = utf8ByteLength(buildCaptureEnvelope(adapter!, gen, "src-00000000000-0000000", maxClock, watermark, inner));
         if (bytes > WORLD_MAX_REQUEST_BYTES) return undefined;
         const subject = subjectSignalsCovered ? sealSubject(observation) : null;
         const retainedBytes = bytes + (subject === null ? 0 : utf8ByteLength(subject));
@@ -7162,7 +7301,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gesture: terminalOf(observation), foreground: observation.focusedGlobal, trace,
             subject, torn: observation.localInvalidWatermark === null,
         };
-    };
+    }
 
     const retireIntents = (intents: ReadonlyArray<InlineIntent>): void => {
         for (const intent of intents) {
@@ -7178,32 +7317,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (index >= 0) pendingInline.splice(index, 1);
         }
         log(`omnitiler:world:inline-dropped reason=${reason} count=${intents.length} first=${intents[0]?.clientCmd ?? ""}`);
-    };
-
-    const dropSealIntents = (seal: Seal, reason: string): void => {
-        let count = 0;
-        for (let index = pendingInline.length - 1; index >= 0; index -= 1) {
-            if (pendingInline[index]?.seal === seal) {
-                pendingInline.splice(index, 1);
-                count += 1;
-            }
-        }
-        if (count > 0) log(`omnitiler:world:inline-dropped reason=${reason} seal=${seal.foreground} count=${count}`);
-    };
-
-    // A sealed cut the broker provably never admitted drops alone, never
-    // rotating the generation. Every later held seal's frozen cut was formed
-    // behind the dropped one, so it owes a fresh subject proof before send.
-    const oweHeldSealProofs = (): void => {
-        for (const entry of pendingInline) {
-            if (entry.seal !== undefined) entry.seal.proofOwed = true;
-        }
-    };
-
-    const dropSealAlone = (seal: Seal, reason: string): void => {
-        dropSealIntents(seal, reason);
-        oweHeldSealProofs();
-        if (pendingInline.length > 0) scheduleDrain();
     };
 
     const sendCapture = (
@@ -7572,63 +7685,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         discover();
     };
 
-    const resolveDrainUnapplied = (drain: DrainState, reason: string): void => {
-        if (queueFullDrain !== drain) return;
-        queueFullDrain = null;
-        cancelScheduledDrain();
-        if (drain.flightSource !== null) flightBatches.delete(drain.flightSource);
-        drain.flightSource = null;
-        if (stopped) return;
-        if (drain.seal !== null) {
-            // The refused press cut was never admitted: queue-full refused
-            // the whole capture and this drain never applied it. The held
-            // cut drops alone; later cuts owe a fresh proof before send.
-            log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=seal-drop`);
-            dropSealAlone(drain.seal, `drain-unapplied-${reason}`);
-            return;
-        }
-        for (const intent of drain.intents) intent.sent = false;
-        log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=fresh-capture intents=${drain.intents.length}`);
-        state.dirty = true;
-        if (pendingInline.length > 0) scheduleDrain();
-    };
-
-    const resolveDrainApplied = (drain: DrainState): void => {
-        if (queueFullDrain !== drain) return;
-        queueFullDrain = null;
-        cancelScheduledDrain();
-        if (drain.flightSource !== null) flightBatches.delete(drain.flightSource);
-        drain.flightSource = null;
-        const seals: Seal[] = [];
-        for (const entry of pendingInline) {
-            if (entry.seal !== undefined && !seals.includes(entry.seal)) seals.push(entry.seal);
-        }
-        for (const seal of seals) {
-            if (!proveSealContinuity(seal)) {
-                if (seal === drain.seal) {
-                    // The refused press cut can no longer be proven, but the
-                    // broker definitively refused its capture: drop it alone
-                    // and keep checking every later held cut.
-                    log(`omnitiler:world:inline-drain-unproven seal=${seal.foreground} recovery=seal-drop`);
-                    dropSealAlone(seal, "drain-unproven");
-                    continue;
-                }
-                // A later unsent seal's own cut is unproven; drop only it.
-                dropSealAlone(seal, "drain-tail-unproven");
-                continue;
-            }
-            seal.proofOwed = true;
-            log(`omnitiler:world:inline-drain-applied seal=${seal.foreground} proof=first-subject-unchanged`);
-        }
-        if (drain.seal !== null) drain.seal.fullDrained = true;
-        for (const intent of drain.intents) {
-            intent.fullDrained = true;
-            intent.sent = false;
-        }
-        state.dirty = true;
-        if (pendingInline.length > 0) scheduleDrain();
-    };
-
     const dropInlineBatch = (batch: FlightBatch, reason: string): void => {
         if (batch.drain !== null) {
             resolveDrainUnapplied(batch.drain, reason);
@@ -7891,10 +7947,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // Transmit one capture envelope with its bound flight: timeout plus the
     // full DescribeWorld reply handling. Shared by fresh sends and by the
     // bounded same-envelope terminal retry above.
-    const transmitCapture = (
+    function transmitCapture(
         envelope: string, flight: CaptureFlight, headOp: string | null, observation: TraceObservation | null,
         replay = false, observedCrossing?: CrossingArrival,
-    ): void => {
+    ): void {
         if (stopped || state.boundGen === null) {
             return;
         }
@@ -8403,13 +8459,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             maybeRetryTerminalCapture(envelope, flight);
             wakeFollowup();
         }
-    };
+    }
 
     // Reentrancy fence: dispatch captures only after inline work settles,
     // and a nested scheduling callback must not start a second capture
     // while the outer dispatch owns the turn.
     let dispatchActive = false;
-    const dispatch = (isCatchup: boolean, crossing?: CrossingArrival): void => {
+    function dispatch(isCatchup: boolean, crossing?: CrossingArrival): void {
         void isCatchup;
         if (stopped || state.boundGen === null || discoverOutstanding) {
             return;
@@ -8594,18 +8650,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         } finally {
             dispatchActive = false;
         }
-    };
-
-    // A wake owed a capture drains at flight end: every sendCapture tail
-    // calls this after its existing recovery. It fires only when no
-    // flight owns the wire anymore; sendCapture consumes the flag on start
-    // (exactly one follow-up capture per owed wake, never a retry storm).
-    const wakeFollowup = (): void => {
-        if (!stopped && state.inFlight === null && (wakePendingCapture || readyCrossing() !== undefined)) {
-            wakePendingCapture = false;
-            scheduleDispatch();
-        }
-    };
+    }
 
     // One outstanding long-held WaitWorldWake for the current generation.
     // Re-arm FIRST on every terminal wait reply (before dispatching): the
@@ -8616,101 +8661,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // command wakes the adapter with zero native events and a bound
     // deadline never triggers a handshake; only an unbound generation
     // rediscovers from the watchdog (a held generation stands down).
-    const armWait = (): void => {
-        if (stopped || waitOutstanding || waitHoldForDiscovery) {
-            return;
-        }
-        if (state.boundGen === null || discoverOutstanding) {
-            return;
-        }
-        const gen = state.boundGen;
-        waitNonceCounter += 1;
-        let rand = "0";
-        try {
-            rand = Math.floor(Math.random() * 0x100000000).toString(36);
-        } catch (error) {
-            void error;
-            rand = "0";
-        }
-        const nonce = `wait-${waitNonceCounter.toString(36)}-${rand}`;
-        waitNonce = nonce;
-        waitGen = gen;
-        waitOutstanding = true;
-        const payload = buildWaitRequest(adapter, gen, nonce, waitCursor);
-        if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
-            // Unreachable with bounded fields; fail closed without a loop.
-            waitOutstanding = false;
-            return;
-        }
-        let settled = false;
-        waitWatchdogCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
-            if (settled || stopped || nonce !== waitNonce) {
-                return;
-            }
-            settled = true;
-            waitOutstanding = false;
-            waitWatchdogCancel = null;
-            if (state.boundGen === null) {
-                // Unbound: no wait to re-arm, rediscover instead
-                // (guarded against a duplicate in-flight discover).
-                log("omnitiler:world:wait-host-timeout recovery=rediscover");
-                if (!discoverOutstanding) {
-                    discover();
-                }
-                armWait();
-                return;
-            }
-            if (waitHoldForDiscovery) {
-                // Held for a superseded generation without fresh mismatch
-                // proof: a held flag alone never authorizes a bound
-                // handshake, so the wait stands down. The outstanding
-                // discovery round (or a future mismatch proof on another
-                // lane) owns recovery; event-driven captures still prove a
-                // rotation through their own mismatch path.
-                log("omnitiler:world:wait-host-timeout recovery=held-stand-down");
-                return;
-            }
-            // Bound host deadline: the generation still holds, so the wait
-            // ONLY re-arms with the same cursor. A bound wait timeout is
-            // transport silence, never a handshake trigger: handshakes send
-            // only while unbound or on generation-mismatch.
-            log("omnitiler:world:wait-host-timeout recovery=rearm");
-            armWait();
-        });
-        log(`omnitiler:world:wait nonce=${token(nonce)} nwinv=${state.currentInvalid} cursor=${token(waitCursor)}`);
-        try {
-            (callDbus as NonNullable<WorldEntryOverrides["callDbus"]>)(
-                WORLD_DBUS_SERVICE, WORLD_DBUS_OBJECT, WORLD_DBUS_INTERFACE,
-                WORLD_WAIT_METHOD, payload, (reply: unknown) => {
-                    if (settled || stopped || nonce !== waitNonce) {
-                        return;
-                    }
-                    settled = true;
-                    const cancel = waitWatchdogCancel;
-                    waitWatchdogCancel = null;
-                    try {
-                        cancel?.();
-                    } catch (error) {
-                        void error;
-                    }
-                    onWaitReply(nonce, gen, reply);
-                },
-            );
-        } catch (error) {
-            void error;
-            settled = true;
-            waitOutstanding = false;
-            try {
-                waitWatchdogCancel?.();
-            } catch (discardError) {
-                void discardError;
-            }
-            waitWatchdogCancel = null;
-            log("omnitiler:world:wait-transport recovery=host-deadline");
-            scheduleWaitRecovery();
-        }
-    };
-
     // Single host-bound wait recovery chain: at most one live 25 s
     // timer; scheduling while one lives keeps the original deadline (never
     // overwritten). On fire, only an unbound generation rediscovers
@@ -8719,14 +8669,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // authorizes one); otherwise the wait re-arms. Discovery success clears
     // the hold and arms the wait, so the chain always terminates
     // host-deadline causally.
-    const cancelWaitRecovery = (): void => {
-        try {
-            waitRetryCancel?.();
-        } catch (error) {
-            void error;
-        }
-        waitRetryCancel = null;
-    };
     const scheduleWaitRecovery = (): void => {
         if (stopped || waitRetryCancel !== null) {
             return;
@@ -8874,6 +8816,100 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         void dispatch(false);
     };
 
+    function armWait(): void {
+        if (stopped || waitOutstanding || waitHoldForDiscovery) {
+            return;
+        }
+        if (state.boundGen === null || discoverOutstanding) {
+            return;
+        }
+        const gen = state.boundGen;
+        waitNonceCounter += 1;
+        let rand = "0";
+        try {
+            rand = Math.floor(Math.random() * 0x100000000).toString(36);
+        } catch (error) {
+            void error;
+            rand = "0";
+        }
+        const nonce = `wait-${waitNonceCounter.toString(36)}-${rand}`;
+        waitNonce = nonce;
+        waitGen = gen;
+        waitOutstanding = true;
+        const payload = buildWaitRequest(adapter!, gen, nonce, waitCursor);
+        if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
+            // Unreachable with bounded fields; fail closed without a loop.
+            waitOutstanding = false;
+            return;
+        }
+        let settled = false;
+        waitWatchdogCancel = scheduleOnce(WAIT_HOST_DEADLINE_MS, () => {
+            if (settled || stopped || nonce !== waitNonce) {
+                return;
+            }
+            settled = true;
+            waitOutstanding = false;
+            waitWatchdogCancel = null;
+            if (state.boundGen === null) {
+                // Unbound: no wait to re-arm, rediscover instead
+                // (guarded against a duplicate in-flight discover).
+                log("omnitiler:world:wait-host-timeout recovery=rediscover");
+                if (!discoverOutstanding) {
+                    discover();
+                }
+                armWait();
+                return;
+            }
+            if (waitHoldForDiscovery) {
+                // Held for a superseded generation without fresh mismatch
+                // proof: a held flag alone never authorizes a bound
+                // handshake, so the wait stands down. The outstanding
+                // discovery round (or a future mismatch proof on another
+                // lane) owns recovery; event-driven captures still prove a
+                // rotation through their own mismatch path.
+                log("omnitiler:world:wait-host-timeout recovery=held-stand-down");
+                return;
+            }
+            // Bound host deadline: the generation still holds, so the wait
+            // ONLY re-arms with the same cursor. A bound wait timeout is
+            // transport silence, never a handshake trigger: handshakes send
+            // only while unbound or on generation-mismatch.
+            log("omnitiler:world:wait-host-timeout recovery=rearm");
+            armWait();
+        });
+        log(`omnitiler:world:wait nonce=${token(nonce)} nwinv=${state.currentInvalid} cursor=${token(waitCursor)}`);
+        try {
+            (callDbus as NonNullable<WorldEntryOverrides["callDbus"]>)(
+                WORLD_DBUS_SERVICE, WORLD_DBUS_OBJECT, WORLD_DBUS_INTERFACE,
+                WORLD_WAIT_METHOD, payload, (reply: unknown) => {
+                    if (settled || stopped || nonce !== waitNonce) {
+                        return;
+                    }
+                    settled = true;
+                    const cancel = waitWatchdogCancel;
+                    waitWatchdogCancel = null;
+                    try {
+                        cancel?.();
+                    } catch (error) {
+                        void error;
+                    }
+                    onWaitReply(nonce, gen, reply);
+                },
+            );
+        } catch (error) {
+            void error;
+            settled = true;
+            waitOutstanding = false;
+            try {
+                waitWatchdogCancel?.();
+            } catch (discardError) {
+                void discardError;
+            }
+            waitWatchdogCancel = null;
+            log("omnitiler:world:wait-transport recovery=host-deadline");
+            scheduleWaitRecovery();
+        }
+    }
 
     // Per-window homing subscriptions (approach2/5 native drag/send
     // adoption, pin ab7df7cc): `Window::outputChanged`, window
@@ -9239,71 +9275,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         void error;
     }
 
-
-
-
-
-    // Planner-owned tiling snapshot (D2): the last ready reply's tiling mode
-    // for the current scope plus the live saved default. No TS policy:
-    // without an accepted reply the scope reports the saved default as the
-    // tiled seed.
-    const getWorkspaceTilingSnapshot = (): { scope: string; tiled: boolean; defaultTiled: boolean } => {
-        const scope = currentScopeId();
-        const saved = settings.readDefaultTiled();
-        if (scope === "") {
-            return { scope: "", tiled: saved, defaultTiled: saved };
-        }
-        const out = activeOutputName();
-        const last = state.lastReply;
-        if (last !== null) {
-            for (const ws of last.workspaces) {
-                // One native binding may repeat per output: scope
-                // the match to the active output, never a same-native row
-                // from another output. Rows are keyed by stable core
-                // logical id, never the native binding.
-                if (ws.id === scope && (out === null || ws.out === out)) {
-                    return { scope, tiled: ws.mode !== "floating", defaultTiled: saved };
-                }
-            }
-            if (out !== null) {
-                for (const o of last.outputs) {
-                    if (o.out === out && (o.view === scope || o.view === "")) {
-                        return { scope, tiled: o.mode !== "floating", defaultTiled: saved };
-                    }
-                }
-            }
-        }
-        return { scope, tiled: saved, defaultTiled: saved };
-    };
-
-    const currentScopeId = (): string => {
-        const out = activeOutputName();
-        if (out === null) {
-            return "";
-        }
-        const obs = route.observeForCommand();
-        const topo = obs?.topology.find((t) => t.out === out);
-        const native = topo?.current ?? "";
-        if (native === "") {
-            return "";
-        }
-        // Stable core logical id for commands (v4 commands name logical
-        // workspaces, never native desktop ids): resolve through the
-        // converged core mapping only. Unmapped natives fail closed (never
-        // an invented logical); outstanding local receipts prove nothing
-        // until the core publishes the bind.
-        try {
-            const key = bindingKey(out, native);
-            const bound = logicalOfNative.get(key);
-            if (bound !== undefined && bound.logical !== "") {
-                return bound.logical;
-            }
-        } catch (error) {
-            void error;
-        }
-        return "";
-    };
-
     // Authenticated generation discovery on start; restart/poison paths
     // re-enter through the generation-mismatch branch above. No null-gen
     // seed: hydration starts only after the real generation binds (the
@@ -9322,7 +9293,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const id = activeWindowId();
         return id === null ? null : liveRefById(id);
     };
-
 
     // Synchronous native state toggles (float/sticky/maximize/fullscreen)
     // live in world-native; created here once every accessor they close
@@ -9368,6 +9338,26 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             }
         },
     });
+    // Deferred B9 attempt lifetime: any terminal report failure ends the
+    // attempt narrowly (no retry, no replay); a later explicit press may
+    // retry. Stale replies are excluded (no report arrived; the boundary
+    // report is still ahead and its guards decide). `native` is declared
+    // above; every call runs after initialization.
+    function killPending(cause: string): void {
+        try {
+            native.cancelPendingUnfloat(cause);
+        } catch (error) {
+            void error;
+        }
+    }
+    function pollPendingUnfloat(fresh: WorldObservation): void {
+        try {
+            native.pollPendingUnfloat(fresh, gestureActive());
+        } catch (error) {
+            void error;
+        }
+    }
+
     // Newer explicit input supersedes the deferred B9 attempt from here
     // on (all command traffic flows through the hooked submitCommand
     // above; the native toggles below cancel explicitly).

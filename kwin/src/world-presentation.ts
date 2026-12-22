@@ -437,7 +437,7 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
     // failure); recovery needs no native event beyond the deadline itself.
     // A stale timeout (superseded flight, rotation, or stop) never clears a
     // newer flight: the nonce plus generation fence first.
-    const onWatchdog = (nonce: number, gen: string, req: string): void => {
+    function onWatchdog(nonce: number, gen: string, req: string): void {
         watchdogCancel = null;
         if (stopped || inFlight === null || nonce !== inFlight.nonce) {
             return;
@@ -450,9 +450,9 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
         hideRendered();
         dirty = true;
         pump();
-    };
+    }
 
-    const onReadReply = (nonce: number, gen: string, req: string, reply: unknown): void => {
+    function onReadReply(nonce: number, gen: string, req: string, reply: unknown): void {
         if (stopped || inFlight === null || nonce !== inFlight.nonce) {
             // Stale completion (superseded read or rotated generation):
             // never paints, never clears newer state.
@@ -648,7 +648,7 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
             dirty = true;
             pump();
         }
-    };
+    }
 
     const notifyGeneration = (gen: string | null): void => {
         if (stopped || env.isStopped()) {

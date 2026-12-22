@@ -74,6 +74,10 @@ describe("world entry probe compile-time stripping", () => {
             args.push(`--define:__OMNITILER_SOURCE_REV__=${JSON.stringify("a".repeat(40))}`);
         }
         execFileSync("npx", args, { cwd: process.cwd(), stdio: "pipe" });
+        if (variant !== "ordinary") {
+            const warnings = execFileSync(process.execPath, ["tests/qv4-lexical-check.mjs", outFile], { encoding: "utf8" });
+            assert.equal(warnings, "", `${variant} bundle has QV4 used-before-declaration warnings:\n${warnings}`);
+        }
         return readFileSync(outFile, "utf8");
     }
 
