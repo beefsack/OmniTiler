@@ -129,6 +129,14 @@ jobs:
       - name: Native settings tests
         run: nix build -j1 --cores 4 .#checks.x86_64-linux.native-settings-tests --print-build-logs
 
+  nix-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build and test the core Nix package
+        run: nix build --no-link --print-build-logs .#tray
+
   licenses:
     runs-on: ubuntu-latest
     steps:
