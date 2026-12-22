@@ -79,10 +79,11 @@
 ### Shared app menu
 - Decision: Every platform uses the same items, order and labels: conflict warning (only when there is one), status, `Tile current workspace`, `New workspaces: Tiled` / `New workspaces: Floating`, workspaces grouped by output, `Settings...`, and `Quit` where supported. Only the conflict label may name the platform. An item is disabled when its state is unknown. Core defines the labels, order and state rules; GNOME's copy is tested against the same fixture. Windows `Stop` becomes `Quit`; the `omnitiler stop` command is unchanged. The KDE workspace list needs a new tray route and is decided separately.
 - Quit: Windows and macOS only. KDE and GNOME omit it because the desktop owns the component's lifecycle: KWin reloads enabled scripts on config changes, and disabling a GNOME extension persists across logins. Use the desktop's own extension or script settings there.
+- Labels: with two or more displays listed, head each group `Display N`, numbered left to right, then top to bottom, then primary first, then by stable identity. Displays with unknown positions come last. With one display listed, show no heading. Never show a native output name, or use a display number as identity. Label workspaces `Workspace N` using their real number. Append ` (occupancy unknown)` when occupancy is unknown, otherwise ` (spare)` for a proven trailing spare. An action that adds a workspace is `New workspace`; when occupancy is unknown it gains the same suffix and is disabled. A native fullscreen space without a number is `Fullscreen`.
 - Why: [Consistency](../principles.md#consistency); separately maintained menus had already drifted in wording, order and content.
 - Rejected: composing the menu in the broker (puts UI text in the world contract); `Quit` on KDE and GNOME as a persistent disable (same word, different behaviour); per-platform labels without a shared check.
 - Assumes / revisit if: either Linux host gains a session-only stop.
-- Status: active, User 2026-12-22.
+- Status: active, User 2026-12-22; labels User 2026-12-23.
 - Evidence: KWin `v6.8.1:src/scripting/scripting.cpp` connects `Workspace::configChanged` to `Scripting::start`, which loads every enabled script.
 
 ### Windows tray, pager and first run
