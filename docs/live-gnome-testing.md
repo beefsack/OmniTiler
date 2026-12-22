@@ -687,7 +687,7 @@ the user's observations.
 | Primary-only, dynamic off | Pass for growth: sends past the last of four workspaces added a trailing spare each time, ending at seven. |
 | All outputs, dynamic off and on | Pass: both outputs followed the selector. Turning dynamic on pruned seven workspaces to four at once, with every fixture still on its own workspace. |
 | Setting toggles | Pass: each toggle of either Mutter key produced a fresh binding in under 0.2 s with tiles unchanged. |
-| User sticky | Pass on the primary and secondary for following workspace switches, and for retiling only on the current workspace when unpinned. Failed for size: a tiled fixture that had never floated kept its tile size instead of the [centred 60% placement](decisions/window-state.md#fullscreen-and-maximize-overlays). Fixed in [`bd97d87c`](https://github.com/beefsack/OmniTiler/commit/bd97d87cb8284417f74ab46f51ea1d276b42b8e1), not yet retested live. |
+| User sticky | Pass on the primary and secondary for following workspace switches, and for retiling only on the current workspace when unpinned. Failed for size: a tiled fixture that had never floated kept its tile size instead of the [centred 60% placement](decisions/window-state.md#sticky-floating). Fixed in [`bd97d87c`](https://github.com/beefsack/OmniTiler/commit/bd97d87cb8284417f74ab46f51ea1d276b42b8e1), not yet retested live. |
 | Maximize and restore | Pass: the fixture returned to its exact earlier size. |
 | Rebind | Pass: after changing the float shortcut while running, the old chord did nothing and the new one floated and retiled the window. |
 | Removing empty workspaces, dynamic off | Unverified: a fixture-scoped build reports unknown occupancy, so core rightly never removes a workspace. |
