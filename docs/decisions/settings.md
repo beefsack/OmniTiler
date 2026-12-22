@@ -86,6 +86,13 @@
 - Status: active, User 2026-12-22; labels User 2026-12-23.
 - Evidence: KWin `v6.8.1:src/scripting/scripting.cpp` connects `Workspace::configChanged` to `Scripting::start`, which loads every enabled script.
 
+### User-visible text and localisation
+- Decision: English only for now. Keep new text translatable: define it in a shared table or in one place per surface, not inline in layout code. Use whole phrases with named values, not joined fragments. Code acts on typed values, never on displayed text. Protocols carry codes and values, not UI sentences. Layouts allow for longer text. Logs, diagnostics and command-line output stay in English.
+- Why: a translation system before 0.1 would churn with the text, but text written without these limits is costly to translate later.
+- Rejected: adding a translation system or converting existing inline text before 0.1.
+- Assumes / revisit if: localisation is scheduled ([backlog](../backlog.md#post-01--02-deferred)).
+- Status: active, User 2026-12-23
+
 ### Windows tray, pager and first run
 - Decision: One normal owner owns one official Shell_NotifyIcon icon with stable GUID; both clicks open menu. TaskbarCreated revalidates/re-adds it; proof owners never create tray/prompt. Menu follows the [shared app menu](#shared-app-menu); Settings/conflict open singleton UI, Quit tears down and deletes icon with recovery-lease dead-owner cleanup. Explorer may initially place icon in overflow. Quit menu handler uses 50ms menu-thread check and EndMenu.
 - Why: not recorded.
