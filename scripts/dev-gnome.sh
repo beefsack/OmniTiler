@@ -6,6 +6,15 @@ uuid=omnitiler@omnitiler.com
 mode=
 scope=
 shortcut_recovery=
+# Foreground session (no explicit mode): bare = broker normal level,
+# verbose also enables extension debug-logging, trace adds OMNITILER_TRACE=1.
+fg_word= foreground=0 fg_stage_op=none
+planner_bus=com.omnitiler.Planner shell_bus=org.gnome.Shell
+debug_schema=org.gnome.shell.extensions.omnitiler receipt_file=.omnitiler-shell-receipt
+install= install_root=
+shell_pid= shell_start= rcpt_pid= rcpt_start=
+broker_pid= journal_pid= tail_pid= tee_pid= combined_log=
+debug_marker= enable_attempted=0 debug_armed=0
 die() { printf 'error: just dev-gnome: %s\n' "$*" >&2; exit 1; }
 autostart_name=omnitiler-gnome-shortcuts-recover.desktop
 autostart_template="$repo/packaging/autostart/$autostart_name"
@@ -78,6 +87,39 @@ mv_no_clobber() {
   [[ ! -e "$src" && ! -L "$src" ]] || return 1
   has_identity "$dest" "$expected"
 }
+bus_owner_pid() {
+  local name pid; name="$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s "$1" 2>/dev/null)" || return 1
+  name="${name##* }"; name="${name//\"/}"; [[ "$name" == :* ]] || return 1
+  pid="$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s "$name" 2>/dev/null)" || return 1
+  [[ "${pid##* }" =~ ^[0-9]+$ ]] && printf '%s\n' "${pid##* }"
+}
+proc_rest() { local s; s="$(</proc/$1/stat)" || return 1; printf '%s\n' "${s##*) }"; }
+proc_start() { local -a f=(); read -r -a f <<<"$(proc_rest "$1")" || return 1; [[ "${f[19]:-}" =~ ^[0-9]+$ ]] && printf '%s\n' "${f[19]}"; }
+pid_alive() { local r; r="$(proc_rest "$1")" || return 1; [[ "${r%% *}" != Z ]]; }
+resolve_shell() {
+  shell_pid="$(bus_owner_pid "$shell_bus")" || return 1; shell_start="$(proc_start "$shell_pid")" || return 1
+  case "$(readlink -- "/proc/$shell_pid/exe" 2>/dev/null)" in */gnome-shell|*/.gnome-shell-wrapped) ;; *) return 1 ;; esac
+}
+stop_pid() {
+  local pid="$1"; [[ -n "$pid" ]] || return 0
+  kill -TERM "$pid" 2>/dev/null || return 0; wait "$pid" 2>/dev/null || true
+}
+shell_known_path() { LC_ALL=C gnome-extensions info "$uuid" 2>/dev/null | sed -n 's/^[[:space:]]*Path:[[:space:]]*//p' | head -n 1 || true; }
+ext_state() { LC_ALL=C gnome-extensions info "$uuid" 2>/dev/null | sed -n 's/^[[:space:]]*State:[[:space:]]*//p' | head -n 1 || true; }
+write_receipt() {
+  local tmp; tmp="$(mktemp -- "$install/.omnitiler-receipt.XXXXXX")" || return 1
+  printf '%s %s\n' "$shell_pid" "$shell_start" >"$tmp" || { rm -f -- "$tmp"; return 1; }; mv -T -- "$tmp" "$install/$receipt_file"
+}
+read_receipt() {
+  [[ -f "$install/$receipt_file" && ! -L "$install/$receipt_file" ]] || return 1
+  IFS=' ' read -r rcpt_pid rcpt_start _ < "$install/$receipt_file" && [[ "$rcpt_pid" =~ ^[0-9]+$ && "$rcpt_start" =~ ^[0-9]+$ ]]
+}
+debug_get() { gsettings --schemadir "$install/schemas" get "$debug_schema" debug-logging 2>/dev/null; }
+reset_debug_if_owned() {
+  [[ -n "$debug_marker" && -e "$debug_marker" && ! -L "$debug_marker" ]] || return 0
+  if [[ -d "$install/schemas" ]]; then gsettings --schemadir "$install/schemas" reset "$debug_schema" debug-logging >/dev/null 2>&1 || return 1; fi
+  rm -f -- "$debug_marker"
+}
 while (( $# )); do
   case "$1" in
     --live|--live-restage|--nested|--devkit|--live-remove-autostart)
@@ -93,15 +135,22 @@ while (( $# )); do
       [[ -z "$shortcut_recovery" ]] || die 'duplicate --shortcut-recovery-autostart'
       shortcut_recovery=1
       ;;
+    verbose|trace)
+      [[ -z "$mode" && -z "$fg_word" ]] || die "unknown argument '$1' (expected a single foreground 'verbose' or 'trace')"
+      fg_word="$1"
+      ;;
     *) die "unknown argument '$1' (expected --live, --live-restage, --nested, --devkit, --live-remove-autostart, --live --shortcut-recovery-autostart or --scope-class APP_ID)" ;;
   esac
   shift
 done
-mode="${mode:---live}"
+# No explicit mode selects the foreground session; --live stays an
+# explicit staging-only request. A diagnostics word is foreground-only.
+[[ -n "$mode" ]] || foreground=1
+[[ -z "$fg_word" || -z "$mode" ]] || die "'verbose'/'trace' cannot be combined with an explicit mode (--live, --live-restage, --nested, --devkit or --live-remove-autostart)"
 # Restage only replaces the extension install; the shortcut-recovery
 # autostart entry stays a fresh --live-only opt-in, so there is no
 # post-install autostart staging to roll back after the swap.
-[[ -z "$shortcut_recovery" || "$mode" == --live ]] \
+[[ -z "$shortcut_recovery" || ( "$mode" == --live && "$foreground" == 0 ) ]] \
   || die '--shortcut-recovery-autostart can only be combined with --live'
 
 if [[ "$mode" == --live-remove-autostart ]]; then
@@ -165,6 +214,31 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
       command -v "$tool" >/dev/null || die "required tool is missing: $tool (needed to build the planner binary staged in the GNOME autostart entry)"
     done
   fi
+elif [[ "$foreground" == 1 ]]; then
+  desktop="${XDG_CURRENT_DESKTOP:-}"
+  [[ "${XDG_SESSION_TYPE:-}" == wayland && ":${desktop,,}:" == *:gnome:* ]] || die 'the foreground session requires a GNOME Wayland session'
+  for tool in gnome-extensions gsettings busctl journalctl setsid cargo jq cmp diff tail tee sed; do command -v "$tool" >/dev/null || die "required tool is missing: $tool"; done
+  install="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$uuid"; install_root="$(dirname -- "$install")"
+  fg_state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+  [[ "$fg_state_home" == /* ]] || die "XDG_STATE_HOME must be absolute for the foreground debug marker (got '$fg_state_home')"
+  debug_marker="$fg_state_home/omnitiler/gnome-dev/debug-logging-owned"
+  if [[ -e "$install" || -L "$install" ]] && ! is_staged_install "$install"; then
+    die "refusing foreground dev with $install: it is not a non-symlink install staged and marked by this script; leaving it alone (a foreign, packaged or unmarked legacy install must be removed manually first)"
+  fi
+  known_path="$(shell_known_path)"
+  [[ -z "$known_path" || "$known_path" == "$install" ]] || die "the running Shell knows $uuid at $known_path, not the staged install $install; refusing a foreign/shadowing install"
+  data_root="${XDG_DATA_HOME:-$HOME/.local/share}"
+  restage_path_has_symlink "$data_root" && die "refusing foreground dev through a symlinked path component under $data_root (gnome-shell/extensions/$uuid); leaving it alone"
+  owner_out="$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$planner_bus" 2>/dev/null)" || owner_out=
+  case "${owner_out##* }" in
+    true) die "planner name $planner_bus is already owned by pid $(bus_owner_pid "$planner_bus" 2>/dev/null || echo unknown); refusing to start a duplicate (stop that exact pid after verifying it, then re-run)" ;;
+    false) ;;
+    *) die "could not query whether $planner_bus has an owner; refusing" ;;
+  esac
+  if [[ -e "$install" ]] && gsettings get org.gnome.shell enabled-extensions 2>/dev/null | grep -Fq "'$uuid'"; then
+    gnome-extensions disable "$uuid" >/dev/null 2>&1 || die "could not disable the already-enabled staged extension $uuid (leftover from an interrupted foreground session); refusing to continue"
+  fi
+  reset_debug_if_owned || die "could not reset debug-logging left by an interrupted foreground session; refusing to continue (reset it with: gsettings --schemadir $install/schemas reset $debug_schema debug-logging)"
 else
   [[ -n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]] || die 'nested iteration needs a parent Wayland display'
   help="$(gnome-shell --help)"
@@ -189,7 +263,30 @@ rm_owned_dir() {
     || { printf 'warning: leaving %s in place (path identity changed)\n' "$path" >&2; return 1; }
   rm -rf -- "$path"
 }
+# Foreground teardown (once, from cleanup): disable and reset our
+# debug-logging before signalling anything; the broker is setsid'd.
+fg_teardown() {
+  local ok=0
+  if [[ "$enable_attempted" == 1 ]] && ! gnome-extensions disable "$uuid" >/dev/null 2>&1; then
+    printf 'warning: could not disable %s in the running Shell\n' "$uuid" >&2; ok=1
+  fi
+  if [[ "$debug_armed" == 1 ]] && ! reset_debug_if_owned; then printf 'warning: could not reset debug-logging for %s\n' "$debug_schema" >&2; ok=1; fi
+  stop_pid "$broker_pid"; stop_pid "$journal_pid"; stop_pid "$tail_pid"
+  if [[ -n "$tee_pid" ]]; then exec 3>&-; wait "$tee_pid" 2>/dev/null || true; tee_pid=; fi
+  if [[ "$ok" -eq 0 ]]; then
+    printf 'just dev-gnome: stopped; combined log: %s\n' "$combined_log"
+  else
+    printf 'error: just dev-gnome: teardown incomplete; combined log: %s\n' "$combined_log" >&2
+  fi
+  return "$ok"
+}
 cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ -n "$combined_log" ]]; then
+    if ! fg_teardown && [[ "$rc" -eq 0 ]]; then rc=1; fi
+    broker_pid= journal_pid= tail_pid= tee_pid=
+  fi
   if [[ -n "$partial" ]]; then
     rm_owned_dir "$partial" "${partial_identity:-}" \
       || printf 'error: could not remove the staging directory at %s\n' "$partial" >&2
@@ -214,6 +311,7 @@ cleanup() {
     rmdir -- "$backup" 2>/dev/null || :
   fi
   rm -rf -- "$run"
+  exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -231,7 +329,35 @@ cp -- "$repo/assets/icons/omnitiler.svg" "$repo/assets/icons/omnitiler-symbolic.
 cp -- "$repo/gnome/schemas/"*.gschema.xml "$bundle/schemas/"
 glib-compile-schemas --strict "$bundle/schemas"
 
-if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
+# Foreground staging decision: build Rust first. The bundle is diffed
+# against the install excluding owner marker and shell receipt; equal
+# content proceeds only on a changed Shell identity + exact path.
+if [[ "$foreground" == 1 ]]; then
+  (cd -- "$repo" && cargo build --locked -p omnitiler --bin omnitiler) || die 'could not build the planner binary'
+  target="$(cargo metadata --manifest-path "$repo/Cargo.toml" --no-deps --locked --format-version 1 | jq -er .target_directory)" || die 'could not resolve the planner target directory'
+  broker_bin="$target/debug/omnitiler"
+  [[ -f "$broker_bin" && ! -L "$broker_bin" && -x "$broker_bin" ]] || die "built planner binary is not a regular executable: $broker_bin"
+  if [[ ! -e "$install" && ! -L "$install" ]]; then
+    restage_path_has_symlink "$data_root" && die "refusing foreground dev through a symlinked path component under $data_root (gnome-shell/extensions/$uuid); leaving it alone"; fg_stage_op=fresh
+  else
+    is_staged_install "$install" || die "refusing foreground dev: $install is no longer a marked staged install; leaving it alone"
+    diff_rc=0; diff -r --exclude="$install_owner_file" --exclude="$receipt_file" "$bundle" "$install" >/dev/null 2>&1 || diff_rc=$?
+    [[ "$diff_rc" -le 1 ]] || die "could not compare the built bundle with $install"
+    if [[ "$diff_rc" -eq 1 ]]; then
+      fg_stage_op=restage
+      staged_install_identity="$(stat -c '%d:%i' -- "$install")" || die "could not verify the staged install at $install"
+    else
+      resolve_shell || die 'could not resolve the running GNOME Shell (bus owner pid and start time); refusing'
+      if ! read_receipt || { [[ "$rcpt_pid" == "$shell_pid" && "$rcpt_start" == "$shell_start" ]] || [[ "$(shell_known_path)" != "$install" ]]; }; then
+        write_receipt || die 'could not write the GNOME Shell receipt'
+        printf 'just dev-gnome: Log out and back in, then run the same command again.\n'
+        exit 0
+      fi
+    fi
+  fi
+fi
+
+if [[ "$mode" == --live || "$mode" == --live-restage || ( "$foreground" == 1 && "$fg_stage_op" != none ) ]]; then
   planner_bin=
   if [[ -n "$shortcut_recovery" ]]; then
     # Opt-in only: an ordinary --live stages no login hook. The nested
@@ -255,10 +381,10 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
   # Fresh --live trusts the repo-built bundle and only stamps the
   # exact marker above; ownership verification with jq is a
   # restage-only check on the install being replaced.
-  if [[ "$mode" == --live-restage ]]; then
+  if [[ "$mode" == --live-restage || "$fg_stage_op" == restage ]]; then
     is_staged_install "$bundle" || die 'the built extension bundle failed ownership verification; refusing to stage it'
   fi
-  if [[ "$mode" == --live ]]; then
+  if [[ "$mode" == --live || "$fg_stage_op" == fresh ]]; then
     mkdir -p -- "$install_root" || die 'could not create the extension directory'
     mkdir -- "$install" || die 'could not reserve a new extension directory'
     partial="$install"
@@ -335,6 +461,14 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
     rm -f -- "$staged_tmp"
   fi
   partial=
+  if [[ "$foreground" == 1 ]]; then
+    # Shell identity captured only now, after staging, so a Shell that
+    # restarted during the build cannot pose as the staged code's loader.
+    resolve_shell || die 'could not resolve the running GNOME Shell after staging'
+    write_receipt || die 'could not write the GNOME Shell receipt inside the staged install'
+    printf 'just dev-gnome: Log out and back in, then run the same command again.\n'
+    exit 0
+  fi
   if [[ "$mode" == --live-restage ]]; then
     printf 'Restaged %s. Log out/in to load the new code; this script did not reload the running Shell.\n' "$uuid"
   else
@@ -345,6 +479,68 @@ if [[ "$mode" == --live || "$mode" == --live-restage ]]; then
     printf 'Remove the staged autostart entry with: just dev-gnome --live-remove-autostart\n'
   fi
   exit
+fi
+
+# Foreground session (proven-fresh install only): one coproc tee mirrors
+# broker+followers to terminal+combined log; journal cursor-filtered
+# pre-enable, one tail -F on broker.log. Setsid'd; INT/TERM via EXIT trap.
+if [[ "$foreground" == 1 ]]; then
+  combined_log="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/omnitiler-gnome-dev.XXXXXX.log")" || die 'could not create the combined log'
+  printf 'just dev-gnome: starting foreground session (mode: %s, scope: %s)\njust dev-gnome: combined log: %s\n' "${fg_word:-default}" "${scope:-none}" "$combined_log"
+  broker_state="$run/state"; broker_log="$broker_state/omnitiler/logs/broker.log"
+  mkdir -p -- "$broker_state" || die 'could not create the private broker state directory'
+  coproc { trap '' INT TERM; exec tee -a -- "$combined_log"; }
+  tee_pid=${COPROC_PID:-}
+  exec 3>&${COPROC[1]}
+  eval "exec ${COPROC[1]}>&-"
+  if [[ "$fg_word" == trace ]]; then
+    env XDG_STATE_HOME="$broker_state" OMNITILER_TRACE=1 setsid "$broker_bin" planner-service --host gnome >&3 2>&3 &
+  else
+    env XDG_STATE_HOME="$broker_state" setsid "$broker_bin" planner-service --host gnome >&3 2>&3 &
+  fi
+  broker_pid=$! proved=0
+  for (( i = 0; i < 50; i++ )); do
+    owner_pid="$(bus_owner_pid "$planner_bus" 2>/dev/null || true)"; [[ "$owner_pid" == "$broker_pid" ]] && { proved=1; break; }
+    pid_alive "$broker_pid" || break; sleep 0.2
+  done
+  [[ "$proved" -eq 1 ]] || die "broker pid $broker_pid did not own $planner_bus within 10s${owner_pid:+ (owned instead by pid $owner_pid)}; see combined log $combined_log"
+  cursor="$(journalctl --user --no-pager -n 1 --show-cursor -o cat "_PID=$shell_pid" 2>/dev/null | sed -n 's/^-- cursor: //p' | head -n 1)" || cursor=
+  [[ -n "$cursor" ]] || die 'could not capture the Shell journal cursor'
+  setsid journalctl --user -f --no-tail --after-cursor "$cursor" -o cat --no-pager --grep='\[omnitiler\]|omnitiler@omnitiler\.com.*([Ee]rror|[Ff]ail)' "_PID=$shell_pid" >&3 2>/dev/null &
+  journal_pid=$!
+  setsid tail -q -n +1 -F --pid="$shell_pid" -- "$broker_log" >&3 2>/dev/null &
+  tail_pid=$!
+  if [[ -n "$fg_word" ]]; then
+    debug_value="$(debug_get)" || die "could not read debug-logging for $debug_schema"
+    if [[ "$debug_value" == false ]]; then
+      mkdir -p -- "$(dirname -- "$debug_marker")" || die 'could not create the foreground debug marker directory'
+      ( set -C; : > "$debug_marker" ) || die 'could not write the foreground debug marker'
+      debug_armed=1
+      gsettings --schemadir "$install/schemas" set "$debug_schema" debug-logging true >/dev/null 2>&1 || die "could not set debug-logging to true for $debug_schema"
+    elif [[ "$debug_value" != true ]]; then
+      die "unexpected debug-logging value '$debug_value' for $debug_schema"
+    fi
+  fi
+  enable_attempted=1
+  gnome-extensions enable "$uuid" >/dev/null 2>&1 || die "could not enable $uuid"
+  for (( i = 0; i < 50; i++ )); do
+    state="$(ext_state)"; [[ "$state" == ACTIVE ]] && break
+    [[ "$state" != ERROR ]] || die "extension $uuid reported State ERROR in the running Shell"
+    sleep 0.1
+  done
+  [[ "$state" == ACTIVE ]] || die "extension $uuid did not reach State ACTIVE in the running Shell"
+  printf 'just dev-gnome: up (broker pid %s, shell pid %s)\n' "$broker_pid" "$shell_pid"
+  done_pid= wait_rc=0
+  wait -n -p done_pid "$broker_pid" "$journal_pid" "$tail_pid" "$tee_pid" || wait_rc=$?
+  case "${done_pid:-}" in
+    "") printf 'error: just dev-gnome: no monitored child reported during the foreground session; tearing down\n' >&2; exit 1 ;;
+    "$broker_pid") broker_pid=; printf 'just dev-gnome: broker exited (status %s)\n' "$wait_rc" >&2; exit "$wait_rc" ;;
+    "$journal_pid") journal_pid= ;;
+    "$tail_pid") tail_pid= ;;
+    "$tee_pid") tee_pid= ;;
+  esac
+  printf 'error: just dev-gnome: a log follower (journal, tail or tee) exited during the foreground session; tearing down\n' >&2
+  exit 1
 fi
 
 cd -- "$repo"

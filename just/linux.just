@@ -891,8 +891,8 @@ dev-status:
       echo "dev mode: SPLIT (planner $PLANNER_FACT${PLANNER_DETAIL:+, $PLANNER_DETAIL}, controller $CTRL_FACT)"
     fi
 
-# Desktop dispatcher for `just dev`: KDE runs dev-kde, GNOME stages dev-gnome,
-# anything else fails closed. XDG_CURRENT_DESKTOP is read
+# Desktop dispatcher for `just dev`: KDE runs dev-kde, GNOME runs the
+# dev-gnome foreground session, anything else fails closed. XDG_CURRENT_DESKTOP is read
 # once; KDE wins when both KDE and GNOME are listed. Arguments are an
 # optional mode (`verbose`|`trace`) plus a repeatable admission scope
 # (`--scope-class NAME`, each flag one comma-joined allowlist fragment,
@@ -1002,8 +1002,23 @@ dev *args:
         exec just --justfile "$JUSTFILE" dev-kde "${DEV_FWD[@]}"
         ;;
       *:gnome:*)
+        # GNOME foreground scope is one exact app ID (the extension
+        # observes by exact match, unlike the cumulative KDE allowlist),
+        # and the trace fixture roots are KDE-only; refuse both here
+        # rather than forwarding arguments dev-gnome cannot honour.
+        if [[ "$INTENT_ROOT_SET" -eq 1 || "$SETTINGS_ROOT_SET" -eq 1 ]]; then
+          echo "error: just dev: --intent-root/--settings-root are not supported on GNOME (KDE-only); refusing" >&2
+          exit 1
+        fi
+        if [[ "$SCOPE" == *,* ]]; then
+          echo "error: just dev: GNOME supports exactly one --scope-class app ID (got comma-joined '$SCOPE'); refusing cumulative fragments" >&2
+          exit 1
+        fi
+        GNOME_FWD=()
+        [[ -z "$MODE" ]] || GNOME_FWD+=("$MODE")
+        [[ -z "$SCOPE" ]] || GNOME_FWD+=("--scope-class" "$SCOPE")
         echo "just dev: dispatching to dev-gnome"
-        exec just --justfile "$JUSTFILE" dev-gnome "${DEV_FWD[@]}"
+        exec just --justfile "$JUSTFILE" dev-gnome "${GNOME_FWD[@]}"
         ;;
       *)
         echo "error: just dev: unsupported XDG_CURRENT_DESKTOP '$DESKTOP' (expected KDE or GNOME)" >&2
@@ -1011,7 +1026,12 @@ dev *args:
         ;;
     esac
 
-# Stage a live GNOME install or start isolated nested Shell iteration.
+# GNOME foreground dev session by default: `just dev-gnome [verbose|trace]
+# [--scope-class APP_ID]` builds the extension and broker, stages or
+# restages the extension (requesting a relogin when the running Shell
+# predates the build), then runs broker, extension and logs as one
+# foreground session. Explicit --live/--live-restage stage only;
+# --nested/--devkit start isolated Shell iteration.
 [positional-arguments]
 dev-gnome *args:
     #!/usr/bin/env bash

@@ -19,7 +19,7 @@ fixture protocol and limits are in the
 | Diagnostics journal scrub for `[omnitiler]` on the exact Shell unit | The extension emits the marker; verbose extension diagnostics use its `debug-logging` schema key |
 | Fixture Wayland `app_id` `OmniTilerTestWindow` | Landed; see [Fixture-First](#fixture-first-live-tests) |
 | `gnome/` extension, UUID `omnitiler@omnitiler.com` | M1 observation and apply; M2 workspace commands and keybindings, M3 overlays, and M4 lock and recovery are implemented; [real-session evidence](#live-evidence) covers M1 and parts of M2-M4 |
-| `just dev-gnome` | Build and stage a user-local install or start a separate devkit/nested instance |
+| `just dev-gnome` | Foreground dogfooding by default; explicit flags retain staging-only and devkit/nested iteration |
 | Private fixture iteration | Verified with `--devkit` on GNOME 51.1: the extension was active and the owned planner bound. Dismiss the overview in the devkit viewer before spawning fixtures; the extension defers frame writes while it is visible. Two fixtures tiled without overlap, and closing one expanded the survivor. |
 | Real GNOME Wayland tiling, close and reflow | Passed with scoped fixtures on the [GNOME 51 series](#live-evidence) |
 
@@ -78,8 +78,41 @@ and its [honest host limitations](../crates/tiler-live-fixture/README.md#honest-
 
 ## Extension Lifecycle And Nested Iteration
 
-Install dependencies with `npm ci --prefix gnome`. Use `gnome-shell --help`
-to pick a mode the host provides:
+Install dependencies with `npm ci --prefix gnome`. On real GNOME Wayland,
+`just dev [verbose|trace]` and bare `just dev-gnome` run the same foreground
+session. Dogfooding is unscoped unless you pass an exact Wayland app ID, for
+example `just dev verbose --scope-class OmniTilerTestWindow`. The first run
+stages the extension without enabling it. When prompted, log out and back
+in and rerun the same command. A disable/enable cycle cannot reload new
+JavaScript, and a change to the baked-in scope counts as an extension change.
+An unchanged extension stays usable across foreground runs in the same
+login, including after a Rust rebuild. The launcher checks that the staged
+files match the build, the Shell process has changed since staging, and
+Shell recognises the staged path. If it can't prove this, it asks for another
+login. The launcher refuses packaged or unmarked installs and won't adopt a
+broker it didn't start.
+
+While running, the command follows broker and extension diagnostics together
+and prints the private log path at start and end. As on KDE, `verbose`
+keeps the broker at its normal log level and `trace` adds broker debug
+records. Both modes show GNOME extension debug records. Ctrl+C or TERM
+disables the extension before stopping the broker. A broker exit also tears
+down the extension.
+If the launcher turned on `debug-logging`, it resets the key to its default
+of `false` at teardown (an explicit `false` becomes unset). A user value that
+was already `true` is left alone. Explicit `--live` and `--live-restage` still
+only stage; see the manual fixture procedure below.
+
+After a hard kill, rerun the same command. If a broker still owns the bus
+name, the launcher refuses and leaves it alone. Wait for that broker to exit;
+if it remains, verify it is the leftover worktree broker before stopping
+that exact process. Once the name is free, the launcher disables an enabled
+marked install and resets `debug-logging` if it was left on by the launcher.
+A hard kill can leave log followers behind; ordinary Ctrl+C, TERM and broker
+exit stop them. Don't kill Shell to recover.
+
+For isolated iteration, use `gnome-shell --help` to pick a mode the host
+provides:
 
 ```sh
 just dev-gnome --devkit --scope-class OmniTilerTestWindow
@@ -529,10 +562,12 @@ Record separate pass, failure or unverified results; follow
   session (`systemctl --user list-units 'org.gnome.Shell@*'`; upstream
   Wayland units are commonly `org.gnome.Shell@wayland.service`). Where
   `/usr/bin/gnome-shell` exists, `journalctl --user /usr/bin/gnome-shell` is
-  a fallback executable filter. Filter also on `[omnitiler]`, for example
-  `--grep '\[omnitiler\]'`; keep a pre-start cursor so a leg's records stay
-  bounded, and read unfiltered Shell records when chasing load errors or
-  JavaScript exceptions. Read broker evidence from its own log output.
+  a fallback executable filter. The foreground launcher uses the PID of the
+  running Shell's session bus owner, so it doesn't depend on that executable
+  path. For manual legs, filter on `[omnitiler]` as well (for example,
+  `--grep '\[omnitiler\]'`) and keep a pre-start cursor. Read unfiltered Shell
+  records when chasing load errors or JavaScript exceptions, and read broker
+  evidence from its own log output.
 - Diagnostics export matches the exact `org.gnome.Shell@wayland.service` and
   `org.gnome.Shell@user.service` user units, then retains only marked,
   scrubbed OmniTiler records. It does not export the rest of the Shell journal.

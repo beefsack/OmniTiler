@@ -1370,13 +1370,53 @@ export XDG_CURRENT_DESKTOP=KDE
 
 reset_state
 export XDG_CURRENT_DESKTOP="ubuntu:GNOME"
-run_just dev verbose
-check_exit 1 "dev dispatch gnome incompatible mode exit"
+# GNOME foreground forwarding, without live effects: intentionally
+# failing gnome-shell/npm/gnome-extensions stubs on a private XDG
+# tree and a nonexistent private bus make dev-gnome fail closed at
+# preflight, so `verbose`, `trace` and `--scope-class` must reach
+# dev-gnome (never "unknown argument") while nothing builds an
+# install, enables anything or launches a broker against the user
+# session. Successful foreground acceptance lives in
+# scripts/dev-gnome.test.sh.
+mv -- "$FAKE_BIN/bin/npm" "$FAKE_BIN/bin/npm.split-bak"
+cat > "$FAKE_BIN/bin/gnome-shell" <<'EOF'
+#!/usr/bin/env bash
+printf 'fake gnome-shell: intentionally unusable in dispatcher forwarding test\n' >&2
+exit 1
+EOF
+cat > "$FAKE_BIN/bin/gnome-extensions" <<'EOF'
+#!/usr/bin/env bash
+printf 'fake gnome-extensions: intentionally unusable in dispatcher forwarding test\n' >&2
+exit 1
+EOF
+cat > "$FAKE_BIN/bin/npm" <<'EOF'
+#!/usr/bin/env bash
+printf 'fake npm: intentionally unusable in dispatcher forwarding test\n' >&2
+exit 1
+EOF
+chmod +x "$FAKE_BIN/bin/gnome-shell" "$FAKE_BIN/bin/gnome-extensions" "$FAKE_BIN/bin/npm"
+HOME="$WORK/gnome-fwd-home" XDG_DATA_HOME="$WORK/gnome-fwd-data" XDG_CONFIG_HOME="$WORK/gnome-fwd-config" XDG_STATE_HOME="$WORK/gnome-fwd-state" DBUS_SESSION_BUS_ADDRESS="unix:path=$WORK/no-such-bus.sock" run_just dev verbose
+check_exit 1 "dev dispatch gnome verbose fails closed exit"
 assert_contains "dispatching to dev-gnome" "dev dispatch gnome route"
-assert_contains "unknown argument 'verbose'" "dev dispatch gnome forwards argument"
-assert_calls_missing "cargo " "dev dispatch gnome no cargo"
-assert_calls_missing "start-test start" "dev dispatch gnome no start"
-assert_calls_missing "setsid" "dev dispatch gnome no launch"
+assert_not_contains "unknown argument 'verbose'" "dev dispatch gnome forwards verbose"
+assert_calls_missing "start-test start" "dev dispatch gnome verbose no start"
+assert_calls_missing "setsid" "dev dispatch gnome verbose no launch"
+assert_calls_missing "dogfood" "dev dispatch gnome verbose no dogfood"
+[[ ! -e "$WORK/gnome-fwd-data/gnome-shell/extensions/omnitiler@omnitiler.com" ]] \
+  && PASS=$((PASS + 1)) || { echo "FAIL [dev dispatch gnome verbose staged an install]" >&2; FAIL=$((FAIL + 1)); }
+
+HOME="$WORK/gnome-fwd-home" XDG_DATA_HOME="$WORK/gnome-fwd-data" XDG_CONFIG_HOME="$WORK/gnome-fwd-config" XDG_STATE_HOME="$WORK/gnome-fwd-state" DBUS_SESSION_BUS_ADDRESS="unix:path=$WORK/no-such-bus.sock" run_just dev trace --scope-class OmniTilerTestWindow
+check_exit 1 "dev dispatch gnome trace scope fails closed exit"
+assert_contains "dispatching to dev-gnome" "dev dispatch gnome trace route"
+assert_not_contains "unknown argument 'trace'" "dev dispatch gnome forwards trace"
+assert_not_contains "unknown argument '--scope-class'" "dev dispatch gnome forwards scope"
+assert_calls_missing "start-test start" "dev dispatch gnome trace no start"
+assert_calls_missing "setsid" "dev dispatch gnome trace no launch"
+assert_calls_missing "dogfood" "dev dispatch gnome trace no dogfood"
+[[ ! -e "$WORK/gnome-fwd-data/gnome-shell/extensions/omnitiler@omnitiler.com" ]] \
+  && PASS=$((PASS + 1)) || { echo "FAIL [dev dispatch gnome trace staged an install]" >&2; FAIL=$((FAIL + 1)); }
+rm -f -- "$FAKE_BIN/bin/gnome-shell" "$FAKE_BIN/bin/gnome-extensions"
+mv -- "$FAKE_BIN/bin/npm.split-bak" "$FAKE_BIN/bin/npm"
 export XDG_CURRENT_DESKTOP=KDE
 
 # The GNOME installer must not even invoke the build if the UUID directory

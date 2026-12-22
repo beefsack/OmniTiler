@@ -23,6 +23,9 @@ set -euo pipefail
 # run the planner are faked; the planner binary created by the fake
 # cargo build is never executed by the live path and exits immediately
 # when the nested path spawns it.
+# The foreground cases at the end (bare/verbose/trace) additionally fake
+# busctl, gsettings and journalctl, run a fake Shell and the fake broker
+# as real private children, and signal the script under test.
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 AUTOSTART_NAME=omnitiler-gnome-shortcuts-recover.desktop
 OWNER_TAG='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh --live'
@@ -34,6 +37,8 @@ WORK="$(mktemp -d)"
 PASS=0
 
 cleanup() {
+  if [[ -n "${FG_SCRIPT_PID:-}" ]]; then kill "$FG_SCRIPT_PID" 2>/dev/null || true; wait "$FG_SCRIPT_PID" 2>/dev/null || true; fi
+  if [[ -n "${FG_SHELL_PID:-}" ]]; then kill "$FG_SHELL_PID" 2>/dev/null || true; wait "$FG_SHELL_PID" 2>/dev/null || true; fi
   rm -rf -- "$WORK"
 }
 trap cleanup EXIT
@@ -79,10 +84,15 @@ esac
 EOF
 cat > "$FAKE_BIN/gnome-extensions" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$DEV_GNOME_TEST_EXTENSIONS_LOG"
-if [[ -n "${DEV_GNOME_TEST_EXTENSIONS_LIST:-}" ]]; then
-  printf '%s\n' "$DEV_GNOME_TEST_EXTENSIONS_LIST"
-fi
+printf '%s\n' "$*" >> "${DEV_GNOME_TEST_EXTENSIONS_LOG:-/dev/null}"
+state="${DEV_GNOME_TEST_STATE:-}"; uuid="${UUID:-omnitiler@omnitiler.com}"
+enabled_file="$state/gsettings/org.gnome.shell__enabled-extensions"
+case "${1:-}" in
+  list) if [[ -n "${DEV_GNOME_TEST_EXTENSIONS_LIST:-}" ]]; then printf '%s\n' "$DEV_GNOME_TEST_EXTENSIONS_LIST"; elif [[ -n "$state" ]]; then printf '%s\n' "$uuid"; fi ;;
+  info) printf '  UUID: %s\n  Path: %s\n  State: %s\n' "$uuid" "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$uuid" "$([[ -f "$enabled_file" ]] && grep -Fq -- "$uuid" "$enabled_file" 2>/dev/null && echo ACTIVE || echo INACTIVE)" ;;
+  enable) [[ -n "$state" ]] && { mkdir -p -- "$(dirname -- "$enabled_file")"; printf "['%s']\n" "$uuid" > "$enabled_file"; } ;;
+  disable) [[ -n "$state" ]] && { mkdir -p -- "$(dirname -- "$enabled_file")"; printf '[]\n' > "$enabled_file"; printf 'gnome-extensions disable\n' >> "$state/order.log"; } ;;
+esac
 exit 0
 EOF
 cat > "$FAKE_BIN/npm" <<'EOF'
@@ -91,7 +101,10 @@ if [[ -n "${DEV_GNOME_TEST_BUNDLE_FAIL:-}" ]]; then
   printf 'fake bundle build failure\n' >&2
   exit 7
 fi
-printf 'fake extension bundle\n' > "$OMNITILER_GNOME_BUNDLE"
+bundle_content='fake extension bundle'
+[[ -n "${DEV_GNOME_TEST_BUNDLE_VERSION:-}" ]] && bundle_content="fake extension bundle v${DEV_GNOME_TEST_BUNDLE_VERSION}"
+[[ -n "${DEV_GNOME_TEST_BUNDLE_SCOPE:-}" ]] && bundle_content="$bundle_content scope=${OMNITILER_SCOPE_CLASS:-}"
+printf '%s\n' "$bundle_content" > "$OMNITILER_GNOME_BUNDLE"
 # Race simulation: the bundle build runs after the live preflight, so
 # DEV_GNOME_TEST_RACE creates the autostart destination here, between
 # preflight and the staging link.
@@ -117,9 +130,22 @@ fi
 case "${1:-}" in
   build)
     mkdir -p -- "__FAKE_TARGET__/debug"
-    # Keep the fixture broker alive until the nested launcher tears it down.
-    printf '%s\n' '#!/usr/bin/env bash' 'exec 9<>"$DEV_GNOME_TEST_BROKER_FIFO"' \
-      'read -r -u 9' > "__FAKE_TARGET__/debug/omnitiler"
+    if [[ -n "${DEV_GNOME_TEST_STATE:-}" ]]; then
+      cat > "__FAKE_TARGET__/debug/omnitiler" <<'BROKER_EOF'
+#!/usr/bin/env bash
+state="$DEV_GNOME_TEST_STATE"
+printf 'broker-start pid=%s args=%s trace=%s scope=%s\n' "$$" "$*" "${OMNITILER_TRACE:-}" "${OMNITILER_SCOPE_CLASS:-}" >> "$state/broker.log"
+printf '%s\n' "$$" > "$state/broker.pid"; printf 'broker-started\n' >> "$state/order.log"
+trap 'printf "broker-term\n" >> "$state/order.log"; exit 0' TERM INT
+printf 'fake broker stdout line\n'; printf 'fake broker stderr line\n' >&2
+mkdir -p -- "${XDG_STATE_HOME:-$state}/omnitiler/logs" && printf 'fake broker stdout line\nfake broker stderr line\n' > "${XDG_STATE_HOME:-$state}/omnitiler/logs/broker.log"
+if [[ -f "$state/broker-die" ]]; then sleep 2; printf 'broker-dying\n' >> "$state/broker.log"; exit 3; fi
+while :; do sleep 0.2; done
+BROKER_EOF
+    else
+      printf '%s\n' '#!/usr/bin/env bash' 'exec 9<>"$DEV_GNOME_TEST_BROKER_FIFO"' 'read -r -u 9' > "__FAKE_TARGET__/debug/omnitiler"
+    fi
+    [[ -n "${DEV_GNOME_TEST_RUST_VERSION:-}" ]] && printf '# rust version\n' >> "__FAKE_TARGET__/debug/omnitiler"
     chmod +x "__FAKE_TARGET__/debug/omnitiler"
     ;;
   metadata)
@@ -230,6 +256,46 @@ exec "$@"
 EOF
 cat > "$FAKE_BIN/gsettings" <<'EOF'
 #!/usr/bin/env bash
+state="${DEV_GNOME_TEST_STATE:-}"
+[[ "${1:-}" == --schemadir ]] && shift 2
+[[ -n "$state" ]] && printf 'gsettings %s\n' "$*" >> "$state/order.log"
+file="$state/gsettings/${2:-}__${3:-}"
+case "${1:-}" in
+  get) if [[ -n "$state" && -f "$file" ]]; then cat -- "$file"; elif [[ "${3:-}" == debug-logging ]]; then printf 'false\n'; else printf '[]\n'; fi ;;
+  set) [[ -n "$state" ]] && { mkdir -p -- "$(dirname -- "$file")"; printf '%s\n' "${4:-}" > "$file"; } ;;
+  reset) [[ -n "$state" ]] && rm -f -- "$file" ;;
+esac
+exit 0
+EOF
+cat > "$FAKE_BIN/busctl" <<'EOF'
+#!/usr/bin/env bash
+state="${DEV_GNOME_TEST_STATE:-}"; json=0
+case " $* " in *" --json"*) json=1 ;; esac
+alive() { local p=""; [[ -f "$state/$1" ]] && p="$(cat -- "$state/$1")"; [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && printf '%s\n' "$p"; }
+shell_pid="$(alive shell.pid)"; broker_pid="$(alive broker.pid)"
+u() { if [[ "$json" -eq 1 ]]; then printf '{"type":"u","data":[%s]}\n' "$1"; else printf 'u %s\n' "$1"; fi; }
+s() { if [[ "$json" -eq 1 ]]; then printf '{"type":"s","data":["%s"]}\n' "$1"; else printf 's "%s"\n' "$1"; fi; }
+case "$*" in
+  *NameHasOwner*org.gnome.Shell*) [[ -n "$shell_pid" ]] && printf 'b true\n' || printf 'b false\n' ;;
+  *NameHasOwner*com.omnitiler.Planner*) [[ -n "$broker_pid" || -f "$state/broker-other-owner" ]] && printf 'b true\n' || printf 'b false\n' ;;
+  *GetNameOwner*org.gnome.Shell*) [[ -n "$shell_pid" ]] && s :1.42 || exit 1 ;;
+  *GetNameOwner*com.omnitiler.Planner*) if [[ -f "$state/broker-other-owner" ]]; then s :1.99; elif [[ -n "$broker_pid" ]]; then s :1.77; else exit 1; fi ;;
+  *GetConnectionUnixProcessID*":1.42"*) [[ -n "$shell_pid" ]] && u "$shell_pid" || exit 1 ;;
+  *GetConnectionUnixProcessID*":1.77"*) [[ -n "$broker_pid" ]] && u "$broker_pid" || exit 1 ;;
+  *GetConnectionUnixProcessID*":1.99"*) u 999999 ;;
+  *) exit 1 ;;
+esac
+exit 0
+EOF
+cat > "$FAKE_BIN/journalctl" <<'EOF'
+#!/usr/bin/env bash
+state="${DEV_GNOME_TEST_STATE:-}"
+if [[ -n "$state" ]]; then printf 'journalctl %s\n' "$*" >> "$state/journalctl.log"; printf '%s\n' "$$" > "$state/journalctl.pid"; fi
+case " $* " in *" --show-cursor "*) printf -- '-- cursor: s=test;42\n'; exit 0 ;; esac
+shell_pid=""; [[ -f "$state/shell.pid" ]] && shell_pid="$(cat -- "$state/shell.pid")"
+pat=""; for a in "$@"; do case "$a" in --grep=*) pat="${a#--grep=}" ;; esac; done
+for line in "fake-gnome-shell[$shell_pid]: [omnitiler] fake extension marker line" "fake-gnome-shell[$shell_pid]: unrelated shell line"; do [[ -z "$pat" || "$line" =~ $pat ]] && printf '%s\n' "$line"; done
+case " $* " in *" -f "*|*" --follow "*) exec sleep 300 ;; esac
 exit 0
 EOF
 chmod +x "$FAKE_BIN"/*
@@ -916,5 +982,118 @@ invoke --live-restage
 [[ "$CODE" -eq 1 ]] || fail "restage with no install exited $CODE, expected 1"
 assert_contains "$OUT" 'refusing to restage'
 ok 'conflicting modes and restage without an install are refused'
+
+# --- Foreground (bare/verbose/trace) cases ------------------------------
+# Fake Shell, broker and journal follower are real private children in a
+# per-case temp tree; every desktop tool is faked, so no user session is
+# touched. The staging proof under test is bundle diff plus the Shell
+# process identity recorded at staging time.
+FG_STATE="$WORK/fg-state"; FG_SHELL_PID=; FG_SCRIPT_PID=
+fg_setup_state() { rm -rf -- "$FG_STATE"; mkdir -p -- "$FG_STATE"; export DEV_GNOME_TEST_STATE="$FG_STATE"; }
+start_fake_shell() {
+  stop_fake_shell
+  local bin="$WORK/gnome-shell"
+  [[ -x "$bin" ]] || { cp -L -- "$(type -P python3)" "$bin" && chmod +x "$bin"; } || fail 'fake shell: cannot copy python3'
+  "$bin" -c 'import time; time.sleep(300)' & FG_SHELL_PID=$!
+  printf '%s\n' "$FG_SHELL_PID" > "$FG_STATE/shell.pid"
+  for _ in $(seq 1 50); do [[ -e "/proc/$FG_SHELL_PID/stat" ]] && break; sleep 0.05; done
+}
+stop_fake_shell() {
+  if [[ -n "${FG_SHELL_PID:-}" ]]; then kill "$FG_SHELL_PID" 2>/dev/null || true; wait "$FG_SHELL_PID" 2>/dev/null || true; FG_SHELL_PID=; fi
+  rm -f -- "$FG_STATE/shell.pid"
+}
+fg_bg() { : >"$OUT"; env --default-signal=INT,TERM PATH="$FAKE_BIN:$PATH" HOME="$WORK/home" XDG_DATA_HOME="$DATA" XDG_CONFIG_HOME="$CONFIG" XDG_RUNTIME_DIR="$RUNTIME" XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="${DISPLAY_VALUE:-}" "$REAL_BASH" "$REPO_ROOT/scripts/dev-gnome.sh" "$@" >"$OUT" 2>&1 & FG_SCRIPT_PID=$!; }
+wait_fg() { set +e; wait "$FG_SCRIPT_PID"; CODE=$?; FG_SCRIPT_PID=; set -e; }
+fg_wait_for() { local i; for ((i=0;i<${3:-100};i++)); do grep -Fq -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+enabled_uuid() { grep -Fq -- "$UUID" "$FG_STATE/gsettings/org.gnome.shell__enabled-extensions" 2>/dev/null; }
+fg_up() { fg_bg "$@"; fg_wait_for "$OUT" 'up (broker pid' 150 || { cat "$OUT" >&2; fail 'foreground session did not come up'; }; }
+fg_stop() { kill -INT "$FG_SCRIPT_PID"; wait_fg; [[ "$CODE" -eq 130 ]] || fail "Ctrl+C exited $CODE, expected 130"; }
+combined_log_path() { sed -n 's/.*combined log: \([^ ]*\).*/\1/p' "$OUT" | head -n 1; }
+assert_order() { local a b; a="$(grep -nF -- "$2" "$1" | head -n 1 | cut -d: -f1)"; b="$(grep -nF -- "$3" "$1" | head -n 1 | cut -d: -f1)"; [[ -n "$a" && -n "$b" && "$a" -lt "$b" ]] || fail "$4 (lines ${a:-none}/${b:-none} in $1)"; }
+DEBUG_FILE="$FG_STATE/gsettings/org.gnome.shell.extensions.omnitiler__debug-logging"
+debug_value() { if [[ -f "$DEBUG_FILE" ]]; then cat -- "$DEBUG_FILE"; else printf 'UNSET'; fi; }
+debug_reset() { local v; v="$(debug_value)"; [[ "$v" == UNSET || "$v" == false ]]; }
+fg_wait_debug() { local i; for ((i=0;i<30;i++)); do [[ "$(debug_value)" == "$1" ]] && return 0; sleep 0.1; done; return 1; }
+fg_setup() { fresh_case "$1"; fg_setup_state; mkdir -p -- "$CASE/state"; export XDG_STATE_HOME="$CASE/state"; DISPLAY_VALUE=fake-display; }
+fg_stage_new_shell() { start_fake_shell; invoke "$@"; stop_fake_shell; start_fake_shell; }
+
+fg_setup fg-usage
+for cmd in bogus 'verbose trace' 'verbose --live' '--shortcut-recovery-autostart' '--scope-class a,b' '--scope-class OmniTilerTestWindow --scope-class kwrite'; do invoke $cmd; [[ "$CODE" -eq 1 ]] || fail "usage '$cmd' exited $CODE, expected 1"; done
+[[ ! -e "$INSTALL" && ! -e "$FG_STATE/broker.log" ]] || fail 'refused usage staged an install or started a broker'
+ok 'foreground usage and exact-scope refusals fail before staging or a broker'
+
+fg_setup fg-main
+start_fake_shell; invoke verbose
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "first stage exited $CODE"; }
+assert_contains "$OUT" 'Log out and back in, then run the same command again.'
+[[ -f "$INSTALL/metadata.json" && -f "$INSTALL/$INSTALL_OWNER_FILE" && ! -e "$FG_STATE/broker.log" ]] || fail 'first run did not stage only the marked install'
+invoke verbose; assert_contains "$OUT" 'Log out and back in, then run the same command again.'
+[[ ! -e "$FG_STATE/broker.log" ]] || fail 'pending rerun started a broker in the staging Shell'
+stop_fake_shell; start_fake_shell; fg_up verbose
+COMBINED="$(combined_log_path)"; [[ -n "$COMBINED" && -f "$COMBINED" ]] || fail 'no combined log path was printed'
+assert_contains "$FG_STATE/journalctl.log" '--show-cursor'; assert_contains "$FG_STATE/journalctl.log" '--after-cursor'
+assert_contains "$FG_STATE/journalctl.log" 's=test;42'
+fg_wait_debug true || fail 'verbose session did not set debug-logging'
+fg_wait_for "$COMBINED" 'fake broker stdout line' 50 || fail 'broker line missing from combined log'
+fg_wait_for "$COMBINED" '[omnitiler] fake extension marker line' 50 || fail 'shell marker line missing from combined log'
+if grep -Fq -- 'unrelated shell line' "$COMBINED"; then fail 'combined log contains an unrelated journal line'; fi
+: > "$FG_STATE/order.log"; fg_stop
+assert_contains "$OUT" "stopped; combined log: $COMBINED"
+assert_order "$FG_STATE/order.log" 'gnome-extensions disable' 'broker-term' 'Ctrl+C order'
+debug_reset || fail "debug-logging was not reset on Ctrl+C (got $(debug_value))"
+if enabled_uuid; then fail 'extension still enabled after Ctrl+C'; fi
+fg_up; fg_stop
+export DEV_GNOME_TEST_RUST_VERSION=2; fg_up; unset DEV_GNOME_TEST_RUST_VERSION; fg_stop
+if grep -Fq -- 'Log out and back in' "$OUT"; then fail 'Rust-only rerun asked for a relogin'; fi
+export DEV_GNOME_TEST_BUNDLE_VERSION=2; invoke
+assert_contains "$OUT" 'Log out and back in, then run the same command again.'
+[[ "$(cat -- "$INSTALL/extension.js")" == 'fake extension bundle v2' ]] || fail 'changed bundle was not installed'
+stop_fake_shell; start_fake_shell; fg_up; fg_stop; unset DEV_GNOME_TEST_BUNDLE_VERSION
+stop_fake_shell
+ok 'first stage/relogin and pending rerun, fresh-Shell start with history cursor and combined log, Ctrl+C disable-before-broker with debug reset, unchanged and Rust-only reruns, changed-bundle relogin'
+
+fg_setup fg-modes; fg_stage_new_shell trace
+mkdir -p -- "$(dirname -- "$DEBUG_FILE")"; printf 'true\n' > "$DEBUG_FILE"
+fg_up trace
+assert_contains "$FG_STATE/broker.log" 'trace=1'; assert_contains "$FG_STATE/broker.log" 'args=planner-service --host gnome trace=1'
+fg_stop; [[ "$(debug_value)" == true ]] || fail "user-true debug-logging was reset (got $(debug_value))"
+rm -f -- "$DEBUG_FILE" "$FG_STATE/broker.log"; fg_up verbose
+if grep -Fq -- 'trace=1' "$FG_STATE/broker.log" || grep -Fq -- '--debug' "$FG_STATE/broker.log"; then fail 'verbose session passed OMNITILER_TRACE=1 or --debug to the broker'; fi
+fg_wait_debug true || fail 'verbose session did not set debug-logging'
+fg_stop; debug_reset || fail "verbose-set debug-logging was not reset (got $(debug_value))"
+stop_fake_shell
+ok 'trace sets OMNITILER_TRACE=1 with unchanged broker argv and leaves user-true debug-logging untouched; verbose sets debug-logging without OMNITILER_TRACE or --debug and resets it'
+
+fg_setup fg-scope; export DEV_GNOME_TEST_BUNDLE_SCOPE=1; fg_stage_new_shell --scope-class OmniTilerTestWindow
+[[ "$(cat -- "$INSTALL/extension.js")" == 'fake extension bundle scope=OmniTilerTestWindow' ]] || fail 'exact scope did not reach the staged bundle'
+fg_up --scope-class OmniTilerTestWindow; fg_stop; unset DEV_GNOME_TEST_BUNDLE_SCOPE
+stop_fake_shell
+ok 'exact scope reaches the bundle build and a scoped fresh-Shell session starts'
+
+fg_setup fg-broker-death; fg_stage_new_shell; touch -- "$FG_STATE/broker-die"; invoke verbose
+[[ "$CODE" -eq 3 ]] || { cat "$OUT" >&2; fail "broker death exited $CODE, expected broker status 3"; }
+assert_contains "$FG_STATE/order.log" 'gnome-extensions disable'
+debug_reset || fail "broker death did not reset debug-logging (got $(debug_value))"
+if enabled_uuid; then fail 'extension still enabled after broker death'; fi
+stop_fake_shell
+ok 'broker death exits with the broker status after disabling and resetting debug-logging'
+
+fg_setup fg-foreign; start_fake_shell
+mkdir -p -- "$INSTALL"; cp -- "$REPO_ROOT/gnome/metadata.json" "$INSTALL/"; printf 'legacy bundle\n' > "$INSTALL/extension.js"
+invoke; [[ "$CODE" -eq 1 ]] || fail "legacy install foreground exited $CODE, expected 1"
+assert_contains "$OUT" 'error: just dev-gnome:'
+[[ "$(cat -- "$INSTALL/extension.js")" == 'legacy bundle' && ! -e "$INSTALL/$INSTALL_OWNER_FILE" && ! -e "$FG_STATE/broker.log" ]] || fail 'legacy install was modified or a broker started'
+printf '%s\n' "$INSTALL_OWNER" > "$INSTALL/$INSTALL_OWNER_FILE"; printf '{"uuid":"other@example.com"}\n' > "$INSTALL/metadata.json"; printf 'foreign bundle\n' > "$INSTALL/extension.js"
+invoke; [[ "$CODE" -eq 1 ]] || fail "wrong-UUID foreground exited $CODE, expected 1"
+[[ "$(cat -- "$INSTALL/extension.js")" == 'foreign bundle' && ! -e "$FG_STATE/broker.log" ]] || fail 'wrong-UUID install was modified or a broker started'
+stop_fake_shell
+ok 'unmarked legacy and wrong-UUID installs are refused untouched in the foreground'
+
+fg_setup fg-broker-owned; fg_stage_new_shell; touch -- "$FG_STATE/broker-other-owner"; invoke
+[[ "$CODE" -eq 1 ]] || fail "foreign-broker foreground exited $CODE, expected 1"
+assert_contains "$OUT" '999999'
+[[ ! -e "$FG_STATE/broker.log" ]] || fail 'foreign-broker refusal started our broker'
+stop_fake_shell
+ok 'an existing foreign broker is refused with its bus-resolved pid'
 
 printf 'dev-gnome autostart self-test: %d passed\n' "$PASS"

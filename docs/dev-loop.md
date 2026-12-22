@@ -3,10 +3,10 @@
 Cross-platform entry point: the root `justfile` requires just >= 1.56 and
 conditionally imports `just/linux.just`, `just/windows.just`, and
 `just/macos.just`; only the current OS recipes load.
-`just dev [verbose|trace]` is the foreground entry point on KDE, Windows and
-macOS. Linux dispatches on `XDG_CURRENT_DESKTOP`: KDE runs `dev-kde`, GNOME
-stages a live extension with `dev-gnome` (without `verbose` or `trace`), and
-anything else fails with the detected value. Windows runs the
+`just dev [verbose|trace]` is the foreground entry point on KDE, GNOME,
+Windows and macOS. Linux dispatches on `XDG_CURRENT_DESKTOP`: KDE runs
+`dev-kde`, GNOME runs `dev-gnome`, and anything else fails with the detected
+value. Windows runs the
 native dev session (`just stop` recovers via the current payload pointer;
 `just lifecycle-smoke [trace]` is the previous non-tiling loop; `just tile`
 still requires explicit `--user-start`). macOS builds the signed development
@@ -18,6 +18,26 @@ normative [v4 world contract](porting/world-contract.md). The first GNOME 48+
 Wayland tiling loop also uses v4. See the [live GNOME guide](live-gnome-testing.md)
 for `just dev-gnome`, nested iteration and the live acceptance procedure.
 Live acceptance remains tracked per platform in [backlog](backlog.md).
+
+## Linux (GNOME)
+
+```sh
+npm ci --prefix gnome
+just dev
+just dev verbose
+just dev trace --scope-class OmniTilerTestWindow
+```
+
+Bare `just dev-gnome` is the same foreground command as `just dev` on GNOME:
+it manages the whole desktop unless given one exact Wayland app ID with
+`--scope-class`. The first run stages the extension and asks you to log out
+and back in. Rerun the same command after login to start the broker and enable
+the extension. Extension or scope changes may need another login; Rust-only
+changes don't. The command shows the combined log and prints its private
+copy's path. Ctrl+C disables the extension and stops the broker.
+
+For fixture tests, staging without enabling, nested sessions and recovery,
+see the [live GNOME guide](live-gnome-testing.md#extension-lifecycle-and-nested-iteration).
 
 ## macOS
 
