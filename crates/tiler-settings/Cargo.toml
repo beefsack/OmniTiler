@@ -19,6 +19,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+rustix = { version = "1", default-features = false, features = ["system"] }
 
 [lints]
 workspace = true

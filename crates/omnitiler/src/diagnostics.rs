@@ -38,16 +38,9 @@ const JOURNAL_FIELDS: &str = "--output-fields=__REALTIME_TIMESTAMP,MESSAGE,QT_CA
 const JOURNAL_MAX_RUNNER_LINES: &str = "20000";
 #[cfg(target_os = "linux")]
 const JOURNAL_MAX_RECORDS: usize = 2000;
-/// Marker-first journalctl filter for GNOME rows. The extension logger
-/// emits every diagnostic with this exact prefix. Anchored: the marker
-/// is the leading MESSAGE token, never an incidental later mention.
-#[cfg(target_os = "linux")]
-const GNOME_JOURNAL_GREP: &str = r"--grep=^\[omnitiler\]";
 /// Same 2 s budget as the D-Bus summary call.
 #[cfg(target_os = "linux")]
 const JOURNALCTL_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(target_os = "linux")]
-const OS_RELEASE_MAX_CHARS: usize = 200;
 
 /// Selected desktop plus whether the desktop token was actually observed.
 #[derive(Clone, Copy)]
@@ -161,124 +154,23 @@ fn platform(kind: DesktopKind) -> Platform {
     }
 }
 
+// Host metadata and scrub identity are shared with the Settings
+// exporter through `tiler-settings` (see `diagnostics::collector`);
+// the local wrappers keep the call sites below unchanged.
 fn build_profile() -> BuildProfile {
-    if cfg!(debug_assertions) {
-        BuildProfile::Debug
-    } else {
-        BuildProfile::Release
-    }
+    export::collector::build_profile()
 }
 
 fn compositor(desktop: DetectedDesktop) -> String {
-    if !desktop.confirmed {
-        return match desktop.kind {
-            DesktopKind::Kde => "unknown (selected host: kde)".to_owned(),
-            DesktopKind::Gnome => "unknown (selected host: gnome)".to_owned(),
-            DesktopKind::Windows | DesktopKind::Macos => "unknown".to_owned(),
-        };
-    }
-    let name = match desktop.kind {
-        DesktopKind::Kde => "KWin",
-        DesktopKind::Gnome => "GNOME Shell",
-        DesktopKind::Windows => "DWM",
-        DesktopKind::Macos => "WindowServer",
-    };
-    let session = env::var("XDG_SESSION_TYPE").ok().unwrap_or_default();
-    if session.eq_ignore_ascii_case("wayland") {
-        format!("{name} (Wayland)")
-    } else if session.eq_ignore_ascii_case("x11") {
-        format!("{name} (X11)")
-    } else {
-        name.to_owned()
-    }
+    export::collector::compositor_label(platform(desktop.kind), desktop.confirmed)
 }
 
-#[cfg(target_os = "linux")]
 fn os_version() -> String {
-    std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|text| parse_os_release(&text))
-        .unwrap_or_else(kernel_version)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn os_version() -> String {
-    "unknown".to_owned()
-}
-
-#[cfg(target_os = "linux")]
-fn parse_os_release(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some(value) = line.trim().strip_prefix("PRETTY_NAME=") else {
-            continue;
-        };
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|inner| inner.strip_suffix('"'))
-            .or_else(|| {
-                value
-                    .strip_prefix('\'')
-                    .and_then(|inner| inner.strip_suffix('\''))
-            })
-            .unwrap_or(value);
-        let cleaned: String = value
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(OS_RELEASE_MAX_CHARS)
-            .collect();
-        let cleaned = cleaned.trim();
-        if !cleaned.is_empty() {
-            return Some(cleaned.to_owned());
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn kernel_version() -> String {
-    let system = rustix::system::uname();
-    let release = system.release().to_string_lossy();
-    let release = release.trim();
-    if release.is_empty() {
-        "unknown".to_owned()
-    } else {
-        format!("Linux {release}")
-    }
+    export::collector::os_version()
 }
 
 fn scrub_identity() -> ScrubIdentity {
-    ScrubIdentity {
-        home: env::var("HOME")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                env::var("USERPROFILE")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-            }),
-        hostname: local_hostname(),
-        username: env::var("USER")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| env::var("LOGNAME").ok().filter(|value| !value.is_empty()))
-            .or_else(|| env::var("USERNAME").ok().filter(|value| !value.is_empty())),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn local_hostname() -> Option<String> {
-    let system = rustix::system::uname();
-    let name = system.nodename().to_string_lossy().into_owned();
-    (!name.is_empty()).then_some(name)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn local_hostname() -> Option<String> {
-    env::var("COMPUTERNAME")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| env::var("HOSTNAME").ok().filter(|value| !value.is_empty()))
+    export::collector::scrub_identity()
 }
 
 fn log_dir() -> Option<PathBuf> {
@@ -423,15 +315,10 @@ fn output_with_deadline(command: &mut Command, timeout: Duration) -> Option<Vec<
 
 #[cfg(target_os = "linux")]
 fn journalctl_args(kind: DesktopKind) -> Vec<String> {
-    // `--grep` with an ordinary `--lines` makes journalctl imply
-    // `--reverse` (newest first). The GNOME lane therefore caps at
-    // exactly the retained record count so the newest rows are the
-    // ones returned and the parser cap below is a no-op for them.
-    let lines_cap = if kind == DesktopKind::Gnome {
-        JOURNAL_MAX_RECORDS.to_string()
-    } else {
-        JOURNAL_MAX_RUNNER_LINES.to_owned()
-    };
+    // The GNOME lane is collected by the shared collector in
+    // `tiler-settings` (exact user units, anchored marker grep);
+    // this builder now serves only the KDE lane's comm filters.
+    debug_assert!(kind == DesktopKind::Kde);
     let mut args = vec![
         "--user".to_owned(),
         "--quiet".to_owned(),
@@ -439,57 +326,43 @@ fn journalctl_args(kind: DesktopKind) -> Vec<String> {
         "--output=json".to_owned(),
         JOURNAL_FIELDS.to_owned(),
         "--lines".to_owned(),
-        lines_cap,
+        JOURNAL_MAX_RUNNER_LINES.to_owned(),
     ];
     args.extend(JOURNAL_LOOKBACK_ARGS.iter().map(|arg| (*arg).to_owned()));
-    match kind {
-        DesktopKind::Kde => {
-            // KWin owns the native-effect and script diagnostics. Shared `js`
-            // rows are admitted only from the Wayland comms: `kwin_wayland`
-            // and `.kwin_wayland-w`, the comm journald records for Nix's
-            // wrapped KWin. `kwin_x11` stays for the native categories. The
-            // `omnitiler.*` category prefix has no journalctl match
-            // expression, so the process filter bounds ingestion and the
-            // exact category allowlist plus 2,000-record cap are applied after
-            // parsing.
-            args.extend(
-                [
-                    "_COMM=kwin_wayland",
-                    "_COMM=.kwin_wayland-w",
-                    "_COMM=kwin_x11",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
-        }
-        DesktopKind::Gnome => {
-            // Exactly the two supported user units, never a unit pattern:
-            // the active journal's exact unit match is the discovery seam,
-            // because Shell may run as either template unit. `--user-unit`
-            // is spelled explicitly instead of relying on `--user` to
-            // translate `--unit`. The marker grep runs inside journalctl,
-            // before its line cap, so unrelated Shell rows cannot crowd
-            // marked OmniTiler rows out of the capture.
-            for unit in tiler_log::scrub::GNOME_SHELL_UNITS {
-                args.push("--user-unit".to_owned());
-                args.push(unit.to_owned());
-            }
-            args.push(GNOME_JOURNAL_GREP.to_owned());
-        }
-        DesktopKind::Windows | DesktopKind::Macos => {}
-    }
+    // KWin owns the native-effect and script diagnostics. Shared `js`
+    // rows are admitted only from the Wayland comms: `kwin_wayland`
+    // and `.kwin_wayland-w`, the comm journald records for Nix's
+    // wrapped KWin. `kwin_x11` stays for the native categories. The
+    // `omnitiler.*` category prefix has no journalctl match
+    // expression, so the process filter bounds ingestion and the
+    // exact category allowlist plus 2,000-record cap are applied after
+    // parsing.
+    args.extend(
+        [
+            "_COMM=kwin_wayland",
+            "_COMM=.kwin_wayland-w",
+            "_COMM=kwin_x11",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
     args
 }
 
 #[cfg(target_os = "linux")]
 fn collect_journal(kind: DesktopKind) -> Option<Vec<JournalRecord>> {
-    if !matches!(kind, DesktopKind::Kde | DesktopKind::Gnome) {
-        return None;
+    match kind {
+        // Shared with the Settings System export: one bounded,
+        // sanitised collection path for the GNOME lane.
+        DesktopKind::Gnome => export::collector::collect_gnome_journal(),
+        DesktopKind::Kde => {
+            let mut command = Command::new("journalctl");
+            command.args(journalctl_args(kind));
+            let stdout = output_with_deadline(&mut command, JOURNALCTL_TIMEOUT)?;
+            Some(parse_journal_records(&stdout, kind))
+        }
+        DesktopKind::Windows | DesktopKind::Macos => None,
     }
-    let mut command = Command::new("journalctl");
-    command.args(journalctl_args(kind));
-    let stdout = output_with_deadline(&mut command, JOURNALCTL_TIMEOUT)?;
-    Some(parse_journal_records(&stdout, kind))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -843,36 +716,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn gnome_journalctl_args_use_both_exact_user_units_and_marker_before_the_line_cap() {
-        let args = journalctl_args(DesktopKind::Gnome);
-        let unit_values: Vec<&str> = args
-            .windows(2)
-            .filter(|pair| pair[0] == "--user-unit")
-            .map(|pair| pair[1].as_str())
-            .collect();
-        assert_eq!(
-            unit_values,
-            vec![
-                "org.gnome.Shell@wayland.service",
-                "org.gnome.Shell@user.service",
-            ]
-        );
-        assert!(!args.iter().any(|arg| arg == "--unit"));
-        assert!(args.iter().any(|arg| arg == GNOME_JOURNAL_GREP));
-        // `--grep` implies `--reverse`, so the runner cap is exactly the
-        // retained record count: journalctl returns the newest rows.
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--lines" && pair[1] == JOURNAL_MAX_RECORDS.to_string())
-        );
-        assert!(!args.iter().any(|arg| arg.contains('*')));
-        // KDE keeps its wide runner cap and tail retention.
+    fn kde_journalctl_args_keep_wide_runner_cap_and_wayland_comms() {
+        // The GNOME lane's exact-unit/marker args are covered by the
+        // shared collector tests in `tiler-settings`.
         let kde_args = journalctl_args(DesktopKind::Kde);
         assert!(
             kde_args
                 .windows(2)
                 .any(|pair| pair[0] == "--lines" && pair[1] == JOURNAL_MAX_RUNNER_LINES)
         );
+        for comm in [
+            "_COMM=kwin_wayland",
+            "_COMM=.kwin_wayland-w",
+            "_COMM=kwin_x11",
+        ] {
+            assert!(kde_args.iter().any(|arg| arg == comm), "missing {comm}");
+        }
+        assert!(!kde_args.iter().any(|arg| arg.contains('*')));
     }
 
     #[cfg(target_os = "linux")]

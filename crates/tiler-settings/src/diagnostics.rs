@@ -100,6 +100,7 @@ const PANIC_ENTRY: &str = "logs/panic.log";
 const LEVEL_LABELS: [&str; 4] = ["ERROR", "WARN ", "INFO ", "DEBUG"];
 
 pub mod cli;
+pub mod collector;
 mod journal;
 mod world;
 
@@ -225,10 +226,18 @@ pub struct ArchivedFile {
 }
 
 /// In-memory archive plus the metadata of every included file.
-#[derive(Debug)]
+///
+/// `preview_manifest` and `preview_settings` retain only the two text
+/// views the settings UI shows before saving (spec section 4.1); the
+/// manifest string is already built for the zip, and the scrubbed
+/// settings payload is re-derived from that one entry rather than
+/// keeping a second full copy of every source entry beside the zip.
+#[derive(Debug, Clone)]
 pub struct BuiltArchive {
     pub bytes: Vec<u8>,
     pub files: Vec<ArchivedFile>,
+    pub preview_manifest: String,
+    pub preview_settings: Option<String>,
 }
 
 /// Result of a successful atomic write.
@@ -468,19 +477,42 @@ pub fn build_archive(request: &ExportRequest) -> Result<BuiltArchive, ExportErro
         .map_err(|_| ExportError::ScrubbedJsonInvalid(MANIFEST_ENTRY))?;
     files.insert(1, archived_file(MANIFEST_ENTRY, manifest.as_bytes()));
 
+    // The manifest text backs both the zip entry and the caller's
+    // preview view; clone it once here instead of retaining every
+    // processed entry beside the compressed bytes.
+    let preview_manifest = manifest.clone();
+    let preview_settings = data
+        .iter()
+        .find(|entry| entry.name == SETTINGS_ENTRY)
+        .map(|entry| String::from_utf8_lossy(&entry.bytes).into_owned());
     let mut entries = Vec::with_capacity(data.len() + 2);
     entries.push(ProcessedEntry::new(README_ENTRY, readme));
     entries.push(ProcessedEntry::new(MANIFEST_ENTRY, manifest.into_bytes()));
     entries.extend(data);
 
     let bytes = zip_entries(&entries)?;
-    Ok(BuiltArchive { bytes, files })
+    Ok(BuiltArchive {
+        bytes,
+        files,
+        preview_manifest,
+        preview_settings,
+    })
 }
 
 /// Builds and persists one archive atomically without overwriting an existing
 /// path.
 pub fn write_archive(
     request: &ExportRequest,
+    destination: &Path,
+) -> Result<ExportReport, ExportError> {
+    let built = build_archive(request)?;
+    write_built_archive(&built, destination)
+}
+
+/// Persists an already-built archive atomically with no-clobber semantics,
+/// so bytes the caller previewed are the bytes saved.
+pub fn write_built_archive(
+    built: &BuiltArchive,
     destination: &Path,
 ) -> Result<ExportReport, ExportError> {
     if destination.file_name().is_none() {
@@ -492,7 +524,6 @@ pub fn write_archive(
         Err(error) => return Err(ExportError::Io(error)),
     }
 
-    let built = build_archive(request)?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -521,7 +552,7 @@ pub fn write_archive(
         path: destination.to_path_buf(),
         bytes: built.bytes.len() as u64,
         sha256: sha256_hex(&built.bytes),
-        files: built.files,
+        files: built.files.clone(),
     })
 }
 

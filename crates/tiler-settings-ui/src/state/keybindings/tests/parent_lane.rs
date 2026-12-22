@@ -28,6 +28,7 @@ fn ordinary_ready(rev: u64, edits: &[(&str, PortableValue)]) -> ParentLoadOutcom
         loaded: Box::new(ordinary_loaded(rev, edits)),
         excluded_fields: &[],
         workspace_sections: Some(Vec::new()),
+        system_facts: None,
     }
 }
 

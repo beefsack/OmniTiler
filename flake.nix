@@ -39,6 +39,8 @@
           ./crates
           ./test-fixtures
           ./assets/icons/omnitiler.svg
+          ./assets/icons/omnitiler-32.rgba
+          ./packaging/desktop/com.omnitiler.Settings.desktop
           ./home-manager-module.nix
         ];
       };
@@ -286,7 +288,8 @@
           meta.license = pkgs.lib.licenses.mit;
           src = traySource pkgs;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "omnitiler" ];
+          cargoBuildFlags = [ "-p" "omnitiler" "-p" "tiler-settings-ui" ];
+          nativeBuildInputs = [ pkgs.makeWrapper ];
           buildInputs = [ pkgs.kdePackages.kcmutils ];
           dontWrapQtApps = true;
           env.OMNITILER_KCMSHELL6 =
@@ -301,6 +304,30 @@
           postInstall = ''
             mkdir -p "$out/share/icons/hicolor/scalable/apps"
             cp ${./assets/icons/omnitiler.svg} "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
+            # Full Settings entry point (D7.3 core package): the GNOME
+            # preferences window and pager resolve this well-known desktop
+            # ID and silently disable themselves while it is absent.
+            mkdir -p "$out/share/applications"
+            cp "$src/packaging/desktop/com.omnitiler.Settings.desktop" "$out/share/applications/com.omnitiler.Settings.desktop"
+            # The Settings UI dlopens its display libraries (winit:
+            # wayland-dlopen -> libwayland-client/-cursor, x11-dl ->
+            # libX11/-xcb, x11rb dl-libxcb, xkbcommon-dl ->
+            # libxkbcommon/-x11), and a Nix store binary cannot rely on
+            # the ambient loader path the dev shell provides. Wrap the
+            # binary with its runtime libraries; the planner/tray binary
+            # links directly and stays unwrapped.
+            wrapProgram "$out/bin/omnitiler-settings" \
+              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (with pkgs; [
+                wayland
+                libxkbcommon
+                libX11
+                libXcursor
+                libXext
+                libXi
+                libxrandr
+                libxcb
+              ])} \
+              --suffix PATH : "${pkgs.glib.bin}/bin:${pkgs.xdg-utils}/bin"
             mkdir -p "$out/share/dbus-1/services"
             substitute "${plannerDbusServiceSource pkgs}/nix/com.omnitiler.Planner.service" "$out/share/dbus-1/services/com.omnitiler.Planner.service" --replace-fail "@out@" "$out"
             # Static build-id marker, no paths.
@@ -317,6 +344,23 @@
             grep -Fq "Permission is hereby granted" "$out/share/licenses/omnitiler/LICENSE"
             grep -Fq "THIRD-PARTY NOTICES FOR OMNITILER" "$out/share/licenses/omnitiler/THIRD-PARTY-NOTICES"
             test -s "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
+            test -x "$out/bin/omnitiler-settings"
+            # Wrapped, not a bare ELF: the wrapper embeds resolved store
+            # paths (library dirs and bin dirs), not library or command
+            # file names, so check the exact paths it must contain.
+            grep -Fq "LD_LIBRARY_PATH" "$out/bin/omnitiler-settings"
+            grep -Fq "${pkgs.wayland}/lib" "$out/bin/omnitiler-settings"
+            grep -Fq "${pkgs.libxkbcommon}/lib" "$out/bin/omnitiler-settings"
+            grep -Fq "${pkgs.libX11}/lib" "$out/bin/omnitiler-settings"
+            grep -Fq "${pkgs.libxcb}/lib" "$out/bin/omnitiler-settings"
+            grep -Fq "${pkgs.glib.bin}/bin" "$out/bin/omnitiler-settings"
+            grep -Fq "${pkgs.xdg-utils}/bin" "$out/bin/omnitiler-settings"
+            test -x "${pkgs.glib.bin}/bin/gsettings"
+            test -x "${pkgs.xdg-utils}/bin/xdg-open"
+            test -s "$out/share/applications/com.omnitiler.Settings.desktop"
+            grep -Fx "Exec=omnitiler-settings" "$out/share/applications/com.omnitiler.Settings.desktop"
+            grep -Fx "Icon=omnitiler" "$out/share/applications/com.omnitiler.Settings.desktop"
+            grep -Fx "StartupWMClass=com.omnitiler.Settings" "$out/share/applications/com.omnitiler.Settings.desktop"
             test -s "$out/share/dbus-1/services/com.omnitiler.Planner.service"
             grep -Fx "[D-BUS Service]" "$out/share/dbus-1/services/com.omnitiler.Planner.service"
             grep -Fx "Name=com.omnitiler.Planner" "$out/share/dbus-1/services/com.omnitiler.Planner.service"

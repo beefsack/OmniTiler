@@ -53,7 +53,7 @@ override_dh_auto_build:
 	# CLI expression parser requires quoted strings.)
 	cargo --config 'source.crates-io.replace-with="vendored-sources"' \
 	      --config "source.vendored-sources.directory=\"$$PWD/vendor\"" \
-	      build --release --locked --offline -p omnitiler
+	      build --release --locked --offline -p omnitiler -p tiler-settings-ui
 	# Settings-only native KCMs (Qt/KF6 only): no KWin, no Cargo, no
 	# network. Default CMake build would require kwin-dev.
 	cmake -S kwin/native-effect -B build-settings \
@@ -80,6 +80,7 @@ override_dh_auto_build:
 
 override_dh_auto_install:
 	install -Dm755 target/release/omnitiler debian/omnitiler/usr/bin/omnitiler
+	install -Dm755 target/release/omnitiler-settings debian/omnitiler/usr/bin/omnitiler-settings
 	scriptdir=debian/omnitiler/usr/share/kwin/scripts/omnitiler-kwin; \
 	install -Dm644 kwin/metadata.json "$$scriptdir/metadata.json"; \
 	install -Dm644 kwin/contents/code/main.js "$$scriptdir/contents/code/main.js"; \
@@ -95,7 +96,9 @@ override_dh_auto_install:
 	  debian/omnitiler/usr/lib/systemd/user/omnitiler-planner.service
 	install -Dm644 assets/icons/omnitiler.svg \
 	  debian/omnitiler/usr/share/icons/hicolor/scalable/apps/omnitiler.svg
-	# Generated union third-party notice (both shipping Rust roots): core
+	install -Dm644 packaging/desktop/com.omnitiler.Settings.desktop \
+	  debian/omnitiler/usr/share/applications/com.omnitiler.Settings.desktop
+	# Generated union third-party notice (all shipping Rust roots): core
 	# is the only Debian package that installs it.
 	install -Dm644 THIRD-PARTY-NOTICES \
 	  debian/omnitiler/usr/share/doc/omnitiler/THIRD-PARTY-NOTICES

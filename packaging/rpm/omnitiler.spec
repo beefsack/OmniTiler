@@ -70,6 +70,32 @@ Requires:       kf6-kconfig
 Requires:       kf6-kcmutils
 Requires:       hicolor-icon-theme
 Recommends:     %{name}-native-effect
+# omnitiler-settings (winit/softbuffer, tiny-skia) dlopens its display
+# and keyboard libraries at runtime instead of linking them, so no
+# automatic requirement captures them. Require the SONAMEs directly,
+# with the 64bit suffix exactly where the target uses lib64 (the ELF64
+# convention on both Fedora and openSUSE); on 32-bit targets the
+# SONAMEs carry no suffix. xdg-open and gsettings are exec'd helpers
+# only, so they stay weak Recommends (gsettings provider differs).
+%if "%{_lib}" == "lib64"
+%global omnitiler_soname_suffix ()(64bit)
+%else
+%global omnitiler_soname_suffix %{nil}
+%endif
+Requires:       libwayland-client.so.0%{omnitiler_soname_suffix}
+Requires:       libxkbcommon.so.0%{omnitiler_soname_suffix}
+Requires:       libxkbcommon-x11.so.0%{omnitiler_soname_suffix}
+Requires:       libX11.so.6%{omnitiler_soname_suffix}
+Requires:       libX11-xcb.so.1%{omnitiler_soname_suffix}
+Requires:       libXcursor.so.1%{omnitiler_soname_suffix}
+Requires:       libXi.so.6%{omnitiler_soname_suffix}
+Requires:       libxcb.so.1%{omnitiler_soname_suffix}
+Recommends:     xdg-utils
+%if 0%{?suse_version}
+Recommends:     glib2-tools
+%else
+Recommends:     glib2
+%endif
 
 %description
 Core of OmniTiler: the KWin script (prebuilt, no Node needed at
@@ -144,7 +170,7 @@ export CARGO_NET_OFFLINE=true
 VENDOR_DIR="$PWD/vendor"
 cargo --config 'source.crates-io.replace-with="vendored-sources"' \
       --config "source.vendored-sources.directory=\"$VENDOR_DIR\"" \
-      build --release --locked --offline -p omnitiler
+      build --release --locked --offline -p omnitiler -p tiler-settings-ui
 # Native effect against this target's own KWin headers. The CMake build
 # compiles Qt/KF6 sources only: no Cargo and no vendor tree involved.
 # Plain cmake here, not the distro cmake macro (spelled %%cmake in this
@@ -165,6 +191,7 @@ cmake --build build-native
 %install
 # Core binary.
 install -Dm755 target/release/omnitiler %{buildroot}%{_bindir}/omnitiler
+install -Dm755 target/release/omnitiler-settings %{buildroot}%{_bindir}/omnitiler-settings
 # KWin script: install the exact prebuilt four-file set, no npm involved.
 scriptdir=%{buildroot}%{_datadir}/kwin/scripts/omnitiler-kwin
 install -Dm644 kwin/metadata.json "$scriptdir/metadata.json"
@@ -185,6 +212,8 @@ install -Dm644 packaging/systemd/omnitiler-planner.service \
 # Icon.
 install -Dm644 assets/icons/omnitiler.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/omnitiler.svg
+install -Dm644 packaging/desktop/com.omnitiler.Settings.desktop \
+  %{buildroot}%{_datadir}/applications/com.omnitiler.Settings.desktop
 # Native effect plus settings pages (three plugins; JSON metadata is
 # embedded in the .so files at compile time, so no .json ships alongside).
 # %files splits them: the two KCMs belong to core, the effect plugin to the
@@ -218,6 +247,8 @@ fi
 %license LICENSE
 %license THIRD-PARTY-NOTICES
 %{_bindir}/omnitiler
+%{_bindir}/omnitiler-settings
+%{_datadir}/applications/com.omnitiler.Settings.desktop
 %{_datadir}/kwin/scripts/omnitiler-kwin/
 %{_datadir}/dbus-1/services/com.omnitiler.Planner.service
 %{_userunitdir}/omnitiler-tray.service

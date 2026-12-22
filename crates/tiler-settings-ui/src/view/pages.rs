@@ -194,8 +194,11 @@ fn page_content(state: &State) -> Element<'_, Message> {
         SettingsPageId::Keybindings => {
             content = content.push(keybindings_page(state));
         }
-        SettingsPageId::AppsAndGaming | SettingsPageId::System => {
+        SettingsPageId::AppsAndGaming => {
             content = content.push(unavailable_card(page));
+        }
+        SettingsPageId::System => {
+            content = content.push(super::system::system_page(state));
         }
     }
 
@@ -570,7 +573,7 @@ fn workspace_backend_card(section: &PlatformSettingsSection) -> Option<Element<'
     })
 }
 
-fn badge_chip(badge: &str, severity: HealthSeverity) -> Element<'_, Message> {
+pub(super) fn badge_chip(badge: &str, severity: HealthSeverity) -> Element<'_, Message> {
     container(text(badge.to_owned()).size(11.0))
         .padding([3.0, 9.0])
         .style(move |theme: &Theme| {

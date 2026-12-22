@@ -35,7 +35,16 @@ pkgname = omnitiler
 	depends = kcmutils
 	depends = ki18n
 	depends = kwidgetsaddons
+	depends = wayland
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = libx11
+	depends = libxcursor
+	depends = libxi
+	depends = libxcb
 	optdepends = omnitiler-native-effect: ABI-matched active-border effect (Settings live in core)
+	optdepends = xdg-utils: xdg-open for logs and reveal (omnitiler-settings)
+	optdepends = glib2: gsettings for GNOME settings (omnitiler-settings)
 
 pkgname = omnitiler-native-effect
 	pkgdesc = OmniTiler native KWin effect, active border only (optional, ABI-bound)

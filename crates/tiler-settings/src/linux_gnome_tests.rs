@@ -10,6 +10,8 @@ struct FakeRunner {
     /// gsettings/dconf split-brain the read-back verify must catch).
     silent_fail_for: StdMutex<Option<String>>,
     fail_get: StdMutex<bool>,
+    /// Makes `list-recursively` (the whole-settings load) fail.
+    fail_list_recursively: StdMutex<bool>,
 }
 
 impl FakeRunner {
@@ -57,6 +59,13 @@ impl CommandRunner for FakeRunner {
             });
         }
         if joined.iter().any(|a| a == "list-recursively") {
+            if *self.fail_list_recursively.lock().expect("fake lock") {
+                return Ok(CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "injected list-recursively failure".to_owned(),
+                });
+            }
             let mut out = String::new();
             for key in owned_keys() {
                 out.push_str(&format!("{GNOME_SCHEMA_ID} {key} {}\n", self.raw_for(&key)));
@@ -456,6 +465,74 @@ fn first_run_fails_closed_without_a_working_store() {
     *fake.fail_get.lock().expect("lock") = true;
     assert!(backend.first_run_completed().is_err());
     assert!(backend.set_first_run_completed(true).is_err());
+}
+
+#[test]
+fn system_debug_field_is_unavailable_when_the_read_fails() {
+    let fake = Arc::new(FakeRunner::default());
+    let backend = fake_backend(Arc::clone(&fake));
+    // Stored value reads back honestly when the store works.
+    assert_eq!(
+        backend.debug_logging_enabled().expect("debug read"),
+        Some(false)
+    );
+    let sections = backend.platform_sections(catalog::SettingsPageId::System);
+    let field = &sections[0].fields[0];
+    assert_eq!(field.id, "debug-logging");
+    assert_eq!(field.kind, PlatformFieldKind::Toggle { value: false });
+    // A failed read is Unavailable, never a fabricated off.
+    *fake.fail_get.lock().expect("lock") = true;
+    assert!(backend.debug_logging_enabled().is_err());
+    let sections = backend.platform_sections(catalog::SettingsPageId::System);
+    let field = &sections[0].fields[0];
+    assert_eq!(
+        field.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Unavailable".to_owned(),
+            severity: HealthSeverity::Advisory,
+        },
+        "a failed debug read must not present as off"
+    );
+}
+
+#[test]
+fn export_still_builds_and_writes_when_settings_load_fails() {
+    let fake = Arc::new(FakeRunner::default());
+    let backend = fake_backend(Arc::clone(&fake));
+    *fake.fail_list_recursively.lock().expect("lock") = true;
+    assert!(backend.load_portable().is_err());
+    // The read-only export must remain usable: settings entry omitted,
+    // archive still built and written, byte size from the write. The
+    // inner seam takes explicit fake sources: no real journalctl, no
+    // real-default log directory, and no control client (the fake
+    // backend's own control is offline anyway).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_fixture = tempfile::tempdir().expect("log fixture");
+    let built = crate::diagnostics::collector::build_gnome_export_inner(
+        Some(&backend),
+        None,
+        false,
+        "0.0.0-test",
+        None,
+        None,
+        Some(log_fixture.path().to_path_buf()),
+    )
+    .expect("export builds despite failed settings load");
+    assert!(
+        built.preview_settings.is_none(),
+        "failed settings load omits the settings preview"
+    );
+    let destination = dir.path().join("omnitiler-diagnostics-test.zip");
+    let report = crate::diagnostics::write_built_archive(&built, &destination)
+        .expect("archive writes despite failed settings load");
+    assert_eq!(report.bytes, built.bytes.len() as u64);
+    assert_eq!(
+        report.bytes,
+        std::fs::metadata(&destination)
+            .expect("written archive")
+            .len()
+    );
+    assert_eq!(std::fs::read(&destination).unwrap(), built.bytes);
 }
 
 #[test]

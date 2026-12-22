@@ -73,6 +73,8 @@ use tiler_settings::storage::{LoadedSettings, SettingsStoreError};
 mod capture;
 pub(crate) mod keybindings;
 mod keybindings_lane;
+pub(crate) mod system;
+mod system_lane;
 
 pub(crate) use capture::RecorderView;
 
@@ -171,6 +173,10 @@ pub(crate) enum Message {
     /// reducer in [`keybindings`]. Its effects are serialised against
     /// the ordinary lane (see `apply_keybindings`).
     Keybindings(Box<keybindings::Message>),
+    /// System-page message, forwarded to the System reducer in
+    /// [`system`]. Its debug-logging write is serialised against the
+    /// ordinary lane (see `apply_system`).
+    System(Box<system::Message>),
     StartCapture(tiler_core::shortcuts::ActionId, Option<usize>),
     CaptureKey(u64, iced::keyboard::Event, Instant),
     CancelCapture(u64),
@@ -209,6 +215,9 @@ pub(crate) enum LoadOutcome {
         /// loads. `None` keeps the existing list (reconcile/after-failure
         /// readbacks must not re-read Mutter status on every save).
         workspace_sections: Option<Vec<PlatformSettingsSection>>,
+        /// System facts read with this load, only on initial/manual
+        /// loads. `None` keeps the existing System state.
+        system_facts: Option<system::SystemFacts>,
     },
     Failed(String),
 }
@@ -244,6 +253,9 @@ pub(crate) enum Effect {
     /// Run one staged-shortcut operation through the keybindings
     /// runner; the outcome returns as `Message::Keybindings`.
     Keybindings(keybindings::Effect),
+    /// Run one System-lane operation through the system runner; the
+    /// outcome returns as `Message::System`.
+    System(system::Effect),
     CaptureLease(crate::capture_lease::Effect),
 }
 
@@ -313,6 +325,10 @@ pub(crate) struct State {
     /// settle (the child reducer allows a single operation in
     /// flight, so one slot is the whole queue).
     pending_kb_effect: Option<keybindings::Effect>,
+    /// System-page state (health, debug logging, diagnostics export).
+    /// The debug write is never queued: it is admitted only from a
+    /// settled clean state and nothing waits behind it.
+    system: system::State,
 }
 
 impl Default for State {
@@ -344,6 +360,7 @@ impl Default for State {
             keybindings: keybindings::State::default(),
             recorder: capture::Recorder::default(),
             pending_kb_effect: None,
+            system: system::State::new(),
         }
     }
 }
@@ -444,7 +461,14 @@ impl State {
             && !self.close_pending
             && !self.keybindings.busy()
             && self.pending_kb_effect.is_none()
+            && !self.system_write_busy()
             && self.recorder.settled()
+    }
+
+    /// System-page state for the view.
+    #[must_use]
+    pub(crate) fn system(&self) -> &system::State {
+        &self.system
     }
 
     fn is_excluded(&self, field_id: &str) -> bool {
@@ -468,6 +492,7 @@ impl State {
     fn saving_unavailable(&self) -> bool {
         self.awaiting_reload
             || self.close_pending
+            || self.system.debug_busy()
             || matches!(
                 self.loading_purpose,
                 Some(LoadPurpose::Manual | LoadPurpose::AfterSaveFailure)
@@ -608,6 +633,7 @@ impl State {
                     || self.loading
                     || self.keybindings.busy()
                     || self.pending_kb_effect.is_some()
+                    || self.system_write_busy()
                 {
                     // A save/reconcile/reload or an explicit shortcut
                     // execute is already running; its completion
@@ -633,6 +659,7 @@ impl State {
                     || self.in_flight.is_some()
                     || self.keybindings.busy()
                     || self.pending_kb_effect.is_some()
+                    || self.system_write_busy()
                     || self.close_pending
                     || self.debounce_pending
                     || dirty
@@ -700,6 +727,7 @@ impl State {
             Message::LoadFinished { purpose, outcome } => self.on_load_finished(purpose, outcome),
             Message::SaveFinished { save_id, outcome } => self.on_save_finished(save_id, outcome),
             Message::Keybindings(message) => self.apply_keybindings(*message),
+            Message::System(message) => self.apply_system(*message),
             Message::StartCapture(action, slot) => self.start_capture(action, slot),
             Message::CaptureKey(generation, event, now) => {
                 self.capture_key(generation, &event, now)
@@ -723,9 +751,14 @@ impl State {
                 Vec::new()
             }
         };
-        // Never close over a shortcut operation in flight or queued:
-        // its completion handler emits the close once it settles.
-        if self.keybindings.busy() || self.pending_kb_effect.is_some() || !self.recorder.settled() {
+        // Never close over a shortcut operation in flight or queued,
+        // or a debug-logging write in flight: its completion
+        // handler emits the close once it settles.
+        if self.keybindings.busy()
+            || self.pending_kb_effect.is_some()
+            || self.system_write_busy()
+            || !self.recorder.settled()
+        {
             effects.retain(|effect| !matches!(effect, Effect::CloseWindow));
         }
         effects
@@ -798,6 +831,7 @@ impl State {
             || self.in_flight.is_some()
             || self.keybindings.busy()
             || self.pending_kb_effect.is_some()
+            || self.system_write_busy()
         {
             return;
         }
@@ -830,7 +864,14 @@ impl State {
                 loaded,
                 excluded_fields,
                 workspace_sections,
-            } => self.on_load_ready(purpose, *loaded, excluded_fields, workspace_sections),
+                system_facts,
+            } => self.on_load_ready(
+                purpose,
+                *loaded,
+                excluded_fields,
+                workspace_sections,
+                system_facts,
+            ),
             LoadOutcome::Failed(message) => self.on_load_failed(purpose, message),
         };
         // A completed ordinary load may have composed the backend the
@@ -854,10 +895,14 @@ impl State {
         loaded: LoadedSettings,
         excluded_fields: &'static [&'static str],
         workspace_sections: Option<Vec<PlatformSettingsSection>>,
+        system_facts: Option<system::SystemFacts>,
     ) -> Vec<Effect> {
         self.excluded_fields = excluded_fields;
         if let Some(sections) = workspace_sections {
             self.workspace_sections = sections;
+        }
+        if let Some(facts) = system_facts {
+            self.system.on_facts(facts);
         }
         let authoritative = loaded.settings.ordinary_draft();
         let new_token = loaded.token.clone();
@@ -1224,6 +1269,7 @@ impl State {
                 None => iced::Task::none(),
             }),
             Effect::Keybindings(keybindings_effect) => self.keybindings_task(keybindings_effect),
+            Effect::System(system_effect) => self.system_task(system_effect),
             Effect::CaptureLease(effect) => {
                 self.recorder.effect_task(effect).map(Message::CaptureLease)
             }
@@ -1289,6 +1335,18 @@ fn run_load(composed: &ComposedBackend, read_sections: bool) -> LoadOutcome {
             excluded_fields: composed.excluded_fields,
             workspace_sections: read_sections
                 .then(|| backend.platform_sections(SettingsPageId::Workspaces)),
+            system_facts: read_sections.then(|| system::SystemFacts {
+                health: backend.health_items(),
+                // Computed here, on the load worker, so the directory
+                // probes never run on the Iced thread.
+                destination_suggestion:
+                    tiler_settings::diagnostics::collector::default_diagnostics_destination()
+                        .to_string_lossy()
+                        .into_owned(),
+                debug: backend
+                    .debug_logging_enabled()
+                    .map_err(|error| error.to_string()),
+            }),
         },
         Err(error) => LoadOutcome::Failed(error.to_string()),
     }

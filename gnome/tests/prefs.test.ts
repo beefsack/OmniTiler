@@ -99,6 +99,24 @@ describe("preferences window", () => {
         __firePrefsChanged("gaps-inner");
         assert.equal(rowByTitle(window, "Inner gaps").subtitle, "20");
 
+        // A full-Settings write to a boolean key refreshes its row
+        // the same way, without disturbing the int rows.
+        gjsFake.prefsSettingValues.set("border-enabled", true);
+        __firePrefsChanged("border-enabled");
+        assert.equal(rowByTitle(window, "Border enabled").subtitle, "On");
+        assert.equal(rowByTitle(window, "Inner gaps").subtitle, "20");
+
+        // A key that becomes unreadable after a change (the fake
+        // throws, as a wrong-typed read would) shows Unavailable
+        // rather than padding the previous value; a later readable
+        // value takes over again.
+        gjsFake.prefsSettingValues.delete("debug-logging");
+        __firePrefsChanged("debug-logging");
+        assert.equal(rowByTitle(window, "Debug logging").subtitle, "Unavailable");
+        gjsFake.prefsSettingValues.set("debug-logging", false);
+        __firePrefsChanged("debug-logging");
+        assert.equal(rowByTitle(window, "Debug logging").subtitle, "Off");
+
         gjsFake.mutterBooleans.set("workspaces-only-on-primary", false);
         __fireMutterChanged("changed::workspaces-only-on-primary");
         assert.equal(rowByTitle(window, "Workspaces only on primary").subtitle, "Off");
@@ -168,6 +186,19 @@ describe("preferences window", () => {
         assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
         button.__fireClicked();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
+    });
+
+    it("disables the launcher without a launch when the launch call throws", () => {
+        const window = setupWindow((): void => {
+            gjsFake.pagerSettingsUnixDesktop = SETTINGS_ID;
+            gjsFake.pagerSettingsLaunchThrows = true;
+        });
+        const button = openButton();
+        assert.equal(button.sensitive, true);
+        button.__fireClicked();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
+        assert.equal(button.sensitive, false);
+        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Unavailable");
     });
 
     it("tears down the watch and settings handlers when the window closes", () => {

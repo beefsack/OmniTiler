@@ -9,10 +9,11 @@
 //! here mutates host OS state, and there are no platform branches.
 //!
 //! Keybindings is a live staged page (manual chord editing with explicit
-//! Preview/Confirm Apply and Restore; see `keybindings`). Apps & Gaming
-//! and System are reachable in the nav rail but render an honest
-//! "not available in this build yet" card: this slice has no real controls
-//! for them, so none are faked.
+//! Preview/Confirm Apply and Restore; see `keybindings`). System is a
+//! live page (health summary, debug-logging toggle, diagnostics export;
+//! see `system`). Apps & Gaming is reachable in the nav rail but renders
+//! an honest "not available in this build yet" card: this slice has no
+//! real controls for it, so none are faked.
 //!
 //! Keyboard support: stock iced 0.14 buttons, togglers, radios, and sliders
 //! do not participate in focus traversal (only text inputs implement
@@ -33,6 +34,7 @@ mod keybindings;
 mod pages;
 mod preview;
 mod recorder_input;
+pub(super) mod system;
 
 use iced::widget::text::Style as TextStyle;
 use iced::widget::{Column, container, text};

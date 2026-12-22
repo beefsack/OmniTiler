@@ -22,6 +22,7 @@ fn ready(rev: u64, edits: &[(&str, PortableValue)]) -> LoadOutcome {
         loaded: Box::new(loaded(rev, edits)),
         excluded_fields: &[],
         workspace_sections: Some(Vec::new()),
+        system_facts: None,
     }
 }
 
@@ -34,6 +35,7 @@ fn ready_gnome(
         loaded: Box::new(loaded(rev, edits)),
         excluded_fields: GNOME_EXCLUDED_FIELDS,
         workspace_sections: Some(sections),
+        system_facts: None,
     }
 }
 
@@ -99,6 +101,7 @@ fn reconcile(
             excluded_fields: &[],
             // Production readbacks carry no sections; existing list kept.
             workspace_sections: None,
+            system_facts: None,
         },
     })
 }
@@ -122,6 +125,7 @@ fn reconcile_receipt(
             loaded: Box::new(loaded(reread_rev, edits)),
             excluded_fields: &[],
             workspace_sections: None,
+            system_facts: None,
         },
     })
 }
@@ -1301,4 +1305,563 @@ fn classify_gnome_stale_revision_as_conflict() {
         classify_save_error(error),
         SaveOutcome::Failed { .. }
     ));
+}
+
+fn system_ready_state() -> State {
+    let mut state = State::default();
+    let effects = state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Initial,
+        outcome: LoadOutcome::Ready {
+            loaded: Box::new(loaded(1, &[])),
+            excluded_fields: &[],
+            workspace_sections: Some(Vec::new()),
+            system_facts: Some(system::SystemFacts {
+                health: Vec::new(),
+                destination_suggestion: "/tmp/suggested.zip".to_owned(),
+                debug: Ok(Some(false)),
+            }),
+        },
+    });
+    assert!(effects.is_empty());
+    state.apply(Message::Navigate(SettingsPageId::System));
+    state
+}
+
+#[test]
+fn debug_toggle_refused_while_save_in_flight_draft_preserved() {
+    let mut state = system_ready_state();
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _expected, _saved_draft) = the_save(&effects);
+    assert!(!state.debug_toggle_admissible());
+
+    // Nothing queues: the toggle is refused outright, the in-flight
+    // save and the user's draft are untouched.
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    assert!(
+        effects.is_empty(),
+        "busy toggle must refuse, not queue: {effects:?}"
+    );
+    assert!(!state.system().debug_busy());
+    assert!(state.in_flight.is_some());
+    assert_eq!(state.in_flight.as_ref().map(|f| f.save_id), Some(save_id));
+    let persisted = state.persisted.clone().expect("persisted snapshot");
+    assert_ne!(state.draft, persisted, "the edit survives the refusal");
+
+    // CloseRequested still waits only for the save itself (no queued
+    // debug write can strand it), and settles normally afterwards.
+    let effects = state.apply(Message::CloseRequested);
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::CloseWindow)),
+        "close waits for the in-flight save: {effects:?}"
+    );
+}
+
+#[test]
+fn debug_toggle_refused_while_debounce_pending() {
+    let mut state = system_ready_state();
+    state.apply(Message::Slide("gaps.inner", PortableValue::Int(12)));
+    assert!(!state.debug_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    assert!(effects.is_empty());
+    assert!(!state.system().debug_busy());
+}
+
+#[test]
+fn debug_toggle_admitted_when_clean_and_adopts_readback() {
+    let mut state = system_ready_state();
+    assert!(state.debug_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::System(system::Effect::WriteDebug(true))))
+    );
+    assert!(state.system().debug_busy());
+    // A second toggle while the write is in flight is refused.
+    assert!(!state.debug_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        false,
+    ))));
+    assert!(effects.is_empty());
+
+    // The landed write's readback is adopted as the authoritative pair.
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
+        system::DebugOutcome::Adopted {
+            loaded: Box::new(loaded(2, &[])),
+            debug: Ok(Some(true)),
+        },
+    ))));
+    assert!(effects.is_empty());
+    assert_eq!(state.system().debug(), Some(&Ok(Some(true))));
+    assert_eq!(state.token, Some(RevisionToken::json_v2(2)));
+    assert!(!state.system().debug_busy());
+}
+
+#[test]
+fn debug_failure_is_unavailable_never_false_off() {
+    let mut state = system_ready_state();
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::System(system::Effect::WriteDebug(true))))
+    );
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
+        system::DebugOutcome::Failed {
+            message: "boom".to_owned(),
+            written: false,
+            debug: Err("boom".to_owned()),
+        },
+    ))));
+    assert!(effects.is_empty());
+    assert_eq!(
+        state.system().debug(),
+        Some(&Err("boom".to_owned())),
+        "a failed read/write must surface as unavailable, not off"
+    );
+    assert_eq!(state.system().error(), Some("boom"));
+    // Nothing landed, so editing stays available.
+    assert!(state.can_edit());
+}
+
+#[test]
+fn debug_write_landed_but_reread_failed_blocks_edits() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    state.apply(Message::System(Box::new(system::Message::DebugFinished(
+        system::DebugOutcome::Failed {
+            message: "reread failed".to_owned(),
+            written: true,
+            debug: Err("reread failed".to_owned()),
+        },
+    ))));
+    assert!(state.awaiting_reload);
+    assert!(!state.can_edit());
+    assert_eq!(
+        state.system().debug(),
+        Some(&Err("reread failed".to_owned()))
+    );
+    // Recovery stays reachable: Reload is not stranded by the failure.
+    let effects = state.apply(Message::Reload);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Load(LoadPurpose::Manual))),
+        "Reload must remain reachable: {effects:?}"
+    );
+}
+
+#[test]
+fn debug_error_cleared_by_successful_reload() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    state.apply(Message::System(Box::new(system::Message::DebugFinished(
+        system::DebugOutcome::Failed {
+            message: "boom".to_owned(),
+            written: false,
+            debug: Err("boom".to_owned()),
+        },
+    ))));
+    assert_eq!(state.system().error(), Some("boom"));
+
+    let effects = state.apply(Message::Reload);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Load(LoadPurpose::Manual))),
+        "Reload must stay reachable after a debug failure: {effects:?}"
+    );
+    let effects = state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Manual,
+        outcome: LoadOutcome::Ready {
+            loaded: Box::new(loaded(2, &[])),
+            excluded_fields: &[],
+            workspace_sections: Some(Vec::new()),
+            system_facts: Some(system::SystemFacts {
+                health: Vec::new(),
+                destination_suggestion: String::new(),
+                debug: Ok(Some(false)),
+            }),
+        },
+    });
+    assert!(effects.is_empty());
+    assert_eq!(state.system().debug(), Some(&Ok(Some(false))));
+    assert_eq!(
+        state.system().error(),
+        None,
+        "fresh load facts must not leave the stale debug error below the toggle"
+    );
+    assert_eq!(state.error(), None);
+}
+
+#[test]
+fn landed_debug_failure_cancels_close_and_shows_globally_until_reload() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    state.apply(Message::Navigate(SettingsPageId::Tiling));
+    let effects = state.apply(Message::CloseRequested);
+    assert!(
+        effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::CloseWindow)),
+        "close waits for the debug write: {effects:?}"
+    );
+    assert!(state.close_pending);
+
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
+        system::DebugOutcome::Failed {
+            message: "reread failed exactly".to_owned(),
+            written: true,
+            debug: Ok(Some(true)),
+        },
+    ))));
+    assert!(
+        effects.is_empty(),
+        "landed failure must not close: {effects:?}"
+    );
+    assert!(
+        !state.close_pending,
+        "landed failure cancels the pending close"
+    );
+    assert!(state.awaiting_reload);
+    assert!(!state.can_edit());
+    assert_eq!(
+        state.error(),
+        Some("reread failed exactly"),
+        "exact reason must be visible off the System page"
+    );
+    assert_eq!(
+        state.system().debug(),
+        Some(&Ok(Some(true))),
+        "readable debug readback survives the landed load failure"
+    );
+    state.apply(Message::Navigate(SettingsPageId::System));
+    assert_eq!(state.error(), Some("reread failed exactly"));
+    assert_eq!(
+        state.system().error(),
+        None,
+        "global banner already shows it; the debug card must not duplicate it"
+    );
+
+    let effects = state.apply(Message::Reload);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Load(LoadPurpose::Manual))),
+        "Reload must remain reachable: {effects:?}"
+    );
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Manual,
+        outcome: LoadOutcome::Ready {
+            loaded: Box::new(loaded(2, &[])),
+            excluded_fields: &[],
+            workspace_sections: Some(Vec::new()),
+            system_facts: Some(system::SystemFacts {
+                health: Vec::new(),
+                destination_suggestion: String::new(),
+                debug: Ok(Some(true)),
+            }),
+        },
+    });
+    assert_eq!(
+        state.error(),
+        None,
+        "successful reload clears the global error"
+    );
+    assert_eq!(state.system().error(), None);
+    assert!(!state.awaiting_reload);
+    assert!(state.can_edit());
+}
+
+#[test]
+fn failed_debug_set_reread_classification() {
+    assert_eq!(
+        super::system_lane::debug_outcome_after_failed_set(
+            true,
+            "setter boom".to_owned(),
+            Ok(Some(true)),
+        ),
+        None,
+        "a reread showing the requested value continues the adopt path"
+    );
+    assert_eq!(
+        super::system_lane::debug_outcome_after_failed_set(
+            true,
+            "setter boom".to_owned(),
+            Ok(Some(false)),
+        ),
+        Some(system::DebugOutcome::Failed {
+            message: "setter boom".to_owned(),
+            written: false,
+            debug: Ok(Some(false)),
+        })
+    );
+    assert_eq!(
+        super::system_lane::debug_outcome_after_failed_set(
+            true,
+            "setter boom".to_owned(),
+            Ok(None),
+        ),
+        Some(system::DebugOutcome::Failed {
+            message: "setter boom".to_owned(),
+            written: false,
+            debug: Ok(None),
+        })
+    );
+    assert_eq!(
+        super::system_lane::debug_outcome_after_failed_set(
+            true,
+            "setter boom".to_owned(),
+            Err("read boom".to_owned()),
+        ),
+        Some(system::DebugOutcome::Failed {
+            message: "setter boom".to_owned(),
+            written: false,
+            debug: Err("read boom".to_owned()),
+        })
+    );
+}
+
+#[test]
+fn debug_failed_with_differing_verified_value_stays_usable() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        true,
+    ))));
+    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
+        system::DebugOutcome::Failed {
+            message: "setter boom".to_owned(),
+            written: false,
+            debug: Ok(Some(false)),
+        },
+    ))));
+    assert!(effects.is_empty());
+    assert_eq!(state.system().debug(), Some(&Ok(Some(false))));
+    assert_eq!(state.system().error(), Some("setter boom"));
+    assert!(!state.system().debug_busy());
+    assert!(!state.awaiting_reload);
+    assert!(state.can_edit());
+    assert!(
+        state.debug_toggle_admissible(),
+        "verified differing value must leave the toggle usable"
+    );
+}
+
+#[test]
+fn debug_failed_unavailable_readback_never_false_off() {
+    let cases: [Result<Option<bool>, String>; 2] = [Ok(None), Err("read boom".to_owned())];
+    for debug in cases {
+        let expected = debug.clone();
+        let mut state = system_ready_state();
+        state.apply(Message::System(Box::new(system::Message::DebugToggle(
+            true,
+        ))));
+        let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
+            system::DebugOutcome::Failed {
+                message: "setter boom".to_owned(),
+                written: false,
+                debug,
+            },
+        ))));
+        assert!(effects.is_empty());
+        assert_eq!(
+            state.system().debug(),
+            Some(&expected),
+            "unavailable reread stays unavailable"
+        );
+        assert_ne!(
+            state.system().debug(),
+            Some(&Ok(Some(false))),
+            "unavailable must never collapse to off"
+        );
+        assert_eq!(
+            state.system().error(),
+            Some("setter boom"),
+            "original setter error is retained for display"
+        );
+        assert!(!state.awaiting_reload);
+        assert!(state.can_edit());
+    }
+}
+
+#[test]
+fn redact_toggle_refused_during_export_flight() {
+    let mut state = system_ready_state();
+    let effects = state.apply(Message::System(Box::new(system::Message::BuildExport)));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::System(system::Effect::BuildExport { redact: false })
+    )));
+    assert!(state.system().export_busy());
+    // Refused while the build is in flight: the captured choice (and
+    // therefore the eventual preview) stays accurate.
+    state.apply(Message::System(Box::new(system::Message::RedactToggle(
+        true,
+    ))));
+    assert!(!state.system().redact());
+    // Once built, the same toggle is accepted and invalidates.
+    let built = std::sync::Arc::new(tiler_settings::diagnostics::BuiltArchive {
+        bytes: Vec::new(),
+        files: Vec::new(),
+        preview_manifest: String::new(),
+        preview_settings: None,
+    });
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        built, None,
+    ))));
+    state.apply(Message::System(Box::new(system::Message::RedactToggle(
+        true,
+    ))));
+    assert!(state.system().redact());
+    assert!(state.system().built().is_none());
+}
+
+fn mini_built() -> std::sync::Arc<tiler_settings::diagnostics::BuiltArchive> {
+    std::sync::Arc::new(tiler_settings::diagnostics::BuiltArchive {
+        bytes: Vec::new(),
+        files: Vec::new(),
+        preview_manifest: String::new(),
+        preview_settings: None,
+    })
+}
+
+#[test]
+fn destination_edit_clears_saved_marker() {
+    let mut state = system_ready_state();
+    let built = std::sync::Arc::new(tiler_settings::diagnostics::BuiltArchive {
+        bytes: Vec::new(),
+        files: Vec::new(),
+        preview_manifest: String::new(),
+        preview_settings: None,
+    });
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        built, None,
+    ))));
+    state.apply(Message::System(Box::new(system::Message::ExportSaved {
+        path: std::path::PathBuf::from("/tmp/saved.zip"),
+        size: 42,
+    })));
+    assert!(state.system().saved().is_some());
+    state.apply(Message::System(Box::new(
+        system::Message::DestinationEdited("/tmp/other.zip".to_owned()),
+    )));
+    assert!(
+        state.system().saved().is_none(),
+        "the saved marker must not outlive the destination it names"
+    );
+}
+
+#[test]
+fn destination_seeded_from_facts_never_overwritten_by_build_suggestion() {
+    let mut state = system_ready_state();
+    // Seeded from the load-worker facts suggestion.
+    assert_eq!(state.system().destination(), "/tmp/suggested.zip");
+    state.apply(Message::System(Box::new(
+        system::Message::DestinationEdited("/tmp/typed.zip".to_owned()),
+    )));
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        mini_built(),
+        Some("/tmp/from-build.zip".to_owned()),
+    ))));
+    assert_eq!(
+        state.system().destination(),
+        "/tmp/typed.zip",
+        "a typed destination is never overwritten by a suggestion"
+    );
+}
+
+#[test]
+fn preview_build_seeds_empty_destination() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(
+        system::Message::DestinationEdited(String::new()),
+    )));
+    assert_eq!(state.system().destination(), "");
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        mini_built(),
+        Some("/tmp/from-build.zip".to_owned()),
+    ))));
+    assert_eq!(state.system().destination(), "/tmp/from-build.zip");
+}
+
+#[test]
+fn destination_edit_refused_during_save_flight() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        mini_built(),
+        None,
+    ))));
+    let effects = state.apply(Message::System(Box::new(system::Message::SaveExport)));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::System(system::Effect::WriteExport { .. })))
+    );
+    assert!(state.system().export_busy());
+    let before = state.system().destination().to_owned();
+    let effects = state.apply(Message::System(Box::new(
+        system::Message::DestinationEdited("/tmp/changed.zip".to_owned()),
+    )));
+    assert!(effects.is_empty());
+    assert_eq!(
+        state.system().destination(),
+        before,
+        "destination captured for the save cannot change mid-flight"
+    );
+}
+
+#[test]
+fn reveal_of_bare_relative_file_uses_current_directory() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        mini_built(),
+        None,
+    ))));
+    state.apply(Message::System(Box::new(system::Message::ExportSaved {
+        path: std::path::PathBuf::from("omnitiler-diagnostics-test.zip"),
+        size: 7,
+    })));
+    let effects = state.apply(Message::System(Box::new(system::Message::RevealSaved)));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::System(system::Effect::OpenPath(path)) if path == std::path::Path::new(".")
+    )));
+}
+
+#[test]
+fn redact_toggle_invalidates_built_archive() {
+    let mut state = system_ready_state();
+    let built = std::sync::Arc::new(tiler_settings::diagnostics::BuiltArchive {
+        bytes: Vec::new(),
+        files: Vec::new(),
+        preview_manifest: String::new(),
+        preview_settings: None,
+    });
+    state.apply(Message::System(Box::new(system::Message::ExportBuilt(
+        built, None,
+    ))));
+    assert!(state.system().built().is_some());
+    state.apply(Message::System(Box::new(system::Message::RedactToggle(
+        true,
+    ))));
+    assert!(
+        state.system().built().is_none(),
+        "changing the redact choice invalidates the built preview"
+    );
 }

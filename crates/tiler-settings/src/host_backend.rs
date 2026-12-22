@@ -174,6 +174,13 @@ pub trait SettingsHostBackend: Send + Sync {
     ) -> Result<String, SettingsBackendError>;
     fn run_platform_action(&self, action_id: &str) -> Result<String, SettingsBackendError>;
     fn health_items(&self) -> Vec<HealthCheckItem>;
+    /// Honest read of the host debug-logging state: `Ok(Some(v))` is the
+    /// verified stored value, `Ok(None)` means this host has no such
+    /// setting, and `Err` means the read failed. Callers must never
+    /// collapse an error into `false`.
+    fn debug_logging_enabled(&self) -> Result<Option<bool>, SettingsBackendError> {
+        Err("debug logging state is not available on this host".into())
+    }
     fn shortcuts(&self) -> &dyn ShortcutHostBackend;
     fn control(&self) -> &dyn DaemonControlClient;
     fn first_run_completed(&self) -> Result<bool, SettingsBackendError>;

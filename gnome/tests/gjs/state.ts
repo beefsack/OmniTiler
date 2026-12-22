@@ -151,6 +151,9 @@ export const gjsFake = {
     // launcher must resolve unavailable without probing Gio.
     pagerSettingsUnixThrows: false,
     pagerSettingsLaunchResult: true,
+    // When true the fake AppInfo.launch records nothing and
+    // throws, exercising the launcher's failed-launch path.
+    pagerSettingsLaunchThrows: false,
     prefsSettingValues: new Map<string, boolean | number>(),
     pagerSettingsProbes: [] as string[],
     pagerSettingsLaunches: [] as Array<{ id: string; uris: string[] }>,
@@ -200,6 +203,7 @@ export const gjsFake = {
         this.pagerSettingsUnixMember = true;
         this.pagerSettingsUnixThrows = false;
         this.pagerSettingsLaunchResult = true;
+        this.pagerSettingsLaunchThrows = false;
         this.prefsSettingValues = new Map<string, boolean | number>();
         this.pagerSettingsProbes = [];
         this.pagerSettingsLaunches = [];

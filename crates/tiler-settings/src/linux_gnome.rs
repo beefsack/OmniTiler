@@ -1249,8 +1249,15 @@ impl SettingsHostBackend for GnomeSettingsBackend {
                         description:
                             "Verbose extension diagnostics. Applies live via GSettings."
                                 .to_owned(),
-                        kind: PlatformFieldKind::Toggle {
-                            value: self.debug_logging().unwrap_or(false),
+                        // A failed read is unknown, never a fabricated
+                        // "off": surface it as an unavailable status so
+                        // the UI cannot present false-off live success.
+                        kind: match self.debug_logging() {
+                            Ok(value) => PlatformFieldKind::Toggle { value },
+                            Err(_) => PlatformFieldKind::ReadOnlyStatus {
+                                badge: "Unavailable".to_owned(),
+                                severity: HealthSeverity::Advisory,
+                            },
                         },
                         mutates_host_os: false,
                         advanced: false,
@@ -1384,6 +1391,14 @@ impl SettingsHostBackend for GnomeSettingsBackend {
         Err(boxed(GnomeSettingsError::UnsupportedField {
             field_id: action_id.to_owned(),
         }))
+    }
+
+    fn debug_logging_enabled(&self) -> Result<Option<bool>, SettingsBackendError> {
+        // Propagate read failures: the UI must show "unavailable", not
+        // a fabricated off state.
+        self.debug_logging()
+            .map(Some)
+            .map_err(|detail| boxed(GnomeSettingsError::CommandFailed { detail }))
     }
 
     fn health_items(&self) -> Vec<HealthCheckItem> {

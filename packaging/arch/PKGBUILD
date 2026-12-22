@@ -50,7 +50,7 @@ build() {
   local vendor_dir="$PWD/vendor"
   cargo --config 'source.crates-io.replace-with="vendored-sources"' \
         --config "source.vendored-sources.directory=\"$vendor_dir\"" \
-        build --release --locked --offline -p omnitiler
+        build --release --locked --offline -p omnitiler -p tiler-settings-ui
   # Native effect against Arch's own KWin headers. The CMake build
   # compiles Qt/KF6 sources only: no Cargo and no vendor tree involved.
   cmake -S kwin/native-effect -B build-native \
@@ -67,11 +67,15 @@ package_omnitiler() {
   # enable/Settings journey helpers (kwriteconfig6/kreadconfig6 in kconfig,
   # kcmshell6 in kcmutils) are hard requirements, not optionals. kwin stays
   # as the script host; hicolor-icon-theme for the icon layout.
-  depends=(kwin hicolor-icon-theme qt6-base kconfig kcoreaddons kcmutils ki18n kwidgetsaddons)
+  # omnitiler-settings (winit/softbuffer) dlopens these display and
+  # keyboard libraries at runtime, so they are hard requirements too;
+  # xdg-open and gsettings are exec'd helpers and stay optdepends.
+  depends=(kwin hicolor-icon-theme qt6-base kconfig kcoreaddons kcmutils ki18n kwidgetsaddons wayland libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxcb)
   install=omnitiler.install
-  optdepends=('omnitiler-native-effect: ABI-matched active-border effect (Settings live in core)')
+  optdepends=('omnitiler-native-effect: ABI-matched active-border effect (Settings live in core)' 'xdg-utils: xdg-open for logs and reveal (omnitiler-settings)' 'glib2: gsettings for GNOME settings (omnitiler-settings)')
   cd "$pkgbase-$pkgver"
   install -Dm755 target/release/omnitiler "$pkgdir/usr/bin/omnitiler"
+  install -Dm755 target/release/omnitiler-settings "$pkgdir/usr/bin/omnitiler-settings"
   # KWin script: the exact prebuilt four-file set, no npm involved.
   local scriptdir="$pkgdir/usr/share/kwin/scripts/omnitiler-kwin"
   install -Dm644 kwin/metadata.json "$scriptdir/metadata.json"
@@ -89,9 +93,11 @@ package_omnitiler() {
     "$pkgdir/usr/lib/systemd/user/omnitiler-planner.service"
   install -Dm644 assets/icons/omnitiler.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/omnitiler.svg"
+  install -Dm644 packaging/desktop/com.omnitiler.Settings.desktop \
+    "$pkgdir/usr/share/applications/com.omnitiler.Settings.desktop"
   # MIT notice for the core payload (script, KCMs, tray/planner).
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/omnitiler/LICENSE"
-  # Generated union third-party notice (both shipping Rust roots).
+  # Generated union third-party notice (all shipping Rust roots).
   install -Dm644 THIRD-PARTY-NOTICES \
     "$pkgdir/usr/share/licenses/omnitiler/THIRD-PARTY-NOTICES"
   # KWin-independent settings pages (Qt/KF6 only; JSON metadata is embedded

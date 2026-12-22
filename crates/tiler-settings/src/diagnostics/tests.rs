@@ -602,6 +602,24 @@ fn atomic_write_is_no_clobber_and_uses_the_spec_name() {
 }
 
 #[test]
+fn built_archive_write_matches_built_bytes_and_is_no_clobber() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let request = base_request(dir.path().to_path_buf());
+    let built = build_archive(&request).expect("build archive");
+    assert!(!built.preview_manifest.is_empty());
+    let destination = dir.path().join(archive_file_name(exported_at()));
+    let report = write_built_archive(&built, &destination).expect("write built archive");
+    assert_eq!(report.bytes, built.bytes.len() as u64);
+    assert_eq!(report.sha256, sha256_hex(&built.bytes));
+    assert_eq!(std::fs::read(&destination).unwrap(), built.bytes);
+    match write_built_archive(&built, &destination) {
+        Err(ExportError::DestinationExists(path)) => assert_eq!(path, destination),
+        other => panic!("expected DestinationExists, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&destination).unwrap(), built.bytes);
+}
+
+#[test]
 fn json_entry_cap_and_archive_cap_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut request = base_request(dir.path().to_path_buf());

@@ -16,12 +16,15 @@ Homepage: https://github.com/beefsack/OmniTiler
 
 Package: omnitiler
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, kwin-wayland (>= 4:6.6) | kwin-x11 (>= 4:6.6), hicolor-icon-theme, libkf6config-bin, libkf6kcmutils-bin
-Recommends: omnitiler-native-effect
+Depends: ${shlibs:Depends}, ${misc:Depends}, kwin-wayland (>= 4:6.6) | kwin-x11 (>= 4:6.6), hicolor-icon-theme, libkf6config-bin, libkf6kcmutils-bin,
+ libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1,
+ libxcursor1, libxi6, libxcb1
+Recommends: omnitiler-native-effect, xdg-utils, libglib2.0-bin
 Description: COSMIC-style automatic tiling for KWin (core with Settings)
  Core of OmniTiler: the KWin script (prebuilt, no Node needed at
  packaging time), the Rust planner/tray binary with on-demand D-Bus plus
- systemd user activation, the application icon, and both native settings
+ systemd user activation, the omnitiler-settings executable, the
+ com.omnitiler.Settings desktop entry, the application icon, and both native settings
  pages (the effect settings page and the native script settings page, the
  Configure page referenced by the KWin script). The settings pages are
  KWin-independent (Qt/KF6 only, built settings-only with no kwin-dev); the

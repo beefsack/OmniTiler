@@ -321,6 +321,9 @@ class FakeDesktopAppInfo {
     constructor(private readonly id: string) {}
 
     launch(uris: string[], _context: unknown): boolean {
+        if (gjsFake.pagerSettingsLaunchThrows) {
+            throw new Error("gio launch failed");
+        }
         gjsFake.pagerSettingsLaunches.push({ id: this.id, uris: [...uris] });
         return gjsFake.pagerSettingsLaunchResult;
     }

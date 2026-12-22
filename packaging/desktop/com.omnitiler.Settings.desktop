@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OmniTiler Settings
+GenericName=Window Manager Settings
+Comment=Configure OmniTiler tiling, workspaces, appearance, and keybindings
+Exec=omnitiler-settings
+Icon=omnitiler
+Terminal=false
+OnlyShowIn=GNOME;
+Categories=Settings;System;
+StartupNotify=true
+StartupWMClass=com.omnitiler.Settings
