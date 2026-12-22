@@ -15,6 +15,13 @@ pub(super) struct Recorder {
     generation: u64,
     open: bool,
     hint: Option<&'static str>,
+    /// The button that started the current capture. Kept on the
+    /// recorder (not derived from the manual drawer or the open
+    /// recorder view, both of which close at completion/cancel)
+    /// so the initiator keeps its exact retain target while the
+    /// lease is still settling; retired by `capture_target` once
+    /// the lease settles.
+    target: Option<(ActionId, Option<usize>)>,
 }
 
 pub(crate) enum RecorderView {
@@ -60,6 +67,21 @@ impl State {
         }
     }
 
+    /// The exact button to retain focus for: the capture initiator,
+    /// for exactly as long as its lease is unsettled. Completion,
+    /// cancel, window-loss dismiss and lease expiry all close the
+    /// recorder view synchronously while chips stay disabled until
+    /// the lease settles (End acknowledgement, or a cancelled Begin
+    /// playing out), so the target outlives the view and retires
+    /// with settlement.
+    pub(crate) fn capture_target(&self) -> Option<(ActionId, Option<usize>)> {
+        if self.recorder.settled() {
+            None
+        } else {
+            self.recorder.target
+        }
+    }
+
     pub(super) fn start_capture(&mut self, action: ActionId, slot: Option<usize>) -> Vec<Effect> {
         if !self.capture_start_available()
             || !self.keybindings.draft().is_some_and(|draft| {
@@ -74,6 +96,7 @@ impl State {
         self.recorder.generation = self.recorder.generation.wrapping_add(1);
         self.recorder.open = true;
         self.recorder.hint = None;
+        self.recorder.target = Some((action, slot));
         capture_effect(self.recorder.lease.start(true))
     }
 

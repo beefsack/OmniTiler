@@ -9,6 +9,7 @@
 //! host's own name rather than the logical `Primary`); this view contains
 //! no platform branches of its own.
 
+use iced::widget::keyed::Column as KeyedColumn;
 use iced::widget::text::Style as TextStyle;
 use iced::widget::{Column, Row, button, container, radio, text, text_input};
 use iced::{Alignment, Background, Color, Element, Length, Theme};
@@ -20,7 +21,7 @@ use tiler_settings::host_backend::HostMutationKind;
 
 use super::focus_wrap::focusable;
 use super::{bold, bordered, card_style, danger_text, muted_text};
-use crate::state::keybindings::{Draft, Manual, Message as KbMessage, State as KbState};
+use crate::state::keybindings::{Draft, Manual, Message as KbMessage, OpKind, State as KbState};
 use crate::state::{Message, RecorderView, State};
 
 fn kb(message: KbMessage) -> Message {
@@ -251,6 +252,7 @@ fn action_button(
     label: impl Into<String>,
     message: Message,
     disabled: bool,
+    retain_focus: bool,
     tone: Tone,
 ) -> Element<'static, Message> {
     focusable(
@@ -260,6 +262,7 @@ fn action_button(
             .style(move |theme, status| action_button_style(theme, tone, status)),
     )
     .disabled(disabled)
+    .retain_focus_when_disabled_by_own_write(retain_focus)
     .on_activate(message)
     .into()
 }
@@ -310,10 +313,14 @@ pub(super) fn keybindings_page(state: &State) -> Element<'_, Message> {
     let busy = kb_state.busy();
     let editable = !busy && state.can_edit() && state.capture_input_generation().is_none();
 
-    let mut page = Column::new().width(Length::Fill).spacing(16.0);
+    // Keyed so the status/"Working..." slot appearing or vanishing
+    // above the cards does not shift the cards' widget-tree states
+    // (focus included) by one positional slot.
+    let mut page = KeyedColumn::new().width(Length::Fill).spacing(16.0);
 
     if let Some(status) = kb_state.status() {
         page = page.push(
+            "status",
             container(text(status.to_owned()).size(13.0).width(Length::Fill))
                 .width(Length::Fill)
                 .padding([10.0, 14.0])
@@ -326,22 +333,25 @@ pub(super) fn keybindings_page(state: &State) -> Element<'_, Message> {
                 }),
         );
     } else if busy {
-        page = page.push(help_text("Working..."));
+        page = page.push("status", help_text("Working..."));
     }
 
     // The manual editor lives inline under its owning action row (see
     // `action_list`), with an above-list fallback when the current
     // search/category filters would hide that row.
-    page = page.push(controls_card(state, editable, busy));
+    page = page.push("controls", controls_card(state, editable, busy));
     let can_confirm = state.shortcut_confirmation_available();
     if kb_state.apply_plan().is_some() {
-        page = page.push(apply_card(kb_state, busy, editable, can_confirm));
+        page = page.push("apply", apply_card(kb_state, busy, editable, can_confirm));
     }
     if kb_state.restore_plan().is_some() {
-        page = page.push(restore_card(kb_state, busy, editable, can_confirm));
+        page = page.push(
+            "restore",
+            restore_card(kb_state, busy, editable, can_confirm),
+        );
     }
 
-    page.push(action_list(state, editable)).into()
+    page.push("actions", action_list(state, editable)).into()
 }
 
 fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, Message> {
@@ -376,6 +386,7 @@ fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, 
                     },
                     kb(KbMessage::Reload),
                     !editable,
+                    kb_state.active_op() == Some(OpKind::Load),
                     Tone::Normal,
                 )),
         );
@@ -392,6 +403,7 @@ fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, 
                 *label,
                 kb(KbMessage::Category(*category)),
                 !editable,
+                false,
                 if selected == *category {
                     Tone::Active
                 } else {
@@ -462,12 +474,14 @@ fn controls_card(state: &State, editable: bool, busy: bool) -> Element<'static, 
                     "Preview Apply",
                     kb(KbMessage::PreviewApply),
                     !editable || kb_state.draft().is_none(),
+                    kb_state.active_op() == Some(OpKind::PlanApply),
                     Tone::Normal,
                 ))
                 .push(action_button(
                     "Preview Restore",
                     kb(KbMessage::PreviewRestore),
                     !editable,
+                    kb_state.active_op() == Some(OpKind::PlanRestore),
                     Tone::Normal,
                 ))
                 .push(help_text(if kb_state.dirty() {
@@ -567,6 +581,7 @@ fn manual_editor(
             label,
             kb(KbMessage::ToggleModifier(modifier)),
             !editable,
+            false,
             if held { Tone::Active } else { Tone::Normal },
         ));
     }
@@ -607,6 +622,7 @@ fn manual_editor(
                     key_label(*key),
                     kb(KbMessage::SelectKey(*key)),
                     !editable,
+                    false,
                     if manual.key == Some(*key) {
                         Tone::Active
                     } else {
@@ -657,12 +673,14 @@ fn manual_editor(
                                 if replacing { "Swap" } else { "Move chord" },
                                 kb(KbMessage::Swap),
                                 !editable,
+                                false,
                                 Tone::Accent,
                             ))
                             .push(action_button(
                                 "Cancel",
                                 kb(KbMessage::CancelDrawer),
                                 !editable,
+                                false,
                                 Tone::Normal,
                             )),
                     ),
@@ -688,12 +706,14 @@ fn manual_editor(
                     "Use this chord",
                     kb(KbMessage::AcceptChord),
                     !can_accept,
+                    false,
                     Tone::Accent,
                 ))
                 .push(action_button(
                     "Cancel",
                     kb(KbMessage::CancelDrawer),
                     !editable,
+                    false,
                     Tone::Normal,
                 )),
         ),
@@ -746,11 +766,13 @@ fn chord_editor(
                 "Manual entry",
                 Message::CaptureManual(generation),
                 !state.can_edit(),
+                false,
                 Tone::Accent,
             ))
             .push(action_button(
                 "Cancel",
                 Message::CancelCapture(generation),
+                false,
                 false,
                 Tone::Normal,
             )),
@@ -782,6 +804,7 @@ fn action_list(state: &State, editable: bool) -> Element<'static, Message> {
     let manual = kb_state.manual();
     let editing = manual.map(|manual| manual.action);
     let recordable = state.capture_start_available();
+    let capture_target = state.capture_target();
     let duplicates = tiler_core::shortcuts::detect_duplicates(resolved);
 
     // The editor expands inline directly under its owning row. When the
@@ -826,6 +849,16 @@ fn action_list(state: &State, editable: bool) -> Element<'static, Message> {
 
         for action in actions {
             shown += 1;
+            // Exact capture initiator for this row: Some(None) is
+            // its Add chord button, Some(Some(i)) its i-th chord
+            // chip. Held on the recorder until its lease settles,
+            // so it survives the recorder closing at completion or
+            // cancel. Only that button may retain focus while the
+            // unsettled lease disables it.
+            let capture_slot = match capture_target {
+                Some((target_action, slot)) if target_action == action => Some(slot),
+                _ => None,
+            };
             section = section.push(action_row(
                 draft,
                 action,
@@ -833,6 +866,7 @@ fn action_list(state: &State, editable: bool) -> Element<'static, Message> {
                 editing == Some(action),
                 editable,
                 recordable,
+                capture_slot,
             ));
 
             if let Some(manual) = manual
@@ -859,6 +893,7 @@ fn action_row(
     editing: bool,
     editable: bool,
     recordable: bool,
+    capture_slot: Option<Option<usize>>,
 ) -> Element<'static, Message> {
     let meta = action.meta();
     let chords = draft.resolved().chords(action);
@@ -890,23 +925,32 @@ fn action_row(
         }));
     }
 
-    let mut body = Column::new()
-        .width(Length::Fill)
-        .spacing(6.0)
-        .push(heading)
-        .push(text(meta.description).size(12.0).style(muted_text));
+    // Chord rows live in their own keyed sub-column so appending one
+    // leaves the buttons row below at a fixed sibling index in the
+    // body: positional diffing must not shift the buttons row (and
+    // its retained focus) onto the appended row.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum ChordKey {
+        Empty,
+        Row(usize),
+    }
 
+    let mut chords_list = KeyedColumn::new().width(Length::Fill).spacing(6.0);
     if chords.is_empty() {
-        body = body.push(help_text(if is_override {
-            "No chord bound. Add a chord or use the profile default."
-        } else {
-            "Not bound by default."
-        }));
+        chords_list = chords_list.push(
+            ChordKey::Empty,
+            help_text(if is_override {
+                "No chord bound. Add a chord or use the profile default."
+            } else {
+                "Not bound by default."
+            }),
+        );
     } else {
         for (index, chord) in chords.iter().enumerate() {
             let label = draft.chord_label(*chord);
             let remove = format!("Remove {label}");
-            body = body.push(
+            chords_list = chords_list.push(
+                ChordKey::Row(index),
                 Row::new()
                     .spacing(8.0)
                     .align_y(Alignment::Center)
@@ -914,18 +958,21 @@ fn action_row(
                         label,
                         Message::StartCapture(action, Some(index)),
                         !recordable,
+                        capture_slot == Some(Some(index)),
                         Tone::Normal,
                     ))
                     .push(action_button(
                         "Manual entry",
                         kb(KbMessage::OpenManual(action, Some(index))),
                         !editable,
+                        false,
                         Tone::Normal,
                     ))
                     .push(action_button(
                         remove,
                         kb(KbMessage::Remove(action, index)),
                         !editable,
+                        false,
                         Tone::Normal,
                     )),
             );
@@ -938,12 +985,14 @@ fn action_row(
             "Add chord",
             Message::StartCapture(action, None),
             !recordable,
+            capture_slot == Some(None),
             Tone::Normal,
         ))
         .push(action_button(
             "Manual entry",
             kb(KbMessage::OpenManual(action, None)),
             !editable,
+            false,
             Tone::Normal,
         ));
     if is_override {
@@ -951,10 +1000,17 @@ fn action_row(
             "Use profile default",
             kb(KbMessage::Inherit(action)),
             !editable,
+            false,
             Tone::Normal,
         ));
     }
-    body = body.push(buttons);
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(6.0)
+        .push(heading)
+        .push(text(meta.description).size(12.0).style(muted_text))
+        .push(chords_list)
+        .push(buttons);
 
     for conflict in draft
         .resolved()
@@ -1084,6 +1140,7 @@ fn apply_card(
                         "Preview Restore",
                         kb(KbMessage::PreviewRestore),
                         !editable,
+                        kb_state.active_op() == Some(OpKind::PlanRestore),
                         Tone::Normal,
                     ));
             } else {
@@ -1110,12 +1167,14 @@ fn apply_card(
                     "Confirm Apply",
                     kb(KbMessage::ConfirmApply(kb_state.confirmation_generation())),
                     busy || !can_confirm || !plan.blockers.is_empty(),
+                    kb_state.active_op() == Some(OpKind::ExecuteApply),
                     Tone::Accent,
                 ))
                 .push(action_button(
                     "Cancel",
                     kb(KbMessage::CancelPreview),
                     busy,
+                    false,
                     Tone::Normal,
                 )),
         );
@@ -1171,12 +1230,14 @@ fn restore_card(
                         kb_state.confirmation_generation(),
                     )),
                     busy || !can_confirm || plan.entries.is_empty(),
+                    kb_state.active_op() == Some(OpKind::ExecuteRestore),
                     Tone::Accent,
                 ))
                 .push(action_button(
                     "Cancel",
                     kb(KbMessage::CancelPreview),
                     busy,
+                    false,
                     Tone::Normal,
                 )),
         );
@@ -1338,6 +1399,606 @@ mod tests {
             swap_prompt_text("Super+H", "Focus left", "Focus down", false, None),
             "Super+H is already used by Focus left. Move chord removes \
              it from Focus left and gives it to Focus down."
+        );
+    }
+
+    // -- Retained focus through an own in-flight operation -----------
+
+    use iced::advanced::clipboard::Null;
+    use iced::advanced::layout::{Limits, Node};
+    use iced::advanced::mouse::Cursor;
+    use iced::advanced::widget::operation::focusable::focus_next;
+    use iced::advanced::widget::operation::{Focusable, Operation, Outcome};
+    use iced::advanced::widget::{Id, Tree};
+    use iced::advanced::{Layout, Shell};
+    use iced::keyboard::key::{Code, Named, Physical};
+    use iced::keyboard::{Event as KeyboardEvent, Key, Location, Modifiers};
+    use iced::{Event, Font, Pixels, Rectangle, Size};
+    use tiler_core::settings_catalog::SettingsPageId;
+    use tiler_settings::schema_v2::{PortableSettingsV2, RevisionToken, ShortcutSettings};
+    use tiler_settings::shortcuts::HostPlatform;
+    use tiler_settings::storage::{LoadedSettings, SettingsSource};
+
+    #[derive(Default)]
+    struct FocusCollect {
+        ids: Vec<Option<Id>>,
+        focused: Vec<usize>,
+    }
+
+    impl Operation<()> for FocusCollect {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused() {
+                self.focused.push(self.ids.len());
+            }
+            self.ids.push(id.cloned());
+        }
+    }
+
+    fn kb_page_operate<O: Operation<()>>(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &Node,
+        renderer: &iced::Renderer,
+        op: &mut O,
+    ) {
+        kb_page_operate_dyn(element, tree, node, renderer, op);
+    }
+
+    fn kb_page_operate_dyn(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &Node,
+        renderer: &iced::Renderer,
+        op: &mut dyn Operation<()>,
+    ) {
+        // The runtime drains `Outcome::Chain` itself; a manual tree
+        // traversal must do the same for two-pass operations
+        // (`focus_next` counts first, then moves focus).
+        element
+            .as_widget_mut()
+            .operate(tree, Layout::new(node), renderer, op);
+        if let Outcome::Chain(mut next) = op.finish() {
+            kb_page_operate_dyn(element, tree, node, renderer, &mut *next);
+        }
+    }
+
+    fn kb_page_collect(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &Node,
+        renderer: &iced::Renderer,
+    ) -> FocusCollect {
+        let mut collect = FocusCollect::default();
+        kb_page_operate(element, tree, node, renderer, &mut collect);
+        collect
+    }
+
+    fn kb_page_focus_next(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &Node,
+        renderer: &iced::Renderer,
+    ) {
+        let mut op = focus_next::<()>();
+        kb_page_operate(element, tree, node, renderer, &mut op);
+    }
+
+    fn kb_page_press(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &Node,
+        renderer: &iced::Renderer,
+        named: Named,
+        repeat: bool,
+    ) -> Vec<Message> {
+        let event = Event::Keyboard(KeyboardEvent::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: Physical::Code(Code::Enter),
+            location: Location::Standard,
+            modifiers: Modifiers::NONE,
+            text: None,
+            repeat,
+        });
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut clipboard = Null;
+        element.as_widget_mut().update(
+            tree,
+            &event,
+            Layout::new(node),
+            Cursor::Unavailable,
+            renderer,
+            &mut clipboard,
+            &mut shell,
+            &Rectangle::with_size(Size::new(900.0, 4000.0)),
+        );
+        messages
+    }
+
+    fn kb_page_rebuild<'a>(
+        element: &mut Element<'a, Message>,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        state: &'a State,
+    ) -> Node {
+        let mut fresh = keybindings_page(state);
+        fresh.as_widget_mut().diff(tree);
+        *element = fresh;
+        let limits = Limits::new(Size::new(0.0, 0.0), Size::new(900.0, 4000.0));
+        element.as_widget_mut().layout(tree, renderer, &limits)
+    }
+
+    fn kb_ready_outcome() -> crate::state::keybindings::LoadOutcome {
+        crate::state::keybindings::LoadOutcome::Ready {
+            settings: ShortcutSettings {
+                primary_modifier: PrimaryModifierRole::Super,
+                ..ShortcutSettings::default()
+            },
+            capabilities: HostPlatform::Gnome.capabilities(),
+        }
+    }
+
+    fn kb_parent_ready() -> State {
+        use crate::state::{Effect as ParentEffect, LoadOutcome, LoadPurpose};
+        let mut state = State::default();
+        state.apply(Message::LoadFinished {
+            purpose: LoadPurpose::Initial,
+            outcome: LoadOutcome::Ready {
+                loaded: Box::new(LoadedSettings {
+                    settings: PortableSettingsV2::default(),
+                    token: RevisionToken::json_v2(1),
+                    source: SettingsSource::Existing,
+                    refusals: Vec::new(),
+                    backup_path: None,
+                }),
+                excluded_fields: &[],
+                workspace_sections: Some(Vec::new()),
+                system_facts: None,
+            },
+        });
+        let effects = state.apply(Message::Navigate(SettingsPageId::Keybindings));
+        let generation = effects
+            .iter()
+            .find_map(|effect| match effect {
+                ParentEffect::Keybindings(crate::state::keybindings::Effect::Load {
+                    generation,
+                }) => Some(*generation),
+                _ => None,
+            })
+            .expect("one keybindings load effect");
+        state.apply(kb(KbMessage::LoadFinished {
+            generation,
+            outcome: kb_ready_outcome(),
+        }));
+        assert!(state.keybindings().draft().is_some());
+        state
+    }
+
+    #[test]
+    fn reload_button_keeps_focus_during_own_load() {
+        let mut state = kb_parent_ready();
+        let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let limits = Limits::new(Size::new(0.0, 0.0), Size::new(900.0, 4000.0));
+        let mut element = keybindings_page(&state);
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        // Traversal order: the native search input first, then the
+        // Reload keybindings button.
+        let collect = kb_page_collect(&mut element, &mut tree, &node, &renderer);
+        assert_eq!(
+            collect.ids.first(),
+            Some(&Some(Id::new(crate::KEYBINDINGS_SEARCH)))
+        );
+        assert!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer)
+                .focused
+                .is_empty()
+        );
+        kb_page_focus_next(&mut element, &mut tree, &node, &renderer);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![0],
+            "first Tab lands on search"
+        );
+        kb_page_focus_next(&mut element, &mut tree, &node, &renderer);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![1],
+            "second Tab lands on Reload"
+        );
+
+        let messages = kb_page_press(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Named::Enter,
+            false,
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            matches!(&messages[0], Message::Keybindings(m) if matches!(**m, KbMessage::Reload)),
+            "{messages:?}"
+        );
+        drop(element);
+        let effects = state.apply(messages[0].clone());
+        let generation = effects
+            .iter()
+            .find_map(|effect| match effect {
+                crate::state::Effect::Keybindings(crate::state::keybindings::Effect::Load {
+                    generation,
+                }) => Some(*generation),
+                _ => None,
+            })
+            .expect("one keybindings load effect");
+        assert!(state.keybindings().busy(), "own load is in flight");
+
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+
+        // Disabled by its own load: focus is retained (hidden) in the
+        // tree and input stays inert.
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![1],
+            "focus retained during own load"
+        );
+        for named in [Named::Enter, Named::Space] {
+            assert!(
+                kb_page_press(&mut element, &mut tree, &node, &renderer, named, false).is_empty(),
+                "disabled retained control must not activate: {named:?}"
+            );
+        }
+
+        drop(element);
+        state.apply(kb(KbMessage::LoadFinished {
+            generation,
+            outcome: kb_ready_outcome(),
+        }));
+        assert!(!state.keybindings().busy());
+
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![1],
+            "focus restored when the control re-enables"
+        );
+        // A held key completing before release must not re-fire: the
+        // repeats arriving after restoration are OS repeats.
+        for named in [Named::Enter, Named::Space] {
+            assert!(
+                kb_page_press(&mut element, &mut tree, &node, &renderer, named, true).is_empty(),
+                "held-key repeat after completion must not activate: {named:?}"
+            );
+        }
+        let messages = kb_page_press(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Named::Enter,
+            false,
+        );
+        assert_eq!(
+            messages.len(),
+            1,
+            "fresh press activates again: {messages:?}"
+        );
+        assert!(
+            matches!(&messages[0], Message::Keybindings(m) if matches!(**m, KbMessage::Reload))
+        );
+    }
+
+    /// Focus the first Add chord button whose action already has a
+    /// chord, by traversal scan: Enter is pressed at each stop
+    /// without applying anything until the matching
+    /// StartCapture(_, None) stop. Returns its presented index, the
+    /// start message, the action and its chord count.
+    fn kb_page_add_chord_scan(
+        state: &State,
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &Node,
+        renderer: &iced::Renderer,
+    ) -> (usize, Message, tiler_core::shortcuts::ActionId, usize) {
+        for _ in 0..200 {
+            kb_page_focus_next(element, tree, node, renderer);
+            let focused = kb_page_collect(element, tree, node, renderer).focused;
+            assert_eq!(
+                focused.len(),
+                1,
+                "exactly one control focused while scanning"
+            );
+            let messages = kb_page_press(element, tree, node, renderer, Named::Enter, false);
+            let Some(message) = messages
+                .iter()
+                .find(|message| matches!(message, Message::StartCapture(_, None)))
+            else {
+                continue;
+            };
+            let Message::StartCapture(action, None) = message else {
+                continue;
+            };
+            let chords = state
+                .keybindings()
+                .draft()
+                .expect("draft")
+                .resolved()
+                .chords(*action)
+                .len();
+            if chords == 0 {
+                continue;
+            }
+            return (focused[0], message.clone(), *action, chords);
+        }
+        panic!("an Add chord button with an existing chord");
+    }
+
+    #[test]
+    fn add_chord_keeps_focus_when_capture_completion_appends_a_chord() {
+        use crate::capture_lease::{Effect as LeaseEffect, Message as LeaseMessage};
+        use tiler_settings::daemon_control::CapturePauseMode;
+
+        let mut state = kb_parent_ready();
+        state.apply(Message::WindowFocus(true));
+        let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let limits = Limits::new(Size::new(0.0, 0.0), Size::new(900.0, 4000.0));
+        let mut element = keybindings_page(&state);
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        let (add_index, start_message, action, chords_before) =
+            kb_page_add_chord_scan(&state, &mut element, &mut tree, &node, &renderer);
+        drop(element);
+
+        let effects = state.apply(start_message);
+        let (seq, lease_id) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                crate::state::Effect::CaptureLease(LeaseEffect::Begin { seq, lease_id }) => {
+                    Some((*seq, *lease_id))
+                }
+                _ => None,
+            })
+            .expect("capture lease begin effect");
+        state.apply(Message::CaptureLease(LeaseMessage::BeginFinished {
+            seq,
+            lease_id,
+            started_at: std::time::Instant::now(),
+            outcome: Ok(CapturePauseMode::Direct),
+        }));
+        let generation = state
+            .capture_input_generation()
+            .expect("capture is recording");
+
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        // During capture every page button is disabled, so the only
+        // presented focusables are the search input and the retained
+        // Add chord button: presented index 1.
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![1],
+            "Add chord focus retained during capture"
+        );
+        assert!(
+            kb_page_press(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                Named::Enter,
+                false
+            )
+            .is_empty(),
+            "retained Add chord stays inert during capture"
+        );
+
+        let event = KeyboardEvent::KeyPressed {
+            key: Key::Named(Named::F12),
+            modified_key: Key::Named(Named::F12),
+            physical_key: Physical::Code(Code::F12),
+            location: Location::Standard,
+            modifiers: Modifiers::LOGO,
+            text: None,
+            repeat: false,
+        };
+        drop(element);
+        let effects = state.apply(Message::CaptureKey(
+            generation,
+            event,
+            std::time::Instant::now(),
+        ));
+
+        // The completing keypress closes the recorder at once, but
+        // the lease is unsettled until its End is acknowledged, so
+        // chips stay disabled for one more render. Retention must
+        // survive that intermediate render, not just the settled one.
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer)
+                .focused
+                .len(),
+            1,
+            "initiator retained through unsettled lease after completion"
+        );
+        assert!(
+            kb_page_press(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                Named::Enter,
+                false
+            )
+            .is_empty(),
+            "retained Add chord stays inert while lease is unsettled"
+        );
+        drop(element);
+
+        if let Some((seq, lease_id)) = effects.iter().find_map(|effect| match effect {
+            crate::state::Effect::CaptureLease(LeaseEffect::End { seq, lease_id }) => {
+                Some((*seq, *lease_id))
+            }
+            _ => None,
+        }) {
+            state.apply(Message::CaptureLease(LeaseMessage::EndFinished {
+                seq,
+                lease_id,
+                outcome: Ok(()),
+            }));
+        }
+        assert_eq!(
+            state
+                .keybindings()
+                .draft()
+                .expect("draft")
+                .resolved()
+                .chords(action)
+                .len(),
+            chords_before + 1,
+            "capture completion appended the chord"
+        );
+
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![add_index + 3],
+            "focus stays on Add chord after the appended row"
+        );
+    }
+
+    #[test]
+    fn add_chord_keeps_focus_when_capture_cancelled_before_lease_settles() {
+        use crate::capture_lease::{Effect as LeaseEffect, Message as LeaseMessage};
+        use tiler_settings::daemon_control::CapturePauseMode;
+
+        let mut state = kb_parent_ready();
+        state.apply(Message::WindowFocus(true));
+        let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let limits = Limits::new(Size::new(0.0, 0.0), Size::new(900.0, 4000.0));
+        let mut element = keybindings_page(&state);
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        let (add_index, start_message, action, chords_before) =
+            kb_page_add_chord_scan(&state, &mut element, &mut tree, &node, &renderer);
+        drop(element);
+
+        let effects = state.apply(start_message);
+        let (seq, lease_id) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                crate::state::Effect::CaptureLease(LeaseEffect::Begin { seq, lease_id }) => {
+                    Some((*seq, *lease_id))
+                }
+                _ => None,
+            })
+            .expect("capture lease begin effect");
+        state.apply(Message::CaptureLease(LeaseMessage::BeginFinished {
+            seq,
+            lease_id,
+            started_at: std::time::Instant::now(),
+            outcome: Ok(CapturePauseMode::Direct),
+        }));
+        let generation = state
+            .capture_input_generation()
+            .expect("capture is recording");
+
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![1],
+            "Add chord focus retained during capture"
+        );
+
+        let event = KeyboardEvent::KeyPressed {
+            key: Key::Named(Named::Escape),
+            modified_key: Key::Named(Named::Escape),
+            physical_key: Physical::Code(Code::Escape),
+            location: Location::Standard,
+            modifiers: Modifiers::NONE,
+            text: None,
+            repeat: false,
+        };
+        drop(element);
+        let effects = state.apply(Message::CaptureKey(
+            generation,
+            event,
+            std::time::Instant::now(),
+        ));
+
+        // Cancel closes the recorder at once, but the lease stays
+        // unsettled until its End is acknowledged and chips stay
+        // disabled for that render. Retention must survive it.
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer)
+                .focused
+                .len(),
+            1,
+            "initiator retained through unsettled lease after cancel"
+        );
+        assert!(
+            kb_page_press(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                Named::Enter,
+                false
+            )
+            .is_empty(),
+            "retained Add chord stays inert while lease is unsettled"
+        );
+        drop(element);
+
+        if let Some((seq, lease_id)) = effects.iter().find_map(|effect| match effect {
+            crate::state::Effect::CaptureLease(LeaseEffect::End { seq, lease_id }) => {
+                Some((*seq, *lease_id))
+            }
+            _ => None,
+        }) {
+            state.apply(Message::CaptureLease(LeaseMessage::EndFinished {
+                seq,
+                lease_id,
+                outcome: Ok(()),
+            }));
+        }
+        assert_eq!(
+            state
+                .keybindings()
+                .draft()
+                .expect("draft")
+                .resolved()
+                .chords(action)
+                .len(),
+            chords_before,
+            "cancel appended no chord"
+        );
+
+        let mut element = keybindings_page(&state);
+        node = kb_page_rebuild(&mut element, &mut tree, &renderer, &state);
+        assert_eq!(
+            kb_page_collect(&mut element, &mut tree, &node, &renderer).focused,
+            vec![add_index],
+            "focus restored on Add chord after cancel settles"
         );
     }
 

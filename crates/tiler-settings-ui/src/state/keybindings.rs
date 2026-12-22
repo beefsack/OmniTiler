@@ -47,7 +47,7 @@ mod tests;
 /// Why a backend operation was started; correlated with its generation
 /// so a completion can only land for the operation still in flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpKind {
+pub(crate) enum OpKind {
     Load,
     PlanApply,
     ExecuteApply,
@@ -288,6 +288,14 @@ impl State {
     #[must_use]
     pub(crate) fn busy(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    /// The operation currently in flight, if any. The view uses
+    /// this to tell a control disabled by its own operation (focus
+    /// retained) from one disabled by another operation.
+    #[must_use]
+    pub(crate) fn active_op(&self) -> Option<OpKind> {
+        self.in_flight.map(|(_, op)| op)
     }
 
     pub(super) fn active_execution_failed(&self, message: &Message) -> bool {
