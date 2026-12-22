@@ -670,9 +670,32 @@ or, where a row names a later fix, a build containing it.
 | Pager | Pass for keyboard activation, the active marker and removal of a vanished row while the menu was open. Refusal of a click on a stale row is unverified. |
 | Appearance and teardown | Pass: border, underlay, preview and pager colours and the GNOME accent updated live; drops still worked with the preview switched off; disabling removed the border and pager and kept window frames. |
 
-Not covered: native animation under fractional scale, user sticky, selector
-modes and roster settings, and rebinds. Many default shortcuts were refused as
-conflicts with existing GNOME bindings.
+Not covered: native animation under fractional scale. User sticky, selector
+modes, roster settings and rebinds are in the next section. Many default
+shortcuts were refused as conflicts with existing GNOME bindings.
+
+### 2026-12-22: Two-output real session, selector modes and roster
+
+Same outputs and conditions, running
+[`d2b1dc77`](https://github.com/beefsack/OmniTiler/commit/d2b1dc7767ba7da60a803f71d14d3cf7f725ae65)
+fixture-only. Native workspace counts and active indexes were read alongside
+the user's observations.
+
+| Leg | Result |
+| --- | --- |
+| Primary-only, dynamic on | Pass: follow sends moved the fixture and the primary's view while the static secondary stayed put. GNOME pruned each emptied workspace and the survivor kept its workspace. |
+| Primary-only, dynamic off | Pass for growth: sends past the last of four workspaces added a trailing spare each time, ending at seven. |
+| All outputs, dynamic off and on | Pass: both outputs followed the selector. Turning dynamic on pruned seven workspaces to four at once, with every fixture still on its own workspace. |
+| Setting toggles | Pass: each toggle of either Mutter key produced a fresh binding in under 0.2 s with tiles unchanged. |
+| User sticky | Pass on the primary and secondary for following workspace switches, and for retiling only on the current workspace when unpinned. Failed for size: a tiled fixture that had never floated kept its tile size instead of the [centred 60% placement](decisions/window-state.md#fullscreen-and-maximize-overlays). Fixed in [`bd97d87c`](https://github.com/beefsack/OmniTiler/commit/bd97d87cb8284417f74ab46f51ea1d276b42b8e1), not yet retested live. |
+| Maximize and restore | Pass: the fixture returned to its exact earlier size. |
+| Rebind | Pass: after changing the float shortcut while running, the old chord did nothing and the new one floated and retiled the window. |
+| Removing empty workspaces, dynamic off | Unverified: a fixture-scoped build reports unknown occupancy, so core rightly never removes a workspace. |
+
+With dynamic workspaces off, Mutter saves the new count to the user's
+`org.gnome.desktop.wm.preferences num-workspaces` whenever a workspace is
+added or removed. Capture that key's user value before a static-roster leg and
+restore it at teardown.
 
 ### 2026-12-22: Private devkit, full Settings
 
