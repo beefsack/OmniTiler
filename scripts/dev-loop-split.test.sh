@@ -10,19 +10,163 @@ PASS=0
 FAIL=0
 EXIT=0
 
+# Real /proc pid of this shell (equals $$ except under pid-translating
+# wrappers); the kill shim and cleanup match fixture parentage against it
+# as well as $$, never against a bare numeric pid.
+TEST_SHELL_PID=$$
+TEST_SHELL_REAL_PID=""
+if IFS= read -r _test_self_stat < "/proc/self/stat" 2>/dev/null; then
+  TEST_SHELL_REAL_PID="${_test_self_stat%% *}"
+fi
+[[ "$TEST_SHELL_REAL_PID" =~ ^[0-9]+$ ]] || TEST_SHELL_REAL_PID="$TEST_SHELL_PID"
+export OMNITILER_TEST_SHELL_PID="$TEST_SHELL_PID"
+export OMNITILER_TEST_SHELL_REAL_PID="$TEST_SHELL_REAL_PID"
+unset _test_self_stat
+JUST_ASYNC_PID=""
+JUST_ASYNC_PGID=""
+
+proc_pgid() {
+  local pid="$1" line rest state ppid pgrp
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  IFS= read -r line < "/proc/$pid/stat" 2>/dev/null || return 1
+  rest="${line##*) }"
+  [[ "$rest" != "$line" ]] || return 1
+  read -r state ppid pgrp _ <<<"$rest"
+  [[ "$pgrp" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$pgrp"
+}
+
+# Kill only this shell's own background jobs (fixtures and the async just
+# tree), plus the async tree's process group when its leader pgid was
+# verified while it lived. Never scan global pid tables or signal a group
+# derived from an unverified pid. TERM first, then KILL survivors (a
+# TERM-ignoring fixture must not orphan), then wait/reap every job.
+cleanup_children() {
+  set +e
+  local own_jobs="" pid="" alive=0 async_pgid="" now_pgid=""
+  local -a own_pids=()
+  own_jobs="$(jobs -p 2>/dev/null || true)"
+  while IFS= read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] && own_pids+=("$pid")
+  done <<<"$own_jobs"
+  # Verify the async group at cleanup entry while the leader lives; a
+  # PGID retained from a verified-alive check stays authoritative for
+  # post-leader survivors in that owned group. Never signal a group
+  # that was not verified either way.
+  if [[ -n "${JUST_ASYNC_PID:-}" && -d "/proc/$JUST_ASYNC_PID" ]]; then
+    now_pgid="$(proc_pgid "$JUST_ASYNC_PID" 2>/dev/null || true)"
+    if [[ "$now_pgid" == "$JUST_ASYNC_PID" ]]; then
+      JUST_ASYNC_PGID="$JUST_ASYNC_PID"
+      async_pgid="$JUST_ASYNC_PGID"
+    fi
+  elif [[ -n "${JUST_ASYNC_PGID:-}" && "${JUST_ASYNC_PGID:-}" == "${JUST_ASYNC_PID:-}" ]]; then
+    async_pgid="$JUST_ASYNC_PGID"
+  fi
+  if [[ -n "$async_pgid" ]]; then
+    kill -TERM -- "-$async_pgid" 2>/dev/null || true
+  fi
+  for pid in ${own_pids[@]+"${own_pids[@]}"}; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for _ in $(seq 1 25); do
+    alive=0
+    for pid in ${own_pids[@]+"${own_pids[@]}"}; do
+      if kill -0 "$pid" 2>/dev/null; then alive=1; break; fi
+    done
+    [[ "$alive" -eq 0 ]] && break
+    sleep 0.2
+  done
+  for pid in ${own_pids[@]+"${own_pids[@]}"}; do
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+  done
+  if [[ -n "$async_pgid" ]]; then
+    kill -KILL -- "-$async_pgid" 2>/dev/null || true
+  fi
+  for pid in ${own_pids[@]+"${own_pids[@]}"}; do
+    wait "$pid" 2>/dev/null || true
+  done
+}
+
 cleanup() {
+  trap - EXIT INT TERM
+  cleanup_children
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 make_fake_tools() {
   mkdir -p "$FAKE_BIN/bin"
+  # Kill shim sourced via BASH_ENV by every bash in the isolated just tree
+  # (recipes and fake tools). Synthetic planner/tray PIDs from fake /proc
+  # and fake bus replies (4242, 434343, ...) must never receive real
+  # signals: a foreign process may own that number, notably in a PID
+  # namespace, and TERMing it cascades teardown timeouts. Only owned PIDs
+  # are signalled for real: direct children of the calling shell (recipe
+  # followers, launched tray) and direct children of the test shell
+  # (planner/tray fixtures the test itself spawned). All other PIDs are
+  # simulated: signal 0 reports no such process and other signals report
+  # success without delivering anything, so production wait loops observe
+  # a synthetic process exiting exactly as on a host where it never existed.
+  cat > "$FAKE_BIN/kill-shim.sh" <<'EOF'
+_omnitiler_kill_owned() {
+  local target="$1" line rest state ppid self_real
+  [[ "$target" =~ ^[0-9]+$ ]] || return 1
+  [[ -r "/proc/$target/stat" ]] || return 1
+  IFS= read -r line < "/proc/$target/stat" 2>/dev/null || return 1
+  rest="${line##*) }"
+  [[ "$rest" != "$line" ]] || return 1
+  read -r state ppid _ <<<"$rest"
+  if [[ -n "${OMNITILER_TEST_SHELL_PID:-}" && "$ppid" == "$OMNITILER_TEST_SHELL_PID" ]]; then return 0; fi
+  if [[ -n "${OMNITILER_TEST_SHELL_REAL_PID:-}" && "$ppid" == "$OMNITILER_TEST_SHELL_REAL_PID" ]]; then return 0; fi
+  if [[ "$ppid" == "$$" ]]; then return 0; fi
+  IFS= read -r line < "/proc/self/stat" 2>/dev/null || return 1
+  self_real="${line%% *}"
+  [[ "$ppid" == "$self_real" ]] && return 0
+  return 1
+}
+kill() {
+  local sig="" pid="" rc=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -0) sig=0; shift ;;
+      -s) [[ $# -ge 2 ]] || return 1; sig="$2"; shift 2 ;;
+      -s*) sig="${1#-s}"; shift ;;
+      -[A-Za-z]*) sig="${1#-}"; shift ;;
+      -[0-9]*) sig="${1#-}"; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || return 1
+  for pid in "$@"; do
+    if _omnitiler_kill_owned "$pid"; then
+      if [[ "$sig" == "0" ]]; then
+        builtin kill -0 -- "$pid" 2>/dev/null || rc=1
+      elif [[ -n "$sig" ]]; then
+        builtin kill "-$sig" -- "$pid" 2>/dev/null || rc=1
+      else
+        builtin kill -- "$pid" 2>/dev/null || rc=1
+      fi
+    elif [[ "$sig" == "0" ]]; then
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+EOF
+  export BASH_ENV="$FAKE_BIN/kill-shim.sh"
   cat > "$FAKE_BIN/bin/busctl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state="${FAKE_STATE_DIR:?}"
 case "$*" in
   *"GetNameOwner s com.omnitiler.Planner"*)
+    if [[ -f "$state/block-planner-owner" ]] && grep -Fq "setsid " "${FAKE_CALL_LOG:?}" 2>/dev/null; then
+      printf '%s\n' "$$" > "$state/blocked-planner-probe.pid"
+      for _ in $(seq 1 100); do sleep 0.2; done
+    fi
     # On a real bus the name disappears once the old owner exits, whereas fake
     # proc state stays behind; during a real-PID handoff (next-owner-pid set),
     # do not advertise a dead owner before fake setsid promotes the replacement.
@@ -45,7 +189,9 @@ case "$*" in
     pid="$(cat "$state/owner-pid" 2>/dev/null || printf '4242')"
     printf '{"type":"u","data":[%s]}\n' "$pid" ;;
   *"GetNameOwner s com.omnitiler.Tray"*)
-    if [[ -f "$state/tray-never-owned" ]]; then
+    if [[ -f "$state/block-tray-owner" ]] && grep -Fq " tray" "${FAKE_CALL_LOG:?}" 2>/dev/null; then
+      for _ in $(seq 1 100); do sleep 0.2; done
+    elif [[ -f "$state/tray-never-owned" ]]; then
       exit 1
     elif [[ -f "$state/tray-owned" ]]; then
       printf 's ":1.60"\n'
@@ -213,6 +359,27 @@ printf 'setsid-runtime XDG_RUNTIME_DIR=%s DBUS_SESSION_BUS_ADDRESS=%s\n' "${XDG_
 if [[ -f "${FAKE_STATE_DIR:?}/next-owner-pid" ]]; then
   mv -f -- "${FAKE_STATE_DIR:?}/next-owner-pid" "${FAKE_STATE_DIR:?}/owner-pid"
 fi
+# Blocked-child mode: this one process ignores INT (ignored dispositions
+# survive exec), records its own pid as the readiness pid, then execs a
+# real sleep that never proves D-Bus ownership. The recipe's $! pin is
+# this same pid/process, so a TERM from recipe rollback proves the real
+# launch pin directly, with no secondary child to track.
+case " $* " in
+  *" planner-service "*)
+    if [[ -f "${FAKE_STATE_DIR:?}/block-planner-launch" ]]; then
+      trap '' INT
+      printf '%s\n' "$$" > "${FAKE_STATE_DIR:?}/blocked-planner.pid"
+      exec sleep 300
+    fi
+    ;;
+  *" tray "*)
+    if [[ -f "${FAKE_STATE_DIR:?}/block-tray-launch" ]]; then
+      trap '' INT
+      printf '%s\n' "$$" > "${FAKE_STATE_DIR:?}/blocked-tray.pid"
+      exec sleep 300
+    fi
+    ;;
+esac
 exit 0
 EOF
   cat > "$FAKE_BIN/bin/systemctl" <<'EOF'
@@ -231,6 +398,7 @@ for a in "$@"; do
 done
 if [[ "$is_follower" -eq 1 ]]; then
   if [[ "${FAKE_TAIL_FOLLOW_BLOCK:-0}" == "1" ]]; then
+    printf '%s\n' "$$" >> "${FAKE_STATE_DIR:?}/tail-follow-block.pids"
     exec sleep 1000
   fi
   sleep 0.2
@@ -432,11 +600,11 @@ EOF
 
 build_isolated_justfile() {
   REPO_ROOT_SRC="$REPO_ROOT" ISOLATED_DST="$ISOLATED_JUSTFILE" python3 - <<'PYEOF'
-import pathlib, os
+import pathlib, os, re
 repo = os.environ.get("REPO_ROOT_SRC", "")
 dst = os.environ.get("ISOLATED_DST", "")
 helper_dst = pathlib.Path(dst).parent / "scripts" / "dev-planner-helpers.sh"
-def isolate(text):
+def isolate(text, helper=False):
   text = text.replace('REPO_ROOT="{{ justfile_directory() }}"', f'REPO_ROOT="{repo}"')
   text = text.replace('source "$REPO_ROOT/scripts/dev-planner-helpers.sh"', f'source "{helper_dst}"')
   text = text.replace('KWIN_DIR="$REPO_ROOT/kwin"', 'KWIN_DIR="${OMNITILER_KWIN_DIR:-$REPO_ROOT/kwin}"')
@@ -444,7 +612,18 @@ def isolate(text):
   text = text.replace('BUILD_DIR="$REPO_ROOT/target/kwin-native-effect-build"', 'BUILD_DIR="${OMNITILER_NATIVE_BUILD:-$REPO_ROOT/target/kwin-native-effect-build}"')
   text = text.replace('STAGE="$REPO_ROOT/target/kwin-native-effect-stage"', 'STAGE="${OMNITILER_NATIVE_STAGE:-$REPO_ROOT/target/kwin-native-effect-stage}"')
   text = text.replace('TARGET_DIR="$REPO_ROOT/target"', 'TARGET_DIR="${OMNITILER_TARGET_DIR:-$REPO_ROOT/target}"')
-  text = text.replace('/proc/', '$PROC_ROOT/')
+  if helper:
+    # Launch capture/reverify in the helper copy keeps the production
+    # /proc default; only the D-Bus-owner verifier reads fake proc.
+    m = re.search(r'planner_verify_worktree\(\) \{.*?\n\}', text, re.S)
+    if m:
+      span = m.group(0).replace('/proc/', '$PROC_ROOT/')
+      span = span.replace('planner_start_identity "$pid"', 'planner_start_identity "$pid" "${PROC_ROOT:-/proc}"')
+      text = text[:m.start()] + span + text[m.end():]
+  else:
+    text = text.replace('/proc/', '$PROC_ROOT/')
+    text = text.replace('planner_start_identity "$OLD_PID"', 'planner_start_identity "$OLD_PID" "${PROC_ROOT:-/proc}"')
+    text = text.replace('planner_start_identity "$RECORDED_PID"', 'planner_start_identity "$RECORDED_PID" "${PROC_ROOT:-/proc}"')
   text = text.replace(
     'BIN="$REPO_ROOT/target/debug/omnitiler"',
     'BIN="${OMNITILER_BIN:-$REPO_ROOT/target/debug/omnitiler}"\n    PROC_ROOT="${PROC_ROOT:-/proc}"\n    START_TEST_BIN="${DEV_LOOP_START_TEST:-$REPO_ROOT/scripts/start-test.sh}"\n    DOGFOOD_BIN="${DEV_LOOP_DOGFOOD:-$REPO_ROOT/scripts/dogfood-install.sh}"',
@@ -477,7 +656,7 @@ linux_dst = pathlib.Path(dst).parent / "just" / "linux.just"
 linux_dst.parent.mkdir(parents=True, exist_ok=True)
 linux_dst.write_text(isolate((pathlib.Path(repo) / "just" / "linux.just").read_text()))
 helper_dst.parent.mkdir(parents=True, exist_ok=True)
-helper_dst.write_text(isolate((pathlib.Path(repo) / "scripts" / "dev-planner-helpers.sh").read_text()))
+helper_dst.write_text(isolate((pathlib.Path(repo) / "scripts" / "dev-planner-helpers.sh").read_text(), helper=True))
 PYEOF
 }
 
@@ -494,6 +673,7 @@ reset_state() {
   rm -f "$WORK/state/planner-owned" "$WORK/state/owner-pid" "$WORK/state/loaded-malformed" "$WORK/state/loaded-call-fail" "$WORK/state/start-fails" "$WORK/state/stop-fails" "$WORK/state/cargo-fails" "$WORK/state/npm-fails" "$WORK/state/cmake-fails"
   rm -f "$WORK/state/kwin-unowned" "$WORK/state/effect-supported-fail" "$WORK/state/effect-supported-malformed" "$WORK/state/effect-loaded-fail" "$WORK/state/effect-loaded-malformed" "$WORK/state/effect-load-fail" "$WORK/state/effect-unload-fail"
   rm -f "$WORK/state/tray-owned" "$WORK/state/tray-owner-pid" "$WORK/state/tray-never-owned" "$WORK/state/next-owner-pid"
+  rm -f "$WORK/state/block-planner-launch" "$WORK/state/block-tray-launch" "$WORK/state/blocked-planner.pid" "$WORK/state/blocked-planner-probe.pid" "$WORK/state/blocked-tray.pid" "$WORK/state/block-planner-owner" "$WORK/state/block-tray-owner"
   printf '// fake kwin bundle\n' > "$WORK/fake-kwin/contents/code/main.js"
   printf 'cmake_minimum_required(VERSION 3.19)\nproject(fake)\n' > "$WORK/fake-native-source/CMakeLists.txt"
   export FAKE_STATE_DIR="$WORK/state"
@@ -579,8 +759,32 @@ run_just_async() {
   set -m
   FAKE_STATE_DIR="$WORK/state" FAKE_CALL_LOG="$WORK/calls.log" PROC_ROOT="$WORK/proc" OMNITILER_BIN="$OMNITILER_BIN" OMNITILER_KWIN_DIR="$WORK/fake-kwin" OMNITILER_NATIVE_SOURCE="$WORK/fake-native-source" OMNITILER_NATIVE_BUILD="$WORK/fake-native-build" OMNITILER_NATIVE_STAGE="$WORK/fake-native-stage" OMNITILER_TARGET_DIR="$WORK/fake-target" OMNITILER_KWIN_DEV_CMAKE_DIR="$WORK/fake-kwin-cmake" OMNITILER_HOST_KWIN_BIN="$WORK/fake-host/kwin_wayland" OMNITILER_STORE_ROOT="$WORK/fake-store" NIX_BIN="$FAKE_BIN/bin/nix" RUSTC_BIN="$WORK/fake-store/hash-rustc/bin/rustc" CARGO_BIN="$WORK/fake-store/hash-cargo/bin/cargo" CMAKE_BIN="$WORK/fake-store/hash-cmake/bin/cmake" FAKE_DRV="$FAKE_DRV" FAKE_STORE_PATH="$FAKE_STORE_PATH" FAKE_DEV_OUT="$FAKE_DEV_OUT" XDG_RUNTIME_DIR="$WORK/runtime" XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP-KDE}" DEV_LOOP_START_TEST="$WORK/fake-start-test.sh" DEV_LOOP_DOGFOOD="$WORK/fake-dogfood.sh" FAKE_TAIL_FOLLOW_BLOCK="${FAKE_TAIL_FOLLOW_BLOCK:-0}" FAKE_UPSTREAM_FOLLOW_BLOCK="${FAKE_UPSTREAM_FOLLOW_BLOCK:-0}" PATH="$WORK/fake-store/hash-cargo/bin:$FAKE_BIN/bin:$PATH" just --justfile "$ISOLATED_JUSTFILE" "$@" >"$OUTPUT" 2>&1 &
   JUST_ASYNC_PID=$!
+  JUST_ASYNC_PGID=""
   set +m
   set -e
+}
+
+# True only when the async just leader really is its process-group leader
+# (recorded for later group sweeps after the leader has been reaped).
+just_async_group_verified() {
+  local pgid=""
+  [[ -n "${JUST_PID:-}" ]] || return 1
+  pgid="$(proc_pgid "$JUST_PID" 2>/dev/null || true)"
+  [[ "$pgid" == "$JUST_PID" ]] || return 1
+  JUST_ASYNC_PGID="$JUST_PID"
+}
+
+# Signal the async tree exactly once, by its verified group when known
+# (group signal reaches the leader too), otherwise by single pid.
+signal_just_async() {
+  local sig="$1"
+  if just_async_group_verified; then
+    kill -"$sig" -- "-$JUST_PID" 2>/dev/null || true
+  elif [[ -n "${JUST_ASYNC_PGID:-}" && "${JUST_ASYNC_PGID:-}" == "${JUST_PID:-}" ]]; then
+    kill -"$sig" -- "-$JUST_ASYNC_PGID" 2>/dev/null || true
+  else
+    kill -"$sig" "$JUST_PID" 2>/dev/null || true
+  fi
 }
 
 run_just_real() {
@@ -1479,7 +1683,7 @@ run_just_async dev-kde
 JUST_PID="$JUST_ASYNC_PID"
 READY=0
 for _ in $(seq 1 50); do
-  if grep -Fq "loadEffect" "$WORK/calls.log" 2>/dev/null && grep -Fq "dogfood disable" "$WORK/calls.log" 2>/dev/null; then READY=1; break; fi
+  if grep -Fq "loadEffect" "$WORK/calls.log" 2>/dev/null && grep -Fq "dogfood disable" "$WORK/calls.log" 2>/dev/null && just_async_group_verified; then READY=1; break; fi
   if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
   sleep 0.2
 done
@@ -1488,19 +1692,17 @@ if [[ "$READY" -ne 1 ]]; then
   cat "$OUTPUT" >&2
   cat "$WORK/calls.log" >&2
   FAIL=$((FAIL + 1))
-  kill "$JUST_PID" 2>/dev/null || true
-  kill -KILL "$JUST_PID" 2>/dev/null || true
-  kill -KILL -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async TERM
+  signal_just_async KILL
   set +e; wait "$JUST_PID" 2>/dev/null; set -e
   EXIT=1
 else
-  kill -INT "$JUST_PID" 2>/dev/null || true
-  kill -INT -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async INT
   set +e
   N=0
   while kill -0 "$JUST_PID" 2>/dev/null; do
     N=$((N + 1))
-    if [[ "$N" -gt 50 ]]; then kill -KILL "$JUST_PID" 2>/dev/null || true; kill -KILL -- "-$JUST_PID" 2>/dev/null || true; break; fi
+    if [[ "$N" -gt 50 ]]; then signal_just_async KILL; break; fi
     sleep 0.2
   done
   wait "$JUST_PID" 2>/dev/null
@@ -1516,7 +1718,7 @@ else
   assert_calls_missing "tail " "dev early INT no tail"
   assert_calls_missing "journalctl " "dev early INT no journal"
 fi
-kill -KILL -- "-$JUST_PID" 2>/dev/null || true
+signal_just_async KILL
 rm -f "$WORK/state/block-dogfood-disable" "$WORK/state/block-start"
 
 # dev: DOWN bring-up tails labeled logs then tears down via dev-off.
@@ -1754,7 +1956,7 @@ run_just_async dev-kde
 JUST_PID="$JUST_ASYNC_PID"
 READY=0
 for _ in $(seq 1 50); do
-  if grep -Fq "tray pid $DEV_ID_TRAY_PID acquired" "$OUTPUT" 2>/dev/null; then READY=1; break; fi
+  if grep -Fq "tray pid $DEV_ID_TRAY_PID acquired" "$OUTPUT" 2>/dev/null && grep -Fq "combined log:" "$OUTPUT" 2>/dev/null && just_async_group_verified; then READY=1; break; fi
   if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
   sleep 0.2
 done
@@ -1762,20 +1964,18 @@ if [[ "$READY" -ne 1 ]]; then
   echo "FAIL [dev tray identity setup missing acquired tray]" >&2
   cat "$OUTPUT" >&2
   FAIL=$((FAIL + 1))
-  kill "$JUST_PID" 2>/dev/null || true
-  kill -KILL "$JUST_PID" 2>/dev/null || true
-  kill -KILL -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async TERM
+  signal_just_async KILL
   set +e; wait "$JUST_PID" 2>/dev/null; set -e
   EXIT=1
 else
   printf '%s (fake-tray) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 999999\n' "$DEV_ID_TRAY_PID" > "$PROC_ROOT/$DEV_ID_TRAY_PID/stat"
-  kill -INT "$JUST_PID" 2>/dev/null || true
-  kill -INT -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async INT
   set +e
   N=0
   while kill -0 "$JUST_PID" 2>/dev/null; do
     N=$((N + 1))
-    if [[ "$N" -gt 50 ]]; then kill -KILL "$JUST_PID" 2>/dev/null || true; break; fi
+    if [[ "$N" -gt 50 ]]; then signal_just_async KILL; break; fi
     sleep 0.2
   done
   wait "$JUST_PID" 2>/dev/null
@@ -1789,7 +1989,7 @@ else
   assert_calls_contain "start-test stop 7" "dev tray identity dev-off still attempted"
   if kill -0 "$DEV_ID_TRAY_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev tray identity signaled changed tray]" >&2; FAIL=$((FAIL + 1)); fi
 fi
-kill -KILL -- "-$JUST_PID" 2>/dev/null || true
+signal_just_async KILL
 unset FAKE_TAIL_FOLLOW_BLOCK
 kill "$DEV_ID_TRAY_PID" 2>/dev/null || true
 wait "$DEV_ID_TRAY_PID" 2>/dev/null || true
@@ -1991,7 +2191,7 @@ run_just_async dev-kde
 JUST_PID="$JUST_ASYNC_PID"
 READY=0
 for _ in $(seq 1 50); do
-  if grep -Fq "combined log:" "$OUTPUT" 2>/dev/null; then READY=1; break; fi
+  if grep -Fq "combined log:" "$OUTPUT" 2>/dev/null && [[ -s "$WORK/state/tail-follow-block.pids" ]] && just_async_group_verified; then READY=1; break; fi
   if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
   sleep 0.2
 done
@@ -1999,18 +2199,17 @@ if [[ "$READY" -ne 1 ]]; then
   echo "FAIL [dev SIGINT setup missing combined log]" >&2
   cat "$OUTPUT" >&2
   FAIL=$((FAIL + 1))
-  kill "$JUST_PID" 2>/dev/null || true
-  kill -KILL "$JUST_PID" 2>/dev/null || true
+  signal_just_async TERM
+  signal_just_async KILL
   set +e; wait "$JUST_PID" 2>/dev/null; set -e
   EXIT=1
 else
-  kill -INT "$JUST_PID" 2>/dev/null || true
-  kill -INT -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async INT
   set +e
   N=0
   while kill -0 "$JUST_PID" 2>/dev/null; do
     N=$((N + 1))
-    if [[ "$N" -gt 50 ]]; then kill -KILL "$JUST_PID" 2>/dev/null || true; break; fi
+    if [[ "$N" -gt 50 ]]; then signal_just_async KILL; break; fi
     sleep 0.2
   done
   wait "$JUST_PID" 2>/dev/null
@@ -2040,7 +2239,7 @@ run_just_async dev-kde
 JUST_PID="$JUST_ASYNC_PID"
 READY=0
 for _ in $(seq 1 50); do
-  if grep -Fq "combined log:" "$OUTPUT" 2>/dev/null; then READY=1; break; fi
+  if grep -Fq "combined log:" "$OUTPUT" 2>/dev/null && [[ -s "$WORK/state/tail-follow-block.pids" ]] && just_async_group_verified; then READY=1; break; fi
   if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
   sleep 0.2
 done
@@ -2048,18 +2247,17 @@ if [[ "$READY" -ne 1 ]]; then
   echo "FAIL [dev SIGINT fail setup missing combined log]" >&2
   cat "$OUTPUT" >&2
   FAIL=$((FAIL + 1))
-  kill "$JUST_PID" 2>/dev/null || true
-  kill -KILL "$JUST_PID" 2>/dev/null || true
+  signal_just_async TERM
+  signal_just_async KILL
   set +e; wait "$JUST_PID" 2>/dev/null; set -e
   EXIT=1
 else
-  kill -INT "$JUST_PID" 2>/dev/null || true
-  kill -INT -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async INT
   set +e
   N=0
   while kill -0 "$JUST_PID" 2>/dev/null; do
     N=$((N + 1))
-    if [[ "$N" -gt 50 ]]; then kill -KILL "$JUST_PID" 2>/dev/null || true; break; fi
+    if [[ "$N" -gt 50 ]]; then signal_just_async KILL; break; fi
     sleep 0.2
   done
   wait "$JUST_PID" 2>/dev/null
@@ -2317,7 +2515,7 @@ if [[ "$READY" -ne 1 ]]; then
   echo "FAIL [dev SIGTERM setup missing combined log or blocking followers]" >&2
   cat "$OUTPUT" >&2
   FAIL=$((FAIL + 1))
-  kill -KILL -- "-$JUST_PID" 2>/dev/null || true
+  signal_just_async KILL
   set +e; wait "$JUST_PID" 2>/dev/null; set -e
 else
   kill -TERM "$JUST_PID" 2>/dev/null || true
@@ -2328,7 +2526,7 @@ else
     N=$((N + 1))
     if [[ "$N" -gt 25 ]]; then
       TIMED_OUT=1
-      kill -KILL -- "-$JUST_PID" 2>/dev/null || true
+      signal_just_async KILL
       break
     fi
     sleep 0.2
@@ -2737,6 +2935,119 @@ if OMNITILER_TRACE=1 bash "$REPO_ROOT/scripts/start-test.sh" start --scope-class
 else
   PASS=$((PASS + 1))
 fi
+
+# Early Ctrl-C before D-Bus proof: a blocked, still-unproven detached Planner
+# child must be stopped by dev-on rollback, while an unexpected D-Bus owner
+# is preserved. The async just leader is proven a process-group leader
+# before the group INT - the proven single foreground group equivalent.
+# Readiness also requires the exact blocking busctl probe pid: an INT that
+# lands in the command-substitution fork window before busctl exists leaves
+# the recipe leader and outer subshell with INT blocked and pending while
+# the clean busctl starts its loop after the signal, so rollback waits for
+# the loop instead of running promptly.
+reset_state
+set_controller false
+touch "$WORK/state/block-planner-launch"
+touch "$WORK/state/block-planner-owner"
+
+run_just_async dev-on
+JUST_PID="$JUST_ASYNC_PID"
+
+READY=0
+for _ in $(seq 1 50); do
+  if [[ -s "$WORK/state/blocked-planner.pid" && -s "$WORK/state/blocked-planner-probe.pid" ]] && just_async_group_verified; then READY=1; break; fi
+  if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+BLOCKED_PLANNER_PID=""
+[[ -f "$WORK/state/blocked-planner.pid" ]] && BLOCKED_PLANNER_PID="$(cat "$WORK/state/blocked-planner.pid")"
+BLOCKED_PROBE_PID=""
+[[ -f "$WORK/state/blocked-planner-probe.pid" ]] && BLOCKED_PROBE_PID="$(cat "$WORK/state/blocked-planner-probe.pid")"
+if [[ "$READY" -ne 1 || ! "$BLOCKED_PLANNER_PID" =~ ^[0-9]+$ || ! "$BLOCKED_PROBE_PID" =~ ^[0-9]+$ ]]; then
+  echo "FAIL [dev-on early INT setup missing blocked planner child]" >&2
+  cat "$OUTPUT" >&2
+  cat "$WORK/calls.log" >&2
+  FAIL=$((FAIL + 1))
+  signal_just_async TERM
+  signal_just_async KILL
+  set +e; wait "$JUST_PID" 2>/dev/null; set -e
+
+else
+  if kill -0 "$BLOCKED_PLANNER_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev-on early INT blocked planner setup not alive]" >&2; FAIL=$((FAIL + 1)); fi
+  if kill -0 "$BLOCKED_PROBE_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev-on early INT blocked probe setup not alive]" >&2; FAIL=$((FAIL + 1)); fi
+  signal_just_async INT
+  set +e
+  N=0
+  while kill -0 "$JUST_PID" 2>/dev/null; do
+    N=$((N + 1))
+    if [[ "$N" -gt 50 ]]; then signal_just_async KILL; break; fi
+    sleep 0.2
+  done
+  wait "$JUST_PID" 2>/dev/null
+  EXIT=$?
+  set -e
+  check_exit 130 "dev-on early INT exit"
+  assert_calls_contain "dogfood enable" "dev-on early INT rollback re-enable"
+
+  if kill -0 "$BLOCKED_PLANNER_PID" 2>/dev/null; then echo "FAIL [dev-on early INT blocked planner survived]" >&2; FAIL=$((FAIL + 1)); else PASS=$((PASS + 1)); fi
+fi
+signal_just_async KILL
+rm -f "$WORK/state/block-planner-launch" "$WORK/state/block-planner-owner" "$WORK/state/blocked-planner.pid" "$WORK/state/blocked-planner-probe.pid"
+
+# Early Ctrl-C before D-Bus proof: a blocked, still-unproven detached tray
+# child must be stopped by dev-kde cleanup, while the installed/changed
+# owner path keeps its proven no-touch behaviour above.
+reset_state
+set_controller false
+sleep 300 &
+EARLY_TRAY_PLANNER_PID=$!
+make_planner_proc "$EARLY_TRAY_PLANNER_PID" 777041
+printf '%s\n' "$EARLY_TRAY_PLANNER_PID" > "$WORK/state/owner-pid"
+touch "$WORK/state/block-tray-launch"
+touch "$WORK/state/block-tray-owner"
+
+run_just_async dev-kde
+JUST_PID="$JUST_ASYNC_PID"
+
+READY=0
+for _ in $(seq 1 50); do
+  if [[ -s "$WORK/state/blocked-tray.pid" ]] && just_async_group_verified; then READY=1; break; fi
+  if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
+  sleep 0.2
+done
+BLOCKED_TRAY_PID=""
+[[ -f "$WORK/state/blocked-tray.pid" ]] && BLOCKED_TRAY_PID="$(cat "$WORK/state/blocked-tray.pid")"
+if [[ "$READY" -ne 1 || ! "$BLOCKED_TRAY_PID" =~ ^[0-9]+$ ]]; then
+  echo "FAIL [dev early tray INT setup missing blocked tray child]" >&2
+  cat "$OUTPUT" >&2
+  cat "$WORK/calls.log" >&2
+  FAIL=$((FAIL + 1))
+  signal_just_async TERM
+  signal_just_async KILL
+  set +e; wait "$JUST_PID" 2>/dev/null; set -e
+
+else
+  if kill -0 "$BLOCKED_TRAY_PID" 2>/dev/null; then PASS=$((PASS + 1)); else echo "FAIL [dev early tray INT blocked tray setup not alive]" >&2; FAIL=$((FAIL + 1)); fi
+  signal_just_async INT
+  set +e
+  N=0
+  while kill -0 "$JUST_PID" 2>/dev/null; do
+    N=$((N + 1))
+    if [[ "$N" -gt 50 ]]; then signal_just_async KILL; break; fi
+    sleep 0.2
+  done
+  wait "$JUST_PID" 2>/dev/null
+  EXIT=$?
+  set -e
+  check_exit 0 "dev early tray INT exit"
+  assert_calls_contain "dogfood enable" "dev early tray INT dev-off rollback"
+
+  if kill -0 "$BLOCKED_TRAY_PID" 2>/dev/null; then echo "FAIL [dev early tray INT blocked tray survived]" >&2; FAIL=$((FAIL + 1)); else PASS=$((PASS + 1)); fi
+fi
+signal_just_async KILL
+kill "$EARLY_TRAY_PLANNER_PID" 2>/dev/null || true
+wait "$EARLY_TRAY_PLANNER_PID" 2>/dev/null || true
+rm -f "$WORK/state/block-tray-launch" "$WORK/state/block-tray-owner"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" -eq 0 ]]

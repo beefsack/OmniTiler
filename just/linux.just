@@ -172,6 +172,10 @@ dev-on *args:
     VERIFIED_PID=""
     VERIFIED_EXE=""
     VERIFIED_START=""
+    LAUNCH_PID=""
+    LAUNCH_START=""
+    LAUNCH_INT_DEFERRED=0
+    LAUNCH_TERM_DEFERRED=0
     LOADED_OK=0
     RECEIPT=""
     RECEIPT_DIR=""
@@ -193,6 +197,16 @@ dev-on *args:
           kill "$VERIFIED_PID" 2>/dev/null || echo "error: rollback: could not terminate verified worktree planner pid $VERIFIED_PID" >&2
         else
           echo "error: rollback: verified planner identity changed for pid $VERIFIED_PID; refusing to kill ambiguously" >&2
+        fi
+      elif [[ -n "${LAUNCH_PID:-}" && -n "${LAUNCH_START:-}" ]]; then
+        # No D-Bus proof yet (Ctrl-C during the bounded window): the launch
+        # child is still the exact process this recipe spawned, pinned by
+        # pid+starttime. Stop only that child; never an unverified owner.
+        # Diagnose a failed TERM only when the pin still matches.
+        if ! stop_launch_child "$LAUNCH_PID" "$LAUNCH_START"; then
+          if launch_child_identity_matches "$LAUNCH_PID" "$LAUNCH_START"; then
+            echo "error: rollback: launched planner pid $LAUNCH_PID did not exit after SIGTERM; refusing to SIGKILL ambiguously" >&2
+          fi
         fi
       fi
       bash "$REPO_ROOT/scripts/dogfood-install.sh" enable >/dev/null 2>&1 || echo "error: rollback: dogfood-install.sh enable failed; packaged script may still be disabled" >&2
@@ -391,15 +405,31 @@ dev-on *args:
       echo "error: controller receipt path already exists: $RECEIPT" >&2
       exit 1
     fi
-    # 6. Launch exactly the worktree Planner, detached. $! is a hint only and
-    # never authoritative: setsid may fork when it is a process-group leader,
-    # so identity is derived from the D-Bus owner instead.
+    # 6. Launch exactly the worktree Planner, detached. Capture $! with its
+    # start identity at spawn so an early Ctrl-C rollback can stop that
+    # exact child before D-Bus proof; $! is never authoritative for the
+    # owner proof itself (setsid may fork when it is a process-group
+    # leader), which still comes from the D-Bus owner below. INT/TERM are
+    # deferred only for the capture instant, then exit via rollback.
+    LAUNCH_INT_DEFERRED=0
+    LAUNCH_TERM_DEFERRED=0
+    trap 'LAUNCH_INT_DEFERRED=1' INT
+    trap 'LAUNCH_TERM_DEFERRED=1' TERM
     if [[ -n "$INTENT_ROOT" ]]; then
       env XDG_RUNTIME_DIR="$INTENT_ROOT" DBUS_SESSION_BUS_ADDRESS="$PLANNER_DBUS_ADDR" setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
     else
       setsid nohup "$BIN" planner-service >/dev/null 2>"$PLANNER_STDERR" </dev/null &
     fi
     LAUNCH_PID=$!
+    capture_launch_start "$LAUNCH_PID" || true
+    LAUNCH_START="$CAPTURED_LAUNCH_START"
+    trap - INT TERM
+    if [[ "$LAUNCH_INT_DEFERRED" -eq 1 ]]; then
+      exit 130
+    fi
+    if [[ "$LAUNCH_TERM_DEFERRED" -eq 1 ]]; then
+      exit 143
+    fi
     VERIFIED_PID=""
     VERIFIED_EXE=""
     VERIFIED_START=""
@@ -407,9 +437,9 @@ dev-on *args:
     for _ in $(seq 1 50); do
       if OWNER_PID="$(planner_dbus_owner_pid 2>/dev/null)"; then
         if CAND_START="$(planner_verify_worktree "$OWNER_PID" 2>/dev/null)"; then
-          VERIFIED_PID="$OWNER_PID"
           VERIFIED_EXE="$BIN"
           VERIFIED_START="$CAND_START"
+          VERIFIED_PID="$OWNER_PID"
           PROVED=1
           break
         else
@@ -421,6 +451,8 @@ dev-on *args:
     done
     if [[ "$PROVED" -ne 1 ]]; then
       echo "error: $PLANNER_BUS was not owned by a verified worktree Planner within the bounded window (launch hint ${LAUNCH_PID:-unknown}); see $PLANNER_STDERR" >&2
+      # EXIT-trap rollback stops the pinned launch child (no verified
+      # owner exists yet); stopping here too would duplicate that.
       exit 1
     fi
     busctl --user --no-pager status "$PLANNER_BUS" || { echo "error: busctl status for $PLANNER_BUS failed" >&2; exit 1; }
@@ -1321,6 +1353,12 @@ dev-kde *args:
     TRAY_OWNED=0
     TRAY_PID=""
     TRAY_START=""
+    TRAY_LAUNCH_PID=""
+    TRAY_LAUNCH_START=""
+    TRAY_LAUNCH_INT_DEFERRED=0
+    TRAY_LAUNCH_TERM_DEFERRED=0
+    TRAY_LAUNCH_STOPPED=0
+    source "$REPO_ROOT/scripts/dev-planner-helpers.sh"
     TRAY_LOG=""
     TRAY_TAIL_PID=""
     TRAY_SED_PID=""
@@ -1388,6 +1426,19 @@ dev-kde *args:
       if [[ "${TEARDOWN_DONE:-0}" -eq 0 ]]; then
         TEARDOWN_DONE=1
         TRAY_OFF_RC=0
+        if [[ "${TRAY_LAUNCH_STOPPED:-0}" -ne 1 && -n "${TRAY_LAUNCH_PID:-}" && -n "${TRAY_LAUNCH_START:-}" && "${TRAY_OWNED:-0}" -ne 1 ]]; then
+          # Pending tray (TRAY_OWNED is authoritative, including the
+          # handoff instant where TRAY_PID is set but OWNED is not):
+          # stop only the exact child this session launched
+          # (pid+starttime pinned); never the owner the bus reports,
+          # which may be an installed tray.
+          if ! stop_launch_child "$TRAY_LAUNCH_PID" "$TRAY_LAUNCH_START"; then
+            if launch_child_identity_matches "$TRAY_LAUNCH_PID" "$TRAY_LAUNCH_START"; then
+              echo "error: just dev: tray launch pid $TRAY_LAUNCH_PID did not exit after SIGTERM; refusing to SIGKILL ambiguously" >&2
+              TRAY_OFF_RC=1
+            fi
+          fi
+        fi
         if [[ "${TRAY_OWNED:-0}" -eq 1 ]]; then
           if [[ -z "${TRAY_PID:-}" ]]; then
             echo "error: just dev: tray marked owned but pid is missing; refusing ambiguous teardown" >&2
@@ -1512,14 +1563,29 @@ dev-kde *args:
     else
       [[ -x "$BIN" ]] || { echo "error: just dev: worktree binary missing for tray: $BIN" >&2; exit 1; }
       TRAY_LOG="$(mktemp "$RUNTIME_DIR/omnitiler-tray-dev.XXXXXX.log")" || { echo "error: just dev: could not create tray log" >&2; exit 1; }
+      # Capture the launch identity before the owner proof loop. INT is
+      # deferred only for this capture instant so Ctrl-C cannot slip
+      # between spawn and capture; it then exits through dev_cleanup,
+      # which stops this exact child. $! stays a hint for ownership:
+      # setsid may fork when it is a process-group leader in the sync
+      # path after DEV_ON_OK.
+      TRAY_LAUNCH_INT_DEFERRED=0
+      TRAY_LAUNCH_TERM_DEFERRED=0
+      trap 'TRAY_LAUNCH_INT_DEFERRED=1' INT
+      trap 'TRAY_LAUNCH_TERM_DEFERRED=1' TERM
       setsid nohup "$BIN" tray >"$TRAY_LOG" 2>&1 </dev/null &
       TRAY_LAUNCH_PID=$!
-      # Direct-child identity only: $! is a hint (setsid may fork), so
-      # capture its start identity immediately. Timeout teardown stops
-      # only this PID when it still verifies as this worktree tray with
-      # the same start; otherwise it logs unresolved and touches nothing.
-      TRAY_LAUNCH_START=""
-      TRAY_LAUNCH_START="$(tray_start_identity "$TRAY_LAUNCH_PID" 2>/dev/null || true)"
+      capture_launch_start "$TRAY_LAUNCH_PID" || true
+      TRAY_LAUNCH_START="$CAPTURED_LAUNCH_START"
+      trap 'INT_RECEIVED=1; exit 130' INT
+      trap 'exit 143' TERM
+      if [[ "$TRAY_LAUNCH_INT_DEFERRED" -eq 1 ]]; then
+        INT_RECEIVED=1
+        exit 130
+      fi
+      if [[ "$TRAY_LAUNCH_TERM_DEFERRED" -eq 1 ]]; then
+        exit 143
+      fi
       TRAY_PID=""
       TRAY_START=""
       TRAY_PROVED=0
@@ -1555,6 +1621,7 @@ dev-kde *args:
         # name after this exit. Stop only the directly launched PID when
         # it still proves as this worktree tray with the launch start
         # identity. Any fork/ambiguity logs unresolved without signaling.
+        TRAY_LAUNCH_STOPPED=1
         if [[ "${TRAY_LAUNCH_PID:-}" =~ ^[0-9]+$ && -n "${TRAY_LAUNCH_START:-}" ]]; then
           if kill -0 "$TRAY_LAUNCH_PID" 2>/dev/null; then
             TRAY_LAUNCH_REVERIFY=""
@@ -1563,20 +1630,20 @@ dev-kde *args:
               if kill "$TRAY_LAUNCH_PID" 2>/dev/null; then
                 for _ in $(seq 1 50); do kill -0 "$TRAY_LAUNCH_PID" 2>/dev/null || break; sleep 0.2; done
                 if kill -0 "$TRAY_LAUNCH_PID" 2>/dev/null; then
-                  echo "error: just dev: launched tray pid $TRAY_LAUNCH_PID did not exit after SIGTERM; leaving it running (refusing SIGKILL); teardown is unresolved" >&2
+                  echo "error: just dev: tray launch pid $TRAY_LAUNCH_PID did not exit after SIGTERM; leaving it running (refusing SIGKILL); teardown is unresolved" >&2
                 else
                   echo "just dev: stopped hung tray launch pid $TRAY_LAUNCH_PID (verified worktree tray, start $TRAY_LAUNCH_START)"
                 fi
               else
-                echo "just dev: launched tray pid $TRAY_LAUNCH_PID could not be signaled; launch identity unresolved; not touching any other PID"
+                echo "just dev: tray launch pid $TRAY_LAUNCH_PID could not be signaled; launch identity unresolved; not touching any other PID"
               fi
             elif [[ -n "$TRAY_LAUNCH_REVERIFY" ]]; then
               echo "error: just dev: launched tray identity changed for pid $TRAY_LAUNCH_PID (current $TRAY_LAUNCH_REVERIFY, launch $TRAY_LAUNCH_START); refusing to kill ambiguously" >&2
             else
-              echo "just dev: launched tray pid $TRAY_LAUNCH_PID did not verify as worktree $BIN tray; launch identity unresolved; not touching pid $TRAY_LAUNCH_PID"
+              echo "just dev: tray launch pid $TRAY_LAUNCH_PID did not verify as worktree $BIN tray; launch identity unresolved; not touching pid $TRAY_LAUNCH_PID"
             fi
           else
-            echo "just dev: launched tray pid $TRAY_LAUNCH_PID is no longer running; launch identity unresolved (setsid may have forked); not touching any other PID"
+            echo "just dev: tray launch pid $TRAY_LAUNCH_PID is no longer running; launch identity unresolved (setsid may have forked); not touching any other PID"
           fi
         else
           echo "just dev: tray launch identity unresolved (launch hint ${TRAY_LAUNCH_PID:-unknown}); not touching any PID; a hung tray may still be starting"

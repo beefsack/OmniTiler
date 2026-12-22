@@ -85,11 +85,18 @@ validate_intent_root() {
   printf '%s\n' "$cur"
 }
 
-planner_start_identity() {
-  local pid="$1" stat_line stat_pid rest
+# Parse <root>/<pid>/stat field 22 (starttime) in the current shell with a
+# builtin read: no subshell, so a trapped signal cannot bypass the caller
+# between spawn and capture. Root defaults to /proc (production); the
+# isolated harness passes its fake proc root only for D-Bus-owner identity,
+# while launch capture/reverify always read the real /proc. Sets
+# PLANNER_PARSED_START; empty on failure.
+PLANNER_PARSED_START=""
+planner_parse_start_identity() {
+  local pid="$1" root="${2:-/proc}" stat_line stat_pid rest
   local -a fields=()
-  stat_line="$(<"/proc/$pid/stat")" || return 1
-  [[ "$stat_line" != *$'\n'* ]] || return 1
+  PLANNER_PARSED_START=""
+  IFS= read -r stat_line < "$root/$pid/stat" 2>/dev/null || return 1
   stat_pid="${stat_line%% *}"
   [[ "$stat_pid" == "$pid" ]] || return 1
   rest="${stat_line##*) }"
@@ -97,7 +104,12 @@ planner_start_identity() {
   read -r -a fields <<<"$rest"
   [[ "${#fields[@]}" -ge 20 && "${fields[0]:-}" =~ ^[A-Za-z]$ ]] || return 1
   [[ "${fields[19]:-}" =~ ^[1-9][0-9]*$ ]] || return 1
-  printf '%s\n' "${fields[19]}"
+  PLANNER_PARSED_START="${fields[19]}"
+}
+
+planner_start_identity() {
+  planner_parse_start_identity "$1" "${2:-/proc}" || return 1
+  printf '%s\n' "$PLANNER_PARSED_START"
 }
 
 planner_exe_is_worktree() {
@@ -107,6 +119,53 @@ planner_exe_is_worktree() {
   case "$normalized" in *" (deleted)") normalized="${normalized%' (deleted)'}"; ;; esac
   case "$normalized" in */nix/store/*) return 1 ;; esac
   [[ "$normalized" == "$BIN" ]] || return 1
+}
+
+# True when pid still carries the exact start identity captured at launch.
+# The launched child (setsid/nohup before exec, the Planner after) is the
+# exact process the recipe spawned; pid+starttime pins it against reuse
+# without signalling any other process.
+launch_child_identity_matches() {
+  local pid="$1" expected_start="$2"
+  [[ "$pid" =~ ^[0-9]+$ && "$expected_start" =~ ^[1-9][0-9]*$ ]] || return 1
+  planner_parse_start_identity "$pid" 2>/dev/null || return 1
+  [[ "$PLANNER_PARSED_START" == "$expected_start" ]]
+}
+
+# Stop the exact launch child pinned by pid+starttime. Returns 0 when the
+# child was signalled and is gone (or was already gone); no signal is sent
+# when the pin no longer matches. A zombie still carries stat, so the wait
+# is over the pin; the caller reaps its own child after this returns.
+stop_launch_child() {
+  local pid="$1" expected_start="$2"
+  if ! launch_child_identity_matches "$pid" "$expected_start"; then
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || return 1
+  for _ in $(seq 1 50); do
+    if ! launch_child_identity_matches "$pid" "$expected_start"; then return 0; fi
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.2
+  done
+  if launch_child_identity_matches "$pid" "$expected_start" && kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  return 0
+}
+
+# Capture the start identity of a just-spawned child into
+# CAPTURED_LAUNCH_START with a single builtin read in the caller's
+# shell. The /proc entry exists by the time fork returns, so no retry
+# is needed; a signal arriving before this call is deferred by the
+# caller and exits through teardown with the pin set. Empty when the
+# child is already gone (e.g. setsid forked and the hint pid exited and
+# was reaped), leaving the launch branch inert at the caller.
+CAPTURED_LAUNCH_START=""
+capture_launch_start() {
+  local pid="$1"
+  CAPTURED_LAUNCH_START=""
+  planner_parse_start_identity "$pid" || return 1
+  CAPTURED_LAUNCH_START="$PLANNER_PARSED_START"
 }
 
 planner_verify_worktree() {
