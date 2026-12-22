@@ -958,11 +958,8 @@ fn unproven_newcomer_timeout_retries_after_deadline_then_recovers() {
     let t0 = std::time::Instant::now();
     super::hints::inject_hint_now(Some(t0));
     settle_until(&mut state, &observed, &[], &areas, |state| {
-        calls(501_250) >= 1
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        // The call counts before its result is delivered: wait for the retry.
+        calls(501_250) >= 1 && hint_retry_at(state).is_some()
     });
     assert_eq!(calls(501_250), 1);
     assert!(
@@ -1238,11 +1235,7 @@ fn fullscreen_entry_retires_retry_and_exit_reoffers() {
     let t0 = std::time::Instant::now();
     super::hints::inject_hint_now(Some(t0));
     settle_until(&mut state, &observed, &[], &areas, |state| {
-        calls(501_280) >= 1
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        calls(501_280) >= 1 && hint_retry_at(state).is_some()
     });
     let deadline = hint_retry_at(&state).expect("unproven newcomer arms retry");
     // Fullscreen supersedes the retry: no deadline, no query while
@@ -1389,11 +1382,7 @@ fn ineligible_flip_clears_unproven_offered_and_reeligibility_reoffers() {
     super::hints::inject_hint_now(Some(t0));
     super::pending_seams::inject_live_fullscreen(key.hwnd, Some(false));
     settle_until(&mut state, &[], &[], &areas, |state| {
-        calls(501_310) >= 1
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        calls(501_310) >= 1 && hint_retry_at(state).is_some()
     });
     assert_eq!(calls(501_310), 1);
     assert!(
