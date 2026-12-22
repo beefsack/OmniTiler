@@ -1498,6 +1498,9 @@ mod tests {
         super::super::auth::subscribe_owner_changes(&holder)
             .expect("subscribe publisher before startup");
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        // Keep the KWin name owned until the view is read: losing it
+        // would correctly clear the snapshot under test.
+        let holder_alive = holder.clone();
         thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let mut acquired = false;
@@ -1540,6 +1543,7 @@ mod tests {
             .expect("first PublishSnapshot must be dispatched and answered, not hung");
         first_publish.expect("first PublishSnapshot must be accepted");
         let view = super::super::lock_tray_state(&endpoint.state).view(0);
+        drop(holder_alive);
         assert!(view.current, "first publication must activate the tray");
         assert_eq!(
             view.snapshot.map(|snapshot| snapshot.generation),
