@@ -164,8 +164,17 @@ state="${FAKE_STATE_DIR:?}"
 case "$*" in
   *"GetNameOwner s com.omnitiler.Planner"*)
     if [[ -f "$state/block-planner-owner" ]] && grep -Fq "setsid " "${FAKE_CALL_LOG:?}" 2>/dev/null; then
+      # Blocked-probe mode (early-INT case only): announce this pid, emit
+      # the owner reply the unblocked path below returns after its delay,
+      # then replace this shell with one sleeper. Caught SIGINT resets to
+      # default on exec and there are no loop iterations or child forks
+      # left to absorb a group INT, so the sleeper dies at once and the
+      # recipe's command substitution unblocks. The pid is the same
+      # before and after exec, so readiness must check /proc cmdline,
+      # not merely this pid file (written pre-exec).
       printf '%s\n' "$$" > "$state/blocked-planner-probe.pid"
-      for _ in $(seq 1 100); do sleep 0.2; done
+      printf 's ":1.50"\n'
+      exec sleep 20
     fi
     # On a real bus the name disappears once the old owner exits, whereas fake
     # proc state stays behind; during a real-PID handoff (next-owner-pid set),
@@ -2940,11 +2949,14 @@ fi
 # child must be stopped by dev-on rollback, while an unexpected D-Bus owner
 # is preserved. The async just leader is proven a process-group leader
 # before the group INT - the proven single foreground group equivalent.
-# Readiness also requires the exact blocking busctl probe pid: an INT that
-# lands in the command-substitution fork window before busctl exists leaves
-# the recipe leader and outer subshell with INT blocked and pending while
-# the clean busctl starts its loop after the signal, so rollback waits for
-# the loop instead of running promptly.
+# Readiness also requires the blocking probe's /proc cmdline to be the
+# single `sleep 20` it execs: the pid file is written by the fake busctl
+# shell before exec, so pid presence alone would let the INT land while
+# it is still a shell that can absorb the signal between loop
+# iterations. Once exec'd, the sleeper has default SIGINT disposition
+# and no child forks, so the group INT kills it at once, the
+# command-substitution pipe closes and rollback runs promptly instead
+# of waiting out the block.
 reset_state
 set_controller false
 touch "$WORK/state/block-planner-launch"
@@ -2955,7 +2967,16 @@ JUST_PID="$JUST_ASYNC_PID"
 
 READY=0
 for _ in $(seq 1 50); do
-  if [[ -s "$WORK/state/blocked-planner.pid" && -s "$WORK/state/blocked-planner-probe.pid" ]] && just_async_group_verified; then READY=1; break; fi
+  if [[ -s "$WORK/state/blocked-planner.pid" && -s "$WORK/state/blocked-planner-probe.pid" ]] && just_async_group_verified; then
+    probe_pid="$(cat "$WORK/state/blocked-planner-probe.pid" 2>/dev/null || true)"
+    probe_cmd=""
+    if [[ "$probe_pid" =~ ^[0-9]+$ ]]; then
+      probe_cmd="$(tr '\0' ' ' 2>/dev/null < "/proc/$probe_pid/cmdline" || true)"
+    fi
+    # Pid file is written pre-exec; cmdline equal to the sleeper is the
+    # exec-completed proof, so the INT below cannot land in the shell.
+    if [[ "${probe_cmd% }" == "sleep 20" ]]; then READY=1; break; fi
+  fi
   if ! kill -0 "$JUST_PID" 2>/dev/null; then break; fi
   sleep 0.2
 done
