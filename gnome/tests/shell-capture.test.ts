@@ -7,6 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import Meta from "gi://Meta";
 import type { WorkspaceLike } from "gi://Meta";
 import type { WorldDragPreview } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
@@ -184,6 +185,35 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(plain.structuralCounter, 0);
         } finally {
             unwireWindow(plain, other);
+        }
+    });
+
+    it("late dialog and modal changes capture the new window type", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(951, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            // Mutter has no `modal` property: modality is a window type.
+            for (const [type, modal] of [[Meta.WindowType.MODAL_DIALOG, true], [Meta.WindowType.NORMAL, false]] as const) {
+                win.windowType = type;
+                win.fire("notify::window-type", win as never);
+                await flushMicrotasks();
+                const report = pendingPlannerBody("DescribeWorld").report as {
+                    windows?: Array<{ win?: string; modal?: boolean }>;
+                };
+                assert.equal(report.windows?.find((row) => row.win === "951")?.modal, modal);
+                await acceptCapture();
+            }
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
         }
     });
 

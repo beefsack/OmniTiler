@@ -384,7 +384,7 @@ const STRUCTURAL_WINDOW_SIGNALS: Record<string, true> = {
     "notify::maximized-horizontally": true,
     "notify::maximized-vertically": true,
     "notify::above": true,
-    "notify::modal": true,
+    "notify::window-type": true,
     "notify::wm-class": true,
 };
 
@@ -400,7 +400,7 @@ const WINDOW_SIGNALS: ReadonlyArray<string> = [
     "notify::maximized-horizontally",
     "notify::maximized-vertically",
     "notify::above",
-    "notify::modal",
+    "notify::window-type",
     "notify::wm-class",
 ];
 
