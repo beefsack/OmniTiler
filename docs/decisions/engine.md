@@ -115,7 +115,7 @@
 - Asynchronous resizes (User 2026-12-22): An adapter whose host applies resizes asynchronously reports no readback for the first attempt that leaves the size unchanged. It reports the real readback once a later attempt for the same target, at least 500 ms after the first, finds the size still unchanged. Revisit with a core-owned pending state if adapter handling proves insufficient.
 - Rejected: retaining strict per-operation correlation across idempotent visibility/switch lanes or unbounded `member_predecessors` growth.
 - Assumes / revisit if: accepted time-stamped growth can learn an axis minimum only with no axis shrink, readable corroboration, controlled tiled scope and no known DPI transition; unknown DPI is not transition evidence and missing timing never learns. A later staged frame owns the observed pair, but drift after an exact immediate readback is not stable clamp evidence; repeated tiled drift is bounded by the existing frame burst budget. Revisit any lane if an adapter shows unsafe replay under direct convergence.
-- Status: active, 2026-10-26; convergence simplification approved 2026-12-02 (D1.2).
+- Status: active, 2026-10-26; convergence simplification approved 2026-12-02 (D1.2); asynchronous resizes approved 2026-12-22.
 - Evidence: [settlement extraction](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-5-dead-api-disposition-2026-10-24), [frame and learned constraints](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/core-world-model-rearchitecture.md#stage-3b1-accepted-outcome-2026-10-22).
 
 ### Gesture lifecycle and native transport

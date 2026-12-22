@@ -2645,6 +2645,28 @@ describe("deferred-commit Wayland layout readback", () => {
         assert.equal(back.frames[0]?.readback, null, "held B observation discards held A");
     });
 
+    for (const episode of ["no frame", "float placement", "absent row", "state write"] as const) {
+        it(`starts a new hold after ${episode} at an unchanged size`, () => {
+            const f = fixture({});
+            const target: [number, number, number, number] = [0, 0, 634, 1000];
+            const tiled = f.shrinkReply(target);
+            applyWorldReply(f.host, tiled, f.observed, false);
+            f.win.refusePending();
+            f.clock.value = "100000";
+            const row = tiled.windows[0]!;
+            const between = episode === "no frame" ? [{ ...row, frame: null }]
+                : episode === "float placement" ? [{ ...row, frame: [0, 0, 956, 1000] as [number, number, number, number], frame_op: "place", floating: true }]
+                : episode === "absent row" ? []
+                : [{ ...row, state: [{ property: "fullscreen" as const, value: true, auth: "controlled" as const, reason: "" as const, cmdSeq: null }] }];
+            const outcome = applyWorldReply(f.host, replyShell(between), f.observed, false);
+            assert.equal(outcome.states.length, episode === "state write" ? 1 : 0);
+            f.win.fullscreen = false;
+            assert.deepEqual(f.win.rect, { x: 0, y: 0, width: 956, height: 1000 });
+            const back = applyWorldReply(f.host, tiled, f.observed, false);
+            assert.equal(back.frames[0]?.readback, null, "an old stamp must not mature a new resize");
+        });
+    }
+
     it("compares dimensions rather than origins when a Wayland size write moves before committing", () => {
         const f = fixture({});
         const move = f.win.move_resize_frame.bind(f.win);

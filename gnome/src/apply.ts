@@ -78,16 +78,20 @@ export function applyWorldReply(
     } catch (error) {
         void error;
     }
-    // Held tile rows still publish the target; a missing frame proves no change.
+    // An entry lasts only while its window keeps a layout row at the same target
+    // size. Held tiles still publish one; floating, minimized and absent do not.
     const pending = host.pendingWaylandResizes;
     if (pending !== undefined && pending.size > 0) {
+        const layoutFrames = new Map<string, NonNullable<WorldReply["windows"][number]["frame"]>>();
         for (const row of reply.windows) {
-            if (row.frame === null || row.frame_op !== "") {
-                continue;
+            if (row.frame !== null && row.frame_op === "") {
+                layoutFrames.set(row.win, row.frame);
             }
-            const held = pending.get(row.win);
-            if (held !== undefined && (held.targetW !== row.frame[2] || held.targetH !== row.frame[3])) {
-                pending.delete(row.win);
+        }
+        for (const [win, held] of pending) {
+            const frame = layoutFrames.get(win);
+            if (frame === undefined || frame[2] !== held.targetW || frame[3] !== held.targetH) {
+                pending.delete(win);
             }
         }
     }
@@ -265,6 +269,7 @@ export function applyWorldReply(
                 attemptMs: host.nowMs(),
             });
             stateSpent.add(row.win);
+            pending?.delete(row.win);
         }
         if (row.frame !== null && row.frame_auth === "controlled" && row.frame_hold === "" && !stateSpent.has(row.win)) {
             const liveNow = host.readLiveFrame(win);

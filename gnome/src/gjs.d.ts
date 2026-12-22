@@ -59,7 +59,7 @@ declare module "gi://Meta" {
     }
 
     // Meta 51 GIR WindowClientType enumeration
-    // (meta-enums.h META_WINDOW_CLIENT_TYPE_*): WAYLAND=0, X11=1.
+    // (meta/window.h META_WINDOW_CLIENT_TYPE_*): WAYLAND=0, X11=1.
     export enum WindowClientType {
         WAYLAND = 0,
         X11 = 1,
