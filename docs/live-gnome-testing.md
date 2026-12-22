@@ -646,6 +646,34 @@ floor.
 | M4.9 full Settings launcher | Unavailable-state check passed without the desktop entry; installed launch was not exercised. |
 | M4.10-M4.11 shortcut recovery and appearance | Not run. |
 
+### 2026-12-22: Two-output real session, drag, focus and appearance
+
+GNOME 51.1 Wayland, fixture-only, with physical user input, a fractionally
+scaled primary and a static secondary. The appearance, Overview, pager and
+shared-edge legs ran
+[`b9375486`](https://github.com/beefsack/OmniTiler/commit/b9375486de33a6deb0900737aa2817624fb94c48).
+Later legs ran the extension from
+[`9ea2a5e5`](https://github.com/beefsack/OmniTiler/commit/9ea2a5e57eb0a383873ac4e5d64c9ec5a6684865)
+or, where a row names a later fix, a build containing it.
+
+| Leg | Result |
+| --- | --- |
+| Shared-edge resize | Pass in both directions with three tiles. |
+| Drag to another output | Pass to an empty and an occupied secondary, including a release on a different side from the first hover. Rapid directional output sends kept their order. |
+| Preview onto an empty output | Pass after [`500a7ea2`](https://github.com/beefsack/OmniTiler/commit/500a7ea207b91384786db1ddfc01e92b41141396). The preview appears only once Mutter reports the window on that output. |
+| Preview after the source output empties | Failed first: no preview once Mutter moved the only window off the secondary. Pass after [`9c497fe4`](https://github.com/beefsack/OmniTiler/commit/9c497fe4312c754470c73056ff3106bbde954325) on every side of both primary tiles. |
+| Refused drop snap-back | Failed first: one drop onto the window's own slot was held as `constraint-clamp` for about 1.5 s. Pass after [`d2b1dc77`](https://github.com/beefsack/OmniTiler/commit/d2b1dc7767ba7da60a803f71d14d3cf7f725ae65): five drops and three Escape cancels all retiled at once with no clamp hold logged. The original write counts were not logged, so the live cause is inferred from the offline reproduction. |
+| Keyboard move and resize | Pass for Return and Escape, one trial each. An earlier build once left a keyboard move untiled until the next event; the cause is unproven and it did not recur. |
+| Focus follows cursor | Pass: entering a window focused it, keyboard focus held with the pointer still or moving inside the same window, re-entry refocused, and switching the setting off took effect at once. |
+| Modal dialog | Pass: a tiled fixture turned modal and back, settling in about 0.3 s each way. |
+| Overview and fullscreen | Pass: the border hid in the Overview and returned; a fullscreen fixture stayed fullscreen while the other output maximized and restored. |
+| Pager | Pass for keyboard activation, the active marker and removal of a vanished row while the menu was open. Refusal of a click on a stale row is unverified. |
+| Appearance and teardown | Pass: border, underlay, preview and pager colours and the GNOME accent updated live; drops still worked with the preview switched off; disabling removed the border and pager and kept window frames. |
+
+Not covered: native animation under fractional scale, user sticky, selector
+modes and roster settings, and rebinds. Many default shortcuts were refused as
+conflicts with existing GNOME bindings.
+
 ### 2026-12-22: Private devkit, full Settings
 
 One private GNOME 51.1 devkit per run, with product input sent only through
