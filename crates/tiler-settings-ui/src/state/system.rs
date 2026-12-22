@@ -1,7 +1,8 @@
-//! System page lane: health summary, host debug-logging toggle, and
-//! the diagnostics export. The debug toggle is a platform field, so
-//! its write is serialised against ordinary saves by the parent
-//! reducer (the field participates in the GNOME revision digest);
+//! System page lane: health summary, the host toggle fields
+//! (debug logging plus the GNOME top-bar pager toggles), and the
+//! diagnostics export. The toggles are platform fields, so their
+//! writes are serialised against ordinary saves by the parent
+//! reducer (the fields participate in the GNOME revision digest);
 //! health and export reads are side-effect free apart from the
 //! explicit archive write.
 
@@ -23,30 +24,45 @@ pub(crate) struct SystemFacts {
     /// `Ok(Some(v))` verified, `Ok(None)` unsupported here, `Err` the
     /// read failed (shown as unavailable, never as off).
     pub(crate) debug: Result<Option<bool>, String>,
+    /// Same three-state read for the GNOME top-bar pager toggle.
+    pub(crate) top_bar_pager: Result<Option<bool>, String>,
+    /// Same three-state read for the replace-Activities toggle.
+    pub(crate) replace_activities_button: Result<Option<bool>, String>,
 }
 
-/// Result of one debug-logging write sequence.
+/// Platform field id for the host debug-logging toggle.
+pub(crate) const DEBUG_LOGGING_FIELD_ID: &str = "debug-logging";
+/// Platform field id for the GNOME top-bar pager toggle.
+pub(crate) const TOP_BAR_PAGER_FIELD_ID: &str = "desktop.top-bar-pager";
+/// Platform field id for the replace-Activities-button toggle.
+pub(crate) const REPLACE_ACTIVITIES_BUTTON_FIELD_ID: &str = "desktop.replace-activities-button";
+
+/// Result of one host toggle write sequence. `value` is the verified
+/// readback of the written field (`Ok(Some(v))` verified, `Ok(None)`
+/// unsupported, `Err` the read failed - never a fabricated off).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum DebugOutcome {
+pub(crate) enum HostOutcome {
     /// Write landed and the settings were reread; adopt the snapshot.
     Adopted {
         loaded: Box<tiler_settings::storage::LoadedSettings>,
-        debug: Result<Option<bool>, String>,
+        field_id: &'static str,
+        value: Result<Option<bool>, String>,
     },
     /// Setter rejected, or write landed but settings reread failed
-    /// (`written`). `debug` is the verified readback when available.
+    /// (`written`).
     Failed {
+        field_id: &'static str,
         message: String,
         written: bool,
-        debug: Result<Option<bool>, String>,
+        value: Result<Option<bool>, String>,
     },
 }
 
 /// System-lane message, forwarded from `Message::System`.
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
-    DebugToggle(bool),
-    DebugFinished(DebugOutcome),
+    HostToggle(&'static str, bool),
+    HostFinished(HostOutcome),
     RedactToggle(bool),
     DestinationEdited(String),
     BuildExport,
@@ -71,7 +87,7 @@ pub(crate) enum Message {
 impl PartialEq for Effect {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Effect::WriteDebug(a), Effect::WriteDebug(b)) => a == b,
+            (Effect::WriteHostField(fa, a), Effect::WriteHostField(fb, b)) => fa == fb && a == b,
             (Effect::BuildExport { redact: a }, Effect::BuildExport { redact: b }) => a == b,
             (
                 Effect::WriteExport {
@@ -93,7 +109,7 @@ impl PartialEq for Effect {
 /// System-lane effect for the parent runner.
 #[derive(Debug, Clone)]
 pub(crate) enum Effect {
-    WriteDebug(bool),
+    WriteHostField(&'static str, bool),
     BuildExport {
         redact: bool,
     },
@@ -110,8 +126,11 @@ pub(crate) enum Effect {
 pub(crate) struct State {
     health: Vec<HealthCheckItem>,
     debug: Option<Result<Option<bool>, String>>,
-    debug_busy: bool,
+    top_bar_pager: Option<Result<Option<bool>, String>>,
+    replace_activities_button: Option<Result<Option<bool>, String>>,
+    host_busy: bool,
     error: Option<String>,
+    error_field: Option<&'static str>,
     redact: bool,
     destination: String,
     built: Option<Arc<BuiltArchive>>,
@@ -136,12 +155,70 @@ impl State {
         self.debug.as_ref()
     }
 
-    pub(crate) fn debug_busy(&self) -> bool {
-        self.debug_busy
+    /// Verified top-bar pager state: `None` before the first load facts.
+    pub(crate) fn top_bar_pager(&self) -> Option<&Result<Option<bool>, String>> {
+        self.top_bar_pager.as_ref()
+    }
+
+    /// Verified replace-Activities state: `None` before the first load facts.
+    pub(crate) fn replace_activities_button(&self) -> Option<&Result<Option<bool>, String>> {
+        self.replace_activities_button.as_ref()
+    }
+
+    pub(crate) fn host_busy(&self) -> bool {
+        self.host_busy
+    }
+
+    /// Whether this host reported pager descriptors at all. A verified
+    /// value or a failed read both prove support (the descriptor was
+    /// present - a failed GNOME read stays visible as Unavailable);
+    /// `Ok(None)` (no such setting here) or not-yet-loaded means
+    /// unsupported, and the pager card must not render.
+    pub(crate) fn pager_supported(&self) -> bool {
+        fn supported(value: &Option<Result<Option<bool>, String>>) -> bool {
+            matches!(value, Some(Ok(Some(_))) | Some(Err(_)))
+        }
+        supported(&self.top_bar_pager) || supported(&self.replace_activities_button)
+    }
+
+    fn field_value(&self, field_id: &str) -> Option<&Result<Option<bool>, String>> {
+        match field_id {
+            DEBUG_LOGGING_FIELD_ID => self.debug.as_ref(),
+            TOP_BAR_PAGER_FIELD_ID => self.top_bar_pager.as_ref(),
+            REPLACE_ACTIVITIES_BUTTON_FIELD_ID => self.replace_activities_button.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// A host toggle write may start only for a field this host
+    /// verified as a toggle. Unknown fields, fields this host does
+    /// not have (`Ok(None)`), failed reads (`Err`, value unknown)
+    /// and not-yet-loaded fields never become a host write.
+    fn toggle_field_verified(&self, field_id: &str) -> bool {
+        matches!(self.field_value(field_id), Some(Ok(Some(_))))
     }
 
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The lane error when it belongs to `field_id` (each toggle card
+    /// shows only its own field's failure, never another field's).
+    pub(crate) fn error_for(&self, field_id: &str) -> Option<&str> {
+        (self.error_field == Some(field_id))
+            .then(|| self.error())
+            .flatten()
+    }
+
+    fn set_field_value(&mut self, field_id: &str, value: Result<Option<bool>, String>) {
+        match field_id {
+            DEBUG_LOGGING_FIELD_ID => self.debug = Some(value),
+            TOP_BAR_PAGER_FIELD_ID => self.top_bar_pager = Some(value),
+            REPLACE_ACTIVITIES_BUTTON_FIELD_ID => {
+                self.replace_activities_button = Some(value);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn redact(&self) -> bool {
@@ -180,33 +257,40 @@ impl State {
 
     pub(crate) fn apply(&mut self, message: Message) -> Vec<Effect> {
         match message {
-            Message::DebugToggle(value) => {
-                if self.debug_busy || self.export_busy {
+            Message::HostToggle(field_id, value) => {
+                if self.host_busy || self.export_busy || !self.toggle_field_verified(field_id) {
                     return Vec::new();
                 }
-                self.debug_busy = true;
+                self.host_busy = true;
                 self.error = None;
-                vec![Effect::WriteDebug(value)]
+                self.error_field = None;
+                vec![Effect::WriteHostField(field_id, value)]
             }
-            Message::DebugFinished(DebugOutcome::Adopted { debug, .. }) => {
-                self.debug_busy = false;
-                self.debug = Some(debug);
+            Message::HostFinished(HostOutcome::Adopted {
+                field_id, value, ..
+            }) => {
+                self.host_busy = false;
+                self.set_field_value(field_id, value);
                 self.error = None;
+                self.error_field = None;
                 Vec::new()
             }
-            Message::DebugFinished(DebugOutcome::Failed {
+            Message::HostFinished(HostOutcome::Failed {
+                field_id,
                 message,
                 written,
-                debug,
+                value,
             }) => {
-                self.debug_busy = false;
-                self.debug = Some(debug);
+                self.host_busy = false;
+                self.set_field_value(field_id, value);
                 // Landed writes are shown globally by the parent lane;
                 // recording them here too would duplicate the text.
                 if written {
                     self.error = None;
+                    self.error_field = None;
                 } else {
                     self.error = Some(message);
+                    self.error_field = Some(field_id);
                 }
                 Vec::new()
             }
@@ -341,7 +425,10 @@ impl State {
     pub(crate) fn on_facts(&mut self, facts: SystemFacts) {
         self.health = facts.health;
         self.debug = Some(facts.debug);
+        self.top_bar_pager = Some(facts.top_bar_pager);
+        self.replace_activities_button = Some(facts.replace_activities_button);
         self.error = None;
+        self.error_field = None;
         if self.destination.trim().is_empty() && !facts.destination_suggestion.trim().is_empty() {
             self.destination = facts.destination_suggestion;
         }

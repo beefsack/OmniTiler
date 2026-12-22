@@ -34,6 +34,11 @@ impl FakeRunner {
         if key == DEBUG_LOGGING_KEY || key == FIRST_RUN_COMPLETED_KEY {
             return "false".to_owned();
         }
+        if key == TOP_BAR_PAGER_KEY || key == REPLACE_ACTIVITIES_BUTTON_KEY {
+            // Mirror the schema defaults (pinned against the XML in
+            // `schema_xml_matches_catalog_and_owned_declarations`).
+            return "true".to_owned();
+        }
         for field in catalog::ALL_FIELDS {
             if gsettings_key_for_field(field.id).as_deref() == Some(key) {
                 return format_value(&catalog_default_value(field));
@@ -480,6 +485,16 @@ fn system_debug_field_is_unavailable_when_the_read_fails() {
     let field = &sections[0].fields[0];
     assert_eq!(field.id, "debug-logging");
     assert_eq!(field.kind, PlatformFieldKind::Toggle { value: false });
+    // The pager toggles follow the same descriptor: schema default on,
+    // honest stored value when readable.
+    let pager = &sections[0].fields[1];
+    assert_eq!(pager.id, TOP_BAR_PAGER_FIELD_ID);
+    assert_eq!(pager.label, "Top-bar pager");
+    assert_eq!(pager.kind, PlatformFieldKind::Toggle { value: true });
+    let replace = &sections[0].fields[2];
+    assert_eq!(replace.id, REPLACE_ACTIVITIES_BUTTON_FIELD_ID);
+    assert_eq!(replace.label, "Replace Activities button");
+    assert_eq!(replace.kind, PlatformFieldKind::Toggle { value: true });
     // A failed read is Unavailable, never a fabricated off.
     *fake.fail_get.lock().expect("lock") = true;
     assert!(backend.debug_logging_enabled().is_err());
@@ -492,6 +507,185 @@ fn system_debug_field_is_unavailable_when_the_read_fails() {
             severity: HealthSeverity::Advisory,
         },
         "a failed debug read must not present as off"
+    );
+    for field in &sections[0].fields[1..] {
+        assert_eq!(
+            field.kind,
+            PlatformFieldKind::ReadOnlyStatus {
+                badge: "Unavailable".to_owned(),
+                severity: HealthSeverity::Advisory,
+            },
+            "a failed pager read must not present as off: {}",
+            field.id
+        );
+    }
+}
+
+#[test]
+fn pager_toggles_persist_both_ways_and_join_the_revision() {
+    let fake = Arc::new(FakeRunner::default());
+    let backend = fake_backend(Arc::clone(&fake));
+    let loaded = backend.load_portable().expect("load");
+
+    // Both values verify through the fake host store, for each field.
+    for (id, key) in [
+        (TOP_BAR_PAGER_FIELD_ID, TOP_BAR_PAGER_KEY),
+        (
+            REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+            REPLACE_ACTIVITIES_BUTTON_KEY,
+        ),
+    ] {
+        backend
+            .set_platform_field(id, PlatformFieldValue::Toggle(false))
+            .expect("pager off writes and verifies");
+        assert_eq!(
+            fake.values.lock().expect("lock").get(key),
+            Some(&"false".to_owned()),
+            "{key} stores false"
+        );
+        backend
+            .set_platform_field(id, PlatformFieldValue::Toggle(true))
+            .expect("pager on writes and verifies");
+        assert_eq!(
+            fake.values.lock().expect("lock").get(key),
+            Some(&"true".to_owned()),
+            "{key} stores true"
+        );
+    }
+    // Non-boolean values refuse with the field named.
+    let err = backend
+        .set_platform_field(
+            TOP_BAR_PAGER_FIELD_ID,
+            PlatformFieldValue::Select("on".to_owned()),
+        )
+        .expect_err("select refuses for a boolean toggle");
+    assert!(err.to_string().contains(TOP_BAR_PAGER_FIELD_ID), "{err}");
+
+    // A pager write moves the revision digest: the pre-write token
+    // cannot save ordinary settings any more.
+    backend
+        .set_platform_field(TOP_BAR_PAGER_FIELD_ID, PlatformFieldValue::Toggle(false))
+        .expect("pager off");
+    let stale = backend
+        .save_ordinary(&loaded.token, &loaded.settings.ordinary_draft())
+        .expect_err("stale save after a pager write refuses");
+    assert!(
+        matches!(
+            stale.downcast_ref::<GnomeSettingsError>(),
+            Some(GnomeSettingsError::StaleRevision)
+        ),
+        "typed stale revision: {stale}"
+    );
+    // An external change to the other pager key moves it too.
+    let reloaded = backend.load_portable().expect("reload");
+    fake.values
+        .lock()
+        .expect("lock")
+        .insert(REPLACE_ACTIVITIES_BUTTON_KEY.to_owned(), "false".to_owned());
+    let stale = backend
+        .save_ordinary(&reloaded.token, &reloaded.settings.ordinary_draft())
+        .expect_err("stale save after an external pager change refuses");
+    assert!(
+        matches!(
+            stale.downcast_ref::<GnomeSettingsError>(),
+            Some(GnomeSettingsError::StaleRevision)
+        ),
+        "typed stale revision: {stale}"
+    );
+
+    // The preview lane binds the pager key the same way as debug.
+    backend
+        .set_platform_field(TOP_BAR_PAGER_FIELD_ID, PlatformFieldValue::Toggle(true))
+        .expect("pager back on");
+    let plan = backend
+        .plan_platform_field(TOP_BAR_PAGER_FIELD_ID, PlatformFieldValue::Toggle(false))
+        .expect("plan pager off");
+    assert_eq!(plan.field_id, TOP_BAR_PAGER_FIELD_ID);
+    assert_eq!(plan.changes[0].label, TOP_BAR_PAGER_KEY);
+    assert_eq!(plan.changes[0].before, "true");
+    assert_eq!(plan.changes[0].after, "false");
+    let summary = backend
+        .execute_platform_field(&plan)
+        .expect("execute pager off");
+    assert_eq!(summary, "top-bar-pager set to false");
+    assert_eq!(
+        fake.values.lock().expect("lock").get(TOP_BAR_PAGER_KEY),
+        Some(&"false".to_owned())
+    );
+    // The same plan is spent: executing it again writes nothing.
+    let err = backend
+        .execute_platform_field(&plan)
+        .expect_err("spent plan refuses");
+    assert!(
+        matches!(
+            err.downcast_ref::<GnomeSettingsError>(),
+            Some(GnomeSettingsError::StaleRevision)
+        ),
+        "typed stale plan: {err}"
+    );
+
+    // A silent set failure is caught by the read-back verify.
+    *fake.silent_fail_for.lock().expect("lock") = Some(TOP_BAR_PAGER_KEY.to_owned());
+    let err = backend
+        .set_platform_field(TOP_BAR_PAGER_FIELD_ID, PlatformFieldValue::Toggle(true))
+        .expect_err("unverified pager write refuses");
+    assert!(err.to_string().contains("did not take"), "{err}");
+
+    // Monitor ownership covers both keys (external-change path).
+    let owned = owned_keys();
+    assert!(monitor_line_is_owned("top-bar-pager: false", &owned));
+    assert!(monitor_line_is_owned(
+        "replace-activities-button: true",
+        &owned
+    ));
+}
+
+#[test]
+fn pager_keys_reset_to_defaults_with_the_backup_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fake = Arc::new(FakeRunner::default());
+    let store = GnomeSettingsStore::with_runner(
+        fake,
+        "gsettings",
+        SchemaLocation::Dir(PathBuf::from("/fake/schemas")),
+    );
+    let env = GnomeEnv {
+        config_dir: Some(dir.path().join("omnitiler")),
+        ..GnomeEnv::default()
+    };
+    let backend = GnomeSettingsBackend::with_parts(store, env, Arc::new(OfflineControl))
+        .expect("fake backend constructs");
+    backend
+        .set_platform_field(TOP_BAR_PAGER_FIELD_ID, PlatformFieldValue::Toggle(false))
+        .expect("pager off");
+    backend
+        .set_platform_field(
+            REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+            PlatformFieldValue::Toggle(false),
+        )
+        .expect("replace off");
+
+    let loaded = backend.backup_and_reset().expect("reset");
+    let backup = loaded.backup_path.expect("backup path");
+    let text = fs::read_to_string(&backup).expect("backup reads");
+    assert!(
+        text.contains("top-bar-pager=false"),
+        "backup snapshot keeps the pager value:\n{text}"
+    );
+    assert!(
+        text.contains("replace-activities-button=false"),
+        "backup snapshot keeps the replace value:\n{text}"
+    );
+    let sections = backend.platform_sections(catalog::SettingsPageId::System);
+    assert_eq!(
+        sections[0].fields[1].kind,
+        PlatformFieldKind::Toggle { value: true },
+        "reset restores the top-bar pager schema default"
+    );
+    assert_eq!(
+        sections[0].fields[2].kind,
+        PlatformFieldKind::Toggle { value: true },
+        "reset restores the replace-activities schema default"
     );
 }
 
@@ -741,7 +935,12 @@ fn schema_xml_matches_catalog_and_owned_declarations() {
             (range, want) => panic!("range drift for {key}: schema {range:?} catalog {want:?}"),
         }
     }
-    for host_key in [DEBUG_LOGGING_KEY, FIRST_RUN_COMPLETED_KEY] {
+    for (host_key, default) in [
+        (DEBUG_LOGGING_KEY, "false"),
+        (FIRST_RUN_COMPLETED_KEY, "false"),
+        (TOP_BAR_PAGER_KEY, "true"),
+        (REPLACE_ACTIVITIES_BUTTON_KEY, "true"),
+    ] {
         expected.push(host_key.to_owned());
         let entry = by_name
             .get(host_key)
@@ -749,7 +948,7 @@ fn schema_xml_matches_catalog_and_owned_declarations() {
         assert_eq!(entry.ty, "b", "type drift for {host_key}");
         assert_eq!(
             entry.default.as_deref(),
-            Some("false"),
+            Some(default),
             "default drift for {host_key}"
         );
         assert!(entry.range.is_none(), "range drift for {host_key}");

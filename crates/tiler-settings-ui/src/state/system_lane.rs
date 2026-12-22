@@ -1,41 +1,42 @@
 //! System lane integration for the parent reducer: forwards
-//! messages to the System child reducer, admits the debug-logging
-//! host write only from a fully settled, clean state (the debug
-//! field participates in the GNOME revision digest, so no ordinary
-//! save may be in flight or queued behind it - and nothing queues:
-//! a toggle offered while busy is simply refused), and adopts the
-//! reread snapshot after a landed write. Read-only export work is
-//! not serialised against ordinary editing. A child `impl State`
-//! module like `keybindings_lane`.
+//! messages to the System child reducer, admits a host toggle write
+//! (debug logging or a GNOME top-bar pager toggle) only from a fully
+//! settled, clean state (the host fields participate in the GNOME
+//! revision digest, so no ordinary save may be in flight or queued
+//! behind one - and nothing queues: a toggle offered while busy is
+//! simply refused), and adopts the reread snapshot after a landed
+//! write. Read-only export work is not serialised against ordinary
+//! editing. A child `impl State` module like `keybindings_lane`.
 
 use tiler_core::settings_catalog::SettingsPageId;
+use tiler_settings::host_backend::{
+    PlatformFieldKind, PlatformSettingsSection, SettingsHostBackend,
+};
 
 use super::system;
+use super::system::{
+    DEBUG_LOGGING_FIELD_ID, REPLACE_ACTIVITIES_BUTTON_FIELD_ID, TOP_BAR_PAGER_FIELD_ID,
+};
 use super::{Effect, ErrorState, Message, State};
 
-/// Platform field id for the host debug-logging toggle (the GNOME
-/// backend's System-section field; participates in its revision
-/// digest, which is why the write is serialised here).
-pub(crate) const DEBUG_LOGGING_FIELD_ID: &str = "debug-logging";
-
 impl State {
-    /// Whether the debug-logging toggle may start a host write right
-    /// now: loaded, ordinary draft clean, and every other lane
-    /// settled (no load/readback, save, shortcut operation, recorder,
+    /// Whether a host toggle may start a host write right now:
+    /// loaded, ordinary draft clean, and every other lane settled
+    /// (no load/readback, save, shortcut operation, recorder,
     /// debounce, recovery reread, export flight, or pending close).
     /// A toggle offered outside this state is refused outright -
     /// nothing queues, so Reload and CloseRequested can never be
     /// stranded behind a queued write and no draft is ever lost to
-    /// one. The view renders the control from the same predicate.
+    /// one. The view renders the controls from the same predicate.
     #[must_use]
-    pub(crate) fn debug_toggle_admissible(&self) -> bool {
+    pub(crate) fn host_toggle_admissible(&self) -> bool {
         self.loaded
             && !self.awaiting_reload
             && !self.loading
             && self.in_flight.is_none()
             && !self.close_pending
             && !self.debounce_pending
-            && !self.system.debug_busy()
+            && !self.system.host_busy()
             && !self.system.export_busy()
             && !self.keybindings.busy()
             && self.pending_kb_effect.is_none()
@@ -43,16 +44,16 @@ impl State {
             && matches!((&self.persisted, &self.draft), (Some(persisted), draft) if draft == persisted)
     }
 
-    /// Forward one message to the System child reducer. The debug
-    /// toggle is admitted only from a settled clean state (see
-    /// `debug_toggle_admissible`); read-only export actions are
+    /// Forward one message to the System child reducer. A host toggle
+    /// is admitted only from a settled clean state (see
+    /// `host_toggle_admissible`); read-only export actions are
     /// honoured on the System page regardless of ordinary-lane state
     /// (the runner decides host support). Internal completions are
     /// never gated.
     pub(super) fn apply_system(&mut self, message: system::Message) -> Vec<Effect> {
         match &message {
-            system::Message::DebugToggle(_) => {
-                if self.page != SettingsPageId::System || !self.debug_toggle_admissible() {
+            system::Message::HostToggle(_, _) => {
+                if self.page != SettingsPageId::System || !self.host_toggle_admissible() {
                     return Vec::new();
                 }
             }
@@ -65,14 +66,14 @@ impl State {
             }
             _ => {}
         }
-        // A landed debug write carries the reread snapshot: adopt it
+        // A landed host write carries the reread snapshot: adopt it
         // as the authoritative pair before anything else runs, the
         // same way a manual load adopts its snapshot. A write that
         // landed but could not be reread blocks further writes until
         // a manual reload re-establishes the pair, and cancels any
         // pending close.
         match &message {
-            system::Message::DebugFinished(system::DebugOutcome::Adopted { loaded, .. }) => {
+            system::Message::HostFinished(system::HostOutcome::Adopted { loaded, .. }) => {
                 let authoritative = loaded.settings.ordinary_draft();
                 self.token = Some(loaded.token.clone());
                 self.draft = authoritative.clone();
@@ -85,7 +86,7 @@ impl State {
                 self.cancel_debounce();
                 self.clear_saved();
             }
-            system::Message::DebugFinished(system::DebugOutcome::Failed {
+            system::Message::HostFinished(system::HostOutcome::Failed {
                 message,
                 written: true,
                 ..
@@ -109,7 +110,7 @@ impl State {
         }
         let system_effects = self.system.apply(message);
         let mut effects: Vec<Effect> = system_effects.into_iter().map(Effect::System).collect();
-        if !self.system.debug_busy() && !self.debounce_pending {
+        if !self.system.host_busy() && !self.debounce_pending {
             self.try_start_save(&mut effects);
             if self.close_pending
                 && self.in_flight.is_none()
@@ -123,11 +124,11 @@ impl State {
         effects
     }
 
-    /// True only while a debug write is actually in flight. Nothing
+    /// True only while a host write is actually in flight. Nothing
     /// queues behind it, so ordinary saves simply wait for the
     /// completion (which re-runs `try_start_save` via `apply_system`).
     pub(super) fn system_write_busy(&self) -> bool {
-        self.system.debug_busy()
+        self.system.host_busy()
     }
 
     /// Translate one System effect into an iced task. Backend work
@@ -137,11 +138,10 @@ impl State {
     pub(super) fn system_task(&self, effect: system::Effect) -> iced::Task<Message> {
         let slot = self.backend.clone();
         match effect {
-            system::Effect::WriteDebug(value) => {
-                iced::Task::perform(async move { run_debug_write(&slot, value) }, |outcome| {
-                    Message::System(Box::new(system::Message::DebugFinished(outcome)))
-                })
-            }
+            system::Effect::WriteHostField(field_id, value) => iced::Task::perform(
+                async move { run_host_write(&slot, field_id, value) },
+                |outcome| Message::System(Box::new(system::Message::HostFinished(outcome))),
+            ),
             system::Effect::BuildExport { redact } => {
                 iced::Task::perform(async move { run_build_export(&slot, redact) }, |outcome| {
                     match outcome {
@@ -184,61 +184,129 @@ impl State {
 /// After a failed set, `None` means the reread shows the requested
 /// value landed, so continue to adopt. Otherwise `Failed` with the
 /// readback: differing stays usable, `None`/`Err` stays unavailable.
-pub(crate) fn debug_outcome_after_failed_set(
+pub(crate) fn host_outcome_after_failed_set(
+    field_id: &'static str,
     requested: bool,
     message: String,
     reread: Result<Option<bool>, String>,
-) -> Option<system::DebugOutcome> {
+) -> Option<system::HostOutcome> {
     if matches!(reread, Ok(Some(value)) if value == requested) {
         return None;
     }
-    Some(system::DebugOutcome::Failed {
+    Some(system::HostOutcome::Failed {
+        field_id,
         message,
         written: false,
-        debug: reread,
+        value: reread,
     })
 }
 
-/// Write the debug field, then reread settings and debug state to
-/// adopt a verified snapshot. Failures after a landed write report
-/// `written: true`; a setter failure is classified by its reread.
-fn run_debug_write(slot: &super::BackendSlot, value: bool) -> system::DebugOutcome {
+/// Display label for one host toggle field, for write-outcome text.
+fn host_field_label(field_id: &str) -> &str {
+    match field_id {
+        DEBUG_LOGGING_FIELD_ID => "Debug logging",
+        TOP_BAR_PAGER_FIELD_ID => "Top-bar pager",
+        REPLACE_ACTIVITIES_BUTTON_FIELD_ID => "Replace Activities button",
+        other => other,
+    }
+}
+
+/// One toggle's honest read from its System descriptors: a toggle
+/// descriptor is the verified value, an unavailable status is a
+/// failed read (never a fabricated off), and an absent descriptor
+/// means this host has no such setting.
+fn descriptor_toggle(
+    sections: &[PlatformSettingsSection],
+    field_id: &str,
+) -> Result<Option<bool>, String> {
+    for field in sections.iter().flat_map(|section| section.fields.iter()) {
+        if field.id == field_id {
+            return match &field.kind {
+                PlatformFieldKind::Toggle { value } => Ok(Some(*value)),
+                PlatformFieldKind::ReadOnlyStatus { .. } => {
+                    Err(format!("{field_id} state could not be read"))
+                }
+                PlatformFieldKind::Select { .. } => Ok(None),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// The two pager toggle reads for load facts, from one System
+/// descriptor snapshot. Debug logging keeps its dedicated read in
+/// `run_load`/`read_host_field`; these fields have no dedicated
+/// backend read, so their descriptors are the honest source.
+pub(crate) fn pager_toggles_from_sections(
+    sections: &[PlatformSettingsSection],
+) -> (Result<Option<bool>, String>, Result<Option<bool>, String>) {
+    (
+        descriptor_toggle(sections, TOP_BAR_PAGER_FIELD_ID),
+        descriptor_toggle(sections, REPLACE_ACTIVITIES_BUTTON_FIELD_ID),
+    )
+}
+
+/// Verified readback of one host toggle field. Debug logging uses
+/// its dedicated backend read (preserving the read error); the pager
+/// toggles read from their System descriptors.
+fn read_host_field(
+    backend: &dyn SettingsHostBackend,
+    field_id: &str,
+) -> Result<Option<bool>, String> {
+    if field_id == DEBUG_LOGGING_FIELD_ID {
+        return backend
+            .debug_logging_enabled()
+            .map_err(|error| error.to_string());
+    }
+    let sections = backend.platform_sections(SettingsPageId::System);
+    descriptor_toggle(&sections, field_id)
+}
+
+/// Write one host toggle field, then reread settings and the field
+/// to adopt a verified snapshot. Failures after a landed write
+/// report `written: true`; a setter failure is classified by its
+/// reread.
+fn run_host_write(
+    slot: &super::BackendSlot,
+    field_id: &'static str,
+    value: bool,
+) -> system::HostOutcome {
     let Some(composed) = super::lock_backend(slot).clone() else {
         let message = "settings backend is unavailable".to_owned();
-        return system::DebugOutcome::Failed {
-            debug: Err(message.clone()),
+        return system::HostOutcome::Failed {
+            field_id,
+            value: Err(message.clone()),
             message,
             written: false,
         };
     };
     let backend = composed.backend.as_ref();
     let field_value = tiler_settings::host_backend::PlatformFieldValue::Toggle(value);
-    if let Err(error) = backend.set_platform_field(DEBUG_LOGGING_FIELD_ID, field_value) {
+    if let Err(error) = backend.set_platform_field(field_id, field_value) {
         let message = error.to_string();
-        let reread = backend
-            .debug_logging_enabled()
-            .map_err(|error| error.to_string());
-        if let Some(outcome) = debug_outcome_after_failed_set(value, message, reread) {
+        let reread = read_host_field(backend, field_id);
+        if let Some(outcome) = host_outcome_after_failed_set(field_id, value, message, reread) {
             return outcome;
         }
         // Requested value landed despite the setter error: adopt below.
     }
     let loaded = backend.load_portable();
-    let debug = backend
-        .debug_logging_enabled()
-        .map_err(|error| error.to_string());
+    let readback = read_host_field(backend, field_id);
     match loaded {
-        Ok(loaded) => system::DebugOutcome::Adopted {
+        Ok(loaded) => system::HostOutcome::Adopted {
             loaded: Box::new(loaded),
-            debug,
+            field_id,
+            value: readback,
         },
-        Err(error) => system::DebugOutcome::Failed {
+        Err(error) => system::HostOutcome::Failed {
+            field_id,
             message: format!(
-                "Debug logging was changed but the settings could not be reread ({error}); \
-                 use Reload before making more changes."
+                "{} was changed but the settings could not be reread ({error}); \
+                 use Reload before making more changes.",
+                host_field_label(field_id)
             ),
             written: true,
-            debug,
+            value: readback,
         },
     }
 }

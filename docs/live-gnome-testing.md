@@ -410,19 +410,37 @@ following steps, physical interactions and visual observations are user-owned.
    record the UI check and mark the stale-click delivery unverified.
    Check the separate numbered pager on the left of the top bar. With
    multiple outputs, confirm that the groups follow monitor position, have
-   separators, and show fixture rectangles in their positions on each
-   monitor. Check a bound cell selects its workspace; with workspaces on
-   the primary only, check a secondary's single cell does not switch the
-   primary. Drag a fixture and watch for redraw jank or the strip crowding
-   the clock. When Shell reveals its top bar over a focused fullscreen
-   fixture, the fullscreen output's cells should remain visible without
-   miniatures or any window-group overlay.
+   separators, and show bordered fixture rectangles in their positions on
+   each monitor. On a 16:9 output the miniatures should use nearly the full
+   cell height; if an existing portrait output is available, check that
+   its narrower picture is centred and fills the same height. Check that
+   adjacent windows stay distinct and that the bold white number is centred
+   over them with a black halo. Check a bound cell selects its workspace;
+   with workspaces on the primary only, check that a secondary's single
+   cell does not switch the primary. Drag a fixture and watch for redraw
+   jank or the strip crowding the clock. When Shell reveals its top bar over
+   a focused fullscreen fixture, that output's cells should remain visible
+   without miniatures or any window-group overlay.
    In the app icon menu, check the current-workspace tiling toggle and the
    new-workspace default choices separately. After changing the default,
    wait for the menu's workspace selection to become available again and
    check that the next selection works. Restore the original default.
    If the Settings desktop entry is installed, verify `Settings...`
    launches it; otherwise verify the item is disabled.
+   In a disposable fixture-only login with the Settings app available, the
+   user records and restores the original **Top-bar pager** and **Replace
+   Activities button** settings on the **System** page. With both at their
+   defaults (on), verify the strip replaces Activities, and check that Super
+   and the hot corner (if enabled in GNOME) still open the Overview. Check
+   that the button stays replaced when returning from a user-owned lock and
+   unlock. Switch **Replace Activities button** off: Activities should
+   return immediately alongside the strip and still open the Overview.
+   Switch replacement on again, then turn **Top-bar pager** off: the strip
+   should disappear immediately, Activities should return, and the app icon
+   menu should still list workspaces. Turn the pager back on: the strip
+   should return and replace Activities without reloading Shell. Finally,
+   disable OmniTiler with both settings on and check the strip is removed
+   and Activities returns.
 4. **Direct-scanout smoke.** Use a separate physical Wayland login with
    `MUTTER_DEBUG=kms` set before Shell starts, as in [Lock Screen And
    Direct Scanout](#lock-screen-and-direct-scanout). Reuse the exact same
@@ -552,8 +570,10 @@ available diagnostics don't distinguish the two, mark that part unverified.
     settings. With the extension enabled, change the border and underlay
     colours and verify each changes on the appropriate visible surface
     without rebinding. Set different custom colours for the border and
-    pager highlight. Check that the focused miniature uses the pager
-    highlight and that the current cell always uses the system accent.
+    pager highlight. Check that the focused miniature uses a full-strength
+    highlight border and a dimmer fill, and that the current cell always
+    uses the system accent. Set the pager highlight to follow the system
+    accent and check that the focused miniature remains visible on that cell.
     Change the GNOME accent and check that the current cell and only the
     opted-in border and focus colours follow it. Open the menu before
     changing appearance; check inactive rows stay unchanged and selection

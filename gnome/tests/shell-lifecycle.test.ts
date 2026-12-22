@@ -16,7 +16,12 @@ import type { WorldFrameAttempt, WorldReply } from "../../ts/world-client/src/in
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __setLogindOwner, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
-import { __pressWmAction, __resetMain, __setPagerSurfacePresent, __setSessionLocked, layoutManager, panel } from "./gjs/main";
+import { __pressWmAction, __resetMain, __setPagerSurfacePresent, __setSessionLocked, layoutManager, panel, __fireSessionUpdated, __installShellPanelSessionHandler, __sessionHandlerCount, __setActivitiesContainer, __setSessionPanel } from "./gjs/main";
+import { DrawingArea, Widget } from "./gjs/St";
+import { GnomePagerStrip } from "../src/pager-strip";
+import { GnomePresentationAdapter, type PresentationAdapterPort } from "../src/presentation";
+import { FALLBACK_APPEARANCE } from "../src/appearance";
+import { silentLogger } from "../src/log";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, replyShell } from "./support/shell-fakes";
 import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
 
@@ -92,6 +97,19 @@ async function gn5Cleanup(boot: Gn5SuspendedBoot): Promise<void> {
     boot.ext.disable();
     cleanGlobal(boot.scope);
     await boot.transport.close();
+}
+
+function lifecycleActivities(visible = true): Widget {
+    const container = new Widget();
+    container.visible = visible;
+    __setActivitiesContainer(container);
+    return container;
+}
+
+function lifecycleStripButton(): { container: { visible: boolean } } {
+    const button = panel.statusArea["omnitiler-pager-strip"] as { container: { visible: boolean } } | undefined;
+    assert.ok(button !== undefined, "strip panel entry present");
+    return button;
 }
 
 function gn5CallIndex(
@@ -2934,4 +2952,266 @@ describe("deferred-commit Wayland resize through the real broker", () => {
             }
         });
     }
+
+    it("top-bar pager preferences apply live with no rebind/capture, re-show repaints retained state, and the app menu stays independent", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        layoutManager.monitors = [{}];
+        const settings = shortcutSettings();
+        assert.ok(typeof settings.set_boolean === "function");
+        gjsFake.settings = settings;
+        const activities = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: ["dateMenu"], right: [] });
+        // Shell's panel session handler is live before enable,
+        // exactly as in Shell startup.
+        __installShellPanelSessionHandler();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(301, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            const area = DrawingArea.instances.at(-1);
+            assert.ok(area !== undefined, "strip drawing area created");
+            area.set_size(300, 36);
+            area.setMapped(true);
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            assert.ok(area.contexts.length >= 1, "strip painted the accepted projection");
+            assert.equal(lifecycleStripButton().container.visible, true);
+            assert.equal(activities.visible, false, "default replace hides Activities at startup");
+            assert.notEqual(panel.statusArea["omnitiler-pager"], undefined, "app menu surface mounted");
+            const callsAfterBoot = gjsFake.plannerCalls.length;
+            const contextsAfterBoot = area.contexts.length;
+
+            const attachedStripButton = lifecycleStripButton();
+            settings.set_boolean!("top-bar-pager", false);
+            assert.equal(attachedStripButton.container.visible, false, "opt-out hides the strip container synchronously");
+            assert.equal(activities.visible, true, "pager opt-out restores Activities");
+            assert.notEqual(panel.statusArea["omnitiler-pager"], undefined, "app menu is independent of the strip preference");
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], attachedStripButton, "strip stays attached");
+            assert.equal(area.contexts.length, contextsAfterBoot, "opt-out paints nothing");
+
+            settings.set_boolean!("replace-activities-button", true);
+            assert.equal(activities.visible, true, "replacement stays inert while the pager is opted out");
+            settings.set_boolean!("top-bar-pager", true);
+            assert.equal(lifecycleStripButton().container.visible, true);
+            assert.equal(activities.visible, false, "re-enabled pager replaces Activities again");
+            assert.equal(area.contexts.length, contextsAfterBoot + 1, "re-show repaints the retained accepted projection with no new capture");
+
+            settings.set_boolean!("replace-activities-button", false);
+            assert.equal(activities.visible, true, "replacement opt-out restores Activities live");
+            settings.set_boolean!("replace-activities-button", true);
+            assert.equal(activities.visible, false);
+            assert.equal(area.contexts.length, contextsAfterBoot + 1, "replacement-only edits do no strip container or paint work");
+
+            __setSessionPanel({ left: ["activities"], center: [], right: [] });
+            __fireSessionUpdated();
+            assert.equal(activities.visible, false, "strip re-hides after Shell's session update");
+            assert.equal(area.contexts.length, contextsAfterBoot + 1, "session re-hide does no strip paint work");
+
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAfterBoot, "visibility toggles never rebind or capture");
+
+            ext.disable();
+            assert.equal(activities.visible, true, "disable restores Activities");
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], undefined, "strip role removed on disable");
+            assert.equal(__sessionHandlerCount(), 1, "only Shell's session handler survives disable");
+            __fireSessionUpdated();
+            assert.equal(activities.visible, true, "disabled strip never re-hides");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("startup top-bar-pager=false attaches hidden and hands-off; live enable then replaces Activities", () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        const settings = shortcutSettings({}, { "top-bar-pager": false, "replace-activities-button": true });
+        assert.ok(typeof settings.set_boolean === "function");
+        gjsFake.settings = settings;
+        const activities = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        __installShellPanelSessionHandler();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(302, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            ext.enable();
+            const button = lifecycleStripButton();
+            assert.equal(button.container.visible, false, "strip attached but hidden at startup");
+            assert.equal(activities.visible, true, "Activities untouched while the pager is opted out");
+            assert.equal(gjsFake.plannerCalls.length, 0);
+            settings.set_boolean!("top-bar-pager", true);
+            assert.equal(button.container.visible, true);
+            assert.equal(activities.visible, false, "live enable hides Activities (replacement was on)");
+            settings.set_boolean!("top-bar-pager", false);
+            assert.equal(button.container.visible, false);
+            assert.equal(activities.visible, true, "live opt-out restores Activities");
+            assert.equal(gjsFake.plannerCalls.length, 0, "no planner traffic from visibility toggles");
+            ext.disable();
+            assert.equal(activities.visible, true);
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], undefined);
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+        }
+    });
+
+    it("strip attach failure leaves Activities untouched, and a throwing presentation teardown still restores them", () => {
+        gjsFake.reset();
+        __resetMain();
+        // No pager surface: strip attach fails, no session handler
+        // connects, and Activities is never hidden.
+        const settings = shortcutSettings();
+        gjsFake.settings = settings;
+        const activities = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        __installShellPanelSessionHandler();
+        const hidesAfterShellInstall = activities.hideCalls;
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(303, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            ext.enable();
+            assert.equal(activities.visible, true);
+            assert.equal(activities.hideCalls, hidesAfterShellInstall, "failed attach never hid Activities");
+            assert.equal(__sessionHandlerCount(), 1, "failed attach connected no session handler");
+            ext.disable();
+            assert.equal(activities.visible, true);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+
+        // Presentation teardown failure: the renderer destroy
+        // throws inside adapter disposal; the strip beneath it
+        // must still restore Activities and remove its role.
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        gjsFake.settings = shortcutSettings();
+        const restored = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        __installShellPanelSessionHandler();
+        const manager2 = new FakeManager(1);
+        const win2 = new FakeWindow(304, "App", { x: 0, y: 0, width: 100, height: 100 }, manager2.workspaces[0] as WorkspaceLike);
+        const display2 = new FakeDisplay(manager2, [win2], win2);
+        const scope2 = installFakeGlobal(display2, manager2);
+        const ext2 = new OmnitilerExtension();
+        try {
+            ext2.enable();
+            assert.equal(restored.visible, false, "Activities hidden by the replacement");
+            const internal = ext2 as unknown as {
+                _state: { presentation: { renderer: { destroy(): void } } | null } | null;
+            };
+            const renderer = internal._state?.presentation?.renderer;
+            assert.ok(renderer !== undefined, "presentation renderer present");
+            renderer.destroy = (): void => {
+                throw new Error("renderer teardown failed");
+            };
+            ext2.disable();
+            assert.equal(restored.visible, true, "Activities restored despite presentation teardown failure");
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], undefined);
+            assert.equal(__sessionHandlerCount(), 1);
+        } finally {
+            ext2.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope2);
+        }
+    });
+
+    it("Activities restore survives a teardown throw before presentation disposal", () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        gjsFake.settings = shortcutSettings();
+        const activities = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        __installShellPanelSessionHandler();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(305, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            ext.enable();
+            assert.equal(activities.visible, false, "Activities hidden by the replacement");
+            const state = ext["_state"] as unknown as { signalIds: Array<() => void> } | null;
+            assert.ok(state !== null, "extension state present");
+            // A disconnect step that throws ahead of binder and
+            // presentation disposal: teardown itself propagates,
+            // but the strip was already disposed first.
+            state.signalIds.push((): void => {
+                throw new Error("teardown disconnect failed");
+            });
+            assert.throws(() => ext.disable(), /teardown disconnect failed/);
+            assert.equal(activities.visible, true, "Activities restored despite the teardown throw");
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], undefined, "strip role removed");
+            assert.equal(__sessionHandlerCount(), 1, "only Shell's session handler remains");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+        }
+    });
+
+    it("presentation setup failure at the adapter seam still restores Activities through strip disposal", () => {
+        // The extension injects no renderer factory, so a throwing
+        // presentation construction is only reachable at this seam;
+        // the extension's setup-failure catch disposes the strip
+        // exactly as mirrored here, and strip disposal is the
+        // Activities restore point.
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        const activities = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        __installShellPanelSessionHandler();
+        const strip = new GnomePagerStrip({
+            logger: silentLogger,
+            enabled: true,
+            replaceActivities: true,
+        });
+        assert.equal(strip.attach(), true);
+        assert.equal(activities.visible, false);
+        const port: PresentationAdapterPort = {
+            windowGroup: () => null,
+            current: () => null,
+            liveHome: () => null,
+            outputPaintable: () => false,
+            activeGrab: () => null,
+            focusedWindow: () => null,
+            invalidWatermark: () => "0",
+            structuralWatermark: () => "0",
+            tokenOfActor: () => null,
+            stage: () => null,
+            appearance: () => FALLBACK_APPEARANCE,
+            log: silentLogger,
+        };
+        assert.throws(() => new GnomePresentationAdapter(port, null, {
+            strip,
+            createRenderer: () => {
+                throw new Error("presentation setup failed");
+            },
+        }));
+        strip.dispose();
+        assert.equal(activities.visible, true, "setup failure owner path restores Activities");
+        assert.equal(__sessionHandlerCount(), 1);
+    });
 });

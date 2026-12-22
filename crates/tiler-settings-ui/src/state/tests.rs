@@ -1308,6 +1308,13 @@ fn classify_gnome_stale_revision_as_conflict() {
 }
 
 fn system_ready_state() -> State {
+    system_ready_state_with_pager(Ok(Some(true)), Ok(Some(true)))
+}
+
+fn system_ready_state_with_pager(
+    top_bar_pager: Result<Option<bool>, String>,
+    replace_activities_button: Result<Option<bool>, String>,
+) -> State {
     let mut state = State::default();
     let effects = state.apply(Message::LoadFinished {
         purpose: LoadPurpose::Initial,
@@ -1319,6 +1326,8 @@ fn system_ready_state() -> State {
                 health: Vec::new(),
                 destination_suggestion: "/tmp/suggested.zip".to_owned(),
                 debug: Ok(Some(false)),
+                top_bar_pager,
+                replace_activities_button,
             }),
         },
     });
@@ -1332,18 +1341,19 @@ fn debug_toggle_refused_while_save_in_flight_draft_preserved() {
     let mut state = system_ready_state();
     let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
     let (save_id, _expected, _saved_draft) = the_save(&effects);
-    assert!(!state.debug_toggle_admissible());
+    assert!(!state.host_toggle_admissible());
 
     // Nothing queues: the toggle is refused outright, the in-flight
     // save and the user's draft are untouched.
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
     assert!(
         effects.is_empty(),
         "busy toggle must refuse, not queue: {effects:?}"
     );
-    assert!(!state.system().debug_busy());
+    assert!(!state.system().host_busy());
     assert!(state.in_flight.is_some());
     assert_eq!(state.in_flight.as_ref().map(|f| f.save_id), Some(save_id));
     let persisted = state.persisted.clone().expect("persisted snapshot");
@@ -1364,63 +1374,73 @@ fn debug_toggle_refused_while_save_in_flight_draft_preserved() {
 fn debug_toggle_refused_while_debounce_pending() {
     let mut state = system_ready_state();
     state.apply(Message::Slide("gaps.inner", PortableValue::Int(12)));
-    assert!(!state.debug_toggle_admissible());
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    assert!(!state.host_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
     assert!(effects.is_empty());
-    assert!(!state.system().debug_busy());
+    assert!(!state.system().host_busy());
 }
 
 #[test]
 fn debug_toggle_admitted_when_clean_and_adopts_readback() {
     let mut state = system_ready_state();
-    assert!(state.debug_toggle_admissible());
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    assert!(state.host_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::System(system::Effect::WriteDebug(true))))
-    );
-    assert!(state.system().debug_busy());
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::System(system::Effect::WriteHostField(
+            system::DEBUG_LOGGING_FIELD_ID,
+            true
+        ))
+    )));
+    assert!(state.system().host_busy());
     // A second toggle while the write is in flight is refused.
-    assert!(!state.debug_toggle_admissible());
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    assert!(!state.host_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         false,
     ))));
     assert!(effects.is_empty());
 
     // The landed write's readback is adopted as the authoritative pair.
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
-        system::DebugOutcome::Adopted {
+    let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Adopted {
             loaded: Box::new(loaded(2, &[])),
-            debug: Ok(Some(true)),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Ok(Some(true)),
         },
     ))));
     assert!(effects.is_empty());
     assert_eq!(state.system().debug(), Some(&Ok(Some(true))));
     assert_eq!(state.token, Some(RevisionToken::json_v2(2)));
-    assert!(!state.system().debug_busy());
+    assert!(!state.system().host_busy());
 }
 
 #[test]
 fn debug_failure_is_unavailable_never_false_off() {
     let mut state = system_ready_state();
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::System(system::Effect::WriteDebug(true))))
-    );
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
-        system::DebugOutcome::Failed {
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::System(system::Effect::WriteHostField(
+            system::DEBUG_LOGGING_FIELD_ID,
+            true
+        ))
+    )));
+    let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Failed {
             message: "boom".to_owned(),
             written: false,
-            debug: Err("boom".to_owned()),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Err("boom".to_owned()),
         },
     ))));
     assert!(effects.is_empty());
@@ -1437,14 +1457,16 @@ fn debug_failure_is_unavailable_never_false_off() {
 #[test]
 fn debug_write_landed_but_reread_failed_blocks_edits() {
     let mut state = system_ready_state();
-    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
-    state.apply(Message::System(Box::new(system::Message::DebugFinished(
-        system::DebugOutcome::Failed {
+    state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Failed {
             message: "reread failed".to_owned(),
             written: true,
-            debug: Err("reread failed".to_owned()),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Err("reread failed".to_owned()),
         },
     ))));
     assert!(state.awaiting_reload);
@@ -1466,14 +1488,16 @@ fn debug_write_landed_but_reread_failed_blocks_edits() {
 #[test]
 fn debug_error_cleared_by_successful_reload() {
     let mut state = system_ready_state();
-    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
-    state.apply(Message::System(Box::new(system::Message::DebugFinished(
-        system::DebugOutcome::Failed {
+    state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Failed {
             message: "boom".to_owned(),
             written: false,
-            debug: Err("boom".to_owned()),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Err("boom".to_owned()),
         },
     ))));
     assert_eq!(state.system().error(), Some("boom"));
@@ -1495,6 +1519,8 @@ fn debug_error_cleared_by_successful_reload() {
                 health: Vec::new(),
                 destination_suggestion: String::new(),
                 debug: Ok(Some(false)),
+                top_bar_pager: Ok(Some(true)),
+                replace_activities_button: Ok(Some(true)),
             }),
         },
     });
@@ -1511,7 +1537,8 @@ fn debug_error_cleared_by_successful_reload() {
 #[test]
 fn landed_debug_failure_cancels_close_and_shows_globally_until_reload() {
     let mut state = system_ready_state();
-    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
     state.apply(Message::Navigate(SettingsPageId::Tiling));
@@ -1524,11 +1551,12 @@ fn landed_debug_failure_cancels_close_and_shows_globally_until_reload() {
     );
     assert!(state.close_pending);
 
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
-        system::DebugOutcome::Failed {
+    let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Failed {
             message: "reread failed exactly".to_owned(),
             written: true,
-            debug: Ok(Some(true)),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Ok(Some(true)),
         },
     ))));
     assert!(
@@ -1576,6 +1604,8 @@ fn landed_debug_failure_cancels_close_and_shows_globally_until_reload() {
                 health: Vec::new(),
                 destination_suggestion: String::new(),
                 debug: Ok(Some(true)),
+                top_bar_pager: Ok(Some(true)),
+                replace_activities_button: Ok(Some(true)),
             }),
         },
     });
@@ -1592,7 +1622,8 @@ fn landed_debug_failure_cancels_close_and_shows_globally_until_reload() {
 #[test]
 fn failed_debug_set_reread_classification() {
     assert_eq!(
-        super::system_lane::debug_outcome_after_failed_set(
+        super::system_lane::host_outcome_after_failed_set(
+            system::DEBUG_LOGGING_FIELD_ID,
             true,
             "setter boom".to_owned(),
             Ok(Some(true)),
@@ -1601,39 +1632,45 @@ fn failed_debug_set_reread_classification() {
         "a reread showing the requested value continues the adopt path"
     );
     assert_eq!(
-        super::system_lane::debug_outcome_after_failed_set(
+        super::system_lane::host_outcome_after_failed_set(
+            system::DEBUG_LOGGING_FIELD_ID,
             true,
             "setter boom".to_owned(),
             Ok(Some(false)),
         ),
-        Some(system::DebugOutcome::Failed {
+        Some(system::HostOutcome::Failed {
             message: "setter boom".to_owned(),
             written: false,
-            debug: Ok(Some(false)),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Ok(Some(false)),
         })
     );
     assert_eq!(
-        super::system_lane::debug_outcome_after_failed_set(
+        super::system_lane::host_outcome_after_failed_set(
+            system::DEBUG_LOGGING_FIELD_ID,
             true,
             "setter boom".to_owned(),
             Ok(None),
         ),
-        Some(system::DebugOutcome::Failed {
+        Some(system::HostOutcome::Failed {
             message: "setter boom".to_owned(),
             written: false,
-            debug: Ok(None),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Ok(None),
         })
     );
     assert_eq!(
-        super::system_lane::debug_outcome_after_failed_set(
+        super::system_lane::host_outcome_after_failed_set(
+            system::DEBUG_LOGGING_FIELD_ID,
             true,
             "setter boom".to_owned(),
             Err("read boom".to_owned()),
         ),
-        Some(system::DebugOutcome::Failed {
+        Some(system::HostOutcome::Failed {
             message: "setter boom".to_owned(),
             written: false,
-            debug: Err("read boom".to_owned()),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Err("read boom".to_owned()),
         })
     );
 }
@@ -1641,24 +1678,26 @@ fn failed_debug_set_reread_classification() {
 #[test]
 fn debug_failed_with_differing_verified_value_stays_usable() {
     let mut state = system_ready_state();
-    state.apply(Message::System(Box::new(system::Message::DebugToggle(
+    state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
         true,
     ))));
-    let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
-        system::DebugOutcome::Failed {
+    let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Failed {
             message: "setter boom".to_owned(),
             written: false,
-            debug: Ok(Some(false)),
+            field_id: system::DEBUG_LOGGING_FIELD_ID,
+            value: Ok(Some(false)),
         },
     ))));
     assert!(effects.is_empty());
     assert_eq!(state.system().debug(), Some(&Ok(Some(false))));
     assert_eq!(state.system().error(), Some("setter boom"));
-    assert!(!state.system().debug_busy());
+    assert!(!state.system().host_busy());
     assert!(!state.awaiting_reload);
     assert!(state.can_edit());
     assert!(
-        state.debug_toggle_admissible(),
+        state.host_toggle_admissible(),
         "verified differing value must leave the toggle usable"
     );
 }
@@ -1669,14 +1708,16 @@ fn debug_failed_unavailable_readback_never_false_off() {
     for debug in cases {
         let expected = debug.clone();
         let mut state = system_ready_state();
-        state.apply(Message::System(Box::new(system::Message::DebugToggle(
+        state.apply(Message::System(Box::new(system::Message::HostToggle(
+            system::DEBUG_LOGGING_FIELD_ID,
             true,
         ))));
-        let effects = state.apply(Message::System(Box::new(system::Message::DebugFinished(
-            system::DebugOutcome::Failed {
+        let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+            system::HostOutcome::Failed {
                 message: "setter boom".to_owned(),
                 written: false,
-                debug,
+                field_id: system::DEBUG_LOGGING_FIELD_ID,
+                value: debug,
             },
         ))));
         assert!(effects.is_empty());
@@ -1698,6 +1739,176 @@ fn debug_failed_unavailable_readback_never_false_off() {
         assert!(!state.awaiting_reload);
         assert!(state.can_edit());
     }
+}
+
+#[test]
+fn pager_toggle_admitted_when_clean_and_adopts_readback() {
+    let mut state = system_ready_state();
+    assert!(state.host_toggle_admissible());
+    assert_eq!(state.system().top_bar_pager(), Some(&Ok(Some(true))));
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::TOP_BAR_PAGER_FIELD_ID,
+        false,
+    ))));
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::System(system::Effect::WriteHostField(id, false))
+                if *id == system::TOP_BAR_PAGER_FIELD_ID
+        )),
+        "{effects:?}"
+    );
+    assert!(state.system().host_busy());
+    // The other pager toggle shares the same serialised lane: while
+    // one write is in flight the other is refused, not queued.
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+        false,
+    ))));
+    assert!(effects.is_empty());
+    assert!(!state.host_toggle_admissible());
+
+    let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Adopted {
+            loaded: Box::new(loaded(2, &[])),
+            field_id: system::TOP_BAR_PAGER_FIELD_ID,
+            value: Ok(Some(false)),
+        },
+    ))));
+    assert!(effects.is_empty());
+    assert_eq!(state.system().top_bar_pager(), Some(&Ok(Some(false))));
+    assert_eq!(
+        state.system().replace_activities_button(),
+        Some(&Ok(Some(true))),
+        "the unwritten field keeps its verified value"
+    );
+    assert_eq!(state.system().debug(), Some(&Ok(Some(false))));
+    assert_eq!(state.token, Some(RevisionToken::json_v2(2)));
+    assert!(!state.system().host_busy());
+    assert!(state.host_toggle_admissible());
+}
+
+#[test]
+fn pager_toggle_refused_while_save_in_flight() {
+    let mut state = system_ready_state();
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _expected, _saved_draft) = the_save(&effects);
+    assert!(!state.host_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+        false,
+    ))));
+    assert!(
+        effects.is_empty(),
+        "busy pager toggle must refuse, not queue: {effects:?}"
+    );
+    assert!(!state.system().host_busy());
+    assert_eq!(state.in_flight.as_ref().map(|f| f.save_id), Some(save_id));
+}
+
+#[test]
+fn pager_failure_is_unavailable_never_false_off() {
+    let mut state = system_ready_state();
+    state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::TOP_BAR_PAGER_FIELD_ID,
+        false,
+    ))));
+    let effects = state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Failed {
+            field_id: system::TOP_BAR_PAGER_FIELD_ID,
+            message: "setter boom".to_owned(),
+            written: false,
+            value: Err("read boom".to_owned()),
+        },
+    ))));
+    assert!(effects.is_empty());
+    assert_eq!(
+        state.system().top_bar_pager(),
+        Some(&Err("read boom".to_owned())),
+        "a failed pager read must surface as unavailable, not off"
+    );
+    assert_eq!(state.system().error(), Some("setter boom"));
+    assert_eq!(
+        state.system().error_for(system::TOP_BAR_PAGER_FIELD_ID),
+        Some("setter boom"),
+        "the error belongs to the pager card"
+    );
+    assert_eq!(
+        state.system().error_for(system::DEBUG_LOGGING_FIELD_ID),
+        None,
+        "the debug card must not show another field's failure"
+    );
+    assert!(!state.awaiting_reload);
+    assert!(state.can_edit());
+}
+
+#[test]
+fn pager_toggle_refused_when_unsupported_or_unavailable() {
+    // Both non-verified states refuse writes for that field, even
+    // from an otherwise settled, admissible state: an unsupported
+    // host (`Ok(None)`) has no such setting to write, and a failed
+    // read (`Err`) has no verified value to toggle from. Support
+    // derivation for the view gate: `Err` proves the descriptor was
+    // present, `Ok(None)` for both fields proves it was not.
+    for value in [Ok(None), Err("read boom".to_owned())] {
+        let mut state = system_ready_state_with_pager(value.clone(), Ok(Some(true)));
+        assert!(
+            state.host_toggle_admissible(),
+            "settled and clean; only the field state gates the write"
+        );
+        let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+            system::TOP_BAR_PAGER_FIELD_ID,
+            false,
+        ))));
+        assert!(
+            effects.is_empty(),
+            "unverified field must refuse, not queue: {value:?} {effects:?}"
+        );
+        assert!(!state.system().host_busy());
+        // The supported sibling field is unaffected.
+        let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+            system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+            false,
+        ))));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::System(system::Effect::WriteHostField(id, false))
+                    if *id == system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID
+            )),
+            "supported sibling still admits: {effects:?}"
+        );
+    }
+    let unsupported = system_ready_state_with_pager(Ok(None), Ok(None));
+    assert!(
+        !unsupported.system().pager_supported(),
+        "no pager descriptors on this host"
+    );
+    let failed_reads =
+        system_ready_state_with_pager(Err("boom".to_owned()), Err("boom".to_owned()));
+    assert!(
+        failed_reads.system().pager_supported(),
+        "failed GNOME reads still prove descriptor support"
+    );
+    assert!(
+        !State::default().system().pager_supported(),
+        "no load facts yet means no support evidence"
+    );
+}
+
+#[test]
+fn unknown_host_toggle_field_is_refused() {
+    let mut state = system_ready_state();
+    assert!(state.host_toggle_admissible());
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        "bogus-field",
+        true,
+    ))));
+    assert!(
+        effects.is_empty(),
+        "unknown field writes nothing: {effects:?}"
+    );
+    assert!(!state.system().host_busy());
 }
 
 #[test]

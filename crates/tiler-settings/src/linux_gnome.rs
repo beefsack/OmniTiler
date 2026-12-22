@@ -20,10 +20,10 @@
 //! existing v4 `Settings` message.
 //!
 //! Extension `prefs.js` is a read-only status/launcher surface (`D6.1`):
-//! every edit goes through Rust. The platform-field lane covers only the
-//! host-only `debug-logging` toggle; `focus-follows-cursor` is an ordinary
-//! catalog field and belongs to the bulk lane
-//! ([`SettingsHostBackend::save_ordinary`]). Host-OS mutations such as
+//! every edit goes through Rust. The platform-field lane covers the
+//! host-only toggles (`debug-logging` and the two top-bar pager keys);
+//! `focus-follows-cursor` is an ordinary catalog field and belongs to the
+//! bulk lane ([`SettingsHostBackend::save_ordinary`]). Host-OS mutations such as
 //! Mutter's `org.gnome.mutter workspaces-only-on-primary` are never
 //! written here. Foreign shortcut edits have a separate explicit Apply
 //! and Restore lane.
@@ -90,6 +90,10 @@ pub const GNOME_EXTENSION_UUID: &str = "omnitiler@omnitiler.com";
 pub const SCHEMADIR_ENV: &str = "OMNITILER_GNOME_SCHEMADIR";
 
 const DEBUG_LOGGING_KEY: &str = "debug-logging";
+const TOP_BAR_PAGER_KEY: &str = "top-bar-pager";
+const REPLACE_ACTIVITIES_BUTTON_KEY: &str = "replace-activities-button";
+const TOP_BAR_PAGER_FIELD_ID: &str = "desktop.top-bar-pager";
+const REPLACE_ACTIVITIES_BUTTON_FIELD_ID: &str = "desktop.replace-activities-button";
 const FOCUS_FOLLOWS_CURSOR_KEY: &str = "focus-follows-cursor";
 const FIRST_RUN_COMPLETED_KEY: &str = "first-run-completed";
 const SHELL_EXTENSIONS_BUS: &str = "org.gnome.Shell.Extensions";
@@ -433,8 +437,9 @@ fn resolve_schema_location_gated(
 }
 
 /// Backend-owned keys in digest order is not required; the digest covers the
-/// exact raw text of every owned key (plus `debug-logging` and
-/// `first-run-completed`), so any external write changes the token.
+/// exact raw text of every owned key (plus the host-only keys:
+/// `debug-logging`, the two pager keys, and `first-run-completed`), so any
+/// external write changes the token.
 fn gsettings_key_for_field(field_id: &str) -> Option<Cow<'_, str>> {
     if field_id == catalog::FIELD_FOCUS_FOLLOWS_CURSOR {
         return Some(Cow::Borrowed(FOCUS_FOLLOWS_CURSOR_KEY));
@@ -467,6 +472,8 @@ fn owned_keys() -> Vec<String> {
         .filter_map(|field| gsettings_key_for_field(field.id).map(|key| key.into_owned()))
         .collect();
     keys.push(DEBUG_LOGGING_KEY.to_owned());
+    keys.push(TOP_BAR_PAGER_KEY.to_owned());
+    keys.push(REPLACE_ACTIVITIES_BUTTON_KEY.to_owned());
     keys.push(FIRST_RUN_COMPLETED_KEY.to_owned());
     keys.sort();
     keys.dedup();
@@ -590,18 +597,32 @@ fn refusal(field_id: &str, reason: impl Into<String>) -> SettingsRefusal {
     SettingsRefusal::new(field_id.to_owned(), reason.into())
 }
 
-/// The platform-field lane covers only the host-only debug toggle.
+/// GSettings key behind one host-only platform boolean field, if this
+/// lane owns the field at all.
+fn platform_bool_key(id: &str) -> Option<&'static str> {
+    match id {
+        "debug-logging" => Some(DEBUG_LOGGING_KEY),
+        TOP_BAR_PAGER_FIELD_ID => Some(TOP_BAR_PAGER_KEY),
+        REPLACE_ACTIVITIES_BUTTON_FIELD_ID => Some(REPLACE_ACTIVITIES_BUTTON_KEY),
+        _ => None,
+    }
+}
+
+/// The platform-field lane covers only the host-only boolean toggles.
 /// `focus-follows-cursor` is an ordinary catalog field and is written by
 /// the bulk lane, so it refuses here instead of duplicating that path.
-fn plan_debug_toggle(id: &str, value: &PlatformFieldValue) -> Result<bool, String> {
-    if id != "debug-logging" {
+fn plan_platform_bool(
+    id: &str,
+    value: &PlatformFieldValue,
+) -> Result<(&'static str, bool), String> {
+    let Some(key) = platform_bool_key(id) else {
         return Err(format!(
             "field {id} is not writable through the GNOME platform-field lane"
         ));
-    }
+    };
     match value {
-        PlatformFieldValue::Toggle(enabled) => Ok(*enabled),
-        PlatformFieldValue::Select(_) => Err("debug logging takes a boolean value".to_owned()),
+        PlatformFieldValue::Toggle(enabled) => Ok((key, *enabled)),
+        PlatformFieldValue::Select(_) => Err(format!("field {id} takes a boolean value")),
     }
 }
 
@@ -1216,6 +1237,10 @@ impl SettingsHostBackend for GnomeSettingsBackend {
             self.store.reset_key(&key).map_err(boxed)?;
         }
         self.store.reset_key(DEBUG_LOGGING_KEY).map_err(boxed)?;
+        self.store.reset_key(TOP_BAR_PAGER_KEY).map_err(boxed)?;
+        self.store
+            .reset_key(REPLACE_ACTIVITIES_BUTTON_KEY)
+            .map_err(boxed)?;
         self.store
             .reset_key(FIRST_RUN_COMPLETED_KEY)
             .map_err(boxed)?;
@@ -1253,6 +1278,38 @@ impl SettingsHostBackend for GnomeSettingsBackend {
                         // "off": surface it as an unavailable status so
                         // the UI cannot present false-off live success.
                         kind: match self.debug_logging() {
+                            Ok(value) => PlatformFieldKind::Toggle { value },
+                            Err(_) => PlatformFieldKind::ReadOnlyStatus {
+                                badge: "Unavailable".to_owned(),
+                                severity: HealthSeverity::Advisory,
+                            },
+                        },
+                        mutates_host_os: false,
+                        advanced: false,
+                    },
+                    PlatformFieldDescriptor {
+                        id: TOP_BAR_PAGER_FIELD_ID.to_owned(),
+                        label: "Top-bar pager".to_owned(),
+                        description:
+                            "Show the workspace pager in the top bar. Applies live via GSettings."
+                                .to_owned(),
+                        kind: match self.bool_key(TOP_BAR_PAGER_KEY) {
+                            Ok(value) => PlatformFieldKind::Toggle { value },
+                            Err(_) => PlatformFieldKind::ReadOnlyStatus {
+                                badge: "Unavailable".to_owned(),
+                                severity: HealthSeverity::Advisory,
+                            },
+                        },
+                        mutates_host_os: false,
+                        advanced: false,
+                    },
+                    PlatformFieldDescriptor {
+                        id: REPLACE_ACTIVITIES_BUTTON_FIELD_ID.to_owned(),
+                        label: "Replace Activities button".to_owned(),
+                        description:
+                            "Replace the Activities button with the top-bar pager. Applies live via GSettings."
+                                .to_owned(),
+                        kind: match self.bool_key(REPLACE_ACTIVITIES_BUTTON_KEY) {
                             Ok(value) => PlatformFieldKind::Toggle { value },
                             Err(_) => PlatformFieldKind::ReadOnlyStatus {
                                 badge: "Unavailable".to_owned(),
@@ -1311,18 +1368,22 @@ impl SettingsHostBackend for GnomeSettingsBackend {
         id: &str,
         value: PlatformFieldValue,
     ) -> Result<(), SettingsBackendError> {
-        let enabled = plan_debug_toggle(id, &value)
+        let (key, enabled) = plan_platform_bool(id, &value)
             .map_err(|detail| boxed(GnomeSettingsError::InvalidValue { detail }))?;
         self.store
-            .set_and_verify_bool(DEBUG_LOGGING_KEY, enabled)
+            .set_and_verify_bool(key, enabled)
             .map_err(boxed)?;
-        // Best-effort broker mirror: the GSettings key is authoritative
-        // for the extension; a stopped broker must not fail the save.
-        let _ = self.control.set_log_level(if enabled {
-            crate::diagnostics::ActiveLogLevel::Debug
-        } else {
-            crate::diagnostics::ActiveLogLevel::Info
-        });
+        if key == DEBUG_LOGGING_KEY {
+            // Best-effort broker mirror: the GSettings key is authoritative
+            // for the extension; a stopped broker must not fail the save.
+            let _ = self.control.set_log_level(if enabled {
+                crate::diagnostics::ActiveLogLevel::Debug
+            } else {
+                crate::diagnostics::ActiveLogLevel::Info
+            });
+        }
+        // The pager keys need no mirror here: the extension applies them
+        // live from its own GSettings changed signals.
         Ok(())
     }
 
@@ -1331,15 +1392,15 @@ impl SettingsHostBackend for GnomeSettingsBackend {
         id: &str,
         value: PlatformFieldValue,
     ) -> Result<PlatformMutationPlan, SettingsBackendError> {
-        let enabled = plan_debug_toggle(id, &value)
+        let (key, enabled) = plan_platform_bool(id, &value)
             .map_err(|detail| boxed(GnomeSettingsError::InvalidValue { detail }))?;
-        let before = self.store.get_raw(DEBUG_LOGGING_KEY).map_err(boxed)?;
+        let before = self.store.get_raw(key).map_err(boxed)?;
         let after = format_bool_header(enabled).to_owned();
         // The token binds the observed native state and the exact proposed
         // value; execution re-checks both before writing.
-        let token = SnapshotToken(format!("{DEBUG_LOGGING_KEY}={before}->{after}"));
+        let token = SnapshotToken(format!("{key}={before}->{after}"));
         let changes = vec![PlatformMutationPreview {
-            label: DEBUG_LOGGING_KEY.to_owned(),
+            label: key.to_owned(),
             before,
             after,
         }];
@@ -1355,29 +1416,31 @@ impl SettingsHostBackend for GnomeSettingsBackend {
         &self,
         plan: &PlatformMutationPlan,
     ) -> Result<String, SettingsBackendError> {
-        let enabled = plan_debug_toggle(&plan.field_id, &plan.value)
+        let (key, enabled) = plan_platform_bool(&plan.field_id, &plan.value)
             .map_err(|detail| boxed(GnomeSettingsError::InvalidValue { detail }))?;
         let after = format_bool_header(enabled);
         let first = plan
             .changes
             .first()
             .ok_or_else(|| boxed(GnomeSettingsError::StaleRevision))?;
-        if plan.token.0 != format!("{DEBUG_LOGGING_KEY}={}->{}", first.before, after) {
+        if plan.token.0 != format!("{key}={}->{}", first.before, after) {
             return Err(boxed(GnomeSettingsError::StaleRevision));
         }
-        let current = self.store.get_raw(DEBUG_LOGGING_KEY).map_err(boxed)?;
+        let current = self.store.get_raw(key).map_err(boxed)?;
         if current != first.before {
             return Err(boxed(GnomeSettingsError::StaleRevision));
         }
         self.store
-            .set_and_verify_bool(DEBUG_LOGGING_KEY, enabled)
+            .set_and_verify_bool(key, enabled)
             .map_err(boxed)?;
-        let _ = self.control.set_log_level(if enabled {
-            crate::diagnostics::ActiveLogLevel::Debug
-        } else {
-            crate::diagnostics::ActiveLogLevel::Info
-        });
-        Ok(format!("{DEBUG_LOGGING_KEY} set to {after}"))
+        if key == DEBUG_LOGGING_KEY {
+            let _ = self.control.set_log_level(if enabled {
+                crate::diagnostics::ActiveLogLevel::Debug
+            } else {
+                crate::diagnostics::ActiveLogLevel::Info
+            });
+        }
+        Ok(format!("{key} set to {after}"))
     }
 
     fn run_platform_action(&self, action_id: &str) -> Result<String, SettingsBackendError> {
@@ -1475,12 +1538,13 @@ impl SettingsHostBackend for GnomeSettingsBackend {
 }
 
 impl GnomeSettingsBackend {
-    fn debug_logging(&self) -> Result<bool, String> {
-        let raw = self
-            .store
-            .get_raw(DEBUG_LOGGING_KEY)
-            .map_err(|error| error.to_string())?;
+    fn bool_key(&self, key: &str) -> Result<bool, String> {
+        let raw = self.store.get_raw(key).map_err(|error| error.to_string())?;
         parse_bool_raw(&raw)
+    }
+
+    fn debug_logging(&self) -> Result<bool, String> {
+        self.bool_key(DEBUG_LOGGING_KEY)
     }
 
     fn workspaces_only_on_primary(&self) -> Result<bool, GnomeSettingsError> {

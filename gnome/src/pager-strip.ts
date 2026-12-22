@@ -40,7 +40,25 @@ export const PAGER_STRIP_ROLE = "omnitiler-pager-strip";
 const ACCENT_PROPERTY = "-omnitiler-accent-color";
 const ACCENT_STYLE = `${ACCENT_PROPERTY}: -st-accent-color;`;
 const NUMBER_FONT_SIZE = 10;
-const FOREGROUND_MINIATURE_ALPHA = 0.55;
+// Cairo toy-API font selection (modules/cairo-context.cpp
+// `selectFontFace`): family, slant 0 (normal), weight 1 (bold).
+const NUMBER_FONT_FAMILY = "Sans";
+const NUMBER_FONT_SLANT_NORMAL = 0;
+const NUMBER_FONT_WEIGHT_BOLD = 1;
+// Windows pager miniature palette (`pager_icons.rs` MINI_GRAY and
+// the `ffi/pager.rs` painter): unfocused fill 168 grey under a 215
+// grey border. Focused miniatures use the dimmed highlight fill
+// (`pager_dim_accent`, each channel at 0x66/255) under a
+// full-strength highlight border.
+const MINIATURE_GRAY = 168 / 255;
+const MINIATURE_BORDER_GRAY = 215 / 255;
+// Eight halo offsets at 1 logical px, in the Windows painter's
+// order (`pager_halo_offsets` at radius 1): black copies first,
+// then the final white glyph at the centred origin.
+const NUMBER_HALO_OFFSETS: readonly (readonly [number, number])[] = [
+    [-1, 0], [1, 0], [0, -1], [0, 1],
+    [-1, -1], [-1, 1], [1, -1], [1, 1],
+];
 const SEPARATOR_ALPHA = 0.35;
 
 interface StripInput {
@@ -65,7 +83,30 @@ interface RgbaColor {
     readonly a: number;
 }
 
+// Windows `pager_dim_accent`: each opaque channel scaled by
+// 0x66/255 (0.4) with the same rounded byte math, so the focused
+// fill reads dimmer than its full-strength border beside it.
+function dimAccent(color: RgbaColor): RgbaColor {
+    const channel = (value: number): number => {
+        const byte = Math.min(255, Math.max(0, Math.round(value * 255)));
+        return Math.floor((byte * 0x66 + 127) / 255) / 255;
+    };
+    return { r: channel(color.r), g: channel(color.g), b: channel(color.b), a: color.a };
+}
+
 const EMPTY_INPUT: StripInput = { rows: [], rev: "", foreground: "" };
+
+// Panel containers (the strip ButtonBox container and the
+// Activities indicator container) use the declared Main panel
+// actor surface; runtime validation still applies at the
+// Activities boundary, where the status-area shape is unknown.
+function isPanelContainerLike(value: unknown): value is Main.PanelActorLike {
+    if (value === null || typeof value !== "object") {
+        return false;
+    }
+    const record = value as { show?: unknown; hide?: unknown };
+    return typeof record.show === "function" && typeof record.hide === "function";
+}
 
 export function gnomePagerStripReady(): boolean {
     try {
@@ -80,6 +121,14 @@ export function gnomePagerStripReady(): boolean {
 
 export interface GnomePagerStripOptions {
     readonly logger?: OmnitilerLogger;
+    // Initial top-bar-pager preference (schema default true). An
+    // explicit false attaches hidden; live changes arrive through
+    // setVisibility.
+    readonly enabled?: boolean;
+    // Initial replace-activities-button preference. The strip only
+    // touches the Activities container while successfully attached
+    // and enabled; default false keeps a bare strip hands-off.
+    readonly replaceActivities?: boolean;
     // Host bound proof at layout time (same proof as the menu
     // pager); the submit sink re-proves at press time.
     readonly workspaceBound?: (out: string, wsId: string) => boolean;
@@ -102,6 +151,13 @@ export class GnomePagerStrip {
     private readonly outputGeometries: GnomePagerStripOptions["outputGeometries"];
     private readonly primaryOutput: GnomePagerStripOptions["primaryOutput"];
     private readonly primaryOnly: GnomePagerStripOptions["primaryOnly"];
+    private pagerEnabled: boolean;
+    private replaceActivitiesRequested: boolean;
+    private activitiesContainer: Main.PanelActorLike | null = null;
+    private activitiesIndicator: unknown = null;
+    private activitiesWasVisible = false;
+    private sessionEmitter: Main.SessionModeLike | null = null;
+    private sessionHandlerId: number | null = null;
     private button: PanelMenu.PanelButtonLike | null = null;
     private area: DrawingAreaLike | null = null;
     private handlerIds: number[] = [];
@@ -123,6 +179,8 @@ export class GnomePagerStrip {
         this.outputGeometries = options.outputGeometries;
         this.primaryOutput = options.primaryOutput;
         this.primaryOnly = options.primaryOnly;
+        this.pagerEnabled = options.enabled === undefined ? true : options.enabled === true;
+        this.replaceActivitiesRequested = options.replaceActivities === true;
     }
 
     get ready(): boolean {
@@ -162,6 +220,18 @@ export class GnomePagerStrip {
             this.area = area;
             this.handlerIds = handlerIds;
             this.attached = true;
+            // Session connection first (Shell's panel handler was
+            // connected at Panel construction, long before any
+            // extension enable, so ours always runs after it),
+            // then the initial visibility state. A failed attach
+            // above never reaches here and never touches Activities.
+            this.connectSessionMode();
+            if (!this.pagerEnabled) {
+                this.setStripContainerVisible(false);
+            }
+            if (this.replacementActive()) {
+                this.hideActivities();
+            }
             return true;
         } catch (error) {
             void error;
@@ -186,6 +256,249 @@ export class GnomePagerStrip {
             this.area = null;
             this.handlerIds = [];
             this.attached = false;
+            this.disconnectSessionMode();
+            this.clearActivitiesRecord();
+            return false;
+        }
+    }
+
+    // Live top-bar-pager / replace-activities-button preferences,
+    // applied synchronously from the extension's own-settings
+    // changed signals. Container transitions happen only on pager
+    // visibility edges: opt-out fences painted and pending stamps
+    // before the container hides, so no press can dispatch and no
+    // layout, proof, or repaint work runs while hidden; re-show
+    // shows the container and the mapped notification that follows
+    // owns remap processing of the retained projection (as under
+    // the unmapped fence), with no capture or handshake. The strip
+    // stays attached either way, so the negotiated
+    // nonOverlayPager verdict never moves. Replacement-only edits
+    // touch Activities alone.
+    setVisibility(pagerEnabled: boolean, replaceActivities: boolean): void {
+        if (this.disposed) {
+            return;
+        }
+        const wasEnabled = this.pagerEnabled;
+        this.pagerEnabled = pagerEnabled === true;
+        this.replaceActivitiesRequested = replaceActivities === true;
+        if (!this.attached) {
+            return;
+        }
+        if (this.pagerEnabled !== wasEnabled) {
+            if (!this.pagerEnabled) {
+                this.painted = null;
+                this.pending = null;
+                this.paintedOffsetX = 0;
+                this.paintedOffsetY = 0;
+                this.setStripContainerVisible(false);
+            } else {
+                this.setStripContainerVisible(true);
+            }
+        }
+        if (this.replacementActive()) {
+            this.connectSessionMode();
+            this.hideActivities();
+        } else {
+            this.restoreActivities();
+        }
+    }
+
+    private replacementActive(): boolean {
+        return this.attached && !this.disposed && this.pagerEnabled && this.replaceActivitiesRequested;
+    }
+
+    private stripContainer(): Main.PanelActorLike | null {
+        const container: unknown = this.button?.container;
+        return isPanelContainerLike(container) ? container : null;
+    }
+
+    private setStripContainerVisible(visible: boolean): void {
+        const container = this.stripContainer();
+        if (container === null) {
+            return;
+        }
+        try {
+            if (visible) {
+                container.show();
+            } else {
+                container.hide();
+            }
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private connectSessionMode(): void {
+        if (this.disposed || this.sessionHandlerId !== null) {
+            return;
+        }
+        const emitter = Main.sessionMode;
+        if (emitter === null || typeof emitter.connect !== "function" || typeof emitter.disconnect !== "function") {
+            return;
+        }
+        try {
+            const id: unknown = emitter.connect("updated", (): void => {
+                this.onSessionModeUpdated();
+            });
+            if (typeof id !== "number" || !Number.isSafeInteger(id)) {
+                return;
+            }
+            this.sessionEmitter = emitter;
+            this.sessionHandlerId = id;
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private disconnectSessionMode(): void {
+        const emitter = this.sessionEmitter;
+        const id = this.sessionHandlerId;
+        this.sessionEmitter = null;
+        this.sessionHandlerId = null;
+        if (emitter !== null && id !== null) {
+            try {
+                emitter.disconnect(id);
+            } catch (error) {
+                void error;
+            }
+        }
+    }
+
+    private onSessionModeUpdated(): void {
+        if (this.disposed || !this.attached) {
+            return;
+        }
+        // Shell's panel handler already hid/shown every indicator
+        // for the new mode before this runs; re-hide Activities
+        // when replacement is active. When it is not, the mode's
+        // own listing already decided visibility and we stand down.
+        if (this.replacementActive()) {
+            this.hideActivities();
+        }
+    }
+
+    private currentActivities(): { indicator: unknown; container: Main.PanelActorLike } | null {
+        try {
+            const statusArea: unknown = (Main.panel as unknown as { statusArea?: unknown } | null)?.statusArea;
+            if (statusArea === null || typeof statusArea !== "object") {
+                return null;
+            }
+            const indicator: unknown = (statusArea as Record<string, unknown>)["activities"];
+            if (indicator === null || (typeof indicator !== "object" && typeof indicator !== "function")) {
+                return null;
+            }
+            const container: unknown = (indicator as { container?: unknown }).container;
+            if (!isPanelContainerLike(container)) {
+                return null;
+            }
+            return { indicator, container };
+        } catch (error) {
+            void error;
+            return null;
+        }
+    }
+
+    private hideActivities(): void {
+        if (this.sessionHandlerId === null) {
+            return;
+        }
+        const now = this.currentActivities();
+        if (now === null) {
+            return;
+        }
+        let visibleNow: boolean;
+        try {
+            visibleNow = now.container.visible === true;
+        } catch (error) {
+            void error;
+            return;
+        }
+        if (this.activitiesContainer !== now.container || this.activitiesIndicator !== now.indicator) {
+            // First observation for this actor in this replacement
+            // episode governs restore. A later Shell re-show is not
+            // authority to show an actor that was hidden at opt-in.
+            this.activitiesContainer = now.container;
+            this.activitiesIndicator = now.indicator;
+            this.activitiesWasVisible = visibleNow;
+        }
+        // Same identity: the recorded first observation stands.
+        // Already hidden (by us or by Shell): nothing to hide.
+        if (!visibleNow) {
+            return;
+        }
+        try {
+            now.container.hide();
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private restoreActivities(): void {
+        const container = this.activitiesContainer;
+        const indicator = this.activitiesIndicator;
+        if (container === null || indicator === null) {
+            return;
+        }
+        if (this.activitiesWasVisible !== true) {
+            this.clearActivitiesRecord();
+            return;
+        }
+        const now = this.currentActivities();
+        if (now === null || now.container !== container || now.indicator !== indicator) {
+            // Replaced or gone: never touch a stale actor.
+            this.clearActivitiesRecord();
+            return;
+        }
+        if (!this.sessionListsActivities()) {
+            // The current mode does not list Activities; Shell
+            // owns its hidden state until a mode lists it again.
+            // The replacement episode is over either way, so the
+            // record clears: the next opt-in observes afresh.
+            this.clearActivitiesRecord();
+            return;
+        }
+        try {
+            let visibleNow: unknown = undefined;
+            try {
+                visibleNow = container.visible;
+            } catch (error) {
+                void error;
+            }
+            if (visibleNow !== true) {
+                container.show();
+            }
+        } catch (error) {
+            void error;
+            return;
+        }
+        this.clearActivitiesRecord();
+    }
+
+    private clearActivitiesRecord(): void {
+        this.activitiesContainer = null;
+        this.activitiesIndicator = null;
+        this.activitiesWasVisible = false;
+    }
+
+    private sessionListsActivities(): boolean {
+        try {
+            const mode: unknown = Main.sessionMode;
+            if (mode === null || typeof mode !== "object") {
+                return false;
+            }
+            const panel: unknown = (mode as { panel?: unknown }).panel;
+            if (panel === null || typeof panel !== "object") {
+                return false;
+            }
+            for (const box of ["left", "center", "right"] as const) {
+                const list: unknown = (panel as Record<string, unknown>)[box];
+                if (Array.isArray(list) && list.includes("activities")) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (error) {
+            void error;
             return false;
         }
     }
@@ -199,7 +512,7 @@ export class GnomePagerStrip {
             rev: presentation.rev,
             foreground: typeof presentation.foreground === "string" ? presentation.foreground : "",
         };
-        if (this.area.mapped) {
+        if (this.area.mapped && this.pagerEnabled) {
             this.process(this.retained);
         }
     }
@@ -216,6 +529,9 @@ export class GnomePagerStrip {
         if (stamp === null || !stamp.layout.cells.some((cell) => cell.miniatures.some((mini) => mini.focused))) {
             return;
         }
+        if (!this.pagerEnabled) {
+            return;
+        }
         if (this.pending === null) {
             this.pending = this.painted;
         }
@@ -229,7 +545,7 @@ export class GnomePagerStrip {
         this.retained = EMPTY_INPUT;
         this.pending = null;
         this.painted = null;
-        if (this.area.mapped) {
+        if (this.area.mapped && this.pagerEnabled) {
             this.process(EMPTY_INPUT);
         }
     }
@@ -249,6 +565,18 @@ export class GnomePagerStrip {
         this.area = null;
         this.button = null;
         this.handlerIds = [];
+        // Activities restore precedes every other teardown step,
+        // so a throwing disconnect/destroy below can never strand
+        // it hidden; the record clears even when restore stands
+        // down for the current session mode.
+        this.disconnectSessionMode();
+        try {
+            this.restoreActivities();
+        } catch (error) {
+            void error;
+        } finally {
+            this.clearActivitiesRecord();
+        }
         if (area !== null) {
             for (const id of handlerIds) {
                 try {
@@ -272,6 +600,9 @@ export class GnomePagerStrip {
     // identity for the owed paint; a painted stamp adopts it in
     // place because the screen already shows those pixels.
     private process(input: StripInput): void {
+        if (!this.pagerEnabled) {
+            return;
+        }
         const primary = this.readPrimary();
         const layout = buildPagerLayout(input.rows, input.foreground, this.readGeometries(), primary);
         const primaryOnly = this.readPrimaryOnly();
@@ -325,6 +656,13 @@ export class GnomePagerStrip {
             this.paintedOffsetY = 0;
             return;
         }
+        if (!this.pagerEnabled) {
+            this.painted = null;
+            this.pending = null;
+            this.paintedOffsetX = 0;
+            this.paintedOffsetY = 0;
+            return;
+        }
         if (this.retained !== null) {
             this.process(this.retained);
         }
@@ -340,7 +678,7 @@ export class GnomePagerStrip {
     // is dropped, never armed over a cleared buffer.
     private onRepaint(): void {
         const area = this.area;
-        if (this.disposed || area === null || !area.mapped) {
+        if (this.disposed || area === null || !area.mapped || !this.pagerEnabled) {
             return;
         }
         const stamp = this.pending ?? this.painted;
@@ -395,6 +733,16 @@ export class GnomePagerStrip {
                     }
                     cr.stroke();
                 }
+                const focusedFill = dimAccent(highlight);
+                // Byte-granularity RGB equality, half a step apart:
+                // both colours are byte-quantised.
+                const highlightIsAccent = Math.abs(highlight.r - accent.r) <= 0.5 / 255
+                    && Math.abs(highlight.g - accent.g) <= 0.5 / 255
+                    && Math.abs(highlight.b - accent.b) <= 0.5 / 255;
+                if (layout.cells.length > 0) {
+                    cr.setFontSize(NUMBER_FONT_SIZE);
+                    cr.selectFontFace(NUMBER_FONT_FAMILY, NUMBER_FONT_SLANT_NORMAL, NUMBER_FONT_WEIGHT_BOLD);
+                }
                 for (const cell of layout.cells) {
                     if (cell.current) {
                         cr.setSourceRGBA(accent.r, accent.g, accent.b, accent.a);
@@ -402,37 +750,59 @@ export class GnomePagerStrip {
                         cr.fill();
                     }
                     for (const mini of cell.miniatures) {
+                        // The highlight defaults to (or equals) the
+                        // accent that fills the current cell, so the
+                        // border would vanish there and a dark accent's
+                        // dimmed fill with it: halo the miniature with
+                        // the foreground colour outside the rectangle.
+                        // The body paints over the straight edges, so
+                        // the full-strength border inside it survives.
+                        if (mini.focused && cell.current && highlightIsAccent) {
+                            cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a);
+                            cr.setLineWidth(1);
+                            cr.rectangle(mini.x - 0.5, mini.y - 0.5, mini.w + 1, mini.h + 1);
+                            cr.stroke();
+                        }
+                        // Every miniature is bordered: fill the whole
+                        // rect with the border colour (unfocused grey
+                        // 215, focused full-strength highlight), then
+                        // the dimmed/grey fill inset 1px where both
+                        // dimensions leave an interior. A stroked
+                        // rectangle cannot border a 1px miniature; a
+                        // filled one always does.
                         if (mini.focused) {
                             cr.setSourceRGBA(highlight.r, highlight.g, highlight.b, highlight.a);
                         } else {
-                            cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a * FOREGROUND_MINIATURE_ALPHA);
+                            cr.setSourceRGBA(MINIATURE_BORDER_GRAY, MINIATURE_BORDER_GRAY, MINIATURE_BORDER_GRAY, 1);
                         }
                         cr.rectangle(mini.x, mini.y, mini.w, mini.h);
                         cr.fill();
-                        // The highlight defaults to the accent that
-                        // fills the current cell, so the fill alone
-                        // would vanish there: outline it.
-                        if (mini.focused) {
-                            cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a);
-                            cr.setLineWidth(1);
-                            cr.rectangle(mini.x + 0.5, mini.y + 0.5, mini.w - 1, mini.h - 1);
-                            cr.stroke();
+                        if (mini.w > 2 && mini.h > 2) {
+                            if (mini.focused) {
+                                cr.setSourceRGBA(focusedFill.r, focusedFill.g, focusedFill.b, focusedFill.a);
+                            } else {
+                                cr.setSourceRGBA(MINIATURE_GRAY, MINIATURE_GRAY, MINIATURE_GRAY, 1);
+                            }
+                            cr.rectangle(mini.x + 1, mini.y + 1, mini.w - 2, mini.h - 2);
+                            cr.fill();
                         }
                     }
+                    // Workspace number centred over the miniatures:
+                    // place the ink box (bearing plus extents, real
+                    // on every supported GJS host) on the cell
+                    // centre, then the black halo copies at 1px,
+                    // then the final white glyph.
                     const label = String(cell.number);
-                    cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a);
-                    cr.setFontSize(NUMBER_FONT_SIZE);
-                    let textWidth = label.length * NUMBER_FONT_SIZE * 0.6;
-                    try {
-                        const extents = cr.textExtents(label);
-                        if (extents !== null && typeof extents === "object"
-                            && Number.isFinite(extents.width) && extents.width >= 0) {
-                            textWidth = extents.width;
-                        }
-                    } catch (error) {
-                        void error;
+                    const extents = cr.textExtents(label);
+                    const textX = cell.x + PAGER_CELL_WIDTH / 2 - extents.xBearing - extents.width / 2;
+                    const textY = height / 2 - extents.yBearing - extents.height / 2;
+                    cr.setSourceRGBA(0, 0, 0, 1);
+                    for (const [haloX, haloY] of NUMBER_HALO_OFFSETS) {
+                        cr.moveTo(textX + haloX, textY + haloY);
+                        cr.showText(label);
                     }
-                    cr.moveTo(cell.x + Math.max(0, (PAGER_CELL_WIDTH - textWidth) / 2), NUMBER_FONT_SIZE);
+                    cr.setSourceRGBA(1, 1, 1, 1);
+                    cr.moveTo(textX, textY);
                     cr.showText(label);
                 }
             }
@@ -449,7 +819,7 @@ export class GnomePagerStrip {
     private onPress(event: ClutterEventLike): boolean {
         const area = this.area;
         const stamp = this.painted;
-        if (this.disposed || area === null || stamp === null) {
+        if (this.disposed || area === null || stamp === null || !this.pagerEnabled) {
             return false;
         }
         if (event.get_button() !== 1) {
@@ -521,7 +891,7 @@ export class GnomePagerStrip {
 
     private queueRepaint(): void {
         const area = this.area;
-        if (area === null || !area.mapped) {
+        if (area === null || !area.mapped || !this.pagerEnabled) {
             return;
         }
         try {

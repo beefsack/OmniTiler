@@ -653,6 +653,11 @@ declare module "resource:///org/gnome/shell/ui/main.js" {
         primaryMonitor?: unknown;
     };
     // --- pager additions (delimited) ---
+    export interface PanelActorLike {
+        visible: boolean;
+        show(): void;
+        hide(): void;
+    }
     export interface PanelLike {
         addToStatusArea(role: string, indicator: unknown, position?: number, box?: string): unknown;
         statusArea: Record<string, unknown>;
@@ -677,11 +682,22 @@ declare module "resource:///org/gnome/shell/ui/main.js" {
     // sessionMode.js: the live mode object (isLocked false in the
     // 'user' mode, true in 'unlock-dialog'; isGreeter in 'gdm').
     // Null only before Shell init completes.
+    export interface SessionModePanelLike {
+        left: readonly string[];
+        center: readonly string[];
+        right: readonly string[];
+    }
+    // SessionMode extends misc/signals EventEmitter (not GObject):
+    // connect/disconnect by handler id, `updated` emitted by _sync
+    // after the mode properties (panel included) are replaced.
     export interface SessionModeLike {
         isLocked: boolean;
         isGreeter: boolean;
         currentMode: string;
         hasOverview: boolean;
+        panel: SessionModePanelLike;
+        connect(signal: "updated", callback: () => void): number;
+        disconnect(id: number): void;
     }
     export const sessionMode: SessionModeLike | null;
 }
@@ -747,9 +763,22 @@ declare module "gi://St" {
         get_foreground_color(): CairoColorLike | null;
     }
 
+    // GJS Cairo `cairo_text_extents` result (modules/
+    // cairo-context.cpp `textExtents`): a plain object carrying
+    // every bearing/advance field, not width alone.
+    export interface CairoTextExtentsLike {
+        readonly xBearing: number;
+        readonly yBearing: number;
+        readonly width: number;
+        readonly height: number;
+        readonly xAdvance: number;
+        readonly yAdvance: number;
+    }
+
     // GJS Cairo context surface (modules/cairo-context.cpp):
     // cairo_new_path is `newPath`; the context is disposed with
-    // `$dispose()`.
+    // `$dispose()`. `selectFontFace` takes the cairo toy-API
+    // integer slant (0 normal) and weight (0 normal, 1 bold).
     export interface CairoContextLike {
         save(): void;
         restore(): void;
@@ -763,7 +792,8 @@ declare module "gi://St" {
         lineTo(x: number, y: number): void;
         stroke(): void;
         setFontSize(size: number): void;
-        textExtents(text: string): { readonly width: number };
+        selectFontFace(family: string, slant: number, weight: number): void;
+        textExtents(text: string): CairoTextExtentsLike;
         showText(text: string): void;
         $dispose(): void;
     }
@@ -848,9 +878,15 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
 
 declare module "resource:///org/gnome/shell/ui/panelMenu.js" {
     import type { PopupMenuLike } from "resource:///org/gnome/shell/ui/popupMenu.js";
+    import type { PanelActorLike } from "resource:///org/gnome/shell/ui/main.js";
+
+    export type MainPanelContainerLike = PanelActorLike;
 
     export interface PanelButtonLike {
         menu: PopupMenuLike | null;
+        // ButtonBox container (St.Bin holding this button): the
+        // actor Shell adds to the panel box, padding included.
+        container: MainPanelContainerLike;
         add_child(child: unknown): void;
         destroy(): void;
         get_parent(): { remove_child(child: unknown): void } | null;

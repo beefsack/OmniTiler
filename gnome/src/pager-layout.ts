@@ -6,27 +6,29 @@
 // Unlike the macOS pager painter, which aspect-fits the union of the
 // window frames into its miniature band, GNOME fits each output's full
 // monitor geometry into the same miniature band in every cell, so the
-// miniatures carry absolute monitor-relative positions. The per-window
-// focus rule matches the macOS/Windows painters: a miniature is focused
-// only when its workspace contains the focused window AND the reply
-// foreground token names exactly that window (a stale or empty token
-// marks nothing). Window frames are clipped against their own output;
+// miniatures carry absolute monitor-relative positions. The band spans
+// the cell's full height inside a 1px inset, and the painter centres
+// the workspace number over the miniatures. The per-window focus rule
+// matches the macOS/Windows painters: a miniature is focused only when
+// its workspace contains the focused window AND the reply foreground
+// token names exactly that window (a stale or empty token marks
+// nothing). Window frames are clipped against their own output;
 // unreadable geometry paints no miniatures rather than guessed ones.
 
 import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
 
 // Fixed logical cell width: every cell is exactly this wide, so hit
 // testing is plain division against PAGER_CELL_WIDTH.
-export const PAGER_CELL_WIDTH = 34;
+export const PAGER_CELL_WIDTH = 48;
 // Logical strip height in the same drawing-area pixels.
 export const PAGER_HEIGHT = 28;
 
 // The miniature band inside every cell, in drawing-area-local logical
-// pixels relative to the cell's left edge: a 4px inset on both sides,
-// below the workspace-number row at the top of the cell.
-const MINIATURE_BAND_INSET = 4;
-const MINIATURE_BAND_Y = 13;
-const MINIATURE_BAND_HEIGHT = 11;
+// pixels relative to the cell's left edge: a 1px inset on every side,
+// so the band is the full cell height minus the inset (26px).
+const MINIATURE_BAND_INSET = 1;
+const MINIATURE_BAND_Y = MINIATURE_BAND_INSET;
+const MINIATURE_BAND_HEIGHT = PAGER_HEIGHT - MINIATURE_BAND_INSET * 2;
 
 export interface PagerOutputGeometry {
     readonly x: number;

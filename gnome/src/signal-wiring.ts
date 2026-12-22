@@ -267,6 +267,19 @@ export function wireSignals(state: RuntimeState): void {
         for (const key of APPEARANCE_EXTENSION_KEYS) {
             connectSafe(extSettings as SignalTarget, `changed::${key}`, onAppearanceChanged, bag);
         }
+        // Host-local strip visibility (top-bar-pager /
+        // replace-activities-button): apply synchronously to the
+        // strip only. These keys are not computational snapshot
+        // keys, so no capture, settings publication, or rebind
+        // rides this lane; the strip re-reads nothing itself.
+        for (const key of ["top-bar-pager", "replace-activities-button"]) {
+            connectSafe(extSettings as SignalTarget, `changed::${key}`, (): void => {
+                if (state.disposed) {
+                    return;
+                }
+                state.pagerVisibilityRefresh?.();
+            }, bag);
+        }
     }
     const interfaceSettings = state.interfaceSettings;
     if (interfaceSettings !== null) {

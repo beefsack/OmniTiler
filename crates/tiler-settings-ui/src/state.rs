@@ -174,7 +174,7 @@ pub(crate) enum Message {
     /// the ordinary lane (see `apply_keybindings`).
     Keybindings(Box<keybindings::Message>),
     /// System-page message, forwarded to the System reducer in
-    /// [`system`]. Its debug-logging write is serialised against the
+    /// [`system`]. Its host toggle writes are serialised against the
     /// ordinary lane (see `apply_system`).
     System(Box<system::Message>),
     StartCapture(tiler_core::shortcuts::ActionId, Option<usize>),
@@ -325,9 +325,9 @@ pub(crate) struct State {
     /// settle (the child reducer allows a single operation in
     /// flight, so one slot is the whole queue).
     pending_kb_effect: Option<keybindings::Effect>,
-    /// System-page state (health, debug logging, diagnostics export).
-    /// The debug write is never queued: it is admitted only from a
-    /// settled clean state and nothing waits behind it.
+    /// System-page state (health, host toggles, diagnostics export).
+    /// A host toggle write is never queued: it is admitted only from
+    /// a settled clean state and nothing waits behind it.
     system: system::State,
 }
 
@@ -492,7 +492,7 @@ impl State {
     fn saving_unavailable(&self) -> bool {
         self.awaiting_reload
             || self.close_pending
-            || self.system.debug_busy()
+            || self.system.host_busy()
             || matches!(
                 self.loading_purpose,
                 Some(LoadPurpose::Manual | LoadPurpose::AfterSaveFailure)
@@ -752,7 +752,7 @@ impl State {
             }
         };
         // Never close over a shortcut operation in flight or queued,
-        // or a debug-logging write in flight: its completion
+        // or a host toggle write in flight: its completion
         // handler emits the close once it settles.
         if self.keybindings.busy()
             || self.pending_kb_effect.is_some()
@@ -1335,17 +1335,27 @@ fn run_load(composed: &ComposedBackend, read_sections: bool) -> LoadOutcome {
             excluded_fields: composed.excluded_fields,
             workspace_sections: read_sections
                 .then(|| backend.platform_sections(SettingsPageId::Workspaces)),
-            system_facts: read_sections.then(|| system::SystemFacts {
-                health: backend.health_items(),
-                // Computed here, on the load worker, so the directory
-                // probes never run on the Iced thread.
-                destination_suggestion:
-                    tiler_settings::diagnostics::collector::default_diagnostics_destination()
-                        .to_string_lossy()
-                        .into_owned(),
-                debug: backend
-                    .debug_logging_enabled()
-                    .map_err(|error| error.to_string()),
+            system_facts: read_sections.then(|| {
+                // Pager toggles ride the System descriptors (their only
+                // honest read); debug logging keeps its dedicated read.
+                let (top_bar_pager, replace_activities_button) =
+                    system_lane::pager_toggles_from_sections(
+                        &backend.platform_sections(SettingsPageId::System),
+                    );
+                system::SystemFacts {
+                    health: backend.health_items(),
+                    // Computed here, on the load worker, so the directory
+                    // probes never run on the Iced thread.
+                    destination_suggestion:
+                        tiler_settings::diagnostics::collector::default_diagnostics_destination()
+                            .to_string_lossy()
+                            .into_owned(),
+                    debug: backend
+                        .debug_logging_enabled()
+                        .map_err(|error| error.to_string()),
+                    top_bar_pager,
+                    replace_activities_button,
+                }
             }),
         },
         Err(error) => LoadOutcome::Failed(error.to_string()),

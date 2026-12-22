@@ -254,6 +254,19 @@ export interface RuntimeState {
     // track readiness without waiting for the next reply; the
     // pager itself no-ops when its fingerprint is unchanged.
     menuRefresh: (() => void) | null;
+    // Top-bar pager visibility entry (top-bar-pager /
+    // replace-activities-button), installed by extension.ts once
+    // the strip exists. Signal-wiring's changed handlers call it;
+    // it re-reads both own-settings booleans and applies them
+    // synchronously to the strip. Host-local only: no snapshot,
+    // capture, or rebind ever rides it.
+    pagerVisibilityRefresh: (() => void) | null;
+    // Early strip teardown entry, installed by extension.ts once
+    // the strip exists and consumed first in teardown: disposing
+    // the strip there restores Activities before any later
+    // teardown step can throw ahead of presentation disposal
+    // (presentation.dispose calls strip.dispose again, a no-op).
+    stripTeardown: (() => void) | null;
     waitEpoch: number;
     disposed: boolean;
     lastObserved: ObserveSnapshot | null;
@@ -357,6 +370,8 @@ export function createState(): RuntimeState {
         workspaceBindingsGeneration: -1,
         workspaceModes: new Map<string, "tiled" | "floating">(),
         menuRefresh: null,
+        pagerVisibilityRefresh: null,
+        stripTeardown: null,
         waitEpoch: 0,
         disposed: false,
         lastObserved: null,

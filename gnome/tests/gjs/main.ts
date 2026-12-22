@@ -93,9 +93,14 @@ export function __handlerCount(): number {
 
 export function __resetMain(): void {
     handlers.length = 0;
+    sessionHandlers.length = 0;
+    shellPanelHandlerInstalled = false;
     overview.visible = false;
     layoutManager.monitors = [];
     panel.statusArea = {};
+    sessionMode.panel = { left: ["activities"], center: ["dateMenu"], right: ["quickSettings"] };
+    sessionMode.connect = sessionConnect;
+    sessionMode.disconnect = sessionDisconnect;
     gjsFake.pagerSurfacePresent = false;
     Object.defineProperty(sessionMode, "isLocked", {
         value: false,
@@ -112,13 +117,120 @@ export function __resetMain(): void {
     gjsFake.wmNoneTokens = new Set();
 }
 
-// sessionMode.js shape: the 'user' mode by default (unlocked).
+// sessionMode.js shape: SessionMode extends the misc/signals
+// EventEmitter (not GObject): connect/disconnect by handler id,
+// `updated` emitted after the mode properties are replaced. The
+// 'user' mode by default (unlocked), listing activities left.
+interface SessionHandler {
+    id: number;
+    signal: string;
+    callback: () => void;
+}
+
+const sessionHandlers: SessionHandler[] = [];
+let nextSessionHandlerId = 1;
+
+function sessionConnect(signal: string, callback: () => void): number {
+    const id = nextSessionHandlerId;
+    nextSessionHandlerId += 1;
+    sessionHandlers.push({ id, signal, callback });
+    return id;
+}
+
+function sessionDisconnect(id: number): void {
+    const at = sessionHandlers.findIndex((h) => h.id === id);
+    if (at >= 0) {
+        sessionHandlers.splice(at, 1);
+    }
+}
+
 export const sessionMode = {
     isLocked: false,
     isGreeter: false,
     currentMode: "user",
     hasOverview: true,
+    panel: { left: ["activities"], center: ["dateMenu"], right: ["quickSettings"] } as {
+        left: string[];
+        center: string[];
+        right: string[];
+    },
+    connect: sessionConnect,
+    disconnect: sessionDisconnect,
 };
+
+export function __setSessionPanel(panel: {
+    left?: readonly string[];
+    center?: readonly string[];
+    right?: readonly string[];
+}): void {
+    sessionMode.panel = {
+        left: [...(panel.left ?? [])],
+        center: [...(panel.center ?? [])],
+        right: [...(panel.right ?? [])],
+    };
+}
+
+export function __fireSessionUpdated(): void {
+    for (const handler of [...sessionHandlers]) {
+        if (handler.signal === "updated") {
+            handler.callback();
+        }
+    }
+}
+
+export function __sessionHandlerCount(): number {
+    return sessionHandlers.length;
+}
+
+export function __setActivitiesContainer(container: unknown): void {
+    if (container === null || container === undefined) {
+        delete panel.statusArea["activities"];
+    } else {
+        panel.statusArea["activities"] = { container };
+    }
+}
+
+// Built-in panel indicators the fake Shell handler manages. Real
+// Shell hides every PANEL_ITEM_IMPLEMENTATIONS indicator, then
+// shows those the current mode lists; extension roles (the pager
+// strip, the OmniTiler menu) are never touched by it.
+const SHELL_PANEL_ROLES = ["activities", "dateMenu", "quickSettings"];
+
+function shellUpdatePanel(): void {
+    for (const role of SHELL_PANEL_ROLES) {
+        const indicator = panel.statusArea[role] as { container?: { hide?: () => void } } | undefined;
+        try {
+            indicator?.container?.hide?.();
+        } catch (error) {
+            void error;
+        }
+    }
+    const listed = [...sessionMode.panel.left, ...sessionMode.panel.center, ...sessionMode.panel.right];
+    for (const role of listed) {
+        const indicator = panel.statusArea[role] as { container?: { show?: () => void } } | undefined;
+        try {
+            indicator?.container?.show?.();
+        } catch (error) {
+            void error;
+        }
+    }
+}
+
+let shellPanelHandlerInstalled = false;
+
+// Panel constructor behaviour: connect the session handler (before
+// any extension enable) and run the initial panel update. A test
+// installs this before enable() so handler causality matches
+// Shell: the panel handler always fires first, extension handlers
+// connected later fire after it.
+export function __installShellPanelSessionHandler(): void {
+    if (shellPanelHandlerInstalled) {
+        return;
+    }
+    shellPanelHandlerInstalled = true;
+    sessionConnect("updated", shellUpdatePanel);
+    shellUpdatePanel();
+}
 
 export function __setSessionLocked(locked: boolean): void {
     sessionMode.isLocked = locked;

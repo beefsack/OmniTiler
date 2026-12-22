@@ -1,8 +1,9 @@
 // Pure pager layout: monitor-relative scaling into the shared cell
 // band, output ordering, the focus rule, and pixel-only equality.
-// Geometry cases use a 1280x720 monitor: the 26x11 band fits it at
-// scale 11/720, so the fitted monitor is 19.56x11px centered in the
-// band (fit origin x = cellX + 7.22, y = 13).
+// Geometry cases use a 1280x720 monitor: the 46x26 band (48x28 cell
+// with a 1px inset) fits it at scale 46/1280, so the fitted monitor
+// is 46x25.875px centered in the band (fit origin x = cellX + 1,
+// y = 1.0625).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
@@ -98,18 +99,61 @@ describe("buildPagerLayout miniatures", () => {
                 ["out-c", "ws-c", 2 * PAGER_CELL_WIDTH, 1, false],
             ],
         );
-        // Inside frame: relative (0,0,640,360) at scale 11/720 from the
-        // fit origin (7.22, 13) rounds outward to a 10x6 rect.
-        // Partial frame: relative (1100,550) scaled, then clipped to the
-        // fitted monitor's right/bottom edges (26.78, 24).
+        // Inside frame: relative (0,0,640,360) at scale 46/1280 from
+        // the fit origin (1, 1.0625) rounds outward to a 23x13 rect.
+        // Partial frame: relative (1100,550) scaled, then clipped to
+        // the fitted monitor's right/bottom edges (47, 26.9375).
         assert.deepEqual(cellAt(layout, 0).miniatures, [
-            { x: 7, y: 13, w: 10, h: 6, focused: false },
-            { x: 24, y: 21, w: 3, h: 3, focused: false },
+            { x: 1, y: 1, w: 23, h: 13, focused: false },
+            { x: 40, y: 20, w: 7, h: 7, focused: false },
         ]);
         assert.deepEqual(cellAt(layout, 1).miniatures, [
-            { x: 7 + PAGER_CELL_WIDTH, y: 13, w: 10, h: 6, focused: false },
+            { x: 1 + PAGER_CELL_WIDTH, y: 1, w: 23, h: 13, focused: false },
         ]);
         assert.deepEqual(cellAt(layout, 2).miniatures, []);
+    });
+
+    it("fits a full 16:9 monitor to the full-height band inside the 1px inset", () => {
+        assert.equal(PAGER_CELL_WIDTH, 48);
+        assert.equal(PAGER_HEIGHT, 28);
+        const layout = buildPagerLayout(
+            [row("out-a", [ws({ id: "ws-a", windows: [win("full", [100, 50, 1280, 720])] })])],
+            "",
+            geoMap({ "out-a": MONITOR }),
+            undefined,
+        );
+        // Scale 46/1280: the fitted monitor is 46x25.875 centred in
+        // the 46x26 band at (1, 1), so the full frame rounds outward
+        // to the whole band interior on every side.
+        assert.deepEqual(cellAt(layout, 0).miniatures, [
+            { x: 1, y: 1, w: 46, h: 26, focused: false },
+        ]);
+    });
+
+    it("centres a portrait monitor in the band and scales its frames into it", () => {
+        const layout = buildPagerLayout(
+            [
+                row("portrait", [
+                    ws({
+                        id: "ws-p",
+                        windows: [
+                            win("full", [0, 0, 720, 1280]),
+                            win("quarter", [360, 640, 360, 640]),
+                        ],
+                    }),
+                ]),
+            ],
+            "",
+            geoMap({ portrait: { x: 0, y: 0, w: 720, h: 1280 } }),
+            undefined,
+        );
+        // Scale 26/1280 (height-bound): the fitted monitor is
+        // 14.625x26, centred horizontally in the 46px band at
+        // x = 16.6875, y = 1, so the full frame rounds to x 16..32.
+        assert.deepEqual(cellAt(layout, 0).miniatures, [
+            { x: 16, y: 1, w: 16, h: 26, focused: false },
+            { x: 24, y: 14, w: 8, h: 13, focused: false },
+        ]);
     });
 
     it("paints no miniatures for unreadable geometry", () => {

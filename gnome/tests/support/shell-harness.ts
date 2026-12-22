@@ -95,6 +95,8 @@ const SETTINGS_BOOL_DEFAULTS: Record<string, boolean> = {
     "border-use-theme": true,
     "drag-preview-enabled": true,
     "pager-highlight-use-theme": true,
+    "top-bar-pager": true,
+    "replace-activities-button": true,
 };
 
 const SETTINGS_INT_DEFAULTS: Record<string, number> = {

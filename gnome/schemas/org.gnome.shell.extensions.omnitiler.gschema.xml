@@ -107,6 +107,14 @@
       <default>true</default>
       <summary>Use system accent for pager highlight</summary>
     </key>
+    <key name="top-bar-pager" type="b">
+      <default>true</default>
+      <summary>Show the top-bar workspace pager</summary>
+    </key>
+    <key name="replace-activities-button" type="b">
+      <default>true</default>
+      <summary>Replace the Activities button with the top-bar pager</summary>
+    </key>
     <key name="first-run-completed" type="b">
       <default>false</default>
       <summary>First run completed</summary>

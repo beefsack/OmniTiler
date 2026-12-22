@@ -1,5 +1,6 @@
-//! System page: host health summary, the debug-logging toggle, and
-//! the diagnostics export (build preview, save, reveal/copy).
+//! System page: host health summary, the top-bar pager toggles, the
+//! debug-logging toggle, and the diagnostics export (build preview,
+//! save, reveal/copy).
 
 use iced::widget::{Column, Row, button, container, text, text_input, toggler};
 use iced::{Alignment, Element, Font, Length};
@@ -27,16 +28,22 @@ const COPY_SAVED_PATH_ID: &str = "system-copy-saved-path";
 const OPEN_LOGS_ID: &str = "system-open-logs";
 const REDACT_TOGGLE_ID: &str = "system-redact-app-names";
 const DEBUG_TOGGLE_ID: &str = "system-debug-logging";
+const TOP_BAR_PAGER_TOGGLE_ID: &str = "system-top-bar-pager";
+const REPLACE_ACTIVITIES_TOGGLE_ID: &str = "system-replace-activities-button";
 
-/// Whole System page body: health card, debug-logging card, and the
-/// diagnostics export card.
+/// Whole System page body: health card, top-bar pager card (only on
+/// hosts whose descriptors reported pager support), debug-logging
+/// card, and the diagnostics export card.
 pub(super) fn system_page(state: &State) -> Element<'static, Message> {
     let sys_state = state.system();
     let mut content = Column::new()
         .width(Length::Fill)
         .spacing(16.0)
-        .push(health_card(state))
-        .push(debug_card(state));
+        .push(health_card(state));
+    if sys_state.pager_supported() {
+        content = content.push(pager_card(state));
+    }
+    content = content.push(debug_card(state));
 
     let mut export = Column::new()
         .width(Length::Fill)
@@ -264,13 +271,19 @@ fn debug_card(state: &State) -> Element<'static, Message> {
                 .width(Length::Fill)
                 .spacing(10.0)
                 .align_y(Alignment::Center);
-            if state.debug_toggle_admissible() {
+            if state.host_toggle_admissible() {
                 row = row.push(
-                    focusable(
-                        toggler(*value).on_toggle(|new| sys(system::Message::DebugToggle(new))),
-                    )
+                    focusable(toggler(*value).on_toggle(|new| {
+                        sys(system::Message::HostToggle(
+                            system::DEBUG_LOGGING_FIELD_ID,
+                            new,
+                        ))
+                    }))
                     .id(DEBUG_TOGGLE_ID)
-                    .on_activate(sys(system::Message::DebugToggle(!*value))),
+                    .on_activate(sys(system::Message::HostToggle(
+                        system::DEBUG_LOGGING_FIELD_ID,
+                        !*value,
+                    ))),
                 );
             } else {
                 row = row.push(text(if *value { "On" } else { "Off" }).size(13.0));
@@ -278,7 +291,7 @@ fn debug_card(state: &State) -> Element<'static, Message> {
             if *value {
                 row = row.push(badge_chip("Active", HealthSeverity::Advisory));
             }
-            if sys_state.debug_busy() {
+            if sys_state.host_busy() {
                 row = row.push(text("Saving...").size(13.0).style(muted_text));
             }
             body = body.push(row);
@@ -316,7 +329,94 @@ fn debug_card(state: &State) -> Element<'static, Message> {
             );
         }
     }
-    if let Some(error) = sys_state.error() {
+    if let Some(error) = sys_state.error_for(system::DEBUG_LOGGING_FIELD_ID) {
+        body = body.push(text(error.to_owned()).size(13.0).style(muted_text));
+    }
+    container(body)
+        .width(Length::Fill)
+        .padding(16.0)
+        .style(card_style)
+        .into()
+}
+
+/// Top-bar pager card: the two GNOME host toggles. Rendered only
+/// when the host's System descriptors reported pager support (see
+/// `pager_supported`); each supported field shows its verified
+/// value, or Unavailable after a failed read. Unsupported fields
+/// render no row.
+fn pager_card(state: &State) -> Element<'static, Message> {
+    let sys_state = state.system();
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .spacing(8.0)
+        .push(text("Top-bar pager").size(16.0).font(bold()))
+        .push(
+            text("Workspace pager in the top bar. Applies live via GSettings.")
+                .size(13.0)
+                .style(muted_text),
+        );
+    for (label, value, field_id, toggle_id) in [
+        (
+            "Top-bar pager",
+            sys_state.top_bar_pager(),
+            system::TOP_BAR_PAGER_FIELD_ID,
+            TOP_BAR_PAGER_TOGGLE_ID,
+        ),
+        (
+            "Replace Activities button",
+            sys_state.replace_activities_button(),
+            system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+            REPLACE_ACTIVITIES_TOGGLE_ID,
+        ),
+    ] {
+        match value {
+            Some(Ok(Some(on))) => {
+                let mut row = Row::new()
+                    .width(Length::Fill)
+                    .spacing(10.0)
+                    .align_y(Alignment::Center);
+                if state.host_toggle_admissible() {
+                    row =
+                        row.push(
+                            focusable(toggler(*on).on_toggle(move |new| {
+                                sys(system::Message::HostToggle(field_id, new))
+                            }))
+                            .id(toggle_id)
+                            .on_activate(sys(system::Message::HostToggle(field_id, !*on))),
+                        );
+                } else {
+                    row = row.push(text(if *on { "On" } else { "Off" }).size(13.0));
+                }
+                row = row.push(text(label.to_owned()).size(13.0));
+                if sys_state.host_busy() {
+                    row = row.push(text("Saving...").size(13.0).style(muted_text));
+                }
+                body = body.push(row);
+            }
+            Some(Err(_)) => {
+                body = body.push(
+                    Row::new()
+                        .width(Length::Fill)
+                        .spacing(10.0)
+                        .align_y(Alignment::Center)
+                        .push(badge_chip("Unavailable", HealthSeverity::Advisory))
+                        .push(
+                            text(format!("{label} state could not be read."))
+                                .size(13.0)
+                                .style(muted_text),
+                        ),
+                );
+            }
+            // Unsupported (`Ok(None)`) or not loaded: no row at all.
+            // The card itself is only rendered when a descriptor
+            // reported support, so other hosts never see this text.
+            _ => {}
+        }
+    }
+    if let Some(error) = sys_state
+        .error_for(system::TOP_BAR_PAGER_FIELD_ID)
+        .or_else(|| sys_state.error_for(system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID))
+    {
         body = body.push(text(error.to_owned()).size(13.0).style(muted_text));
     }
     container(body)
@@ -347,6 +447,14 @@ mod tests {
     use tiler_settings::storage::{LoadedSettings, SettingsSource};
 
     fn ready_state(debug: Result<Option<bool>, String>) -> State {
+        ready_state_with_pager(debug, Ok(Some(true)), Ok(Some(true)))
+    }
+
+    fn ready_state_with_pager(
+        debug: Result<Option<bool>, String>,
+        top_bar_pager: Result<Option<bool>, String>,
+        replace_activities_button: Result<Option<bool>, String>,
+    ) -> State {
         let mut state = State::default();
         state.apply(Message::LoadFinished {
             purpose: LoadPurpose::Initial,
@@ -364,6 +472,8 @@ mod tests {
                     health: Vec::new(),
                     destination_suggestion: "/tmp/suggested.zip".to_owned(),
                     debug,
+                    top_bar_pager,
+                    replace_activities_button,
                 }),
             },
         });
@@ -511,10 +621,13 @@ mod tests {
             OPEN_LOGS_ID,
             REDACT_TOGGLE_ID,
             DEBUG_TOGGLE_ID,
+            TOP_BAR_PAGER_TOGGLE_ID,
+            REPLACE_ACTIVITIES_TOGGLE_ID,
         ] {
             assert!(ids.contains(&Id::new(id)), "{id}");
         }
-        // One button plus both toggler inversions (both read off).
+        // One button plus the toggler inversions (debug reads off,
+        // both pager toggles read on).
         assert!(matches!(
             activated(&mut page, BUILD_PREVIEW_ID),
             system::Message::BuildExport
@@ -525,8 +638,52 @@ mod tests {
         ));
         assert!(matches!(
             activated(&mut page, DEBUG_TOGGLE_ID),
-            system::Message::DebugToggle(true)
+            system::Message::HostToggle(id, true)
+                if id == system::DEBUG_LOGGING_FIELD_ID
         ));
+        assert!(matches!(
+            activated(&mut page, TOP_BAR_PAGER_TOGGLE_ID),
+            system::Message::HostToggle(id, false)
+                if id == system::TOP_BAR_PAGER_FIELD_ID
+        ));
+        assert!(matches!(
+            activated(&mut page, REPLACE_ACTIVITIES_TOGGLE_ID),
+            system::Message::HostToggle(id, false)
+                if id == system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID
+        ));
+    }
+
+    #[test]
+    fn pager_card_hidden_on_hosts_without_pager_descriptors() {
+        // Non-GNOME shared UI: no pager descriptors reported support,
+        // so the card (and its text and foci) must not render at all.
+        // `pager_supported` is the evidence the gate is closed; the
+        // focus checks are the evidence no control is exposed.
+        let state = ready_state_with_pager(Ok(None), Ok(None), Ok(None));
+        assert!(!state.system().pager_supported());
+        let mut page = Page::new(&state);
+        refused(&mut page, TOP_BAR_PAGER_TOGGLE_ID);
+        refused(&mut page, REPLACE_ACTIVITIES_TOGGLE_ID);
+
+        // No load facts at all (backend not composed on this host):
+        // same closed gate, no pager foci.
+        let state = State::default();
+        assert!(!state.system().pager_supported());
+        let mut page = Page::new(&state);
+        refused(&mut page, TOP_BAR_PAGER_TOGGLE_ID);
+        refused(&mut page, REPLACE_ACTIVITIES_TOGGLE_ID);
+
+        // Failed GNOME reads: descriptors were present, so support
+        // stays open (Unavailable rows, no toggler foci).
+        let state = ready_state_with_pager(
+            Ok(Some(false)),
+            Err("boom".to_owned()),
+            Err("boom".to_owned()),
+        );
+        assert!(state.system().pager_supported());
+        let mut page = Page::new(&state);
+        refused(&mut page, TOP_BAR_PAGER_TOGGLE_ID);
+        refused(&mut page, REPLACE_ACTIVITIES_TOGGLE_ID);
     }
 
     #[test]
@@ -539,6 +696,8 @@ mod tests {
             SAVE_EXPORT_ID,
             REDACT_TOGGLE_ID,
             DEBUG_TOGGLE_ID,
+            TOP_BAR_PAGER_TOGGLE_ID,
+            REPLACE_ACTIVITIES_TOGGLE_ID,
         ] {
             refused(&mut page, id);
         }

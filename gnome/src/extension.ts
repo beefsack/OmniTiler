@@ -29,6 +29,7 @@ import {
     clearRetained,
     createState,
     disconnectDebugLoggingGate,
+    extensionBoolTriIn,
     gnomeCapabilities,
     gnomeIdentity,
     readExtensionBool,
@@ -216,8 +217,15 @@ export default class OmnitilerExtension extends Extension {
             }
         };
         const stripHost = pagerStripHost(state);
+        // Own-settings visibility preferences (schema defaults
+        // true): an unreadable read keeps the shipped default
+        // rather than hiding the strip on a settings hiccup.
+        const readPagerPreference = (key: string): boolean =>
+            extensionBoolTriIn(state.extensionSettings, key) ?? true;
         const pagerStrip = new GnomePagerStrip({
             logger: state.log,
+            enabled: readPagerPreference("top-bar-pager"),
+            replaceActivities: readPagerPreference("replace-activities-button"),
             workspaceBound: pagerWorkspaceBound,
             onWorkspaceActivate: pagerOnWorkspaceActivate,
             generation: pagerGeneration,
@@ -225,6 +233,28 @@ export default class OmnitilerExtension extends Extension {
             primaryOutput: stripHost.primaryOutput,
             primaryOnly: stripHost.primaryOnly,
         });
+        // Live visibility lane, installed before attach: the
+        // changed-signal handlers (and the read-after-wiring
+        // re-read below) re-read both keys from the same settings
+        // object and apply synchronously. Host-local only: the
+        // app menu surface is never touched here.
+        state.pagerVisibilityRefresh = (): void => {
+            try {
+                pagerStrip.setVisibility(
+                    readPagerPreference("top-bar-pager"),
+                    readPagerPreference("replace-activities-button"),
+                );
+            } catch (error) {
+                void error;
+            }
+        };
+        state.stripTeardown = (): void => {
+            try {
+                pagerStrip.dispose();
+            } catch (error) {
+                void error;
+            }
+        };
         // Independent attach attempts: either surface may fail
         // without taking the other down, and both are disposed
         // on every teardown path below.
@@ -251,6 +281,8 @@ export default class OmnitilerExtension extends Extension {
         } catch (error) {
             void error;
             state.presentation = null;
+            state.pagerVisibilityRefresh = null;
+            state.stripTeardown = null;
             try {
                 topBarPager.dispose();
             } catch (disposeError) {
@@ -366,6 +398,11 @@ export default class OmnitilerExtension extends Extension {
         if (refreshStateAppearance(state)) {
             state.presentation?.restyleAppearance();
         }
+        // Read-after-connect for pager visibility, same race as
+        // appearance above: a change landing between the
+        // enable-time seed and wiring is picked up here, and any
+        // later change arrives through the connected handlers.
+        state.pagerVisibilityRefresh?.();
         // Owned logind PrepareForSleep subscription, live before
         // the initial bind can race a sleep edge. Async system-bus
         // acquisition only; failure is fail-open (no subscription,
@@ -395,7 +432,20 @@ export default class OmnitilerExtension extends Extension {
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        // Strip first: its disposal restores Activities, so no
+        // later teardown throw (however guarded the steps below
+        // are) can strand it hidden ahead of presentation
+        // disposal. Presentation disposal re-calls strip.dispose,
+        // which is a no-op by then.
+        const stripTeardown = state.stripTeardown;
+        state.stripTeardown = null;
+        try {
+            stripTeardown?.();
+        } catch (error) {
+            void error;
+        }
         state.menuRefresh = null;
+        state.pagerVisibilityRefresh = null;
         disconnectDebugLoggingGate(state);
         // Logind first: cancelling a pending acquisition and
         // unsubscribing fences every stale callback before any

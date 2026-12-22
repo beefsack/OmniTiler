@@ -10,8 +10,9 @@
 //!
 //! Keybindings is a live staged page (manual chord editing with explicit
 //! Preview/Confirm Apply and Restore; see `keybindings`). System is a
-//! live page (health summary, debug-logging toggle, diagnostics export;
-//! see `system`). Apps & Gaming is reachable in the nav rail but renders
+//! live page (health summary, top-bar pager toggles, debug-logging
+//! toggle, diagnostics export; see `system`). Apps & Gaming is
+//! reachable in the nav rail but renders
 //! an honest "not available in this build yet" card: this slice has no
 //! real controls for it, so none are faked.
 //!

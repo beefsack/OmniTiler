@@ -12,6 +12,8 @@ export class Widget {
     destroyed = false;
     parent: unknown = null;
     visible = true;
+    showCalls = 0;
+    hideCalls = 0;
     reactive = true;
     style: string | null = null;
     positionX = 0;
@@ -37,10 +39,12 @@ export class Widget {
     }
 
     show(): void {
+        this.showCalls += 1;
         this.visible = true;
     }
 
     hide(): void {
+        this.hideCalls += 1;
         this.visible = false;
     }
 
@@ -106,7 +110,8 @@ export interface RecordedCairoCall {
 
 // Recording Cairo context mirroring the GJS repaint surface the
 // strip paints through: every method appends to `calls`, text
-// extents are a stable 6px-per-character approximation, and
+// extents are a stable 6px-per-character approximation with a
+// non-zero bearing and height (like `cairo_text_extents`), and
 // `$dispose()` counts disposals exactly like the native context
 // contract the strip honours.
 export class CairoContext {
@@ -132,9 +137,21 @@ export class CairoContext {
     lineTo(x: number, y: number): void { this.record("lineTo", [x, y]); }
     stroke(): void { this.record("stroke", []); }
     setFontSize(size: number): void { this.record("setFontSize", [size]); }
-    textExtents(text: string): { width: number } {
+    selectFontFace(family: string, slant: number, weight: number): void {
+        this.record("selectFontFace", [family, slant, weight]);
+    }
+    textExtents(text: string): {
+        xBearing: number; yBearing: number; width: number; height: number; xAdvance: number; yAdvance: number;
+    } {
         this.record("textExtents", [text]);
-        return { width: text.length * 6 };
+        return {
+            xBearing: 1,
+            yBearing: -8,
+            width: text.length * 6,
+            height: 9,
+            xAdvance: text.length * 6 + 2,
+            yAdvance: 0,
+        };
     }
     showText(text: string): void { this.record("showText", [text]); }
     "$dispose"(): void {
