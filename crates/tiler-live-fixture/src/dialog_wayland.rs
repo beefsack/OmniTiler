@@ -94,7 +94,7 @@ impl Dispatch<WlRegistry, (), DialogState> for DialogState {
             } if interface == "xdg_wm_dialog_v1" => {
                 state.wm_dialog_name = Some(name);
                 if version >= 1 {
-                    let bound: XdgWmDialogV1 = registry.bind(1, name, qh, ());
+                    let bound: XdgWmDialogV1 = registry.bind(name, 1, qh, ());
                     // A failed bind yields an inert proxy; never store
                     // one as if the global were usable.
                     if bound.is_alive() {
