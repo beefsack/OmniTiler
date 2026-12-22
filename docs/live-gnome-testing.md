@@ -697,6 +697,21 @@ With dynamic workspaces off, Mutter saves the new count to the user's
 added or removed. Capture that key's user value before a static-roster leg and
 restore it at teardown.
 
+### 2026-12-22: Private devkit, static workspace roster
+
+Unscoped build of
+[`bd97d87c`](https://github.com/beefsack/OmniTiler/commit/bd97d87cb8284417f74ab46f51ea1d276b42b8e1)
+in private two-output GNOME 51.1 devkits, run once per
+`workspaces-only-on-primary` value with the same results. Dynamic workspaces
+were confirmed off inside the Shell, with four native workspaces, before the
+extension was enabled.
+
+| Leg | Result |
+| --- | --- |
+| Occupied and emptied workspaces | Pass: a workspace survived while one fixture remained on it and was removed once the last fixture left. The active workspace and the secondary fixture did not move. |
+| Configured workspace count | Failed: enabling the extension reduced four workspaces to two without any user action, and `num-workspaces` changed from 4 to 2. |
+| Pinned window size | Unverified: neither Clutter virtual keys nor a private Mutter RemoteDesktop session triggered the extension's shortcuts. |
+
 ### 2026-12-22: Private devkit, full Settings
 
 One private GNOME 51.1 devkit per run, with product input sent only through
