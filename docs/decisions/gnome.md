@@ -54,3 +54,10 @@
 - Rejected: enabling writes without verified recovery, or relying on `disable()` alone for restore.
 - Assumes / revisit if: investigate Option 2 after 0.1: check GJS exposure of `meta_window_get_layer()` and `meta_window_get_client_type()` across GNOME 48-50 to establish safe Wayland and XWayland eligibility, rather than adding `below` to unavailable facts. Use one clean `GnomePreimage` schema, with no dual-shape parser. Every [GN5 fallback](../porting/lock-retention.md) or other fresh handshake loses core ownership and would strand a surviving project-owned `above:true` as pre-existing unless adapter-side [R12 recovery](contract.md#native-writes-difficult-to-undo-r12) runs on each fresh handshake before ordinary Above writes. Restore only verified leftovers and prove recovery and fullscreen safety live before advertising writes.
 - Status: User 2026-12-20 (external review agreement).
+
+### GNOME top-bar pager
+- Decision: A panel item separate from the app icon, on the left of the top bar. It shows every output in one strip, because GNOME has a single top bar, ordered left to right by monitor position with separators. Each cell has the workspace number and plain window rectangles scaled to its output. The current workspace is filled with the system accent; the focused window uses the pager highlight. Clicks act only on a workspace proven current. It redraws only when something visible changes and does no work while hidden. No cell limit, compact mode or setting at first.
+- Why: keeps workspaces visible at a glance as on the other platforms, within [Efficiency](../principles.md#efficiency) and [Gaming Compatibility](../principles.md#gaming-compatibility).
+- Rejected: replacing the app icon with the strip; an overlay outside the panel.
+- Assumes / revisit if: live use shows the strip crowding the clock with many workspaces across several outputs.
+- Status: active, User 2026-12-22.

@@ -76,18 +76,27 @@
 - Status: active, 2026-09-28; amended User 2026-12-11 (J1 event-driven snapshot validity)
 - Evidence: [tray implementation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/kde-settings-core-catalog.md), [live J1 evidence](../changes/kde-event-driven-idle.md).
 
+### Shared app menu
+- Decision: Every platform uses the same items, order and labels: conflict warning (only when there is one), status, `Tile current workspace`, `New workspaces: Tiled` / `New workspaces: Floating`, workspaces grouped by output, `Settings...`, and `Quit` where supported. Only the conflict label may name the platform. An item is disabled when its state is unknown. Core defines the labels, order and state rules; GNOME's copy is tested against the same fixture. Windows `Stop` becomes `Quit`; the `omnitiler stop` command is unchanged. The KDE workspace list needs a new tray route and is decided separately.
+- Quit: Windows and macOS only. KDE and GNOME omit it because the desktop owns the component's lifecycle: KWin reloads enabled scripts on config changes, and disabling a GNOME extension persists across logins. Use the desktop's own extension or script settings there.
+- Why: [Consistency](../principles.md#consistency); separately maintained menus had already drifted in wording, order and content.
+- Rejected: composing the menu in the broker (puts UI text in the world contract); `Quit` on KDE and GNOME as a persistent disable (same word, different behaviour); per-platform labels without a shared check.
+- Assumes / revisit if: either Linux host gains a session-only stop.
+- Status: active, User 2026-12-22.
+- Evidence: KWin `v6.8.1:src/scripting/scripting.cpp` connects `Workspace::configChanged` to `Scripting::start`, which loads every enabled script.
+
 ### Windows tray, pager and first run
-- Decision: One normal owner owns one official Shell_NotifyIcon icon with stable GUID; both clicks open menu. TaskbarCreated revalidates/re-adds it; proof owners never create tray/prompt. Menu has conflict row, status, workspace tiling, new-workspace default, Settings and Stop; Settings/conflict open singleton UI, Stop tears down and deletes icon with recovery-lease dead-owner cleanup. Explorer may initially place icon in overflow. Stop menu handler uses 50ms menu-thread check and EndMenu.
+- Decision: One normal owner owns one official Shell_NotifyIcon icon with stable GUID; both clicks open menu. TaskbarCreated revalidates/re-adds it; proof owners never create tray/prompt. Menu follows the [shared app menu](#shared-app-menu); Settings/conflict open singleton UI, Quit tears down and deletes icon with recovery-lease dead-owner cleanup. Explorer may initially place icon in overflow. Quit menu handler uses 50ms menu-thread check and EndMenu.
 - Why: not recorded.
 - Assumes / revisit if: tray pager remains single-output stopgap; embedded taskbar pager is separate. Tray number/menu stays available when taskbar pager suppressed.
-- Status: active, 2026-10-17
+- Status: active, 2026-10-17; amended User 2026-12-22 (shared app menu)
 - Evidence: [tray](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-tray-first-run.md).
 
 ### Windows tray workspace pager
-- Decision: Tray icon overlays focused-output active workspace number on existing glyph, preserving warning badge. Menu adds plain `Workspace N` row for each focused-output workspace in order before Settings; active row radio-checked. Both left/right click retain existing menu; no popup, app icons or urgency. Existing tray remains for settings/toggles.
+- Decision: Tray icon overlays focused-output active workspace number on existing glyph, preserving warning badge. Menu workspace rows follow the [shared app menu](#shared-app-menu), grouped by output; active rows checked. Both left/right click retain existing menu; no popup, app icons or urgency. Existing tray remains for settings/toggles.
 - Why: not recorded.
 - Assumes / revisit if: this is single-output native accepted stopgap, distinct from visual taskbar pager.
-- Status: active, 2026-10-15
+- Status: active, 2026-10-15; amended User 2026-12-22 (shared app menu)
 - Evidence: [tray evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-tray-first-run.md).
 
 ### Windows taskbar pager placement and geometry
