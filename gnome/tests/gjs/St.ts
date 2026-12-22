@@ -400,6 +400,44 @@ export class Label extends FakeLabel {
     }
 }
 
-const StDefault = { Widget, BoxLayout, Bin, Icon, Label, DrawingArea };
+// St.ThemeContext fake: a singleton mirroring st-theme-context.c
+// (`scale_factor` property, "changed" emitted on factor, font,
+// icon-theme and resolution changes). `get_for_stage` returns
+// the fake record's context (null when unreadable); production
+// converts actor units by this factor alone.
+export class FakeThemeContext {
+    scale_factor = 1;
+    private readonly handlers = new Map<number, () => void>();
+    private nextHandlerId = 1;
+
+    connect(_signal: string, callback: () => void): number {
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        this.handlers.set(id, callback);
+        return id;
+    }
+
+    disconnect(id: number): void {
+        this.handlers.delete(id);
+    }
+
+    fireChanged(): void {
+        for (const callback of [...this.handlers.values()]) {
+            callback();
+        }
+    }
+
+    handlerCount(): number {
+        return this.handlers.size;
+    }
+}
+
+const themeContext = {
+    get_for_stage(_stage: unknown): unknown {
+        return gjsFake.themeContext;
+    },
+};
+
+const StDefault = { Widget, BoxLayout, Bin, Icon, Label, DrawingArea, ThemeContext: themeContext };
 
 export default StDefault;

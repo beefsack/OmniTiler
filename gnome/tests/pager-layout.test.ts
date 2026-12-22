@@ -177,6 +177,57 @@ describe("buildPagerLayout miniatures", () => {
         const layout = buildPagerLayout([], "", geoMap({}), undefined);
         assert.deepEqual(layout, { width: 0, height: PAGER_HEIGHT, cells: [], separators: [] });
     });
+
+    it("scales every extent by the theme factor at factor 2, identities unchanged", () => {
+        const rows = [
+            row("b", [ws({ id: "ws-b1", windows: [win("win-b", [0, 0, 1920, 1080])] })]),
+            row("a", [
+                ws({
+                    id: "ws-a1", current: true, containsFocused: true,
+                    windows: [win("win-a", [100, 50, 1280, 720])],
+                }),
+                ws({ id: "ws-a2" }),
+            ]),
+        ];
+        const geometries = geoMap({
+            a: MONITOR,
+            b: { x: 1380, y: 50, w: 1920, h: 1080 },
+        });
+        const base = buildPagerLayout(rows, "win-a", geometries, "a");
+        const scaled = buildPagerLayout(rows, "win-a", geometries, "a", 2);
+        assert.equal(scaled.width, base.width * 2);
+        assert.equal(scaled.height, base.height * 2);
+        assert.deepEqual(scaled.separators, base.separators.map((x) => x * 2));
+        assert.deepEqual(
+            scaled.cells.map((cell) => [cell.out, cell.ws, cell.x, cell.number, cell.current]),
+            base.cells.map((cell) => [cell.out, cell.ws, cell.x * 2, cell.number, cell.current]),
+        );
+        // Miniature pixel extents double; focus identity and window
+        // identity are factor-invariant.
+        for (const [index, cell] of scaled.cells.entries()) {
+            const baseCell = base.cells[index] as (typeof base.cells)[number];
+            assert.equal(cell.miniatures.length, baseCell.miniatures.length);
+            for (const [miniIndex, mini] of cell.miniatures.entries()) {
+                const baseMini = baseCell.miniatures[miniIndex] as (typeof baseCell.miniatures)[number];
+                assert.equal(mini.x, baseMini.x * 2);
+                assert.equal(mini.y, baseMini.y * 2);
+                assert.equal(mini.w, baseMini.w * 2);
+                assert.equal(mini.h, baseMini.h * 2);
+                assert.equal(mini.focused, baseMini.focused);
+                assert.equal(mini.win, baseMini.win);
+                if (baseMini.icon !== null) {
+                    assert.notEqual(mini.icon, null);
+                    assert.equal(mini.icon?.x, baseMini.icon.x * 2);
+                    assert.equal(mini.icon?.y, baseMini.icon.y * 2);
+                    assert.equal(mini.icon?.w, baseMini.icon.w * 2);
+                    assert.equal(mini.icon?.h, baseMini.icon.h * 2);
+                } else {
+                    assert.equal(mini.icon, null, "below-fit stays below-fit at factor 2");
+                }
+            }
+        }
+        assert.equal(pagerLayoutsEqual(base, scaled), false, "factor change is a visible change");
+    });
 });
 
 describe("buildPagerLayout output order", () => {
@@ -313,6 +364,16 @@ describe("pagerIconRectForMiniature", () => {
         // Height-bound and width-bound sides follow the short axis.
         assert.deepEqual(pagerIconRectForMiniature(0, 0, 40, 14), { x: 15, y: 2, w: 10, h: 10 });
         assert.deepEqual(pagerIconRectForMiniature(0, 0, 14, 40), { x: 2, y: 15, w: 10, h: 10 });
+    });
+
+    it("scales inset and thresholds by the factor", () => {
+        // 24x24 actor units at factor 2 is the 12x12 base fit:
+        // usable 16x16, side 16, centred.
+        assert.deepEqual(pagerIconRectForMiniature(0, 0, 24, 24, 2), { x: 4, y: 4, w: 16, h: 16 });
+        assert.deepEqual(pagerIconRectForMiniature(10, 10, 92, 52, 2), { x: 40, y: 20, w: 32, h: 32 });
+        // One actor unit under the scaled fit still omits.
+        assert.equal(pagerIconRectForMiniature(0, 0, 22, 52, 2), null);
+        assert.equal(pagerIconRectForMiniature(0, 0, 52, 22, 2), null);
     });
 });
 

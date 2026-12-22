@@ -17,8 +17,23 @@
 
 import type { WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
 
+// Layout values are actor units. The base cell (48x28) is authored
+// at theme scale factor 1 and multiplied by the live factor
+// (presentation.ts `themeScaleFactor`: `StThemeContext.scale-factor`
+// for the stage, falling back to 1 when unreadable), so at factor 2
+// the strip allocates and paints at twice the base size while every
+// decision stays identical. GNOME 51.2 (`src/st/st-theme-node.c`
+// `get_length_from_term_int`, `src/st/st-drawing-area.c`
+// `cairo_surface_set_device_scale`): CSS px lengths round-trip
+// through the same factor, and DrawingArea Cairo paints in actor
+// units - so CSS lengths divide by the factor
+// (`cssPxFromActorUnits`), never the reverse.
+export function scaleActorUnits(value: number, scaleFactor: number): number {
+    return value * scaleFactor;
+}
+
 // Fixed logical cell width: every cell is exactly this wide, so hit
-// testing is plain division against PAGER_CELL_WIDTH.
+// testing is plain division against the scaled cell width.
 export const PAGER_CELL_WIDTH = 48;
 // Logical strip height in the same drawing-area pixels.
 export const PAGER_HEIGHT = 28;
@@ -27,8 +42,12 @@ export const PAGER_HEIGHT = 28;
 // pixels relative to the cell's left edge: a 1px inset on every side,
 // so the band is the full cell height minus the inset (26px).
 const MINIATURE_BAND_INSET = 1;
-const MINIATURE_BAND_Y = MINIATURE_BAND_INSET;
-const MINIATURE_BAND_HEIGHT = PAGER_HEIGHT - MINIATURE_BAND_INSET * 2;
+
+// Icon fit thresholds in base (factor-1) units; actor-unit extents
+// scale by the factor at layout.
+const MINIATURE_ICON_INSET = 2;
+export const PAGER_ICON_MIN_SIDE = 8;
+export const PAGER_ICON_MAX_SIDE = 16;
 
 export interface PagerOutputGeometry {
     readonly x: number;
@@ -65,23 +84,25 @@ export interface PagerMiniatureLayout {
 // Windows miniature icon sizing (`pager_icons.rs`
 // `icon_rect_for_mini` at 96 DPI, i.e. logical px here): the usable
 // area is the miniature minus border plus padding (2px on every
-// side); artwork needs at least 8px and caps at 16px.
-const MINIATURE_ICON_INSET = 2;
-export const PAGER_ICON_MIN_SIDE = 8;
-export const PAGER_ICON_MAX_SIDE = 16;
-
+// side); artwork needs at least 8px and caps at 16px. Actor-unit
+// extents scale the inset and thresholds by the factor; at factor
+// 1 this is the base math verbatim.
 export function pagerIconRectForMiniature(
     x: number,
     y: number,
     w: number,
     h: number,
+    scaleFactor = 1,
 ): PagerMiniatureIconLayout | null {
-    const availW = w - MINIATURE_ICON_INSET * 2;
-    const availH = h - MINIATURE_ICON_INSET * 2;
-    if (availW < PAGER_ICON_MIN_SIDE || availH < PAGER_ICON_MIN_SIDE) {
+    const inset = MINIATURE_ICON_INSET * scaleActorUnits(1, scaleFactor);
+    const minSide = scaleActorUnits(PAGER_ICON_MIN_SIDE, scaleFactor);
+    const maxSide = scaleActorUnits(PAGER_ICON_MAX_SIDE, scaleFactor);
+    const availW = w - inset * 2;
+    const availH = h - inset * 2;
+    if (availW < minSide || availH < minSide) {
         return null;
     }
-    const side = Math.min(PAGER_ICON_MAX_SIDE, availW, availH);
+    const side = Math.min(maxSide, availW, availH);
     return {
         x: x + Math.floor((w - side) / 2),
         y: y + Math.floor((h - side) / 2),
@@ -171,14 +192,16 @@ function layoutMiniatures(
     geometry: PagerOutputGeometry | undefined,
     foreground: string,
     cellX: number,
+    scaleFactor: number,
 ): readonly PagerMiniatureLayout[] {
     if (geometry === undefined || workspace.windows.length === 0) {
         return [];
     }
-    const bandX = cellX + MINIATURE_BAND_INSET;
-    const bandY = MINIATURE_BAND_Y;
-    const bandW = PAGER_CELL_WIDTH - MINIATURE_BAND_INSET * 2;
-    const bandH = MINIATURE_BAND_HEIGHT;
+    const inset = scaleActorUnits(MINIATURE_BAND_INSET, scaleFactor);
+    const bandX = cellX + inset;
+    const bandY = inset;
+    const bandW = scaleActorUnits(PAGER_CELL_WIDTH, scaleFactor) - inset * 2;
+    const bandH = scaleActorUnits(PAGER_HEIGHT, scaleFactor) - inset * 2;
     // Aspect-fit the full monitor geometry, centered, into the band.
     const scale = Math.min(bandW / geometry.w, bandH / geometry.h);
     const fitW = geometry.w * scale;
@@ -224,7 +247,7 @@ function layoutMiniatures(
             h: miniH,
             focused: workspace.containsFocused && foreground !== "" && window.win === foreground,
             win: window.win,
-            icon: pagerIconRectForMiniature(x, y, miniW, miniH),
+            icon: pagerIconRectForMiniature(x, y, miniW, miniH, scaleFactor),
         });
     }
     return miniatures;
@@ -241,6 +264,7 @@ export function buildPagerLayout(
     foreground: string,
     geometries: ReadonlyMap<string, PagerOutputGeometry>,
     primary: string | undefined,
+    scaleFactor = 1,
 ): PagerLayout {
     const decorated = rows
         .map((row) => ({ row, geometry: readableGeometry(geometries.get(row.out)) }))
@@ -264,12 +288,12 @@ export function buildPagerLayout(
                 x,
                 number: workspace.ordinal,
                 current: workspace.current,
-                miniatures: layoutMiniatures(workspace, geometry, foreground, x),
+                miniatures: layoutMiniatures(workspace, geometry, foreground, x, scaleFactor),
             });
-            x += PAGER_CELL_WIDTH;
+            x += scaleActorUnits(PAGER_CELL_WIDTH, scaleFactor);
         }
     }
-    return { width: x, height: PAGER_HEIGHT, cells, separators };
+    return { width: x, height: scaleActorUnits(PAGER_HEIGHT, scaleFactor), cells, separators };
 }
 
 // Equality for the repaint fence: compares what paints (strip size,

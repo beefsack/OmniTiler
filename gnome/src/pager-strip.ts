@@ -49,12 +49,14 @@ import type { PagerWorkspaceSelectionEntry } from "./pager";
 import {
     buildPagerLayout,
     pagerLayoutsEqual,
+    scaleActorUnits,
     PAGER_CELL_WIDTH,
     PAGER_ICON_MAX_SIDE,
     type PagerLayout,
     type PagerMiniatureLayout,
     type PagerOutputGeometry,
 } from "./pager-layout";
+import { cssPxFromActorUnits, themeScaleFactor } from "./presentation";
 
 export const PAGER_STRIP_ROLE = "omnitiler-pager-strip";
 
@@ -81,10 +83,16 @@ const NUMBER_HALO_OFFSETS: readonly (readonly [number, number])[] = [
     [-1, -1], [-1, 1], [1, -1], [1, 1],
 ];
 const SEPARATOR_ALPHA = 0.35;
-// App artwork is created once at the maximum logical icon side
-// (16px) and scaled on the actor to each miniature's icon rect;
+// App artwork is created once at the logical icon side (16px)
+// and scaled on the actor to each miniature's icon rect;
 // icon_size never changes during drags/resizes, so the shared
-// StTextureCache artwork is loaded once per app. Opacity 128/255
+// StTextureCache artwork is loaded once per app. The requested
+// property is always 16: StIcon multiplies it by the live theme
+// factor for the actor's actual side (51.2 st-icon.c
+// st_icon_update_icon_size: prop x scale, refreshed on
+// style_changed/resource_scale_changed), so the actual side is
+// 16 x factor and tracks theme changes with no recreation;
+// syncSlot scales from that actual side. Opacity 128/255
 // matches the Windows global icon translucency.
 const ICON_SOURCE_SIZE = PAGER_ICON_MAX_SIDE;
 const ICON_OPACITY = 128;
@@ -97,11 +105,16 @@ interface StripInput {
 
 // A computed layout plus its stamp. Pending stamps arm clicks
 // only once painted; the painted stamp is the only press source.
+// The scale factor is stamped with its layout: paints and hit
+// tests read the factor the pixels were laid out at, never a
+// live re-read, so a factor change mid-flight cannot rescale
+// one layer against the other.
 interface StripStamp {
     readonly layout: PagerLayout;
     readonly rev: string;
     readonly renderGeneration: number;
     readonly actionable: readonly boolean[];
+    readonly scaleFactor: number;
 }
 
 interface RgbaColor {
@@ -234,6 +247,9 @@ export class GnomePagerStrip {
     private activitiesWasVisible = false;
     private sessionEmitter: Main.SessionModeLike | null = null;
     private sessionHandlerId: number | null = null;
+    private themeContext: unknown = null;
+    private themeContextHandlerId: number | null = null;
+    private themeScaleFactorCache: number | null = null;
     private button: PanelMenu.PanelButtonLike | null = null;
     // Outer Bin receives the panel allocation; the viewport is
     // its non-expanding, non-fixed FixedLayout child, centred by
@@ -352,6 +368,7 @@ export class GnomePagerStrip {
             this.baseHandlerIds = baseHandlerIds;
             this.topHandlerIds = topHandlerIds;
             this.attached = true;
+            this.connectThemeContext();
             this.subscribeTrackedWindows();
             // Session connection first (Shell's panel handler was
             // connected at Panel construction, long before any
@@ -400,6 +417,7 @@ export class GnomePagerStrip {
             this.baseHandlerIds = [];
             this.topHandlerIds = [];
             this.attached = false;
+            this.disconnectThemeContext();
             this.disconnectSessionMode();
             this.clearActivitiesRecord();
             return false;
@@ -450,6 +468,119 @@ export class GnomePagerStrip {
         } else {
             this.restoreActivities();
         }
+    }
+
+    // Top-bar scale: the theme context for the stage
+    // (presentation.ts `themeScaleFactor` convention: the
+    // context `scale_factor`, falling back to 1 when unreadable),
+    // cached and refreshed by the context "changed" signal
+    // (st-theme-context.c emits it on scale-factor, font, icon
+    // theme and resolution changes). Shell 51.2 top-bar icons
+    // (`_panel.scss` `.system-status-icon` `icon-size:
+    // $scalable_icon_size`) resolve through the same factor.
+    private readStage(): unknown {
+        try {
+            const viewport: unknown = this.viewport;
+            if (viewport !== null && typeof viewport === "object" && "get_stage" in viewport) {
+                const getStage: unknown = viewport.get_stage;
+                if (typeof getStage === "function") {
+                    return (getStage as () => unknown).call(viewport);
+                }
+            }
+        } catch (error) {
+            void error;
+        }
+        return null;
+    }
+
+    private readThemeScaleFactor(): number {
+        if (this.themeScaleFactorCache !== null) {
+            return this.themeScaleFactorCache;
+        }
+        const factor = themeScaleFactor(this.readStage());
+        this.themeScaleFactorCache = factor;
+        return factor;
+    }
+
+    private connectThemeContext(): void {
+        if (this.disposed || this.themeContextHandlerId !== null) {
+            return;
+        }
+        this.themeScaleFactorCache = null;
+        try {
+            const st = St as unknown as {
+                ThemeContext?: { get_for_stage?: (stage: unknown) => unknown } | null;
+            };
+            const getForStage = st.ThemeContext?.get_for_stage;
+            if (typeof getForStage !== "function") {
+                return;
+            }
+            const context: unknown = getForStage(this.readStage());
+            if (context === null || (typeof context !== "object" && typeof context !== "function") || !("connect" in context)) {
+                return;
+            }
+            const connect: unknown = context.connect;
+            if (typeof connect !== "function") {
+                return;
+            }
+            const id: unknown = (connect as (signal: string, callback: () => void) => unknown).call(
+                context,
+                "changed",
+                (): void => {
+                    this.onThemeContextChanged();
+                },
+            );
+            if (typeof id !== "number" || !Number.isSafeInteger(id)) {
+                return;
+            }
+            this.themeContext = context;
+            this.themeContextHandlerId = id;
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private disconnectThemeContext(): void {
+        const context = this.themeContext;
+        const id = this.themeContextHandlerId;
+        this.themeContext = null;
+        this.themeContextHandlerId = null;
+        if (context !== null && id !== null && (typeof context === "object" || typeof context === "function") && "disconnect" in context) {
+            try {
+                const disconnect: unknown = context.disconnect;
+                if (typeof disconnect === "function") {
+                    (disconnect as (handlerId: number) => void).call(context, id);
+                }
+            } catch (error) {
+                void error;
+            }
+        }
+    }
+
+    // A factor change re-lays the retained projection at the new
+    // scale (which restyles the miniature bins and repaints both
+    // layers); while hidden or unmapped the cache drop alone
+    // lands it on the next remap process, with no other work.
+    private onThemeContextChanged(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.cachedPalette = null;
+        this.themeScaleFactorCache = null;
+        const next = this.readThemeScaleFactor();
+        const stamp = this.pending ?? this.painted;
+        if (stamp !== null && stamp.scaleFactor === next) {
+            return;
+        }
+        // Live icons need no recreation: StIcon resizes its
+        // actual side with the factor on its own, and the
+        // reprocess below re-scales each actor from the new
+        // actual side onto the re-laid icon rect.
+        const viewport = this.viewport;
+        if (!this.pagerEnabled || !this.attached || viewport === null || !viewport.mapped || this.retained === null) {
+            return;
+        }
+        this.process(this.retained);
     }
 
     private replacementActive(): boolean {
@@ -551,6 +682,16 @@ export class GnomePagerStrip {
         if (this.sessionHandlerId === null) {
             return;
         }
+        // A mode that does not list Activities proves nothing
+        // about the actor (Shell already hid it before any
+        // observation of ours), so observe nothing and touch
+        // nothing: a record captured while listed survives an
+        // unlisted transition untouched, and the first listed
+        // observation of this actor - whenever it lands - is
+        // the one recorded.
+        if (!this.sessionListsActivities()) {
+            return;
+        }
         const now = this.currentActivities();
         if (now === null) {
             return;
@@ -568,6 +709,8 @@ export class GnomePagerStrip {
             // authority to show an actor that was hidden at opt-in.
             this.activitiesContainer = now.container;
             this.activitiesIndicator = now.indicator;
+            // Listed (the guard above): this observation proves
+            // the choice restore must honour.
             this.activitiesWasVisible = visibleNow;
         }
         // Same identity: the recorded first observation stands.
@@ -688,7 +831,7 @@ export class GnomePagerStrip {
         // Focused miniature boxes are bin CSS, not Cairo: restyle
         // them here so the new highlight lands with the repaint.
         if (this.viewport !== null && this.viewport.mapped && this.pending !== null) {
-            this.safeSyncBins(this.pending.layout);
+            this.safeSyncBins(this.pending.layout, this.pending.scaleFactor);
         }
         this.queueRepaint();
     }
@@ -741,6 +884,7 @@ export class GnomePagerStrip {
         // so a throwing disconnect/destroy below can never strand
         // it hidden; the record clears even when restore stands
         // down for the current session mode.
+        this.disconnectThemeContext();
         this.disconnectSessionMode();
         try {
             this.restoreActivities();
@@ -792,7 +936,8 @@ export class GnomePagerStrip {
             return;
         }
         const primary = this.readPrimary();
-        const layout = buildPagerLayout(input.rows, input.foreground, this.readGeometries(), primary);
+        const scaleFactor = this.readThemeScaleFactor();
+        const layout = buildPagerLayout(input.rows, input.foreground, this.readGeometries(), primary, scaleFactor);
         const primaryOnly = this.readPrimaryOnly();
         const renderGeneration = this.readGeneration();
         const generationReadable = this.generation === undefined || renderGeneration >= 0;
@@ -816,9 +961,9 @@ export class GnomePagerStrip {
                 && isOpaqueId(cell.ws)
                 && this.workspaceIsBound(cell.out, cell.ws);
         });
-        const stamp: StripStamp = { layout, rev: input.rev, renderGeneration, actionable };
+        const stamp: StripStamp = { layout, rev: input.rev, renderGeneration, actionable, scaleFactor };
         this.resolveIconMembership(input.rows);
-        this.safeSyncBins(layout);
+        this.safeSyncBins(layout, scaleFactor);
         const base = this.pending ?? this.painted;
         if (base !== null && pagerLayoutsEqual(base.layout, layout)) {
             if (this.pending !== null) {
@@ -894,7 +1039,7 @@ export class GnomePagerStrip {
         if (this.retained !== null) {
             this.process(this.retained);
         } else if (this.pending !== null) {
-            this.safeSyncBins(this.pending.layout);
+            this.safeSyncBins(this.pending.layout, this.pending.scaleFactor);
             this.requestSize(this.pending.layout.width, this.pending.layout.height);
         }
         // Owed paints (retained layout, highlight-only changes
@@ -922,7 +1067,7 @@ export class GnomePagerStrip {
         if (this.viewport === null || !this.viewport.mapped) {
             return;
         }
-        this.safeSyncBins(stamp.layout);
+        this.safeSyncBins(stamp.layout, stamp.scaleFactor);
     }
 
     // The repaint signal carries only the actor; pull the
@@ -987,6 +1132,7 @@ export class GnomePagerStrip {
     private paintBase(area: DrawingAreaLike, cr: CairoContextLike, stamp: StripStamp | null): void {
         const layout = stamp?.layout ?? null;
         const height = layout?.height ?? 0;
+        const factor = stamp?.scaleFactor ?? 1;
         const accent = this.accentColor(area);
         const foreground = this.foregroundColor(area, accent);
         cr.save();
@@ -994,18 +1140,20 @@ export class GnomePagerStrip {
             if (layout !== null) {
                 if (layout.separators.length > 0) {
                     cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a * SEPARATOR_ALPHA);
-                    cr.setLineWidth(1);
+                    cr.setLineWidth(scaleActorUnits(1, factor));
                     cr.newPath();
                     for (const x of layout.separators) {
-                        cr.moveTo(x + 0.5, 2);
-                        cr.lineTo(x + 0.5, Math.max(2, height - 2));
+                        // Separator x is already in actor units;
+                        // only the base-unit offsets scale.
+                        cr.moveTo(x + scaleActorUnits(0.5, factor), scaleActorUnits(2, factor));
+                        cr.lineTo(x + scaleActorUnits(0.5, factor), Math.max(scaleActorUnits(2, factor), height - scaleActorUnits(2, factor)));
                     }
                     cr.stroke();
                 }
                 for (const cell of layout.cells) {
                     if (cell.current) {
                         cr.setSourceRGBA(accent.r, accent.g, accent.b, accent.a);
-                        cr.rectangle(cell.x + 1, 1, PAGER_CELL_WIDTH - 2, height - 2);
+                        cr.rectangle(cell.x + scaleActorUnits(1, factor), scaleActorUnits(1, factor), scaleActorUnits(PAGER_CELL_WIDTH - 2, factor), height - scaleActorUnits(2, factor));
                         cr.fill();
                     }
                 }
@@ -1024,19 +1172,20 @@ export class GnomePagerStrip {
     private paintTop(_area: DrawingAreaLike, cr: CairoContextLike, stamp: StripStamp | null): void {
         const layout = stamp?.layout ?? null;
         const height = layout?.height ?? 0;
+        const factor = stamp?.scaleFactor ?? 1;
         cr.save();
         try {
             if (layout !== null && layout.cells.length > 0) {
-                cr.setFontSize(NUMBER_FONT_SIZE);
+                cr.setFontSize(scaleActorUnits(NUMBER_FONT_SIZE, factor));
                 cr.selectFontFace(NUMBER_FONT_FAMILY, NUMBER_FONT_SLANT_NORMAL, NUMBER_FONT_WEIGHT_BOLD);
                 for (const cell of layout.cells) {
                     const label = String(cell.number);
                     const extents = cr.textExtents(label);
-                    const textX = cell.x + PAGER_CELL_WIDTH / 2 - extents.xBearing - extents.width / 2;
+                    const textX = cell.x + scaleActorUnits(PAGER_CELL_WIDTH / 2, factor) - extents.xBearing - extents.width / 2;
                     const textY = height / 2 - extents.yBearing - extents.height / 2;
                     cr.setSourceRGBA(0, 0, 0, 1);
                     for (const [haloX, haloY] of NUMBER_HALO_OFFSETS) {
-                        cr.moveTo(textX + haloX, textY + haloY);
+                        cr.moveTo(textX + scaleActorUnits(haloX, factor), textY + scaleActorUnits(haloY, factor));
                         cr.showText(label);
                     }
                     cr.setSourceRGBA(1, 1, 1, 1);
@@ -1080,9 +1229,10 @@ export class GnomePagerStrip {
         if (pressX < 0 || pressY < 0 || pressX >= stamp.layout.width || pressY >= stamp.layout.height) {
             return true;
         }
-        const index = Math.floor(pressX / PAGER_CELL_WIDTH);
+        const cellWidth = scaleActorUnits(PAGER_CELL_WIDTH, stamp.scaleFactor);
+        const index = Math.floor(pressX / cellWidth);
         const cell = stamp.layout.cells[index];
-        if (cell === undefined || pressX < cell.x || pressX >= cell.x + PAGER_CELL_WIDTH) {
+        if (cell === undefined || pressX < cell.x || pressX >= cell.x + cellWidth) {
             return true;
         }
         if (stamp.actionable[index] !== true || this.onWorkspaceActivate === undefined) {
@@ -1257,12 +1407,12 @@ export class GnomePagerStrip {
         }
     }
 
-    private safeSyncBins(layout: PagerLayout): void {
+    private safeSyncBins(layout: PagerLayout, scaleFactor: number): void {
         if (this.viewport === null || this.base === null) {
             return;
         }
         try {
-            this.syncBins(layout);
+            this.syncBins(layout, scaleFactor);
         } catch (error) {
             void error;
             this.logger.warn("event=pager-strip-icon-sync-failed");
@@ -1274,7 +1424,7 @@ export class GnomePagerStrip {
     // membership resolution, emitted or clipped), so this only
     // positions, restyles, rescales and inserts: unchanged
     // membership creates and resolves nothing.
-    private syncBins(layout: PagerLayout): void {
+    private syncBins(layout: PagerLayout, scaleFactor: number): void {
         const viewport = this.viewport;
         const base = this.base;
         if (viewport === null || base === null) {
@@ -1294,7 +1444,7 @@ export class GnomePagerStrip {
                     slot = created;
                     this.slots.set(mini.win, slot);
                 }
-                this.syncSlot(slot, mini, cell.current, palette);
+                this.syncSlot(slot, mini, cell.current, palette, scaleFactor);
                 emitted.push(slot);
                 emittedWins.push(mini.win);
             }
@@ -1334,6 +1484,7 @@ export class GnomePagerStrip {
         mini: PagerMiniatureLayout,
         cellCurrent: boolean,
         palette: MiniaturePalette,
+        scaleFactor: number,
     ): void {
         const rect = `${mini.x},${mini.y},${mini.w},${mini.h}`;
         if (slot.lastRect !== rect) {
@@ -1342,7 +1493,7 @@ export class GnomePagerStrip {
             slot.bin.set_height(mini.h);
             slot.lastRect = rect;
         }
-        const style = this.miniatureStyle(mini, cellCurrent, palette);
+        const style = this.miniatureStyle(mini, cellCurrent, palette, scaleFactor);
         if (slot.lastStyle !== style) {
             slot.bin.set_style(style);
             slot.lastStyle = style;
@@ -1353,7 +1504,10 @@ export class GnomePagerStrip {
         }
         if (slot.icon !== null) {
             if (mini.icon !== null) {
-                const scale = mini.icon.w / ICON_SOURCE_SIZE;
+                // Actual actor side is the requested 16 x the
+                // stamp factor (StIcon prop x theme scale), so
+                // the transform lands it exactly on the rect.
+                const scale = mini.icon.w / (ICON_SOURCE_SIZE * scaleFactor);
                 if (slot.lastScale !== scale) {
                     slot.icon.set_scale(scale, scale);
                     slot.lastScale = scale;
@@ -1400,6 +1554,10 @@ export class GnomePagerStrip {
         slot.lastScale = null;
         slot.lastIconPos = null;
         slot.iconShown = false;
+        // The retained resolution is stale the moment its actor
+        // dies: the next process re-resolves from the tracker
+        // before recreating any icon from it.
+        this.iconResolutionsDirty = true;
     }
 
     private destroySlotIcons(): void {
@@ -1422,6 +1580,14 @@ export class GnomePagerStrip {
                     slot.bin.add_child(icon);
                 } catch (error) {
                     void error;
+                    // The created actor never joined the bin:
+                    // destroy it so nothing staged outlives the
+                    // failed slot, then stay iconless.
+                    try {
+                        icon.destroy();
+                    } catch (destroyError) {
+                        void destroyError;
+                    }
                     slot.iconFailedFor = app;
                     slot.icon = null;
                     slot.iconApp = null;
@@ -1466,13 +1632,15 @@ export class GnomePagerStrip {
     }
 
     // One actor per slot from the app's icon texture at the fixed
-    // source size (create_icon_texture binds app.icon to the
-    // actor's gicon, so a later app icon change repaints with no
-    // re-resolution; StTextureCache shares the artwork across
-    // slots of the same app and fills it in asynchronously).
-    // Opacity set once here. Pivot stays at the default (0,0):
-    // scaling about the fixed origin composes exactly onto the
-    // layout icon rect.
+    // requested size 16 (create_icon_texture binds app.icon to
+    // the actor's gicon, so a later app icon change repaints
+    // with no re-resolution; StTextureCache shares the artwork
+    // across slots of the same app and fills it in
+    // asynchronously; the actor's actual side is 16 x the live
+    // theme factor, refreshed by StIcon itself on theme
+    // changes). Opacity set once here. Pivot stays at the
+    // default (0,0): scaling about the fixed origin composes
+    // exactly onto the layout icon rect.
     private createIconActor(app: ShellAppLike, slot: MiniatureSlot): ShellAppIconActorLike | null {
         try {
             const actor = app.create_icon_texture(ICON_SOURCE_SIZE);
@@ -1549,14 +1717,17 @@ export class GnomePagerStrip {
     // foreground colour (St parses box-shadow offsets/blur/spread
     // and paints the outer ring outside the allocation,
     // st-theme-node.c), matching the former Cairo halo stroke.
-    private miniatureStyle(mini: PagerMiniatureLayout, cellCurrent: boolean, palette: MiniaturePalette): string {
+    private miniatureStyle(mini: PagerMiniatureLayout, cellCurrent: boolean, palette: MiniaturePalette, scaleFactor: number): string {
         const fill = mini.focused ? palette.focusedFill : { r: MINIATURE_GRAY, g: MINIATURE_GRAY, b: MINIATURE_GRAY, a: 1 };
         const border = mini.focused
             ? palette.highlight
             : { r: MINIATURE_BORDER_GRAY, g: MINIATURE_BORDER_GRAY, b: MINIATURE_BORDER_GRAY, a: 1 };
-        let style = `background-color: ${this.cssRgba(fill)}; border: 1px solid ${this.cssRgba(border)};`;
+        // CSS px lengths divide by the factor (presentation.ts
+        // convention): a 1-unit actor border is 1/factor px here.
+        const oneUnit = cssPxFromActorUnits(1, scaleFactor);
+        let style = `background-color: ${this.cssRgba(fill)}; border: ${oneUnit} solid ${this.cssRgba(border)};`;
         if (mini.focused && cellCurrent && palette.highlightIsAccent) {
-            style += ` box-shadow: 0px 0px 0px 1px ${this.cssRgba(palette.foreground)};`;
+            style += ` box-shadow: 0px 0px 0px ${oneUnit} ${this.cssRgba(palette.foreground)};`;
         }
         return style;
     }

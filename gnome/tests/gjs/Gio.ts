@@ -28,6 +28,12 @@ class FakeCancellable {
     cancelled = false;
 
     constructor() {
+        // Display-config fetch fault seam (post-attach enable
+        // abort tests): the fetch constructs its cancellable
+        // unguarded, so throwing here fails enable() late.
+        if (gjsFake.displayConfigFetchThrows) {
+            throw new Error("display-config fetch failed");
+        }
         gjsFake.cancellables.push(this);
     }
 

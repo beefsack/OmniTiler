@@ -9,9 +9,9 @@
 // occupancy is derived here. Label text, group order and
 // separators are minted by the shared app-menu definition from
 // structured facts (ordinal, trailing spare, cached monitor
-// geometry when the host wires it); no primary fact exists at
-// this source, so groups are never marked primary. The wire workspace
-// label is never parsed or shown.
+// geometry and the proved primary output when the host wires
+// them, so an output group carries the primary tie-break only
+// on proof). The wire workspace label is never parsed or shown.
 // Workspace rows activate only when the host proves
 // the rendered identity bound (accepted-reply bindings) and an
 // activator is wired: the item captures the revision actually
@@ -112,6 +112,11 @@ export interface GnomeTopBarPagerOptions {
     // left-to-right origin; absent or unusable, a group's
     // position is unknown and it sorts by key after known ones.
     readonly outputGeometries?: () => ReadonlyMap<string, PagerOutputGeometry>;
+    // Proved primary output id (shell-host `primaryOutput()`:
+    // primaryOutputId over the raw primary monitor index, the
+    // same join the strip reads). Absent or unusable, no group
+    // claims primary.
+    readonly primaryOutput?: () => string | undefined;
     // Bundled symbolic icon file (extension dir/icons). When the
     // host supplies it, the panel button paints it via a file icon;
     // absent or unusable, the themed symbolic fallback paints.
@@ -138,6 +143,7 @@ export class GnomeTopBarPager {
     private readonly onWorkspaceActivate: GnomeTopBarPagerOptions["onWorkspaceActivate"];
     private readonly generation: GnomeTopBarPagerOptions["generation"];
     private readonly outputGeometries: GnomeTopBarPagerOptions["outputGeometries"];
+    private readonly primaryOutput: GnomeTopBarPagerOptions["primaryOutput"];
     private readonly iconPath: string | undefined;
     private readonly menuState: GnomeTopBarPagerOptions["menuState"];
     private readonly onToggleCurrentWorkspace: GnomeTopBarPagerOptions["onToggleCurrentWorkspace"];
@@ -170,6 +176,7 @@ export class GnomeTopBarPager {
         this.onWorkspaceActivate = options.onWorkspaceActivate;
         this.generation = options.generation;
         this.outputGeometries = options.outputGeometries;
+        this.primaryOutput = options.primaryOutput;
         this.iconPath = options.iconPath;
         this.menuState = options.menuState;
         this.onToggleCurrentWorkspace = options.onToggleCurrentWorkspace;
@@ -296,6 +303,7 @@ export class GnomeTopBarPager {
         const renderGeneration = this.readGeneration();
         const hostState = this.readMenuState();
         const geometries = this.readGeometries();
+        const primary = this.readPrimary();
         const outputsInput: AppMenuInput["outputs"][number][] = [];
         for (const output of rows) {
             const workspacesInput: Array<AppMenuInput["outputs"][number]["workspaces"][number]> = [];
@@ -324,9 +332,10 @@ export class GnomeTopBarPager {
                 origin: geometry !== undefined && Number.isSafeInteger(geometry.x) && Number.isSafeInteger(geometry.y)
                     ? [geometry.x, geometry.y]
                     : null,
-                // No cached primary id exists at this source, so
-                // no group claims primary (ordering tie-break only).
-                primary: false,
+                // Ordering tie-break only, on the proved join:
+                // a group is primary exactly when its output is
+                // the proved primary.
+                primary: primary !== undefined && output.out === primary,
                 workspaces: workspacesInput,
             });
         }
@@ -519,6 +528,19 @@ export class GnomeTopBarPager {
         } catch (error) {
             void error;
             return false;
+        }
+    }
+
+    private readPrimary(): string | undefined {
+        if (this.primaryOutput === undefined) {
+            return undefined;
+        }
+        try {
+            const primary = this.primaryOutput();
+            return typeof primary === "string" && primary.length > 0 ? primary : undefined;
+        } catch (error) {
+            void error;
+            return undefined;
         }
     }
 

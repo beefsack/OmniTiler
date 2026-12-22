@@ -78,6 +78,13 @@ export interface RecordedLogindWatch {
     vanished: (connection: unknown, name: string) => void;
 }
 
+export interface FakeThemeContextLike {
+    scale_factor: number;
+    connect(signal: string, callback: () => void): number;
+    disconnect(id: number): void;
+    fireChanged(): void;
+}
+
 export interface RecordedDbusCall {
     busName: string;
     objectPath: string;
@@ -141,6 +148,15 @@ export const gjsFake = {
     pagerButtonsCreated: 0,
     pagerSettingsDesktop: null as string | null,
     pagerSettingsUnixDesktop: null as string | null,
+    // St.ThemeContext fake (st-theme-context.c): the singleton
+    // the strip reads `scale_factor` from; null models an
+    // unreadable context (factor falls back to 1). Tests flip
+    // `scale_factor` live and fire "changed" through the fake.
+    themeContext: null as FakeThemeContextLike | null,
+    // When true, Gio.Cancellable construction throws (the
+    // display-config fetch failure used by post-attach enable
+    // abort tests).
+    displayConfigFetchThrows: false,
     // When false the GioUnix fake exposes no DesktopAppInfo
     // member: the launcher must then fall back to Gio instead of
     // resolving null.
@@ -221,6 +237,8 @@ export const gjsFake = {
         this.stripThemeColorMissing = false;
         this.stripTransformFails = false;
         this.stripCairoThrows = false;
+        this.themeContext = null;
+        this.displayConfigFetchThrows = false;
         this.settingsUnwritable = new Set<string>();
         this.prefsSettingValues = new Map<string, boolean | number>();
         this.pagerSettingsProbes = [];

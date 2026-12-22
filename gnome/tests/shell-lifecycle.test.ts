@@ -3220,4 +3220,63 @@ describe("deferred-commit Wayland resize through the real broker", () => {
         assert.equal(activities.visible, true, "setup failure owner path restores Activities");
         assert.equal(__sessionHandlerCount(), 1);
     });
+
+    it("tears down and rethrows when enable fails after the pager strip attaches", () => {
+        gjsFake.reset();
+        __resetMain();
+        gjsFake.wayland = true;
+        gjsFake.waylandPresent = true;
+        gjsFake.settings = shortcutSettings({}, { "top-bar-pager": true, "replace-activities-button": true });
+        gjsFake.pagerSurfacePresent = true;
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(91, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const ext = new OmnitilerExtension();
+            // Fault the one unguarded post-attach statement in
+            // enable(): the enable-complete log line runs past
+            // pager attach, binder, client, tracker and signal
+            // wiring with no try/catch, so the guarded section
+            // must tear the whole enable down and rethrow
+            // instead of stranding the strip, the menu button,
+            // the binder or any wiring. The logger swap lands
+            // after the debug gate, so patch the live logger
+            // when wireSignals connects the extension-settings
+            // changed lanes (post-swap, post-attach, pre-log).
+            const realSettings = gjsFake.settings as { connect(signal: string, callback: (...args: never[]) => void): number; disconnect(id: number): void };
+            const originalConnect = realSettings.connect.bind(realSettings);
+            let faultArmed = false;
+            realSettings.connect = (signal: string, callback: (...args: never[]) => void): number => {
+                const id = originalConnect(signal, callback);
+                if (!faultArmed && signal.startsWith("changed::") && signal !== "changed::debug-logging") {
+                    faultArmed = true;
+                    const state = (ext as unknown as { _state: { log: { info(message: string): void } } | null })._state;
+                    assert.ok(state !== null, "state exists at signal wiring");
+                    const realInfo = state.log.info.bind(state.log);
+                    state.log.info = (message: string): void => {
+                        if (message.startsWith("event=enabled")) {
+                            throw new Error("post-attach enable failed");
+                        }
+                        realInfo(message);
+                    };
+                }
+                return id;
+            };
+            assert.throws(() => ext.enable(), /post-attach enable failed/);
+            // The original failure rethrew and the whole enable
+            // was torn down synchronously: panel roles cleared,
+            // signals disconnected, state cleared (no disable
+            // call from Shell would have done this).
+            assert.equal((ext as unknown as { _state: unknown })._state, null);
+            assert.deepEqual(gjsFake.pagerPanelAdds.map((add) => add.role), ["omnitiler-pager", "omnitiler-pager-strip"]);
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], undefined, "strip removed from the panel on abort");
+            assert.equal(panel.statusArea["omnitiler-pager"], undefined, "menu button removed from the panel on abort");
+            assert.equal([...display.handlers.values()].reduce((total, list) => total + list.length, 0), 0, "all display handlers disconnected on abort");
+            // A following disable is a harmless no-op.
+            ext.disable();
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
 });

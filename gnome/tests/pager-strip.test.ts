@@ -180,6 +180,40 @@ function resetStrip(): void {
     Icon.instances.length = 0;
 }
 
+// Install the fake St.ThemeContext singleton at a live factor;
+// flip `scale_factor` and fireChanged() to model a Shell scale
+// change through production entry points.
+function installThemeContext(factor: number): {
+    scale_factor: number;
+    fireChanged(): void;
+    handlerCount(): number;
+} {
+    const handlers = new Map<number, () => void>();
+    let nextId = 1;
+    const context = {
+        scale_factor: factor,
+        connect(_signal: string, callback: () => void): number {
+            const id = nextId;
+            nextId += 1;
+            handlers.set(id, callback);
+            return id;
+        },
+        disconnect(id: number): void {
+            handlers.delete(id);
+        },
+        fireChanged(): void {
+            for (const callback of [...handlers.values()]) {
+                callback();
+            }
+        },
+        handlerCount(): number {
+            return handlers.size;
+        },
+    };
+    gjsFake.themeContext = context;
+    return context;
+}
+
 function installActivities(visible: boolean): Widget {
     const container = new Widget();
     container.visible = visible;
@@ -275,16 +309,22 @@ function surfaceOf(strip: GnomePagerStrip): Widget {
     return surface;
 }
 
-// Clutter composed visual rect for a 16px source actor:
-// allocation origin plus pivot*(1-scale) offset, size scaled
-// (clutter-actor.c pivot transform). Zero pivot composes to the
-// fixed origin exactly.
+// Clutter composed visual rect for a StIcon actor: the actual
+// side is the requested icon_size property times the live
+// theme factor (51.2 st-icon.c st_icon_update_icon_size: prop
+// x scale), then the actor's own scale transform applies;
+// allocation origin plus pivot*(1-scale) offset
+// (clutter-actor.c pivot transform). Zero pivot composes to
+// the fixed origin exactly.
 function composedIconRect(icon: Icon): [number, number, number, number] {
+    const requested = typeof icon.params["icon_size"] === "number" ? icon.params["icon_size"] : 16;
+    const factor = gjsFake.themeContext?.scale_factor ?? 1;
+    const actualSide = requested * factor;
     return [
-        icon.positionX + icon.pivotX * 16 * (1 - icon.scaleX),
-        icon.positionY + icon.pivotY * 16 * (1 - icon.scaleY),
-        16 * icon.scaleX,
-        16 * icon.scaleY,
+        icon.positionX + icon.pivotX * actualSide * (1 - icon.scaleX),
+        icon.positionY + icon.pivotY * actualSide * (1 - icon.scaleY),
+        actualSide * icon.scaleX,
+        actualSide * icon.scaleY,
     ];
 }
 
@@ -1107,7 +1147,7 @@ describe("gnome pager strip", () => {
         assert.equal(activities.showCalls, showsAfterDispose + 1, "Shell's own show still lands");
     });
 
-    it("Activities already hidden at opt-in stays hidden on restore even after Shell shows it during the episode", () => {
+    it("Activities hidden while unlisted at opt-in: the first listed observation governs restore", () => {
         resetStrip();
         const activities = installActivities(false);
         __setSessionPanel({ left: [], center: [], right: [] });
@@ -1121,8 +1161,9 @@ describe("gnome pager strip", () => {
         assert.equal(activities.showCalls, 0);
         // Shell switches to a mode listing Activities and shows
         // the container; the strip (replacement back on) hides it
-        // again, but the first observation for this episode -
-        // hidden at opt-in - still governs restore.
+        // again. The unlisted observations above recorded
+        // nothing, so this first listed observation - visible,
+        // as Shell just showed it - is the one that governs.
         rig.strip.setVisibility(true, true);
         __setSessionPanel({ left: ["activities"], center: [], right: [] });
         __fireSessionUpdated();
@@ -1130,10 +1171,10 @@ describe("gnome pager strip", () => {
         assert.ok(activities.hideCalls > hidesAtAttach);
         const showsAtHide = activities.showCalls;
         rig.strip.setVisibility(true, false);
-        assert.equal(activities.visible, false, "Shell's re-show is not authority to show an actor hidden at opt-in");
-        assert.equal(activities.showCalls, showsAtHide);
+        assert.equal(activities.visible, true, "opt-out restores the first listed observation");
+        assert.equal(activities.showCalls, showsAtHide + 1);
         rig.strip.dispose();
-        assert.equal(activities.showCalls, showsAtHide, "dispose does not show it either");
+        assert.equal(activities.showCalls, showsAtHide + 1, "dispose after restore does not show it again");
     });
 
     it("does not hide Activities when the session-mode connection cannot be established", () => {
@@ -1805,6 +1846,208 @@ describe("gnome pager strip", () => {
         assert.equal(thirdIcon.destroyed, false);
         assert.equal(thirdIcon.gicon, "icon-b");
         assert.equal(Icon.instances.length, 3);
+        rig.strip.dispose();
+    });
+
+    it("paints and hit-tests in actor units at theme factor 2 (CSS divides, Cairo and icons scale)", () => {
+        resetStrip();
+        installThemeContext(2);
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        const rows: WorldPresentationPagerOutput[] = [
+            {
+                out: OUT_A,
+                workspaces: [
+                    ws({
+                        id: "ws-a", ordinal: 1, label: "1", current: true, occupied: true,
+                        containsFocused: true,
+                        windows: [{ win: "win-1", frame: [0, 0, 1280, 720] }],
+                    }),
+                    ws({ id: "ws-b", ordinal: 2, label: "2", occupied: true }),
+                ],
+            },
+            { out: OUT_B, workspaces: [ws({ id: "ws-c", ordinal: 1, label: "1" })] },
+        ];
+        rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
+        // Strip and layers allocate at twice the base size.
+        assert.equal(area.widthValue, 3 * PAGER_CELL_WIDTH * 2);
+        assert.equal(area.heightValue, PAGER_HEIGHT * 2);
+        // Separator line width and number font scale in Cairo
+        // actor units (device scale handles rasterisation).
+        const baseCr = area.contexts.at(-1) as CairoContext;
+        assert.deepEqual(callsOf(baseCr, "setLineWidth"), [[2]]);
+        const topCr = topOf(rig.strip).contexts.at(-1) as CairoContext;
+        assert.deepEqual(callsOf(topCr, "setFontSize"), [[20]]);
+        // Miniature bin sits at doubled actor-unit coords; its
+        // CSS border divides by the factor (1 actor unit = 0.5px).
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [2, 2, 92, 52]);
+        assert.ok((bin.style ?? "").includes("border: 0.5px solid"), `bin CSS divides by factor: ${bin.style}`);
+        // Icon creation requests the fixed property 16; the
+        // actor's actual side is 16 x factor 2 = 32 (StIcon
+        // prop x theme scale), and the production transform
+        // (planned 32 / (16 x 2) = 1) composes it onto the
+        // doubled layout rect.
+        const icon = bin.children[0] as Icon;
+        assert.equal(icon.params["icon_size"], 16);
+        assert.equal(icon.scaleX, 1);
+        // Composed visual rect at factor 2: bin (2,2,92,52),
+        // layout icon side 32 at bin-relative (30, 10).
+        assert.deepEqual(composedIconRect(icon), [30, 10, 32, 32]);
+        // Hit testing divides stage coords by the scaled cell:
+        // cell 1 spans stage x 96..192 at factor 2.
+        const viewport = viewportOf(rig.strip);
+        rig.submitted.length = 0;
+        viewport.fire("button-press-event", viewport, {
+            get_button: (): number => 1,
+            get_coords: (): [number, number] => [116, 20],
+        });
+        assert.equal(rig.submitted.length, 1);
+        assert.equal(rig.submitted[0]?.ws, "ws-b");
+        rig.strip.dispose();
+    });
+
+    it("re-lays out at the new factor on a live theme-context change, resizing live icons in place", () => {
+        resetStrip();
+        const live = installThemeContext(1);
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const firstIcon = bin.children[0] as Icon;
+        assert.equal(firstIcon.params["icon_size"], 16);
+        assert.equal(rig.calls.icon, 1);
+        live.scale_factor = 2;
+        live.fireChanged();
+        // StIcon resizes the live actor itself (actual side
+        // 16 x new factor): no destruction and no
+        // re-resolution; the reprocess only re-scales the
+        // retained actor from the new actual side.
+        assert.equal(firstIcon.destroyed, false, "live icon survives the factor change");
+        assert.equal(rig.calls.icon, 1, "factor change does not re-resolve icons");
+        assert.equal(area.widthValue, PAGER_CELL_WIDTH * 2);
+        assert.equal(area.heightValue, PAGER_HEIGHT * 2);
+        const secondIcon = bin.children[0] as Icon;
+        assert.equal(secondIcon, firstIcon, "same actor retained across the factor change");
+        assert.equal(secondIcon.params["icon_size"], 16);
+        // Actual side 16 x 2 = 32 at scale 32 / (16 x 2) = 1,
+        // composed onto the doubled layout rect bin-relative.
+        assert.deepEqual(composedIconRect(secondIcon), [30, 10, 32, 32]);
+        assert.ok((bin.style ?? "").includes("border: 0.5px solid"));
+        // Presses now hit the doubled cell.
+        const viewport = viewportOf(rig.strip);
+        rig.submitted.length = 0;
+        viewport.fire("button-press-event", viewport, {
+            get_button: (): number => 1,
+            get_coords: (): [number, number] => [20, 20],
+        });
+        assert.equal(rig.submitted.length, 1);
+        rig.strip.dispose();
+        assert.equal(live.handlerCount(), 0, "dispose disconnects the theme-context handler");
+    });
+
+    it("falls back to factor 1 actor units when the theme context is unreadable", () => {
+        resetStrip();
+        // No context installed: production falls back to 1.
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        assert.equal(area.widthValue, PAGER_CELL_WIDTH);
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const icon = bin.children[0] as Icon;
+        assert.equal(icon.params["icon_size"], 16);
+        assert.ok((bin.style ?? "").includes("border: 1px solid"));
+        rig.strip.dispose();
+    });
+
+    it("captures Activities visibility only when the session lists it, keeping the same actor", () => {
+        resetStrip();
+        // Shell-side hidden in a mode without the role. The same
+        // actor object stays installed across every transition.
+        const activities = installActivities(false);
+        __setSessionPanel({ left: [], center: [], right: [] });
+        const rig = makeStrip({ replaceActivities: true });
+        assert.equal(rig.strip.attach(), true);
+        assert.equal(activities.hideCalls, 0, "unlisted: attach observes and touches nothing");
+        assert.equal(activities.showCalls, 0);
+        rig.strip.setVisibility(true, false);
+        assert.equal(activities.showCalls, 0, "unlisted opt-out: nothing recorded, nothing restored");
+        // Listed again: Shell shows the same actor. Re-opt-in
+        // captures this first listed observation and hides it.
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        activities.show();
+        rig.strip.setVisibility(true, true);
+        assert.equal(activities.visible, false, "listed: strip hides the actor it captured visible");
+        // Opt-out restores the captured choice on the same actor.
+        rig.strip.setVisibility(true, false);
+        assert.equal(activities.visible, true, "opt-out restores the listed capture");
+        // A record captured while listed survives an unlisted
+        // transition: re-capture, drop the role (the session
+        // update re-enters hideActivities), list it again and
+        // let Shell show the same actor; the strip hides it
+        // again and the final opt-out still restores.
+        rig.strip.setVisibility(true, true);
+        assert.equal(activities.visible, false);
+        __setSessionPanel({ left: [], center: [], right: [] });
+        __fireSessionUpdated();
+        assert.equal(activities.visible, false, "unlisted transition touches nothing");
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        activities.show();
+        __fireSessionUpdated();
+        assert.equal(activities.visible, false, "listed again: strip re-hides the same actor");
+        rig.strip.setVisibility(true, false);
+        assert.equal(activities.visible, true, "record survived the unlisted transition");
+        rig.strip.dispose();
+    });
+
+    it("marks resolutions dirty when slot icons are destroyed, re-resolving on the next process", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        assert.equal(rig.calls.icon, 1);
+        const bin = binsOf(rig.strip)[0] as Widget;
+        // Opt-out destroys the icon actor; no remap or tracker
+        // event follows, so only the dirty mark can re-resolve.
+        rig.strip.setVisibility(false, false);
+        rig.apps.set("win-1", new FakeApp("icon-b"));
+        rig.strip.setVisibility(true, false);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "102"));
+        assert.equal(rig.calls.icon, 2, "destroyed icon forces re-resolution on next process");
+        assert.equal((bin.children[0] as Icon).gicon, "icon-b");
+        rig.strip.dispose();
+    });
+
+    it("destroys a created icon when add_child throws, leaving the slot iconless", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        const originalAddChild = Widget.prototype.add_child;
+        Widget.prototype.add_child = function (child: unknown): void {
+            if (child instanceof Icon) {
+                throw new Error("add_child failed");
+            }
+            originalAddChild.call(this, child);
+        };
+        try {
+            rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        } finally {
+            Widget.prototype.add_child = originalAddChild;
+        }
+        assert.equal(Icon.instances.length, 1);
+        assert.equal((Icon.instances[0] as Icon).destroyed, true, "created icon destroyed when add_child throws");
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.equal(bin.children.length, 0, "slot stays iconless");
         rig.strip.dispose();
     });
 });

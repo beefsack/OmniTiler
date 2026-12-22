@@ -190,9 +190,8 @@ export default class OmnitilerExtension extends Extension {
         // logical id on the same output.
         const pagerGeneration = (): number => state.settingsGeneration;
         // One strip host for both pager surfaces: its geometry
-        // reads the held output rows, so the menu adds no
-        // capture and no probe of its own. (No cached primary id
-        // exists at this source, so the menu claims none.)
+        // and proved primary read the held output rows, so the
+        // menu adds no capture and no probe of its own.
         const stripHost = pagerStripHost(state);
         const topBarPager = new GnomeTopBarPager({
             logger: state.log,
@@ -200,6 +199,7 @@ export default class OmnitilerExtension extends Extension {
             onWorkspaceActivate: pagerOnWorkspaceActivate,
             generation: pagerGeneration,
             outputGeometries: stripHost.outputGeometries,
+            primaryOutput: stripHost.primaryOutput,
             // Shared app-menu host facts and presses: status,
             // conflict, current and default tiling read live at
             // every render; the toggle press re-enters the
@@ -278,6 +278,42 @@ export default class OmnitilerExtension extends Extension {
             void error;
             stripReady = false;
         }
+        // From here the strip may be attached and visible: Shell
+        // does not call disable() when enable() throws, so the
+        // rest of enable() runs under one try/catch: any later
+        // failure tears the whole enable down synchronously and
+        // rethrows the original failure instead of stranding the
+        // strip, the menu button, the binder or any signal
+        // wiring. Teardown stays fail-open per step; the
+        // original failure is the one rethrown.
+        try {
+            this.completeEnable(state, gates, stripReady, topBarPager, pagerStrip);
+        } catch (error) {
+            const failed = this._state;
+            this._state = null;
+            if (failed !== null) {
+                try {
+                    this.teardown(failed);
+                } catch (teardownError) {
+                    void teardownError;
+                }
+            }
+            throw error;
+        }
+    }
+
+    // Everything past pager attach: presentation, binder,
+    // client, tracker, signal wiring, liveness, the display
+    // fetch and the initial bind. Runs inside enable()'s abort
+    // guard above, so any failure here tears the whole enable
+    // down synchronously and rethrows the original failure.
+    private completeEnable(
+        state: RuntimeState,
+        gates: readonly [primaryOnly: boolean, dynamic: boolean],
+        stripReady: boolean,
+        topBarPager: GnomeTopBarPager,
+        pagerStrip: GnomePagerStrip,
+    ): void {
         // nonOverlayPager rides the strip alone (top-bar pager
         // decision); the menu icon neither grants nor withholds it.
         let pagerReady = stripReady;

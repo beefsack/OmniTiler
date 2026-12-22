@@ -975,6 +975,52 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
+    it("orders same-origin groups primary-first only on the proved primary", () => {
+        enablePagerSurface();
+        const bound = new Set([
+            boundKey("HDMI-A-1", "ws-a"),
+            boundKey("DP-1", "ws-c"),
+        ]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const primary = { value: "HDMI-A-1" as string | undefined };
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            // Identical origins leave the primary tie-break as
+            // the deciding key (code-unit order would put
+            // "DP-1" first), so the proved primary must win.
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => new Map([
+                ["HDMI-A-1", { x: 0, y: 0, w: 1920, h: 1080 }],
+                ["DP-1", { x: 0, y: 0, w: 1920, h: 1080 }],
+            ]),
+            primaryOutput: (): string | undefined => primary.value,
+        });
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1 })] },
+        ];
+        pager.update(rows, "9");
+        const menu = menuOf(pager);
+        const displayIndexes = menu.items
+            .map((item, index) => {
+                const label = (item as PopupMenuItem).label;
+                return label !== null && label !== undefined && label.text.startsWith("Display") ? index : -1;
+            })
+            .filter((index) => index >= 0);
+        assert.equal(displayIndexes.length, 2);
+        // Display order follows the primary proof: HDMI-A-1
+        // (proved primary) first, DP-1 second; routes stay exact.
+        submitted.length = 0;
+        (menu.items[displayIndexes[0]! + 1] as PopupMenuItem).__fireActivate();
+        (menu.items[displayIndexes[1]! + 1] as PopupMenuItem).__fireActivate();
+        assert.deepEqual(submitted.map((entry) => entry.out), ["HDMI-A-1", "DP-1"]);
+        pager.dispose();
+    });
+
     it("surfaces a refused submission without throwing", () => {
         enablePagerSurface();
         const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
