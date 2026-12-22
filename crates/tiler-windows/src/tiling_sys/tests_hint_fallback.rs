@@ -57,6 +57,19 @@ fn calls(hwnd: u64) -> usize {
     CALLS.lock().unwrap().get(&hwnd).copied().unwrap_or(0)
 }
 
+/// Post-merge for `sample`: still `offered`, ticket retired, nothing
+/// pending. Polls run after `refresh_world_hints` merges, so unlike
+/// the call count or an empty queue this cannot pass pre-delivery;
+/// anchoring to the captured sample keeps it causal across advances.
+fn consumed(state: &TileLoop, sample: &HintSample) -> bool {
+    let key = &sample.key;
+    state.hint_entries.get(key).is_some_and(|entry| {
+        entry.inflight.is_none()
+            && entry.offered.as_ref() == Some(sample)
+            && !state.hint_pending.contains_key(key)
+    })
+}
+
 fn install_counting(state: &mut TileLoop) {
     state.hint_worker = HintWorker::try_new_with_responder(counting_responder);
 }
@@ -453,12 +466,9 @@ fn unchanged_sample_queries_exactly_once_including_after_timeout() {
     hb_bind(&mut state, &key, "w7", "tag-7");
     let observed = vec![hb_observed(&key, "w7", 800, 600)];
     let areas = vec![hb_area(96)];
+    let offered = hb_sample(&state, &observed, &[], &areas, &key);
     settle_until(&mut state, &observed, &[], &areas, |state| {
-        calls(501_160) >= 1
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        consumed(state, &offered)
     });
     // Extra unchanged ticks never re-query, error outcomes included.
     for _ in 0..3 {
@@ -664,12 +674,9 @@ fn hidden_query_then_reveal_reoffers() {
     // Reveal: shown state flips in the owner snapshot, so the reveal
     // offers exactly one fresh query (no unchanged re-query before it).
     let observed = vec![hb_observed(&key, "w11", 800, 600)];
+    let revealed = hb_sample(&state, &observed, &[], &areas, &key);
     settle_until(&mut state, &observed, &[], &areas, |state| {
-        calls(501_190) >= 2
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        consumed(state, &revealed) && state.hint_logged.get("w11") == Some(&WindowSizeHints::none())
     });
     assert_eq!(calls(501_190), 2, "reveal re-offers once");
     clear_pending_seams();
@@ -784,13 +791,9 @@ fn fullscreen_suppresses_publication_and_exit_reoffers() {
     );
     assert_eq!(calls(501_210), 1, "no query offered while fullscreen");
     // Eligible exit re-offers (not stranded) and republishes.
+    let exit_sample = hb_sample(&state, &observed, &[], &areas, &key);
     settle_until(&mut state, &observed, &[], &areas, |state| {
-        calls(501_210) >= 2
-            && state.hint_logged.get("w13") == Some(&hb_hints())
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        consumed(state, &exit_sample) && state.hint_logged.get("w13") == Some(&hb_hints())
     });
     assert_eq!(calls(501_210), 2, "fullscreen exit re-offers exactly once");
     HINTS.lock().unwrap().remove(&501_210);
@@ -927,13 +930,9 @@ fn missing_lane_unpublishes_but_keeps_proof() {
         "proof kept for a same-DPI return"
     );
     // Return re-offers once and republishes.
+    let returned = hb_sample(&state, &observed, &[], &areas, &key);
     settle_until(&mut state, &observed, &[], &areas, |state| {
-        calls(501_240) >= 2
-            && state.hint_logged.get("w17") == Some(&hb_hints())
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        consumed(state, &returned) && state.hint_logged.get("w17") == Some(&hb_hints())
     });
     assert_eq!(calls(501_240), 2, "return re-offers exactly once");
     HINTS.lock().unwrap().remove(&501_240);
@@ -1015,12 +1014,9 @@ fn proven_same_dpi_timeout_never_arms_retry() {
         .unwrap()
         .insert(501_260, HintOutcome::Timeout);
     let second = vec![hb_observed(&key, "w19", 1024, 768)];
+    let refreshed = hb_sample(&state, &second, &[], &areas, &key);
     settle_until(&mut state, &second, &[], &areas, |state| {
-        calls(501_260) >= 2
-            && state
-                .hint_worker
-                .as_ref()
-                .is_some_and(|worker| !worker.has_results())
+        consumed(state, &refreshed)
     });
     assert_eq!(
         state.hint_logged.get("w19"),

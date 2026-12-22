@@ -601,6 +601,55 @@ pub fn workspace_row_count(outputs: &[AppMenuOutput]) -> usize {
     outputs.iter().map(|group| group.workspaces.len()).sum()
 }
 
+/// Workspace command facts `(id, checked)` for grouping, or `None`
+/// for non-workspace rows: `Some(group)` keys a consecutive run.
+#[cfg(any(windows, test))]
+fn workspace_command(item: &MenuItem) -> Option<(usize, u32, bool)> {
+    match item {
+        MenuItem::Command {
+            id,
+            checked,
+            workspace_index: Some((group, _)),
+            ..
+        } => Some((*group, *id, *checked)),
+        _ => None,
+    }
+}
+
+/// Allocation-free iterator over each display group's inclusive
+/// radio range `(first_id, last_id, checked_id)` in the built items
+/// (display order; core sorts groups, so an input-order walk would
+/// bullet wrong rows). Runs are consecutive workspace commands
+/// sharing one input group; a run with no checked row yields
+/// nothing, and `checked_id` is the first checked row (the legacy
+/// position-of-first-active behaviour on duplicate active facts).
+/// `cfg` mirrors the sole production caller (`ffi::tray`, windows)
+/// plus tests so non-windows clippy sees no dead code.
+#[cfg(any(windows, test))]
+pub(crate) fn workspace_radio_ranges(
+    items: &[MenuItem],
+) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    items
+        .chunk_by(|a, b| {
+            workspace_command(a)
+                .zip(workspace_command(b))
+                .is_some_and(|(x, y)| x.0 == y.0)
+        })
+        .filter_map(|run| {
+            let mut checked = None;
+            for item in run {
+                if let Some((_, id, true)) = workspace_command(item)
+                    && checked.is_none()
+                {
+                    checked = Some(id);
+                }
+            }
+            let (_, first, _) = workspace_command(run.first()?)?;
+            let (_, last, _) = workspace_command(run.last()?)?;
+            Some((first, last, checked?))
+        })
+}
+
 /// `(output, workspace)` identity of the workspace row named by a core
 /// `workspace_index` (original input group index and row index within
 /// that group), or `None` when out of range. `workspace_ids` runs
@@ -1763,6 +1812,61 @@ mod tests {
             _ => None,
         });
         assert_eq!(status_enabled, Some(false));
+    }
+
+    #[test]
+    fn menu_radio_ranges_follow_display_order_not_input_order() {
+        use tiler_core::app_menu::{AppMenuOutput, AppMenuWorkspace, AppMenuWorkspaceTarget};
+        let workspace = |target: AppMenuWorkspaceTarget, active: bool| AppMenuWorkspace {
+            target,
+            occupancy_unknown: false,
+            spare: false,
+            active,
+            selectable: true,
+        };
+        // Input order is the reverse of display order: the group at
+        // origin x=1920 is listed first but renders second. The empty
+        // first group never renders and consumes no flat id.
+        let outputs = vec![
+            AppMenuOutput {
+                key: "mon-right".to_owned(),
+                origin: Some((1920, 0)),
+                primary: false,
+                workspaces: vec![
+                    workspace(AppMenuWorkspaceTarget::Numbered(1), false),
+                    workspace(AppMenuWorkspaceTarget::Numbered(2), true),
+                ],
+            },
+            AppMenuOutput {
+                key: "mon-empty".to_owned(),
+                origin: Some((960, 0)),
+                primary: false,
+                workspaces: Vec::new(),
+            },
+            AppMenuOutput {
+                key: "mon-left".to_owned(),
+                origin: Some((0, 0)),
+                primary: true,
+                workspaces: vec![
+                    workspace(AppMenuWorkspaceTarget::Numbered(1), true),
+                    workspace(AppMenuWorkspaceTarget::Numbered(2), false),
+                    workspace(AppMenuWorkspaceTarget::Append, false),
+                ],
+            },
+        ];
+        let items = menu_items(
+            false,
+            "Status: Enabled (saved:1)",
+            WorkspaceMenu::new(Some(true), true),
+            &outputs,
+            true,
+        );
+        let first = crate::tray_pager::MENU_ID_WORKSPACE_FIRST;
+        assert_eq!(
+            workspace_radio_ranges(&items).collect::<Vec<_>>(),
+            vec![(first, first + 2, first), (first + 3, first + 4, first + 4)],
+            "radio ranges cover each display group's flat ids with its active row"
+        );
     }
 
     #[test]

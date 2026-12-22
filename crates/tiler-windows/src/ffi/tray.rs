@@ -1061,26 +1061,15 @@ fn show_menu(hwnd: HWND) {
         }
         return;
     }
-    // One radio range per output group, over its flat render-order ids:
-    // the active row (if any) carries the bullet, exactly as before for
-    // the single focused-output group.
-    let mut flat_offset = 0u32;
-    for group in &snap.groups {
-        if !group.workspaces.is_empty()
-            && let Some(active) = group.workspaces.iter().position(|row| row.active)
-        {
-            let first = crate::tray_pager::MENU_ID_WORKSPACE_FIRST + flat_offset;
-            unsafe {
-                CheckMenuRadioItem(
-                    menu,
-                    first,
-                    first + group.workspaces.len() as u32 - 1,
-                    first + active as u32,
-                    MF_BYCOMMAND,
-                );
-            }
+    // One radio range per display group, derived from the built items
+    // (display order): the active row (if any) carries the bullet,
+    // exactly as before for the single focused-output group. Walking
+    // `snap.groups` (input order) instead would bullet the wrong rows
+    // whenever core's display order differs from the input order.
+    for (first, last, checked_id) in crate::tray::workspace_radio_ranges(&items) {
+        unsafe {
+            CheckMenuRadioItem(menu, first, last, checked_id, MF_BYCOMMAND);
         }
-        flat_offset += group.workspaces.len() as u32;
     }
     with_inner_mut(hwnd, |inner| {
         inner.menu_tracking = true;
