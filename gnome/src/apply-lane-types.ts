@@ -59,8 +59,11 @@ export interface ApplyHost {
     // a throwing setter propagates to the caller.
     readonly createNativeWorkspace: () => WorkspaceLike | null;
     readonly removeNativeWorkspace: (ws: WorkspaceLike) => boolean;
-    // Fresh occupant count on that workspace across every output,
-    // or null when unreadable (unknown occupancy keeps).
+    // Fresh occupant count on that workspace: windows whose exact
+    // Mutter is_on_all_workspaces() read is true are excluded
+    // (list_windows folds them onto every workspace; removal
+    // relocates only the rest), exact false counts managed or
+    // unmanaged alike, or null when unreadable (unknown keeps).
     readonly workspaceWindowCount: (ws: WorkspaceLike) => number | null;
     readonly resolveWindow: (winId: string) => WindowLike | null;
     readonly focusedWinId: () => string | null;

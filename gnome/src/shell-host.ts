@@ -299,7 +299,37 @@ export function applyHost(state: RuntimeState): ApplyHost {
         workspaceWindowCount: (ws: WorkspaceLike): number | null => {
             try {
                 const listed = ws.list_windows();
-                return Array.isArray(listed) ? listed.length : null;
+                if (!Array.isArray(listed)) {
+                    return null;
+                }
+                // Occupancy excludes only windows whose exact
+                // Mutter is_on_all_workspaces() read is true:
+                // list_windows folds on_all_workspaces windows
+                // onto every workspace (located_on_workspace)
+                // and removal relocates only the rest, so they
+                // never block. Exact false counts as an occupant
+                // (managed or unmanaged alike); throw, absent,
+                // non-boolean, or unreadable list refuses (null).
+                let occupants = 0;
+                for (const win of listed) {
+                    let onAll: boolean | null = null;
+                    try {
+                        const probe = typeof win.is_on_all_workspaces === "function"
+                            ? win.is_on_all_workspaces()
+                            : null;
+                        onAll = probe === true ? true : probe === false ? false : null;
+                    } catch (error) {
+                        void error;
+                        onAll = null;
+                    }
+                    if (onAll === null) {
+                        return null;
+                    }
+                    if (!onAll) {
+                        occupants += 1;
+                    }
+                }
+                return occupants;
             } catch (error) {
                 void error;
                 return null;

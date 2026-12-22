@@ -944,7 +944,33 @@ export function applyHost(opts: {
                 return opts.windowCount(ws);
             }
             try {
-                return ws.list_windows().length;
+                // Mirror production exactly: only an exact
+                // is_on_all_workspaces()===true read is excluded;
+                // exact false counts, anything else keeps.
+                const listed = ws.list_windows();
+                if (!Array.isArray(listed)) {
+                    return null;
+                }
+                let occupants = 0;
+                for (const win of listed) {
+                    let onAll: boolean | null = null;
+                    try {
+                        const probe = typeof win.is_on_all_workspaces === "function"
+                            ? win.is_on_all_workspaces()
+                            : null;
+                        onAll = probe === true ? true : probe === false ? false : null;
+                    } catch (error) {
+                        void error;
+                        onAll = null;
+                    }
+                    if (onAll === null) {
+                        return null;
+                    }
+                    if (!onAll) {
+                        occupants += 1;
+                    }
+                }
+                return occupants;
             } catch (error) {
                 void error;
                 return null;

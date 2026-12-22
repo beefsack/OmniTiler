@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 
 import Meta from "gi://Meta";
-import type { WorkspaceLike } from "gi://Meta";
+import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../src/extension";
 import { boundLogicalWorkspaceId, publishWorkspaceBindings, workspaceBindingKey } from "../src/workspace-bindings";
 import type { WorldFrameAttempt, WorldReply } from "../../ts/world-client/src/index";
@@ -819,6 +819,113 @@ describe("extension enable/disable sequencing", () => {
         } finally {
             ext.disable();
             cleanGlobal(scope);
+        }
+    });
+
+    it("retires a workspace whose only listed windows are on-all-workspaces", async () => {
+        gjsFake.reset();
+        gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const manager = new FakeManager(2);
+        const retiring = manager.workspaces[1] as WorkspaceLike;
+        const win = new FakeWindow(74, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const sticky = new FakeWindow(75, "Sticky", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        sticky.onAllWorkspaces = true;
+        // Exact is_on_all_workspaces()===true alone must ignore the
+        // window; the alternate always probe is never consulted.
+        sticky.is_always_on_all_workspaces = (): boolean => false;
+        const display = new FakeDisplay(manager, [win, sticky], win);
+        // Model MetaWorkspace.list_windows: on-all windows appear on
+        // every workspace, so the retiring workspace lists only the
+        // sticky window even though nothing is homed on it.
+        (retiring as FakeWorkspace).windows = [sticky];
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+            assert.ok(config?.callback);
+            config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+            await flushMicrotasks();
+            await acceptPlannerBind();
+            const base = replyShell([]);
+            await acceptCapture({
+                workspaces: [
+                    base.workspaces[0] as WorldReply["workspaces"][number],
+                    { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+                ],
+                outputs: base.outputs,
+            });
+            assert.deepEqual(manager.removedWorkspaces, [retiring]);
+            assert.deepEqual(manager.removeCalls, [{ workspace: retiring, timestamp: 42 }]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("keeps a workspace listed with an ordinary occupant or a malformed on-all probe", async () => {
+        for (const mode of ["ordinary", "unreadable-on-all", "nonboolean-on-all", "always-only", "unreadable-list", "nonarray-list"] as const) {
+            gjsFake.reset();
+            gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+            __resetMain();
+            layoutManager.monitors = [{}];
+            const manager = new FakeManager(2);
+            const retiring = manager.workspaces[1] as FakeWorkspace;
+            const win = new FakeWindow(76, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            const occupant = new FakeWindow(77, "Occupant", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+            // Malformed cases also set the alternate always probe
+            // true: if occupancy consulted it (OR/fallback), the
+            // window would be wrongly ignored and removal would run.
+            if (mode === "unreadable-on-all") {
+                occupant.is_on_all_workspaces = (): boolean => {
+                    throw new Error("on-all unreadable");
+                };
+                occupant.is_always_on_all_workspaces = (): boolean => true;
+            }
+            if (mode === "nonboolean-on-all") {
+                occupant.is_on_all_workspaces = (): boolean => "yes" as unknown as boolean;
+                occupant.is_always_on_all_workspaces = (): boolean => true;
+            }
+            if (mode === "always-only") {
+                occupant.is_always_on_all_workspaces = (): boolean => true;
+            }
+            if (mode === "unreadable-list") {
+                retiring.list_windows = (): never => {
+                    throw new Error("list unreadable");
+                };
+            } else if (mode === "nonarray-list") {
+                retiring.list_windows = (): WindowLike[] => new Set([occupant]) as unknown as WindowLike[];
+            } else {
+                retiring.windows = [occupant];
+            }
+            const display = new FakeDisplay(manager, [win, occupant], win);
+            const scope = installFakeGlobal(display, manager);
+            const ext = new OmnitilerExtension();
+            try {
+                __appearPlanner(":1.42");
+                ext.enable();
+                const config = gjsFake.dbusCalls.find((call) => call.methodName === "GetCurrentState");
+                assert.ok(config?.callback);
+                config.callback(null, [0, [[["HDMI-1", "ACME", "Mon", "S1"]]]]);
+                await flushMicrotasks();
+                await acceptPlannerBind();
+                const base = replyShell([]);
+                await acceptCapture({
+                    workspaces: [
+                        base.workspaces[0] as WorldReply["workspaces"][number],
+                        { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: false, hold: "", trailing: false },
+                    ],
+                    outputs: base.outputs,
+                });
+                assert.deepEqual(manager.removedWorkspaces, [], mode);
+                assert.deepEqual(manager.removeCalls, [], mode);
+            } finally {
+                ext.disable();
+                cleanGlobal(scope);
+            }
         }
     });
 
