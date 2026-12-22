@@ -1504,13 +1504,18 @@ mod native {
         options: crate::workspace_indicator::IndicatorOptions,
         tx: Option<std::sync::mpsc::SyncSender<crate::workspace_indicator::IndicatorClick>>,
         rx: Option<std::sync::mpsc::Receiver<crate::workspace_indicator::IndicatorClick>>,
-        /// Bounded toggle channel: the prepended menu item forwards its
-        /// render-time binding here; a full queue drops instead of
+        /// Bounded toggle channel: the current-workspace menu item forwards
+        /// its render-time binding here; a full queue drops instead of
         /// blocking the AppKit callback.
         toggle_tx:
             Option<std::sync::mpsc::SyncSender<crate::workspace_indicator::IndicatorToggleClick>>,
         toggle_rx:
             Option<std::sync::mpsc::Receiver<crate::workspace_indicator::IndicatorToggleClick>>,
+        /// Single-slot sticky Quit latch shared with the native menu
+        /// target (which requests on a pick): the loop reads it beside
+        /// the exact-run watchdog stop and again before the drains
+        /// (see `poll_quit`). No channel, so no pick can be dropped.
+        quit_latch: std::sync::Arc<crate::workspace_indicator::IndicatorQuitLatch>,
         handle: Option<crate::ffi::WorkspaceIndicator>,
         /// Clicks already moved off the channel by the loop-top poll
         /// ([`Self::poll_pending_clicks`]): the poll is the wake truth
@@ -1630,6 +1635,9 @@ mod native {
                 rx,
                 toggle_tx,
                 toggle_rx,
+                quit_latch: std::sync::Arc::new(
+                    crate::workspace_indicator::IndicatorQuitLatch::default(),
+                ),
                 handle: None,
                 pending_clicks: std::collections::VecDeque::new(),
                 stop_file: None,
@@ -2187,7 +2195,13 @@ mod native {
                 let Some(toggle_tx) = self.toggle_tx.clone() else {
                     return;
                 };
-                match crate::ffi::WorkspaceIndicator::create(self.mtm, "", tx, toggle_tx) {
+                match crate::ffi::WorkspaceIndicator::create(
+                    self.mtm,
+                    "",
+                    tx,
+                    toggle_tx,
+                    std::sync::Arc::clone(&self.quit_latch),
+                ) {
                     Ok(handle) => {
                         if let Some(stop_file) = self.stop_file.clone() {
                             handle.watch_stop_file(stop_file);
@@ -2220,13 +2234,24 @@ mod native {
                 generation,
                 revision,
             );
-            handle.rebuild(
-                self.mtm,
-                &rows,
-                projection
-                    .tiling
-                    .map(|mode| mode == tiler_core::world_report::TilingMode::Tiled),
+            // The mirror menu renders the shared app-menu rows built in
+            // the portable layer from this same projection (production
+            // state: current from the proven tiling mode, defaults
+            // unknown, Settings unavailable, Quit supported in-process).
+            // The input is built once here and the mapped rows borrow
+            // its labels for the rebuild call - no label clones.
+            let input = crate::workspace_indicator::app_menu_input(
+                &projection.rows,
+                trailing.map(|(slot, occupancy, _)| (slot, occupancy)),
+                &crate::workspace_indicator::IndicatorMenuState::production(projection.tiling),
             );
+            let menu_rows = crate::workspace_indicator::indicator_menu_rows(
+                &input,
+                &projection.rows,
+                trailing.map(|(slot, occupancy, _)| (slot, occupancy)),
+                generation,
+            );
+            handle.rebuild(self.mtm, &rows, &menu_rows);
             let occupied = projection
                 .rows
                 .iter()
@@ -2268,6 +2293,21 @@ mod native {
                 }
             }
             self.pending_clicks.len() != before
+        }
+
+        /// Read the sticky Quit latch: the loop checks this at its top,
+        /// beside the exact-run watchdog stop, and again immediately
+        /// before the workspace/toggle drains (an AppKit service point
+        /// earlier in the body could re-enter the menu), so a Quit pick
+        /// wins over queued or racing picks and takes the same stopped
+        /// cleanup. No wake poke or timer is added: like indicator
+        /// clicks, the pick lands during the menu's own event turn
+        /// (tracking inside the idle park / loop-top pump), whose return
+        /// re-enters the loop where these checks run. Unlike
+        /// workspace/toggle picks the latch is never discarded by
+        /// holds: once requested it stands.
+        fn poll_quit(&self) -> bool {
+            self.quit_latch.requested()
         }
 
         /// Drain queued click bindings. Core-order rows resolve through the
@@ -3747,7 +3787,15 @@ mod native {
                 early_refusal = Some(reason);
                 break;
             }
-            if watchdog.as_ref().is_some_and(Watchdog::stop_observed) {
+            // Menu Quit: read the sticky latch beside the exact-run
+            // watchdog stop, before this iteration's body polls or
+            // drains any workspace/toggle pick - so Quit wins over
+            // picks already queued, and takes this same stopped
+            // cleanup. The pick lands during the menu's own event turn
+            // (loop-top pump / idle park above, like indicator clicks),
+            // so no new wake, poll timer, or timing is added.
+            let quit_requested = indicator.poll_quit();
+            if quit_requested || watchdog.as_ref().is_some_and(Watchdog::stop_observed) {
                 stopped = true;
                 break;
             }
@@ -5033,6 +5081,16 @@ mod native {
                         // evidence meanwhile.
                     }
                 }
+            }
+            // Quit recheck immediately before the drains: service points
+            // earlier in this body (menu rebuilds, event pumps) can
+            // re-enter AppKit menu tracking, so a pick landing since the
+            // loop-top check must still win over the queued picks below.
+            // The two drains sit adjacent with no service point between
+            // them, so no second gate is needed inside.
+            if indicator.poll_quit() {
+                stopped = true;
+                break;
             }
             if indicator.armed() && handle.select_pager_held() {
                 indicator.hold_inputs();

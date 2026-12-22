@@ -8400,9 +8400,10 @@ mod macos {
     // icons or nothing).
 
     use crate::workspace_indicator::{
-        AccessibleSlot, IndicatorClick, IndicatorToggleClick, MINIATURE_BAND_H, SpaceOccupancy,
-        TOGGLE_TILING_MENU_TAG, indicator_accessibility_description, is_workspace_row_tag,
-        segment_column_width, slot_columns, slot_columns_width,
+        AccessibleSlot, IndicatorClick, IndicatorMenuRow, IndicatorQuitLatch, IndicatorToggleClick,
+        MINIATURE_BAND_H, QUIT_MENU_TAG, SpaceOccupancy, TOGGLE_TILING_MENU_TAG,
+        indicator_accessibility_description, is_workspace_row_tag, segment_column_width,
+        slot_columns, slot_columns_width,
     };
     use objc2_app_kit::{NSAccessibility, NSMenuDelegate, NSStringDrawing};
     use objc2_foundation::NSObjectProtocol;
@@ -8545,6 +8546,38 @@ mod macos {
                 _sender: &objc2_app_kit::NSMenuItem,
             ) {
                 let _ = self.ivars().sender.try_send(self.ivars().click);
+            }
+        }
+    }
+
+    struct WorkspaceQuitIvars {
+        latch: std::sync::Arc<IndicatorQuitLatch>,
+    }
+
+    // SAFETY: plain-data ivars carried to `set_ivars` (same shape as
+    // `WorkspaceToggleIvars` above: a shared latch handle, never
+    // dereferenced as an ObjC object).
+    unsafe impl objc2::Encode for WorkspaceQuitIvars {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Object;
+    }
+
+    objc2::define_class! {
+        // SAFETY: `NSObject` imposes no subclassing requirements and this
+        // class implements no `Drop`; the action only requests the shared
+        // sticky latch (no AX, no snapshot, no layout, no logging, no
+        // panics). There is no binding to reinterpret: one target per
+        // handle lifetime, so a rebuild can never redirect the pick.
+        #[unsafe(super(objc2_foundation::NSObject))]
+        #[ivars = Box<WorkspaceQuitIvars>]
+        struct WorkspaceQuitTarget;
+
+        // SAFETY: the signature matches the
+        // `workspaceIndicatorQuitClicked:` selector installed below (one
+        // `NSMenuItem` argument, ignored in favour of the ivars).
+        impl WorkspaceQuitTarget {
+            #[unsafe(method(workspaceIndicatorQuitClicked:))]
+            fn workspace_indicator_quit_clicked(&self, _sender: &objc2_app_kit::NSMenuItem) {
+                self.ivars().latch.request();
             }
         }
     }
@@ -8991,6 +9024,9 @@ mod macos {
         #[allow(dead_code)]
         targets: std::cell::RefCell<Vec<objc2::rc::Retained<WorkspaceSegmentTarget>>>,
         toggle_target: std::cell::RefCell<Option<objc2::rc::Retained<WorkspaceToggleTarget>>>,
+        /// The one Quit target for the handle lifetime: it requests the
+        /// shared sticky latch, so rebuilds never mint a fresh target.
+        quit_target: objc2::rc::Retained<WorkspaceQuitTarget>,
         action_target: objc2::rc::Retained<WorkspaceIndicatorAction>,
         /// `NSMenu` delegate, retained because `NSMenu` holds it weakly;
         /// it only detaches the on-demand menu after tracking.
@@ -9034,6 +9070,7 @@ mod macos {
             title: &str,
             clicks: std::sync::mpsc::SyncSender<IndicatorClick>,
             toggles: std::sync::mpsc::SyncSender<IndicatorToggleClick>,
+            quits: std::sync::Arc<IndicatorQuitLatch>,
         ) -> Result<Self, String> {
             use objc2::runtime::ProtocolObject;
             use objc2_foundation::NSString;
@@ -9117,6 +9154,21 @@ mod macos {
                 );
                 button.setAccessibilityHelp(Some(&NSString::from_str(INDICATOR_AX_HELP)));
             }
+            // One Quit target for the whole handle lifetime, built like
+            // the action target above: it only ever requests the shared
+            // sticky latch, so rebuilds reuse it instead of minting new
+            // targets (and no pick can be lost to a full queue).
+            let allocated = WorkspaceQuitTarget::alloc();
+            // SAFETY: ivars set directly, then the superclass `init`
+            // (same shape as the per-rebuild toggle target); the shared
+            // latch handle is plain data, never dereferenced as an ObjC
+            // object.
+            let quit_target: objc2::rc::Retained<WorkspaceQuitTarget> = unsafe {
+                objc2::msg_send![
+                    super(allocated.set_ivars(Box::new(WorkspaceQuitIvars { latch: quits }))),
+                    init
+                ]
+            };
             Ok(Self {
                 item,
                 menu,
@@ -9124,6 +9176,7 @@ mod macos {
                 toggle_sender: toggles,
                 targets: std::cell::RefCell::new(Vec::new()),
                 toggle_target: std::cell::RefCell::new(None),
+                quit_target,
                 action_target,
                 menu_delegate,
                 mtm,
@@ -9162,7 +9215,12 @@ mod macos {
         pub fn disarm_inputs(&self) {
             self.action_target.ivars().render.borrow_mut().slots.clear();
             for item in self.menu.itemArray().iter() {
-                item.setEnabled(false);
+                // Quit stays enabled: a stale workspace authority is no
+                // reason to revise core Quit state, and the pick only
+                // requests the sticky latch.
+                if item.tag() != QUIT_MENU_TAG {
+                    item.setEnabled(false);
+                }
             }
         }
 
@@ -9178,14 +9236,15 @@ mod macos {
         /// `1..=9` range stay visible but disabled with a tooltip naming
         /// the missing route. Icons ride left of the number only when
         /// pre-resolved (`None` renders the plain number alone).
-        /// `tiling` is the current workspace's proven planner mode: the
-        /// prepended menu toggle reads it, and `None` (unproven) renders
-        /// it disabled instead of guessing.
+        /// `menu_rows` are the portable shared-menu rows for this same
+        /// render (status, current toggle, defaults, output groups,
+        /// Settings, Quit, in order): workspace rows pair with `rows`
+        /// in order, fixed rows render from the portable verdicts.
         pub fn rebuild(
             &self,
             _mtm: objc2::MainThreadMarker,
             rows: &[SegmentRow],
-            tiling: Option<bool>,
+            menu_rows: &[IndicatorMenuRow],
         ) {
             use objc2::rc::Retained;
             // Fresh per-row targets: every mirror menu item shares its
@@ -9214,144 +9273,228 @@ mod macos {
                 };
                 targets.push(target);
             }
-            // One fresh toggle target per rebuild, bound to this render's
-            // UI generation (uniform across rows; 0 only if a render
-            // somehow carried no rows). The drain compares it against the
-            // current generation, so a rebuild between render and click
-            // discards instead of toggling under a render the user did not
-            // see.
-            let toggle_click = IndicatorToggleClick {
-                ui_generation: rows.first().map_or(0, |row| row.click.ui_generation),
-            };
-            let allocated = WorkspaceToggleTarget::alloc();
-            // SAFETY: ivars set directly, then the superclass `init` (same
-            // shape as the per-row targets above); the render-time binding
-            // plus the bounded sender are plain data, never dereferenced
-            // as ObjC objects.
-            let toggle_target: Retained<WorkspaceToggleTarget> = unsafe {
-                objc2::msg_send![
-                    super(allocated.set_ivars(Box::new(WorkspaceToggleIvars {
-                        click: toggle_click,
-                        sender: self.toggle_sender.clone(),
-                    }))),
-                    init
-                ]
-            };
-            self.rebuild_menu_live(rows, &targets, &toggle_target, tiling);
+            // One fresh toggle target per rebuild, bound to the UI
+            // generation carried by the portable Current row binding
+            // (never re-derived from the segment rows). The drain
+            // compares it against the current generation, so a rebuild
+            // between render and click discards instead of toggling
+            // under a render the user did not see. With no Current
+            // binding the previous target stays retained and no toggle
+            // route is installed.
+            let toggle_generation = menu_rows.iter().find_map(|row| match row.binding {
+                crate::workspace_indicator::IndicatorMenuBinding::Current { ui_generation } => {
+                    Some(ui_generation)
+                }
+                _ => None,
+            });
+            let toggle_target: Option<Retained<WorkspaceToggleTarget>> =
+                toggle_generation.map(|ui_generation| {
+                    let allocated = WorkspaceToggleTarget::alloc();
+                    // SAFETY: ivars set directly, then the superclass
+                    // `init` (same shape as the per-row targets above);
+                    // the render-time binding plus the bounded sender
+                    // are plain data, never dereferenced as ObjC objects.
+                    unsafe {
+                        objc2::msg_send![
+                            super(allocated.set_ivars(Box::new(WorkspaceToggleIvars {
+                                click: IndicatorToggleClick { ui_generation },
+                                sender: self.toggle_sender.clone(),
+                            }))),
+                            init
+                        ]
+                    }
+                });
+            // The Quit target is the one retained at create (it only
+            // requests the shared sticky latch); rebuilds reuse it.
+            self.rebuild_menu_live(
+                rows,
+                &targets,
+                toggle_target.as_ref(),
+                &self.quit_target,
+                menu_rows,
+            );
             self.rebuild_image(rows);
             *self.targets.borrow_mut() = targets;
-            *self.toggle_target.borrow_mut() = Some(toggle_target);
+            if let Some(toggle_target) = toggle_target {
+                *self.toggle_target.borrow_mut() = Some(toggle_target);
+            }
         }
 
-        /// Rebuild the mirror menu in place (native order in, native order
-        /// out): items are removed and re-added on the SAME menu object,
-        /// so [`WorkspaceIndicator::row_titles`] reads the live rows and a
+        /// Rebuild the mirror menu in place from the portable
+        /// `menu_rows` (shared order in, same order out): items are
+        /// removed and re-added on the SAME menu object, so
+        /// [`WorkspaceIndicator::row_titles`] reads the live rows and a
         /// shrunken row can never leave a stale clickable item behind.
-        /// The current-workspace tiling toggle is prepended FIRST (sentinel
-        /// tag 0, checkmarked only on a proven tiled mode, disabled when
-        /// the mode is unproven). Current rows read checkmarked, disabled
-        /// rows stay visible but refuse clicks, icons ride only when
-        /// pre-resolved, and every tooltip names the occupancy verdict
-        /// plus the flags.
+        /// Fixed rows carry non-positive tags (the current toggle keeps
+        /// its sentinel tag 0) and workspace rows keep their 1-based
+        /// position tags, so row readbacks are unchanged. The current
+        /// row routes to the toggle target (checked = tiled, disabled
+        /// when unknown), workspace rows pair with their segment rows
+        /// in order, and Quit routes to its own target; status,
+        /// defaults, headings, Settings and any conflict row render
+        /// inert with no AppKit route (production inputs keep the
+        /// routed-less rows disabled). The native capability notice
+        /// stays a separate disabled item after the defaults.
         fn rebuild_menu_live(
             &self,
             rows: &[SegmentRow],
             targets: &[objc2::rc::Retained<WorkspaceSegmentTarget>],
-            toggle_target: &objc2::rc::Retained<WorkspaceToggleTarget>,
-            tiling: Option<bool>,
+            toggle_target: Option<&objc2::rc::Retained<WorkspaceToggleTarget>>,
+            quit_target: &objc2::rc::Retained<WorkspaceQuitTarget>,
+            menu_rows: &[IndicatorMenuRow<'_>],
         ) {
+            use crate::workspace_indicator::IndicatorMenuBinding as Binding;
+            use objc2::runtime::AnyObject;
             use objc2_foundation::NSString;
             self.menu.removeAllItems();
-            // SAFETY: every created item, its toggle/per-row target, and
-            // the installed selectors are live; the toggle carries the
-            // sentinel tag and workspace rows carry 1-based positions.
+            // SAFETY: every created item, its toggle/quit/per-row target,
+            // and the installed selectors are live for the whole menu
+            // lifetime (the targets are retained by this handle);
+            // workspace rows carry their 1-based positions as tags and
+            // fixed rows carry non-positive tags (the Quit tag is the
+            // `disarm_inputs` exemption).
             unsafe {
                 use objc2::sel;
                 let empty = NSString::from_str("");
-                // Toggle FIRST: the dropdown's first item is the
-                // current-workspace mode anyway, so the top position
-                // matches the click's neutral intent (core resolves the
-                // mode; the item never names an ordinal).
-                let toggle_title = NSString::from_str("Tiled");
-                let allocated = self.mtm.alloc::<objc2_app_kit::NSMenuItem>();
-                let toggle: objc2::rc::Retained<objc2_app_kit::NSMenuItem> =
-                    objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
-                        allocated,
-                        &toggle_title,
-                        Some(sel!(workspaceIndicatorToggleTilingClicked:)),
-                        &empty,
-                    );
-                toggle.setTarget(Some(toggle_target.as_ref()));
-                toggle.setAction(Some(sel!(workspaceIndicatorToggleTilingClicked:)));
-                toggle.setTag(TOGGLE_TILING_MENU_TAG);
-                toggle.setState(if tiling == Some(true) {
-                    objc2_app_kit::NSControlStateValueOn
-                } else {
-                    objc2_app_kit::NSControlStateValueOff
-                });
-                toggle.setEnabled(tiling.is_some());
-                let toggle_tip = if tiling.is_some() {
-                    "Toggle tiling for the current workspace"
-                } else {
-                    "Tiling mode unknown; toggle unavailable"
-                };
-                toggle.setToolTip(Some(&NSString::from_str(toggle_tip)));
-                self.menu.addItem(&toggle);
-                if let Some((_, notice)) = &self.native_capability_notice {
-                    self.menu.addItem(notice);
-                }
+                // Linear pass: producer groups are contiguous and
+                // bindings arrive in segment order, so each workspace
+                // binding takes the next segment/target pair exactly
+                // once - no rescans, no guessing.
+                let mut segments = rows.iter().filter(|row| !row.separator);
                 let mut targets = targets.iter();
-                for row in rows {
-                    if row.separator {
-                        // Native group divider: no target/tag/action, so it
-                        // can never dispatch.
-                        self.menu
-                            .addItem(&objc2_app_kit::NSMenuItem::separatorItem(self.mtm));
-                        continue;
-                    }
-                    let Some(target) = targets.next() else {
-                        continue;
+                for row in menu_rows {
+                    // One creation path: the portable typed binding
+                    // resolves tag, action and target (workspace rows
+                    // also carry their segment for icon/tooltip); inert
+                    // rows get no selector and no target ever.
+                    let mut segment = None;
+                    let mut notice_after = false;
+                    // A binding that fails validation below renders
+                    // disabled and unchecked, never selectable.
+                    let mut enabled = row.enabled;
+                    let mut checked = row.checked;
+                    let (tag, action, target): (
+                        isize,
+                        Option<objc2::runtime::Sel>,
+                        Option<&AnyObject>,
+                    ) = match row.binding {
+                        Binding::Inert {
+                            notice_after: notice,
+                        } => {
+                            notice_after = notice;
+                            (0, None, None)
+                        }
+                        // Route only when the retained toggle target
+                        // carries this row's exact generation binding;
+                        // a drifted or missing target binds nothing.
+                        Binding::Current { ui_generation } => match toggle_target {
+                            Some(target) if target.ivars().click.ui_generation == ui_generation => {
+                                (
+                                    TOGGLE_TILING_MENU_TAG,
+                                    Some(sel!(workspaceIndicatorToggleTilingClicked:)),
+                                    Some(target.as_ref()),
+                                )
+                            }
+                            _ => {
+                                enabled = false;
+                                checked = false;
+                                (0, None, None)
+                            }
+                        },
+                        Binding::Quit => (
+                            QUIT_MENU_TAG,
+                            Some(sel!(workspaceIndicatorQuitClicked:)),
+                            Some(quit_target.as_ref()),
+                        ),
+                        // Bind only an exact segment+target match: the
+                        // binding position is the tag, and the target's
+                        // bound click must name the same position. (No
+                        // title check: segment titles use the glyph form
+                        // for fullscreen slots while menu labels use the
+                        // contextual text.) Any mismatch renders the row
+                        // inert, disabled and unchecked (tag 0, no action).
+                        Binding::Workspace { position } => {
+                            let pair = match (segments.next(), targets.next()) {
+                                (Some(seg), Some(target)) => Some((seg, target)),
+                                _ => None,
+                            };
+                            match pair {
+                                Some((seg, target))
+                                    if seg.position == position
+                                        && target.ivars().click.position == position =>
+                                {
+                                    segment = Some(seg);
+                                    (
+                                        position as _,
+                                        Some(sel!(workspaceIndicatorSegmentClicked:)),
+                                        Some(target.as_ref()),
+                                    )
+                                }
+                                _ => {
+                                    enabled = false;
+                                    checked = false;
+                                    (0, None, None)
+                                }
+                            }
+                        }
                     };
-                    let title = NSString::from_str(if row.fullscreen {
-                        crate::workspace_indicator::FULLSCREEN_SLOT_LABEL
-                    } else {
-                        &row.title
-                    });
                     let allocated = self.mtm.alloc::<objc2_app_kit::NSMenuItem>();
                     let item: objc2::rc::Retained<objc2_app_kit::NSMenuItem> =
                         objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
                             allocated,
-                            &title,
-                            Some(sel!(workspaceIndicatorSegmentClicked:)),
+                            &NSString::from_str(row.label),
+                            action,
                             &empty,
                         );
-                    item.setTarget(Some(target.as_ref()));
-                    item.setAction(Some(sel!(workspaceIndicatorSegmentClicked:)));
-                    item.setTag(row.position as _);
-                    item.setState(if row.current {
+                    if let Some(target) = target {
+                        item.setTarget(Some(target));
+                    }
+                    if let Some(action) = action {
+                        item.setAction(Some(action));
+                    }
+                    item.setTag(tag);
+                    item.setState(if checked {
                         objc2_app_kit::NSControlStateValueOn
                     } else {
                         objc2_app_kit::NSControlStateValueOff
                     });
-                    item.setEnabled(row.enabled);
-                    if let Some(image) = row.icon.as_ref() {
+                    item.setEnabled(enabled);
+                    if let Some(image) = segment.and_then(|seg| seg.icon.as_ref()) {
                         item.setImage(Some(image.as_ref()));
                     }
-                    let tip = if row.fullscreen {
-                        crate::workspace_indicator::fullscreen_segment_tooltip(
-                            row.current,
-                            row.enabled,
-                        )
-                    } else {
-                        crate::workspace_indicator::segment_tooltip(
-                            row.ordinal,
-                            row.occupancy,
-                            row.current,
-                            row.enabled,
-                        )
+                    let tip = match row.binding {
+                        Binding::Workspace { .. } => segment.map(|seg| {
+                            if seg.fullscreen {
+                                crate::workspace_indicator::fullscreen_segment_tooltip(
+                                    seg.current,
+                                    seg.enabled,
+                                )
+                            } else {
+                                crate::workspace_indicator::segment_tooltip(
+                                    seg.ordinal,
+                                    seg.occupancy,
+                                    seg.current,
+                                    seg.enabled,
+                                )
+                            }
+                        }),
+                        Binding::Current { .. } => Some(if row.enabled {
+                            "Toggle tiling for the current workspace".to_owned()
+                        } else {
+                            "Tiling mode unknown; toggle unavailable".to_owned()
+                        }),
+                        _ => None,
                     };
-                    item.setToolTip(Some(&NSString::from_str(&tip)));
+                    if let Some(tip) = tip {
+                        item.setToolTip(Some(&NSString::from_str(&tip)));
+                    }
                     self.menu.addItem(&item);
+                    // The capability notice follows the defaults row
+                    // (the shared rows always emit both): a separate
+                    // disabled item, never a conflict row.
+                    if notice_after && let Some((_, notice)) = &self.native_capability_notice {
+                        self.menu.addItem(notice);
+                    }
                 }
             }
         }
@@ -9621,11 +9764,14 @@ mod macos {
                 .unwrap_or_default()
         }
 
-        /// Menu row titles in order (appearance evidence; plain ordinals).
-        /// The menu rebuilds in place on the SAME object, so this reads
-        /// the live rows — never a stale creation-time menu. The prepended
-        /// tiling toggle is a control (sentinel tag), not a workspace row,
-        /// so it is filtered out here.
+        /// Menu workspace-row titles in order (appearance evidence; plain
+        /// ordinals). The menu rebuilds in place on the SAME object, so
+        /// this reads the live rows — never a stale creation-time menu.
+        /// Fixed rows (current toggle, status, defaults, headings,
+        /// Settings, Quit, the capability notice) carry non-positive
+        /// tags, not workspace positions, so they are filtered out here
+        /// and only workspace rows report - exactly as before the shared
+        /// menu rows landed.
         pub fn row_titles(&self) -> Vec<String> {
             self.menu
                 .itemArray()
@@ -13892,6 +14038,7 @@ mod stub {
             _title: &str,
             _clicks: std::sync::mpsc::SyncSender<crate::workspace_indicator::IndicatorClick>,
             _toggles: std::sync::mpsc::SyncSender<crate::workspace_indicator::IndicatorToggleClick>,
+            _quits: std::sync::Arc<crate::workspace_indicator::IndicatorQuitLatch>,
         ) -> Result<Self, String> {
             Err("macOS-only".to_owned())
         }
@@ -13900,7 +14047,13 @@ mod stub {
 
         pub fn disarm_inputs(&self) {}
 
-        pub fn rebuild(&self, _mtm: (), _rows: &[SegmentRow], _tiling: Option<bool>) {}
+        pub fn rebuild(
+            &self,
+            _mtm: (),
+            _rows: &[SegmentRow],
+            _menu_rows: &[crate::workspace_indicator::IndicatorMenuRow],
+        ) {
+        }
 
         pub fn title_text(&self) -> String {
             String::new()

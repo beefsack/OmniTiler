@@ -6,9 +6,11 @@
 //! One native status item shows every existing native Space in native order
 //! as directly clickable slots in one drawn menu-bar image (plain numbers,
 //! current distinctly highlighted, occupancy treatments distinct even with
-//! icons off); the on-demand dropdown menu mirrors the same rows for
-//! accessibility and alternate clicks. Selection reuses the guarded engine
-//! lane ([`crate::workspace_select`]): a segment click submits the same
+//! icons off); the on-demand dropdown menu renders the shared app-menu
+//! rows (`tiler_core::app_menu::app_menu_rows`: status fallback, current
+//! toggle, new-workspace defaults, per-output workspace groups, Settings,
+//! Quit) for accessibility and alternate clicks. Selection reuses the
+//! guarded engine lane ([`crate::workspace_select`]): a segment click submits the same
 //! armed [`crate::runtime_types::InputSemanticAction`] the tap submits, so
 //! the unarmed, output identity, capability, drift, and verified-arrival
 //! rules all apply unchanged. No synthetic trailing workspace is ever added, no
@@ -2004,15 +2006,23 @@ pub struct IndicatorToggleClick {
     pub ui_generation: u64,
 }
 
-/// Sentinel tag of the tiling toggle menu item. Workspace rows carry
-/// 1-based positions, so tag 0 can never name a workspace row: the
-/// workspace-row readback filter ([`is_workspace_row_tag`]) therefore
-/// never reports the prepended toggle item as a row.
+/// Sentinel tag of the current-workspace ("Tile current workspace") menu
+/// item. Workspace rows carry 1-based positions, so tag 0 can never name
+/// a workspace row: the workspace-row readback filter
+/// ([`is_workspace_row_tag`]) therefore never reports the current item
+/// (or any other fixed row, which carries a negative tag) as a row.
 pub const TOGGLE_TILING_MENU_TAG: isize = 0;
 
+/// Quit row tag: the one fixed row with a distinct tag, solely so the
+/// native disarm path can exempt Quit (a stale workspace render never
+/// revokes the stop). Every other fixed row shares the sentinel tag 0,
+/// so [`is_workspace_row_tag`] keeps reporting workspace rows only.
+pub const QUIT_MENU_TAG: isize = -1;
+
 /// Whether one live menu item tag names a workspace row (1-based position)
-/// rather than the prepended toggle item. The toggle is a control, not a
-/// workspace row, so row readbacks must skip it.
+/// rather than a fixed row (status, current, defaults, heading, Settings,
+/// Quit). Those rows are controls, not workspace rows, so row readbacks
+/// must skip them.
 #[must_use]
 pub fn is_workspace_row_tag(tag: isize) -> bool {
     tag > 0
@@ -2033,6 +2043,238 @@ pub fn toggle_click_action(
         ));
     }
     Ok(InputSemanticAction::ToggleWorkspaceTiling)
+}
+
+/// Single-slot sticky in-process stop latch for the mirror menu's Quit
+/// item: the native target holds an `Arc` clone and calls
+/// [`Self::request`] on a pick; the tile loop reads
+/// [`Self::requested`] beside the exact-run watchdog stop and again
+/// immediately before draining workspace/toggle picks, so Quit wins
+/// over picks queued ahead of it and takes the same stopped cleanup.
+/// There is no channel and no generation fence: menu tracking blocks
+/// rebuilds while the menu is open, and Quit names stopping this
+/// process rather than a workspace mutation, so no render drift can
+/// redirect it. The first request latches forever; repeats are no-ops,
+/// which also lets one native target serve the handle's whole lifetime.
+#[derive(Debug, Default)]
+pub struct IndicatorQuitLatch {
+    requested: std::sync::atomic::AtomicBool,
+}
+
+impl IndicatorQuitLatch {
+    /// Latch the stop request (idempotent, callable from the native
+    /// menu target on the main thread).
+    pub fn request(&self) {
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether any Quit pick has latched.
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Host state for the shared mirror-menu rules beyond the projected
+/// rows: the current workspace's proven mode, the new-workspace default,
+/// and whether a Settings launcher exists. Production macOS has no
+/// default store/reload and no Settings launcher wired, so
+/// [`Self::production`] always leaves the default unknown and Settings
+/// unavailable; tests pass explicit values to pin the mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndicatorMenuState {
+    pub current_tiled: Option<bool>,
+    pub default_tiled: Option<bool>,
+    pub settings_available: bool,
+}
+
+impl IndicatorMenuState {
+    /// Production inputs from the projection's proven tiling mode: the
+    /// current row follows it (disabled when unproven), both defaults
+    /// stay unknown/disabled (no macOS default store), and Settings
+    /// stays unavailable (no launcher wired).
+    #[must_use]
+    pub fn production(tiling: Option<tiler_core::world_report::TilingMode>) -> Self {
+        Self {
+            current_tiled: tiling.map(|mode| mode == tiler_core::world_report::TilingMode::Tiled),
+            default_tiled: None,
+            settings_available: false,
+        }
+    }
+}
+
+/// Typed pick binding of one flattened mirror-menu row, decided here in
+/// the portable layer so the native renderer never re-matches core row
+/// kinds: the current row is generation-bound to the toggle route, a
+/// workspace row names its segment position (the renderer pairs it with
+/// that segment's target; `enabled` carries selectability, so an
+/// unselectable row renders disabled and its drain still refuses),
+/// Quit routes to the stop latch, and every other row (status,
+/// defaults, output headings, Settings, any conflict) is inert with no
+/// selectable action. `notice_after` marks the second default row,
+/// after which the renderer inserts the native capability notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorMenuBinding {
+    Current { ui_generation: u64 },
+    Workspace { position: usize },
+    Quit,
+    Inert { notice_after: bool },
+}
+
+/// One flattened mirror-menu row borrowing its label from the shared
+/// [`tiler_core::app_menu::AppMenuInput`] the caller built (no label
+/// clones): the shared verdict (label, enabled, checked) plus its
+/// typed [`IndicatorMenuBinding`]. Workspace rows arrive in the same
+/// order as the projection rows (plus the trailing slot last, when
+/// given).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndicatorMenuRow<'a> {
+    pub label: &'a str,
+    pub enabled: bool,
+    pub checked: bool,
+    pub binding: IndicatorMenuBinding,
+}
+
+/// Build the shared-menu inputs from one projection: no conflict row
+/// (macOS has no conflict detector; the native capability notice is a
+/// separate item the renderer keeps), no status source (the shared
+/// "Status unavailable" fallback renders), the state's current/default
+/// verdicts, and Quit supported through [`IndicatorQuitLatch`]. Rows
+/// group by output in first-appearance (arrangement) order under
+/// neutral `Display N` headings - never a raw output id. Each workspace
+/// label preserves the segment rules: the ordinal title with its `'?'`
+/// iff Unknown suffix, or the contextual fullscreen label; `active` is
+/// the row's current mark and `selectable` its enabled verdict. The
+/// trailing slot, when offered, joins the last group (a lone
+/// `Display 1` when no rows precede it).
+#[must_use]
+pub fn app_menu_input(
+    rows: &[IndicatorRow],
+    trailing: Option<(TrailingSlot, SpaceOccupancy)>,
+    state: &IndicatorMenuState,
+) -> tiler_core::app_menu::AppMenuInput {
+    use tiler_core::app_menu::{AppMenuOutput, AppMenuWorkspace};
+    // Rows arrive grouped by output (the projection emits one run per
+    // output, matching the segment assembly's separators), so grouping
+    // is a single linear pass against the borrowed last key - no
+    // owned key copies and no rescans.
+    let mut last_key: Option<&str> = None;
+    let mut outputs: Vec<AppMenuOutput> = Vec::new();
+    for row in rows {
+        let key = row
+            .core
+            .as_ref()
+            .map(|core| core.output.as_str())
+            .or_else(|| row.fullscreen.as_ref().map(|slot| slot.output.as_str()))
+            .unwrap_or("");
+        if !last_key.is_some_and(|previous| previous == key) {
+            outputs.push(AppMenuOutput {
+                label: format!("Display {}", outputs.len() + 1),
+                workspaces: Vec::new(),
+            });
+            last_key = Some(key);
+        }
+        let label = if row.fullscreen.is_some() {
+            FULLSCREEN_SLOT_LABEL.to_owned()
+        } else {
+            segment_title(row.ordinal, row.occupancy)
+        };
+        outputs
+            .last_mut()
+            .expect("group pushed for a new key or continued")
+            .workspaces
+            .push(AppMenuWorkspace {
+                label,
+                active: row.current,
+                selectable: row.selectable,
+            });
+    }
+    if let Some((slot, occupancy)) = trailing {
+        if outputs.is_empty() {
+            outputs.push(AppMenuOutput {
+                label: "Display 1".to_owned(),
+                workspaces: Vec::new(),
+            });
+        }
+        outputs
+            .last_mut()
+            .expect("trailing joins an existing or new group")
+            .workspaces
+            .push(AppMenuWorkspace {
+                label: trailing_segment_title(slot, occupancy),
+                active: false,
+                selectable: occupancy == SpaceOccupancy::Occupied,
+            });
+    }
+    tiler_core::app_menu::AppMenuInput {
+        conflict_label: None,
+        status_label: None,
+        current_tiled: state.current_tiled,
+        default_tiled: state.default_tiled,
+        outputs,
+        settings_available: state.settings_available,
+        quit_supported: true,
+    }
+}
+
+/// Render the borrowed mirror-menu rows for one [`AppMenuInput`] through
+/// the shared rules, binding each row to its pick route: `rows` (plus
+/// the trailing slot last) supply the workspace positions in the same
+/// order [`app_menu_input`] grouped them, and `ui_generation` binds
+/// the current-workspace toggle. The caller keeps `input` alive for
+/// the rows' lifetime and hands the slice straight to the renderer.
+#[must_use]
+pub fn indicator_menu_rows<'a>(
+    input: &'a tiler_core::app_menu::AppMenuInput,
+    rows: &[IndicatorRow],
+    trailing: Option<(TrailingSlot, SpaceOccupancy)>,
+    ui_generation: u64,
+) -> Vec<IndicatorMenuRow<'a>> {
+    use tiler_core::app_menu::AppMenuRowKind as Kind;
+    // Workspace positions stream in producer order (rows, then the
+    // trailing slot): no collected positions vec. A workspace row with
+    // no supplied position binds inert and renders disabled/unchecked
+    // - never a fabricated position 0.
+    let mut positions = rows
+        .iter()
+        .map(|row| row.position)
+        .chain(trailing.iter().map(|(slot, _)| slot.position));
+    tiler_core::app_menu::app_menu_rows(input)
+        .into_iter()
+        .map(|row| {
+            let (binding, routed) = match row.kind {
+                Kind::Current => (IndicatorMenuBinding::Current { ui_generation }, true),
+                Kind::Workspace => match positions.next() {
+                    Some(position) => (IndicatorMenuBinding::Workspace { position }, true),
+                    None => (
+                        IndicatorMenuBinding::Inert {
+                            notice_after: false,
+                        },
+                        false,
+                    ),
+                },
+                Kind::Quit => (IndicatorMenuBinding::Quit, true),
+                Kind::DefaultFloating => (IndicatorMenuBinding::Inert { notice_after: true }, true),
+                Kind::Conflict
+                | Kind::Status
+                | Kind::DefaultTiled
+                | Kind::Output
+                | Kind::Settings => (
+                    IndicatorMenuBinding::Inert {
+                        notice_after: false,
+                    },
+                    true,
+                ),
+            };
+            IndicatorMenuRow {
+                label: row.label,
+                enabled: row.enabled && routed,
+                checked: row.checked && routed,
+                binding,
+            }
+        })
+        .collect()
 }
 
 /// Resolve one queued NUMBERED segment click against the CURRENT render
@@ -4652,6 +4894,365 @@ mod tests {
         assert!(!is_workspace_row_tag(TOGGLE_TILING_MENU_TAG));
         assert!(is_workspace_row_tag(1));
         assert!(is_workspace_row_tag(9));
+    }
+
+    fn menu_row(
+        position: usize,
+        ordinal: usize,
+        current: bool,
+        selectable: bool,
+        occupancy: SpaceOccupancy,
+        output: Option<&str>,
+        fullscreen_output: Option<&str>,
+    ) -> IndicatorRow {
+        IndicatorRow {
+            position,
+            ordinal,
+            sid: 100 + position as u64,
+            current,
+            detached_current: false,
+            occupancy,
+            selectable,
+            representative: None,
+            core: output.map(|output| CoreRowTarget {
+                output: output.to_owned(),
+                workspace: format!("ws-{position}"),
+                native_binding: Some(format!("space-{}", 100 + position)),
+                spare: false,
+            }),
+            fullscreen: fullscreen_output.map(|output| FullscreenSlotTarget {
+                output: output.to_owned(),
+                surface: format!("fs-{position}"),
+                sid: 900 + position as u64,
+                stamp: FullscreenRenderStamp::default(),
+            }),
+        }
+    }
+
+    fn menu_expected(
+        rows: &[IndicatorMenuRow<'_>],
+    ) -> Vec<(String, bool, bool, IndicatorMenuBinding)> {
+        rows.iter()
+            .map(|row| (row.label.to_owned(), row.enabled, row.checked, row.binding))
+            .collect()
+    }
+
+    const INERT: IndicatorMenuBinding = IndicatorMenuBinding::Inert {
+        notice_after: false,
+    };
+    const INERT_NOTICE: IndicatorMenuBinding = IndicatorMenuBinding::Inert { notice_after: true };
+
+    #[test]
+    fn menu_rows_production_unknown_state_disables_current_and_defaults() {
+        use tiler_core::app_menu::{
+            CURRENT_LABEL, DEFAULT_FLOATING_LABEL, DEFAULT_TILED_LABEL, QUIT_LABEL, SETTINGS_LABEL,
+            STATUS_UNAVAILABLE_LABEL,
+        };
+        let rows = vec![
+            menu_row(
+                1,
+                1,
+                true,
+                true,
+                SpaceOccupancy::Occupied,
+                Some("out-a"),
+                None,
+            ),
+            menu_row(
+                2,
+                2,
+                false,
+                true,
+                SpaceOccupancy::Empty,
+                Some("out-a"),
+                None,
+            ),
+        ];
+        // Production always leaves the default unknown and Settings
+        // unavailable, whatever the proven current mode is.
+        for tiling in [None, Some(tiler_core::world_report::TilingMode::Tiled)] {
+            let state = IndicatorMenuState::production(tiling);
+            assert_eq!(state.default_tiled, None);
+            assert!(!state.settings_available);
+        }
+        let state = IndicatorMenuState::production(None);
+        let input = app_menu_input(&rows, None, &state);
+        let menu = indicator_menu_rows(&input, &rows, None, 7);
+        assert_eq!(
+            menu_expected(&menu),
+            vec![
+                (STATUS_UNAVAILABLE_LABEL.to_owned(), false, false, INERT),
+                (
+                    CURRENT_LABEL.to_owned(),
+                    false,
+                    false,
+                    IndicatorMenuBinding::Current { ui_generation: 7 }
+                ),
+                (DEFAULT_TILED_LABEL.to_owned(), false, false, INERT),
+                (
+                    DEFAULT_FLOATING_LABEL.to_owned(),
+                    false,
+                    false,
+                    INERT_NOTICE
+                ),
+                ("Display 1".to_owned(), false, false, INERT),
+                (
+                    "1".to_owned(),
+                    true,
+                    true,
+                    IndicatorMenuBinding::Workspace { position: 1 }
+                ),
+                (
+                    "2".to_owned(),
+                    true,
+                    false,
+                    IndicatorMenuBinding::Workspace { position: 2 }
+                ),
+                (SETTINGS_LABEL.to_owned(), false, false, INERT),
+                (
+                    QUIT_LABEL.to_owned(),
+                    true,
+                    false,
+                    IndicatorMenuBinding::Quit
+                ),
+            ],
+            "no conflict row, unavailable status, disabled state rows, one group; \
+             Quit is the only routed fixed row besides workspace/current bindings"
+        );
+        // No production conflict or status source is invented.
+        assert_eq!(input.conflict_label, None);
+        assert_eq!(input.status_label, None);
+        assert!(input.quit_supported);
+    }
+
+    #[test]
+    fn menu_rows_known_current_and_both_default_states_through_mapping() {
+        let rows = vec![menu_row(
+            1,
+            1,
+            true,
+            true,
+            SpaceOccupancy::Occupied,
+            Some("out-a"),
+            None,
+        )];
+        let by_label = |state: &IndicatorMenuState| {
+            let input = app_menu_input(&rows, None, state);
+            let menu = indicator_menu_rows(&input, &rows, None, 7);
+            menu_expected(&menu)
+        };
+        // Known tiled current + tiled default: both checked and enabled,
+        // and the current row stays generation-bound to the toggle route.
+        let tiled = by_label(&IndicatorMenuState {
+            current_tiled: Some(true),
+            default_tiled: Some(true),
+            settings_available: false,
+        });
+        assert!(tiled.contains(&(
+            "Tile current workspace".to_owned(),
+            true,
+            true,
+            IndicatorMenuBinding::Current { ui_generation: 7 }
+        )));
+        assert!(tiled.contains(&("New workspaces: Tiled".to_owned(), true, true, INERT)));
+        assert!(tiled.contains(&(
+            "New workspaces: Floating".to_owned(),
+            true,
+            false,
+            INERT_NOTICE
+        )));
+        // Known floating current + floating default: checks follow.
+        let floating = by_label(&IndicatorMenuState {
+            current_tiled: Some(false),
+            default_tiled: Some(false),
+            settings_available: false,
+        });
+        assert!(floating.contains(&(
+            "Tile current workspace".to_owned(),
+            true,
+            false,
+            IndicatorMenuBinding::Current { ui_generation: 7 }
+        )));
+        assert!(floating.contains(&("New workspaces: Tiled".to_owned(), true, false, INERT)));
+        assert!(floating.contains(&(
+            "New workspaces: Floating".to_owned(),
+            true,
+            true,
+            INERT_NOTICE
+        )));
+        // Production state maps the proven mode and nothing else.
+        assert_eq!(
+            IndicatorMenuState::production(Some(tiler_core::world_report::TilingMode::Tiled))
+                .current_tiled,
+            Some(true)
+        );
+        assert_eq!(
+            IndicatorMenuState::production(Some(tiler_core::world_report::TilingMode::Floating))
+                .current_tiled,
+            Some(false)
+        );
+        assert_eq!(IndicatorMenuState::production(None).current_tiled, None);
+    }
+
+    #[test]
+    fn menu_rows_group_outputs_current_unselectable_fullscreen_and_trailing() {
+        use IndicatorMenuBinding::Workspace;
+        let rows = vec![
+            menu_row(
+                1,
+                1,
+                true,
+                true,
+                SpaceOccupancy::Occupied,
+                Some("out-a"),
+                None,
+            ),
+            // Unknown occupancy keeps its '?' title; unselectable stays disabled.
+            menu_row(
+                2,
+                2,
+                false,
+                false,
+                SpaceOccupancy::Unknown,
+                Some("out-a"),
+                None,
+            ),
+            // A fullscreen slot carries the contextual label, never an ordinal.
+            menu_row(
+                3,
+                0,
+                false,
+                true,
+                SpaceOccupancy::Unknown,
+                None,
+                Some("out-a"),
+            ),
+            menu_row(4, 1, true, true, SpaceOccupancy::Empty, Some("out-b"), None),
+            menu_row(
+                5,
+                2,
+                false,
+                true,
+                SpaceOccupancy::Occupied,
+                Some("out-b"),
+                None,
+            ),
+        ];
+        let state = IndicatorMenuState::production(None);
+        let trailing = Some((TrailingSlot { position: 6 }, SpaceOccupancy::Occupied));
+        let input = app_menu_input(&rows, trailing, &state);
+        let menu = indicator_menu_rows(&input, &rows, trailing, 7);
+        assert_eq!(
+            menu_expected(&menu),
+            vec![
+                ("Status unavailable".to_owned(), false, false, INERT),
+                (
+                    "Tile current workspace".to_owned(),
+                    false,
+                    false,
+                    IndicatorMenuBinding::Current { ui_generation: 7 }
+                ),
+                ("New workspaces: Tiled".to_owned(), false, false, INERT),
+                (
+                    "New workspaces: Floating".to_owned(),
+                    false,
+                    false,
+                    INERT_NOTICE
+                ),
+                // Neutral group ordinals by arrangement order, never raw ids.
+                ("Display 1".to_owned(), false, false, INERT),
+                ("1".to_owned(), true, true, Workspace { position: 1 }),
+                // Unselectable keeps its workspace binding but stays
+                // disabled: no selectable action, and the drain refuses.
+                ("2?".to_owned(), false, false, Workspace { position: 2 }),
+                (
+                    "Fullscreen Space".to_owned(),
+                    true,
+                    false,
+                    Workspace { position: 3 }
+                ),
+                ("Display 2".to_owned(), false, false, INERT),
+                ("1".to_owned(), true, true, Workspace { position: 4 }),
+                ("2".to_owned(), true, false, Workspace { position: 5 }),
+                // The trailing slot joins the last group, enabled only when proven.
+                ("+".to_owned(), true, false, Workspace { position: 6 }),
+                ("Settings...".to_owned(), false, false, INERT),
+                ("Quit".to_owned(), true, false, IndicatorMenuBinding::Quit),
+            ],
+            "typed bindings route workspace/current/quit; every other row is inert"
+        );
+        // An unknown-occupancy trailing slot renders disabled, never falsely armed.
+        let trailing = Some((TrailingSlot { position: 6 }, SpaceOccupancy::Unknown));
+        let input = app_menu_input(&rows, trailing, &state);
+        let menu = indicator_menu_rows(&input, &rows, trailing, 7);
+        let trailing_row = menu
+            .iter()
+            .find(|row| row.label == "+?")
+            .expect("unknown trailing row");
+        assert_eq!(
+            (
+                trailing_row.enabled,
+                trailing_row.checked,
+                trailing_row.binding
+            ),
+            (false, false, Workspace { position: 6 })
+        );
+    }
+
+    #[test]
+    fn menu_rows_settings_available_vs_unavailable() {
+        use tiler_core::app_menu::SETTINGS_LABEL;
+        let rows = vec![menu_row(
+            1,
+            1,
+            true,
+            true,
+            SpaceOccupancy::Occupied,
+            Some("out-a"),
+            None,
+        )];
+        // Settings renders by label (its binding stays inert either way:
+        // availability is a portable state input, not a native route).
+        let settings_row = |settings_available: bool| {
+            let state = IndicatorMenuState {
+                current_tiled: None,
+                default_tiled: None,
+                settings_available,
+            };
+            let input = app_menu_input(&rows, None, &state);
+            let menu = indicator_menu_rows(&input, &rows, None, 7);
+            assert_eq!(input.settings_available, settings_available);
+            let row = menu
+                .iter()
+                .find(|row| row.label == SETTINGS_LABEL)
+                .expect("settings row always renders");
+            (row.enabled, row.checked, row.binding)
+        };
+        assert_eq!(settings_row(true), (true, false, INERT));
+        assert_eq!(settings_row(false), (false, false, INERT));
+        // Production never reports a launcher it does not wire.
+        assert!(!settings_row(IndicatorMenuState::production(None).settings_available).0);
+    }
+
+    #[test]
+    fn menu_quit_latch_is_sticky_and_idempotent() {
+        // One shared latch serves the native target (requests) and the
+        // loop (reads): the first request sticks, repeats are no-ops.
+        // Loop priority itself is structural (checks beside the watchdog
+        // and before the drains), not something this latch can prove.
+        let latch = std::sync::Arc::new(IndicatorQuitLatch::default());
+        assert!(!latch.requested());
+        let target_side = std::sync::Arc::clone(&latch);
+        target_side.request();
+        assert!(
+            latch.requested(),
+            "a pick through the shared handle latches"
+        );
+        latch.request();
+        assert!(
+            latch.requested(),
+            "repeated picks keep the latch; it never clears"
+        );
     }
 
     #[test]
