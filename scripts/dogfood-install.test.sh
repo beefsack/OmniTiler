@@ -390,7 +390,7 @@ EOF
   ln -sf "$FAKE_STORE_PATH" "$FAKE_HOST_DIR/kwin_wayland"
   export FAKE_DRV FAKE_STORE_PATH FAKE_DEV_OUT
 
-  for tool in dirname pwd rm mkdir cp cat mktemp mv; do
+  for tool in dirname pwd rm mkdir cp cat mktemp mv ln readlink; do
     ln -sf "$(command -v "$tool")" "$FAKE_BIN/core/$tool"
   done
 }
@@ -526,6 +526,17 @@ assert_not_exists() {
     PASS=$((PASS + 1))
   else
     echo "FAIL: unexpected path '$1'" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+# Stricter than assert_not_exists: a dangling symlink passes `! -e`, so
+# require the path to be absent as a link too.
+assert_missing() {
+  if [[ ! -e "$1" && ! -L "$1" ]]; then
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL: path still present (file or link): '$1'" >&2
     FAIL=$((FAIL + 1))
   fi
 }
@@ -736,11 +747,21 @@ assert_file "$DATA/kwin/scripts/omnitiler-kwin/contents/code/main.js"
 assert_file "$DATA/kwin/scripts/omnitiler-kwin/contents/config/main.xml"
 assert_file "$DATA/kwin/scripts/omnitiler-kwin/contents/ui/config.ui"
 assert_cmp "$META" "$DATA/kwin/scripts/omnitiler-kwin/metadata.json"
+assert_contains "installed icon: omnitiler -> $DATA/icons/hicolor/scalable/apps/omnitiler.svg"
+# The hicolor entry is a symlink to the copy owned by this install, and
+# resolution through it yields the shipped bytes.
+if [[ -L "$DATA/icons/hicolor/scalable/apps/omnitiler.svg" && "$(readlink -- "$DATA/icons/hicolor/scalable/apps/omnitiler.svg")" == "$DATA/kwin/scripts/omnitiler-kwin/icons/omnitiler.svg" ]]; then
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: theme icon is not a symlink to the install-owned copy" >&2
+  FAIL=$((FAIL + 1))
+fi
+assert_cmp "$REPO_ROOT/assets/icons/omnitiler.svg" "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
 assert_cmp "$BUNDLE" "$DATA/kwin/scripts/omnitiler-kwin/contents/code/main.js"
 assert_cmp "$KWIN_DIR/contents/config/main.xml" "$DATA/kwin/scripts/omnitiler-kwin/contents/config/main.xml"
 assert_cmp "$KWIN_DIR/contents/ui/config.ui" "$DATA/kwin/scripts/omnitiler-kwin/contents/ui/config.ui"
 assert_find_count 1 "$DATA/kwin/scripts" "entries under data root kwin/scripts" -mindepth 1 -maxdepth 1
-assert_find_count 4 "$DATA/kwin/scripts/omnitiler-kwin" "files in installed package" -type f
+assert_find_count 5 "$DATA/kwin/scripts/omnitiler-kwin" "files in installed package" -type f
 assert_not_grep_file "kwriteconfig6" "$WORK/tools.log"
 assert_not_grep_file "qdbus" "$WORK/tools.log"
 assert_qdbus_calls 0
@@ -752,6 +773,8 @@ run_script install
 check_exit 0
 assert_not_exists "$DATA/kwin/scripts/omnitiler-kwin/stale.txt"
 assert_file "$DATA/kwin/scripts/omnitiler-kwin/metadata.json"
+assert_cmp "$REPO_ROOT/assets/icons/omnitiler.svg" "$DATA/kwin/scripts/omnitiler-kwin/icons/omnitiler.svg"
+assert_cmp "$REPO_ROOT/assets/icons/omnitiler.svg" "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
 
 # install: a failed build aborts before any copy
 reset_state
@@ -769,7 +792,9 @@ check_exit 0
 run_script uninstall
 check_exit 0
 assert_contains "uninstalled: removed $DATA/kwin/scripts/omnitiler-kwin"
+assert_contains "uninstalled icon: removed $DATA/icons/hicolor/scalable/apps/omnitiler.svg"
 assert_not_exists "$DATA/kwin/scripts/omnitiler-kwin"
+assert_missing "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
 assert_find_count 0 "$DATA" "files left under the data root after uninstall" -type f
 
 # uninstall: idempotent when nothing is installed
@@ -777,6 +802,36 @@ reset_state
 run_script uninstall
 check_exit 0
 assert_contains "uninstall: nothing installed at $DATA/kwin/scripts/omnitiler-kwin"
+
+# install: a pre-existing unrelated theme icon is preserved, never
+# replaced on install or removed on uninstall (this install never owned it)
+reset_state
+mkdir -p "$DATA/icons/hicolor/scalable/apps"
+printf 'pre-existing unrelated icon\n' > "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
+run_script install
+check_exit 0
+assert_contains "warning: theme icon not linked"
+assert_not_contains "installed icon:"
+assert_grep_file "pre-existing unrelated icon" "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
+assert_file "$DATA/kwin/scripts/omnitiler-kwin/icons/omnitiler.svg"
+run_script uninstall
+check_exit 0
+assert_not_contains "uninstalled icon:"
+assert_not_exists "$DATA/kwin/scripts/omnitiler-kwin"
+assert_grep_file "pre-existing unrelated icon" "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
+
+# uninstall: an owned dangling theme-icon link is cleaned up even when
+# the plugin directory is already gone (interrupted uninstall or manual
+# removal); a merely dangling link must not pass as "removed"
+reset_state
+run_script install
+check_exit 0
+rm -rf "$DATA/kwin/scripts/omnitiler-kwin"
+run_script uninstall
+check_exit 0
+assert_contains "uninstalled icon: removed $DATA/icons/hicolor/scalable/apps/omnitiler.svg"
+assert_contains "uninstall: nothing installed at $DATA/kwin/scripts/omnitiler-kwin"
+assert_missing "$DATA/icons/hicolor/scalable/apps/omnitiler.svg"
 
 # enable: writes the exact plugin key and reconfigures via fake qdbus
 reset_state

@@ -3,7 +3,7 @@
         "Id": "omnitiler-active-border_config",
         "Name": "OmniTiler",
         "Description": "Configure the OmniTiler active window border.",
-        "Icon": "preferences-system-windows",
+        "Icon": "omnitiler",
         "License": "MIT"
     }
 }

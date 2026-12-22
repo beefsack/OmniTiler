@@ -3,7 +3,7 @@
         "Id": "omnitiler-kwin_config",
         "Name": "OmniTiler",
         "Description": "Configure the OmniTiler script workspace model and tiling gaps.",
-        "Icon": "preferences-system-windows",
+        "Icon": "omnitiler",
         "License": "MIT"
     }
 }

@@ -31,7 +31,6 @@ fn main() -> iced::Result {
             size: iced::Size::new(920.0, 660.0),
             min_size: Some(iced::Size::new(780.0, 560.0)),
             exit_on_close_request: false,
-            #[cfg(target_os = "linux")]
             icon: Some(
                 iced::window::icon::from_rgba(
                     include_bytes!("../../../assets/icons/omnitiler-32.rgba").to_vec(),

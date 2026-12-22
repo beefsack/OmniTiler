@@ -260,26 +260,29 @@ fn persist_default_tiled(
     (Ok(()), reconfigure)
 }
 
-pub fn icon_pixmap_bytes() -> Vec<u8> {
-    let width = ICON_PIXMAP_WIDTH as usize;
-    let height = ICON_PIXMAP_HEIGHT as usize;
-    let mut bytes = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let border = x < 2 || y < 2 || x >= width - 2 || y >= height - 2;
-            let v_divider = (x == width / 2 - 1 || x == width / 2) && y >= 2 && y < height - 2;
-            let h_divider = (y == height / 2 - 1 || y == height / 2) && x >= 2 && x < width - 2;
-            let (r, g, b) = if border || v_divider || h_divider {
-                (0x7F, 0xB4, 0xD8)
-            } else if x < width / 2 && y < height / 2 {
-                (0xE6, 0x7E, 0x22)
-            } else {
-                (0x1E, 0x2A, 0x38)
-            };
-            bytes.extend_from_slice(&[0xFF, r, g, b]);
-        }
+/// Committed 32x32 logo raster: straight-alpha RGBA, top-down
+/// (`scripts/generate-icon.mjs`).
+const LOGO_RGBA_32: &[u8] = include_bytes!("../../../assets/icons/omnitiler-32.rgba");
+const _: () =
+    assert!(LOGO_RGBA_32.len() == ICON_PIXMAP_WIDTH as usize * ICON_PIXMAP_HEIGHT as usize * 4);
+
+/// Reorder straight-alpha RGBA pixels to the SNI `IconPixmap` wire
+/// format: ARGB32 in network byte order (StatusNotifierItem spec,
+/// "Icon pixmap"), so alpha moves from last byte to first untouched.
+/// The KDE Plasma consumer (`statusnotifieritemsource.cpp`) word-swaps
+/// via `ntohl` and wraps `QImage::Format_ARGB32` (not premultiplied),
+/// so straight alpha is carried as-is: never premultiply.
+fn rgba_to_sni_argb(rgba: &[u8]) -> Vec<u8> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut argb = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
+        argb.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
     }
-    bytes
+    argb
+}
+
+pub fn icon_pixmap_bytes() -> Vec<u8> {
+    rgba_to_sni_argb(LOGO_RGBA_32)
 }
 
 pub fn icon_pixmap() -> Vec<(i32, i32, Vec<u8>)> {
@@ -1816,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn icon_name_is_project_owned_with_valid_pixmap_fallback() {
+    fn icon_name_is_project_owned_with_logo_pixmap() {
         let item = projection(Some(true), Instant::now()).status_notifier_item();
         assert_eq!(item.icon_name(), ICON_NAME);
         assert_eq!(ICON_NAME, "omnitiler");
@@ -1835,11 +1838,26 @@ mod tests {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .all(|pixel| pixel[0] == 0xFF)
+                .zip(LOGO_RGBA_32.as_chunks::<4>().0)
+                .all(|(argb, rgba)| *argb == [rgba[3], rgba[0], rgba[1], rgba[2]])
         );
         assert_eq!(
             <Vec<(i32, i32, Vec<u8>)> as Type>::SIGNATURE.to_string(),
             "a(iiay)"
+        );
+    }
+
+    #[test]
+    fn icon_pixmap_argb_conversion_preserves_alpha() {
+        // One multi-pixel fixture: opaque, partial-alpha and
+        // transparent pixels all reorder alpha-first, values untouched.
+        assert_eq!(
+            rgba_to_sni_argb(&[
+                0x11, 0x22, 0x33, 0x44, 0, 210, 255, 36, 10, 20, 30, 0, 255, 128, 64, 255,
+            ]),
+            [
+                0x44, 0x11, 0x22, 0x33, 36, 0, 210, 255, 0, 10, 20, 30, 255, 255, 128, 64
+            ]
         );
     }
 

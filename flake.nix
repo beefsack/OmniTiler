@@ -57,6 +57,15 @@
         fileset = ./nix/com.omnitiler.Planner.service;
       };
 
+      # Shared hicolor icon delivery: every package shipping KDE metadata
+      # with KPlugin Icon "omnitiler" (script, core, native effect, and
+      # both KCMs) links the same store source, so each resolves standalone
+      # and co-installation shares one identical target.
+      hicolorIconLink = ''
+        mkdir -p "$out/share/icons/hicolor/scalable/apps"
+        ln -s ${./assets/icons/omnitiler.svg} "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
+      '';
+
       nativeEffectSource = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
@@ -132,6 +141,7 @@
           # the fileset store path (postInstall runs from the CMake build
           # dir, not sourceRoot, so no relative path is used).
           postInstall = ''
+            ${hicolorIconLink}
             mkdir -p "$out/share/licenses/omnitiler-native-effect"
             cp "$src/LICENSE" "$out/share/licenses/omnitiler-native-effect/LICENSE"
             cp "$src/LICENSES/GPL-2.0-or-later.txt" "$out/share/licenses/omnitiler-native-effect/GPL-2.0-or-later.txt"
@@ -141,6 +151,7 @@
           installCheckPhase = ''
             runHook preInstallCheck
             test -f "$out/lib/qt-6/plugins/kwin/effects/plugins/omnitiler-active-border.so"
+            test -s "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
             grep -Fq "Permission is hereby granted" "$out/share/licenses/omnitiler-native-effect/LICENSE"
             grep -Fq "GNU GENERAL PUBLIC LICENSE" "$out/share/licenses/omnitiler-native-effect/GPL-2.0-or-later.txt"
             test ! -e "$out/share/licenses/omnitiler-native-effect/THIRD-PARTY-NOTICES"
@@ -213,6 +224,7 @@
           # MIT notice in the installed output ($src: fileset store path;
           # postInstall runs from the CMake build dir, not sourceRoot).
           postInstall = ''
+            ${hicolorIconLink}
             mkdir -p "$out/share/licenses/omnitiler-native-settings"
             cp "$src/LICENSE" "$out/share/licenses/omnitiler-native-settings/LICENSE"
           '';
@@ -221,6 +233,7 @@
           installCheckPhase = ''
             runHook preInstallCheck
             grep -Fq "Permission is hereby granted" "$out/share/licenses/omnitiler-native-settings/LICENSE"
+            test -s "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
             test -f "$out/lib/qt-6/plugins/kwin/effects/configs/omnitiler-active-border_config.so"
             test -f "$out/lib/qt-6/plugins/kwin/scripts/configs/omnitiler-kwin_config.so"
             test ! -e "$out/lib/qt-6/plugins/kwin/effects/plugins/omnitiler-active-border.so"
@@ -261,6 +274,7 @@
             installRoot="$out/share/kwin/scripts/omnitiler-kwin"
             mkdir -p "$installRoot"
             cp -a metadata.json contents "$installRoot/"
+            ${hicolorIconLink}
             # MIT notice in the installed output ($src: fileset store path).
             mkdir -p "$out/share/licenses/omnitiler-kwin"
             cp "$src/LICENSE" "$out/share/licenses/omnitiler-kwin/LICENSE"
@@ -281,6 +295,8 @@
             # reference; the Configure page resolves only alongside the
             # companion ABI-matched native-effect delivery.
             grep -F "kwin/scripts/configs/omnitiler-kwin_config" "$installRoot/metadata.json"
+            grep -F '"Icon": "omnitiler"' "$installRoot/metadata.json"
+            test -s "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
             runHook postInstallCheck
           '';
         };
@@ -312,8 +328,7 @@
             export HOME="$NIX_BUILD_TOP"
           '';
           postInstall = ''
-            mkdir -p "$out/share/icons/hicolor/scalable/apps"
-            cp ${./assets/icons/omnitiler.svg} "$out/share/icons/hicolor/scalable/apps/omnitiler.svg"
+            ${hicolorIconLink}
             # Full Settings entry point (D7.3 core package): the GNOME
             # preferences window and pager resolve this well-known desktop
             # ID and silently disable themselves while it is absent.

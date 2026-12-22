@@ -6,7 +6,7 @@
     "Description": "COSMIC-style automatic tiling for KWin.",
     "EnabledByDefault": false,
     "License": "MIT",
-    "Icon": "preferences-system-windows"
+    "Icon": "omnitiler"
   },
   "X-Plasma-API": "javascript",
   "X-KDE-ConfigModule": "kwin/scripts/configs/omnitiler-kwin_config"

@@ -14,7 +14,7 @@ const read = (path: string): string => readFileSync(join(process.cwd(), path), "
 
 const schema = read("contents/config/main.xml");
 const nativeMetadata = JSON.parse(read("native-effect/metadata.json")) as {
-    KPlugin: { Description: string };
+    KPlugin: { Description: string; Icon: string };
 };
 const kcmMetadata = JSON.parse(read("native-effect/activeborderconfig_module.json")) as {
     KPlugin: { Id: string; Name: string; Description: string; Icon: string; License: string };
@@ -73,12 +73,15 @@ describe("native KCM static contract", () => {
         for (const field of ["Name", "Description", "Icon", "License"] as const) {
             assert.notEqual(scriptKcmMetadata.KPlugin[field], "");
         }
+        assert.equal(scriptKcmMetadata.KPlugin.Icon, "omnitiler");
         assert.doesNotMatch(scriptKcmMetadata.KPlugin.Description, /shortcut profile/i);
     });
 
     it("brands the surviving effect OmniTiler", () => {
         assert.match(nativeMetadata.KPlugin.Description, /OmniTiler/);
+        assert.equal(nativeMetadata.KPlugin.Icon, "omnitiler");
         assert.equal(kcmMetadata.KPlugin.Name, "OmniTiler");
+        assert.equal(kcmMetadata.KPlugin.Icon, "omnitiler");
     });
 
     it("keeps the shipped script settings schema and defaults", () => {

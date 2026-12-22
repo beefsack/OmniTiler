@@ -53,6 +53,19 @@ CONFIG_ROOT="${DOGFOOD_CONFIG_ROOT:-${XDG_CONFIG_HOME:-$HOME/.config}}"
 INSTALL_DIR="$DATA_ROOT/kwin/scripts/$PLUGIN_ID"
 KWINRC="$CONFIG_ROOT/kwinrc"
 
+# KPlugin Icon "omnitiler" (kwin/metadata.json, the native-effect metadata,
+# and both KCM module JSONs) resolves only through the hicolor theme search
+# path, mirroring the production core package's
+# /usr/share/icons/hicolor/scalable/apps/omnitiler.svg. The owned bytes live
+# at ICON_COPY inside this script install; $DATA_ROOT/icons/... (the
+# XDG_DATA_HOME icons dir) holds only a symlink to that copy. A copy inside
+# the native-effect staging root alone would never be found, and copying
+# over the hicolor path would clobber an unrelated pre-existing occupant
+# (production package, older install) this script never owned.
+ICON_SRC="$REPO_ROOT/assets/icons/omnitiler.svg"
+ICON_COPY="$INSTALL_DIR/icons/omnitiler.svg"
+ICON_DEST="$DATA_ROOT/icons/hicolor/scalable/apps/omnitiler.svg"
+
 EFFECT_ROOT="$DATA_ROOT/omnitiler-native-effect"
 EFFECT_SOURCE_DIR="$REPO_ROOT/kwin/native-effect"
 EFFECT_STAGED_SO="$EFFECT_ROOT/kwin/effects/plugins/$EFFECT_PLUGIN_ID.so"
@@ -88,8 +101,13 @@ Commands:
   install    build the kwin bundle and copy the package into
              $XDG_DATA_HOME/kwin/scripts/omnitiler-kwin/ (or
              $HOME/.local/share/kwin/scripts/omnitiler-kwin/ when
-             XDG_DATA_HOME is unset); replaces any existing plugin directory
-  uninstall  remove only the installed plugin directory above
+             XDG_DATA_HOME is unset); replaces any existing plugin directory.
+             Also links the omnitiler theme icon into
+             $XDG_DATA_HOME/icons/hicolor/scalable/apps/omnitiler.svg
+             (to this install's icon copy; an unrelated pre-existing
+             occupant at that path is preserved, never replaced)
+  uninstall  remove the installed plugin directory above and, only when
+             it points at this install's icon copy, its theme icon link
   enable     write [Plugins] omnitiler-kwinEnabled=true through
              kwriteconfig6 and reconfigure KWin via D-Bus
   disable    write [Plugins] omnitiler-kwinEnabled=false through
@@ -198,6 +216,29 @@ require_tool() {
   TOOL="$(command -v "$default_name")"
 }
 
+icon_link_is_ours() {
+  [[ -L "$ICON_DEST" ]] || return 1
+  [[ "$(readlink -- "$ICON_DEST")" == "$ICON_COPY" ]]
+}
+
+install_theme_icon() {
+  mkdir -p "$INSTALL_DIR/icons"
+  cp "$ICON_SRC" "$ICON_COPY"
+  # Reinstall recreates the copy at the same absolute target, so an
+  # existing link of ours remains valid untouched.
+  if icon_link_is_ours; then
+    echo "installed icon: omnitiler -> $ICON_DEST"
+    return 0
+  fi
+  if [[ -e "$ICON_DEST" || -L "$ICON_DEST" ]]; then
+    echo "warning: theme icon not linked: $ICON_DEST already exists and is not this install's link; leaving it unchanged" >&2
+    return 0
+  fi
+  mkdir -p "$(dirname -- "$ICON_DEST")"
+  ln -s -- "$ICON_COPY" "$ICON_DEST"
+  echo "installed icon: omnitiler -> $ICON_DEST"
+}
+
 cmd_install() {
   require_tool NPM_BIN npm
   local npm="$TOOL"
@@ -215,11 +256,20 @@ cmd_install() {
   mkdir -p "$INSTALL_DIR"
   cp "$META" "$INSTALL_DIR/metadata.json"
   cp -R "$KWIN_DIR/contents" "$INSTALL_DIR/contents"
+  install_theme_icon
   echo "installed: $PLUGIN_ID -> $INSTALL_DIR"
   echo "note: install does not enable the plugin; run 'dogfood-install.sh enable' to toggle the KWin plugin setting."
 }
 
 cmd_uninstall() {
+  # Unlink first, while the link's target string is still ours to match:
+  # an interrupted uninstall or a manually removed plugin directory
+  # leaves a dangling owned link that the directory check below would
+  # otherwise never reach. Foreign occupants never match and stay put.
+  if icon_link_is_ours; then
+    rm -f "$ICON_DEST"
+    echo "uninstalled icon: removed $ICON_DEST"
+  fi
   if [[ ! -e "$INSTALL_DIR" ]]; then
     echo "uninstall: nothing installed at $INSTALL_DIR"
     return 0
@@ -339,6 +389,7 @@ cmd_dry_run() {
   echo "  - build the kwin bundle (npm --prefix $KWIN_DIR run build)"
   echo "  - replace any existing plugin directory at $INSTALL_DIR"
   echo "  - copy metadata.json and contents/ into $INSTALL_DIR"
+  echo "  - copy $ICON_SRC into $ICON_COPY and link $ICON_DEST to it when no unrelated icon already occupies that path (hicolor theme icon for the omnitiler KPlugin Icon)"
   echo "note: dry-run is read-only and never builds, copies, writes configuration, reconfigures KWin, or reconciles shortcuts."
 }
 

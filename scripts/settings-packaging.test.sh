@@ -50,6 +50,15 @@ check_fixed "launcher-id" "$GNOME_LAUNCHER" 'export const SETTINGS_APP_ID = "com
 # Icon name resolves to the shipped SVG asset.
 if [[ -s "$ICON" ]]; then pass; else fail "icon-missing: $ICON"; fi
 
+# KDE surfaces name the same theme icon. Every core recipe below installs
+# the SVG to hicolor, and the user-local dogfood install mirrors that path
+# under the XDG data root so script/effect/KCM metadata resolves there too.
+check_fixed "kwin-script-icon" "$REPO_ROOT/kwin/metadata.json" '"Icon": "omnitiler"'
+check_fixed "kwin-effect-icon" "$REPO_ROOT/kwin/native-effect/metadata.json" '"Icon": "omnitiler"'
+check_fixed "kwin-effect-kcm-icon" "$REPO_ROOT/kwin/native-effect/activeborderconfig_module.json" '"Icon": "omnitiler"'
+check_fixed "kwin-script-kcm-icon" "$REPO_ROOT/kwin/native-effect/scriptconfig_module.json" '"Icon": "omnitiler"'
+check_fixed "dogfood-installs-icon" "$REPO_ROOT/scripts/dogfood-install.sh" 'icons/hicolor/scalable/apps/omnitiler.svg'
+
 # ---- Every core recipe carries the same Settings payload ----
 check_fixed "flake-builds-settings" "$FLAKE" '"tiler-settings-ui"'
 for recipe in "$FLAKE" "$RULES" "$PKGBUILD" "$SPEC"; do
