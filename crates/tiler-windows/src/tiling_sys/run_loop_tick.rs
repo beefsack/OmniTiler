@@ -881,6 +881,8 @@ pub(super) fn run_active_tick(
             poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
             tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);
             poll_pager_select(state, me, store, dir, &fulls, areas);
+            // Don't add a resize poll here: an earlier pointer release can still
+            // be waiting for the renderer's hide acknowledgement.
             poll_directional_cli_request(state, me, store, dir, &fulls, areas);
             poll_send_output_cli_request(state, me, store, dir, &fulls, areas);
             poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
@@ -927,6 +929,8 @@ pub(super) fn run_active_tick(
         poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
         tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);
         poll_pager_select(state, me, store, dir, &fulls, areas);
+        // A bridged END may still need the live frame to settle a pointer resize.
+        // Polling resize here could overwrite that frame before it is read.
         poll_directional_cli_request(state, me, store, dir, &fulls, areas);
         poll_send_output_cli_request(state, me, store, dir, &fulls, areas);
         poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
