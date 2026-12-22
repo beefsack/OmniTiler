@@ -148,6 +148,12 @@ Durable project trade-off rules, approved by the user.
     after a binding or mapping that hides it
     ([Layering](#layering)) was considered and rejected, with the reason
     recorded.
+  - When fixing a bug or adding user-visible behaviour on one host, check the
+    other hosts in the same change. Fix it in shared code, fix the other hosts,
+    or add a backlog item.
+  - An unfinished feature is not a host limitation. Track each gap in the
+    [backlog](backlog.md), and close it or get user approval for it before
+    release.
 - Yields to: unavoidable host limitations (documented as above) and the
   `absolute` parts of [Gaming Compatibility](#gaming-compatibility).
 
@@ -170,13 +176,15 @@ Durable project trade-off rules, approved by the user.
     per-OS tables, OS-specific strings, or platform-specific state, and core
     exchanges typed values while encoding, field names and byte limits belong
     to transport.
-  - Core change bar: a platform-driven change to `tiler-core` or the world
-    contract is permitted only after adapter-local handling and existing
-    desired-state convergence are shown insufficient, the design generalises
+  - Core change bar: shared behaviour, policy and presentation geometry belong
+    in core or a shared library by default. A workaround for one host's quirk
+    enters `tiler-core` or the world contract only after adapter-local handling
+    and existing desired-state convergence are shown insufficient. Every
+    platform-driven change to `tiler-core` or the world contract generalises
     cleanly across hosts without parallel special-case fields (such as dual
-    preimage slots) or asymmetric per-lane refusal shapes, and every affected
-    codec (`tiler-protocol` and host codecs) and active conformance fixture is
-    updated in the same change.
+    preimage slots) or asymmetric per-lane refusal shapes, and updates every
+    affected codec (`tiler-protocol` and host codecs) and active conformance
+    fixture in the same change.
   - Explicit user commands always reach core regardless of window state
     (fullscreen, game, floating, focus). Input capture may decline a chord only
     for mechanical reasons unrelated to window state (no binding, missing
