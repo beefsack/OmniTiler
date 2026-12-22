@@ -234,8 +234,8 @@ describe("decodeGrabOp", () => {
         assert.deepEqual(decodeGrabOp(1025), { kind: "move", keyboard: false, modal: false });
         assert.deepEqual(decodeGrabOp(257), { kind: "move", keyboard: true, modal: true });
         assert.deepEqual(decodeGrabOp(24577), { kind: "resize", keyboard: false, modal: false });
-        assert.deepEqual(decodeGrabOp(769), { kind: "resize", keyboard: true, modal: true });
-        assert.deepEqual(decodeGrabOp(24833), { kind: "resize", keyboard: true, modal: true });
+        assert.deepEqual(decodeGrabOp(769), { kind: "resize", keyboard: true, modal: false });
+        assert.deepEqual(decodeGrabOp(24833), { kind: "resize", keyboard: true, modal: false });
         assert.equal(decodeGrabOp(0), null);
         assert.equal(decodeGrabOp(256), null);
         assert.equal(decodeGrabOp(1.5), null);
@@ -446,7 +446,7 @@ describe("window drag lifecycle", () => {
         const terminal = harness.tracker.pendingIngress();
         assert.equal(terminal?.row.phase, "released");
         assert.equal(terminal?.row.kind, "resize");
-        assert.equal(terminal?.row.modal, true);
+        assert.equal(terminal?.row.modal, false);
     });
 
     it("unwitnessed keyboard endings cancel: pointer release route and arbitrary-key commit", () => {

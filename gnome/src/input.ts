@@ -187,7 +187,7 @@ export function decodeGrabOp(grabOp: number): DecodedGrabOp | null {
     const unknown = (grabOp & GRAB_OP_UNKNOWN) !== 0;
     const direction = (grabOp & GRAB_OP_DIRECTION_MASK) !== 0;
     const kind = (keyboard && unknown) || direction ? "resize" : "move";
-    return { kind, keyboard, modal: keyboard };
+    return { kind, keyboard, modal: keyboard && kind === "move" };
 }
 
 interface ActiveGrab {
