@@ -14,7 +14,7 @@
 // Two gates park capture over that window, both released by one
 // BEFORE_REDRAW later (MetaLaterType order puts it after
 // CALC_SHOWING in the same before-update pass; see compat.ts
-// scheduleAfterCalcShowing):
+// scheduleBeforeRedraw):
 //
 //   1. The activation gate (noteShowSettleActivated), armed
 //      synchronously from "active-workspace-changed" before the
@@ -51,7 +51,7 @@
 
 import GLib from "gi://GLib";
 import type { DisplayLike, WindowLike } from "gi://Meta";
-import { scheduleAfterCalcShowing } from "./compat";
+import { scheduleBeforeRedraw } from "./compat";
 import { captureObservation, stableSequenceId, type ObserveSnapshot } from "./observe";
 import { constNumber, type RuntimeState } from "./runtime-state";
 import { shellHost } from "./shell-host";
@@ -120,7 +120,7 @@ export function armShowSettleWait(state: RuntimeState, release: ShowSettleReleas
         release(state);
         return false;
     };
-    cancel = scheduleAfterCalcShowing(global.display, onSettle);
+    cancel = scheduleBeforeRedraw(global.display, onSettle);
     if (cancel === null) {
         cancel = scheduleIdleFallback(state, onSettle);
     }

@@ -231,7 +231,7 @@ export function wireSignals(state: RuntimeState): void {
         // flight reads fresh once and publishes iff diverged.
         // Focus-follows-cursor additionally refreshes the
         // desired-cache and tracker safety synchronously: the
-        // motion filter arms only on a core-accepted value, and
+        // pointer tracking arms only on a core-accepted value, and
         // disabling disarms it before any publication settles.
         for (const key of EXTENSION_SETTINGS_KEYS) {
             connectSafe(extSettings as SignalTarget, `changed::${key}`, (): void => {
@@ -244,7 +244,7 @@ export function wireSignals(state: RuntimeState): void {
                         state.focusFollowsCursor = enabled;
                         // Suspension first: enabling FFC under a
                         // fullscreen focus must land suspended, never
-                        // briefly arming the motion filter.
+                        // briefly arming pointer tracking.
                         updateFullscreenSuspension(state);
                         state.inputTracker?.setFocusFollowsCursor(enabled && state.focusFollowsCursorAccepted === true);
                     }

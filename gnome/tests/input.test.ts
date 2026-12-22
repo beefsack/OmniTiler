@@ -3,19 +3,17 @@
 // methods (type/get_key_symbol/get_button/get_flags), Meta.Window
 // get_frame_rect() objects, actor parent chains ending at a
 // MetaWindowActor answering get_meta_window(), a synchronous host
-// filter install driven by onFilterWanted, and a counting stage
-// pick port. Event-type/keysum literals are the values from
+// tracking subscription driven by onTrackingWanted, a manual
+// one-check coalescing scheduler, and a counting stage pick
+// port. Event-type/keysum literals are the values from
 // clutter-enums.h / clutter-keysyms.h (48 and 51 identical).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-    CLUTTER_EVENT_FLAG_SYNTHETIC,
-    CLUTTER_EVENT_PROPAGATE,
     CLUTTER_EVENT_TYPE_BUTTON_PRESS,
     CLUTTER_EVENT_TYPE_BUTTON_RELEASE,
     CLUTTER_EVENT_TYPE_KEY_PRESS,
-    CLUTTER_EVENT_TYPE_MOTION,
     CLUTTER_EVENT_TYPE_TOUCH_CANCEL,
     CLUTTER_EVENT_TYPE_TOUCH_END,
     CLUTTER_KEY_ESCAPE,
@@ -92,6 +90,10 @@ function makeEvent(
 
 interface HarnessOptions {
     readonly isReleaseButton?: (button: number) => boolean;
+    // Scheduler absent: every note fails closed, never schedules.
+    readonly noScheduler?: boolean;
+    // Scheduler present but refusing (returns null).
+    readonly schedulerRefuses?: boolean;
 }
 
 interface Harness {
@@ -104,6 +106,11 @@ interface Harness {
     pickActor: NativeActorLike | null;
     pointer: readonly [number, number] | null;
     pointerThrows: boolean;
+    // Coalesced-check scheduler state: arms counted, at most one
+    // outstanding check, cancels counted.
+    scheduleCalls: number;
+    outstandingCheck: (() => void) | null;
+    cancelCalls: number;
 }
 
 function makeHarness(options: HarnessOptions = {}): Harness {
@@ -115,7 +122,33 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         pickCalls: 0,
         pickActor: null as NativeActorLike | null,
         pointer: [10, 20] as readonly [number, number] | null,
-        pointerThrows: false
+        pointerThrows: false,
+        scheduleCalls: 0,
+        outstandingCheck: null as (() => void) | null,
+        cancelCalls: 0
+    };
+    // Manual one-check scheduler fake: mirrors the host laters
+    // port contract (one outstanding check, idempotent cancel,
+    // run exactly once by the test). Runs the check only when
+    // the test fires it - the modelled before-redraw pass.
+    const scheduleCursorCheck = (check: () => void): (() => void) | null => {
+        state.scheduleCalls += 1;
+        if (options.schedulerRefuses === true) {
+            return null;
+        }
+        assert.equal(state.outstandingCheck, null, "tracker armed a second outstanding check");
+        state.outstandingCheck = check;
+        let cancelled = false;
+        return (): void => {
+            if (cancelled) {
+                return;
+            }
+            cancelled = true;
+            state.cancelCalls += 1;
+            if (state.outstandingCheck === check) {
+                state.outstandingCheck = null;
+            }
+        };
     };
     // Assigned before any callback can fire: callbacks only run
     // from tracker entry points the test drives afterwards.
@@ -135,6 +168,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
             return state.pickActor;
         },
         ...(options.isReleaseButton === undefined ? {} : { isReleaseButton: options.isReleaseButton }),
+        ...(options.noScheduler === true ? {} : { scheduleCursorCheck }),
         onWake(): void {
             state.wakes += 1;
             const pending = tracker.pendingIngress();
@@ -142,7 +176,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
                 pendingLog.push(pending);
             }
         },
-        onFilterWanted(wanted: boolean): void {
+        onTrackingWanted(wanted: boolean): void {
             wantedLog.push(wanted);
         }
     });
@@ -180,6 +214,24 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         },
         set pointerThrows(value: boolean) {
             state.pointerThrows = value;
+        },
+        get scheduleCalls(): number {
+            return state.scheduleCalls;
+        },
+        set scheduleCalls(value: number) {
+            state.scheduleCalls = value;
+        },
+        get outstandingCheck(): (() => void) | null {
+            return state.outstandingCheck;
+        },
+        set outstandingCheck(value: (() => void) | null) {
+            state.outstandingCheck = value;
+        },
+        get cancelCalls(): number {
+            return state.cancelCalls;
+        },
+        set cancelCalls(value: number) {
+            state.cancelCalls = value;
         }
     };
 }
@@ -198,12 +250,33 @@ function ack(harness: Harness): PendingGestureIngress {
     return pending;
 }
 
-function send(harness: Harness, event: NativeClutterEventLike): void {
-    assert.equal(harness.tracker.filterEvent(event, null), CLUTTER_EVENT_PROPAGATE);
+function send(_harness: Harness, _event: NativeClutterEventLike): void {
+    // Events during a grab are never fed to the tracker any
+    // more: grab-end classification reads only the currently
+    // dispatched event. Kept as the call-site sink for those
+    // historical mid-grab deliveries.
 }
 
 function releaseEvent(button = 1): NativeClutterEventLike {
     return makeEvent(CLUTTER_EVENT_TYPE_BUTTON_RELEASE, { button });
+}
+
+// Run the one outstanding coalesced check (the modelled
+// before-redraw pass). Exactly one must be armed.
+function runCheck(harness: Harness): void {
+    const check = harness.outstandingCheck;
+    assert.ok(check !== null, "expected one outstanding cursor check");
+    harness.outstandingCheck = null;
+    check();
+}
+
+// Note a pointer invalidation at the harness pointer and run
+// the resulting coalesced check, if one armed.
+function noteAndRun(harness: Harness): void {
+    harness.tracker.notePointerInvalidated();
+    if (harness.outstandingCheck !== null) {
+        runCheck(harness);
+    }
 }
 
 function beginBound(harness: Harness, grabOp = 1): FakeWindow {
@@ -213,18 +286,15 @@ function beginBound(harness: Harness, grabOp = 1): FakeWindow {
 }
 
 describe("Clutter constants match the header values", () => {
-    it("pins event types, flags, keysyms and propagate", () => {
+    it("pins event types and keysyms", () => {
         assert.equal(CLUTTER_EVENT_TYPE_KEY_PRESS, 1);
-        assert.equal(CLUTTER_EVENT_TYPE_MOTION, 3);
         assert.equal(CLUTTER_EVENT_TYPE_BUTTON_PRESS, 6);
         assert.equal(CLUTTER_EVENT_TYPE_BUTTON_RELEASE, 7);
         assert.equal(CLUTTER_EVENT_TYPE_TOUCH_END, 11);
         assert.equal(CLUTTER_EVENT_TYPE_TOUCH_CANCEL, 12);
-        assert.equal(CLUTTER_EVENT_FLAG_SYNTHETIC, 1);
         assert.equal(CLUTTER_KEY_ESCAPE, 0xff1b);
         assert.equal(CLUTTER_KEY_RETURN, 0xff0d);
         assert.equal(CLUTTER_KEY_KP_ENTER, 0xff8d);
-        assert.equal(CLUTTER_EVENT_PROPAGATE, 0);
     });
 });
 
@@ -350,7 +420,7 @@ describe("window drag lifecycle", () => {
 
         const harnessB = makeHarness();
         const winB = beginBound(harnessB);
-        harnessB.tracker.grabEnd(winB, makeEvent(CLUTTER_EVENT_TYPE_MOTION));
+        harnessB.tracker.grabEnd(winB, makeEvent(3));
         assert.equal(harnessB.tracker.pendingIngress()?.row.phase, "cancelled");
     });
 
@@ -409,7 +479,7 @@ describe("window drag lifecycle", () => {
     it("earlier filter events do not dilute an Escape current event at grab-end", () => {
         const harness = makeHarness();
         const win = beginBound(harness);
-        send(harness, makeEvent(CLUTTER_EVENT_TYPE_MOTION));
+        send(harness, makeEvent(3));
         send(harness, releaseEvent());
         harness.tracker.grabEnd(win, makeEvent(CLUTTER_EVENT_TYPE_KEY_PRESS, { keySymbol: CLUTTER_KEY_ESCAPE }));
         const terminal = harness.tracker.pendingIngress();
@@ -461,7 +531,7 @@ describe("window drag lifecycle", () => {
         assert.equal(harnessB.tracker.pendingIngress()?.row.phase, "cancelled");
     });
 
-    it("FFC filter disarms for the whole grab and re-arms after, with no drag filter", () => {
+    it("FFC tracking disarms for the whole grab and re-arms after, with no drag filter", () => {
         const harness = makeHarness();
         const win = addWindow(harness, "win-a", { x: 100, y: 50, width: 400, height: 300 });
         harness.tracker.setFocusFollowsCursor(true);
@@ -469,8 +539,11 @@ describe("window drag lifecycle", () => {
         assert.equal(harness.tracker.grabBegin(win, 1), true);
         assert.deepEqual(harness.wantedLog, [true, false]);
         const wakesAtBegin = harness.wakes;
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(win));
+        // Notes during the grab are suppressed entirely.
+        harness.pointer = [500, 500];
+        harness.tracker.notePointerInvalidated();
         assert.equal(harness.wakes, wakesAtBegin);
+        assert.equal(harness.scheduleCalls, 0);
         harness.tracker.grabEnd(win, releaseEvent());
         assert.deepEqual(harness.wantedLog, [true, false, true]);
         assert.equal(harness.tracker.pendingIngress()?.row.phase, "released");
@@ -514,9 +587,12 @@ describe("window drag lifecycle", () => {
         assert.equal(harness.tracker.grabBegin(foreign, 1), true);
         assert.equal(harness.tracker.pendingIngress(), null);
 
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(bound));
+        harness.pointer = [500, 500];
+        harness.pickActor = windowActorChain(bound);
+        harness.tracker.notePointerInvalidated();
         assert.equal(harness.wakes, 0);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.equal(harness.scheduleCalls, 0);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
         assert.equal(harness.pickCalls, 0);
 
         assert.equal(harness.tracker.grabEnd(foreign, null), false);
@@ -685,96 +761,533 @@ describe("pending ownership", () => {
 });
 
 describe("focus-follows-cursor crossings", () => {
-    it("owns no hook, never picks, and reports no facts while disabled", () => {
+    it("owns no subscription, never picks, and reports no facts while disabled", () => {
         const harness = makeHarness();
         const win = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(win));
+        harness.pickActor = windowActorChain(win);
+        harness.pointer = [500, 500];
+        harness.tracker.notePointerInvalidated();
         assert.equal(harness.wakes, 0);
+        assert.equal(harness.scheduleCalls, 0);
         assert.deepEqual(harness.wantedLog, []);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
         assert.equal(harness.pickCalls, 0);
     });
 
-    it("wakes only on crossings (no pick on the motion path) and capture facts are always fresh", () => {
+    it("wakes only on witnessed crossings; notes never pick or wake", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        // Baseline samples [10, 20] at arm.
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.wantedLog, [true]);
+
+        // Entry onto win-a: note arms one check; no pick, no wake yet.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        harness.tracker.notePointerInvalidated();
+        assert.equal(harness.pickCalls, 0);
+        assert.equal(harness.wakes, 0);
+        assert.equal(harness.scheduleCalls, 1);
+        runCheck(harness);
+        assert.equal(harness.pickCalls, 1);
+        assert.equal(harness.wakes, 1);
+
+        // Same-window motion re-witnesses silently (check ran,
+        // no second wake).
+        harness.pointer = [60, 60];
+        noteAndRun(harness);
+        assert.equal(harness.pickCalls, 2);
+        assert.equal(harness.wakes, 1);
+
+        // Repeated same-window motion: still silent.
+        harness.pointer = [70, 60];
+        noteAndRun(harness);
+        assert.equal(harness.pickCalls, 3);
+        assert.equal(harness.wakes, 1);
+
+        // Crossing to win-b wakes.
+        harness.pointer = [250, 50];
+        harness.pickActor = windowActorChain(winB);
+        noteAndRun(harness);
+        assert.equal(harness.pickCalls, 4);
+        assert.equal(harness.wakes, 2);
+
+        // Leaving all windows wakes once (departure).
+        const panel = new FakeActor(null);
+        harness.pointer = [900, 900];
+        harness.pickActor = panel;
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 3);
+        // Staying away stays silent.
+        harness.pointer = [950, 900];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 3);
+
+        // Capture-time facts: fresh pointer + fresh pick, gated
+        // by the witness. No witness for win-a here (pointer is
+        // away from all windows): departure publishes empty.
+        harness.pointer = [950, 900];
+        harness.pickActor = panel;
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [950, 900], cursorHit: "", witness: null });
+
+        // Unreadable pointer: no guessed point, no pick.
+        const picksBefore = harness.pickCalls;
+        harness.pointer = null;
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+        assert.equal(harness.pickCalls, picksBefore);
+    });
+
+    it("a stationary pointer never authorises a hit, however often repicked", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        // Arm at [10, 20], over win-a.
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Stationary notes enqueue one coalesced check; at redraw
+        // the sample still equals the prior point, so the check
+        // picks nothing and wakes nothing - even with a pick staged.
+        harness.pickActor = windowActorChain(winA);
+        harness.tracker.notePointerInvalidated();
+        harness.tracker.notePointerInvalidated();
+        assert.equal(harness.scheduleCalls, 1);
+        runCheck(harness);
+        assert.equal(harness.pickCalls, 0);
+        assert.equal(harness.wakes, 0);
+
+        // A capture right now publishes the point but spends no
+        // pick: with no live witness there is nothing to prove.
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [10, 20], cursorHit: "", witness: null });
+        assert.equal(harness.pickCalls, 0);
+
+        // Relayout slides win-b under the stationary pointer:
+        // still no witness, still no pick, still no hit.
+        harness.pickActor = windowActorChain(winB);
+        harness.tracker.notePointerInvalidated();
+        runCheck(harness);
+        assert.equal(harness.pickCalls, 0);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [10, 20], cursorHit: "", witness: null });
+        assert.equal(harness.pickCalls, 0);
+        assert.equal(harness.wakes, 0);
+    });
+
+    it("a witnessed crossing publishes only its token, only until consumed", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        // Arm at [10, 20].
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Move onto win-b and run the check: witness = win-b.
+        harness.pointer = [250, 50];
+        harness.pickActor = windowActorChain(winB);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "win-b", witness: { token: "win-b" } });
+
+        // Stationary capture again (unrelated capture, no
+        // motion): the witness still authorises - retry of an
+        // unincorporated capture stays possible until the host
+        // consumes on ready.
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "win-b", witness: { token: "win-b" } });
+
+        // Consume the exact handle (ready capture incorporated
+        // the facts): the same stationary capture now publishes
+        // no hit, and a stationary redraw check picks nothing.
+        const witnessed = harness.tracker.captureCursorFacts();
+        assert.equal(harness.tracker.consumeCursorWitness(witnessed.witness), true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "", witness: null });
+        const picksBeforeStationary = harness.pickCalls;
+        harness.tracker.notePointerInvalidated();
+        runCheck(harness);
+        assert.equal(harness.pickCalls, picksBeforeStationary, "stationary check after consume picks nothing");
+
+        // Continued motion on the same token mints NO new
+        // authority after consume: no wake, and a capture here
+        // (e.g. an unrelated keyboard-focus capture) publishes
+        // no hit - hover authority is spent until a real change.
+        harness.pointer = [260, 50];
+        harness.pickActor = windowActorChain(winB);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [260, 50], cursorHit: "", witness: null });
+
+        // A real crossing mints again: win-b -> win-a wakes and
+        // the fresh capture pick proves the new witness token.
+        harness.pointer = [60, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+
+        // A fresh pick proving a DIFFERENT token than witnessed
+        // publishes no hit (never the witnessed token verbatim).
+        harness.pickActor = windowActorChain(winB);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "", witness: null });
+
+        // The pointer may move within the window before capture:
+        // the fresh pick still proves the token, so the hit
+        // publishes at the moved point with the pending witness.
+        harness.pointer = [70, 60];
+        harness.pickActor = windowActorChain(winA);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [70, 60], cursorHit: "win-a", witness: { token: "win-a" } });
+    });
+
+    it("motion within the window between redraw and capture still publishes the crossing hit", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Enter win-a: the redraw check witnesses and wakes.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+
+        // Before the woken capture samples facts, the pointer
+        // moves within win-a and stops. The follow-up check
+        // keeps the pending witness (same object, no wake).
+        harness.pointer = [90, 80];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+
+        // No further events: the capture must still hit win-a.
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [90, 80], cursorHit: "win-a", witness: { token: "win-a" } });
+    });
+
+    it("a high-rate burst coalesces into one check at the latest point", () => {
         const harness = makeHarness();
         const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
         const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
         harness.tracker.setFocusFollowsCursor(true);
-        assert.deepEqual(harness.wantedLog, [true]);
 
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(winA));
-        assert.equal(harness.wakes, 1);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(winA));
-        assert.equal(harness.wakes, 1);
-
-        // Synthetic motion never crosses.
-        harness.tracker.filterEvent(
-            makeEvent(CLUTTER_EVENT_TYPE_MOTION, { flags: CLUTTER_EVENT_FLAG_SYNTHETIC }),
-            windowActorChain(winB)
-        );
-        assert.equal(harness.wakes, 1);
-
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(winB));
-        assert.equal(harness.wakes, 2);
-
-        // Leaving all windows wakes once.
-        const panel = new FakeActor(null);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), panel);
-        assert.equal(harness.wakes, 3);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), panel);
-        assert.equal(harness.wakes, 3);
-
-        // No pick ran on the high-rate motion path.
-        assert.equal(harness.pickCalls, 0);
-
-        // Capture-time facts: fresh pointer + fresh pick, both
-        // deliberately different from the last cached motion.
-        harness.pointer = [250, 10];
+        // 50 notes over win-b territory without a redraw pass:
+        // one schedule, zero picks, zero wakes.
         harness.pickActor = windowActorChain(winB);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 10], cursorHit: "win-b" });
-        assert.equal(harness.pickCalls, 1);
+        for (let i = 0; i < 50; i += 1) {
+            harness.pointer = [210 + i, 50];
+            harness.tracker.notePointerInvalidated();
+        }
+        assert.equal(harness.scheduleCalls, 1);
+        assert.equal(harness.pickCalls, 0);
+        assert.equal(harness.wakes, 0);
 
-        harness.pointer = [5, 5];
+        // The pointer ends over win-a: the single check samples
+        // the LATEST point and picks there.
+        harness.pointer = [60, 50];
         harness.pickActor = windowActorChain(winA);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [5, 5], cursorHit: "win-a" });
-        assert.equal(harness.pickCalls, 2);
+        runCheck(harness);
+        assert.equal(harness.pickCalls, 1);
+        assert.equal(harness.wakes, 1);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+    });
 
-        // Unreadable pointer: no guessed point, no pick.
-        harness.pointer = null;
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
-        assert.equal(harness.pickCalls, 2);
+    it("disarming, suspension, and destroy each clear the witness and cancel the check", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+
+        // Arm a fresh check, then disarm: the check is cancelled
+        // and the witness cleared.
+        harness.pointer = [60, 50];
+        harness.tracker.notePointerInvalidated();
+        assert.ok(harness.outstandingCheck !== null);
+        harness.tracker.setFocusFollowsCursor(false);
+        assert.deepEqual(harness.wantedLog, [true, false]);
+        assert.equal(harness.outstandingCheck, null);
+        assert.ok(harness.cancelCalls >= 1);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+
+        // Re-arm baselines at the current point: stationary here
+        // authorises nothing.
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "", witness: null });
+
+        // Witness again, then destroy (dispose) cancels.
+        harness.pointer = [70, 50];
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [70, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+        harness.pointer = [80, 50];
+        harness.tracker.notePointerInvalidated();
+        assert.ok(harness.outstandingCheck !== null);
+        harness.tracker.dispose();
+        assert.equal(harness.outstandingCheck, null);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+        harness.tracker.notePointerInvalidated();
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+    });
+
+    it("an unavailable or refusing scheduler fails closed without polling", () => {
+        for (const options of [{ noScheduler: true }, { schedulerRefuses: true }]) {
+            const harness = makeHarness(options);
+            const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+            harness.tracker.setFocusFollowsCursor(true);
+            harness.pointer = [50, 50];
+            harness.pickActor = windowActorChain(winA);
+            harness.tracker.notePointerInvalidated();
+            assert.equal(harness.pickCalls, 0);
+            assert.equal(harness.wakes, 0);
+            assert.equal(harness.outstandingCheck, null);
+            // No witness: even a fresh capture pick proves no hit.
+            assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "", witness: null });
+        }
     });
 
     it("fullscreen suspension disarms, suppresses facts without picking, then re-arms honestly", () => {
         const harness = makeHarness();
         const win = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
         harness.tracker.setFocusFollowsCursor(true);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(win));
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(win);
+        noteAndRun(harness);
         assert.equal(harness.wakes, 1);
 
         harness.tracker.setFullscreenSuspended(true);
         assert.deepEqual(harness.wantedLog, [true, false]);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
-        assert.equal(harness.pickCalls, 0);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(win));
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+        const picksAtSuspend = harness.pickCalls;
+        harness.pointer = [60, 50];
+        harness.tracker.notePointerInvalidated();
         assert.equal(harness.wakes, 1);
+        assert.equal(harness.pickCalls, picksAtSuspend);
 
+        // Suspension cleared the witness; re-arm re-baselines.
         harness.tracker.setFullscreenSuspended(false);
         assert.deepEqual(harness.wantedLog, [true, false, true]);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(win));
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "", witness: null });
+        // Honest motion after re-arm re-witnesses.
+        harness.pointer = [70, 50];
+        noteAndRun(harness);
         assert.equal(harness.wakes, 2);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [70, 50], cursorHit: "win-a", witness: { token: "win-a" } });
     });
 
-    it("turning FFC off disarms the hook and suppresses facts", () => {
+    it("turning FFC off disarms the subscription and suppresses facts", () => {
         const harness = makeHarness();
         const win = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
         harness.tracker.setFocusFollowsCursor(true);
-        harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), windowActorChain(win));
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(win);
+        noteAndRun(harness);
         assert.equal(harness.wakes, 1);
         harness.tracker.setFocusFollowsCursor(false);
         assert.deepEqual(harness.wantedLog, [true, false]);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+        const picks = harness.pickCalls;
+        harness.pointer = [60, 50];
+        harness.tracker.notePointerInvalidated();
+        assert.equal(harness.wakes, 1);
+        assert.equal(harness.pickCalls, picks);
+    });
+
+    it("a grab clears the witness and re-baselines at release", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+
+        // Grab begin (pointer still over win-a) clears it all.
+        assert.equal(harness.tracker.grabBegin(winA, 1), true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
+        harness.tracker.grabEnd(winA, releaseEvent());
+        ack(harness);
+
+        // Released at [50, 50]: that point is the new baseline,
+        // so stationary there authorises nothing...
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "", witness: null });
+        // ...until honest motion re-witnesses.
+        harness.pointer = [60, 50];
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+    });
+
+    it("ack of an in-flight capture consumes only its exact witness, never a newer one or a pending check", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Crossing A witnessed; its capture is in flight (facts
+        // sampled, not yet acked ready).
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        const factsA = harness.tracker.captureCursorFacts();
+        assert.equal(factsA.cursorHit, "win-a");
+        const witnessA = factsA.witness;
+        assert.ok(witnessA !== null);
+
+        // A newer crossing B lands, and a further check is queued.
+        harness.pointer = [250, 50];
+        harness.pickActor = windowActorChain(winB);
+        noteAndRun(harness);
+        harness.pointer = [260, 50];
+        harness.tracker.notePointerInvalidated();
+        assert.ok(harness.outstandingCheck !== null);
+
+        // The stale ack for A must not erase B or cancel the
+        // queued check.
+        assert.equal(harness.tracker.consumeCursorWitness(witnessA), false);
+        assert.equal(harness.tracker.consumeCursorWitness(null), false);
+        assert.ok(harness.outstandingCheck !== null, "pending check survives a stale ack");
+        harness.pointer = [250, 50];
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "win-b", witness: { token: "win-b" } });
+
+        // The queued check still runs: same-token motion keeps
+        // the pending B witness object intact, so its capture
+        // can still consume it exactly.
+        harness.pointer = [260, 50];
+        runCheck(harness);
+        const factsB = harness.tracker.captureCursorFacts();
+        assert.equal(factsB.cursorHit, "win-b");
+        assert.deepEqual(factsB.witness, { token: "win-b" });
+        assert.equal(harness.tracker.consumeCursorWitness(factsB.witness), true);
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "");
+    });
+
+    it("a coalesced burst returning to the prior point by redraw witnesses nothing", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+        harness.pickActor = windowActorChain(winA);
+
+        harness.pointer = [50, 50];
+        harness.tracker.notePointerInvalidated();
+        harness.pointer = [60, 50];
+        harness.tracker.notePointerInvalidated();
+        harness.pointer = [10, 20];
+        harness.tracker.notePointerInvalidated();
+        assert.equal(harness.scheduleCalls, 1);
+        runCheck(harness);
         assert.equal(harness.pickCalls, 0);
+        assert.equal(harness.wakes, 0);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [10, 20], cursorHit: "", witness: null });
+
+        // Motion counts from the last sampled point: leaving it
+        // again witnesses honestly.
+        harness.pointer = [50, 50];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+    });
+
+    it("sequence: consumed hover, same-window motion, keyboard capture, then leave and re-enter", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const panel = new FakeActor(null);
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Hover enters win-a; capture corroborates and the host
+        // consumes on ready. Authority spent.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        const facts = harness.tracker.captureCursorFacts();
+        assert.equal(facts.cursorHit, "win-a");
+        assert.equal(harness.tracker.consumeCursorWitness(facts.witness), true);
+
+        // Motion within win-a mints nothing and wakes nothing.
+        harness.pointer = [80, 60];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+
+        // Keyboard focus moves to win-b; the unrelated capture
+        // samples the pointer still over win-a (pick proves
+        // win-a) but publishes no hit, so win-b stays focused
+        // (no hover steal from same-window motion).
+        harness.pointer = [80, 60];
+        harness.pickActor = windowActorChain(winA);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [80, 60], cursorHit: "", witness: null });
+
+        // Leave all windows, then re-enter win-a: a real token
+        // change mints fresh authority and wakes; win-a focuses.
+        harness.pointer = [900, 900];
+        harness.pickActor = panel;
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2);
+        harness.pointer = [60, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 3);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+    });
+
+    it("returning to the arm point after honest motion still witnesses (prior point moves)", () => {
+        const harness = makeHarness();
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+        harness.pickActor = windowActorChain(winB);
+        harness.pointer = [250, 50];
+        noteAndRun(harness);
+        const facts = harness.tracker.captureCursorFacts();
+        assert.equal(harness.tracker.consumeCursorWitness(facts.witness), true);
+
+        // Wander within win-b and come back to the arm point
+        // [10, 20] (pick stub still win-b): prior-point tracking
+        // sees each move, but same-token motion after consume
+        // mints no authority, so the capture publishes no hit.
+        harness.pointer = [260, 50];
+        noteAndRun(harness);
+        harness.pointer = [10, 20];
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [10, 20], cursorHit: "", witness: null });
+    });
+
+    it("reset reseeds the prior point without churning the live subscription", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+        harness.pickActor = windowActorChain(winA);
+        harness.pointer = [50, 50];
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a", witness: { token: "win-a" } });
+
+        harness.pointer = [55, 50];
+        harness.tracker.reset();
+        assert.deepEqual(harness.wantedLog, [true], "reset keeps the live subscription");
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [55, 50], cursorHit: "", witness: null });
+
+        // Stationary at the reseeded point witnesses nothing;
+        // honest motion from it witnesses again.
+        const picksBefore = harness.pickCalls;
+        noteAndRun(harness);
+        assert.equal(harness.pickCalls, picksBefore, "stationary check compares before any pick");
+        harness.pointer = [65, 50];
+        noteAndRun(harness);
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-a");
+    });
+
+    it("a missing pointer sample at arm fails closed until a later edge samples", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.pickActor = windowActorChain(winA);
+        harness.pointer = null;
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.wantedLog, [true]);
+
+        harness.pointer = [50, 50];
+        harness.tracker.notePointerInvalidated();
+        assert.equal(harness.scheduleCalls, 0, "no prior point: notes arm nothing");
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "", witness: null });
+
+        // A later arm edge (un-suspend) reseeds at the live point.
+        harness.tracker.setFullscreenSuspended(true);
+        harness.tracker.setFullscreenSuspended(false);
+        const picksBefore = harness.pickCalls;
+        noteAndRun(harness);
+        assert.equal(harness.pickCalls, picksBefore, "stationary at the reseeded point picks nothing");
+        harness.pointer = [60, 50];
+        noteAndRun(harness);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "win-a", witness: { token: "win-a" } });
     });
 });
 
@@ -785,7 +1298,7 @@ describe("liveness", () => {
         harness.tracker.setFocusFollowsCursor(true);
         assert.equal(harness.tracker.grabBegin(win, 1), true);
         assert.ok(harness.tracker.pendingIngress() !== null);
-        // Grab begin already disarmed the FFC filter.
+        // Grab begin already disarmed the FFC subscription.
         assert.deepEqual(harness.wantedLog, [true, false]);
 
         harness.tracker.dispose();
@@ -793,10 +1306,11 @@ describe("liveness", () => {
         assert.equal(harness.tracker.pendingIngress(), null);
         assert.equal(harness.tracker.isGrabActive(), false);
         assert.deepEqual(harness.wantedLog, [true, false]);
-        assert.equal(harness.tracker.filterEvent(makeEvent(CLUTTER_EVENT_TYPE_MOTION), null), 0);
+        harness.tracker.notePointerInvalidated();
+        assert.equal(harness.scheduleCalls, 0);
         assert.equal(harness.tracker.grabBegin(win, 1), false);
         assert.equal(harness.tracker.grabEnd(win, null), false);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "", witness: null });
         assert.equal(harness.pickCalls, 0);
         harness.tracker.dispose();
     });

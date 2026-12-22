@@ -184,9 +184,25 @@ declare module "gi://Meta" {
         disconnect(id: number): void;
     }
 
+    // MetaCursorTracker (meta-cursor-tracker.h, 48-51): the
+    // `position-invalidated` signal fires (no args) on every
+    // pointer-position invalidation - on 50/51 from
+    // meta_backend_update_from_event after stage dispatch, on
+    // 48/49 from the display event filter - so it observes
+    // motions the earlier FIFO display filter stops from the
+    // Wayland surface. The backend exposes it via
+    // meta_backend_get_cursor_tracker (transfer none). Optional
+    // here: the entry adapter probes with typeof so a missing
+    // accessor or signal fails FFC closed instead of throwing.
+    export interface CursorTrackerLike {
+        connect(signal: string, callback: (...args: never[]) => void): number;
+        disconnect(id: number): void;
+    }
+
     export interface BackendLike {
         get_monitor_manager(): MonitorManagerLike;
         get_stage(): unknown;
+        get_cursor_tracker?(): CursorTrackerLike | null;
     }
 
     export interface DisplayLike {
@@ -344,17 +360,6 @@ declare module "gi://Clutter" {
     // synchronously in the grab-op-end handler.
     export function get_current_event(): ClutterEventLike | null;
 
-    // clutter_event_add_filter / remove_filter (clutter-event.h):
-    // one dynamic filter id; the callback returns
-    // CLUTTER_EVENT_PROPAGATE (0) to let dispatch continue.
-    export const Event: {
-        add_filter(
-            stage: StageLike | null,
-            func: (event: ClutterEventLike, actor: ActorLike | null) => number,
-        ): number;
-        remove_filter(id: number): void;
-    };
-
     // clutter_stage_get_actor_at_pos(pick_mode, x, y).
     export interface StageLike {
         get_actor_at_pos(mode: number, x: number, y: number): ActorLike | null;
@@ -362,7 +367,6 @@ declare module "gi://Clutter" {
 
     const ClutterDefault: {
         PickMode: typeof PickMode;
-        Event: typeof Event;
         get_current_event: typeof get_current_event;
         get_default_backend: typeof get_default_backend;
     };

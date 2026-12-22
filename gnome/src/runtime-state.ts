@@ -5,7 +5,7 @@
 // clearing live here because every other composition module reads
 // or mutates this one state object.
 
-import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
+import type { BackendLike, CursorTrackerLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
 import type { SettingsLike } from "gi://Gio";
 import type { StageLike } from "gi://Clutter";
 import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry } from "../../ts/world-client/src/index";
@@ -150,7 +150,13 @@ export interface RuntimeState {
     brokerCapturePaused: boolean;
     unwatchCapturePause: (() => void) | null;
     commandQueue: WorldInlineCommandEntry[];
-    clutterFilterId: number | null;
+    // FFC cursor-tracker subscription: the tracker object the
+    // `position-invalidated` handler is connected on (identity-
+    // checked at disconnect, so a stale unsubscribe never drops
+    // a newer subscription) plus its signal id. Null when
+    // unsubscribed; missing API leaves both null (fail closed).
+    ffcCursorTracker: CursorTrackerLike | null;
+    ffcCursorSignalId: number | null;
     captureWakeId: number | null;
     // Workspace-activation show-settle wait: bumped per
     // active-workspace-changed note; non-null cancel while the
@@ -294,7 +300,8 @@ export function createState(): RuntimeState {
         brokerCapturePaused: true,
         unwatchCapturePause: null,
         commandQueue: [],
-        clutterFilterId: null,
+        ffcCursorTracker: null,
+        ffcCursorSignalId: null,
         captureWakeId: null,
         showSettleEpoch: 0,
         pendingShowSettleCancel: null,

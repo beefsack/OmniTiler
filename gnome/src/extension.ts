@@ -47,7 +47,7 @@ import {
     unwireWindow,
 } from "./capture-loop";
 import { createPresentationPort } from "./shell-host";
-import { createInputTracker, removeClutterFilter } from "./grab-input";
+import { createInputTracker, unsubscribeCursorTracking } from "./grab-input";
 import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
 import { watchPrepareForSleep } from "./logind";
@@ -382,7 +382,7 @@ export default class OmnitilerExtension extends Extension {
             void error;
         }
         state.presentation = null;
-        removeClutterFilter(state);
+        unsubscribeCursorTracking(state);
         try {
             state.unwatchCapturePause?.();
         } catch (error) {

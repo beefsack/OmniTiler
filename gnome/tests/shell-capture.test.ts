@@ -14,7 +14,6 @@ import OmnitilerExtension from "../src/extension";
 import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
-import { __clutterFilterCount, __fireClutterFilter } from "./gjs/Clutter";
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
 import { retireAuthority, unwireWindow, wireWindow } from "../src/capture-loop";
@@ -22,7 +21,7 @@ import { wireSignals } from "../src/signal-wiring";
 import { cancelShowSettleWait, createState } from "../src/runtime-state";
 import { BrokerEvalTransport, FakeDisplay, FakeLaters, FakeManager, FakeStage, FakeWindow, FakeWindowGroup, type FakeWorkspace } from "./support/shell-fakes";
 import { Widget as FakeStWidget } from "./gjs/St";
-import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
+import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, firePointerInvalidated, omitCursorTrackerAccess, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
 
 describe("extension enable/disable sequencing", () => {
     it("grab lifecycle rides started then released gesture rows", async () => {
@@ -352,7 +351,10 @@ describe("extension enable/disable sequencing", () => {
         const scope = installFakeGlobal(display, manager);
         let pointer: [number, number] = [10, 10];
         scope.get_pointer = (): [number, number] => pointer;
-        scope.stage = { get_actor_at_pos: (): null => null };
+        // Stage pick: the window actor over win, null elsewhere.
+        // The lane picks only at coalesced-check / capture time.
+        let pickActor: unknown = null;
+        scope.stage = { get_actor_at_pos: (): unknown => pickActor };
         const ext = new OmnitilerExtension();
         try {
             await bootParked(ext);
@@ -365,7 +367,7 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(ffcSettings?.values?.["focusFollowsCursor"], true);
             assert.equal(ffcSettings?.values?.["gap"], 8);
             assert.equal(ffcSettings?.values?.["borderWidth"], 3);
-            assert.equal(__clutterFilterCount(), 1);
+            assert.equal(display.cursorTracker.subscriberCount(), 1);
             __flushGlue();
             await flushMicrotasks();
             if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
@@ -373,11 +375,11 @@ describe("extension enable/disable sequencing", () => {
             }
             win.fullscreen = true;
             win.fire("notify::fullscreen", win as never);
-            assert.equal(__clutterFilterCount(), 0);
+            assert.equal(display.cursorTracker.subscriberCount(), 0);
             await acceptCapture();
             win.fullscreen = false;
             win.fire("notify::fullscreen", win as never);
-            assert.equal(__clutterFilterCount(), 1);
+            assert.equal(display.cursorTracker.subscriberCount(), 1);
             await acceptCapture();
 
             pointer = [400, 300];
@@ -385,20 +387,40 @@ describe("extension enable/disable sequencing", () => {
                 get_meta_window: (): FakeWindow => win,
                 get_parent: (): null => null,
             };
-            __fireClutterFilter(grabEvent(3, 0, 0), winActor);
+            pickActor = winActor;
+            // The production ingress: a tracker invalidation
+            // (the MOTION the old FIFO filter never saw) arms
+            // one coalesced before-redraw check - no glue, no
+            // capture yet.
+            firePointerInvalidated(display);
+            assert.equal(display.laters.pendingCount(), 1);
+            assert.equal(__pendingGlue(), 0);
+            display.modelShowPass();
+            assert.equal(display.laters.pendingCount(), 0);
             assert.equal(__pendingGlue() >= 1, true);
             assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
             __flushGlue();
             await flushMicrotasks();
             const body = pendingPlannerBody("DescribeWorld");
-            const report = body.report as { cursor?: readonly [number, number] | null };
+            const report = body.report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
             assert.deepEqual(report.cursor, [400, 300]);
+            assert.equal(report.cursorHit, "84");
             assert.equal(gjsFake.glueQueue.every((entry) => entry.kind === "idle"), true);
+            // A stationary re-invalidation (repick) enqueues one
+            // check, but at redraw the sample still equals the
+            // prior point: no pick, no wake, no second capture.
+            firePointerInvalidated(display);
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            assert.equal(display.laters.pendingCount(), 0);
+            assert.equal(__pendingGlue(), 0);
+            await acceptCapture();
             booleans["focus-follows-cursor"] = false;
             assert.equal(changeHandlers.length, 1);
             changeHandlers[0]?.();
-            assert.equal(__clutterFilterCount(), 0);
-            await acceptCapture();
+            assert.equal(display.cursorTracker.subscriberCount(), 0);
+            __flushGlue();
+            await flushMicrotasks();
             const update = pendingPlannerBody("DiscoverWorld");
             assert.equal(update.adapter, body.adapter);
             assert.equal(update.rev, "2");
@@ -410,7 +432,7 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("focus-follows-cursor enable applies fullscreen suspension before arming the filter", async () => {
+    it("focus-follows-cursor enable applies fullscreen suspension before arming tracking", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -433,17 +455,119 @@ describe("extension enable/disable sequencing", () => {
         const ext = new OmnitilerExtension();
         try {
             await bootParked(ext);
-            assert.equal(__clutterFilterCount(), 0);
+            assert.equal(display.cursorTracker.subscriberCount(), 0);
             booleans["focus-follows-cursor"] = true;
             assert.equal(changeHandlers.length, 1);
             changeHandlers[0]?.();
             // The focused window is fullscreen: enabling FFC must
-            // land suspended, so no motion filter arms.
-            assert.equal(__clutterFilterCount(), 0);
+            // land suspended, so no tracker subscription arms.
+            assert.equal(display.cursorTracker.subscriberCount(), 0);
             await flushMicrotasks();
             if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
                 await acceptCapture();
             }
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("a missing cursor-tracker API fails FFC closed: no subscription, no cursor facts, tiling proceeds", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": true };
+        gjsFake.settings = shortcutSettings({}, booleans);
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        omitCursorTrackerAccess(scope);
+        let pointer: [number, number] = [10, 10];
+        scope.get_pointer = (): [number, number] => pointer;
+        scope.stage = { get_actor_at_pos: (): unknown => null };
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            // Settings still publish FFC=true (core accepts it);
+            // only the ingress subscription is absent.
+            const ffcSettings = gjsFake.plannerCalls
+                .filter((call) => call.method === "DiscoverWorld")
+                .map((call) => JSON.parse(call.body) as { values?: Record<string, unknown> })
+                .find((body) => body.values !== undefined && "focusFollowsCursor" in body.values);
+            assert.equal(ffcSettings?.values?.["focusFollowsCursor"], true);
+            assert.equal(display.cursorTracker.connectCount, 0);
+            // Even a fired invalidation reaches nobody, and an
+            // unrelated capture carries no cursor authority.
+            pointer = [400, 300];
+            firePointerInvalidated(display);
+            assert.equal(display.laters.pendingCount(), 0);
+            assert.equal(__pendingGlue(), 0);
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const report = body.report as { cursor?: unknown; cursorHit?: unknown };
+            assert.deepEqual(report.cursor, [400, 300]);
+            assert.ok(report.cursorHit == null);
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("a stationary pointer publishes no hover hit on an unrelated capture", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": true };
+        gjsFake.settings = shortcutSettings({}, booleans);
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        let pointer: [number, number] = [10, 10];
+        scope.get_pointer = (): [number, number] => pointer;
+        const winActor = {
+            get_meta_window: (): FakeWindow => win,
+            get_parent: (): null => null,
+        };
+        scope.stage = { get_actor_at_pos: (): unknown => winActor };
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            assert.equal(display.cursorTracker.subscriberCount(), 1);
+            // No motion at all: a stationary repick enqueues a
+            // check that redraw proves movement-free (no pick,
+            // no wake), and the unrelated capture below proves
+            // the pointer over win yet must not authorise hover.
+            firePointerInvalidated(display);
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            assert.equal(display.laters.pendingCount(), 0);
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const report = body.report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
+            assert.deepEqual(report.cursor, [10, 10]);
+            assert.ok(report.cursorHit == null);
+            await acceptCapture();
+            // Honest motion still works afterwards.
+            pointer = [50, 50];
+            firePointerInvalidated(display);
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            __flushGlue();
+            await flushMicrotasks();
+            const moved = pendingPlannerBody("DescribeWorld");
+            const movedReport = moved.report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
+            assert.deepEqual(movedReport.cursor, [50, 50]);
+            assert.equal(movedReport.cursorHit, "84");
+            await acceptCapture();
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -872,12 +996,12 @@ describe("extension enable/disable sequencing", () => {
             await flushMicrotasks();
             // The snapshot accepted above (diagnostics keep the
             // sibling values), so capture proceeds in the same
-            // bind flight with the tracker disarmed: no filter
-            // installed, no cursor facts sampled.
+            // bind flight with the tracker disarmed: no tracker
+            // subscription, no cursor facts sampled.
             const refusedReport = pendingPlannerBody("DescribeWorld").report as { cursor?: unknown; cursorHit?: unknown };
             assert.ok(refusedReport.cursor == null);
             assert.ok(refusedReport.cursorHit == null);
-            assert.equal(__clutterFilterCount(), 0);
+            assert.equal(display.cursorTracker.subscriberCount(), 0);
             assert.equal(ffcSettingsCalls(), 1);
             await acceptCapture();
             pendingPlannerBody("WaitWorldWake");
@@ -893,7 +1017,7 @@ describe("extension enable/disable sequencing", () => {
             await flushMicrotasks();
             const retryReport = pendingPlannerBody("DescribeWorld").report as { cursor?: unknown };
             assert.ok(retryReport.cursor == null);
-            assert.equal(__clutterFilterCount(), 0);
+            assert.equal(display.cursorTracker.subscriberCount(), 0);
             assert.equal(ffcSettingsCalls(), 2);
             await acceptCapture();
             // No timer retries behind the events: idle glue only,
@@ -1223,6 +1347,84 @@ describe("extension enable/disable sequencing", () => {
         } finally {
             ext.disable();
             delete scope.window_group;
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("a stale crossing reply spends no focus; the fresh retry still carries the hit", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": true };
+        gjsFake.settings = shortcutSettings({}, booleans);
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const winA = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, workspace);
+        const winB = new FakeWindow(72, "App", { x: 200, y: 0, width: 200, height: 200 }, workspace);
+        const display = new FakeDisplay(manager, [winA, winB], winB);
+        const scope = installFakeGlobal(display, manager);
+        let pointer: [number, number] = [250, 50];
+        scope.get_pointer = (): [number, number] => pointer;
+        let pickActor: unknown = null;
+        scope.stage = { get_actor_at_pos: (): unknown => pickActor };
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true);
+            assert.equal(display.cursorTracker.subscriberCount(), 1);
+
+            // Crossing onto winA: witness mints at redraw, the
+            // woken capture C1 carries the winA hit.
+            pickActor = { get_meta_window: (): FakeWindow => winA, get_parent: (): null => null };
+            pointer = [50, 50];
+            firePointerInvalidated(display);
+            assert.equal(display.laters.pendingCount(), 1);
+            display.modelShowPass();
+            __flushGlue();
+            await flushMicrotasks();
+            const c1 = gjsFake.plannerCalls.find((call) => call.method === "DescribeWorld" && !call.completed);
+            assert.ok(c1 !== undefined);
+            const c1Report = (JSON.parse(c1.body) as { report: { cursor?: unknown; cursorHit?: string | null } }).report;
+            assert.equal(c1Report.cursorHit, "71");
+
+            // The real broker commits C1; hold its bytes undelivered.
+            const heldBytes = await transport.call("DescribeWorld", c1.body);
+            const heldReply = JSON.parse(heldBytes) as Record<string, unknown>;
+            assert.equal(heldReply["ready"], true);
+            replies.push({ method: "DescribeWorld", reply: heldReply });
+
+            // Advance the client floor between commit and delivery:
+            // a native invalidation notes a newer watermark while C1
+            // is still in flight, so the held reply arrives stale.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(__completeNextPlannerCall(heldBytes, "DescribeWorld"), true);
+            await flushMicrotasks();
+
+            // Stale: nothing published, no native focus spent.
+            assert.equal(winA.activated, false);
+
+            // The queued ticket replays immediately as a fresh
+            // capture; the witness survived the stale reply, so
+            // the retry still carries the winA hit.
+            __flushGlue();
+            await flushMicrotasks();
+            const retry = pendingPlannerBody("DescribeWorld");
+            const retryReport = retry.report as { cursorHit?: string | null };
+            assert.equal(retryReport.cursorHit, "71");
+
+            await drainPlannerToBroker(transport, replies);
+            const freshReply = lastCaptureReply(replies);
+            assert.equal(freshReply["ready"], true);
+            assert.equal(winA.activated, true, "fresh retry focuses winA through the real broker");
+        } finally {
+            ext.disable();
             cleanGlobal(scope);
             await transport.close();
         }

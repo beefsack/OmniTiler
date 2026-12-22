@@ -1,13 +1,17 @@
 // Native input ingress for the GNOME adapter: passive window-drag
-// lifecycle classified at grab-end, an always-PROPAGATE Clutter
-// event filter for focus-follows-cursor only, and opt-in
-// focus-follows-cursor crossing detection. Pure structural
+// lifecycle classified at grab-end, plus opt-in
+// focus-follows-cursor crossing detection off the cursor
+// tracker's `position-invalidated` signal. Pure structural
 // port: no gi:// imports, no Shell state of its own. The host
 // supplies callback adapters (bound-token resolution, pointer
-// sampling, stage pick, filter install, wake scheduling) and calls
-// the entry points from its native handlers. This module never
-// focuses, never warps (the GNOME route declares warp:false),
-// never starts a timer, and never returns STOP from the filter.
+// sampling, stage pick, tracker subscription, coalesced check
+// scheduling, wake scheduling) and calls the entry points from
+// its native handlers. This module never focuses, never warps
+// (the GNOME route declares warp:false), and never starts a
+// timer. There is no Clutter event filter in this lane: the
+// earlier FIFO display filter stops Wayland surface MOTION
+// before stage dispatch on Mutter 50/51, so it can never see
+// the crossings it exists to report.
 //
 // End-of-grab classification (meta-window-drag.c, 48 and 51
 // identical; clutter-main.c `clutter_stage_process_event` pushes
@@ -32,20 +36,17 @@
 //   event; every traced route orders the drag handler
 //   synchronously inside the same dispatch as the end input.
 //
-// Cursor facts: cached motion actor/coords serve crossing-wake
-// dedup ONLY. `captureCursorFacts()` (called by the host's report
-// lane at capture time, never per-event) samples the global
-// pointer fresh and picks the reactive actor at that point via
-// the host port (`stage.get_actor_at_pos`), then climbs to the
-// window actor. Suppressed (cursor null, hit "") while FFC is
-// off, fullscreen-suspended, a grab is active, or disposed -
-// and the pick port is not invoked in suppressed states.
+// Cursor facts: live witness (see GnomeInputTracker). Suppressed
+// (cursor null, hit "") while FFC is off, fullscreen-suspended,
+// a grab is active, or disposed - no pick in suppressed states.
 //
 // Host wiring obligations:
-// - `onFilterWanted` is edge-triggered for the FFC filter only;
-//   it is disarmed for the whole grab (no drag filter exists).
-//   Removal at grab begin and re-install at grab end are edges
-//   the host simply follows; no armed-state reporting is needed.
+// - `onTrackingWanted` edges for the FFC subscription only,
+//   disarmed for the whole grab; missing/throwing probes fail
+//   closed (no subscription, no witness, no facts, no fallback).
+// - `scheduleCursorCheck` arms one coalesced before-redraw check
+//   (null = unavailable, fail closed, never poll); the host runs
+//   it exactly once. Edges that tear the lane down cancel it.
 // - In the grab-op-end handler call
 //   `grabEnd(window, Clutter.get_current_event())` synchronously
 //   (null when no event is being dispatched).
@@ -53,10 +54,9 @@
 //   grabbed window. Sample `[x, y]` from `global.get_pointer()`
 //   and pick with `stage.get_actor_at_pos(REACTIVE, x, y)`.
 // - Single dispatch path: `onWake` fires when a gesture row
-//   becomes pending and on FFC token crossings. The host then
-//   pulls `pendingIngress()` (embed the exact handle in the
-//   capture, return it to `acknowledgePending` once incorporated)
-//   and/or `captureCursorFacts()`.
+//   becomes pending and on an FFC token change. The host pulls
+//   `pendingIngress()`/`captureCursorFacts()`, acking and
+//   consuming the exact handles above once a capture lands ready.
 // - Pending ownership: started/updated rows for the active grab
 //   coalesce into one slot; a terminal replaces that slot in
 //   place and is then immutable, preserved in FIFO order until
@@ -108,6 +108,15 @@ export interface NativeClutterEventLike {
 export interface CursorFacts {
     readonly cursor: GesturePointTuple | null;
     readonly cursorHit: string;
+    // Live witness this sample corroborated, or null. The host
+    // consumes this exact handle on ready acceptance.
+    readonly witness: CursorWitness | null;
+}
+
+// Immutable movement witness for one minted crossing. Consumed
+// by exact handle only; identity is the whole payload.
+export interface CursorWitness {
+    readonly token: string;
 }
 
 export interface GnomeInputTrackerOptions {
@@ -122,10 +131,15 @@ export interface GnomeInputTrackerOptions {
     // Release-button predicate for pointer grabs (button 1 or the
     // configured mouse-button-resize). Defaults to button 1 only.
     readonly isReleaseButton?: (button: number) => boolean;
-    // Edge-triggered filter install/remove request (see obligations).
-    readonly onFilterWanted?: (wanted: boolean) => void;
+    // Edge-triggered tracker subscription request (see obligations).
+    readonly onTrackingWanted?: (wanted: boolean) => void;
+    // Arm the one coalesced before-redraw cursor check: returns
+    // its idempotent cancel, or null when unavailable (fail
+    // closed). The tracker never arms a second while one is
+    // outstanding and never polls.
+    readonly scheduleCursorCheck?: (check: () => void) => (() => void) | null;
     // Single wake/dispatch path: a gesture row became pending, or
-    // an FFC bound-token crossing was observed.
+    // an FFC bound-token crossing was witnessed.
     readonly onWake?: () => void;
 }
 
@@ -148,20 +162,17 @@ export interface ActiveGrabFacts {
 }
 
 // Clutter.EventType values (clutter-enums.h, stable 48-51).
+// MOTION carries no consumer here: crossings ride the cursor
+// tracker's `position-invalidated` instead (see header).
 export const CLUTTER_EVENT_TYPE_KEY_PRESS = 1;
-export const CLUTTER_EVENT_TYPE_MOTION = 3;
 export const CLUTTER_EVENT_TYPE_BUTTON_PRESS = 6;
 export const CLUTTER_EVENT_TYPE_BUTTON_RELEASE = 7;
 export const CLUTTER_EVENT_TYPE_TOUCH_END = 11;
 export const CLUTTER_EVENT_TYPE_TOUCH_CANCEL = 12;
-// ClutterEventFlags: SYNTHETIC marks compositor-generated motion.
-export const CLUTTER_EVENT_FLAG_SYNTHETIC = 1;
 // Clutter keysyms (clutter-keysyms.h).
 export const CLUTTER_KEY_ESCAPE = 0xff1b;
 export const CLUTTER_KEY_RETURN = 0xff0d;
 export const CLUTTER_KEY_KP_ENTER = 0xff8d;
-// Clutter.EVENT_PROPAGATE: the only value the filter ever returns.
-export const CLUTTER_EVENT_PROPAGATE = 0;
 // Bound on unacknowledged pending gesture rows (terminals are
 // preserved in FIFO order; overflow drops the new row fail-closed).
 export const MAX_PENDING_INGRESS = 8;
@@ -259,7 +270,7 @@ function invokeMember(target: object, name: string): unknown {
 export class GnomeInputTracker {
     private readonly options: GnomeInputTrackerOptions;
     private disposedFlag = false;
-    private filterWantedNotified = false;
+    private trackingWantedNotified = false;
     private focusFollowsCursorFlag = false;
     private fullscreenSuspendedFlag = false;
     private activeGrab: ActiveGrab | null = null;
@@ -268,7 +279,21 @@ export class GnomeInputTracker {
     private overflowDropped = 0;
     private nextGestureId = 1;
     private nextSeq = 1;
+    // Live FFC witness state. `ffcPriorPoint` is the ONE prior
+    // point (sampled on arm/unsuspend/grab-end/reset, advanced
+    // by every accepted check sample); null = missing sample,
+    // lane fails closed. Authority mints only on a token change:
+    // a pending witness survives same-token motion untouched
+    // (same object, so its in-flight capture still consumes it),
+    // and same-token motion after consume mints nothing - an
+    // unrelated later capture must never resurrect hover.
+    // `ffcLastToken` is dedup-only and survives consume.
+    // position-invalidated proves nothing alone: a hit needs a
+    // moved check plus a capture pick proving the witness token.
+    private ffcPriorPoint: GesturePointTuple | null = null;
     private ffcLastToken: string | null = null;
+    private ffcWitness: CursorWitness | null = null;
+    private cursorCheckCancel: (() => void) | null = null;
 
     constructor(options: GnomeInputTrackerOptions) {
         this.options = options;
@@ -302,37 +327,100 @@ export class GnomeInputTracker {
         }
         this.focusFollowsCursorFlag = enabled;
         if (!enabled) {
-            this.ffcLastToken = null;
+            this.clearCursorWitness();
+        } else if (this.desiredTrackingWanted()) {
+            this.reseedCursor();
         }
-        this.syncFilterWanted();
+        this.syncTrackingWanted();
+        if (!enabled) {
+            this.cancelCursorCheck();
+        }
     }
 
     // Host-derived focused-fullscreen suspension. While suspended
-    // the FFC lane owns no hook and suppresses crossings and
-    // capture facts; explicit commands never reach this module.
+    // the FFC lane owns no subscription and suppresses crossings
+    // and capture facts; explicit commands never reach this module.
     setFullscreenSuspended(suspended: boolean): void {
         if (this.disposedFlag || suspended === this.fullscreenSuspendedFlag) {
             return;
         }
         this.fullscreenSuspendedFlag = suspended;
         if (suspended) {
-            this.ffcLastToken = null;
+            this.clearCursorWitness();
+        } else if (this.desiredTrackingWanted()) {
+            this.reseedCursor();
         }
-        this.syncFilterWanted();
+        this.syncTrackingWanted();
+        if (suspended) {
+            this.cancelCursorCheck();
+        }
     }
 
-    // Capture-time cursor facts: fresh global pointer sample plus
-    // a fresh reactive pick at that point, climbed to the bound
-    // token. Never uses cached motion facts, never wakes. The
-    // pick port is not invoked while suppressed. A null pointer
-    // sample yields a null cursor and no hit (no guessed point).
+    // Reseed on every arm edge (enable, un-suspend, grab-end,
+    // reset): fresh prior point (null stays fail-closed until a
+    // later edge samples), no witness, no dedup token.
+    private reseedCursor(): void {
+        this.ffcPriorPoint = this.samplePointer();
+        this.ffcLastToken = null;
+        this.ffcWitness = null;
+    }
+
+    // Tracker note: enqueue at most one coalesced check. No pick,
+    // no wake, no sample while a check is already pending.
+    notePointerInvalidated(): void {
+        if (this.disposedFlag || !this.focusFollowsCursorFlag || this.fullscreenSuspendedFlag || this.activeGrab !== null) {
+            return;
+        }
+        if (this.cursorCheckCancel !== null || this.ffcPriorPoint === null) {
+            return;
+        }
+        let cancel: (() => void) | null = null;
+        try {
+            cancel = this.options.scheduleCursorCheck?.((): void => {
+                this.runCursorCheck();
+            }) ?? null;
+        } catch (error) {
+            void error;
+            cancel = null;
+        }
+        if (cancel !== null) {
+            this.cursorCheckCancel = cancel;
+        }
+    }
+
+    // Consume the EXACT witness a ready capture incorporated.
+    // Stale/null handles no-op; a newer witness and any pending
+    // check survive untouched. Dedup token is retained, so
+    // same-window motion after ack does not re-wake.
+    consumeCursorWitness(witness: CursorWitness | null | undefined): boolean {
+        if (this.disposedFlag || witness === null || witness === undefined) {
+            return false;
+        }
+        if (this.ffcWitness !== witness) {
+            return false;
+        }
+        this.ffcWitness = null;
+        return true;
+    }
+
+    // Capture-time facts: fresh sample + pick. A hit publishes
+    // only when the fresh pick proves the live witness's token
+    // (the pointer may have moved within the window since the
+    // check); the witness handle rides along for exact consume.
+    // Absence/departure publish empty.
     captureCursorFacts(): CursorFacts {
         if (this.disposedFlag || !this.focusFollowsCursorFlag || this.fullscreenSuspendedFlag || this.activeGrab !== null) {
-            return Object.freeze({ cursor: null, cursorHit: "" });
+            return Object.freeze({ cursor: null, cursorHit: "", witness: null });
         }
         const point = this.samplePointer();
         if (point === null) {
-            return Object.freeze({ cursor: null, cursorHit: "" });
+            return Object.freeze({ cursor: null, cursorHit: "", witness: null });
+        }
+        const witness = this.ffcWitness;
+        if (witness === null) {
+            // No live authority: publish the point truthfully
+            // without spending a stage pick.
+            return Object.freeze({ cursor: point, cursorHit: "", witness: null });
         }
         let picked: NativeActorLike | null = null;
         try {
@@ -342,7 +430,12 @@ export class GnomeInputTracker {
             picked = null;
         }
         const token = picked === null ? null : this.resolveActorWindow(picked);
-        return Object.freeze({ cursor: point, cursorHit: token ?? "" });
+        const corroborated = token !== null && token === witness.token;
+        return Object.freeze({
+            cursor: point,
+            cursorHit: corroborated ? witness.token : "",
+            witness: corroborated ? witness : null,
+        });
     }
 
     // Meta.Display::grab-op-begin. Returns true when a grab is
@@ -371,8 +464,11 @@ export class GnomeInputTracker {
         };
         this.nextGestureId += 1;
         this.activeGrab = active;
-        // FFC filter disarms for the whole grab (edge to host).
-        this.syncFilterWanted();
+        // FFC tracking disarms for the whole grab (edges to host):
+        // unsubscribe, drop any witness/check from before the grab.
+        this.clearCursorWitness();
+        this.cancelCursorCheck();
+        this.syncTrackingWanted();
         if (token !== null && start !== null) {
             this.offerRow(this.makeRow(active, start, "started", active.startCursor, false), false);
         }
@@ -402,7 +498,8 @@ export class GnomeInputTracker {
     // synchronously here; the terminal is classified from the
     // current event per the header table, anything unproved
     // cancels. The sticky terminal preempts coalesced updates,
-    // and the FFC filter re-arms (edge) as the grab clears.
+    // and the FFC tracking re-arms (edge, re-baselined) as the
+    // grab clears.
     grabEnd(nativeWindow: unknown, currentEvent: NativeClutterEventLike | null | undefined): boolean {
         const active = this.activeGrab;
         if (this.disposedFlag || active === null) {
@@ -415,10 +512,12 @@ export class GnomeInputTracker {
             produced = this.offerRow(this.makeRow(active, active.start, classified.phase, finalPointer, classified.esc), true) !== null;
         }
         this.activeGrab = null;
-        // Pre-grab crossing cache is stale after the grab; the
-        // next FFC motion re-resolves and re-wakes honestly.
-        this.ffcLastToken = null;
-        this.syncFilterWanted();
+        this.clearCursorWitness();
+        this.cancelCursorCheck();
+        if (this.desiredTrackingWanted()) {
+            this.reseedCursor();
+        }
+        this.syncTrackingWanted();
         return produced;
     }
 
@@ -460,46 +559,65 @@ export class GnomeInputTracker {
         return cancelled;
     }
 
-    // The Clutter event filter callback. Always returns
-    // CLUTTER_EVENT_PROPAGATE and never throws into dispatch.
-    // Outside a grab it detects FFC crossings on motion only;
-    // the actor climb deduplicates wakes, not captured hit facts.
-    filterEvent(event: NativeClutterEventLike | null | undefined, eventActor: NativeActorLike | null | undefined): number {
-        if (this.disposedFlag || event === null || event === undefined) {
-            return CLUTTER_EVENT_PROPAGATE;
+    // Coalesced check body (exactly once). Compares the fresh
+    // sample to the prior point BEFORE any pick: equal proves no
+    // movement (no witness, no wake, prior kept). A moved sample
+    // advances the prior point, picks, records the witness, and
+    // wakes only when the token differs from the dedup token.
+    private runCursorCheck(): void {
+        this.cursorCheckCancel = null;
+        if (this.disposedFlag || !this.focusFollowsCursorFlag || this.fullscreenSuspendedFlag || this.activeGrab !== null) {
+            return;
+        }
+        const point = this.samplePointer();
+        if (point === null) {
+            return;
+        }
+        const prior = this.ffcPriorPoint;
+        if (prior === null || (point[0] === prior[0] && point[1] === prior[1])) {
+            return;
+        }
+        this.ffcPriorPoint = point;
+        let picked: NativeActorLike | null = null;
+        try {
+            picked = this.options.pickActorAt(point[0], point[1]) ?? null;
+        } catch (error) {
+            void error;
+            picked = null;
+        }
+        const token = picked === null ? null : this.resolveActorWindow(picked);
+        if (token === null) {
+            this.ffcWitness = null;
+        } else if (this.ffcWitness?.token !== token && this.ffcLastToken !== token) {
+            // Token change mints fresh authority. Same-token
+            // motion keeps a pending witness object intact, and
+            // after consume (dedup already this token) mints
+            // nothing.
+            this.ffcWitness = Object.freeze({ token });
+        }
+        if (this.ffcLastToken !== token) {
+            this.ffcLastToken = token;
+            this.wake();
+        }
+    }
+
+    private clearCursorWitness(): void {
+        this.ffcPriorPoint = null;
+        this.ffcLastToken = null;
+        this.ffcWitness = null;
+    }
+
+    private cancelCursorCheck(): void {
+        const cancel = this.cursorCheckCancel;
+        this.cursorCheckCancel = null;
+        if (cancel === null) {
+            return;
         }
         try {
-            const type = finiteNumber(invokeMember(event, "type"));
-            const active = this.activeGrab;
-            if (active !== null) {
-                // No drag filter by design: events seen here are
-                // not retained as evidence. The terminal is
-                // classified at grab-end from the then-current
-                // dispatched event. FFC is suppressed in grabs.
-                return CLUTTER_EVENT_PROPAGATE;
-            }
-            if (!this.focusFollowsCursorFlag || this.fullscreenSuspendedFlag) {
-                return CLUTTER_EVENT_PROPAGATE;
-            }
-            if (type !== CLUTTER_EVENT_TYPE_MOTION) {
-                return CLUTTER_EVENT_PROPAGATE;
-            }
-            const flags = finiteNumber(invokeMember(event, "get_flags"));
-            if (flags !== null && (flags & CLUTTER_EVENT_FLAG_SYNTHETIC) !== 0) {
-                return CLUTTER_EVENT_PROPAGATE;
-            }
-            const token = this.resolveActorWindow(eventActor);
-            if (token !== this.ffcLastToken) {
-                const previous = this.ffcLastToken;
-                this.ffcLastToken = token;
-                if (token !== null || previous !== null) {
-                    this.wake();
-                }
-            }
+            cancel();
         } catch (error) {
             void error;
         }
-        return CLUTTER_EVENT_PROPAGATE;
     }
 
     // Queue head: the oldest unacknowledged row. Terminals queued
@@ -537,15 +655,15 @@ export class GnomeInputTracker {
         return true;
     }
 
-    // Clears pending/crossing state for a new host generation.
+    // Clears pending/witness state for a new host generation.
     // Ids and seqs stay monotonic (core replays at or below its
     // watermark refuse; ids are never reused here). A native grab
     // still in flight survives as a stale barrier only: the
-    // capture barrier, FFC filter disarm, and cursor-fact
+    // capture barrier, FFC subscription disarm, and cursor-fact
     // suppression hold across the rebind, while every queued row
     // (including a finished grab's terminal drop intent) is
     // discarded and the stale grab produces no terminal when it
-    // ends - it only clears, re-arming the filter edge.
+    // ends - it only clears, re-arming the tracking edge.
     reset(): void {
         if (this.activeGrab !== null) {
             this.activeGrab = { ...this.activeGrab, stale: true };
@@ -553,8 +671,12 @@ export class GnomeInputTracker {
         this.pendingQueue = [];
         this.activePending = null;
         this.overflowDropped = 0;
-        this.ffcLastToken = null;
-        this.syncFilterWanted();
+        this.clearCursorWitness();
+        this.cancelCursorCheck();
+        if (this.desiredTrackingWanted()) {
+            this.reseedCursor();
+        }
+        this.syncTrackingWanted();
     }
 
     dispose(): void {
@@ -566,8 +688,9 @@ export class GnomeInputTracker {
         this.pendingQueue = [];
         this.activePending = null;
         this.overflowDropped = 0;
-        this.ffcLastToken = null;
-        this.syncFilterWanted();
+        this.clearCursorWitness();
+        this.cancelCursorCheck();
+        this.syncTrackingWanted();
     }
 
     private isReleaseButton(button: number): boolean {
@@ -582,12 +705,12 @@ export class GnomeInputTracker {
         }
     }
 
-    private desiredFilterWanted(): boolean {
+    private desiredTrackingWanted(): boolean {
         if (this.disposedFlag) {
             return false;
         }
-        // The filter serves FFC only and disarms during grabs:
-        // no drag filter is needed for end classification.
+        // Tracking serves FFC only and disarms during grabs:
+        // no subscription is needed for end classification.
         return (
             this.focusFollowsCursorFlag &&
             !this.fullscreenSuspendedFlag &&
@@ -595,14 +718,14 @@ export class GnomeInputTracker {
         );
     }
 
-    private syncFilterWanted(): void {
-        const wanted = this.desiredFilterWanted();
-        if (wanted === this.filterWantedNotified) {
+    private syncTrackingWanted(): void {
+        const wanted = this.desiredTrackingWanted();
+        if (wanted === this.trackingWantedNotified) {
             return;
         }
-        this.filterWantedNotified = wanted;
+        this.trackingWantedNotified = wanted;
         try {
-            this.options.onFilterWanted?.(wanted);
+            this.options.onTrackingWanted?.(wanted);
         } catch (error) {
             void error;
         }

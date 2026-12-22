@@ -126,25 +126,27 @@ export function readRawHidden(win: WindowLike): boolean | null {
     }
 }
 
-// One-shot callback after Mutter's queued calc-showing pass for a
-// workspace activation (workspace.c: active flips, signal emits,
-// THEN calc-showing is queued as META_LATER_CALC_SHOWING laters).
-// The only hook is a BEFORE_REDRAW later on the display
-// compositor's laters, bound across supported GNOME 48+
+// One-shot BEFORE_REDRAW later on the display compositor's
+// laters, bound across supported GNOME 48+
 // (Meta.Display.get_compositor / Meta.Compositor.get_laters /
-// MetaLaterType in the 48.0 and 51.1 headers and Meta-51 GIR): laters
-// run in enum order inside the stage before-update pass
-// (meta-later.c run_repaint_laters), so CALC_SHOWING (1) always
-// completes before BEFORE_REDRAW (4) in the same pass, including
-// when no window is shown, and meta_laters_add schedules that
-// update itself (before-update precedes the redraw-clip test in
-// clutter-stage-view.c, so no paint is required). Null means the
-// chain is unbound here; the caller then takes its bounded
-// unordered fallback (one idle/microtask turn with no
-// calc-showing order guarantee) instead of observing ungated.
-// The returned cancel is idempotent; the callback must return
-// false (one-shot).
-export function scheduleAfterCalcShowing(
+// MetaLaterType in the 48.0 and 51.1 headers and Meta-51 GIR).
+// meta_laters_add schedules the stage update itself
+// (before-update precedes the redraw-clip test in
+// clutter-stage-view.c, so no paint is required), and laters run
+// in enum order inside that pass (meta-later.c
+// run_repaint_laters), so CALC_SHOWING (1) always completes
+// before BEFORE_REDRAW (4) in the same pass, including when no
+// window is shown. Callers: the workspace show-settle wait
+// (after Mutter's queued calc-showing pass for an activation:
+// active flips, signal emits, THEN calc-showing is queued as
+// META_LATER_CALC_SHOWING laters) and the focus-follows-cursor
+// coalesced check (one check per redraw pass, however many
+// pointer-invalidations arrived). Null means the chain is
+// unbound here; callers take their own bounded fallback (an
+// idle/microtask turn, or fail-closed refusal) instead of
+// observing ungated. The returned cancel is idempotent; the
+// callback must return false (one-shot).
+export function scheduleBeforeRedraw(
     display: DisplayLike,
     callback: () => boolean,
 ): (() => void) | null {

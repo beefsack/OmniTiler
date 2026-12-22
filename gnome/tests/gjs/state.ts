@@ -119,12 +119,8 @@ export const gjsFake = {
     plannerOwner: null as string | null,
     cancellables: [] as Array<{ cancelled: boolean }>,
     uuidCounter: 0,
-    // Clutter fake: the event get_current_event() returns and the
-    // installed Event filters (id -> callback).
+    // Clutter fake: the event get_current_event() returns.
     currentEvent: null as unknown,
-    clutterFilters: new Map<number, (event: unknown, actor: unknown) => number>(),
-    clutterFilterCounter: 0,
-    clutterRemovedFilters: [] as number[],
     // GLib fake: queued one-shot idle/timeout sources.
     glueQueue: [] as RecordedGlue[],
     glueCounter: 0,
@@ -184,9 +180,6 @@ export const gjsFake = {
         this.cancellables = [];
         this.uuidCounter = 0;
         this.currentEvent = null;
-        this.clutterFilters = new Map();
-        this.clutterFilterCounter = 0;
-        this.clutterRemovedFilters = [];
         this.glueQueue = [];
         this.glueCounter = 0;
         this.wmBindings = new Map();

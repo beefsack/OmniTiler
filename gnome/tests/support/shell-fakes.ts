@@ -499,6 +499,46 @@ export class FakeStage {
     }
 }
 
+// Meta.CursorTracker fake: the `position-invalidated` signal
+// the FFC lane subscribes to. Handlers are fireable by tests;
+// connects/disconnects are recorded so missing-API and
+// teardown cases can pin subscription counts exactly. When
+// `connectThrows` is set the connect probe itself fails (the
+// production lane must fail closed, never fall back).
+export class FakeCursorTracker {
+    readonly handlers = new Map<string, Array<{ id: number; cb: (...a: never[]) => void }>>();
+    connectCount = 0;
+    disconnectCount = 0;
+    connectThrows = false;
+    private nextHandlerId = 1;
+    connect(signal: string, cb: (...a: never[]) => void): number {
+        this.connectCount += 1;
+        if (this.connectThrows) {
+            throw new Error("fake cursor tracker connect refused");
+        }
+        const id = this.nextHandlerId;
+        this.nextHandlerId += 1;
+        const list = this.handlers.get(signal) ?? [];
+        list.push({ id, cb });
+        this.handlers.set(signal, list);
+        return id;
+    }
+    disconnect(id: number): void {
+        this.disconnectCount += 1;
+        for (const [signal, list] of this.handlers) {
+            this.handlers.set(signal, list.filter((h) => h.id !== id));
+        }
+    }
+    fire(signal = "position-invalidated"): void {
+        for (const h of [...(this.handlers.get(signal) ?? [])]) {
+            h.cb();
+        }
+    }
+    subscriberCount(signal = "position-invalidated"): number {
+        return (this.handlers.get(signal) ?? []).length;
+    }
+}
+
 export class FakeLaters {
     private nextId = 1;
     readonly pending = new Map<number, { when: number; cb: () => boolean }>();
@@ -676,12 +716,19 @@ export class FakeDisplay implements DisplayLike {
         }
         return this.compositor;
     }
+    // The backend cursor tracker for this display's backend
+    // fake (installFakeGlobal owns the object; tests reach it
+    // through the installed scope). Null-accessor modelling
+    // lives in the harness, which may omit get_cursor_tracker.
+    readonly cursorTracker = new FakeCursorTracker();
     // Modelled calc-showing pass followed by the laters pass
     // (display.c queue + meta-later.c on_before_update): windows
     // that should show on the active workspace (or sticky) clear
     // raw hidden; the rest set it. Laters then run in type order,
     // so a BEFORE_REDRAW later always lands after this pass,
-    // including when no window was shown at all.
+    // including when no window was shown at all. FFC coalesced
+    // checks are BEFORE_REDRAW laters too, so a FFC test's
+    // modelled redraw pass runs them (schedule, never poll).
     modelShowPass(): void {
         const active = this.manager.get_active_workspace();
         for (const win of this.windows) {

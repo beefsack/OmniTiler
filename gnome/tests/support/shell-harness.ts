@@ -16,7 +16,7 @@ import { FALLBACK_APPEARANCE, type GnomeAppearance } from "../../src/appearance"
 import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
 import type { GnomeTopBarPager } from "../../src/pager";
 import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
-import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
+import { BrokerEvalTransport, FakeCursorTracker, FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
 import { gjsFake } from "../gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause } from "../gjs/Gio";
 import { __flushGlue } from "../gjs/GLib";
@@ -32,11 +32,32 @@ export function installFakeGlobal(display: FakeDisplay, manager: FakeManager): R
     const backend = {
         get_monitor_manager: (): FakeMonitorManager => monitorManager,
         get_stage: (): unknown => null,
+        // The display's fake cursor tracker: the FFC lane's
+        // subscription target (position-invalidated). Tests
+        // fire it through display.cursorTracker and pin its
+        // subscriber counts.
+        get_cursor_tracker: (): FakeCursorTracker => display.cursorTracker,
     };
     scope.display = display;
     scope.backend = backend;
     scope.workspace_manager = manager;
     return scope;
+}
+
+// Omit the cursor-tracker accessor from the installed backend
+// (API-missing modelling): the FFC lane must fail closed - no
+// subscription, no witness, no cursor facts - never a fallback.
+export function omitCursorTrackerAccess(scope: Record<string, unknown>): void {
+    const backend = scope.backend as Record<string, unknown> | null;
+    if (backend !== null && typeof backend === "object") {
+        delete backend.get_cursor_tracker;
+    }
+}
+
+// Fire the installed backend cursor tracker's
+// position-invalidated signal (the production FFC ingress).
+export function firePointerInvalidated(display: FakeDisplay): void {
+    display.cursorTracker.fire("position-invalidated");
 }
 
 // Fire the backend monitor manager's monitors-changed signal (the

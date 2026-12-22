@@ -696,7 +696,7 @@ function currentSettingsSnapshot(state: RuntimeState): GnomeSettingsSnapshot {
 // tracker arms only on the sent FFC value the core accepted
 // without an FFC diagnostic, and only while that value is still
 // the desired cache - an omitted/unreadable key, a diagnostic, or
-// a refusal disarms it (no filter, no cursor facts) while normal
+// a refusal disarms it (no subscription, no cursor facts) while normal
 // tiling proceeds on the accepted siblings.
 async function publishSettingsSnapshot(
     state: RuntimeState, client: GnomeWorldClient, generation: number,
@@ -1264,6 +1264,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // facts are sampled fresh at capture time, never cached
             // from motion events.
             const tracker = state.inputTracker;
+            let cursorWitness: import("./input").CursorWitness | null = null;
             const pendingGesture: PendingGestureIngress | null = proofCapture ? null : tracker?.pendingIngress() ?? null;
             let gestureExtras: BuildReportExtras | undefined;
             if (!proofCapture && tracker !== null) {
@@ -1276,6 +1277,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     state.gestureOverflowLogged = false;
                 }
                 const facts = tracker.captureCursorFacts();
+                cursorWitness = facts.witness;
                 gestureExtras = {
                     ...(pendingGesture !== null ? { gestureIngress: pendingGesture.row } : {}),
                     gestureBarrier: pendingGesture?.row.phase === "started"
@@ -1395,7 +1397,16 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // No stale replay: the already-painted preview
                 // stays until a fresh covering reply re-presents
                 // it; writes and fences stay exactly as they were.
+                // The witness is NOT consumed here: nothing was
+                // published, so its authority must survive for the
+                // fresh covering capture.
                 continue;
+            }
+            // Published below: consume the EXACT witness sampled
+            // for this capture; a newer witness or pending check
+            // landed meanwhile survives untouched.
+            if (!proofCapture) {
+                tracker?.consumeCursorWitness(cursorWitness);
             }
             // Accepted for bindings: ready, non-stale, and still in
             // the captured generation (the loop guard above). This
