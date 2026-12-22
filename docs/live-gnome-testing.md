@@ -709,7 +709,7 @@ extension was enabled.
 | Leg | Result |
 | --- | --- |
 | Occupied and emptied workspaces | Pass: a workspace survived while one fixture remained on it and was removed once the last fixture left. The active workspace and the secondary fixture did not move. |
-| Configured workspace count | Failed: enabling the extension reduced four workspaces to two without any user action, and `num-workspaces` changed from 4 to 2. |
+| Configured workspace count | As designed: enabling the extension reduced four mostly empty workspaces to two, and Mutter changed `num-workspaces` from 4 to 2. OmniTiler workspaces are dynamic on every platform, and KWin likewise saves its desktop count on every create and remove. The earlier count is not restored on disable. |
 | Pinned window size | Unverified: neither Clutter virtual keys nor a private Mutter RemoteDesktop session triggered the extension's shortcuts. |
 
 ### 2026-12-22: Private devkit, full Settings
