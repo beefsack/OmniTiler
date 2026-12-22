@@ -17,12 +17,13 @@
 // defers every write and requests a fresh capture instead of polling.
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
-import type {
-    FrameSetter,
-    WorldMemberRef,
-    WorldReply,
+import {
+    isCanonicalU64,
+    type FrameSetter,
+    type WorldMemberRef,
+    type WorldReply,
 } from "../../ts/world-client/src/index";
-import { compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, readFrameRect, readRawHidden } from "./compat";
+import { compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, isNativeWaylandClient, readFrameRect, readRawHidden } from "./compat";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { windowLivenessOk, type ObservedWindowFact } from "./observe";
 import { applyFollowAndStandaloneViews, spendFocusRequest, type SelectionLaneContext } from "./selection-lane";
@@ -33,6 +34,16 @@ export type { ApplyHost, ApplyOutcome, DeferredCreationAttempt } from "./apply-l
 
 function setterOf(ok: boolean, threw: boolean): FrameSetter {
     return threw ? "threw" : ok ? "accepted" : "refused";
+}
+
+// An immediate Wayland readback can predate the client's configure commit.
+// Match core's transient backoff before accepting an unchanged size as proof.
+const WAYLAND_RESIZE_GRACE_MS = 500n;
+
+function waylandGraceElapsed(firstAttemptMs: string, nowMs: string): boolean {
+    return firstAttemptMs !== "0" && nowMs !== "0"
+        && isCanonicalU64(firstAttemptMs) && isCanonicalU64(nowMs)
+        && BigInt(nowMs) - BigInt(firstAttemptMs) >= WAYLAND_RESIZE_GRACE_MS;
 }
 
 function memberRef(out: string, ws: string): WorldMemberRef {
@@ -66,6 +77,19 @@ export function applyWorldReply(
         host.pruneViewDispatched?.(reply.transfers, reply.focusRequest?.afterShown?.op);
     } catch (error) {
         void error;
+    }
+    // Held tile rows still publish the target; a missing frame proves no change.
+    const pending = host.pendingWaylandResizes;
+    if (pending !== undefined && pending.size > 0) {
+        for (const row of reply.windows) {
+            if (row.frame === null || row.frame_op !== "") {
+                continue;
+            }
+            const held = pending.get(row.win);
+            if (held !== undefined && (held.targetW !== row.frame[2] || held.targetH !== row.frame[3])) {
+                pending.delete(row.win);
+            }
+        }
     }
     try {
         if (host.overviewVisible()) {
@@ -244,6 +268,11 @@ export function applyWorldReply(
         }
         if (row.frame !== null && row.frame_auth === "controlled" && row.frame_hold === "" && !stateSpent.has(row.win)) {
             const liveNow = host.readLiveFrame(win);
+            let prior = pending?.get(row.win);
+            if (prior !== undefined && liveNow !== null && (prior.preW !== liveNow.w || prior.preH !== liveNow.h)) {
+                pending?.delete(row.win);
+                prior = undefined;
+            }
             let veto = false;
             if (liveNow === null) {
                 veto = true;
@@ -338,6 +367,7 @@ export function applyWorldReply(
                 let threw = false;
                 let ok = false;
                 let readback: [number, number, number, number] | null = null;
+                let attemptMs = "0";
                 if (!veto) {
                     try {
                         win.move_resize_frame(false, target[0], target[1], target[2], target[3]);
@@ -353,6 +383,29 @@ export function applyWorldReply(
                         void error;
                         readback = null;
                     }
+                    try {
+                        attemptMs = host.nowMs();
+                    } catch (error) {
+                        void error;
+                        attemptMs = "0";
+                    }
+                    if (pending !== undefined && readback !== null) {
+                        if (readback[2] !== pre[2] || readback[3] !== pre[3]) {
+                            pending.delete(row.win);
+                        } else if (row.frame_op === "" && ok && (target[2] !== pre[2] || target[3] !== pre[3])
+                            && isNativeWaylandClient(win)) {
+                            if (prior === undefined) {
+                                pending.set(row.win, {
+                                    targetW: target[2], targetH: target[3],
+                                    preW: pre[2], preH: pre[3],
+                                    firstAttemptMs: attemptMs,
+                                });
+                                readback = null;
+                            } else if (!waylandGraceElapsed(prior.firstAttemptMs, attemptMs)) {
+                                readback = null;
+                            }
+                        }
+                    }
                 }
                 if (!veto) {
                     out.frames.push({
@@ -363,7 +416,7 @@ export function applyWorldReply(
                         dpiBefore: null,
                         dpiAfter: null,
                         attemptId: host.nextFrameAttemptId(),
-                        attemptMs: host.nowMs(),
+                        attemptMs,
                         purpose: row.frame_op !== "" ? { kind: "float-placement", op: row.frame_op, pre } : { kind: "layout" },
                     });
                 }

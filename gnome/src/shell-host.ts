@@ -342,6 +342,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
         },
         nowMs: (): string => state.client?.brokerClock ?? "0",
         nextFrameAttemptId: (): string => advanceCounter(state, "frame"),
+        pendingWaylandResizes: state.pendingWaylandResizes,
         log: state.log,
     };
 }

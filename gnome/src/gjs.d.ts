@@ -58,6 +58,13 @@ declare module "gi://Meta" {
         ATTACHED = 6,
     }
 
+    // Meta 51 GIR WindowClientType enumeration
+    // (meta-enums.h META_WINDOW_CLIENT_TYPE_*): WAYLAND=0, X11=1.
+    export enum WindowClientType {
+        WAYLAND = 0,
+        X11 = 1,
+    }
+
     // Meta 51 GIR WindowType enumeration. There is no ATTACHED
     // member (attachment is a FrameType); SPLASHSCREEN is the GIR
     // spelling of the splash member.
@@ -106,6 +113,7 @@ declare module "gi://Meta" {
     const MetaDefault: {
         is_wayland_compositor: typeof is_wayland_compositor;
         WindowType: typeof WindowType;
+        WindowClientType: typeof WindowClientType;
         FrameType: typeof FrameType;
         LaterType: typeof LaterType;
         KeyBindingFlags: typeof KeyBindingFlags;
@@ -215,6 +223,7 @@ declare module "gi://Meta" {
         // legacy frame-type surface, so it stays optional and
         // callers probe with typeof before use.
         get_window_type?(): WindowType;
+        get_client_type?(): WindowClientType;
         get_frame_type?(): FrameType;
         // GIR: gboolean get_min_size(gint *width, gint *height) -
         // GJS surfaces the optional out-params after the return

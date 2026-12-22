@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 
 import type { DisplayLike, Rectangle, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
-import type { ApplyHost } from "../../src/apply";
+import type { ApplyHost, PendingWaylandResize } from "../../src/apply-lane-types";
 import { listWorkspaces, readFrameRect, readMaximized } from "../../src/compat";
 import { windowMatchesScope, WorkspaceLifetimeIds, type DisplayConfigState, type ShellHost } from "../../src/observe";
 import type { WorldReply } from "../../../ts/world-client/src/index";
@@ -290,6 +290,14 @@ export class FakeWindow implements WindowLike {
     destroyed = false;
     activated = false;
     moveCalls: Array<[boolean, number, number, number, number]> = [];
+    // Deferred-commit Wayland model: WAYLAND=0 / X11=1
+    // mirroring Meta.WindowClientType. A deferred window records
+    // the requested frame without landing it, so the immediate
+    // readback stays at the pre-write rect until commitPending()
+    // fires the size-changed a real client commit would emit.
+    clientType = 1;
+    deferred = false;
+    pendingFrame: { x: number; y: number; width: number; height: number } | null = null;
     unmaximizeFlags: number | null = null;
     stickCalls = 0;
     alwaysOnAll = false;
@@ -318,9 +326,37 @@ export class FakeWindow implements WindowLike {
     get_frame_rect(): Rectangle {
         return { x: this.rect.x, y: this.rect.y, width: this.rect.width, height: this.rect.height };
     }
+    get_client_type(): number { return this.clientType; }
     move_resize_frame(userOp: boolean, x: number, y: number, w: number, h: number): void {
         this.moveCalls.push([userOp, x, y, w, h]);
+        if (this.deferred && (w !== this.rect.width || h !== this.rect.height)) {
+            this.pendingFrame = { x, y, width: w, height: h };
+            return;
+        }
         this.rect = { x, y, width: w, height: h };
+    }
+    // Land the deferred configure as a real Wayland commit would:
+    // the rect moves and size-changed fires. `size` may be a
+    // clamped landing smaller than the requested frame.
+    commitPending(size?: { w: number; h: number }): void {
+        const pending = this.pendingFrame;
+        this.pendingFrame = null;
+        if (pending === null) {
+            return;
+        }
+        this.rect = {
+            x: pending.x,
+            y: pending.y,
+            width: size?.w ?? pending.width,
+            height: size?.h ?? pending.height,
+        };
+        this.fire("size-changed", this as never);
+    }
+    // A client that commits nothing (fixed-minimum refusal): the
+    // pending configure is dropped with no signal, exactly like a
+    // Wayland client acking the configure at its current size.
+    refusePending(): void {
+        this.pendingFrame = null;
     }
     get_window_type(): import("gi://Meta").WindowType { return this.windowType as import("gi://Meta").WindowType; }
     is_hidden(): boolean { return this.hidden; }
@@ -824,8 +860,11 @@ export function applyHost(opts: {
     createWorkspace?: () => WorkspaceLike | null;
     removeWorkspace?: (ws: WorkspaceLike) => boolean;
     windowCount?: (ws: WorkspaceLike) => number | null;
+    nowMs?: () => string;
+    nowMsClock?: { value: string };
 }): ApplyHost {
     let frameSeq = 0;
+    const pendingWaylandResizes = new Map<string, PendingWaylandResize>();
     const ids = opts.workspaceIds ?? new WorkspaceLifetimeIds();
     return {
         displayLastUserTime: (): number => 42,
@@ -876,8 +915,9 @@ export function applyHost(opts: {
             const win = opts.windows.get(winId);
             return win !== undefined && windowMatchesScope(win, opts.scope);
         },
-        nowMs: (): string => "100",
+        nowMs: (): string => opts.nowMsClock ? opts.nowMsClock.value : opts.nowMs ? opts.nowMs() : "100",
         nextFrameAttemptId: (): string => String(++frameSeq),
+        pendingWaylandResizes,
     };
 }
 

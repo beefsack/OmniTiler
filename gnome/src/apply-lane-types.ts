@@ -15,6 +15,20 @@ import type {
 } from "../../ts/world-client/src/index";
 import type { OmnitilerLogger } from "./log";
 
+// First accepted native-Wayland layout size write for one window
+// lifetime (false-clamp fence): the requested size, the
+// pre-write dimensions, and the broker clock at the first write.
+// Retained only while later observations keep those dimensions;
+// any dimension change, target change, generation reset, or
+// window exit retires it. At most one entry per live window.
+export interface PendingWaylandResize {
+    readonly targetW: number;
+    readonly targetH: number;
+    readonly preW: number;
+    readonly preH: number;
+    readonly firstAttemptMs: string;
+}
+
 export interface ApplyHost {
     readonly displayLastUserTime: () => number;
     readonly isStillListed: (win: WindowLike) => boolean;
@@ -60,6 +74,11 @@ export interface ApplyHost {
     // wall time.
     readonly nowMs: () => string;
     readonly nextFrameAttemptId: () => string;
+    // Pending-resize fence state (optional: hosts without it
+    // keep the unchanged synchronous readback path). One small
+    // entry per live window; created and cleared by the apply
+    // lane, pruned by capture staging and generation resets.
+    readonly pendingWaylandResizes?: Map<string, PendingWaylandResize>;
     // Follow-view spend-once fence (optional; absent reads as
     // undispatched): production arms the op before the native
     // activation so a refused/threw/async view write never

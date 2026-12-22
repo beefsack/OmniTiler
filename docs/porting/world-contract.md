@@ -2236,7 +2236,7 @@ v2 presentation relay are unchanged.
 | Record | Key | Type | Null/absence | Meaning |
 | --- | --- | --- | --- | --- |
 | `FrameAttempt` | `kind,win,target,disposition` | `"frame"`, WindowId, Rect, called disposition | no | Exact window and attempted frame target. |
-| | `readback` | Rect | yes | Immediate frame readback. |
+| | `readback` | Rect | yes | Immediate frame readback. Null when unreadable, or when the host applies a resize asynchronously and the immediate frame cannot yet show its result. |
 | | `dpiBefore,dpiAfter` | integer | yes | Native DPI observations around the call. |
 | | `attemptId` | Counter | no | Producer-assigned frame attempt identity, independent of clock. |
 | | `attemptMs` | Counter | yes | Original monotonic call stamp, or null when unavailable. |

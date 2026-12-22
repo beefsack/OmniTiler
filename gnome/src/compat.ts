@@ -91,6 +91,24 @@ export function readMaximizedFlags(win: WindowLike): MaximizeFlagsValue | null {
     return null;
 }
 
+// Native Wayland client proof: Meta.WindowClientType.WAYLAND via
+// get_client_type() (Meta 51 GIR). True only on an exact enum
+// match; absent reader, throw, or any non-WAYLAND value reads
+// false so XWayland, unknown, and unreadable windows keep the
+// ordinary synchronous readback path.
+export function isNativeWaylandClient(win: WindowLike): boolean {
+    try {
+        if (!isFunction(win.get_client_type)) {
+            return false;
+        }
+        const wayland = Meta.WindowClientType?.WAYLAND;
+        return typeof wayland === "number" && win.get_client_type() === wayland;
+    } catch (error) {
+        void error;
+        return false;
+    }
+}
+
 // Raw Mutter is_hidden(), never the producer-normalised observed
 // fact: false only on a positive false read; absent, throwing or
 // non-boolean reads are null (unknown). Apply-lane showability

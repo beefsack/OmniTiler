@@ -6,12 +6,13 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 
 import Meta from "gi://Meta";
 import type { WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../src/extension";
 import { boundLogicalWorkspaceId, publishWorkspaceBindings, workspaceBindingKey } from "../src/workspace-bindings";
-import type { WorldReply } from "../../ts/world-client/src/index";
+import type { WorldFrameAttempt, WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __setLogindOwner, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
@@ -2436,4 +2437,228 @@ describe("extension enable/disable sequencing", () => {
             await transport.close();
         }
     });
+});
+
+// Deferred-commit broker trials: native Wayland windows whose
+// move_resize_frame only sends a configure. The first layout size
+// write reports readback null so core holds transiently instead of
+// learning the pre-commit dimensions as a minimum; a refused
+// shrink matures to real readback after core's 500 ms transient
+// window (the broker clock is wall-clock here, so the refusal
+// trial waits it out). Retirement runs through real entrypoints:
+// unmanaged, disable/enable, and generation reset.
+describe("deferred-commit Wayland resize through the real broker", () => {
+    const WAYLAND = Meta.WindowClientType.WAYLAND;
+
+    function attemptsSince(start: number, win: FakeWindow): WorldFrameAttempt[] {
+        return gjsFake.plannerCalls.slice(start)
+            .filter((call) => call.method === "DescribeWorld")
+            .flatMap((call) => {
+                const { report } = JSON.parse(call.body) as {
+                    report: { propertyAttempts: Array<WorldFrameAttempt & { kind: string }> };
+                };
+                return report.propertyAttempts.filter((row) => row.kind === "frame" && row.win === String(win.get_stable_sequence()));
+            });
+    }
+
+    function replyFrames(reply: Record<string, unknown>, win: string): Array<Record<string, unknown>> {
+        const rows = reply["windows"];
+        assert.ok(Array.isArray(rows), `windows missing in reply: ${JSON.stringify(reply).slice(0, 300)}`);
+        return (rows as Array<Record<string, unknown>>).filter((row) => row["win"] === win);
+    }
+
+    async function bootBroker(ext: OmnitilerExtension, transport: BrokerEvalTransport, replies: BrokerReplyRecord[]): Promise<void> {
+        __appearPlanner(":1.42");
+        ext.enable();
+        completeDisplayConfig();
+        await drainPlannerToBroker(transport, replies);
+        assert.equal(lastCaptureReply(replies)["ready"], true, `boot not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 300)}`);
+        bindShortcutLane();
+        await flushMicrotasks();
+    }
+
+    // Focus through the real focus path: Mutter focus plus the
+    // notify signal the capture wiring already listens to.
+    async function focusWindow(display: FakeDisplay, win: FakeWindow): Promise<void> {
+        display.focus = win;
+        display.fire("notify::focus-window");
+        await flushMicrotasks();
+    }
+
+    it("slow Wayland commit settles without a false floor moving siblings, then a refusal learns its minimum", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const left = new FakeWindow(961, "Left", { x: 0, y: 0, width: 960, height: 1040 }, ws);
+        const rightTop = new FakeWindow(962, "RightTop", { x: 960, y: 0, width: 960, height: 520 }, ws);
+        const rightBottom = new FakeWindow(963, "RightBottom", { x: 960, y: 520, width: 960, height: 520 }, ws);
+        const display = new FakeDisplay(manager, [left, rightTop, rightBottom], rightTop);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            await bootBroker(ext, transport, replies);
+            await drainPlannerToBroker(transport, replies);
+            const stack = [rightTop, rightBottom].sort((a, b) => a.rect.y - b.rect.y);
+            const topWin = stack[0];
+            const bottomWin = stack[1];
+            assert.ok(topWin !== undefined && bottomWin !== undefined);
+            assert.equal(topWin.rect.x, bottomWin.rect.x);
+            assert.ok(topWin.rect.y < bottomWin.rect.y);
+            await focusWindow(display, topWin);
+            await drainPlannerToBroker(transport, replies);
+            const preShrink = { ...topWin.rect };
+            const topH = preShrink.height;
+            const preSibling = { ...bottomWin.rect };
+            topWin.clientType = WAYLAND;
+            topWin.deferred = true;
+            const siblingCalls = bottomWin.moveCalls.length;
+            const leftCalls = left.moveCalls.length;
+            const start = gjsFake.plannerCalls.length;
+            // The top tile defers while the sibling can move synchronously.
+            // The old half-height is a feasible floor on this split, so a
+            // false minimum would send the sibling back to its previous frame.
+            const repliesBeforePress = replies.length;
+            assert.equal(__pressWmAction("resize-shrink-down"), true);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            const pressReplies = replies.slice(repliesBeforePress).filter((r) => r.method === "DescribeWorld");
+            const shrinkInline = pressReplies.flatMap((r) => (r.reply["inlineResults"] as Array<Record<string, unknown>> | undefined) ?? []);
+            assert.equal(shrinkInline[0]?.["outcome"], "ready", `shrink refused: ${JSON.stringify(shrinkInline)} replies=${JSON.stringify(pressReplies.map((r) => r.reply)).slice(0, 600)} focus=${display.focus?.get_stable_sequence()} wins=${JSON.stringify([left.rect, rightTop.rect, rightBottom.rect])}`);
+            const resizeReply = pressReplies.find((r) => Array.isArray(r.reply["inlineResults"]) && r.reply["inlineResults"].length > 0)?.reply;
+            assert.ok(resizeReply !== undefined);
+            const sibling = replyFrames(resizeReply, String(bottomWin.get_stable_sequence()))[0];
+            assert.ok(sibling !== undefined);
+            const siblingTarget = sibling["frame"] as number[];
+            assert.ok(siblingTarget[3]! > preSibling.height, "the shrink must give space to the sibling");
+            assert.deepEqual(bottomWin.moveCalls.slice(siblingCalls), [[false, ...siblingTarget]], "false minimum undid the sibling's resize");
+            assert.equal(left.moveCalls.length, leftCalls);
+            const [waiting] = attemptsSince(start, topWin);
+            assert.ok(waiting !== undefined);
+            assert.equal(waiting.readback, null);
+            const held = replyFrames(lastCaptureReply(replies), String(topWin.get_stable_sequence()))[0];
+            assert.equal(held?.["frame_hold"], "constraint-clamp");
+            assert.deepEqual(held?.["frame"], waiting.target, "pre-commit size became a false minimum");
+            const pending = ext["_state"]?.pendingWaylandResizes;
+            assert.ok(pending !== undefined && pending.has(String(topWin.get_stable_sequence())));
+            assert.ok(topWin.pendingFrame !== null && topWin.pendingFrame.height < topH, "shrink configure never issued");
+            assert.equal(topWin.pendingFrame.x, preShrink.x);
+            assert.equal(topWin.pendingFrame.y, preShrink.y);
+            topWin.commitPending();
+            await drainPlannerToBroker(transport, replies);
+            const afterCommit = replyFrames(lastCaptureReply(replies), String(topWin.get_stable_sequence()))[0];
+            assert.equal(afterCommit?.["frame_hold"], "");
+            assert.equal(topWin.rect.height, waiting.target[3], "commit landed the smaller height");
+            assert.equal(pending.has(String(topWin.get_stable_sequence())), false);
+            assert.deepEqual(bottomWin.moveCalls.slice(siblingCalls), [[false, ...siblingTarget]], "committing the top tile must not move the sibling again");
+            // Refusal: shrink again but never commit; after core's
+            // 500 ms transient window an unrelated event retries and
+            // the matured real readback teaches the minimum.
+            await focusWindow(display, topWin);
+            await drainPlannerToBroker(transport, replies);
+            const beforeRefusal = { ...topWin.rect };
+            const refusalStart = gjsFake.plannerCalls.length;
+            assert.equal(__pressWmAction("resize-shrink-down"), true);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            topWin.refusePending();
+            // On this feasible topology the learned minimum is the
+            // evidence, not a durable wire clamp: core can pin the
+            // clamp and clear it in the same transaction once the
+            // published allocation is restored to the observed
+            // size (world_publish exact-target clear). Assert the
+            // matured real readback rode a report and the desired
+            // allocation came back to the refused height.
+            // The subprocess uses Rust's real monotonic clock, not the GJS test clock.
+            await delay(600);
+            bottomWin.fire("position-changed");
+            await drainPlannerToBroker(transport, replies);
+            const [first, second] = attemptsSince(refusalStart, topWin);
+            assert.ok(first !== undefined && second !== undefined);
+            assert.equal(first.readback, null);
+            assert.deepEqual(second.target, first.target);
+            assert.deepEqual(second.readback, [beforeRefusal.x, beforeRefusal.y, beforeRefusal.width, beforeRefusal.height]);
+            assert.ok(first.attemptMs !== null && second.attemptMs !== null);
+            assert.ok(BigInt(second.attemptMs) - BigInt(first.attemptMs) >= 500n);
+            assert.equal(topWin.rect.height, beforeRefusal.height);
+            const settled = lastCaptureReply(replies);
+            const settledRow = replyFrames(settled, String(topWin.get_stable_sequence()))[0];
+            assert.ok(settledRow !== undefined, `no settled row: ${JSON.stringify(settled).slice(0, 400)}`);
+            const settledFrame = settledRow["frame"] as number[];
+            assert.equal(settledFrame[3], beforeRefusal.height, `learned minimum must restore the desired height: ${JSON.stringify(settledRow)}`);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    for (const outcome of ["refusal", "unmanaged", "disable", "planner loss"] as const) {
+        it(`handles ${outcome} with a pending full-width shrink`, async () => {
+            gjsFake.reset();
+            __resetMain();
+            layoutManager.monitors = [{}];
+            gjsFake.settings = shortcutSettings();
+            const manager = new FakeManager(1);
+            const ws = manager.workspaces[0] as WorkspaceLike;
+            const win = new FakeWindow(964, "FullWidth", { x: 0, y: 0, width: 960, height: 1040 }, ws);
+            const peer = new FakeWindow(965, "Peer", { x: 960, y: 0, width: 960, height: 1040 }, ws);
+            const display = new FakeDisplay(manager, [win], win);
+            const scope = installFakeGlobal(display, manager);
+            const ext = new OmnitilerExtension();
+            const transport = BrokerEvalTransport.start({ gnome: true });
+            const replies: BrokerReplyRecord[] = [];
+            try {
+                await bootBroker(ext, transport, replies);
+                await drainPlannerToBroker(transport, replies);
+                const pre = { ...win.rect };
+                win.clientType = WAYLAND;
+                win.deferred = true;
+                const start = gjsFake.plannerCalls.length;
+                display.windows.push(peer);
+                display.fire("window-created", display as never, peer as never);
+                await drainPlannerToBroker(transport, replies);
+                const [first] = attemptsSince(start, win);
+                assert.ok(first !== undefined && first.target[2] < pre.width);
+                assert.equal(first.readback, null);
+
+                if (outcome === "refusal") {
+                    // This minimum cannot fit alongside the peer, so the
+                    // learned bound cannot restore the target to the old frame.
+                    await delay(600);
+                    peer.fire("position-changed");
+                    await drainPlannerToBroker(transport, replies);
+                    const [, second] = attemptsSince(start, win);
+                    assert.ok(second !== undefined);
+                    assert.deepEqual(second.target, first.target);
+                    assert.deepEqual(second.readback, [pre.x, pre.y, pre.width, pre.height]);
+                    const row = replyFrames(lastCaptureReply(replies), String(win.get_stable_sequence()))[0];
+                    assert.deepEqual(row?.["frame"], first.target);
+                    assert.equal(row?.["frame_hold"], "constraint-clamp");
+                } else {
+                    // Inspect the original owner: absence from a later report
+                    // cannot prove a retired lifetime stopped consuming memory.
+                    const state = ext["_state"];
+                    assert.ok(state !== null && state.pendingWaylandResizes.has(String(win.get_stable_sequence())));
+                    if (outcome === "unmanaged") {
+                        display.windows = [peer];
+                        win.fire("unmanaged");
+                    } else if (outcome === "disable") {
+                        ext.disable();
+                    } else {
+                        __vanishPlanner();
+                    }
+                    assert.equal(state.pendingWaylandResizes.size, 0);
+                }
+            } finally {
+                ext.disable();
+                cleanGlobal(scope);
+                await transport.close();
+            }
+        });
+    }
 });

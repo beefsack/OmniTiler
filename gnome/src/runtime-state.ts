@@ -17,7 +17,7 @@ import type { GnomeDbusTransport } from "./dbus-client";
 import type { GnomeInputTracker } from "./input";
 import type { GnomeShortcutBinder } from "./shortcuts";
 import type { GnomePresentationAdapter } from "./presentation";
-import type { DeferredCreationAttempt } from "./apply-lane-types";
+import type { DeferredCreationAttempt, PendingWaylandResize } from "./apply-lane-types";
 import type { RetainedAttempts } from "./report";
 
 declare const global: {
@@ -202,6 +202,11 @@ export interface RuntimeState {
     // before the native activation; spend-once per operation).
     viewDispatched: Set<string>;
     pendingCreations: DeferredCreationAttempt[];
+    // First-write Wayland resize fence per live window lifetime, keyed by
+    // canonical window id. Cleared with every generation loss
+    // (clearRetained) and disable; pruned on unmanaged/closure
+    // and on any observed dimension change at capture staging.
+    pendingWaylandResizes: Map<string, PendingWaylandResize>;
     workspaceIds: WorkspaceLifetimeIds;
     liveIndex: Map<string, WindowLike>;
     liveSet: Set<WindowLike>;
@@ -312,6 +317,7 @@ export function createState(): RuntimeState {
         creationSpent: new Set<string>(),
         viewDispatched: new Set<string>(),
         pendingCreations: [],
+        pendingWaylandResizes: new Map<string, PendingWaylandResize>(),
         workspaceIds: new WorkspaceLifetimeIds(),
         liveIndex: new Map<string, WindowLike>(),
         liveSet: new Set<WindowLike>(),
@@ -346,6 +352,7 @@ export function clearRetained(state: RuntimeState): void {
     state.creationSpent.clear();
     state.viewDispatched.clear();
     state.pendingCreations = [];
+    state.pendingWaylandResizes.clear();
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];

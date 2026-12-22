@@ -676,3 +676,18 @@ with every write.
 From source, Mutter flushes a hidden client's pending callback on configure in
 49.6-49.8 and from 50.1, but not in 48.0-48.8, 49.0-49.5 or 50.0. The 51.1
 result shows that this flush does not guarantee settlement.
+
+### 2026-12-22: Private devkit, asynchronous Wayland resizes
+
+GNOME 51.1 with the overview closed, counted from core's consumed state rather
+than the `ConstraintClamp` label, which also covers a transient hold.
+
+| Case | Before | After reporting no readback until the size settles or a retry at least 500 ms later |
+| --- | --- | --- |
+| Prompt client | 50 of 50 resizes recorded as clamps, 20 with a false learned minimum | Same-origin shrink: none in 10 |
+| Client committing about 300 ms late | 20 of 20 recorded as clamps, 10 with a false minimum | Shrink: none in 10 |
+| Three-tile shrink | Not run live; an offline broker test shows the sibling resized and then undone | None in 10, and no sibling reversal |
+| Client that refuses to shrink | Not run | Clamp and minimum learned in 10 of 10, on the first eligible event about 1 s later |
+
+A real refusal is learned only when a later event causes a retry. A client
+slower than 500 ms can still be misread if a retry arrives before its commit.

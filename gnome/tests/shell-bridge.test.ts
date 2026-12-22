@@ -2437,3 +2437,228 @@ describe("DisplayConfig wire parsing", () => {
         assert.deepEqual(new Set(t3.next), new Set(["a", "b"]));
     });
 });
+
+describe("deferred-commit Wayland layout readback", () => {
+    // A Wayland size change is a configure: move_resize_frame does
+    // not land it synchronously, so an immediate readback still
+    // showing the pre-write dimensions is provably pre-commit, not
+    // a clamp. The adapter reports readback null on the first such
+    // attempt and only real readback once >= 500 ms have elapsed
+    // against the same target/pre-dimensions (matching core's
+    // transient window), so a slow client settles without core
+    // learning the pre-write size as a minimum. XWayland writes land
+    // synchronously and always report real readback; move-only
+    // writes (same dimensions) commit synchronously even on
+    // Wayland; float-placement rows are unchanged.
+    const WAYLAND = 0;
+    const X11 = 1;
+
+    function fixture(opts: { clientType?: number; deferred?: boolean; clock?: string; rect?: { x: number; y: number; w: number; h: number }; seq?: number }) {
+        const manager = new FakeManager(1);
+        const rect = opts.rect ?? { x: 0, y: 0, w: 956, h: 1000 };
+        const win = new FakeWindow(opts.seq ?? 900, "App", { x: rect.x, y: rect.y, width: rect.w, height: rect.h }, manager.workspaces[0] as WorkspaceLike);
+        win.clientType = opts.clientType ?? WAYLAND;
+        win.deferred = opts.deferred ?? true;
+        const windows = new Map<string, WindowLike>([[String(opts.seq ?? 900), win]]);
+        const clock = { value: opts.clock ?? "1000" };
+        const host = applyHost({ windows, focused: null, scope: [], nowMsClock: clock });
+        const id = String(opts.seq ?? 900);
+        const observed = new Map([[id, observedFact(id, rect)]]);
+        const shrinkReply = (frame: [number, number, number, number], frameOp = ""): WorldReply => replyShell([{
+            win: id, out: "o0", ws: "ws-a", alloc: frame, frame,
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: frameOp, floating: frameOp !== "", float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        return { win, clock, host, observed, id, shrinkReply, rect };
+    }
+
+    it("reports null readback on the first deferred Wayland shrink, then real readback after the client commits", () => {
+        const f = fixture({});
+        const out1 = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        assert.equal(f.win.moveCalls.length, 1);
+        assert.equal(out1.frames.length, 1);
+        assert.equal(out1.frames[0]?.readback, null, "pre-commit readback must not ride as clamp proof");
+        assert.deepEqual(f.win.rect, { x: 0, y: 0, width: 956, height: 1000 }, "deferred write has not landed");
+        f.win.commitPending();
+        assert.deepEqual(f.win.rect, { x: 0, y: 0, width: 634, height: 1000 });
+        // Settled at target: a fresh reply needs no write at all.
+        const settled = new Map([[f.id, observedFact(f.id, { x: 0, y: 0, w: 634, h: 1000 })]]);
+        const out2 = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), settled, false);
+        assert.equal(f.win.moveCalls.length, 1, "no duplicate write once committed");
+        assert.equal(out2.frames.length, 0);
+    });
+
+    it("reports real readback on the >= 500 ms retry of a refused shrink, establishing the clamp", () => {
+        const f = fixture({});
+        const out1 = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        assert.equal(out1.frames[0]?.readback, null);
+        f.win.refusePending();
+        f.clock.value = "1499";
+        const early = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        assert.equal(early.frames[0]?.readback, null, "499 ms retry still holds null");
+        f.clock.value = "1500";
+        const late = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        assert.deepEqual(late.frames[0]?.readback, [0, 0, 956, 1000], "refusal at >= 500 ms reports the real frame");
+        assert.equal(late.frames[0]?.attemptMs, "1500");
+    });
+
+    it("stays mature after the grace window: a third same-pair attempt still reports real readback", () => {
+        const f = fixture({});
+        assert.equal(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, null);
+        f.win.refusePending();
+        f.clock.value = "1600";
+        assert.deepEqual(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, [0, 0, 956, 1000]);
+        f.win.refusePending();
+        f.clock.value = "5000";
+        assert.deepEqual(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, [0, 0, 956, 1000], "later matching attempts never re-enter the hold");
+    });
+
+    it("holds null across an unreadable-readback interlude without re-arming the grace window", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(903, "App", { x: 0, y: 0, width: 956, height: 1000 }, manager.workspaces[0] as WorkspaceLike);
+        win.clientType = WAYLAND;
+        win.deferred = true;
+        const windows = new Map<string, WindowLike>([["903", win]]);
+        const clock = { value: "1000" };
+        let liveReadable = true;
+        const base = applyHost({ windows, focused: null, scope: [], nowMsClock: clock });
+        const originalFrameRect = win.get_frame_rect.bind(win);
+        win.get_frame_rect = (): { x: number; y: number; width: number; height: number } => {
+            if (!liveReadable) {
+                throw new Error("no frame rect");
+            }
+            return originalFrameRect();
+        };
+        const host: typeof base = {
+            ...base,
+            readLiveFrame: (w: WindowLike) => liveReadable ? base.readLiveFrame(w) : null,
+        };
+        const row = (frame: [number, number, number, number]): WorldReply => replyShell([{
+            win: "903", out: "o0", ws: "ws-a", alloc: frame, frame,
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        const observed = new Map([["903", observedFact("903", { x: 0, y: 0, w: 956, h: 1000 })]]);
+        assert.equal(applyWorldReply(host, row([0, 0, 634, 1000]), observed, false).frames[0]?.readback, null);
+        win.refusePending();
+        const move = win.move_resize_frame.bind(win);
+        win.move_resize_frame = (...args) => {
+            move(...args);
+            liveReadable = false;
+        };
+        clock.value = "1200";
+        const blind = applyWorldReply(host, row([0, 0, 634, 1000]), observed, false);
+        assert.equal(blind.frames[0]?.readback, null);
+        win.refusePending();
+        win.move_resize_frame = move;
+        liveReadable = true;
+        clock.value = "1600";
+        assert.deepEqual(
+            applyWorldReply(host, row([0, 0, 634, 1000]), observed, false).frames[0]?.readback,
+            [0, 0, 956, 1000],
+            "maturity is measured from the first held attempt, not the interlude",
+        );
+    });
+
+    it("keeps holding null while the broker clock is zero or moves backwards", () => {
+        const f = fixture({ clock: "0" });
+        assert.equal(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, null);
+        f.win.refusePending();
+        f.clock.value = "100000";
+        assert.equal(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, null, "zero first stamp never matures");
+        const g = fixture({ clock: "5000" });
+        applyWorldReply(g.host, g.shrinkReply([0, 0, 634, 1000]), g.observed, false);
+        g.win.refusePending();
+        g.clock.value = "4000";
+        assert.equal(applyWorldReply(g.host, g.shrinkReply([0, 0, 634, 1000]), g.observed, false).frames[0]?.readback, null, "backwards clock never matures");
+    });
+
+    it("reports real readback for XWayland and unreadable client types even when the size stays unchanged", () => {
+        for (const clientType of [X11, 99]) {
+            const f = fixture({ clientType });
+            const out = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+            assert.deepEqual(out.frames[0]?.readback, [0, 0, 956, 1000], `clientType ${clientType} keeps the real readback even on refusal`);
+        }
+        // Absent getter: legacy shell, fail open to real readback.
+        const f = fixture({});
+        Object.defineProperty(f.win, "get_client_type", { value: undefined });
+        const out = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        assert.deepEqual(out.frames[0]?.readback, [0, 0, 956, 1000]);
+    });
+
+    it("reports real readback for move-only Wayland writes and float-placement rows", () => {
+        const move = fixture({ rect: { x: 0, y: 0, w: 956, h: 1000 } });
+        const moved = applyWorldReply(move.host, move.shrinkReply([400, 0, 956, 1000]), move.observed, false);
+        assert.deepEqual(moved.frames[0]?.readback, [400, 0, 956, 1000], "same dimensions commit synchronously");
+        const floated = fixture({});
+        const floatOut = applyWorldReply(floated.host, floated.shrinkReply([0, 0, 634, 1000], "place"), floated.observed, false);
+        assert.deepEqual(floatOut.frames[0]?.readback, [0, 0, 956, 1000], "float-placement unchanged");
+    });
+
+    it("retires the held entry on target change and on observed dimension change", () => {
+        const f = fixture({});
+        applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        f.win.refusePending();
+        f.clock.value = "2000";
+        // New target dimensions restart the 500 ms window.
+        f.win.deferred = true;
+        const retargeted = applyWorldReply(f.host, f.shrinkReply([0, 0, 500, 1000]), f.observed, false);
+        assert.equal(retargeted.frames[0]?.readback, null, "different target restarts the hold");
+        f.win.refusePending();
+        f.clock.value = "2600";
+        const later = applyWorldReply(f.host, f.shrinkReply([0, 0, 500, 1000]), f.observed, false);
+        assert.deepEqual(later.frames[0]?.readback, [0, 0, 956, 1000], "matures against the new target only");
+        // Observed dimension change retires the hold: the client
+        // committed at a clamped size between attempts.
+        const g = fixture({ seq: 901 });
+        applyWorldReply(g.host, g.shrinkReply([0, 0, 634, 1000]), g.observed, false);
+        g.win.commitPending({ w: 800, h: 1000 });
+        g.clock.value = "100000";
+        const clamped = new Map([[g.id, observedFact(g.id, { x: 0, y: 0, w: 800, h: 1000 })]]);
+        const out = applyWorldReply(g.host, g.shrinkReply([0, 0, 634, 1000]), clamped, false);
+        assert.equal(out.frames[0]?.readback, null, "dimension change retires; new hold restarts");
+    });
+
+    it("discards held target A when a held B row is observed, even without a write", () => {
+        // Core retains target dimensions in held rows, so a target
+        // change is visible at apply entry even when this reply
+        // actuates no write for the window (hold authority).
+        const f = fixture({});
+        applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        f.win.refusePending();
+        f.clock.value = "100000";
+        const heldB = replyShell([{
+            win: f.id, out: "o0", ws: "ws-a", alloc: [0, 0, 500, 1000], frame: [0, 0, 500, 1000],
+            frame_auth: "hold", frame_hold: "constraint-clamp", member_auth: "hold", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        const heldOut = applyWorldReply(f.host, heldB, f.observed, false);
+        assert.equal(heldOut.frames.length, 0, "held row actuates no write");
+        assert.equal(f.win.moveCalls.length, 1);
+        // Back to target A at a matured clock: the stale first
+        // stamp must not be reused, so this attempt holds null again.
+        f.win.deferred = true;
+        const back = applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false);
+        assert.equal(back.frames[0]?.readback, null, "held B observation discards held A");
+    });
+
+    it("compares dimensions rather than origins when a Wayland size write moves before committing", () => {
+        const f = fixture({});
+        const move = f.win.move_resize_frame.bind(f.win);
+        f.win.move_resize_frame = (userOp, x, y, w, h) => {
+            move(userOp, x, y, w, h);
+            f.win.rect.x = x;
+            f.win.rect.y = y;
+        };
+        const first = applyWorldReply(f.host, f.shrinkReply([40, 50, 634, 1000]), f.observed, false);
+        assert.equal(first.frames[0]?.readback, null);
+        assert.deepEqual(f.win.rect, { x: 40, y: 50, width: 956, height: 1000 });
+        f.clock.value = "1500";
+        const observed = new Map([[f.id, observedFact(f.id, { x: 40, y: 50, w: 956, h: 1000 })]]);
+        const retry = applyWorldReply(f.host, f.shrinkReply([80, 90, 634, 1000]), observed, false);
+        assert.deepEqual(retry.frames[0]?.readback, [80, 90, 956, 1000], "origin-only changes keep the first stamp");
+    });
+});

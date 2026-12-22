@@ -20,6 +20,12 @@ const WindowType = {
     OVERRIDE_OTHER: 15,
 } as const;
 
+// MetaWindowClientType (meta/window.h): WAYLAND=0, X11=1.
+const WindowClientType = {
+    WAYLAND: 0,
+    X11: 1,
+} as const;
+
 const MetaDefault = {
     // Meta 51 leaves the predicate explicitly undefined at runtime;
     // the getter lets tests model present/absent per case.
@@ -27,6 +33,7 @@ const MetaDefault = {
         return gjsFake.waylandPresent ? (): boolean => gjsFake.wayland : undefined;
     },
     WindowType,
+    WindowClientType,
     // MetaLaterType (meta-later.h, 48.0 and 51.1): laters run in
     // enum order inside the stage before-update pass.
     LaterType: {

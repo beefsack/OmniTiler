@@ -451,6 +451,7 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 const goneId = stableSequenceId(win);
                 if (goneId !== null) {
                     state.unmanagedIds.add(goneId);
+                    state.pendingWaylandResizes.delete(goneId);
                 }
                 unwireWindow(state, win);
                 structuralInvalid(state);
@@ -1200,6 +1201,15 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             if (snapshot === null) {
                 break;
             }
+            // An observed size change retires the entry even on a no-write capture.
+            if (state.pendingWaylandResizes.size > 0) {
+                for (const { win, rect } of snapshot.windows) {
+                    const prior = state.pendingWaylandResizes.get(win);
+                    if (prior !== undefined && (rect.w !== prior.preW || rect.h !== prior.preH)) {
+                        state.pendingWaylandResizes.delete(win);
+                    }
+                }
+            }
             state.lastObserved = snapshot;
             state.outputs = [...snapshot.outputs];
             const tracking = nextEmittedTracking(
@@ -1212,6 +1222,9 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             const acceptReport = (): void => {
                 state.lastEmittedIds = tracking.next;
                 pruneClosedShowSettleWindows(state);
+                for (const id of closed) {
+                    state.pendingWaylandResizes.delete(id);
+                }
                 const nextSet = new Set(tracking.next);
                 for (const id of [...state.unmanagedIds]) {
                     if (!nextSet.has(id)) {
