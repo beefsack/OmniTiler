@@ -687,7 +687,7 @@ the user's observations.
 | Primary-only, dynamic off | Pass for growth: sends past the last of four workspaces added a trailing spare each time, ending at seven. |
 | All outputs, dynamic off and on | Pass: both outputs followed the selector. Turning dynamic on pruned seven workspaces to four at once, with every fixture still on its own workspace. |
 | Setting toggles | Pass: each toggle of either Mutter key produced a fresh binding in under 0.2 s with tiles unchanged. |
-| User sticky | Pass on the primary and secondary for following workspace switches, and for retiling only on the current workspace when unpinned. Failed for size: a tiled fixture that had never floated kept its tile size instead of the [centred 60% placement](decisions/window-state.md#sticky-floating). Fixed in [`bd97d87c`](https://github.com/beefsack/OmniTiler/commit/bd97d87cb8284417f74ab46f51ea1d276b42b8e1), not yet retested live. |
+| User sticky | Pass on the primary and secondary for following workspace switches, and for retiling only on the current workspace when unpinned. Failed for size: a tiled fixture that had never floated kept its tile size instead of the [centred 60% placement](decisions/window-state.md#sticky-floating). Fixed in [`bd97d87c`](https://github.com/beefsack/OmniTiler/commit/bd97d87cb8284417f74ab46f51ea1d276b42b8e1), [retested below](#2026-12-22-real-session-pinned-window-size). |
 | Maximize and restore | Pass: the fixture returned to its exact earlier size. |
 | Rebind | Pass: after changing the float shortcut while running, the old chord did nothing and the new one floated and retiled the window. |
 | Removing empty workspaces, dynamic off | Unverified: a fixture-scoped build reports unknown occupancy, so core rightly never removes a workspace. |
@@ -711,6 +711,19 @@ extension was enabled.
 | Occupied and emptied workspaces | Pass: a workspace survived while one fixture remained on it and was removed once the last fixture left. The active workspace and the secondary fixture did not move. |
 | Configured workspace count | As designed: enabling the extension reduced four mostly empty workspaces to two, and Mutter changed `num-workspaces` from 4 to 2. OmniTiler workspaces are dynamic on every platform, and KWin likewise saves its desktop count on every create and remove. The earlier count is not restored on disable. |
 | Pinned window size | Unverified: neither Clutter virtual keys nor a private Mutter RemoteDesktop session triggered the extension's shortcuts. |
+
+### 2026-12-22: Real session, pinned window size
+
+GNOME 51.1 Wayland, fixture-only build of
+[`6c004b3e`](https://github.com/beefsack/OmniTiler/commit/6c004b3e4669b80a8532603061d943802e62ae21), physical
+shortcuts and two tiled Wayland fixtures on one output. Sizes are fixture
+client sizes; positions are the user's observations.
+
+| Leg | Result |
+| --- | --- |
+| Pin a tile that had never floated | Pass: it went from 1009x1068 to 1216x626, about 60% of the work area, and moved to the centre. The other tile took the freed space. |
+| Unpin | Pass: both windows returned to equal tiles. The unpinned window took the right-hand slot, as a fresh admission. |
+| Drag while pinned, unpin, pin again | It returned to the centre, not to where it was dragged. This is shared core behavior: a drag does not update the saved placement of a pinned window. |
 
 ### 2026-12-22: Private devkit, full Settings
 
