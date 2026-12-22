@@ -56,8 +56,8 @@
 - Status: User 2026-12-20 (external review agreement).
 
 ### GNOME top-bar pager
-- Decision: A panel item separate from the app icon, on the left of the top bar. It shows every output in one strip, because GNOME has a single top bar, ordered left to right by monitor position with separators. Each cell has the workspace number and plain window rectangles scaled to its output. The current workspace is filled with the system accent; the focused window uses the pager highlight. Clicks act only on a workspace proven current. It redraws only when something visible changes and does no work while hidden. No cell limit, compact mode or setting at first.
+- Decision: A panel item separate from the app icon, on the left of the top bar. It shows every output in one strip, because GNOME has a single top bar, ordered left to right by monitor position with separators. Each cell shows bordered window rectangles at full cell height, scaled to its output, with app icons where they fit and the workspace number centred on top with a dark halo, matching the Windows taskbar pager. While attached, the pager replaces GNOME's Activities button, which returns when the extension is disabled. The Overview stays on Super and the hot corner. Two settings, both on by default, turn the pager off (as `desktop.taskbar-pager` does on Windows) and keep the Activities button; the button also stays when the pager is off. The current workspace is filled with the system accent; the focused window uses the pager highlight. Clicks act only on a workspace proven current. It redraws only when something visible changes and does no work while hidden. No cell limit or compact mode at first.
 - Why: keeps workspaces visible at a glance as on the other platforms, within [Efficiency](../principles.md#efficiency) and [Gaming Compatibility](../principles.md#gaming-compatibility).
-- Rejected: replacing the app icon with the strip; an overlay outside the panel.
+- Rejected: replacing the app icon with the strip; an overlay outside the panel; always hiding the Activities button (some users open the Overview from it).
 - Assumes / revisit if: live use shows the strip crowding the clock with many workspaces across several outputs.
-- Status: active, User 2026-12-22.
+- Status: active, User 2026-12-22; amended User 2026-12-22 (cell style, Activities button, settings).
