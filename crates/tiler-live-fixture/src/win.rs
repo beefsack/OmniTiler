@@ -124,6 +124,13 @@ struct LiveWindow {
 /// [`LiveHost`] adapts it to [`Host`] for one request using the active loop.
 struct Windows {
     backend_shared: Arc<OnceLock<String>>,
+    /// Wayland modal-dialog manager (Linux only). Declared before the
+    /// window map so field-drop order destroys every dialog object
+    /// before any toplevel it annotates (the `Drop` backstop in
+    /// `dialog_wayland`); explicit destroy calls on the close path run
+    /// first.
+    #[cfg(target_os = "linux")]
+    modal_dialogs: crate::dialog_wayland::ModalDialogs,
     windows: HashMap<WindowId, LiveWindow>,
     ids: HashMap<String, WindowId>,
     /// Set when the pixel context fails: spawns are then refused honestly
@@ -244,7 +251,13 @@ impl Windows {
     }
 
     fn capabilities(&self) -> Capabilities {
-        capabilities_for_backend(&self.backend_name())
+        let caps = capabilities_for_backend(&self.backend_name());
+        #[cfg(target_os = "linux")]
+        let caps = Capabilities {
+            modal: self.modal_dialogs.has_global(),
+            ..caps
+        };
+        caps
     }
 
     /// Queue a `pause_ui` block for after the current reply is queued to
@@ -256,6 +269,32 @@ impl Windows {
         }
         self.pending_pause_ms = Some(duration_ms);
         Ok(())
+    }
+
+    /// Apply one `set_modal` request. The server has already applied id
+    /// validation and the unknown-id check, so a missing live window
+    /// here is unreachable in practice and refuses as unsupported
+    /// rather than fabricating success. Off Linux there is no manager:
+    /// the typed platform refusal is returned directly.
+    fn set_modal(&mut self, id: &str, modal: bool) -> Result<(), crate::platform::ModalError> {
+        #[cfg(target_os = "linux")]
+        {
+            let wid = self
+                .ids
+                .get(id)
+                .copied()
+                .ok_or(crate::platform::ModalError::UnsupportedPlatform)?;
+            let window = match self.windows.get(&wid) {
+                Some(live) => &live.window,
+                None => return Err(crate::platform::ModalError::UnsupportedPlatform),
+            };
+            self.modal_dialogs.set_modal(window, id, modal)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (id, modal);
+            Err(crate::platform::ModalError::UnsupportedPlatform)
+        }
     }
 
     /// Take a queued `pause_ui` block, if any.
@@ -987,6 +1026,10 @@ impl Windows {
     }
 
     fn destroy(&mut self, id: &str) {
+        // Dialog before toplevel: the modal object annotating this
+        // window is destroyed while the window still exists.
+        #[cfg(target_os = "linux")]
+        self.modal_dialogs.destroy_window(id);
         if let Some(wid) = self.ids.remove(id) {
             // Dropping the window and its surface closes the host window;
             // `WM_NCDESTROY` removes the receipt witness itself.
@@ -1027,6 +1070,10 @@ impl Host for LiveHost<'_> {
 
     fn pause_ui(&mut self, duration_ms: u64) -> Result<(), String> {
         self.windows.queue_ui_pause(duration_ms)
+    }
+
+    fn set_modal(&mut self, key: &str, modal: bool) -> Result<(), crate::platform::ModalError> {
+        self.windows.set_modal(key, modal)
     }
 }
 
@@ -1460,6 +1507,10 @@ impl ApplicationHandler<()> for App {
                 "wayland"
             };
             let _ = self.windows.backend_shared.set(backend.to_string());
+            // Start modal global discovery now, before any job can be
+            // handled: the registry request is flushed ahead of the
+            // first window creation (see `dialog_wayland`).
+            self.windows.modal_dialogs.start(event_loop);
         }
         #[cfg(target_os = "windows")]
         {
@@ -1481,6 +1532,15 @@ impl ApplicationHandler<()> for App {
                 }
             }
         }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // Passive, non-blocking pump of the modal queue: events winit
+        // already routed there are dispatched, nothing waits on the
+        // compositor. Shutdown teardown is the manager's `Drop`
+        // (declared before the window map), not a second hook here.
+        #[cfg(target_os = "linux")]
+        self.windows.modal_dialogs.pump();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
@@ -1605,6 +1665,8 @@ pub(crate) fn run(
         server,
         windows: Windows {
             backend_shared,
+            #[cfg(target_os = "linux")]
+            modal_dialogs: crate::dialog_wayland::ModalDialogs::new(),
             windows: HashMap::new(),
             ids: HashMap::new(),
             renderer_error: None,

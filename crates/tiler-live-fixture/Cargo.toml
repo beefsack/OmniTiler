@@ -36,6 +36,15 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 rustix = { version = "1", features = ["event"] }
 
+# Wayland modal dialogs (src/dialog_wayland.rs, the sole Linux unsafe owner):
+# staging xdg-dialog bindings at the versions already locked through winit.
+# `system` selects wayland-backend's libwayland backend (needed for a foreign
+# display) and `dlopen` matches winit's `wayland-dlopen`, so libwayland is
+# loaded at runtime exactly as winit loads it - no new link or header need.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 # Windows transport and the single approved Windows FFI root
 # (src/pipe_win.rs): popular maintained tokio pipe API plus the reviewed
 # unsafe module for the owner-only security descriptor and the fixture-only

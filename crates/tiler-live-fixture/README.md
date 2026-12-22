@@ -562,14 +562,37 @@ and `wait:failed` both exit nonzero), `0` when the completion rule is met.
 | --- | --- | --- |
 | `spawn` | `windows`: nonempty list of `{id, ...fields}` | Many windows in one request. Defaults fill `mode:windowed`, `visible:true`, `x11_window_type:normal`. |
 | `set` | `ids`: nonempty id list; `patch`: field subset | `ids` may name unknown windows; those entries fail per-window. A merged min/max contradiction is rejected before reaching the host. |
+| `set_modal` | `ids`: nonempty id list; `modal`: boolean | Changes the modal hint on existing Wayland toplevels without recreating them. Unknown ids fail per-window. |
 | `get` | `ids`: nonempty id list | Returns snapshots. Unknown ids fail per-window. |
 | `close` | `ids`: nonempty id list | Unknown ids fail per-window. |
 | `list` | - | Returns caller ids only; use `get` for snapshots. |
-| `batch` | `items`: nonempty list | Ordered, non-atomic. Items accept only `spawn`/`set`/`get`/`close`/`list` with the same per-item required fields; `subscribe`/`unsubscribe`/`shutdown`/nested `batch` are rejected per item. |
+| `batch` | `items`: nonempty list | Ordered, non-atomic. Items accept only `spawn`/`set`/`set_modal`/`get`/`close`/`list` with the same per-item required fields; `subscribe`/`unsubscribe`/`shutdown`/nested `batch` are rejected per item. |
 | `subscribe` | `events`: optional filter list | See filter names above. |
 | `unsubscribe` | - | Removes this connection's subscription. |
 | `pause_ui` | `duration_ms`: integer in the short band 200..=500 or the long band 3000..=10000 | Windows only. Queues the ack to its IO thread, then the UI thread blocks; fixture-side start/end evidence is stamped around the sleep. Rejected inside `batch`. See below. |
 | `shutdown` | - | Closes windows, removes the owned socket, exits 0. |
+
+### Toggling a Wayland modal dialog (`set_modal`)
+
+Use the id of an already open fixture window. The same toplevel stays open
+through both transitions:
+
+```sh
+run '{"v":1,"request_id":"modal-on","op":"set_modal","ids":["a"],"modal":true}'
+run '{"v":1,"request_id":"modal-off","op":"set_modal","ids":["a"],"modal":false}'
+```
+
+Requires Wayland and the compositor's `xdg_wm_dialog_v1` global. X11,
+Windows, macOS and Wayland compositors without the global return a
+per-window `ok:false` with `modal` marked `unsupported` in `fields`.
+Repeating the current state succeeds without reissuing the hint. The
+operation doesn't set a parent or create a non-modal dialog. A successful
+reply is not compositor readback, and snapshots do not report modal state.
+
+On Mutter 51.2, setting the hint changes the window type to `MODAL_DIALOG`;
+unsetting restores `NORMAL` ([`meta-wayland-xdg-dialog.c:69-108`](https://gitlab.gnome.org/GNOME/mutter/-/blob/51.2/src/wayland/meta-wayland-xdg-dialog.c#L69-108)).
+The fixture uses the public dialog protocol on winit's own connection,
+through the Linux-only `dialog_wayland.rs` boundary.
 
 ### Pausing the Windows UI thread (`pause_ui`)
 
@@ -891,14 +914,14 @@ the main thread with `window.window_handle()` (`HasWindowHandle`, raw-window-
 handle 0.6 via winit's `rwh_06`) and match `RawWindowHandle`: `Win32` carries
 the `HWND` (`hwnd`), `AppKit` carries an `NSView` pointer (`ns_view`, so the
 `NSWindow` must be derived on the main thread), `Xlib`/`Xcb` carry the X11
-window id (`window`, plus `visual_id`). Wayland yields a `wl_surface` pointer
-that cannot drive window-manager behavior: there is no protocol bypass, so a
-Wayland raw-handle action reports unsupported. Never accept opaque foreign
-handle strings over the wire: protocol ids name owned windows only, handles
-are resolved from the live owned `Window` for the duration of one host call
-and never persisted. A new action needs: a protocol field, a
-`capabilities_for_backend` gate (unsupported elsewhere), dispatch inside the
-`win.rs` host boundary, a per-field outcome, and an honest readback (fresh
+window id (`window`, plus `visual_id`). Wayland yields a `wl_surface` pointer,
+which cannot bypass compositor policy. A public protocol can supply an
+explicit extension, as [with modal hints](#toggling-a-wayland-modal-dialog-set_modal).
+Never accept opaque foreign handle strings over the wire: protocol ids name
+owned windows only, and handles are resolved from the live owned `Window`
+for the duration of one host call and never persisted. A new action needs a
+protocol field, a `capabilities_for_backend` gate (unsupported elsewhere),
+dispatch inside `win.rs`, a per-field outcome, and an honest readback (fresh
 native `observed`, or a `configured` cache entry when no trustworthy readback
 exists) proven by a unit test plus a live readback leg. Raw host calls live
 in one minimal reviewed safe-wrapped module under the repository unsafe rule

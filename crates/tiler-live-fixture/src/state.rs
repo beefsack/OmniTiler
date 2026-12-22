@@ -48,6 +48,9 @@ pub struct Capabilities {
     pub blur: bool,
     /// Creation-only X11 override-redirect (X11 only).
     pub override_redirect: bool,
+    /// Runtime modal hints (`set_modal`; Wayland only, and even there the
+    /// compositor must actually advertise the dialog global at runtime).
+    pub modal: bool,
 }
 
 /// Backend-name to capability mapping shared by every host implementation.
@@ -70,6 +73,7 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             transparent_runtime: false,
             blur: false,
             override_redirect: ext("x11_override_redirect"),
+            modal: ext("set_modal"),
         },
         "windows" => Capabilities {
             position: true,
@@ -85,6 +89,7 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             // winit Windows `set_blur` is a documented no-op.
             blur: false,
             override_redirect: false,
+            modal: ext("set_modal"),
         },
         "macos" => Capabilities {
             position: true,
@@ -99,6 +104,7 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             transparent_runtime: true,
             blur: true,
             override_redirect: false,
+            modal: ext("set_modal"),
         },
         // Wayland: no global position, no generic unminimize, exclusive
         // fullscreen is a no-op in the windowing library, visibility
@@ -118,6 +124,7 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             transparent_runtime: true,
             blur: true,
             override_redirect: false,
+            modal: ext("set_modal"),
         },
     }
 }
@@ -206,6 +213,13 @@ pub trait Host {
     /// actual sleep. Returns `Err` on backends that cannot pause (every
     /// backend except Windows).
     fn pause_ui(&mut self, duration_ms: u64) -> Result<(), String>;
+    /// Set or clear one window's modal hint. Idempotent: repeating the
+    /// current state succeeds without new host objects. Refusals are the
+    /// typed [`crate::platform::ModalError`] (unsupported platform,
+    /// or Wayland without the dialog global) - never a fabricated success.
+    /// Implementations must destroy any modal object they created for a
+    /// window before that window is destroyed (see `destroy`).
+    fn set_modal(&mut self, key: &str, modal: bool) -> Result<(), crate::platform::ModalError>;
 }
 
 struct LiveEntry {
@@ -402,6 +416,20 @@ impl Server {
                 let mut results = Vec::with_capacity(ids.len());
                 for id in ids {
                     results.push(self.close_one(host, id));
+                }
+                let ok = results.iter().all(|r: &WindowResult| r.ok);
+                Reply {
+                    v: 1,
+                    request_id: req.request_id.clone(),
+                    ok,
+                    result: Some(json!({ "windows": results })),
+                    error: None,
+                }
+            }
+            Op::SetModal { ids, modal } => {
+                let mut results = Vec::with_capacity(ids.len());
+                for id in ids {
+                    results.push(self.set_modal_one(host, id, *modal));
                 }
                 let ok = results.iter().all(|r: &WindowResult| r.ok);
                 Reply {
@@ -668,6 +696,54 @@ impl Server {
         }
     }
 
+    /// One `set_modal` entry. Error precedence is fixed and shared with
+    /// the other id-list ops: id shape first (`validate_id`), then
+    /// unknown window, then the host's typed refusal (unsupported
+    /// platform, then missing Wayland global). A refusal is a per-window
+    /// failure carrying the `modal` field outcome; it never touches any
+    /// other window's state and never settles or un-settles geometry.
+    fn set_modal_one(&mut self, host: &mut impl Host, id: &str, modal: bool) -> WindowResult {
+        let fail =
+            |error: String, fields: Vec<FieldOutcome>, snapshot: Option<Snapshot>| WindowResult {
+                id: id.to_string(),
+                ok: false,
+                error: Some(error),
+                snapshot,
+                fields,
+            };
+        if let Err(message) = validate_id(id) {
+            return fail(message, vec![], None);
+        }
+        let host_key = match self.windows.get(id) {
+            Some(entry) => entry.host_key.clone(),
+            None => return fail("unknown window id".to_string(), vec![], None),
+        };
+        match host.set_modal(&host_key, modal) {
+            Ok(()) => {
+                let snapshot = self.snapshot(id);
+                self.broadcast(&Event::State {
+                    id: id.to_string(),
+                    snapshot: snapshot.clone(),
+                });
+                WindowResult {
+                    id: id.to_string(),
+                    ok: true,
+                    error: None,
+                    snapshot: Some(snapshot),
+                    fields: vec![FieldOutcome::accepted("modal")],
+                }
+            }
+            Err(error) => {
+                let detail = error.detail();
+                fail(
+                    detail.clone(),
+                    vec![FieldOutcome::unsupported("modal", detail)],
+                    Some(self.snapshot(id)),
+                )
+            }
+        }
+    }
+
     fn get_one(&mut self, host: &mut impl Host, id: &str) -> WindowResult {
         let host_key = match self.windows.get(id) {
             Some(entry) => entry.host_key.clone(),
@@ -762,6 +838,14 @@ impl Server {
                     ids.iter().map(|id| self.close_one(host, id)).collect();
                 let ok = results.iter().all(|r| r.ok);
                 json!({ "op": "close", "ok": ok, "windows": results })
+            }
+            Op::SetModal { ids, modal } => {
+                let results: Vec<WindowResult> = ids
+                    .iter()
+                    .map(|id| self.set_modal_one(host, id, modal))
+                    .collect();
+                let ok = results.iter().all(|r| r.ok);
+                json!({ "op": "set_modal", "ok": ok, "windows": results })
             }
             Op::List => {
                 let ids: Vec<&String> = self.windows.keys().collect();
@@ -1247,6 +1331,11 @@ pub mod test_host {
         /// Accepted `pause_ui` durations, in request order. The fake
         /// records instead of sleeping, so tests never wait out a pause.
         pub pauses: Vec<u64>,
+        /// Wayland-without-dialog-global switch: when false, `set_modal`
+        /// on the Wayland fake refuses with the typed `NoGlobal` error.
+        pub modal_global: bool,
+        /// Every accepted `set_modal` call, in order.
+        pub modal_calls: Vec<(String, bool)>,
         state: std::collections::HashMap<String, Observed>,
     }
 
@@ -1267,6 +1356,8 @@ pub mod test_host {
                 live: Default::default(),
                 applied: vec![],
                 pauses: vec![],
+                modal_global: true,
+                modal_calls: vec![],
                 state: Default::default(),
             }
         }
@@ -1626,6 +1717,18 @@ pub mod test_host {
             self.state.remove(key);
         }
 
+        fn set_modal(&mut self, key: &str, modal: bool) -> Result<(), crate::platform::ModalError> {
+            use crate::platform::ModalError;
+            if !capabilities_for_backend(&self.backend).modal {
+                return Err(ModalError::UnsupportedPlatform);
+            }
+            if !self.modal_global {
+                return Err(ModalError::NoGlobal);
+            }
+            self.modal_calls.push((key.to_string(), modal));
+            Ok(())
+        }
+
         fn pause_ui(&mut self, duration_ms: u64) -> Result<(), String> {
             if !crate::platform::action_supported("pause_ui", &self.backend) {
                 return Err("pause_ui is only supported on the Windows backend".to_string());
@@ -1757,6 +1860,216 @@ mod tests {
         }
         // Refusals never reach the host: no extra pause recorded.
         assert_eq!(host.pauses, vec![200, 500, 3000, 10_000]);
+    }
+
+    fn spawn_ids(server: &mut Server, host: &mut FakeHost, ids: &[&str]) {
+        let windows: Vec<String> = ids.iter().map(|id| format!(r#"{{"id":"{id}"}}"#)).collect();
+        let out = server.handle_line(
+            host,
+            &format!(
+                r#"{{"v":1,"request_id":"spawn","nonce":"secret","op":"spawn","windows":[{}]}}"#,
+                windows.join(",")
+            ),
+            1,
+            None,
+        );
+        assert_eq!(reply_of(&out)["ok"], true, "{out}");
+    }
+
+    fn modal_windows(out: &str) -> Vec<serde_json::Value> {
+        reply_of(out)["result"]["windows"]
+            .as_array()
+            .expect("windows result")
+            .clone()
+    }
+
+    #[test]
+    fn set_modal_id_validation_and_unknown_precede_platform_refusal() {
+        // X11 would refuse every known window as unsupported; the error
+        // precedence must still be id shape, then unknown id, then the
+        // typed platform refusal - in one mixed request.
+        let (mut server, mut host) = server();
+        spawn_ids(&mut server, &mut host, &["a"]);
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"set_modal","ids":["bad/id","ghost","a"],"modal":true}"#,
+            1,
+            None,
+        );
+        let reply = reply_of(&out);
+        assert_eq!(reply["ok"], false, "{out}");
+        let windows = modal_windows(&out);
+        assert_eq!(windows.len(), 3);
+        assert!(
+            windows[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("id must match"),
+            "{out}"
+        );
+        assert!(windows[0].get("error").is_some());
+        assert!(windows[0].get("snapshot").is_none(), "{out}");
+        assert!(windows[0].get("fields").is_none(), "{out}");
+        assert_eq!(windows[1]["error"], "unknown window id");
+        assert_eq!(
+            windows[2]["error"],
+            "set_modal is only supported on the Wayland backend (xdg_wm_dialog_v1)"
+        );
+        assert_eq!(windows[2]["fields"][0]["field"], "modal");
+        assert_eq!(windows[2]["fields"][0]["status"], "unsupported");
+        // A refused entry still carries the window's snapshot.
+        assert_eq!(windows[2]["snapshot"]["id"], "a");
+        assert!(host.modal_calls.is_empty());
+    }
+
+    #[test]
+    fn set_modal_is_typed_unsupported_on_x11_windows_and_macos() {
+        for backend in ["x11", "windows", "macos"] {
+            let mut server = Server::new(4242, "run1".to_string(), "secret".to_string());
+            let mut host = FakeHost::for_backend(backend);
+            spawn_ids(&mut server, &mut host, &["a"]);
+            for modal in [true, false] {
+                let out = server.handle_line(
+                    &mut host,
+                    &format!(
+                        r#"{{"v":1,"request_id":"r","nonce":"secret","op":"set_modal","ids":["a"],"modal":{modal}}}"#
+                    ),
+                    1,
+                    None,
+                );
+                let windows = modal_windows(&out);
+                assert_eq!(
+                    reply_of(&out)["ok"],
+                    false,
+                    "{backend} modal={modal}: {out}"
+                );
+                assert_eq!(windows[0]["ok"], false);
+                assert!(
+                    windows[0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("only supported on the Wayland backend"),
+                    "{backend} modal={modal}: {out}"
+                );
+                assert_eq!(windows[0]["fields"][0]["status"], "unsupported");
+            }
+            assert!(host.modal_calls.is_empty(), "{backend}");
+        }
+    }
+
+    #[test]
+    fn set_modal_wayland_without_global_is_typed_unsupported() {
+        let mut server = Server::new(4242, "run1".to_string(), "secret".to_string());
+        let mut host = FakeHost::wayland();
+        host.modal_global = false;
+        spawn_ids(&mut server, &mut host, &["a"]);
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"set_modal","ids":["a"],"modal":true}"#,
+            1,
+            None,
+        );
+        let windows = modal_windows(&out);
+        assert_eq!(windows[0]["ok"], false, "{out}");
+        assert!(
+            windows[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("xdg_wm_dialog_v1 global is not available"),
+            "{out}"
+        );
+        assert_eq!(windows[0]["fields"][0]["status"], "unsupported");
+        assert!(host.modal_calls.is_empty());
+        // Once the global exists the same request is accepted.
+        host.modal_global = true;
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r2","nonce":"secret","op":"set_modal","ids":["a"],"modal":true}"#,
+            1,
+            None,
+        );
+        assert_eq!(reply_of(&out)["ok"], true, "{out}");
+        assert_eq!(host.modal_calls, vec![("a".to_string(), true)]);
+    }
+
+    #[test]
+    fn set_modal_wayland_is_idempotent_and_close_then_respawn() {
+        let mut server = Server::new(4242, "run1".to_string(), "secret".to_string());
+        let mut host = FakeHost::wayland();
+        spawn_ids(&mut server, &mut host, &["a", "b"]);
+        for modal in [true, true, false, false, true] {
+            let out = server.handle_line(
+                &mut host,
+                &format!(
+                    r#"{{"v":1,"request_id":"r","nonce":"secret","op":"set_modal","ids":["a"],"modal":{modal}}}"#
+                ),
+                1,
+                None,
+            );
+            let windows = modal_windows(&out);
+            assert_eq!(reply_of(&out)["ok"], true, "modal={modal}: {out}");
+            assert_eq!(windows[0]["fields"][0]["status"], "accepted");
+            assert_eq!(windows[0]["snapshot"]["id"], "a");
+        }
+        assert_eq!(
+            host.modal_calls,
+            vec![
+                ("a".to_string(), true),
+                ("a".to_string(), true),
+                ("a".to_string(), false),
+                ("a".to_string(), false),
+                ("a".to_string(), true),
+            ]
+        );
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"close","ids":["a","b"]}"#,
+            1,
+            None,
+        );
+        assert_eq!(reply_of(&out)["ok"], true, "{out}");
+        // Closed is closed: a later set_modal is the unknown-id error.
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"set_modal","ids":["a"],"modal":true}"#,
+            1,
+            None,
+        );
+        assert_eq!(modal_windows(&out)[0]["error"], "unknown window id");
+        // A respawned window with the same id is a fresh window: modal
+        // requests work again (no stale per-window modal state).
+        spawn_ids(&mut server, &mut host, &["a"]);
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r3","nonce":"secret","op":"set_modal","ids":["a"],"modal":true}"#,
+            1,
+            None,
+        );
+        assert_eq!(reply_of(&out)["ok"], true, "{out}");
+    }
+
+    #[test]
+    fn set_modal_runs_inside_batch_in_order() {
+        let mut server = Server::new(4242, "run1".to_string(), "secret".to_string());
+        let mut host = FakeHost::wayland();
+        let out = server.handle_line(
+            &mut host,
+            r#"{"v":1,"request_id":"r","nonce":"secret","op":"batch","items":[{"op":"spawn","windows":[{"id":"a"}]},{"op":"set_modal","ids":["a","ghost"],"modal":true},{"op":"get","ids":["a"]}]}"#,
+            1,
+            None,
+        );
+        let reply = reply_of(&out);
+        // Non-atomic: the ghost entry fails its item, the later get runs.
+        assert_eq!(reply["ok"], false, "{out}");
+        let items = reply["result"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["op"], "spawn");
+        assert_eq!(items[1]["op"], "set_modal");
+        assert_eq!(items[1]["ok"], false);
+        assert_eq!(items[1]["windows"][0]["ok"], true);
+        assert_eq!(items[1]["windows"][1]["error"], "unknown window id");
+        assert_eq!(items[2]["op"], "get");
+        assert_eq!(items[2]["ok"], true);
+        assert_eq!(host.modal_calls, vec![("a".to_string(), true)]);
     }
 
     #[test]

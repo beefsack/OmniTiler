@@ -8,7 +8,7 @@
 //! 2. Every workspace member declares an explicit lint posture, so a new crate
 //!    root cannot silently opt out:
 //!    - ordinary crates: exactly `[lints] workspace = true` (inherits forbid);
-//!    - `tiler-windows` / `tiler-macos`: exactly
+//!    - `tiler-windows` / `tiler-macos` / `tiler-live-fixture`: exactly
 //!      `[lints.rust] unsafe_code = "deny"` with no workspace inheritance
 //!      (Cargo cannot inherit workspace lints and override one key, so the
 //!      exception stands alone; `deny`, not `forbid`, is load-bearing because
@@ -41,6 +41,7 @@
 //! - `crates/tiler-macos/src/ffi.rs`
 //! - `crates/tiler-live-fixture/src/pipe_win.rs`
 //! - `crates/tiler-live-fixture/src/menu_macos.rs`
+//! - `crates/tiler-live-fixture/src/dialog_wayland.rs`
 //!
 //! Run: `cargo test --locked -p tiler-core --test unsafe_guardrail`
 //! (also runs inside `cargo test --workspace`). No dependencies beyond `std`.
@@ -85,6 +86,7 @@ const APPROVED_ALLOW_ROOTS: &[&str] = &[
     "crates/tiler-macos/src/ffi.rs",
     "crates/tiler-live-fixture/src/pipe_win.rs",
     "crates/tiler-live-fixture/src/menu_macos.rs",
+    "crates/tiler-live-fixture/src/dialog_wayland.rs",
 ];
 
 /// Crates allowed a standalone `[lints.rust] unsafe_code = "deny"`.
@@ -1880,6 +1882,10 @@ mod e2e_tests {
             ),
             (
                 "crates/tiler-live-fixture/src/menu_macos.rs",
+                "#![allow(unsafe_code)]\n",
+            ),
+            (
+                "crates/tiler-live-fixture/src/dialog_wayland.rs",
                 "#![allow(unsafe_code)]\n",
             ),
         ];

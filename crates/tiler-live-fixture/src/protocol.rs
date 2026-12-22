@@ -193,6 +193,7 @@ pub enum Op {
     Set { ids: Vec<String>, patch: Fields },
     Get { ids: Vec<String> },
     Close { ids: Vec<String> },
+    SetModal { ids: Vec<String>, modal: bool },
     List,
     Batch { items: Vec<BatchItem> },
     Subscribe { events: Option<Vec<String>> },
@@ -214,6 +215,8 @@ pub struct BatchItem {
     pub ids: Vec<String>,
     #[serde(default)]
     pub patch: Fields,
+    #[serde(default)]
+    pub modal: Option<bool>,
 }
 
 /// A parsed, validated request.
@@ -383,6 +386,18 @@ fn batch_item_op(item: &BatchItem) -> Result<Op, String> {
                 ids: item.ids.clone(),
             })
         }
+        "set_modal" => {
+            if item.ids.is_empty() {
+                return Err("batch set_modal item needs a non-empty ids list".to_string());
+            }
+            let Some(modal) = item.modal else {
+                return Err("batch set_modal item needs modal".to_string());
+            };
+            Ok(Op::SetModal {
+                ids: item.ids.clone(),
+                modal,
+            })
+        }
         "list" => Ok(Op::List),
         other => Err(format!("op '{other}' is not permitted inside batch")),
     }
@@ -451,6 +466,20 @@ pub fn parse_request(line: &str) -> Result<Request, ParseFailure> {
             }
             Op::Close { ids: body.ids }
         }
+        "set_modal" => {
+            let body: SetModalBody = serde_json::from_value(value)
+                .map_err(|e| fail(format!("invalid set_modal body: {e}")))?;
+            if body.ids.is_empty() {
+                return Err(fail("set_modal needs a non-empty ids list".to_string()));
+            }
+            let Some(modal) = body.modal else {
+                return Err(fail("set_modal needs modal".to_string()));
+            };
+            Op::SetModal {
+                ids: body.ids,
+                modal,
+            }
+        }
         "list" => Op::List,
         "batch" => {
             let body: BatchBody = serde_json::from_value(value)
@@ -517,6 +546,14 @@ struct IdPatchBody {
 struct IdsBody {
     #[serde(default)]
     ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetModalBody {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    modal: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -778,6 +815,7 @@ mod tests {
                 windows: vec![],
                 ids: vec![],
                 patch: Fields::default(),
+                modal: None,
             };
             assert!(
                 batch_item_op(&item).is_err(),
@@ -863,8 +901,99 @@ mod tests {
             windows: vec![],
             ids: vec![],
             patch: Fields::default(),
+            modal: None,
         };
         assert!(batch_item_op(&item).unwrap_err().contains("not permitted"));
+    }
+
+    #[test]
+    fn set_modal_parses_ids_and_modal() {
+        for (modal, want) in [(true, true), (false, false)] {
+            let req = parse_request(&format!(
+                r#"{{"v":1,"request_id":"r","nonce":"n","op":"set_modal","ids":["a","b"],"modal":{modal}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                req.op,
+                Op::SetModal {
+                    ids: vec!["a".to_string(), "b".to_string()],
+                    modal: want,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn set_modal_needs_ids_and_a_boolean_modal() {
+        let empty_ids = parse_request(
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"set_modal","ids":[],"modal":true}"#,
+        )
+        .unwrap_err();
+        assert!(
+            empty_ids.message.contains("non-empty ids list"),
+            "{empty_ids:?}"
+        );
+        assert_eq!(empty_ids.request_id, "r");
+        let missing_modal =
+            parse_request(r#"{"v":1,"request_id":"r","nonce":"n","op":"set_modal","ids":["a"]}"#)
+                .unwrap_err();
+        assert!(
+            missing_modal.message.contains("needs modal"),
+            "{missing_modal:?}"
+        );
+        assert!(parse_request(
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"set_modal","ids":["a"],"modal":"true"}"#
+        )
+        .is_err());
+        assert!(
+            parse_request(r#"{"v":1,"request_id":"r","nonce":"n","op":"set_modal","modal":true}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_set_modal_item_parses_and_needs_fields() {
+        let req = parse_request(
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"batch","items":[{"op":"set_modal","ids":["a"],"modal":false}]}"#,
+        )
+        .unwrap();
+        let Op::Batch { items } = req.op else {
+            panic!("expected batch")
+        };
+        assert_eq!(
+            batch_item_op(&items[0]).unwrap(),
+            Op::SetModal {
+                ids: vec!["a".to_string()],
+                modal: false,
+            }
+        );
+        // Missing modal and empty ids are per-item errors, checked in the
+        // same order as the other id-list batch items (ids first).
+        let item = BatchItem {
+            op: "set_modal".to_string(),
+            windows: vec![],
+            ids: vec!["a".to_string()],
+            patch: Fields::default(),
+            modal: None,
+        };
+        assert!(
+            batch_item_op(&item)
+                .unwrap_err()
+                .contains("batch set_modal item needs modal")
+        );
+        let item = BatchItem {
+            modal: Some(true),
+            ..item
+        };
+        let item = BatchItem {
+            ids: vec![],
+            ..item
+        };
+        assert!(
+            batch_item_op(&item)
+                .unwrap_err()
+                .contains("batch set_modal item needs a non-empty ids list")
+        );
     }
 
     #[test]
