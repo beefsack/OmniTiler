@@ -36,9 +36,7 @@
 //! project GUID under the lease, and the single-owner ledger lease guarantees
 //! at most one live owner (hence at most one live icon).
 
-use tiler_core::app_menu::{
-    AppMenuInput, AppMenuOutput, AppMenuRow, AppMenuRowKind, AppMenuWorkspace, app_menu_rows,
-};
+use tiler_core::app_menu::{AppMenuInput, AppMenuOutput, AppMenuRowKind, app_menu_rows};
 
 use crate::settings::{Settings, apply_preset, effective_bindings};
 
@@ -583,6 +581,10 @@ pub enum MenuItem {
         /// Checked presentation (tiled checkbox, default radios, active
         /// workspace rows).
         checked: bool,
+        /// Core workspace identity `(input group, row)` for workspace
+        /// rows; `None` for every fixed row. A pick routes through
+        /// this index, never through display position.
+        workspace_index: Option<(usize, usize)>,
     },
     /// Disabled output heading naming the group below it (not a command;
     /// menu tracking never returns it).
@@ -592,51 +594,30 @@ pub enum MenuItem {
     Separator,
 }
 
-/// One workspace row of a tray-menu output group: the opaque workspace id
-/// (routing identity, never displayed), whether it is the active row
-/// (checked), and whether it is selectable (enabled). Display labels are
-/// minted `Workspace N` within the group by [`menu_items`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceMenuRow {
-    pub id: String,
-    pub active: bool,
-    pub selectable: bool,
-}
-
-/// One output group of the tray menu: the opaque output id (the routing
-/// identity of its workspace rows), the heading label rendered verbatim
-/// above them, and the workspace rows in menu order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutputMenuGroup {
-    pub output: String,
-    pub heading: String,
-    pub workspaces: Vec<WorkspaceMenuRow>,
-}
-
 /// Total workspace rows across the groups: the flat render-order count
-/// the pick resolver bounds pager ids against.
+/// the native menu bounds pager ids against.
 #[must_use]
-pub fn workspace_row_count(outputs: &[OutputMenuGroup]) -> usize {
+pub fn workspace_row_count(outputs: &[AppMenuOutput]) -> usize {
     outputs.iter().map(|group| group.workspaces.len()).sum()
 }
 
-/// `(output, workspace)` identity of flat render-order workspace row
-/// `flat_index` across the groups, or `None` when out of range. A menu
-/// pick routes through this mapping, so its order must match the order
-/// [`menu_items`] assigns native workspace ids in.
+/// `(output, workspace)` identity of the workspace row named by a core
+/// `workspace_index` (original input group index and row index within
+/// that group), or `None` when out of range. `workspace_ids` runs
+/// parallel to `outputs`: the opaque workspace ids captured beside
+/// the menu facts, in input order, so a pick routes by index whatever
+/// the display order core chose.
 #[must_use]
-pub fn workspace_identity_at(
-    outputs: &[OutputMenuGroup],
-    flat_index: usize,
-) -> Option<(&str, &str)> {
-    let mut rest = flat_index;
-    for group in outputs {
-        if rest < group.workspaces.len() {
-            return Some((&group.output, &group.workspaces[rest].id));
-        }
-        rest -= group.workspaces.len();
-    }
-    None
+pub fn workspace_identity_at<'a>(
+    outputs: &'a [AppMenuOutput],
+    workspace_ids: &'a [Vec<String>],
+    workspace_index: (usize, usize),
+) -> Option<(&'a str, &'a str)> {
+    let (group_index, row_index) = workspace_index;
+    let output = outputs.get(group_index)?;
+    let ids = workspace_ids.get(group_index)?;
+    ids.get(row_index)
+        .map(|workspace| (output.key.as_str(), workspace.as_str()))
 }
 
 /// Workspace section of the tray menu: the current-workspace tiled state
@@ -702,21 +683,24 @@ pub fn verify_toggle_scope(rendered: Option<(&str, &str)>, live: Option<(&str, &
 /// link target), the disabled live-status row, the current-workspace
 /// checkbox (disabled without a readable scope), the new-workspace
 /// Tiled/Floating choices (exactly one checked; the persisted Windows
-/// default is always known), one disabled heading plus its workspace
-/// rows per output group, Settings, then `Quit` (still `MENU_ID_STOP`
-/// internally, same graceful-stop routing). Workspace rows take native
-/// ids in flat render order across the groups (`1100 + flat index`, see
-/// `crate::tray_pager`); [`workspace_identity_at`] maps a flat index
-/// back to its `(output, workspace)` identity for scoped-select
-/// routing (stale renders refuse at dispatch, like the toggle fence).
-/// Separators are host presentation only: after the status row, before
-/// each output group, and before Settings.
+/// default is always known), the shown output groups' workspace rows
+/// (core mints the `Display N` heading only when two or more groups
+/// are shown, so the single focused-output group renders headingless),
+/// Settings, then `Quit` (still `MENU_ID_STOP` internally, same
+/// graceful-stop routing). Workspace rows take native ids in flat
+/// render order across the shown groups (`1100 + flat index`, see
+/// `crate::tray_pager`) and carry their core `workspace_index`; a pick
+/// routes through that index ([`workspace_identity_at`], stale renders
+/// refuse at dispatch like the toggle fence), never through display
+/// position. Separators come from core `separator_before`: before the
+/// current row, before the first row of each shown group, and before
+/// Settings.
 #[must_use]
 pub fn menu_items(
     conflict_visible: bool,
     status_line: &str,
     workspace: WorkspaceMenu,
-    outputs: &[OutputMenuGroup],
+    outputs: &[AppMenuOutput],
     settings_available: bool,
 ) -> Vec<MenuItem> {
     let input = AppMenuInput {
@@ -724,32 +708,9 @@ pub fn menu_items(
         status_label: Some(status_line.to_owned()),
         current_tiled: workspace.current_tiled,
         default_tiled: Some(workspace.default_tiled),
-        outputs: outputs
-            .iter()
-            .map(|group| AppMenuOutput {
-                label: group.heading.clone(),
-                workspaces: group
-                    .workspaces
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| AppMenuWorkspace {
-                        label: tiler_core::world_presentation::pager_workspace_label(
-                            index as u32 + 1,
-                        ),
-                        active: row.active,
-                        selectable: row.selectable,
-                    })
-                    .collect(),
-            })
-            .collect(),
+        outputs: outputs.to_vec(),
         settings_available,
         quit_supported: true,
-    };
-    let command = |id: u32, row: &AppMenuRow<'_>| MenuItem::Command {
-        id,
-        label: row.label.to_owned(),
-        enabled: row.enabled,
-        checked: row.checked,
     };
     let fixed_id = |kind: AppMenuRowKind| match kind {
         AppMenuRowKind::Conflict => MENU_ID_CONFLICT,
@@ -766,27 +727,31 @@ pub fn menu_items(
     let mut workspace_flat = 0usize;
     let mut items = Vec::new();
     for row in app_menu_rows(&input) {
+        if row.separator_before {
+            items.push(MenuItem::Separator);
+        }
         match row.kind {
-            AppMenuRowKind::Status => {
-                items.push(command(MENU_ID_STATUS, &row));
-                items.push(MenuItem::Separator);
-            }
-            AppMenuRowKind::Output => {
-                items.push(MenuItem::Separator);
-                items.push(MenuItem::Heading {
-                    label: row.label.to_owned(),
-                });
-            }
+            AppMenuRowKind::Output => items.push(MenuItem::Heading {
+                label: row.label.into_owned(),
+            }),
             AppMenuRowKind::Workspace => {
                 let id = crate::tray_pager::menu_id_for_index(workspace_flat);
                 workspace_flat += 1;
-                items.push(command(id, &row));
+                items.push(MenuItem::Command {
+                    id,
+                    label: row.label.into_owned(),
+                    enabled: row.enabled,
+                    checked: row.checked,
+                    workspace_index: row.workspace_index,
+                });
             }
-            AppMenuRowKind::Settings => {
-                items.push(MenuItem::Separator);
-                items.push(command(MENU_ID_SETTINGS, &row));
-            }
-            kind => items.push(command(fixed_id(kind), &row)),
+            kind => items.push(MenuItem::Command {
+                id: fixed_id(kind),
+                label: row.label.into_owned(),
+                enabled: row.enabled,
+                checked: row.checked,
+                workspace_index: row.workspace_index,
+            }),
         }
     }
     items
@@ -815,9 +780,9 @@ pub enum MenuPickOutcome {
     ToggleWorkspace,
     /// Persist the new-workspace default (never a session override).
     PersistDefault { default_tiled: bool },
-    /// Select one workspace row (0-based flat render-order row across the
-    /// output groups).
-    SelectWorkspace { index: usize },
+    /// Select one workspace row, named by its core `workspace_index`
+    /// (original input group index and row index within that group).
+    SelectWorkspace { workspace_index: (usize, usize) },
     /// Dismissal, disabled status row, unknown id, or a pick discarded by a
     /// racing graceful stop: no spawn, no toggle, no write.
     Noop,
@@ -838,31 +803,31 @@ pub const fn resolve_menu_pick(
     stop_during: bool,
     toggle_available: bool,
 ) -> MenuPickOutcome {
-    resolve_menu_pick_with_pager(picked, stop_during, toggle_available, 0)
+    resolve_menu_pick_with_pager(picked, stop_during, toggle_available, None)
 }
 
-/// Pure post-tracking decision with the workspace section: `pager_count`
-/// is the rendered workspace row count across all output groups (flat
-/// render order, see [`workspace_identity_at`]). Workspace rows resolve
-/// to `SelectWorkspace` by flat row; out-of-range ids stay noop, and a
-/// racing stop discards workspace picks like every other pick except
-/// Quit itself.
+/// Pure post-tracking decision with the workspace section:
+/// `workspace_index` is the picked row's core index (`Some` only when
+/// `picked` names a rendered workspace row, resolved from the rendered
+/// items by the native side). Workspace rows resolve to
+/// `SelectWorkspace` carrying that index; out-of-range ids stay noop,
+/// and a racing stop discards workspace picks like every other pick
+/// except Quit itself.
 #[must_use]
 pub const fn resolve_menu_pick_with_pager(
     picked: u32,
     stop_during: bool,
     toggle_available: bool,
-    pager_count: usize,
+    workspace_index: Option<(usize, usize)>,
 ) -> MenuPickOutcome {
     if stop_during && picked != MENU_ID_STOP {
         return MenuPickOutcome::Noop;
     }
     if picked >= crate::tray_pager::MENU_ID_WORKSPACE_FIRST {
-        let index = (picked - crate::tray_pager::MENU_ID_WORKSPACE_FIRST) as usize;
-        if index < pager_count {
-            return MenuPickOutcome::SelectWorkspace { index };
-        }
-        return MenuPickOutcome::Noop;
+        return match workspace_index {
+            Some(workspace_index) => MenuPickOutcome::SelectWorkspace { workspace_index },
+            None => MenuPickOutcome::Noop,
+        };
     }
     match picked {
         MENU_ID_CONFLICT | MENU_ID_SETTINGS => MenuPickOutcome::SpawnSettings,
@@ -1758,6 +1723,7 @@ mod tests {
                 label: CONFLICT_LABEL.to_owned(),
                 enabled: true,
                 checked: false,
+                workspace_index: None,
             })
         );
         let without = menu_items(false, "Status: Enabled (saved:1)", tiled, &[], true);
@@ -2236,19 +2202,30 @@ mod tests {
         }
     }
 
-    fn output_group(output: &str, heading: &str, rows: &[(&str, bool, bool)]) -> OutputMenuGroup {
-        OutputMenuGroup {
-            output: output.to_owned(),
-            heading: heading.to_owned(),
+    fn output_group(key: &str, rows: &[(&str, bool, bool)]) -> tiler_core::app_menu::AppMenuOutput {
+        use tiler_core::app_menu::{AppMenuWorkspace, AppMenuWorkspaceTarget};
+        tiler_core::app_menu::AppMenuOutput {
+            key: key.to_owned(),
+            origin: None,
+            primary: false,
             workspaces: rows
                 .iter()
-                .map(|(id, active, selectable)| WorkspaceMenuRow {
-                    id: (*id).to_owned(),
+                .enumerate()
+                .map(|(index, (_id, active, selectable))| AppMenuWorkspace {
+                    target: AppMenuWorkspaceTarget::Numbered(index as u32 + 1),
+                    occupancy_unknown: false,
+                    spare: false,
                     active: *active,
                     selectable: *selectable,
                 })
                 .collect(),
         }
+    }
+
+    fn routing_ids(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|group| group.iter().map(|id| (*id).to_owned()).collect())
+            .collect()
     }
 
     #[test]
@@ -2259,19 +2236,15 @@ mod tests {
         let groups = vec![
             output_group(
                 "mon-a",
-                "mon-a",
                 &[
                     ("ws-a", true, true),
                     ("ws-b", false, true),
                     ("ws-c", false, false),
                 ],
             ),
-            output_group(
-                "mon-b",
-                "mon-b",
-                &[("ws-d", false, true), ("ws-e", true, false)],
-            ),
+            output_group("mon-b", &[("ws-d", false, true), ("ws-e", true, false)]),
         ];
+        let ids = routing_ids(&[&["ws-a", "ws-b", "ws-c"], &["ws-d", "ws-e"]]);
         let items = menu_items(
             false,
             "Status: Enabled (saved:1)",
@@ -2285,8 +2258,10 @@ mod tests {
         let mut order = Vec::new();
         let mut headings = Vec::new();
         let mut workspace_labels = Vec::new();
+        let mut workspace_indices = Vec::new();
         let mut checked_ids = Vec::new();
         let mut disabled_ids = Vec::new();
+        let mut separators = 0usize;
         for item in &items {
             match item {
                 MenuItem::Heading { label } => headings.push(label.clone()),
@@ -2295,10 +2270,12 @@ mod tests {
                     label,
                     enabled,
                     checked,
+                    workspace_index,
                 } => {
                     order.push(*id);
                     if *id >= first {
                         workspace_labels.push(label.clone());
+                        workspace_indices.push(*workspace_index);
                         if *checked {
                             checked_ids.push(*id);
                         }
@@ -2307,7 +2284,7 @@ mod tests {
                         }
                     }
                 }
-                MenuItem::Separator => {}
+                MenuItem::Separator => separators += 1,
             }
         }
         assert_eq!(
@@ -2326,7 +2303,12 @@ mod tests {
                 MENU_ID_STOP,
             ]
         );
-        assert_eq!(headings, vec!["mon-a", "mon-b"]);
+        // Core mints `Display N` headings (two groups shown), in key
+        // order for unknown origins.
+        assert_eq!(headings, vec!["Display 1", "Display 2"]);
+        // Separators: current row, first row of each shown group,
+        // Settings row.
+        assert_eq!(separators, 4);
         // Labels restart per group; exactly each group's active row is
         // checked, and the unselectable rows are disabled (the second
         // group's active row is both checked and disabled).
@@ -2342,19 +2324,96 @@ mod tests {
         );
         assert_eq!(checked_ids, vec![first, first + 4]);
         assert_eq!(disabled_ids, vec![first + 2, first + 4]);
-        // Flat render order maps back to exact (output, workspace)
-        // identities for scoped-select routing.
+        // Rendered workspace rows carry their original-input indices.
+        assert_eq!(
+            workspace_indices,
+            vec![
+                Some((0, 0)),
+                Some((0, 1)),
+                Some((0, 2)),
+                Some((1, 0)),
+                Some((1, 1)),
+            ]
+        );
+        // The indices map back to exact (output, workspace) identities
+        // for scoped-select routing; out-of-range indices refuse.
         assert_eq!(workspace_row_count(&groups), 5);
-        for (flat, expected) in [
-            (0, ("mon-a", "ws-a")),
-            (1, ("mon-a", "ws-b")),
-            (2, ("mon-a", "ws-c")),
-            (3, ("mon-b", "ws-d")),
-            (4, ("mon-b", "ws-e")),
+        for (index, expected) in [
+            ((0, 0), ("mon-a", "ws-a")),
+            ((0, 1), ("mon-a", "ws-b")),
+            ((0, 2), ("mon-a", "ws-c")),
+            ((1, 0), ("mon-b", "ws-d")),
+            ((1, 1), ("mon-b", "ws-e")),
         ] {
-            assert_eq!(workspace_identity_at(&groups, flat), Some(expected));
+            assert_eq!(workspace_identity_at(&groups, &ids, index), Some(expected));
         }
-        assert_eq!(workspace_identity_at(&groups, 5), None);
+        assert_eq!(workspace_identity_at(&groups, &ids, (1, 2)), None);
+        assert_eq!(workspace_identity_at(&groups, &ids, (2, 0)), None);
+        // Display order does not move the route: with the input groups
+        // reversed, core shows mon-a first (unknown origins order by
+        // key) but the rows still carry their original indices, and
+        // the first rendered row resolves to mon-a's first workspace.
+        let reversed = vec![groups[1].clone(), groups[0].clone()];
+        let reversed_ids = routing_ids(&[&["ws-d", "ws-e"], &["ws-a", "ws-b", "ws-c"]]);
+        let reversed_items = menu_items(
+            false,
+            "Status: Enabled (saved:1)",
+            WorkspaceMenu::new(Some(true), true),
+            &reversed,
+            true,
+        );
+        let reversed_indices: Vec<Option<(usize, usize)>> = reversed_items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Command {
+                    id,
+                    workspace_index,
+                    ..
+                } if *id >= first => Some(*workspace_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reversed_indices,
+            vec![
+                Some((1, 0)),
+                Some((1, 1)),
+                Some((1, 2)),
+                Some((0, 0)),
+                Some((0, 1)),
+            ]
+        );
+        assert_eq!(
+            workspace_identity_at(&reversed, &reversed_ids, reversed_indices[0].unwrap()),
+            Some(("mon-a", "ws-a"))
+        );
+        // One shown group renders headingless; an empty group is not
+        // shown and its input index still routes correctly.
+        let single = vec![
+            output_group("mon-z", &[]),
+            output_group("mon-a", &[("ws-a", true, true)]),
+        ];
+        let single_items = menu_items(
+            false,
+            "Status: Enabled (saved:1)",
+            WorkspaceMenu::new(Some(true), true),
+            &single,
+            true,
+        );
+        assert!(
+            !single_items
+                .iter()
+                .any(|item| matches!(item, MenuItem::Heading { .. }))
+        );
+        let single_index = single_items.iter().find_map(|item| match item {
+            MenuItem::Command {
+                id,
+                workspace_index,
+                ..
+            } if *id >= first => *workspace_index,
+            _ => None,
+        });
+        assert_eq!(single_index, Some((1, 0)));
         // No groups: no headings and no workspace rows at all.
         let bare = menu_items(
             false,
@@ -2382,31 +2441,39 @@ mod tests {
                 crate::tray_pager::MENU_ID_WORKSPACE_FIRST + 1,
                 false,
                 true,
-                3
+                Some((0, 1))
             ),
-            O::SelectWorkspace { index: 1 }
+            O::SelectWorkspace {
+                workspace_index: (0, 1)
+            }
         );
-        // Out-of-range pager ids and legacy ids behave as before.
+        // Out-of-range pager ids (no rendered row carries that id) and
+        // legacy ids behave as before.
         assert_eq!(
             resolve_menu_pick_with_pager(
                 crate::tray_pager::MENU_ID_WORKSPACE_FIRST + 3,
                 false,
                 true,
-                3
+                None
             ),
             O::Noop
         );
         assert_eq!(
-            resolve_menu_pick_with_pager(MENU_ID_SETTINGS, false, true, 3),
+            resolve_menu_pick_with_pager(MENU_ID_SETTINGS, false, true, None),
             O::SpawnSettings
         );
         // A racing stop discards pager picks; Stop itself still stops.
         assert_eq!(
-            resolve_menu_pick_with_pager(crate::tray_pager::MENU_ID_WORKSPACE_FIRST, true, true, 3),
+            resolve_menu_pick_with_pager(
+                crate::tray_pager::MENU_ID_WORKSPACE_FIRST,
+                true,
+                true,
+                Some((0, 0))
+            ),
             O::Noop
         );
         assert_eq!(
-            resolve_menu_pick_with_pager(MENU_ID_STOP, true, true, 3),
+            resolve_menu_pick_with_pager(MENU_ID_STOP, true, true, None),
             O::RequestStop
         );
     }

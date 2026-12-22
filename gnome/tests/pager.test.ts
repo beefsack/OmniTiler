@@ -147,15 +147,19 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "rev-1");
         const menu = menuOf(pager);
+        // No geometry is wired here, so both groups sort by key
+        // (DP-1 before HDMI-A-1), headings mint as Display N, and
+        // labels mint from ordinal + trailing spare - never the
+        // wire output id or workspace label.
         assert.deepEqual(labels(menu), [
             ...SKELETON_LABELS,
-            "HDMI-A-1",
-            "1",
-            "2",
+            "Display 1",
+            "Workspace 1",
+            "Workspace 2 (spare)",
             "(separator)",
-            "DP-1",
-            "1",
-            "2 (new)",
+            "Display 2",
+            "Workspace 1",
+            "Workspace 2",
             "(separator)",
             "Settings...",
         ]);
@@ -166,17 +170,144 @@ describe("gnome top-bar pager", () => {
             assert.equal(row.params?.["reactive"], false, `${label} reactive`);
             assert.equal(row.params?.["can_focus"], false, `${label} can_focus`);
         }
-        const current = menu.items[7] as PopupMenuItem;
-        assert.equal(current.label.text, "1");
+        const current = menu.items[11] as PopupMenuItem;
+        assert.equal(current.label.text, "Workspace 1");
         assert.equal(current.ornament, 2);
         assert.equal(current.label.style, "font-weight: bold;");
         assert.equal(current.params?.["reactive"], false);
         assert.equal(current.params?.["can_focus"], false);
-        const inactive = menu.items[8] as PopupMenuItem;
+        const inactive = menu.items[12] as PopupMenuItem;
         assert.equal(inactive.ornament, 0);
         assert.equal(inactive.label.style, null);
-        const trailing = menu.items[12] as PopupMenuItem;
-        assert.equal(trailing.label.text, "2 (new)");
+        const trailing = menu.items[8] as PopupMenuItem;
+        assert.equal(trailing.label.text, "Workspace 2 (spare)");
+        pager.dispose();
+    });
+
+    it("orders groups by wired origin and routes sorted rows to their original captured identity", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-b"), boundKey("DP-1", "ws-c")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => new Map([
+                ["HDMI-A-1", { x: 1920, y: 0, w: 1920, h: 1080 }],
+                ["DP-1", { x: 0, y: 0, w: 1920, h: 1080 }],
+            ]),
+        });
+        assert.equal(pager.attach(), true);
+        // Input order is HDMI first; wired origins sort DP-1
+        // (x=0) to Display 1 and HDMI-A-1 to Display 2.
+        const rows: WorldPresentationPagerOutput[] = [
+            {
+                out: "HDMI-A-1",
+                workspaces: [
+                    ws({ id: "ws-a", ordinal: 1 }),
+                    ws({ id: "ws-b", ordinal: 2 }),
+                ],
+            },
+            {
+                out: "DP-1",
+                workspaces: [
+                    ws({ id: "ws-c", ordinal: 1 }),
+                    ws({ id: "ws-d", ordinal: 2, trailing: true }),
+                ],
+            },
+        ];
+        pager.update(rows, "9");
+        const menu = menuOf(pager);
+        assert.deepEqual(labels(menu), [
+            ...SKELETON_LABELS,
+            "Display 1",
+            "Workspace 1",
+            "Workspace 2 (spare)",
+            "(separator)",
+            "Display 2",
+            "Workspace 1",
+            "Workspace 2",
+            "(separator)",
+            "Settings...",
+        ]);
+        // No dispatch at rebuild time, and the unbound spare row
+        // stays inert under its sorted position.
+        assert.deepEqual(submitted, []);
+        assert.equal((menu.items[8] as PopupMenuItem).params?.["reactive"], false);
+        // Display 2's Workspace 2 is the second input group's
+        // second row (HDMI ws-b): sorted order must not retarget
+        // its route onto a render-order cursor neighbour.
+        const hdmiRow = menu.items[12] as PopupMenuItem;
+        assert.equal(hdmiRow.label.text, "Workspace 2");
+        assert.equal(hdmiRow.params?.["reactive"], true);
+        hdmiRow.__fireActivate();
+        const dpRow = menu.items[7] as PopupMenuItem;
+        assert.equal(dpRow.label.text, "Workspace 1");
+        dpRow.__fireActivate();
+        assert.deepEqual(submitted, [
+            {
+                op: "select-workspace",
+                out: "HDMI-A-1",
+                ws: "ws-b",
+                rendererInput: { rev: "9", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
+            },
+            {
+                op: "select-workspace",
+                out: "DP-1",
+                ws: "ws-c",
+                rendererInput: { rev: "9", target: { kind: "workspace", out: "DP-1", ws: "ws-c" } },
+            },
+        ]);
+        pager.dispose();
+    });
+
+    it("keeps drawn rows and callbacks when geometry shifts without changing rendered order", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        let geometries = new Map<string, { x: number; y: number; w: number; h: number }>([
+            ["HDMI-A-1", { x: 0, y: 0, w: 1920, h: 1080 }],
+            ["DP-1", { x: 1920, y: 0, w: 1920, h: 1080 }],
+        ]);
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => geometries,
+        });
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1 })] },
+            { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
+        ];
+        pager.update(rows, "9");
+        const menu = menuOf(pager);
+        const drawnItems = [...menu.items];
+        const drawn = menu.items[7] as PopupMenuItem;
+        assert.equal(drawn.label.text, "Workspace 1");
+        // Both origins shift by the same offset: rendered order,
+        // paint and routes are unchanged, so the drawn rows (and
+        // their rev-9 stamps) survive even under a bumped revision.
+        geometries = new Map<string, { x: number; y: number; w: number; h: number }>([
+            ["HDMI-A-1", { x: 100, y: 0, w: 1920, h: 1080 }],
+            ["DP-1", { x: 2020, y: 0, w: 1920, h: 1080 }],
+        ]);
+        pager.update(rows, "10");
+        assert.equal(menu.items.length, drawnItems.length);
+        for (let i = 0; i < drawnItems.length; i += 1) {
+            assert.equal(menu.items[i], drawnItems[i]);
+        }
+        drawn.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-a",
+            rendererInput: { rev: "9", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-a" } },
+        }]);
         pager.dispose();
     });
 
@@ -186,18 +317,18 @@ describe("gnome top-bar pager", () => {
         const pager = recordingPager(new Set([boundKey("HDMI-A-1", "ws-a")]), submitted);
         assert.equal(pager.attach(), true);
         const rows: WorldPresentationPagerOutput[] = [
-            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1", current: true }), ws({ id: "ws-b", label: "2" })] },
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1, current: true }), ws({ id: "ws-b", ordinal: 2 })] },
         ];
         pager.update(rows, "7");
         const menu = menuOf(pager);
-        const current = rowItem(menu, "1");
+        const current = rowItem(menu, "Workspace 1");
         assert.equal(current.label.style, "font-weight: bold;");
         pager.setHighlightStyle("#123456");
         // Immediate in-place repaint: same item, same menu, no
         // new reply/update needed, and no rebuild follows.
-        assert.equal(rowItem(menu, "1"), current);
+        assert.equal(rowItem(menu, "Workspace 1"), current);
         assert.equal(current.label.style, "font-weight: bold; color: #123456;");
-        assert.equal(rowItem(menu, "2").label.style, null);
+        assert.equal(rowItem(menu, "Workspace 2").label.style, null);
         assert.deepEqual(submitted, []);
         current.__fireActivate();
         assert.deepEqual(submitted, [{
@@ -220,10 +351,10 @@ describe("gnome top-bar pager", () => {
         // Theme token passes through verbatim for St to resolve,
         // again in place on the same item.
         pager.setHighlightStyle("-st-accent-color");
-        assert.equal(rowItem(menu, "1"), current);
+        assert.equal(rowItem(menu, "Workspace 1"), current);
         assert.equal(current.label.style, "font-weight: bold; color: -st-accent-color;");
         pager.update(rows, "7");
-        assert.equal(rowItem(menu, "1"), current);
+        assert.equal(rowItem(menu, "Workspace 1"), current);
         pager.dispose();
     });
 
@@ -251,11 +382,13 @@ describe("gnome top-bar pager", () => {
         }
         // Changed rendered rows rebuild even at the same revision.
         const changed: WorldPresentationPagerOutput[] = [
-            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed", current: true })] },
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 2, current: true })] },
         ];
         pager.update(changed, "rev-2");
-        assert.deepEqual(labels(menu), [...SKELETON_LABELS, "HDMI-A-1", "Renamed", "(separator)", "Settings..."]);
-        assert.notEqual(rowItem(menu, "Renamed"), firstItems[7]);
+        // One shown group: heading omitted, rows and the
+        // separator before them kept.
+        assert.deepEqual(labels(menu), [...SKELETON_LABELS, "Workspace 2", "(separator)", "Settings..."]);
+        assert.notEqual(rowItem(menu, "Workspace 2"), firstItems[6]);
         pager.dispose();
     });
 
@@ -268,16 +401,15 @@ describe("gnome top-bar pager", () => {
                 out: "HDMI-A-1",
                 workspaces: [
                     ws({ id: "ws-a", label: "1", windows: [] }),
-                    ws({ id: "ws-b", label: "2", windows: [] }),
+                    ws({ id: "ws-b", ordinal: 2, windows: [] }),
                 ],
             },
         ];
         pager.update(rows, "rev-suspended");
         assert.deepEqual(labels(menuOf(pager)), [
             ...SKELETON_LABELS,
-            "HDMI-A-1",
-            "1",
-            "2",
+            "Workspace 1",
+            "Workspace 2",
             "(separator)",
             "Settings...",
         ]);
@@ -295,7 +427,7 @@ describe("gnome top-bar pager", () => {
         pager.clear();
         assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "Settings..."]);
         pager.update(rows, "rev-1");
-        assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "HDMI-A-1", "1", "(separator)", "Settings..."]);
+        assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "Workspace 1", "(separator)", "Settings..."]);
         pager.dispose();
     });
 
@@ -355,7 +487,7 @@ describe("gnome top-bar pager", () => {
         gjsFake.pagerSettingsLaunches.length = 0;
         gjsFake.pagerSettingsProbes.length = 0;
         const changed: WorldPresentationPagerOutput[] = [
-            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed", current: true })] },
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 2, current: true })] },
         ];
         pager.update(changed, "rev-2");
         assert.equal(settingsItem(menuOf(pager)).label.text, "Settings...");
@@ -365,7 +497,7 @@ describe("gnome top-bar pager", () => {
         gjsFake.pagerSettingsUnixMember = false;
         gjsFake.pagerSettingsProbes.length = 0;
         const renamed: WorldPresentationPagerOutput[] = [
-            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed again", current: true })] },
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 3, current: true })] },
         ];
         pager.update(renamed, "rev-3");
         assert.equal(settingsItem(menuOf(pager)).label.text, "Settings...");
@@ -472,7 +604,7 @@ describe("gnome top-bar pager", () => {
                 out: "HDMI-A-1",
                 workspaces: [
                     ws({ id: "ws-a", label: "1", current: true }),
-                    ws({ id: "ws-b", label: "2" }),
+                    ws({ id: "ws-b", ordinal: 2 }),
                 ],
             },
         ];
@@ -480,10 +612,10 @@ describe("gnome top-bar pager", () => {
         const menu = menuOf(pager);
         // No dispatch at rebuild time.
         assert.deepEqual(submitted, []);
-        const unproved = rowItem(menu, "1");
+        const unproved = rowItem(menu, "Workspace 1");
         assert.equal(unproved.params?.["reactive"], false);
         assert.equal(unproved.params?.["can_focus"], false);
-        const proved = rowItem(menu, "2");
+        const proved = rowItem(menu, "Workspace 2");
         assert.equal(proved.params?.["reactive"], true);
         assert.equal(proved.params?.["can_focus"], true);
         unproved.__fireActivate();
@@ -505,7 +637,7 @@ describe("gnome top-bar pager", () => {
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "rev-1");
-        const item = rowItem(menuOf(pager), "1");
+        const item = rowItem(menuOf(pager), "Workspace 1");
         assert.equal(item.params?.["reactive"], false);
         assert.equal(item.params?.["can_focus"], false);
         item.__fireActivate();
@@ -524,11 +656,11 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "1");
         const menu = menuOf(pager);
-        const rendered = rowItem(menu, "1");
+        const rendered = rowItem(menu, "Workspace 1");
         // Identical display and identity at a newer revision: no
         // rebuild, no submission, and the drawn stamp is kept.
         pager.update(rows, "2");
-        assert.equal(rowItem(menu, "1"), rendered);
+        assert.equal(rowItem(menu, "Workspace 1"), rendered);
         assert.deepEqual(submitted, []);
         rendered.__fireActivate();
         assert.deepEqual(submitted, [{
@@ -550,13 +682,13 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
         pager.update(rows, "1");
-        const retired = rowItem(menuOf(pager), "1");
+        const retired = rowItem(menuOf(pager), "Workspace 1");
         assert.equal(retired.params?.["reactive"], true);
         // Same visible row, binding gone: rebuild inert, and the
         // retired item's callback submits nothing.
         bound.delete(boundKey("HDMI-A-1", "ws-a"));
         pager.update(rows, "2");
-        const current = rowItem(menuOf(pager), "1");
+        const current = rowItem(menuOf(pager), "Workspace 1");
         assert.notEqual(current, retired);
         assert.equal(current.params?.["reactive"], false);
         assert.deepEqual(submitted, []);
@@ -573,12 +705,12 @@ describe("gnome top-bar pager", () => {
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "1");
-        const retired = rowItem(menuOf(pager), "1");
+        const retired = rowItem(menuOf(pager), "Workspace 1");
         // The row at this position disappears and is replaced by a
         // different identity under the same label: the old item
         // must not dispatch its stamp onto the replacement.
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-b", label: "1" })] }], "2");
-        const current = rowItem(menuOf(pager), "1");
+        const current = rowItem(menuOf(pager), "Workspace 1");
         assert.notEqual(current, retired);
         assert.deepEqual(submitted, []);
         retired.__fireActivate();
@@ -603,12 +735,12 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
         pager.update(rows, "1");
-        const beforeClear = rowItem(menuOf(pager), "1");
+        const beforeClear = rowItem(menuOf(pager), "Workspace 1");
         pager.clear();
         beforeClear.__fireActivate();
         assert.deepEqual(submitted, []);
         pager.update(rows, "1");
-        const afterClear = rowItem(menuOf(pager), "1");
+        const afterClear = rowItem(menuOf(pager), "Workspace 1");
         assert.notEqual(afterClear, beforeClear);
         afterClear.__fireActivate();
         assert.equal(submitted.length, 1);
@@ -629,7 +761,7 @@ describe("gnome top-bar pager", () => {
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
         pager.update(rows, "1");
-        const before = rowItem(menuOf(pager), "1");
+        const before = rowItem(menuOf(pager), "Workspace 1");
         // The generation changes and the same logical identity is
         // bound again there: the pre-change stamp must not submit
         // into the new generation.
@@ -640,7 +772,7 @@ describe("gnome top-bar pager", () => {
         // the row (generation is in the fingerprint) and its fresh
         // stamp submits normally.
         pager.update(rows, "1");
-        const after = rowItem(menuOf(pager), "1");
+        const after = rowItem(menuOf(pager), "Workspace 1");
         assert.notEqual(after, before);
         assert.equal(after.params?.["reactive"], true);
         after.__fireActivate();
@@ -664,7 +796,7 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "1");
         const menu = menuOf(pager);
-        const first = rowItem(menu, "1");
+        const first = rowItem(menu, "Workspace 1");
         first.__fireActivate();
         assert.equal(submitted.length, 1);
         // Force the replacement rebuild to fail midway: the old
@@ -675,7 +807,7 @@ describe("gnome top-bar pager", () => {
             throw new Error("menu add failed");
         };
         const changed: WorldPresentationPagerOutput[] = [
-            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "Renamed" })] },
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 2 })] },
         ];
         pager.update(changed, "2");
         first.__fireActivate();
@@ -685,7 +817,7 @@ describe("gnome top-bar pager", () => {
         // works again, and its freshly armed row submits.
         menu.addMenuItem = originalAdd;
         pager.update(changed, "2");
-        const second = rowItem(menu, "Renamed");
+        const second = rowItem(menu, "Workspace 2");
         assert.notEqual(second, first);
         second.__fireActivate();
         assert.equal(submitted.length, 2);
@@ -820,7 +952,7 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(rows, "7");
         const menu = menuOf(pager);
-        const oldRow = rowItem(menu, "1");
+        const oldRow = rowItem(menu, "Workspace 1");
         oldRow.__fireActivate();
         assert.equal(submitted.length, 1);
         assert.equal(submitted[0]?.rendererInput.rev, "7");
@@ -829,7 +961,7 @@ describe("gnome top-bar pager", () => {
         // replacement row keeps the rendered revision stamp.
         hostState = { ...hostState, statusLabel: "Status: Paused", currentTiled: false, defaultTiled: false };
         pager.refreshMenu();
-        const newRow = rowItem(menu, "1");
+        const newRow = rowItem(menu, "Workspace 1");
         assert.notEqual(newRow, oldRow);
         assert.equal(rowItem(menu, "Tile current workspace").ornament, 0);
         assert.equal(rowItem(menu, "New workspaces: Floating").ornament, 1);
@@ -850,7 +982,7 @@ describe("gnome top-bar pager", () => {
         const pager = recordingPager(bound, submitted, false);
         assert.equal(pager.attach(), true);
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "3");
-        rowItem(menuOf(pager), "1").__fireActivate();
+        rowItem(menuOf(pager), "Workspace 1").__fireActivate();
         assert.equal(submitted.length, 1);
         pager.dispose();
     });

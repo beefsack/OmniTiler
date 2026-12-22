@@ -518,7 +518,7 @@ describe("extension enable/disable sequencing", () => {
                     rev: string;
                     pager: Array<{
                         out: string;
-                        workspaces: Array<{ id: string; label: string; current: boolean; trailing?: boolean }>;
+                        workspaces: Array<{ id: string; ordinal: number; label: string; current: boolean; trailing?: boolean }>;
                     }>;
                 };
                 const rowsNow = workspaceRows(parsed);
@@ -536,7 +536,7 @@ describe("extension enable/disable sequencing", () => {
                     targetOut = outRow.out;
                     targetId = wsRow.id;
                     targetBind = rowsNow.find((row) => row.id === wsRow.id)?.bind ?? "";
-                    targetLabel = wsRow.trailing === true ? `${wsRow.label} (new)` : wsRow.label;
+                    targetLabel = wsRow.trailing === true ? `Workspace ${wsRow.ordinal} (spare)` : `Workspace ${wsRow.ordinal}`;
                 }
                 const itemNow = entry.menu.items.find((candidate) => candidate.label?.text === targetLabel);
                 if (itemNow !== undefined && itemNow !== renderedItem) {
@@ -651,7 +651,7 @@ describe("extension enable/disable sequencing", () => {
             const boundNonCurrent = (): { out: string; id: string; label: string } => {
                 const reply = lastCaptureReply(replies);
                 const presentation = reply["presentation"] as {
-                    pager: Array<{ out: string; workspaces: Array<{ id: string; label: string; current: boolean; trailing?: boolean }> }>;
+                    pager: Array<{ out: string; workspaces: Array<{ id: string; ordinal: number; label: string; current: boolean; trailing?: boolean }> }>;
                 };
                 const rowsNow = workspaceRows(reply);
                 for (const outRow of presentation.pager) {
@@ -660,7 +660,7 @@ describe("extension enable/disable sequencing", () => {
                             return {
                                 out: outRow.out,
                                 id: wsRow.id,
-                                label: wsRow.trailing === true ? `${wsRow.label} (new)` : wsRow.label,
+                                label: wsRow.trailing === true ? `Workspace ${wsRow.ordinal} (spare)` : `Workspace ${wsRow.ordinal}`,
                             };
                         }
                     }

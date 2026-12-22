@@ -82,11 +82,11 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::core::GUID;
 
 use crate::tray::{
-    FIRST_RUN_TITLE, OutputMenuGroup, TASKBAR_CREATED_MESSAGE, TRAY_CALLBACK_MESSAGE,
-    TRAY_WINDOW_CLASS, ToggleScope, TrayIconState, WorkspaceMenu, WorkspaceMenuRow, first_run_body,
-    menu_items, status_line,
+    FIRST_RUN_TITLE, TASKBAR_CREATED_MESSAGE, TRAY_CALLBACK_MESSAGE, TRAY_WINDOW_CLASS,
+    ToggleScope, TrayIconState, WorkspaceMenu, first_run_body, menu_items, status_line,
 };
 use crate::tray_pager::SelectScope;
+use tiler_core::app_menu::{AppMenuOutput, AppMenuWorkspace, AppMenuWorkspaceTarget};
 
 type DynError = Box<dyn std::error::Error>;
 
@@ -919,9 +919,12 @@ struct MenuSnapshot {
     /// Output groups for the shared menu, captured from the focused-output
     /// pager state: at most one group (the genuine focused output, the
     /// current selection limit), omitted entirely when that output is
-    /// unknown. The heading label is the output key verbatim, matching
-    /// the GNOME host's heading supply.
-    groups: Vec<OutputMenuGroup>,
+    /// unknown or has no workspaces.
+    groups: Vec<AppMenuOutput>,
+    /// Opaque workspace ids captured beside `groups`, parallel by
+    /// input group and row: the routing identity a picked
+    /// `workspace_index` resolves through.
+    workspace_ids: Vec<Vec<String>>,
     stop: Arc<AtomicBool>,
     stop_poll: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     toggle: Arc<Mutex<Option<ToggleScope>>>,
@@ -938,21 +941,37 @@ fn snapshot_of(inner: &Inner) -> MenuSnapshot {
     // group. Every rendered row is selectable (existing behaviour); the
     // active row is the synced pager-active workspace. Ids without an
     // output cannot route a pick, so they render no group.
-    let groups = match (&inner.pager_output, inner.pager_ids.is_empty()) {
-        (Some(output), false) => vec![OutputMenuGroup {
-            output: output.clone(),
-            heading: output.clone(),
-            workspaces: inner
-                .pager_ids
-                .iter()
-                .map(|id| WorkspaceMenuRow {
-                    id: id.clone(),
-                    active: inner.pager_active.as_deref() == Some(id.as_str()),
-                    selectable: true,
-                })
-                .collect(),
-        }],
-        _ => Vec::new(),
+    //
+    // Facts this source can send: the focused output key, and the
+    // live logical-ring workspace ids in ring order -- the positional
+    // `Numbered` ordinal is the same 1-based number the taskbar pager
+    // glyphs and the tray ordinal chip render. No origin or primary
+    // fact is synced to the tray: `origin` stays `None` (core orders
+    // unknown-origin groups by key only; inert for this single group)
+    // and `primary` stays false. The roster has no occupancy or
+    // trailing-spare evidence and supplies no append or fullscreen slot.
+    let (groups, workspace_ids) = match (&inner.pager_output, inner.pager_ids.is_empty()) {
+        (Some(output), false) => (
+            vec![AppMenuOutput {
+                key: output.clone(),
+                origin: None,
+                primary: false,
+                workspaces: inner
+                    .pager_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| AppMenuWorkspace {
+                        target: AppMenuWorkspaceTarget::Numbered(index as u32 + 1),
+                        occupancy_unknown: false,
+                        spare: false,
+                        active: inner.pager_active.as_deref() == Some(id.as_str()),
+                        selectable: true,
+                    })
+                    .collect(),
+            }],
+            vec![inner.pager_ids.clone()],
+        ),
+        _ => (Vec::new(), Vec::new()),
     };
     MenuSnapshot {
         conflict_empty: inner.conflict_empty,
@@ -960,6 +979,7 @@ fn snapshot_of(inner: &Inner) -> MenuSnapshot {
         workspace_current: inner.workspace_current,
         workspace_default: inner.workspace_default,
         groups,
+        workspace_ids,
         stop: Arc::clone(&inner.stop),
         stop_poll: inner.stop_poll.clone(),
         toggle: Arc::clone(&inner.toggle),
@@ -1010,6 +1030,7 @@ fn show_menu(hwnd: HWND) {
                 label,
                 enabled,
                 checked,
+                ..
             } => {
                 let pager_row = id
                     .checked_sub(crate::tray_pager::MENU_ID_WORKSPACE_FIRST)
@@ -1134,11 +1155,21 @@ fn show_menu(hwnd: HWND) {
     }) || snap.stop.load(Ordering::SeqCst)
         || terminal_stop_requested();
     let toggle_available = snap.workspace_current_raw.is_some() && snap.workspace_scope.is_some();
+    // The picked row's core workspace index, off the rendered items:
+    // the pick routes by this index, never by display position.
+    let picked_workspace_index = items.iter().find_map(|item| match item {
+        crate::tray::MenuItem::Command {
+            id,
+            workspace_index: Some(index),
+            ..
+        } if *id == picked => Some(*index),
+        _ => None,
+    });
     let decision = crate::tray::resolve_menu_pick_with_pager(
         picked,
         stop_during,
         toggle_available,
-        workspace_count,
+        picked_workspace_index,
     );
     match decision {
         crate::tray::MenuPickOutcome::SpawnSettings => {
@@ -1179,15 +1210,22 @@ fn show_menu(hwnd: HWND) {
                 }));
             });
         }
-        crate::tray::MenuPickOutcome::SelectWorkspace { index } => {
-            // Flat render-order index back to its exact (output,
+        crate::tray::MenuPickOutcome::SelectWorkspace { workspace_index } => {
+            // Core workspace index back to its exact (output,
             // workspace) identity; the stale-scope fence at dispatch
-            // refuses anything the live state no longer matches.
-            if let Some((output, workspace)) =
-                crate::tray::workspace_identity_at(&snap.groups, index)
-                && let Ok(mut guard) = snap.select.lock()
+            // refuses anything the live state no longer matches. The
+            // scope ordinal stays the row's 1-based ring position.
+            if let Some((output, workspace)) = crate::tray::workspace_identity_at(
+                &snap.groups,
+                &snap.workspace_ids,
+                workspace_index,
+            ) && let Ok(mut guard) = snap.select.lock()
             {
-                *guard = Some(SelectScope::new(output, workspace, index as u32 + 1));
+                *guard = Some(SelectScope::new(
+                    output,
+                    workspace,
+                    workspace_index.1 as u32 + 1,
+                ));
             }
         }
         crate::tray::MenuPickOutcome::Noop => {}

@@ -1,8 +1,8 @@
 {
-  "description": "Shared app menu conformance (docs/decisions/settings.md#shared-app-menu): input state to ordered flattened rows {kind,label,enabled,checked}. Conflict, status, output and workspace labels are host-supplied example text rendered verbatim; core mints only the platform-neutral current, default, Settings and Quit labels plus the Status unavailable fallback. Hosts map dynamic output/workspace rows in order.",
+  "description": "Shared app menu conformance (docs/decisions/settings.md#shared-app-menu): input state to ordered flattened rows {kind,label,enabled,checked,separatorBefore,workspaceIndex}. Conflict and status labels are host-supplied example text rendered verbatim; core mints the current, default, Settings and Quit labels plus the Status unavailable fallback, the Display N output headings, and the workspace labels from the structured targets: Workspace N, Workspace N (occupancy unknown), Workspace N (spare) (unknown wins when both apply), New workspace, New workspace (occupancy unknown) (disabled), and Fullscreen. Outputs are shown in display order (known origin by x, then y, then primary first, then key; unknown origins last by key), empty groups are not shown, headings appear only when two or more groups are shown, separatorBefore marks the current row, the first row of each shown group, and the settings row, and workspaceIndex is [original input group index, row index] on workspace rows.",
   "cases": [
     {
-      "name": "known-tiled-multiple-outputs",
+      "name": "single-group-no-heading-with-separators",
       "input": {
         "conflictLabel": null,
         "statusLabel": "Status: Enabled (example)",
@@ -10,18 +10,13 @@
         "defaultTiled": true,
         "outputs": [
           {
-            "label": "Example output 1",
+            "key": "hdmi-1",
+            "origin": [0, 0],
+            "primary": true,
             "workspaces": [
-              { "label": "Example workspace 1", "active": true, "selectable": true },
-              { "label": "Example workspace 2", "active": false, "selectable": true },
-              { "label": "Example workspace 3", "active": false, "selectable": false }
-            ]
-          },
-          {
-            "label": "Example output 2",
-            "workspaces": [
-              { "label": "Example workspace 1", "active": false, "selectable": true },
-              { "label": "Example workspace 2", "active": true, "selectable": false }
+              { "target": 1, "occupancyUnknown": false, "spare": false, "active": true, "selectable": true },
+              { "target": 2, "occupancyUnknown": false, "spare": false, "active": false, "selectable": true },
+              { "target": "append", "occupancyUnknown": false, "spare": false, "active": false, "selectable": true }
             ]
           }
         ],
@@ -29,52 +24,186 @@
         "quitSupported": false
       },
       "expected": [
-        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false },
-        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": true },
-        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true },
-        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false },
-        { "kind": "output", "label": "Example output 1", "enabled": false, "checked": false },
-        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": true },
-        { "kind": "workspace", "label": "Example workspace 2", "enabled": true, "checked": false },
-        { "kind": "workspace", "label": "Example workspace 3", "enabled": false, "checked": false },
-        { "kind": "output", "label": "Example output 2", "enabled": false, "checked": false },
-        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": false },
-        { "kind": "workspace", "label": "Example workspace 2", "enabled": false, "checked": true },
-        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false }
+        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": true, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 1", "enabled": true, "checked": true, "separatorBefore": true, "workspaceIndex": [0, 0] },
+        { "kind": "workspace", "label": "Workspace 2", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 1] },
+        { "kind": "workspace", "label": "New workspace", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 2] },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null }
       ]
     },
     {
-      "name": "conflict-floating-default-with-quit",
+      "name": "ordered-displays-coordinate-primary-key-ties",
       "input": {
-        "conflictLabel": "Conflicting example settings...",
+        "conflictLabel": null,
         "statusLabel": "Status: Enabled (example)",
         "currentTiled": false,
         "defaultTiled": false,
         "outputs": [
           {
-            "label": "Example output 1",
+            "key": "beta",
+            "origin": [1920, 0],
+            "primary": false,
             "workspaces": [
-              { "label": "Example workspace 1", "active": true, "selectable": true }
+              { "target": 7, "occupancyUnknown": false, "spare": false, "active": false, "selectable": true }
             ]
+          },
+          {
+            "key": "alpha",
+            "origin": [0, 0],
+            "primary": false,
+            "workspaces": [
+              { "target": 3, "occupancyUnknown": false, "spare": false, "active": true, "selectable": true }
+            ]
+          },
+          {
+            "key": "zeta",
+            "origin": [0, 0],
+            "primary": true,
+            "workspaces": [
+              { "target": 12, "occupancyUnknown": false, "spare": false, "active": false, "selectable": true }
+            ]
+          },
+          {
+            "key": "mid",
+            "origin": [0, 1080],
+            "primary": false,
+            "workspaces": [
+              { "target": 2, "occupancyUnknown": false, "spare": false, "active": false, "selectable": false }
+            ]
+          },
+          {
+            "key": "gamma",
+            "origin": [0, 0],
+            "primary": false,
+            "workspaces": [
+              { "target": 9, "occupancyUnknown": false, "spare": false, "active": false, "selectable": true }
+            ]
+          },
+          {
+            "key": "empty-head",
+            "origin": [-500, 0],
+            "primary": true,
+            "workspaces": []
           }
         ],
         "settingsAvailable": true,
         "quitSupported": true
       },
       "expected": [
-        { "kind": "conflict", "label": "Conflicting example settings...", "enabled": true, "checked": false },
-        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false },
-        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false },
-        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": false },
-        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": true },
-        { "kind": "output", "label": "Example output 1", "enabled": false, "checked": false },
-        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": true },
-        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false },
-        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false }
+        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "output", "label": "Display 1", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 12", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [2, 0] },
+        { "kind": "output", "label": "Display 2", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 3", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": [1, 0] },
+        { "kind": "output", "label": "Display 3", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 9", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [4, 0] },
+        { "kind": "output", "label": "Display 4", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 2", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": [3, 0] },
+        { "kind": "output", "label": "Display 5", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 7", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 0] },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null }
       ]
     },
     {
-      "name": "unknown-state-settings-unavailable",
+      "name": "unknown-origin-displays-last-by-key",
+      "input": {
+        "conflictLabel": null,
+        "statusLabel": "Status: Enabled (example)",
+        "currentTiled": true,
+        "defaultTiled": true,
+        "outputs": [
+          {
+            "key": "b-unknown",
+            "origin": null,
+            "primary": true,
+            "workspaces": [
+              { "target": 5, "occupancyUnknown": false, "spare": false, "active": false, "selectable": true }
+            ]
+          },
+          {
+            "key": "z-known",
+            "origin": [500, 500],
+            "primary": false,
+            "workspaces": [
+              { "target": 8, "occupancyUnknown": false, "spare": false, "active": true, "selectable": true }
+            ]
+          },
+          {
+            "key": "a-unknown",
+            "origin": null,
+            "primary": false,
+            "workspaces": [
+              { "target": 4, "occupancyUnknown": false, "spare": false, "active": false, "selectable": true }
+            ]
+          }
+        ],
+        "settingsAvailable": true,
+        "quitSupported": false
+      },
+      "expected": [
+        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": true, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "output", "label": "Display 1", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 8", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": [1, 0] },
+        { "kind": "output", "label": "Display 2", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 4", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [2, 0] },
+        { "kind": "output", "label": "Display 3", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 5", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 0] },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null }
+      ]
+    },
+    {
+      "name": "unknown-spare-precedence-and-append-forms",
+      "input": {
+        "conflictLabel": null,
+        "statusLabel": "Status: Enabled (example)",
+        "currentTiled": false,
+        "defaultTiled": true,
+        "outputs": [
+          {
+            "key": "only",
+            "origin": [0, 0],
+            "primary": true,
+            "workspaces": [
+              { "target": 4, "occupancyUnknown": true, "spare": false, "active": true, "selectable": true },
+              { "target": 5, "occupancyUnknown": false, "spare": true, "active": false, "selectable": true },
+              { "target": 6, "occupancyUnknown": true, "spare": true, "active": false, "selectable": true },
+              { "target": "append", "occupancyUnknown": false, "spare": false, "active": false, "selectable": true },
+              { "target": "append", "occupancyUnknown": true, "spare": false, "active": true, "selectable": true },
+              { "target": "append", "occupancyUnknown": true, "spare": true, "active": false, "selectable": false },
+              { "target": "fullscreen", "occupancyUnknown": true, "spare": true, "active": false, "selectable": true }
+            ]
+          }
+        ],
+        "settingsAvailable": true,
+        "quitSupported": false
+      },
+      "expected": [
+        { "kind": "status", "label": "Status: Enabled (example)", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 4 (occupancy unknown)", "enabled": true, "checked": true, "separatorBefore": true, "workspaceIndex": [0, 0] },
+        { "kind": "workspace", "label": "Workspace 5 (spare)", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 1] },
+        { "kind": "workspace", "label": "Workspace 6 (occupancy unknown)", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 2] },
+        { "kind": "workspace", "label": "New workspace", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 3] },
+        { "kind": "workspace", "label": "New workspace (occupancy unknown)", "enabled": false, "checked": true, "separatorBefore": false, "workspaceIndex": [0, 4] },
+        { "kind": "workspace", "label": "New workspace (occupancy unknown)", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 5] },
+        { "kind": "workspace", "label": "Fullscreen", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": [0, 6] },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null }
+      ]
+    },
+    {
+      "name": "unknown-state-conflict-empty-groups-not-shown",
       "input": {
         "conflictLabel": "Conflicting example settings...",
         "statusLabel": null,
@@ -82,26 +211,38 @@
         "defaultTiled": null,
         "outputs": [
           {
-            "label": "Example output 1",
+            "key": "empty-known",
+            "origin": [-100, 0],
+            "primary": true,
+            "workspaces": []
+          },
+          {
+            "key": "shown",
+            "origin": [10, 10],
+            "primary": false,
             "workspaces": [
-              { "label": "Example workspace 1", "active": true, "selectable": true },
-              { "label": "Example workspace 2", "active": false, "selectable": false }
+              { "target": 1, "occupancyUnknown": false, "spare": false, "active": true, "selectable": false }
             ]
+          },
+          {
+            "key": "empty-unknown",
+            "origin": null,
+            "primary": false,
+            "workspaces": []
           }
         ],
         "settingsAvailable": false,
-        "quitSupported": false
+        "quitSupported": true
       },
       "expected": [
-        { "kind": "conflict", "label": "Conflicting example settings...", "enabled": false, "checked": false },
-        { "kind": "status", "label": "Status unavailable", "enabled": false, "checked": false },
-        { "kind": "current", "label": "Tile current workspace", "enabled": false, "checked": false },
-        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": false, "checked": false },
-        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": false, "checked": false },
-        { "kind": "output", "label": "Example output 1", "enabled": false, "checked": false },
-        { "kind": "workspace", "label": "Example workspace 1", "enabled": true, "checked": true },
-        { "kind": "workspace", "label": "Example workspace 2", "enabled": false, "checked": false },
-        { "kind": "settings", "label": "Settings...", "enabled": false, "checked": false }
+        { "kind": "conflict", "label": "Conflicting example settings...", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "status", "label": "Status unavailable", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "current", "label": "Tile current workspace", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "workspace", "label": "Workspace 1", "enabled": false, "checked": true, "separatorBefore": true, "workspaceIndex": [1, 0] },
+        { "kind": "settings", "label": "Settings...", "enabled": false, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null }
       ]
     },
     {
@@ -116,12 +257,12 @@
         "quitSupported": true
       },
       "expected": [
-        { "kind": "status", "label": "Status unavailable", "enabled": false, "checked": false },
-        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false },
-        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true },
-        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false },
-        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false },
-        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false }
+        { "kind": "status", "label": "Status unavailable", "enabled": false, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "current", "label": "Tile current workspace", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "default-tiled", "label": "New workspaces: Tiled", "enabled": true, "checked": true, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "default-floating", "label": "New workspaces: Floating", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null },
+        { "kind": "settings", "label": "Settings...", "enabled": true, "checked": false, "separatorBefore": true, "workspaceIndex": null },
+        { "kind": "quit", "label": "Quit", "enabled": true, "checked": false, "separatorBefore": false, "workspaceIndex": null }
       ]
     }
   ]

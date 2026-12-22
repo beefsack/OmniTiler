@@ -1025,7 +1025,7 @@ impl DbusMenu {
 
     fn row_item(&self, row: &AppMenuRow<'_>) -> MenuLayout {
         let mut properties = HashMap::from([
-            ("label".to_owned(), owned_string(row.label)),
+            ("label".to_owned(), owned_string(row.label.as_ref())),
             ("enabled".to_owned(), OwnedValue::from(row.enabled)),
             ("visible".to_owned(), OwnedValue::from(true)),
         ]);

@@ -189,11 +189,17 @@ export default class OmnitilerExtension extends Extension {
         // even if the replacement generation rebinds the same
         // logical id on the same output.
         const pagerGeneration = (): number => state.settingsGeneration;
+        // One strip host for both pager surfaces: its geometry
+        // reads the held output rows, so the menu adds no
+        // capture and no probe of its own. (No cached primary id
+        // exists at this source, so the menu claims none.)
+        const stripHost = pagerStripHost(state);
         const topBarPager = new GnomeTopBarPager({
             logger: state.log,
             workspaceBound: pagerWorkspaceBound,
             onWorkspaceActivate: pagerOnWorkspaceActivate,
             generation: pagerGeneration,
+            outputGeometries: stripHost.outputGeometries,
             // Shared app-menu host facts and presses: status,
             // conflict, current and default tiling read live at
             // every render; the toggle press re-enters the
@@ -216,7 +222,6 @@ export default class OmnitilerExtension extends Extension {
                 void error;
             }
         };
-        const stripHost = pagerStripHost(state);
         // Own-settings visibility preferences (schema defaults
         // true): an unreadable read keeps the shipped default
         // rather than hiding the strip on a settings hiccup.

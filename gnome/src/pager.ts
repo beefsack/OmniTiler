@@ -3,11 +3,16 @@
 // status rows, current-workspace and new-workspace-default
 // toggles, the core presentation `pager` rows grouped by output,
 // and the Settings entry (Quit stays absent on GNOME). This
-// module owns no workspace policy: rows, active state, occupancy
-// and labels are rendered verbatim from the supplied
-// WorldPresentationPagerOutput[] and issuing revision, all
-// grouping/active state is core-authored, and no occupancy is
-// derived here. Workspace rows activate only when the host proves
+// module owns no workspace policy: rows and active state come
+// from the supplied WorldPresentationPagerOutput[] and issuing
+// revision, all grouping/active state is core-authored, and no
+// occupancy is derived here. Label text, group order and
+// separators are minted by the shared app-menu definition from
+// structured facts (ordinal, trailing spare, cached monitor
+// geometry when the host wires it); no primary fact exists at
+// this source, so groups are never marked primary. The wire workspace
+// label is never parsed or shown.
+// Workspace rows activate only when the host proves
 // the rendered identity bound (accepted-reply bindings) and an
 // activator is wired: the item captures the revision actually
 // rendered plus the row's exact output/logical identity at rebuild
@@ -40,9 +45,9 @@ import {
 } from "../../ts/world-client/src/index";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { appMenuRows, type AppMenuHostState, type AppMenuInput } from "./app-menu";
+import type { PagerOutputGeometry } from "./pager-layout";
 
 const PANEL_ROLE = "omnitiler-pager";
-const TRAILING_MARK = " (new)";
 
 // Synchronous readiness probe for capability declaration: true only
 // when every surface this module touches exists. Callers read this
@@ -101,6 +106,12 @@ export interface GnomeTopBarPagerOptions {
     // if the new generation rebinds the same logical identity.
     // Absent provider means no host generation fence.
     readonly generation?: () => number;
+    // Cached full monitor geometries by output (the same held
+    // state.outputs rows the strip reads; no capture is added).
+    // Supplying them lets the shared definition order groups by
+    // left-to-right origin; absent or unusable, a group's
+    // position is unknown and it sorts by key after known ones.
+    readonly outputGeometries?: () => ReadonlyMap<string, PagerOutputGeometry>;
     // Bundled symbolic icon file (extension dir/icons). When the
     // host supplies it, the panel button paints it via a file icon;
     // absent or unusable, the themed symbolic fallback paints.
@@ -126,6 +137,7 @@ export class GnomeTopBarPager {
     private readonly workspaceBound: GnomeTopBarPagerOptions["workspaceBound"];
     private readonly onWorkspaceActivate: GnomeTopBarPagerOptions["onWorkspaceActivate"];
     private readonly generation: GnomeTopBarPagerOptions["generation"];
+    private readonly outputGeometries: GnomeTopBarPagerOptions["outputGeometries"];
     private readonly iconPath: string | undefined;
     private readonly menuState: GnomeTopBarPagerOptions["menuState"];
     private readonly onToggleCurrentWorkspace: GnomeTopBarPagerOptions["onToggleCurrentWorkspace"];
@@ -157,6 +169,7 @@ export class GnomeTopBarPager {
         this.workspaceBound = options.workspaceBound;
         this.onWorkspaceActivate = options.onWorkspaceActivate;
         this.generation = options.generation;
+        this.outputGeometries = options.outputGeometries;
         this.iconPath = options.iconPath;
         this.menuState = options.menuState;
         this.onToggleCurrentWorkspace = options.onToggleCurrentWorkspace;
@@ -257,16 +270,15 @@ export class GnomeTopBarPager {
     }
 
     // Passive rendering: redraw only when what actually paints or
-    // acts changes. The fingerprint covers the host generation,
-    // the full shared-menu input (host conflict, status and
-    // tiling facts plus rendered output/workspace labels, active
-    // state and actionability), and the flat workspace identity
-    // list in render order - never the issuing revision itself,
-    // ordinals, occupancy or frame evidence - so a bumped
-    // revision with identical visible rows and identical identity
-    // skips the rebuild and the rendered rows keep the stamp they
-    // were drawn with, while an identity, binding or host-state
-    // change rebuilds even under the same label. A workspace row
+    // acts changes. The fingerprint covers the host generation
+    // and the visible shared rows (kind/label/enabled/checked/
+    // separatorBefore), with each workspace row represented by
+    // its exact original (output, workspace id) identity - never
+    // the raw input geometry/indices or the issuing revision, so
+    // a geometry shift that leaves the rendered order, paint and
+    // routes untouched keeps the drawn rows and their stamps,
+    // while an identity, binding or host-state change rebuilds
+    // even under the same label. A workspace row
     // is actionable (reactive, focusable, activation-wired) only
     // when the rendered revision is a canonical counter, both ids
     // are opaque, the host proves the identity bound, the host
@@ -283,10 +295,7 @@ export class GnomeTopBarPager {
         const revValid = isCanonicalU64(rev);
         const renderGeneration = this.readGeneration();
         const hostState = this.readMenuState();
-        // One flat identity list in render order, built once:
-        // it feeds both the fingerprint and the row-to-identity
-        // cursor during the rebuild.
-        const flatWs: Array<{ readonly out: string; readonly wsId: string; readonly current: boolean }> = [];
+        const geometries = this.readGeometries();
         const outputsInput: AppMenuInput["outputs"][number][] = [];
         for (const output of rows) {
             const workspacesInput: Array<AppMenuInput["outputs"][number]["workspaces"][number]> = [];
@@ -297,21 +306,58 @@ export class GnomeTopBarPager {
                     && isOpaqueId(output.out)
                     && isOpaqueId(ws.id)
                     && this.workspaceIsBound(output.out, ws.id);
-                flatWs.push({ out: output.out, wsId: ws.id, current: ws.current === true });
+                // The wire carries occupied as a known boolean (no
+                // unknown state at this source), so occupancy is
+                // never claimed unknown here; label text mints
+                // from ordinal + trailing, never from ws.label.
                 workspacesInput.push({
-                    label: ws.trailing ? `${ws.label}${TRAILING_MARK}` : ws.label,
+                    target: ws.ordinal,
+                    occupancyUnknown: false,
+                    spare: ws.trailing === true,
                     active: ws.current === true,
                     selectable: actionable,
                 });
             }
-            outputsInput.push({ label: output.out, workspaces: workspacesInput });
+            const geometry = geometries.get(output.out);
+            outputsInput.push({
+                key: output.out,
+                origin: geometry !== undefined && Number.isSafeInteger(geometry.x) && Number.isSafeInteger(geometry.y)
+                    ? [geometry.x, geometry.y]
+                    : null,
+                // No cached primary id exists at this source, so
+                // no group claims primary (ordering tie-break only).
+                primary: false,
+                workspaces: workspacesInput,
+            });
         }
         const appInput: AppMenuInput = { ...hostState, outputs: outputsInput };
         const appRows = appMenuRows(appInput);
+        // Fingerprint the visible rows only, representing each
+        // workspace row by its exact original (output.out, ws.id)
+        // identity resolved from `rows` via workspaceIndex - not
+        // the raw geometry/indices in the input, so a shifted
+        // geometry that changes neither order nor paint skips.
+        const visible = appRows.map((row) => {
+            let identity: readonly [string, string] | null = null;
+            if (row.kind === "workspace" && row.workspaceIndex !== null) {
+                const group = rows[row.workspaceIndex[0]];
+                const ws = group?.workspaces[row.workspaceIndex[1]];
+                if (group !== undefined && ws !== undefined) {
+                    identity = [group.out, ws.id];
+                }
+            }
+            return {
+                kind: row.kind,
+                label: row.label,
+                enabled: row.enabled,
+                checked: row.checked,
+                separatorBefore: row.separatorBefore,
+                identity,
+            };
+        });
         const next = [
             `gen=${renderGeneration}`,
-            JSON.stringify(appInput),
-            JSON.stringify(flatWs),
+            JSON.stringify(visible),
         ].join("\n");
         if (next === this.fingerprint) {
             return;
@@ -332,35 +378,15 @@ export class GnomeTopBarPager {
             menu.removeAll();
             const pending: Array<{ readonly item: PopupMenuItemLike; readonly out: string; readonly wsId: string }> = [];
             const pendingActions: Array<{ readonly item: PopupMenuItemLike; readonly fire: () => void }> = [];
-            // Cursor over the flat identity list built for the
-            // fingerprint above; the shared rows walk the same
-            // order, so each workspace row joins back to its
-            // captured identity.
-            let wsCursor = 0;
-            // Group separators are visual only: conflict/status,
-            // the tiling toggles, one group per output, then
-            // Settings/Quit. No separator leads the menu.
-            let group = -1;
-            let outputGroup = 1;
+            // Separators come from the shared rows'
+            // separatorBefore flags: before the current row, the
+            // first row of each shown output group (heading, or
+            // first workspace when the single heading is omitted),
+            // and the settings row. No separator leads the menu.
+            let renderedAny = false;
             for (const row of appRows) {
-                let rowGroup: number;
-                if (row.kind === "conflict" || row.kind === "status") {
-                    rowGroup = 0;
-                } else if (row.kind === "current" || row.kind === "default-tiled" || row.kind === "default-floating") {
-                    rowGroup = 1;
-                } else if (row.kind === "output") {
-                    outputGroup += 1;
-                    rowGroup = outputGroup;
-                } else if (row.kind === "workspace") {
-                    rowGroup = outputGroup;
-                } else {
-                    rowGroup = 999;
-                }
-                if (rowGroup !== group) {
-                    if (group !== -1) {
-                        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-                    }
-                    group = rowGroup;
+                if (row.separatorBefore && renderedAny) {
+                    menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 }
                 // One construction path for every actionable row
                 // kind: reactivity comes from the shared row's
@@ -369,7 +395,15 @@ export class GnomeTopBarPager {
                 // inert), ornament is DOT for the default radios
                 // and CHECK elsewhere, and the press callback is
                 // armed after the rebuild under the menu fence.
-                const identity = row.kind === "workspace" ? flatWs[wsCursor++] : undefined;
+                const routeGroup = row.kind === "workspace" && row.workspaceIndex !== null
+                    ? rows[row.workspaceIndex[0]]
+                    : undefined;
+                const routeWs = routeGroup !== undefined && row.workspaceIndex !== null
+                    ? routeGroup.workspaces[row.workspaceIndex[1]]
+                    : undefined;
+                const identity = routeGroup !== undefined && routeWs !== undefined
+                    ? { out: routeGroup.out, wsId: routeWs.id }
+                    : undefined;
                 let fire: (() => void) | undefined;
                 if (row.kind === "conflict" || row.kind === "settings") {
                     fire = (): void => {
@@ -441,6 +475,7 @@ export class GnomeTopBarPager {
                     pendingActions.push({ item, fire });
                 }
                 menu.addMenuItem(item);
+                renderedAny = true;
             }
             // Rebuild succeeded: arm the new callbacks under a
             // fresh generation. A failure while arming retires
@@ -484,6 +519,19 @@ export class GnomeTopBarPager {
         } catch (error) {
             void error;
             return false;
+        }
+    }
+
+    private readGeometries(): ReadonlyMap<string, PagerOutputGeometry> {
+        if (this.outputGeometries === undefined) {
+            return new Map();
+        }
+        try {
+            const geometries = this.outputGeometries();
+            return geometries instanceof Map ? geometries : new Map();
+        } catch (error) {
+            void error;
+            return new Map();
         }
     }
 

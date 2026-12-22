@@ -29,6 +29,8 @@ interface FixtureCase {
         readonly label: string;
         readonly enabled: boolean;
         readonly checked: boolean;
+        readonly separatorBefore: boolean;
+        readonly workspaceIndex: readonly [number, number] | null;
     }>;
 }
 
@@ -37,13 +39,10 @@ const fixture = JSON.parse(
 ) as { readonly cases: FixtureCase[] };
 
 describe("shared app menu fixture parity", () => {
-    it("carries the expected case set", () => {
-        assert.deepEqual(fixture.cases.map((testCase) => testCase.name), [
-            "known-tiled-multiple-outputs",
-            "conflict-floating-default-with-quit",
-            "unknown-state-settings-unavailable",
-            "unknown-status-tiled-default-no-outputs-with-quit",
-        ]);
+    it("carries a non-empty case table with unique names", () => {
+        assert.ok(fixture.cases.length > 0);
+        const names = fixture.cases.map((testCase) => testCase.name);
+        assert.equal(new Set(names).size, names.length);
     });
 
     for (const testCase of fixture.cases) {

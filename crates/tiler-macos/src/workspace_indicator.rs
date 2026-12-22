@@ -67,6 +67,8 @@
 //! [`crate::runtime_types::ClaimedSelect`]), so an ordinal is never
 //! interpreted against a different generation there either.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::runtime_types::InputSemanticAction;
@@ -489,6 +491,70 @@ pub struct IndicatorProjection {
     /// never guessed: the menu toggle disables itself instead of offering
     /// a mode the reply does not name.
     pub tiling: Option<tiler_core::world_report::TilingMode>,
+    /// Menu-only output geometry facts from the same projection cycle's
+    /// display snapshot, in rendered-group order. The shared menu sorts known-origin
+    /// groups by position and unknown-origin groups by key, so these
+    /// facts ride the projection itself: the change-only driver
+    /// compares whole projections, hence any origin/primary change
+    /// (display moved, stacked, or primary changed) rebuilds the menu
+    /// even when every row is otherwise identical. Empty for
+    /// single-display (one group needs no ordering), legacy, hidden,
+    /// and diagnostic projections that carry no snapshot facts.
+    /// Never read by the strip glyphs or click identity.
+    pub menu_outputs: Vec<IndicatorMenuOutput>,
+}
+
+/// One output group's menu geometry facts: the stable output `key`
+/// plus its top-down origin and primary verdict for core group
+/// ordering. Carried on [`IndicatorProjection::menu_outputs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndicatorMenuOutput {
+    pub key: String,
+    pub origin: Option<(i32, i32)>,
+    pub primary: bool,
+}
+
+/// Exact `i32` for a finite integral `f64` inside the `i32` range,
+/// else `None` - never truncated or rounded.
+fn exact_i32(value: f64) -> Option<i32> {
+    if value.is_finite()
+        && value.fract() == 0.0
+        && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)
+    {
+        Some(value as i32)
+    } else {
+        None
+    }
+}
+
+/// Menu geometry facts for one display from the same cycle's AppKit
+/// snapshot. Frame y is a bottom-left origin growing up, so ordering
+/// compares top-lefts via the established
+/// [`crate::topology::appkit_to_cg_y`] conversion
+/// (`primary_h - (frame.y + frame.h)`; callers pass the snapshot's
+/// primary height, or a common `0.0` datum when none is known -
+/// enough for ordering either way), exact-checked after conversion
+/// so an overflow is unknown rather than clamped. `primary` is the
+/// established topology fact (frame origin exactly `(0, 0)`). A
+/// non-finite, fractional, or out-of-range coordinate reports
+/// `origin: None` (unknown-origin group, ordered by key) - never a
+/// truncated fact.
+#[must_use]
+fn menu_output_for_display(
+    key: &str,
+    display: &crate::ffi::NsDisplay,
+    primary_h: f64,
+) -> IndicatorMenuOutput {
+    let top_y = crate::topology::appkit_to_cg_y(display.frame.y, display.frame.h, primary_h);
+    let origin = match (exact_i32(display.frame.x), top_y.and_then(exact_i32)) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    };
+    IndicatorMenuOutput {
+        key: key.to_owned(),
+        origin,
+        primary: display.frame.x == 0.0 && display.frame.y == 0.0,
+    }
 }
 
 /// The detached-fullscreen evidence admitted for one output's pager
@@ -541,6 +607,7 @@ pub fn project_indicator(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     if display_count != 1 {
@@ -552,6 +619,7 @@ pub fn project_indicator(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     let current_position = spaces
@@ -590,6 +658,7 @@ pub fn project_indicator(
         // Native-order rows carry no core reply: the retained planner
         // mode is unproven here, never inferred from the native order.
         tiling: None,
+        menu_outputs: Vec::new(),
     })
 }
 
@@ -832,6 +901,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     if display_count != 1 {
@@ -843,6 +913,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     if screens.len() != 1 {
@@ -855,6 +926,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     let screen = &screens[0];
@@ -865,6 +937,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     // The exact live detached surface plus the coherent reply's unique
@@ -914,6 +987,7 @@ pub fn project_core_indicator_with_unhomed(
                     title: String::new(),
                     rows: Vec::new(),
                     tiling: None,
+                    menu_outputs: Vec::new(),
                 });
             }
         }
@@ -977,6 +1051,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     // A valid unhomed detached group has no Desktop current by
@@ -996,6 +1071,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     if mode == IndicatorMode::Current
@@ -1014,6 +1090,7 @@ pub fn project_core_indicator_with_unhomed(
             title: String::new(),
             rows: Vec::new(),
             tiling: None,
+            menu_outputs: Vec::new(),
         });
     }
     for (index, row) in rows.iter_mut().enumerate() {
@@ -1034,6 +1111,7 @@ pub fn project_core_indicator_with_unhomed(
         title: current_ordinal.map_or_else(String::new, |ordinal| ordinal.to_string()),
         rows,
         tiling,
+        menu_outputs: Vec::new(),
     })
 }
 
@@ -1372,6 +1450,7 @@ pub fn project_grouped_core_indicator_with_unhomed(
         title: String::new(),
         rows: Vec::new(),
         tiling: None,
+        menu_outputs: Vec::new(),
     };
     if mode == IndicatorMode::Off {
         return Ok(hidden("disabled by configuration".to_owned()));
@@ -1395,6 +1474,10 @@ pub fn project_grouped_core_indicator_with_unhomed(
         Err(reason) => return Ok(hidden(reason)),
     };
     let mut projected: Vec<IndicatorRow> = Vec::new();
+    let mut menu_outputs: Vec<IndicatorMenuOutput> = Vec::new();
+    // Common datum for top-left ordering: the snapshot's primary
+    // height when proven, else 0.0 (ordering is datum-invariant).
+    let primary_h = crate::topology::primary_height(ns).unwrap_or(0.0);
     let mut groups = 0usize;
     let mut only_group: Option<(usize, Option<tiler_core::world_report::TilingMode>)> = None;
     for index in order {
@@ -1645,6 +1728,9 @@ pub fn project_grouped_core_indicator_with_unhomed(
             note_projection_gate(&output, live_sid, "projection-rendered-desktop");
         }
         groups += 1;
+        // This group rendered: carry its same-cycle snapshot geometry
+        // for menu ordering (never a new capture, never strip facts).
+        menu_outputs.push(menu_output_for_display(&output, display, primary_h));
         if !current_stale {
             // A valid unhomed group has no current ordinal, so it never
             // names the single-group title or tiling target.
@@ -1689,6 +1775,7 @@ pub fn project_grouped_core_indicator_with_unhomed(
         title,
         rows: projected,
         tiling,
+        menu_outputs,
     })
 }
 
@@ -2122,17 +2209,24 @@ pub enum IndicatorMenuBinding {
     Inert { notice_after: bool },
 }
 
-/// One flattened mirror-menu row borrowing its label from the shared
-/// [`tiler_core::app_menu::AppMenuInput`] the caller built (no label
-/// clones): the shared verdict (label, enabled, checked) plus its
-/// typed [`IndicatorMenuBinding`]. Workspace rows arrive in the same
-/// order as the projection rows (plus the trailing slot last, when
-/// given).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One flattened mirror-menu row carrying the shared verdict (label,
+/// enabled, checked, separator) from
+/// [`tiler_core::app_menu::app_menu_rows`] plus its typed
+/// [`IndicatorMenuBinding`]. The native renderer inserts a
+/// separator item before each row whose `separator_before` verdict
+/// is set (never as the first item). The label borrows a host-supplied label
+/// or owns a core-minted one, so this row is `Clone` but not `Copy`.
+/// Workspace rows arrive in core display order, which may differ
+/// from projection order when core sorts output groups; the portable
+/// layer consumes each core row's `workspace_index` internally to
+/// resolve its captured segment pick into the typed binding, so the
+/// row itself carries only that exact position.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndicatorMenuRow<'a> {
-    pub label: &'a str,
+    pub label: Cow<'a, str>,
     pub enabled: bool,
     pub checked: bool,
+    pub separator_before: bool,
     pub binding: IndicatorMenuBinding,
 }
 
@@ -2141,24 +2235,37 @@ pub struct IndicatorMenuRow<'a> {
 /// separate item the renderer keeps), no status source (the shared
 /// "Status unavailable" fallback renders), the state's current/default
 /// verdicts, and Quit supported through [`IndicatorQuitLatch`]. Rows
-/// group by output in first-appearance (arrangement) order under
-/// neutral `Display N` headings - never a raw output id. Each workspace
-/// label preserves the segment rules: the ordinal title with its `'?'`
-/// iff Unknown suffix, or the contextual fullscreen label; `active` is
-/// the row's current mark and `selectable` its enabled verdict. The
-/// trailing slot, when offered, joins the last group (a lone
-/// `Display 1` when no rows precede it).
+/// group by output in first-appearance order; each group's `key` is
+/// the stable core output identity (empty for legacy rows carrying
+/// neither a core nor a fullscreen output - the single-group case).
+/// Each group's origin/primary comes from `menu_outputs` (the
+/// projection's same-cycle snapshot facts, matched by key); a group
+/// with no matching fact - legacy/diagnostic rows, or a display whose
+/// origin was not exactly representable - reports unknown origin, and
+/// core orders unknown-origin groups by key alone, after any
+/// known-origin group. Each workspace supplies only
+/// structured facts - a numbered target with its ordinal,
+/// `occupancy_unknown` iff known `Unknown`, `spare` from the explicit
+/// core designation, `active` (the row's current mark, detached-backed
+/// included) and `selectable`; a fullscreen slot supplies the
+/// fullscreen target. Core mints every label from those facts; no
+/// label is inferred from the segment glyphs, which stay strip-only.
+/// The trailing slot, when offered, joins the last group as the
+/// append target (a lone unknown-key group when no rows precede it);
+/// an unknown append is disabled by core while its checked state
+/// stays the host's `active`.
 #[must_use]
 pub fn app_menu_input(
     rows: &[IndicatorRow],
     trailing: Option<(TrailingSlot, SpaceOccupancy)>,
     state: &IndicatorMenuState,
+    menu_outputs: &[IndicatorMenuOutput],
 ) -> tiler_core::app_menu::AppMenuInput {
-    use tiler_core::app_menu::{AppMenuOutput, AppMenuWorkspace};
+    use tiler_core::app_menu::{AppMenuOutput, AppMenuWorkspace, AppMenuWorkspaceTarget};
     // Rows arrive grouped by output (the projection emits one run per
     // output, matching the segment assembly's separators), so grouping
-    // is a single linear pass against the borrowed last key - no
-    // owned key copies and no rescans.
+    // is a single linear pass against the borrowed last key; the key
+    // is cloned only when a new group opens.
     let mut last_key: Option<&str> = None;
     let mut outputs: Vec<AppMenuOutput> = Vec::new();
     for row in rows {
@@ -2169,31 +2276,42 @@ pub fn app_menu_input(
             .or_else(|| row.fullscreen.as_ref().map(|slot| slot.output.as_str()))
             .unwrap_or("");
         if !last_key.is_some_and(|previous| previous == key) {
+            let (origin, primary) = menu_outputs
+                .iter()
+                .find(|output| output.key == key)
+                .map(|output| (output.origin, output.primary))
+                .unwrap_or((None, false));
             outputs.push(AppMenuOutput {
-                label: format!("Display {}", outputs.len() + 1),
+                key: key.to_owned(),
+                origin,
+                primary,
                 workspaces: Vec::new(),
             });
             last_key = Some(key);
         }
-        let label = if row.fullscreen.is_some() {
-            FULLSCREEN_SLOT_LABEL.to_owned()
+        let target = if row.fullscreen.is_some() {
+            AppMenuWorkspaceTarget::Fullscreen
         } else {
-            segment_title(row.ordinal, row.occupancy)
+            AppMenuWorkspaceTarget::Numbered(u32::try_from(row.ordinal).unwrap_or(u32::MAX))
         };
         outputs
             .last_mut()
             .expect("group pushed for a new key or continued")
             .workspaces
             .push(AppMenuWorkspace {
-                label,
+                target,
+                occupancy_unknown: row.occupancy == SpaceOccupancy::Unknown,
+                spare: row.core.as_ref().is_some_and(|core| core.spare),
                 active: row.current,
                 selectable: row.selectable,
             });
     }
-    if let Some((slot, occupancy)) = trailing {
+    if let Some((_, occupancy)) = trailing {
         if outputs.is_empty() {
             outputs.push(AppMenuOutput {
-                label: "Display 1".to_owned(),
+                key: String::new(),
+                origin: None,
+                primary: false,
                 workspaces: Vec::new(),
             });
         }
@@ -2202,7 +2320,9 @@ pub fn app_menu_input(
             .expect("trailing joins an existing or new group")
             .workspaces
             .push(AppMenuWorkspace {
-                label: trailing_segment_title(slot, occupancy),
+                target: AppMenuWorkspaceTarget::Append,
+                occupancy_unknown: occupancy == SpaceOccupancy::Unknown,
+                spare: false,
                 active: false,
                 selectable: occupancy == SpaceOccupancy::Occupied,
             });
@@ -2222,8 +2342,13 @@ pub fn app_menu_input(
 /// the shared rules, binding each row to its pick route: `rows` (plus
 /// the trailing slot last) supply the workspace positions in the same
 /// order [`app_menu_input`] grouped them, and `ui_generation` binds
-/// the current-workspace toggle. The caller keeps `input` alive for
-/// the rows' lifetime and hands the slice straight to the renderer.
+/// the current-workspace toggle. Core may sort output groups for
+/// display, so a workspace row's pick is resolved through its
+/// `workspace_index` (original input group and row indices) against
+/// that producer order - never through display order, which would
+/// hand a sorted group's rows another group's segment positions. The
+/// caller keeps `input` alive for the rows' lifetime and hands the
+/// slice straight to the renderer.
 #[must_use]
 pub fn indicator_menu_rows<'a>(
     input: &'a tiler_core::app_menu::AppMenuInput,
@@ -2232,20 +2357,38 @@ pub fn indicator_menu_rows<'a>(
     ui_generation: u64,
 ) -> Vec<IndicatorMenuRow<'a>> {
     use tiler_core::app_menu::AppMenuRowKind as Kind;
-    // Workspace positions stream in producer order (rows, then the
-    // trailing slot): no collected positions vec. A workspace row with
-    // no supplied position binds inert and renders disabled/unchecked
-    // - never a fabricated position 0.
-    let mut positions = rows
-        .iter()
-        .map(|row| row.position)
-        .chain(trailing.iter().map(|(slot, _)| slot.position));
+    // Original input group/row index -> captured position, via one
+    // start offset per input group into the producer-order stream
+    // (rows, then the trailing slot at exactly `rows.len()`), so
+    // core's display sort cannot misroute a pick. A workspace row
+    // whose index has no supplied position binds inert and renders
+    // disabled/unchecked - never a fabricated position 0.
+    let mut group_offsets: Vec<usize> = Vec::with_capacity(input.outputs.len());
+    let mut offset = 0usize;
+    for output in &input.outputs {
+        group_offsets.push(offset);
+        offset += output.workspaces.len();
+    }
+    let position_at = |index: Option<(usize, usize)>| {
+        index.and_then(|(group, row)| {
+            let flat = group_offsets.get(group)? + row;
+            rows.get(flat)
+                .map(|captured| captured.position)
+                .or_else(|| {
+                    if flat == rows.len() {
+                        trailing.map(|(slot, _)| slot.position)
+                    } else {
+                        None
+                    }
+                })
+        })
+    };
     tiler_core::app_menu::app_menu_rows(input)
         .into_iter()
         .map(|row| {
             let (binding, routed) = match row.kind {
                 Kind::Current => (IndicatorMenuBinding::Current { ui_generation }, true),
-                Kind::Workspace => match positions.next() {
+                Kind::Workspace => match position_at(row.workspace_index) {
                     Some(position) => (IndicatorMenuBinding::Workspace { position }, true),
                     None => (
                         IndicatorMenuBinding::Inert {
@@ -2271,6 +2414,7 @@ pub fn indicator_menu_rows<'a>(
                 label: row.label,
                 enabled: row.enabled && routed,
                 checked: row.checked && routed,
+                separator_before: row.separator_before,
                 binding,
             }
         })
@@ -4809,6 +4953,7 @@ mod tests {
                     }),
                 }],
                 tiling: None,
+                menu_outputs: Vec::new(),
             }
         }
         let first = unhomed_stamp();
@@ -4933,7 +5078,14 @@ mod tests {
         rows: &[IndicatorMenuRow<'_>],
     ) -> Vec<(String, bool, bool, IndicatorMenuBinding)> {
         rows.iter()
-            .map(|row| (row.label.to_owned(), row.enabled, row.checked, row.binding))
+            .map(|row| {
+                (
+                    row.label.as_ref().to_owned(),
+                    row.enabled,
+                    row.checked,
+                    row.binding,
+                )
+            })
             .collect()
     }
 
@@ -4976,7 +5128,7 @@ mod tests {
             assert!(!state.settings_available);
         }
         let state = IndicatorMenuState::production(None);
-        let input = app_menu_input(&rows, None, &state);
+        let input = app_menu_input(&rows, None, &state, &[]);
         let menu = indicator_menu_rows(&input, &rows, None, 7);
         assert_eq!(
             menu_expected(&menu),
@@ -4995,15 +5147,17 @@ mod tests {
                     false,
                     INERT_NOTICE
                 ),
-                ("Display 1".to_owned(), false, false, INERT),
+                // One shown group carries no heading; its first
+                // workspace row carries the group separator (asserted
+                // below with the single-group flags).
                 (
-                    "1".to_owned(),
+                    "Workspace 1".to_owned(),
                     true,
                     true,
                     IndicatorMenuBinding::Workspace { position: 1 }
                 ),
                 (
-                    "2".to_owned(),
+                    "Workspace 2".to_owned(),
                     true,
                     false,
                     IndicatorMenuBinding::Workspace { position: 2 }
@@ -5019,6 +5173,18 @@ mod tests {
             "no conflict row, unavailable status, disabled state rows, one group; \
              Quit is the only routed fixed row besides workspace/current bindings"
         );
+        // Separator flags (single group): current row, first
+        // workspace of the shown group, and Settings only.
+        assert_eq!(
+            menu.iter()
+                .map(|row| row.separator_before)
+                .collect::<Vec<_>>(),
+            vec![false, true, false, false, true, false, true, false]
+        );
+        assert_eq!(input.outputs.len(), 1);
+        assert_eq!(input.outputs[0].key, "out-a");
+        assert_eq!(input.outputs[0].origin, None);
+        assert!(!input.outputs[0].primary);
         // No production conflict or status source is invented.
         assert_eq!(input.conflict_label, None);
         assert_eq!(input.status_label, None);
@@ -5037,7 +5203,7 @@ mod tests {
             None,
         )];
         let by_label = |state: &IndicatorMenuState| {
-            let input = app_menu_input(&rows, None, state);
+            let input = app_menu_input(&rows, None, state, &[]);
             let menu = indicator_menu_rows(&input, &rows, None, 7);
             menu_expected(&menu)
         };
@@ -5107,7 +5273,7 @@ mod tests {
                 Some("out-a"),
                 None,
             ),
-            // Unknown occupancy keeps its '?' title; unselectable stays disabled.
+            // Unknown occupancy is known-unknown; unselectable stays disabled.
             menu_row(
                 2,
                 2,
@@ -5140,7 +5306,7 @@ mod tests {
         ];
         let state = IndicatorMenuState::production(None);
         let trailing = Some((TrailingSlot { position: 6 }, SpaceOccupancy::Occupied));
-        let input = app_menu_input(&rows, trailing, &state);
+        let input = app_menu_input(&rows, trailing, &state, &[]);
         let menu = indicator_menu_rows(&input, &rows, trailing, 7);
         assert_eq!(
             menu_expected(&menu),
@@ -5159,35 +5325,73 @@ mod tests {
                     false,
                     INERT_NOTICE
                 ),
-                // Neutral group ordinals by arrangement order, never raw ids.
+                // Two shown groups carry neutral Display headings in
+                // core order (unknown origins sort by key: out-a, out-b).
                 ("Display 1".to_owned(), false, false, INERT),
-                ("1".to_owned(), true, true, Workspace { position: 1 }),
+                (
+                    "Workspace 1".to_owned(),
+                    true,
+                    true,
+                    Workspace { position: 1 }
+                ),
                 // Unselectable keeps its workspace binding but stays
                 // disabled: no selectable action, and the drain refuses.
-                ("2?".to_owned(), false, false, Workspace { position: 2 }),
                 (
-                    "Fullscreen Space".to_owned(),
+                    "Workspace 2 (occupancy unknown)".to_owned(),
+                    false,
+                    false,
+                    Workspace { position: 2 }
+                ),
+                (
+                    "Fullscreen".to_owned(),
                     true,
                     false,
                     Workspace { position: 3 }
                 ),
                 ("Display 2".to_owned(), false, false, INERT),
-                ("1".to_owned(), true, true, Workspace { position: 4 }),
-                ("2".to_owned(), true, false, Workspace { position: 5 }),
+                (
+                    "Workspace 1".to_owned(),
+                    true,
+                    true,
+                    Workspace { position: 4 }
+                ),
+                (
+                    "Workspace 2".to_owned(),
+                    true,
+                    false,
+                    Workspace { position: 5 }
+                ),
                 // The trailing slot joins the last group, enabled only when proven.
-                ("+".to_owned(), true, false, Workspace { position: 6 }),
+                (
+                    "New workspace".to_owned(),
+                    true,
+                    false,
+                    Workspace { position: 6 }
+                ),
                 ("Settings...".to_owned(), false, false, INERT),
                 ("Quit".to_owned(), true, false, IndicatorMenuBinding::Quit),
             ],
             "typed bindings route workspace/current/quit; every other row is inert"
         );
+        // Separator flags (two groups): current row, each heading,
+        // and Settings only (workspace rows after a heading carry no
+        // separator).
+        assert_eq!(
+            menu.iter()
+                .map(|row| row.separator_before)
+                .collect::<Vec<_>>(),
+            vec![
+                false, true, false, false, true, false, false, false, true, false, false, false,
+                true, false
+            ]
+        );
         // An unknown-occupancy trailing slot renders disabled, never falsely armed.
         let trailing = Some((TrailingSlot { position: 6 }, SpaceOccupancy::Unknown));
-        let input = app_menu_input(&rows, trailing, &state);
+        let input = app_menu_input(&rows, trailing, &state, &[]);
         let menu = indicator_menu_rows(&input, &rows, trailing, 7);
         let trailing_row = menu
             .iter()
-            .find(|row| row.label == "+?")
+            .find(|row| row.label.as_ref() == "New workspace (occupancy unknown)")
             .expect("unknown trailing row");
         assert_eq!(
             (
@@ -5196,6 +5400,186 @@ mod tests {
                 trailing_row.binding
             ),
             (false, false, Workspace { position: 6 })
+        );
+    }
+
+    #[test]
+    fn menu_rows_sorted_groups_keep_captured_segment_picks() {
+        use IndicatorMenuBinding::Workspace;
+        // Producer order is out-b (positions 1-2) then out-a
+        // (positions 3-4); unknown origins sort by key, so the menu
+        // shows out-a first. Each workspace row must keep its own
+        // captured position via workspace_index, never the position
+        // at its display slot.
+        let rows = vec![
+            menu_row(
+                1,
+                1,
+                true,
+                true,
+                SpaceOccupancy::Occupied,
+                Some("out-b"),
+                None,
+            ),
+            menu_row(
+                2,
+                2,
+                false,
+                true,
+                SpaceOccupancy::Empty,
+                Some("out-b"),
+                None,
+            ),
+            menu_row(3, 1, true, true, SpaceOccupancy::Empty, Some("out-a"), None),
+            menu_row(
+                4,
+                2,
+                false,
+                true,
+                SpaceOccupancy::Occupied,
+                Some("out-a"),
+                None,
+            ),
+        ];
+        let state = IndicatorMenuState::production(None);
+        let input = app_menu_input(&rows, None, &state, &[]);
+        let menu = indicator_menu_rows(&input, &rows, None, 7);
+        let workspace_rows: Vec<_> = menu
+            .iter()
+            .filter(|row| matches!(row.binding, Workspace { .. }))
+            .collect();
+        assert_eq!(
+            workspace_rows
+                .iter()
+                .map(|row| (row.label.as_ref(), row.binding))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Workspace 1", Workspace { position: 3 }),
+                ("Workspace 2", Workspace { position: 4 }),
+                ("Workspace 1", Workspace { position: 1 }),
+                ("Workspace 2", Workspace { position: 2 }),
+            ],
+            "sorted display order keeps producer segment picks (exact bindings)"
+        );
+    }
+
+    #[test]
+    fn menu_rows_spare_suffix_and_unknown_precedence() {
+        // The explicit core spare designation mints "(spare)" only
+        // when occupancy is known; known-unknown wins over spare.
+        let label_for = |occupancy: SpaceOccupancy, spare: bool| {
+            let mut row = menu_row(1, 3, false, true, occupancy, Some("out-a"), None);
+            row.core.as_mut().expect("core row").spare = spare;
+            let rows = vec![row];
+            let state = IndicatorMenuState::production(None);
+            let input = app_menu_input(&rows, None, &state, &[]);
+            // Structured facts only: no label is inferred from glyphs.
+            assert_eq!(input.outputs[0].workspaces[0].spare, spare);
+            assert_eq!(
+                input.outputs[0].workspaces[0].occupancy_unknown,
+                occupancy == SpaceOccupancy::Unknown
+            );
+            let menu = indicator_menu_rows(&input, &rows, None, 7);
+            menu.iter()
+                .find(|row| matches!(row.binding, IndicatorMenuBinding::Workspace { .. }))
+                .expect("workspace row")
+                .label
+                .as_ref()
+                .to_owned()
+        };
+        assert_eq!(
+            label_for(SpaceOccupancy::Empty, true),
+            "Workspace 3 (spare)"
+        );
+        assert_eq!(label_for(SpaceOccupancy::Occupied, false), "Workspace 3");
+        assert_eq!(
+            label_for(SpaceOccupancy::Unknown, true),
+            "Workspace 3 (occupancy unknown)"
+        );
+    }
+
+    #[test]
+    fn menu_output_geometry_flips_appkit_y_exactly() {
+        fn display(x: f64, y: f64, h: f64) -> crate::ffi::NsDisplay {
+            let frame = crate::ffi::DisplayRect { x, y, w: 1440.0, h };
+            crate::ffi::NsDisplay {
+                cg_id: 1,
+                uuid: Some("uuid".to_owned()),
+                frame,
+                visible: frame,
+                scale: 1.0,
+            }
+        }
+        let output = |x: f64, y: f64, h: f64, primary_h: f64| {
+            menu_output_for_display("out", &display(x, y, h), primary_h)
+        };
+        // Primary at the AppKit origin: top = primary_h - (0 + h).
+        assert_eq!(
+            output(0.0, 0.0, 900.0, 900.0),
+            IndicatorMenuOutput {
+                key: "out".to_owned(),
+                origin: Some((0, 0)),
+                primary: true,
+            }
+        );
+        assert_eq!(output(-0.0, -0.0, 900.0, 900.0).origin, Some((0, 0)));
+        assert!(output(-0.0, -0.0, 900.0, 900.0).primary);
+        // A common 0.0 datum shifts every top equally (ordering only);
+        // primary inference is independent of the datum.
+        assert_eq!(output(0.0, 0.0, 900.0, 0.0).origin, Some((0, -900)));
+        assert!(output(0.0, 0.0, 900.0, 0.0).primary);
+        // Tops, not bottoms: a shorter display at y=300,h=600 has the
+        // same top as the primary (900 - 900 = 0), where a bottom
+        // flip would give -300. Above/below same-height displays
+        // flip sign as before.
+        assert_eq!(output(0.0, 300.0, 600.0, 900.0).origin, Some((0, 0)));
+        assert!(!output(0.0, 300.0, 600.0, 900.0).primary);
+        assert_eq!(
+            output(1440.0, 900.0, 900.0, 900.0).origin,
+            Some((1440, -900))
+        );
+        assert_eq!(
+            output(-1440.0, -900.0, 900.0, 900.0).origin,
+            Some((-1440, 900))
+        );
+        // Only exactly representable coordinates become origins.
+        assert_eq!(output(1.5, 0.0, 900.0, 900.0).origin, None);
+        assert_eq!(output(0.0, 0.0, 900.5, 900.0).origin, None);
+        assert_eq!(output(0.0, f64::NAN, 900.0, 900.0).origin, None);
+        assert_eq!(output(0.0, 0.0, 900.0, f64::NAN).origin, None);
+        assert_eq!(output(3.0e9, 0.0, 900.0, 900.0).origin, None);
+        assert_eq!(
+            output(f64::from(i32::MAX), 0.0, 900.0, 900.0).origin,
+            Some((i32::MAX, 0))
+        );
+        assert_eq!(output(2_147_483_648.0, 0.0, 900.0, 900.0).origin, None);
+        assert_eq!(output(0.0, -3.0e9, 0.0, 0.0).origin, None);
+        assert_eq!(
+            output(-2_147_483_648.0, 0.0, 900.0, 900.0).origin,
+            Some((i32::MIN, 0))
+        );
+    }
+
+    #[test]
+    fn driver_geometry_only_change_advances_generation() {
+        // Menu geometry rides the projection equality the driver dedups
+        // on: a display move with identical rows must rebuild (new
+        // generation), never dedup into the stale menu order.
+        let mut driver = IndicatorDriver::new(IndicatorMode::All);
+        let base = projected(&[20, 3], 20);
+        assert_eq!(
+            driver.apply(base.clone(), None, Vec::new(), 9, 0, None),
+            DriverApply::Applied(1)
+        );
+        let mut moved = base;
+        moved.menu_outputs = vec![IndicatorMenuOutput {
+            key: "out".to_owned(),
+            origin: Some((1440, -900)),
+            primary: false,
+        }];
+        assert_eq!(
+            driver.apply(moved, None, Vec::new(), 9, 0, None),
+            DriverApply::Applied(2)
         );
     }
 
@@ -5219,12 +5603,12 @@ mod tests {
                 default_tiled: None,
                 settings_available,
             };
-            let input = app_menu_input(&rows, None, &state);
+            let input = app_menu_input(&rows, None, &state, &[]);
             let menu = indicator_menu_rows(&input, &rows, None, 7);
             assert_eq!(input.settings_available, settings_available);
             let row = menu
                 .iter()
-                .find(|row| row.label == SETTINGS_LABEL)
+                .find(|row| row.label.as_ref() == SETTINGS_LABEL)
                 .expect("settings row always renders");
             (row.enabled, row.checked, row.binding)
         };
@@ -6727,6 +7111,164 @@ mod tests {
         )
         .expect_err("unhomed detached currency still contradicts a Desktop current");
         assert!(err.contains("contradicts a pager Desktop current"), "{err}");
+    }
+
+    #[test]
+    fn grouped_projection_carries_geometry_and_menu_remaps_picks() {
+        use IndicatorMenuBinding::Workspace;
+        // Stacked displays at the same AppKit x with differing
+        // heights: the primary (0, 0, h 900) and a shorter one above
+        // it (y 300, h 600) whose TOP aligns with the primary top
+        // (900 - 900 = 0). The snapshot list is deliberately
+        // reversed; grouped projection orders by topology, the
+        // shared menu by known top-left origins, so picks must
+        // follow the captured positions.
+        let mut above = group_display(2, "uuid-b", 0.0);
+        above.frame.y = 300.0;
+        above.frame.h = 600.0;
+        above.visible.y = 300.0;
+        above.visible.h = 600.0;
+        let ns = vec![above, group_display(1, "uuid-a", 0.0)];
+        let rows = vec![
+            group_row("uuid-b", &[31, 32], 31),
+            group_row("uuid-a", &[21, 22], 21),
+        ];
+        let user_rows = vec![
+            Some(desktop_row("uuid-b", &[31, 32], 31)),
+            Some(desktop_row("uuid-a", &[21, 22], 21)),
+        ];
+        let screens = vec![
+            core_screen(
+                "macos-display-1",
+                vec![
+                    core_workspace("ws-a1", 1, true, true, false),
+                    core_workspace("ws-a2", 2, false, true, false),
+                ],
+            ),
+            core_screen(
+                "macos-display-2",
+                vec![
+                    core_workspace("ws-b1", 1, true, true, false),
+                    core_workspace("ws-b2", 2, false, true, false),
+                ],
+            ),
+        ];
+        let desires = vec![
+            core_desire("ws-a1", "macos-display-1", Some("space-21"), false, 0),
+            core_desire("ws-a2", "macos-display-1", Some("space-22"), false, 1),
+            core_desire("ws-b1", "macos-display-2", Some("space-31"), false, 2),
+            core_desire("ws-b2", "macos-display-2", Some("space-32"), false, 3),
+        ];
+        let projection = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &ns,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("grouped geometry projection");
+        assert!(projection.visible);
+        // Strip/producer order is unchanged: primary group first.
+        assert_eq!(
+            projection
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.position,
+                        row.core.as_ref().expect("core").workspace.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![(1, "ws-a1"), (2, "ws-a2"), (3, "ws-b1"), (4, "ws-b2")]
+        );
+        // Same-cycle snapshot geometry, converted to top-lefts:
+        // both tops are y=0, so the primary tie keeps A first (a
+        // bottom flip would wrongly order B first at y=-300).
+        assert_eq!(
+            projection.menu_outputs,
+            vec![
+                IndicatorMenuOutput {
+                    key: "macos-display-1".to_owned(),
+                    origin: Some((0, 0)),
+                    primary: true,
+                },
+                IndicatorMenuOutput {
+                    key: "macos-display-2".to_owned(),
+                    origin: Some((0, 0)),
+                    primary: false,
+                },
+            ]
+        );
+        let state = IndicatorMenuState::production(None);
+        let input = app_menu_input(&projection.rows, None, &state, &projection.menu_outputs);
+        assert_eq!(input.outputs[0].origin, Some((0, 0)));
+        assert!(input.outputs[0].primary);
+        assert_eq!(input.outputs[1].origin, Some((0, 0)));
+        assert!(!input.outputs[1].primary);
+        let menu = indicator_menu_rows(&input, &projection.rows, None, 7);
+        let workspace_rows: Vec<_> = menu
+            .iter()
+            .filter(|row| matches!(row.binding, Workspace { .. }))
+            .collect();
+        assert_eq!(
+            workspace_rows
+                .iter()
+                .map(|row| (row.label.as_ref(), row.binding))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Workspace 1", Workspace { position: 1 }),
+                ("Workspace 2", Workspace { position: 2 }),
+                ("Workspace 1", Workspace { position: 3 }),
+                ("Workspace 2", Workspace { position: 4 }),
+            ],
+            "equal tops: primary first, exact segment picks retained"
+        );
+        // Raising the shorter display so its top is strictly above
+        // the primary top (900 - 1500 = -600) remaps menu order to
+        // B-first while every pick stays with its own segment.
+        let mut raised = ns.clone();
+        raised[0].frame.y = 900.0;
+        raised[0].visible.y = 900.0;
+        let raised_projection = project_grouped_core_indicator(
+            &screens,
+            &desires,
+            &raised,
+            &rows,
+            &user_rows,
+            IndicatorMode::All,
+            &|_| SpaceOccupancy::Occupied,
+            &|_| None,
+            &[],
+        )
+        .expect("raised grouped projection");
+        assert_eq!(raised_projection.menu_outputs[1].origin, Some((0, -600)));
+        let raised_input = app_menu_input(
+            &raised_projection.rows,
+            None,
+            &state,
+            &raised_projection.menu_outputs,
+        );
+        let raised_menu = indicator_menu_rows(&raised_input, &raised_projection.rows, None, 7);
+        let raised_picks: Vec<_> = raised_menu
+            .iter()
+            .filter(|row| matches!(row.binding, Workspace { .. }))
+            .map(|row| (row.label.as_ref().to_owned(), row.binding))
+            .collect();
+        assert_eq!(
+            raised_picks,
+            vec![
+                ("Workspace 1".to_owned(), Workspace { position: 3 }),
+                ("Workspace 2".to_owned(), Workspace { position: 4 }),
+                ("Workspace 1".to_owned(), Workspace { position: 1 }),
+                ("Workspace 2".to_owned(), Workspace { position: 2 }),
+            ],
+            "raised top remaps menu order, segment picks retained"
+        );
     }
 
     #[test]

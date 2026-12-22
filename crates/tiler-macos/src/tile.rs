@@ -1815,6 +1815,7 @@ mod native {
                         title: String::new(),
                         rows: Vec::new(),
                         tiling: None,
+                        menu_outputs: Vec::new(),
                     };
                     return match self.controller.apply_with_revision(
                         hidden,
@@ -1913,6 +1914,7 @@ mod native {
                                 title: String::new(),
                                 rows: Vec::new(),
                                 tiling: None,
+                                menu_outputs: Vec::new(),
                             }
                         } else {
                             crate::workspace_indicator::project_core_indicator_with_unhomed(
@@ -1935,6 +1937,7 @@ mod native {
                                     title: String::new(),
                                     rows: Vec::new(),
                                     tiling: None,
+                                    menu_outputs: Vec::new(),
                                 }
                             })
                         }
@@ -1945,6 +1948,7 @@ mod native {
                         title: String::new(),
                         rows: Vec::new(),
                         tiling: None,
+                        menu_outputs: Vec::new(),
                     },
                 }
             } else if presentation.pager.is_empty() {
@@ -1958,6 +1962,7 @@ mod native {
                     title: String::new(),
                     rows: Vec::new(),
                     tiling: None,
+                    menu_outputs: Vec::new(),
                 }
             } else {
                 let ns = ns_displays.unwrap_or_default();
@@ -1985,6 +1990,7 @@ mod native {
                         title: String::new(),
                         rows: Vec::new(),
                         tiling: None,
+                        menu_outputs: Vec::new(),
                     }
                 })
             };
@@ -2244,6 +2250,7 @@ mod native {
                 &projection.rows,
                 trailing.map(|(slot, occupancy, _)| (slot, occupancy)),
                 &crate::workspace_indicator::IndicatorMenuState::production(projection.tiling),
+                &projection.menu_outputs,
             );
             let menu_rows = crate::workspace_indicator::indicator_menu_rows(
                 &input,

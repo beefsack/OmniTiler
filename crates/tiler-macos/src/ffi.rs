@@ -8428,8 +8428,9 @@ mod macos {
     /// rows without pager content carry none and render exactly as
     /// before. `separator` rows are pure group dividers between outputs:
     /// they carry position 0, an empty title, no miniatures, and never
-    /// dispatch (the menu renders a native separator item, the image a
-    /// 1pt rule — both untagged and excluded from slot targets).
+    /// dispatch (the image draws a 1pt rule; they are untagged and
+    /// excluded from slot targets. Menu group separators come from the
+    /// portable menu rows, not from these strip rows).
     pub struct SegmentRow {
         pub position: usize,
         /// 1-based ordinal the row SHOWS within its own output group (the
@@ -9215,10 +9216,11 @@ mod macos {
         pub fn disarm_inputs(&self) {
             self.action_target.ivars().render.borrow_mut().slots.clear();
             for item in self.menu.itemArray().iter() {
-                // Quit stays enabled: a stale workspace authority is no
+                // Separators carry no route and stay untouched; Quit
+                // stays enabled: a stale workspace authority is no
                 // reason to revise core Quit state, and the pick only
                 // requests the sticky latch.
-                if item.tag() != QUIT_MENU_TAG {
+                if !item.isSeparatorItem() && item.tag() != QUIT_MENU_TAG {
                     item.setEnabled(false);
                 }
             }
@@ -9238,8 +9240,9 @@ mod macos {
         /// pre-resolved (`None` renders the plain number alone).
         /// `menu_rows` are the portable shared-menu rows for this same
         /// render (status, current toggle, defaults, output groups,
-        /// Settings, Quit, in order): workspace rows pair with `rows`
-        /// in order, fixed rows render from the portable verdicts.
+        /// Settings, Quit, in core display order): workspace rows pair
+        /// with `rows` by captured position, never by display order,
+        /// fixed rows render from the portable verdicts.
         pub fn rebuild(
             &self,
             _mtm: objc2::MainThreadMarker,
@@ -9330,11 +9333,15 @@ mod macos {
         /// position tags, so row readbacks are unchanged. The current
         /// row routes to the toggle target (checked = tiled, disabled
         /// when unknown), workspace rows pair with their segment rows
-        /// in order, and Quit routes to its own target; status,
-        /// defaults, headings, Settings and any conflict row render
-        /// inert with no AppKit route (production inputs keep the
-        /// routed-less rows disabled). The native capability notice
-        /// stays a separate disabled item after the defaults.
+        /// by captured position (core may sort output groups, so
+        /// display order must never re-pair a pick), and Quit routes
+        /// to its own target; status, defaults, headings, Settings and
+        /// any conflict row render inert with no AppKit route
+        /// (production inputs keep the routed-less rows disabled).
+        /// A native separator item (untagged, never first) precedes
+        /// each row whose portable `separator_before` verdict is set.
+        /// The native capability notice stays a separate disabled
+        /// item after the defaults, before any following separator.
         fn rebuild_menu_live(
             &self,
             rows: &[SegmentRow],
@@ -9356,13 +9363,16 @@ mod macos {
             unsafe {
                 use objc2::sel;
                 let empty = NSString::from_str("");
-                // Linear pass: producer groups are contiguous and
-                // bindings arrive in segment order, so each workspace
-                // binding takes the next segment/target pair exactly
-                // once - no rescans, no guessing.
-                let mut segments = rows.iter().filter(|row| !row.separator);
-                let mut targets = targets.iter();
-                for row in menu_rows {
+                // Workspace rows pair by captured position, not by
+                // iteration order: core may display output groups in
+                // a different order than the segment strip, and each
+                // row must keep its own segment/target (positions are
+                // unique per render, so the lookup is unambiguous).
+                for (index, row) in menu_rows.iter().enumerate() {
+                    if index != 0 && row.separator_before {
+                        let separator = objc2_app_kit::NSMenuItem::separatorItem(self.mtm);
+                        self.menu.addItem(&separator);
+                    }
                     // One creation path: the portable typed binding
                     // resolves tag, action and target (workspace rows
                     // also carry their segment for icon/tooltip); inert
@@ -9414,15 +9424,19 @@ mod macos {
                         // contextual text.) Any mismatch renders the row
                         // inert, disabled and unchecked (tag 0, no action).
                         Binding::Workspace { position } => {
-                            let pair = match (segments.next(), targets.next()) {
-                                (Some(seg), Some(target)) => Some((seg, target)),
-                                _ => None,
-                            };
+                            // Targets were built from the same filtered
+                            // segment rows, so zip once and match the
+                            // pair on both captured positions.
+                            let pair = rows
+                                .iter()
+                                .filter(|seg| !seg.separator)
+                                .zip(targets.iter())
+                                .find(|(seg, target)| {
+                                    seg.position == position
+                                        && target.ivars().click.position == position
+                                });
                             match pair {
-                                Some((seg, target))
-                                    if seg.position == position
-                                        && target.ivars().click.position == position =>
-                                {
+                                Some((seg, target)) => {
                                     segment = Some(seg);
                                     (
                                         position as _,
@@ -9442,7 +9456,7 @@ mod macos {
                     let item: objc2::rc::Retained<objc2_app_kit::NSMenuItem> =
                         objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
                             allocated,
-                            &NSString::from_str(row.label),
+                            &NSString::from_str(row.label.as_ref()),
                             action,
                             &empty,
                         );
@@ -9768,10 +9782,10 @@ mod macos {
         /// ordinals). The menu rebuilds in place on the SAME object, so
         /// this reads the live rows — never a stale creation-time menu.
         /// Fixed rows (current toggle, status, defaults, headings,
-        /// Settings, Quit, the capability notice) carry non-positive
-        /// tags, not workspace positions, so they are filtered out here
-        /// and only workspace rows report - exactly as before the shared
-        /// menu rows landed.
+        /// Settings, Quit, the capability notice) and untagged
+        /// separator items carry non-positive tags, not workspace
+        /// positions, so they are filtered out here and only workspace
+        /// rows report - exactly as before the shared menu rows landed.
         pub fn row_titles(&self) -> Vec<String> {
             self.menu
                 .itemArray()

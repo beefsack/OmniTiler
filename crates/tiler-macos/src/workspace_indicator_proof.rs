@@ -650,6 +650,51 @@ pub fn expected_titles(rows: &[(usize, SpaceOccupancy)]) -> Vec<String> {
         .collect()
 }
 
+/// Expected mirror-menu titles for the same rendered rows: the shared
+/// core labels (`Workspace N`, with `(occupancy unknown)` iff known
+/// Unknown), minted by `tiler_core::app_menu::app_menu_rows` from the
+/// structured facts - never the strip glyphs above. This harness
+/// renders only bound numbered Desktop rows on one display (snapshot
+/// position == ordinal, no spare designation and no fullscreen slot),
+/// so the core input is that single numbered group; the segment
+/// snapshot keeps `expected_titles`.
+#[must_use]
+pub fn expected_menu_titles(rows: &[(usize, SpaceOccupancy)]) -> Vec<String> {
+    use tiler_core::app_menu::{
+        AppMenuInput, AppMenuOutput, AppMenuRowKind, AppMenuWorkspace, AppMenuWorkspaceTarget,
+    };
+    let input = AppMenuInput {
+        conflict_label: None,
+        status_label: None,
+        current_tiled: None,
+        default_tiled: None,
+        outputs: vec![AppMenuOutput {
+            key: "proof".to_owned(),
+            origin: None,
+            primary: false,
+            workspaces: rows
+                .iter()
+                .map(|(position, occupancy)| AppMenuWorkspace {
+                    target: AppMenuWorkspaceTarget::Numbered(
+                        u32::try_from(*position).unwrap_or(u32::MAX),
+                    ),
+                    occupancy_unknown: *occupancy == SpaceOccupancy::Unknown,
+                    spare: false,
+                    active: false,
+                    selectable: true,
+                })
+                .collect(),
+        }],
+        settings_available: false,
+        quit_supported: false,
+    };
+    tiler_core::app_menu::app_menu_rows(&input)
+        .into_iter()
+        .filter(|row| row.kind == AppMenuRowKind::Workspace)
+        .map(|row| row.label.into_owned())
+        .collect()
+}
+
 // -- Leg sequence and report (pure) --------------------------------------------
 
 /// Ordered proof legs. Tokens ride the JSON report; positions and outcome
@@ -1903,8 +1948,9 @@ mod live {
         // helper is homed to the original, so it reads Occupied; the
         // fresh temp may read Empty or, without a named domain, Unknown
         // — never a lied Empty). Every field below reads live AppKit
-        // state: titles must equal `expected_titles` ('?' iff Unknown),
-        // current is exactly one segment, menu mirrors the bar.
+        // state: segment titles must equal `expected_titles` ('?' iff
+        // Unknown), menu titles must equal the core Workspace labels,
+        // current is exactly one segment.
         leg_gates().map_err(|e| live.cleanup_fail("appear-gates", e))?;
         let report = live
             .await_occupied(revision, original, "original")
@@ -1929,11 +1975,12 @@ mod live {
                 ));
             }
             let expected = expected_titles(&words);
+            let expected_menu = expected_menu_titles(&words);
             let live_titles: Vec<String> = snapshot.iter().map(|s| s.title.clone()).collect();
-            if live_titles != expected || titles != expected {
+            if live_titles != expected || titles != expected_menu {
                 return Err(live.cleanup_fail(
                     "appear",
-                    "segment/menu titles do not equal the '?' iff Unknown contract".to_owned(),
+                    "segment titles do not equal the glyph contract or menu titles do not equal the core Workspace labels".to_owned(),
                 ));
             }
             if snapshot.iter().filter(|s| s.current).count() != 1 {
@@ -2103,11 +2150,11 @@ mod live {
             let snapshot = live.indicator.segment_snapshot();
             let live_titles: Vec<String> = snapshot.iter().map(|s| s.title.clone()).collect();
             if live_titles != expected_titles(&words)
-                || live.indicator.row_titles() != expected_titles(&words)
+                || live.indicator.row_titles() != expected_menu_titles(&words)
             {
                 return Err(live.cleanup_fail(
                     "off-current-occupancy",
-                    "segment/menu titles do not equal the '?' iff Unknown contract".to_owned(),
+                    "segment titles do not equal the glyph contract or menu titles do not equal the core Workspace labels".to_owned(),
                 ));
             }
             live.leg(
@@ -2915,6 +2962,31 @@ mod tests {
         assert_eq!(
             expected_titles(&[(1, Unknown), (2, Occupied)]),
             vec!["1?".to_owned(), "2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn expected_menu_titles_use_core_workspace_labels() {
+        // The mirror menu no longer carries strip glyphs: numbered
+        // rows read `Workspace N`, `(occupancy unknown)` iff Unknown.
+        use SpaceOccupancy::{Empty, Occupied, Unknown};
+        assert_eq!(
+            expected_menu_titles(&[(1, Occupied), (2, Empty)]),
+            vec!["Workspace 1".to_owned(), "Workspace 2".to_owned()]
+        );
+        assert_eq!(
+            expected_menu_titles(&[(1, Occupied), (2, Unknown)]),
+            vec![
+                "Workspace 1".to_owned(),
+                "Workspace 2 (occupancy unknown)".to_owned()
+            ]
+        );
+        assert_eq!(
+            expected_menu_titles(&[(1, Unknown), (2, Occupied)]),
+            vec![
+                "Workspace 1 (occupancy unknown)".to_owned(),
+                "Workspace 2".to_owned()
+            ]
         );
     }
 
