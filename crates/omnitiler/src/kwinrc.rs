@@ -1154,6 +1154,18 @@ mod tests {
         })
     }
 
+    /// Outcome of a recursive removal. The kernel queues a directory's
+    /// self-delete event only once its last open handle closes, and a
+    /// process forked by a parallel test can briefly inherit one, so the
+    /// watched file's own removal may be reported separately first.
+    #[cfg(target_os = "linux")]
+    fn bounded_watch_loss(watcher: &mut KwinrcWatcher) -> KwinrcWaitOutcome {
+        match bounded_watch_change(watcher) {
+            KwinrcWaitOutcome::Changed => bounded_watch_change(watcher),
+            outcome => outcome,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn watcher_reports_atomic_replacement_and_appearance() {
@@ -1258,8 +1270,16 @@ mod tests {
         // Remove the target entirely, then rename a prepared
         // directory into its place (anchor MOVED_TO): same re-arm,
         // and a later edit must again be observed. The loss is a
-        // new episode, so it reports `WatchLost` once more.
+        // new episode, so it reports `WatchLost` once more. An open
+        // handle holds back the kernel's self-delete event, so the
+        // file's own removal is reported first.
+        let held = std::fs::File::open(&target).unwrap();
         std::fs::remove_dir_all(&target).unwrap();
+        assert_eq!(
+            bounded_watch_change(&mut watcher),
+            KwinrcWaitOutcome::Changed
+        );
+        drop(held);
         assert_eq!(
             bounded_watch_change(&mut watcher),
             KwinrcWaitOutcome::WatchLost
@@ -1302,7 +1322,7 @@ mod tests {
         // the dead watches, never a second loss report.
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
-            bounded_watch_change(&mut watcher),
+            bounded_watch_loss(&mut watcher),
             KwinrcWaitOutcome::WatchLostTerminal
         );
         assert_eq!(
@@ -1322,7 +1342,7 @@ mod tests {
         // Target loss first (anchor alive, awaiting): reported once.
         std::fs::remove_dir_all(&target).unwrap();
         assert_eq!(
-            bounded_watch_change(&mut watcher),
+            bounded_watch_loss(&mut watcher),
             KwinrcWaitOutcome::WatchLost
         );
         assert!(watcher.awaiting_replacement);
