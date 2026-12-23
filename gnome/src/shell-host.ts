@@ -12,6 +12,7 @@ import type { StageLike } from "gi://Clutter";
 import {
     appIdFor,
     nativeStickyOf,
+    provedMonitorCount,
     stableSequenceId,
     windowLivenessOk,
     windowMatchesScope,
@@ -586,6 +587,14 @@ export function createPresentationPort(state: RuntimeState): PresentationAdapter
         },
         monitorFullscreen: (monitorIndex: number): boolean | null => {
             try {
+                // Held output rows can outlive a disconnect until
+                // the next snapshot: never pass an index outside
+                // Mutter's current logical range (unproved, so
+                // null fails the paint gate closed as before).
+                const provedCount = provedMonitorCount(global.display);
+                if (provedCount !== null && (monitorIndex < 0 || monitorIndex >= provedCount)) {
+                    return null;
+                }
                 const value: unknown = global.display.get_monitor_in_fullscreen(monitorIndex);
                 return typeof value === "boolean" ? value : null;
             } catch (error) {

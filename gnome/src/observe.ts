@@ -487,6 +487,23 @@ export interface OutputRowsResult {
     readonly complete: boolean;
 }
 
+// Mutter's current logical-monitor count (Meta.Display
+// get_n_monitors, the same bound Shell's LayoutManager loops to),
+// or null when unreadable. Indexed display/workspace getters assert
+// outside this range, so it is the only licence for an index.
+export function provedMonitorCount(display: DisplayLike): number | null {
+    try {
+        if (typeof display.get_n_monitors !== "function") {
+            return null;
+        }
+        const count = display.get_n_monitors();
+        return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
 export function buildOutputRows(
     host: ShellHost,
     displayConfig: DisplayConfigState,
@@ -574,6 +591,20 @@ export function captureObservation(
     windowsForCapture?: readonly WindowLike[],
 ): ObserveSnapshot | null {
     const display = host.display;
+    // Hotplug internal phase: Mutter has already replaced its
+    // logical monitors (and rewritten window monitors) but Shell's
+    // LayoutManager still lists the old roster until the public
+    // monitors-changed lands right behind it. Any capture started
+    // here either reads indexes outside Mutter's current range
+    // (disconnect) or cannot encode against the stale roster
+    // (reconnect), so hold it: the imminent monitors-changed
+    // retires authority and its DisplayConfig finish re-drives a
+    // fresh capture, losing nothing. Equal counts (scale/primary
+    // changes, ordinary moves) never hold.
+    const provedCount = provedMonitorCount(display);
+    if (provedCount !== null && provedCount !== host.layoutMonitors.length) {
+        return null;
+    }
     const primaryOnly = host.workspacesOnlyOnPrimary === true;
     let primaryMonitorIndex = -1;
     if (primaryOnly) {
