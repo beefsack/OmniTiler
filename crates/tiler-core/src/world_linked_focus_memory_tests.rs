@@ -3350,6 +3350,85 @@ fn click_view(reply: &WorldReplyV4, output: &str) -> Option<String> {
         .and_then(|row| row.logical_view.clone())
 }
 
+fn host_click_windows() -> Vec<WindowFact> {
+    vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-b", "native-b1", 800),
+        host_fact_for("win-b2", "out-b", "native-b1", 900),
+    ]
+}
+
+fn host_fact_for(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+    let mut row = fact(window, output, x);
+    row.suppression_available = Some(true);
+    row.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+    row
+}
+
+fn host_native_obs(
+    output: &str,
+    order: &[&str],
+    current: &str,
+) -> crate::world_report::NativeObservation {
+    crate::world_report::NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+        current_native: Some(current.to_owned()),
+        occupancy: order
+            .iter()
+            .map(|native| crate::world_report::NativeOccupancy {
+                native: (*native).to_owned(),
+                count: Some(0),
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }
+}
+
+fn host_report(
+    seq: u64,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+) -> WorldReportV4 {
+    let mut report = report(
+        seq,
+        two_screens(),
+        host_click_windows(),
+        focused,
+        command_seq,
+        command,
+    );
+    report.native = vec![
+        host_native_obs("out-a", &["native-a1", "native-a2"], "native-a1"),
+        host_native_obs("out-b", &["native-b1", "native-b2"], "native-b1"),
+    ];
+    report
+}
+
+/// Host-owned twin of [`click_boot`]: same two-display boot over the
+/// host-owned engine, so the staged native flight lane is live.
+fn click_boot_host_owned() -> (WorldEngine, String, String, Vec<String>) {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let first = accepted(&mut engine, &host_report(1, "win-a", None, None));
+    let current_a = click_view(&first, "out-a").expect("view a");
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let ring_b: Vec<String> = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b")
+        .map(|row| row.id.clone())
+        .collect();
+    assert!(
+        ring_b.len() >= 2,
+        "click tests need a spare on out-b: {ring_b:?}"
+    );
+    accepted(&mut engine, &host_report(2, "win-b2", None, None));
+    accepted(&mut engine, &host_report(3, "win-a", None, None));
+    (engine, current_a, current_b, ring_b)
+}
+
 /// Boots out-a (win-a) and out-b (win-b1, win-b2), settles remembered
 /// focus on win-b2 for out-b's current workspace and genuine focus back
 /// on win-a, and returns both current views plus out-b's ring.
@@ -3566,6 +3645,466 @@ fn workspace_click_unknown_workspace_refused() {
         Some(OutputId("out-a".to_owned())),
         "refused click leaves the active display untouched"
     );
+}
+
+#[test]
+fn keyboard_numbered_other_display_current_focuses_remembered_window() {
+    // Host-owned: selecting by number the workspace already shown on the
+    // other display acts like clicking it - that display's remembered
+    // window is focused and the click's staged view flight is minted
+    // under the same command correlation.
+    let (mut engine, _current_a, current_b, ring_b) = click_boot_host_owned();
+    let index_b = (ring_b
+        .iter()
+        .position(|id| *id == current_b)
+        .expect("current in ring")
+        + 1) as u8;
+    let reply = accepted(
+        &mut engine,
+        &host_report(
+            4,
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-b".to_owned())),
+                index: index_b,
+            }),
+        ),
+    );
+    assert_eq!(
+        focus_targets(&reply),
+        vec![WindowId("win-b2".to_owned())],
+        "numbered select of the shown workspace on out-b focuses its remembered window"
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .any(|row| row.kind == crate::world_report::TransferKind::View
+                && row.operation_id == "op-11"
+                && row.command_seq == Some(11)
+                && row.parent.is_none()
+                && row.target_output.0 == "out-b"
+                && row.target_workspace == current_b),
+        "unchanged cross-display numbered select stages the click's view flight: {:?}",
+        reply.transfers
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(current_b.as_str())
+    );
+}
+
+#[test]
+fn keyboard_numbered_other_display_current_empty_latches_without_focus() {
+    // Host-owned: numbering the other display's shown workspace when it
+    // is empty activates that display with nothing focused (the latch),
+    // exactly like clicking it, and mints no view flight.
+    let (mut engine, _current_a, _current_b, ring_b) = click_boot_host_owned();
+    // Switch out-b to its empty spare first, then focus back on out-a.
+    let empty_b = {
+        let first = accepted(&mut engine, &host_report(4, "win-a", None, None));
+        let current_b = click_view(&first, "out-b").expect("view b");
+        ring_b
+            .iter()
+            .find(|id| **id != current_b)
+            .expect("empty spare on out-b")
+            .clone()
+    };
+    let switched = accepted(
+        &mut engine,
+        &host_report(
+            5,
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(empty_b.clone()),
+            }),
+        ),
+    );
+    assert!(switched.focus_request.is_none(), "empty switch stays quiet");
+    let index_b = (ring_b
+        .iter()
+        .position(|id| *id == empty_b)
+        .expect("empty in ring")
+        + 1) as u8;
+    let reply = accepted(
+        &mut engine,
+        &host_report(
+            6,
+            "win-a",
+            Some(12),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-b".to_owned())),
+                index: index_b,
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty shown workspace on out-b focuses nothing"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "numbered select of the shown empty workspace latches out-b active"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(empty_b.as_str())
+    );
+}
+
+#[test]
+fn keyboard_numbered_other_display_current_implicit_latches_without_focus() {
+    // Native-free twin: an implicit numbered select resolving onto the
+    // other display's shown empty workspace latches it active, exactly
+    // like the click route (the remembered window is already win-a, so
+    // the implicit resolution lands on out-a; force the latch by
+    // clicking out-b's empty spare first and numbering back to it).
+    let (mut engine, _current_a, _current_b, ring_b) = click_boot();
+    let first = accepted(
+        &mut engine,
+        &report(4, two_screens(), click_windows(), "win-a", None, None),
+    );
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let empty_b = ring_b
+        .iter()
+        .find(|id| **id != current_b)
+        .expect("empty spare on out-b")
+        .clone();
+    let clicked = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(empty_b.clone()),
+            }),
+        ),
+    );
+    assert!(clicked.focus_request.is_none(), "clicked empty stays quiet");
+    let index_b = (ring_b
+        .iter()
+        .position(|id| *id == empty_b)
+        .expect("empty in ring")
+        + 1) as u8;
+    // Focus is still win-a (the click left nothing focused on out-b, so
+    // the host report still names win-a) - move genuine focus to out-b's
+    // populated workspace first so the numbered lookup resolves there is
+    // NOT the path; the explicit-output numbered select against the
+    // shown empty workspace is the fault shape.
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(12),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-b".to_owned())),
+                index: index_b,
+            }),
+        ),
+    );
+    assert!(reply.focus_request.is_none());
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "numbered select of the shown empty workspace latches out-b active"
+    );
+}
+
+/// Normalized reply publication for parity comparisons: every retained
+/// transfer's correlation and the focus request's frozen scope. Reply
+/// ids/revisions are excluded so identical boots compare equal; the
+/// command sequence is held constant across forms by the driver below.
+fn publication_shape(reply: &WorldReplyV4) -> String {
+    let mut shape = String::new();
+    for transfer in &reply.transfers {
+        shape.push_str(&format!(
+            "{:?}|{}|cmd={:?}|parent={:?}|{}->{}|follow={}|held={}|detached={}\n",
+            transfer.kind,
+            transfer.operation_id,
+            transfer.command_seq,
+            transfer.parent,
+            transfer.target_output.0,
+            transfer.target_workspace,
+            transfer.follow,
+            transfer.held,
+            transfer.detached_destination.is_some()
+        ));
+    }
+    match &reply.focus_request {
+        None => shape.push_str("focus:none\n"),
+        Some(focus) => shape.push_str(&format!(
+            "focus:{}|{}->{}|cmd={:?}|cause={:?}|after_op={:?}|after_views={:?}\n",
+            focus.target.0,
+            focus.output.0,
+            focus.workspace,
+            focus.cmd_seq,
+            focus.cause,
+            focus.after_shown.as_ref().map(|after| after.op.clone()),
+            focus.after_shown.as_ref().map(|after| after
+                .views
+                .iter()
+                .map(|view| format!("{}->{}", view.out.0, view.ws))
+                .collect::<Vec<_>>())
+        )),
+    }
+    shape
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CrossDisplayForm {
+    Click,
+    Numbered,
+    Previous,
+    Trailing,
+}
+
+/// Boot the host-owned two-display world, optionally switch out-b to
+/// its empty trailing workspace, then run one unchanged cross-display
+/// select of the workspace out-b already shows under command seq 42.
+/// Focus stays on win-a (out-a is the active display) throughout.
+fn cross_display_select_publication(
+    form: CrossDisplayForm,
+    populated: bool,
+) -> (WorldEngine, String, WorldReplyV4) {
+    let (mut engine, _current_a, current_b, ring_b) = click_boot_host_owned();
+    let other_b = ring_b
+        .iter()
+        .find(|id| **id != current_b)
+        .expect("spare on out-b")
+        .clone();
+    let mut seq = 4;
+    let target_b = if populated {
+        current_b.clone()
+    } else {
+        let empty_b = if form == CrossDisplayForm::Trailing {
+            ring_b.last().expect("trailing on out-b").clone()
+        } else {
+            other_b.clone()
+        };
+        assert_ne!(empty_b, current_b, "trailing form needs an empty target");
+        accepted(&mut engine, &host_report(seq, "win-a", None, None));
+        seq += 1;
+        accepted(
+            &mut engine,
+            &host_report(
+                seq,
+                "win-a",
+                Some(11),
+                Some(WorldCommand::SelectWorkspace {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: crate::directional::WorkspaceId(empty_b.clone()),
+                }),
+            ),
+        );
+        seq += 1;
+        empty_b
+    };
+    if form == CrossDisplayForm::Previous {
+        // Seed the logical previous to name the shown workspace itself:
+        // the AlreadyThere shape.
+        let away = ring_b
+            .iter()
+            .find(|id| **id != target_b)
+            .expect("away workspace on out-b")
+            .clone();
+        engine
+            .world
+            .workspace
+            .history
+            .record_logical_change("out-b", &target_b, &away, &ring_b);
+    }
+    let command = match form {
+        CrossDisplayForm::Click => WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(target_b.clone()),
+        },
+        CrossDisplayForm::Numbered => WorldCommand::SelectNumbered {
+            output: Some(OutputId("out-b".to_owned())),
+            index: (ring_b
+                .iter()
+                .position(|id| *id == target_b)
+                .expect("target in ring")
+                + 1) as u8,
+        },
+        CrossDisplayForm::Previous => WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-b".to_owned())),
+        },
+        CrossDisplayForm::Trailing => {
+            assert_eq!(
+                ring_b.last().map(String::as_str),
+                Some(target_b.as_str()),
+                "trailing form targets the trailing workspace"
+            );
+            WorldCommand::SelectTrailing {
+                output: Some(OutputId("out-b".to_owned())),
+            }
+        }
+    };
+    let reply = accepted(
+        &mut engine,
+        &host_report(seq, "win-a", Some(42), Some(command)),
+    );
+    (engine, publication_shape(&reply), reply)
+}
+
+#[test]
+fn cross_display_unchanged_select_publishes_like_click_populated() {
+    let (_, click_shape, click_reply) =
+        cross_display_select_publication(CrossDisplayForm::Click, true);
+    assert!(
+        click_shape.contains("focus:win-b2|"),
+        "populated click focuses the remembered window: {click_shape}"
+    );
+    assert!(
+        click_shape.contains("|op-42|cmd=Some(42)|parent=None|out-b->"),
+        "populated click stages its view flight: {click_shape}"
+    );
+    let affecting = click_reply
+        .transfers
+        .iter()
+        .filter(|row| row.command_seq == Some(42))
+        .count();
+    assert_eq!(affecting, 1, "one command-42 transfer: {click_shape}");
+    for form in [CrossDisplayForm::Numbered, CrossDisplayForm::Previous] {
+        let (_, shape, _) = cross_display_select_publication(form, true);
+        assert_eq!(
+            shape, click_shape,
+            "{form:?} populated cross-display publication differs from click"
+        );
+    }
+}
+
+#[test]
+fn cross_display_unchanged_select_publishes_like_click_empty() {
+    let (_, click_shape, click_reply) =
+        cross_display_select_publication(CrossDisplayForm::Click, false);
+    assert!(
+        click_shape.contains("focus:none\n"),
+        "empty click invents no focus: {click_shape}"
+    );
+    assert!(
+        click_shape.contains("|op-42|cmd=Some(42)|parent=None|out-b->"),
+        "empty click stages the focusless view flight the host fence consumes: {click_shape}"
+    );
+    assert_eq!(
+        click_reply
+            .transfers
+            .iter()
+            .filter(|row| row.command_seq == Some(42))
+            .count(),
+        1,
+        "one command-42 transfer: {click_shape}"
+    );
+    for form in [
+        CrossDisplayForm::Numbered,
+        CrossDisplayForm::Previous,
+        CrossDisplayForm::Trailing,
+    ] {
+        let (engine, shape, _) = cross_display_select_publication(form, false);
+        assert_eq!(
+            shape, click_shape,
+            "{form:?} empty cross-display publication differs from click"
+        );
+        assert_eq!(
+            engine.world.focus.fresh_focus.last_output,
+            Some(OutputId("out-b".to_owned())),
+            "{form:?} empty cross-display select latches out-b active"
+        );
+    }
+}
+
+#[test]
+fn same_display_unchanged_numbered_and_previous_stay_noop() {
+    // Numbered naming the active display's shown workspace: quiet, no
+    // focus invented, active latch untouched.
+    {
+        let (mut engine, current_a, _current_b, _ring_b) = click_boot_host_owned();
+        let first = accepted(&mut engine, &host_report(4, "win-a", None, None));
+        let ring_a: Vec<String> = first
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-a")
+            .map(|row| row.id.clone())
+            .collect();
+        let latch_before = engine.world.focus.fresh_focus.last_output.clone();
+        let reply = accepted(
+            &mut engine,
+            &host_report(
+                5,
+                "win-a",
+                Some(42),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: (ring_a
+                        .iter()
+                        .position(|id| *id == current_a)
+                        .expect("current in ring")
+                        + 1) as u8,
+                }),
+            ),
+        );
+        assert!(
+            reply.focus_request.is_none(),
+            "same-display numbered stays quiet"
+        );
+        assert_eq!(
+            engine.world.focus.fresh_focus.last_output, latch_before,
+            "same-display numbered leaves the active latch untouched"
+        );
+    }
+    // Previous already naming the active display's shown workspace:
+    // quiet, no focus invented, active latch untouched.
+    {
+        let (mut engine, current_a, _current_b, _ring_b) = click_boot_host_owned();
+        let first = accepted(&mut engine, &host_report(4, "win-a", None, None));
+        let ring_a: Vec<String> = first
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-a")
+            .map(|row| row.id.clone())
+            .collect();
+        let away = ring_a
+            .iter()
+            .find(|id| **id != current_a)
+            .expect("away workspace on out-a")
+            .clone();
+        engine
+            .world
+            .workspace
+            .history
+            .record_logical_change("out-a", &current_a, &away, &ring_a);
+        let latch_before = engine.world.focus.fresh_focus.last_output.clone();
+        let reply = accepted(
+            &mut engine,
+            &host_report(
+                5,
+                "win-a",
+                Some(42),
+                Some(WorldCommand::SelectPrevious {
+                    output: Some(OutputId("out-a".to_owned())),
+                }),
+            ),
+        );
+        assert!(
+            reply.focus_request.is_none(),
+            "same-display previous stays quiet"
+        );
+        assert_eq!(
+            engine.world.focus.fresh_focus.last_output, latch_before,
+            "same-display previous leaves the active latch untouched"
+        );
+    }
 }
 
 #[test]

@@ -40,7 +40,7 @@ import {
     wireDebugLoggingGate,
     type RuntimeState,
 } from "./runtime-state";
-import { boundLogicalWorkspaceId } from "./workspace-bindings";
+import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow } from "./workspace-bindings";
 import {
     buildLiveIndex,
     cancelCaptureWake,
@@ -52,7 +52,7 @@ import {
     submitPagerWorkspaceSelection,
     unwireWindow,
 } from "./capture-loop";
-import { createPresentationPort, pagerStripHost } from "./shell-host";
+import { createPresentationPort, liveStaticProof, pagerStripHost } from "./shell-host";
 import { createInputTracker, unsubscribeCursorTracking } from "./grab-input";
 import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
@@ -176,7 +176,16 @@ export default class OmnitilerExtension extends Extension {
                 if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
                     return false;
                 }
-                return boundLogicalWorkspaceId(state, out, wsId) === wsId;
+                if (boundLogicalWorkspaceId(state, out, wsId) === wsId) {
+                    return true;
+                }
+                // An empty static secondary is born unbound (observe
+                // leaves its native facts empty), so the binding
+                // snapshot proves nothing for it. Its single row is
+                // actionable only on the live output-identity proof:
+                // proved PrimaryOnly, proved primary, proved
+                // non-primary output, exactly one live row there.
+                return isProvedStaticSecondaryRow(state, out, wsId, liveStaticProof(state));
             } catch (error) {
                 void error;
                 return false;

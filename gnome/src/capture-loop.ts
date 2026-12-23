@@ -17,9 +17,9 @@ import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
 import { stableSequenceId, windowLivenessOk, windowMatchesScope, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type DeferredCreationAttempt } from "./apply";
-import { applyHost, shellHost } from "./shell-host";
+import { applyHost, liveStaticProof, shellHost } from "./shell-host";
 import { logInlineCommandFailures } from "./log";
-import { boundLogicalWorkspaceId, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
+import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
 import {
     MAX_BIND_ATTEMPTS,
     MAX_CAPTURE_ROUNDS,
@@ -394,7 +394,8 @@ export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerW
         if (target.out !== entry.out || target.ws !== entry.ws) {
             return false;
         }
-        if (boundLogicalWorkspaceId(state, entry.out, entry.ws) !== entry.ws) {
+        if (boundLogicalWorkspaceId(state, entry.out, entry.ws) !== entry.ws
+            && !isProvedStaticSecondaryRow(state, entry.out, entry.ws, liveStaticProof(state))) {
             return false;
         }
         // The host-local click scope rides the queued entry itself

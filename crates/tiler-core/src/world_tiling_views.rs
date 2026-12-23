@@ -37,8 +37,11 @@ enum ViewIntent {
     /// A pager/tray/menu workspace click (`SelectWorkspace` ordinary
     /// fallthrough only): an unchanged target on another display still
     /// activates that display (remembered focus, or the retained
-    /// focused-output latch when empty) instead of the redundant
-    /// no-effect return keyboard selection keeps.
+    /// focused-output latch when empty). Keyboard selection of an
+    /// unchanged cross-display target takes the same route and stages
+    /// the same flight; the click intent remains distinct only where
+    /// a click is the sole authority (the static-secondary focus
+    /// route) and for the empty-selection latch on a changed switch.
     WorkspaceClick,
 }
 
@@ -673,6 +676,9 @@ impl WorldTransaction<'_> {
     /// Whether one output's frozen plan is a proved redundant Desktop
     /// obligation: a fresh native current, or (explicit selection only) an
     /// exact unhomed detached source proven against its existing binding.
+    /// The Selection intent exclusion is deliberate (pinned by
+    /// `desktop_return_requires_explicit_selection_intent`): implicit
+    /// positional selection never uses the explicit Desktop return proof.
     /// Scoped to the output and same-logical target that froze the plan.
     fn proven_desktop_obligation(
         &self,
@@ -1072,10 +1078,13 @@ impl WorldTransaction<'_> {
             {
                 return CommandApplied::RedundantDetached(destination.clone());
             }
-            if intent == ViewIntent::WorkspaceClick && !changed && !detached_any {
-                // Clicking the workspace another display already shows
+            if !changed && !detached_any && intent != ViewIntent::Ordinary {
+                // Selecting (click, numbered, relative, previous, or
+                // trailing) the workspace another display already shows
                 // makes that display active instead of returning the
-                // redundant no-effect keyboard selection keeps.
+                // redundant no-effect keyboard selection keeps. The
+                // route itself no-ops when this display is already the
+                // active one, so same-display selection stays quiet.
                 return self.workspace_click_route(
                     command_seq,
                     output,

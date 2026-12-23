@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../src/extension";
-import { boundLogicalWorkspaceId, publishWorkspaceBindings, workspaceBindingKey } from "../src/workspace-bindings";
+import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey, type StaticSecondaryProof } from "../src/workspace-bindings";
 import type { WorldFrameAttempt, WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __setLogindOwner, __vanishPlanner } from "./gjs/Gio";
@@ -1403,6 +1403,60 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-1"), null);
         assert.equal(boundLogicalWorkspaceId(state, "o1", "ws-9"), null);
         assert.equal(state.workspaceBoundIdentities.size, 0);
+    });
+
+    it("isProvedStaticSecondaryRow proves only a single unbound row on a proved non-primary output", () => {
+        const state = {
+            workspaceBindings: new Map<string, string>(),
+            workspaceBoundIdentities: new Set<string>(),
+            workspaceBindingsGeneration: -1,
+        };
+        const row = (over: Partial<WorldReply["workspaces"][number]> = {}): WorldReply["workspaces"][number] => ({
+            id: "ws-b",
+            out: "o-B",
+            bind: "",
+            scope: { kind: "output", out: "o-B" },
+            order: 0,
+            mode: "tiled",
+            exist: true,
+            hold: "",
+            trailing: false,
+            ...over,
+        });
+        const proof = (over: Partial<StaticSecondaryProof> = {}): StaticSecondaryProof => ({
+            primaryOnly: true,
+            primaryOut: "o-A",
+            isProvedNonPrimaryOutput: (out: string): boolean => out === "o-B",
+            ...over,
+        });
+        publishWorkspaceBindings(state, [
+            row({ id: "ws-a", out: "o-A", bind: "wa0" }),
+            row(),
+        ], 1);
+        // Genuinely unbound (no bind proof), yet the single row on a
+        // proved non-primary output under proved PrimaryOnly proves.
+        assert.equal(boundLogicalWorkspaceId(state, "o-B", "ws-b"), null);
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof()), true);
+        // Every weakening fails closed.
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof({ primaryOut: null })), false, "no primary proof");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof({ primaryOnly: false })), false, "not PrimaryOnly");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof({ primaryOnly: null })), false, "unreadable selector");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof({ isProvedNonPrimaryOutput: (): boolean => false })), false, "output not proved non-primary");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof({ isProvedNonPrimaryOutput: (): boolean => { throw new Error("unreadable"); } })), false, "throwing output proof");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-A", "ws-a", proof()), false, "primary row never proves as static");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-gone", proof()), false, "unknown row");
+        assert.equal(isProvedStaticSecondaryRow(state, "o-Z", "ws-b", proof()), false, "unknown output");
+        // More than one live row on the output fails closed.
+        publishWorkspaceBindings(state, [
+            row({ id: "ws-a", out: "o-A", bind: "wa0" }),
+            row(),
+            row({ id: "ws-b2" }),
+        ], 2);
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof()), false, "two rows on the output");
+        // A dead generation proves nothing.
+        publishWorkspaceBindings(state, [row()], 3);
+        state.workspaceBindingsGeneration = -1;
+        assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof()), false, "dead generation");
     });
 
     it("re-parks one wait on a bound native event after a timeout, without idle retries", async () => {

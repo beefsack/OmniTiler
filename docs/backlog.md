@@ -43,8 +43,9 @@ Prioritise by return toward these goals
   on every platform: fix hot-path polling/overhead first, then prove near-zero
   cost and anti-cheat safety on real hardware via Gaming Legs G1-G4 before 0.1.
 - Protect 0.1 scope: tabbed window groups (`REQ-GRP-01..03`), KDE R21 steps
-  0-2, macOS Virtualised workspaces, and GNOME tiler-owned workspaces remain
-  cleanly post-0.1.
+  0-2 and macOS Virtualised workspaces remain cleanly post-0.1; GNOME
+  tiler-owned workspaces get a prototype before 0.1 and join 0.1 only if the
+  prototype passes and the user separately approves the final design.
 
 <a id="open-work"></a>
 ## Wave 0: Stop-the-Bleeding P0s & CI/Safety
@@ -181,7 +182,7 @@ Explicitly excluded from `v0.1.0` to protect release scope and quality:
 - **Parent/child container focus (`REQ-FOC-04`)**: important post-0.1 follow-up; 0.1 stays leaf-only.
 - **KDE R21 effect Rust migration (`D2.1`, steps 0-2, ~2,793 C++ LOC)**: deferred to `0.2` (C++ RAII + ASan/UBSan guard 0.1).
 - **macOS Virtualised / tiler-owned workspaces (`D3.3`, `host_owned: false`)**: becomes fresh-install default only after out-of-process `SIGKILL` watchdog + durable pre-park frame journal + safety gates pass.
-- **GNOME tiler-owned multi-monitor workspaces (`D5.2`, `host_owned: false`)**: post-0.1 prototype behind safety gates.
+- **GNOME tiler-owned multi-monitor workspaces (`D5.2`, `host_owned: false`)**: prototype before 0.1 behind safety gates (User 2026-12-23); included in 0.1 only if the prototype passes and the user separately approves the final design, otherwise 0.1 ships on native Mutter workspaces.
 - `[host: gnome]` Investigate and implement [GNOME `Above` support](decisions/gnome.md#gnome-above-support) before GNOME declares `Above` writes: `GnomePreimage` has no stacking slot (`crates/tiler-broker/src/native_preimage_store.rs`) and the broker stores rather than restores native state, so a fresh handshake cannot clean up a stranded `above: true` (fresh core treats it as pre-existing). Add a stacking slot and adapter-owned native restore on every fresh handshake, then prove live cleanup, including ambiguous `Above` releases that [GN5 retention](porting/lock-retention.md) refuses to resume.
 - **Deferred layout, focus, activation & column features**: `REQ-FOC-03` (window cycle), `REQ-INS-08` (preselect split), `REQ-RSZ-04` (equalize/balance), `REQ-LAY-02/03` (rotate/mirror/promote-to-master), `REQ-ACT-01` Windows `D27` fullscreen-activation amendment (`D8.3`) + `D09`/`D10`/`D27` P2 settings, `REQ-ACT-02` (product-owned urgency indicators), `REQ-WS-07` (shell switcher listing / hidden-workspace presentation configurability), `REQ-COL-01..10` (scrollable columns), `REQ-RST-02` (cross-login intentional-float persistence), KDE Activities, Windows elevated-tiler opt-in, host-settled geometry (`TD4`, unless dogfooding reproduces shortfalls), `REQ-SPC-05b` runtime minimum-hint reflow revisit.
 - **Core & adapter polish**: internalize `CoreCommand::Move` (internal clear-settlement carrier) off the public `CoreCommand` enum; `sticky_saved_incomplete` per-window/self-clearing latch & narrower intent save-failure isolation; local-only adjacent-spare follow guard review; non-US keyboard layout auto-detection (beyond Wave 1 physical key-code `Shift+Digit1..9`); live workspace-mode switching without restart; live sibling reflow while dragging; KDE multithreaded interaction research; Windows `windows-sys` -> safe `windows` crate sweep; macOS project-owned native `AXFullScreen` (unadvertised until exact restore/arrival proven); macOS per-window indicator icons; fixture `--nonce` off argv on non-Windows; recurring stable Rust toolchain tracking (revisit at 1.0).

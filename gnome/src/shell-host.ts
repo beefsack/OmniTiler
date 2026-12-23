@@ -26,7 +26,46 @@ import { createNativePresentationPort, type PresentationAdapterPort } from "./pr
 import type { ActiveGrabFacts } from "./input";
 import type { ApplyHost } from "./apply";
 import { advanceCounter, displayTimeNow, readMutterBool, readMutterBoolTri, refreshStateAppearance, type RuntimeState } from "./runtime-state";
+import type { StaticSecondaryProof } from "./workspace-bindings";
 import type { GnomeAppearance } from "./appearance";
+
+// Live proof inputs for an unbound static-secondary row, read fresh
+// at the call point (pager render, click submit, fence match):
+// selector positively true, proved primary join, and proved
+// non-primary output by monitor index (never a glyph or ordinal
+// fallback). Unreadable or throwing reads fail closed.
+export function liveStaticProof(state: RuntimeState): StaticSecondaryProof {
+    return {
+        primaryOnly: (() => {
+            try {
+                return readMutterBoolTri(state, "workspaces-only-on-primary");
+            } catch (error) {
+                void error;
+                return null;
+            }
+        })(),
+        primaryOut: (() => {
+            try {
+                return primaryOutputId(state.outputs, global.display.get_primary_monitor()) ?? null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        })(),
+        isProvedNonPrimaryOutput: (out: string): boolean => {
+            try {
+                const row = state.outputs.find((output) => output.out === out);
+                if (row === undefined || row.monitorIndex === null) {
+                    return false;
+                }
+                return primaryOutputId(state.outputs, global.display.get_primary_monitor()) !== undefined;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
+    };
+}
 
 declare const global: {
     display: DisplayLike;

@@ -641,13 +641,19 @@ impl WorldTransaction<'_> {
             }
             WorldCommand::SelectPrevious { .. } => {
                 match self.resolve_positional_selection(command) {
-                    SelectionTarget::Existing { output, workspace } => self.retain_selection_view(
-                        command_seq,
-                        &output,
-                        &workspace,
-                        held_scopes,
-                        by_id,
-                    ),
+                    // Previous already naming the shown workspace is an
+                    // unchanged positional select like any other: it takes
+                    // the same view-selection path (and click route at the
+                    // gate) as an existing target, never a bypass.
+                    SelectionTarget::Existing { output, workspace }
+                    | SelectionTarget::AlreadyThere { output, workspace } => self
+                        .retain_selection_view(
+                            command_seq,
+                            &output,
+                            &workspace,
+                            held_scopes,
+                            by_id,
+                        ),
                     // No-op until the next recorded change: reconcile only,
                     // never retain or emit. A stale retained entry is cleared
                     // exactly here, on execution, never in a preview.
@@ -1868,12 +1874,14 @@ impl WorldTransaction<'_> {
                         output: resolved,
                         workspace,
                     },
-                    PreviousTarget::AlreadyThere(_) | PreviousTarget::NoHistory => {
-                        SelectionTarget::NoEffect {
-                            output: resolved,
-                            stale_previous: decision.stale,
-                        }
-                    }
+                    PreviousTarget::AlreadyThere(workspace) => SelectionTarget::AlreadyThere {
+                        output: resolved,
+                        workspace,
+                    },
+                    PreviousTarget::NoHistory => SelectionTarget::NoEffect {
+                        output: resolved,
+                        stale_previous: decision.stale,
+                    },
                 }
             }
             WorldCommand::SelectTrailing { output } => {
@@ -1948,6 +1956,13 @@ pub(crate) enum SelectionTarget {
         output: OutputId,
         stale_previous: bool,
     },
+    /// Previous already names the shown workspace: dispatch runs the
+    /// unchanged cross-display focus route (same output stays a no-op),
+    /// previews report the shown workspace as the existing target.
+    AlreadyThere {
+        output: OutputId,
+        workspace: String,
+    },
     Unknown {
         output: Option<OutputId>,
     },
@@ -1964,6 +1979,9 @@ impl From<SelectionTarget> for SelectionResolution {
                 SelectionResolution::TrailingCreate { output }
             }
             SelectionTarget::NoEffect { output, .. } => SelectionResolution::NoEffect { output },
+            SelectionTarget::AlreadyThere { output, workspace } => {
+                SelectionResolution::Existing { output, workspace }
+            }
             SelectionTarget::Unknown { output } => SelectionResolution::Unknown { output },
             SelectionTarget::Unsupported => SelectionResolution::Unsupported,
         }

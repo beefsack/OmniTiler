@@ -415,6 +415,10 @@ export interface RuntimeState {
     // forward map above (never a per-row rescan). Replaced and
     // cleared together with it, under the same generation stamp.
     workspaceBoundIdentities: Set<string>;
+    // Live row census from the same publication (bound or born
+    // unbound); the static-secondary proof counts rows from it.
+    // Replaced and cleared together with the bindings above.
+    workspaceRowIdentities: Set<string>;
     workspaceBindingsGeneration: number;
     // (out, logicalId) -> core tiling mode from the same accepted
     // reply publication as the bindings above (capture-loop owns
@@ -554,6 +558,7 @@ export function createState(): RuntimeState {
         settingsAcceptedGeneration: -1,
         workspaceBindings: new Map<string, string>(),
         workspaceBoundIdentities: new Set<string>(),
+        workspaceRowIdentities: new Set<string>(),
         workspaceBindingsGeneration: -1,
         workspaceModes: new Map<string, "tiled" | "floating">(),
         menuRefresh: null,
@@ -600,6 +605,7 @@ export function clearRetained(state: RuntimeState): void {
     state.settingsDirty = true;
     state.workspaceBindings.clear();
     state.workspaceBoundIdentities.clear();
+    state.workspaceRowIdentities.clear();
     state.workspaceBindingsGeneration = -1;
     state.workspaceModes.clear();
     // Generation loss: overlays strict-hide and the pager

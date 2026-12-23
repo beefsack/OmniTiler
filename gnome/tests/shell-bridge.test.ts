@@ -14,7 +14,7 @@ import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
 import { nextEmittedTracking, pagerClickScopeForReply, submitInlineCommand, submitPagerWorkspaceSelection } from "../src/capture-loop";
-import { publishWorkspaceBindings } from "../src/workspace-bindings";
+import { boundLogicalWorkspaceId, publishWorkspaceBindings } from "../src/workspace-bindings";
 import { compatUnmaximize, listWorkspaces, readMaximized, readMaximizedFlags } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
 import { createOmnitilerLogger } from "../src/log";
@@ -940,6 +940,275 @@ describe("apply fences", () => {
                 assert.equal(ws1.withFocusWin, null, `${variant.name}: vetoed target never rides`);
                 assert.equal(target.activated, false, `${variant.name}: vetoed target never activated`);
             }
+        }
+    });
+
+    it("a keyboard-selected empty cross-display workspace clears the other display's focus", () => {
+        // The reply shape core publishes for an unchanged keyboard
+        // select (numbered/relative/previous/trailing) of the empty
+        // workspace already shown on another display: a standalone
+        // view transfer carrying its command correlation, no focus
+        // request. The fence must unset the focused window on the
+        // previously active display.
+        const manager = new FakeManager(3);
+        const wsA1 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const wsB2 = manager.workspaces[2] as unknown as FakeWorkspace;
+        const focusedWin = new FakeWindow(91, "App", { x: 0, y: 0, width: 100, height: 100 }, wsA1);
+        const windows = new Map<string, WindowLike>([["91", focusedWin]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o-A", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("91", "ws-a1")], {
+            rev: "3",
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b2", out: "o-B", bind: "wb2", scope: { kind: "output", out: "o-B" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-42", kind: "view", win: "", out: "o-B", ws: "ws-b2", follow: false, held: false, cmdSeq: "42", parent: null }],
+        });
+        const observed = new Map([["91", observedFact("91", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(wsA1, "wa1");
+        workspaceIds.seed(wsB2, "wb2");
+        let unsetCalls = 0;
+        const host = {
+            ...applyHost({
+                windows, focused: "91", scope: [],
+                workspaceIds,
+                workspaceObjects: { wb2: wsB2 },
+                liveView: { out: "o-A", ws: "wa1" },
+                primaryOut: "o-A",
+                primaryOnly: false,
+                liveMembership: (w: WindowLike): { out: string; ws: string } | null => {
+                    const ws = w.get_workspace();
+                    return ws === null ? null : { out: w.get_monitor() === 0 ? "o-A" : "o-B", ws: workspaceIds.idFor(ws) };
+                },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        const applied = applyWorldReply(host, reply, observed, false);
+        assert.equal(applied.views.length, 1, "keyboard view dispatched");
+        assert.notEqual(wsB2.activatedAt, null, "other display's empty workspace activated");
+        assert.equal(unsetCalls, 1, "empty cross-display keyboard select clears the other display's focus");
+    });
+
+    it("a keyboard-selected populated cross-display workspace focuses its remembered window", () => {
+        // Populated twin: core publishes the same standalone view
+        // transfer plus a focus request for the remembered window.
+        // The activation rides that window and the fence stays quiet.
+        const manager = new FakeManager(3);
+        const wsA1 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const wsB1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const focusedWin = new FakeWindow(91, "App", { x: 0, y: 0, width: 100, height: 100 }, wsA1);
+        const remembered = new FakeWindow(92, "App", { x: 100, y: 0, width: 100, height: 100 }, wsB1);
+        remembered.monitor = 1;
+        const windows = new Map<string, WindowLike>([["91", focusedWin], ["92", remembered]]);
+        const row = (win: string, ws: string) => ({
+            win, out: ws === "ws-b1" ? "o-B" : "o-A", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("91", "ws-a1"), row("92", "ws-b1")], {
+            rev: "3",
+            focusRequest: {
+                id: "focus-3", target: "92", rev: "3", cause: "explicit-command", out: "o-B", ws: "ws-b1",
+                cmdSeq: "42", afterShown: null,
+            },
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b1", out: "o-B", bind: "wb1", scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-42", kind: "view", win: "", out: "o-B", ws: "ws-b1", follow: false, held: false, cmdSeq: "42", parent: null }],
+        });
+        const observed = new Map([
+            ["91", observedFact("91", { x: 0, y: 0, w: 100, h: 100 })],
+            ["92", { ...observedFact("92", { x: 100, y: 0, w: 100, h: 100 }), nativeWs: "wb1" }],
+        ]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(wsA1, "wa1");
+        workspaceIds.seed(wsB1, "wb1");
+        let unsetCalls = 0;
+        const host = {
+            ...applyHost({
+                windows, focused: "91", scope: [],
+                workspaceIds,
+                workspaceObjects: { wb1: wsB1 },
+                liveView: { out: "o-A", ws: "wa1" },
+                primaryOut: "o-A",
+                primaryOnly: false,
+                liveMembership: (w: WindowLike): { out: string; ws: string } | null => {
+                    const ws = w.get_workspace();
+                    return ws === null ? null : { out: w.get_monitor() === 0 ? "o-A" : "o-B", ws: workspaceIds.idFor(ws) };
+                },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        const applied = applyWorldReply(host, reply, observed, false);
+        assert.equal(applied.views.length, 1, "keyboard view dispatched");
+        assert.equal(wsB1.withFocusWin, remembered, "remembered window rides the activation");
+        assert.equal(remembered.activated, true, "remembered window focused");
+        assert.equal(unsetCalls, 0, "named focus target: fence never defocuses");
+    });
+
+    it("a keyboard select of the shown workspace on the active display never defocuses", () => {
+        // Same-display twin: the standalone view re-activates the
+        // shown workspace, and the focused window inside that scope
+        // is spared by the fence comparison.
+        const manager = new FakeManager(2);
+        const wsA1 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const focusedWin = new FakeWindow(91, "App", { x: 0, y: 0, width: 100, height: 100 }, wsA1);
+        const windows = new Map<string, WindowLike>([["91", focusedWin]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o-A", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("91", "ws-a1")], {
+            rev: "3",
+            workspaces: [
+                { id: "ws-a1", out: "o-A", bind: "wa1", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-42", kind: "view", win: "", out: "o-A", ws: "ws-a1", follow: false, held: false, cmdSeq: "42", parent: null }],
+        });
+        const observed = new Map([["91", observedFact("91", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(wsA1, "wa1");
+        let unsetCalls = 0;
+        const host = {
+            ...applyHost({
+                windows, focused: "91", scope: [],
+                workspaceIds,
+                workspaceObjects: { wa1: wsA1 },
+                liveView: { out: "o-A", ws: "wa1" },
+                primaryOut: "o-A",
+                primaryOnly: false,
+                liveMembership: (w: WindowLike): { out: string; ws: string } | null => {
+                    const ws = w.get_workspace();
+                    return ws === null ? null : { out: w.get_monitor() === 0 ? "o-A" : "o-B", ws: workspaceIds.idFor(ws) };
+                },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        const applied = applyWorldReply(host, reply, observed, false);
+        assert.equal(applied.views.length, 1, "same-display view dispatched");
+        assert.equal(unsetCalls, 0, "focused window inside the scope is spared");
+    });
+
+    it("submits an empty static secondary click on output identity while the bind is absent", () => {
+        // Genuinely unbound empty secondary: one live row on o-B with
+        // bind "" (observe leaves it unbound), bound rows on the
+        // proved primary o-A. The click submits only through the
+        // output-identity proof, and its scope spends on its reply.
+        const manager = new FakeManager(2);
+        const display = new FakeDisplay(manager, [], null);
+        const scope = installFakeGlobal(display, manager);
+        const priorSelector = gjsFake.mutterBooleans.get("workspaces-only-on-primary");
+        try {
+            gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+            const state = createState();
+            state.mutterSettings = new Gio.Settings({ schema_id: MUTTER_SCHEMA });
+            state.client = { bound: true, awaitingProof: false } as unknown as typeof state.client;
+            state.settingsGeneration = 0;
+            state.settingsAcceptedGeneration = 0;
+            state.captureWakeId = 999;
+            state.outputs = [
+                { out: "o-A", connector: "A", manufacturer: null, model: null, serial: null, full: null, work: null, scale: null, monitorIndex: 0 },
+                { out: "o-B", connector: "B", manufacturer: null, model: null, serial: null, full: null, work: null, scale: null, monitorIndex: 1 },
+            ];
+            display.get_primary_monitor = (): number => 0;
+            publishWorkspaceBindings(state, [
+                { id: "ws-a", out: "o-A", bind: "wa0", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o-B", bind: "", scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ], 0);
+            assert.equal(boundLogicalWorkspaceId(state, "o-B", "ws-b"), null, "empty secondary stays unbound");
+            const submit = (out: string, ws: string) => submitPagerWorkspaceSelection(state, {
+                op: "select-workspace", out, ws,
+                rendererInput: { rev: "3", target: { kind: "workspace", out, ws } },
+            });
+            assert.equal(submit("o-B", "ws-b"), true, "proved empty static secondary submits");
+            assert.deepEqual(
+                pagerClickScopeForReply(state.commandQueue, replyShell([], { inlineResults: [{ outcome: "ready", result: null }] })),
+                { out: "o-B", ws: "ws-b" },
+            );
+            // Unproved shapes still refuse at the submit seam.
+            gjsFake.mutterBooleans.set("workspaces-only-on-primary", false);
+            state.commandQueue = [];
+            assert.equal(submit("o-B", "ws-b"), false, "not PrimaryOnly refuses");
+            assert.equal(state.commandQueue.length, 0);
+            gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+            display.get_primary_monitor = (): number => -1;
+            assert.equal(submit("o-B", "ws-b"), false, "no proved primary refuses");
+            assert.equal(state.commandQueue.length, 0);
+        } finally {
+            if (priorSelector === undefined) {
+                gjsFake.mutterBooleans.delete("workspaces-only-on-primary");
+            } else {
+                gjsFake.mutterBooleans.set("workspaces-only-on-primary", priorSelector);
+            }
+            cleanGlobal(scope);
+        }
+    });
+
+    it("a focusless empty-static click clears focus outside its output and fails closed unproved", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const focused = new FakeWindow(83, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["83", focused]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o-A", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        const observed = new Map([["83", observedFact("83", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const replyFor = (bindB: string) => replyShell([row("83", "ws-a")], {
+            rev: "3",
+            workspaces: [
+                { id: "ws-a", out: "o-A", bind: "w0", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o-B", bind: bindB, scope: { kind: "output", out: "o-B" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+        });
+        const fenceHost = (primaryOnly: boolean | null) => {
+            let unsetCalls = 0;
+            const host = {
+                ...applyHost({
+                    windows, focused: "83", scope: [],
+                    workspaceIds,
+                    workspaceObjects: { w1: ws1 },
+                    liveView: { out: "o-A", ws: "w0" },
+                    primaryOut: "o-A",
+                    primaryOnly: primaryOnly === true,
+                    liveMembership: (w: WindowLike): { out: string; ws: string } | null => {
+                        const ws = w.get_workspace();
+                        return ws === null ? null : { out: "o-A", ws: workspaceIds.idFor(ws) };
+                    },
+                }),
+                ...(primaryOnly === null
+                    ? { workspacesOnlyOnPrimary: (): boolean | null => null }
+                    : {}),
+                unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+                takePendingPagerClickScope: (): { out: string; ws: string } | null => ({ out: "o-B", ws: "ws-b" }),
+            };
+            return { host, unsetCalls: (): number => unsetCalls };
+        };
+        {   // Proved static, bind "": focus on the primary clears.
+            const rig = fenceHost(true);
+            applyWorldReply(rig.host, replyFor(""), observed, false);
+            assert.equal(rig.unsetCalls(), 1, "empty static click clears outside focus");
+        }
+        {   // Selector unreadable: no fence target, focus survives.
+            const rig = fenceHost(null);
+            applyWorldReply(rig.host, replyFor(""), observed, false);
+            assert.equal(rig.unsetCalls(), 0, "unproved static click never defocuses");
         }
     });
 

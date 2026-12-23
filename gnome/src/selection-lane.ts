@@ -127,6 +127,44 @@ function viewRefFor(
     return { kind: "native", out: selector === false ? targetOut : view.out, ws: view.ws };
 }
 
+// Whether one unbound click scope is a proved static secondary:
+// selector positively true, a proved primary different from the
+// clicked output, and exactly one live row on that output in this
+// reply. Anything less fails closed (no fence target).
+function staticUnboundClickMatches(
+    host: ApplyHost,
+    click: { readonly out: string; readonly ws: string },
+    reply: WorldReply,
+): boolean {
+    let selector: boolean | null = null;
+    let primary: string | null = null;
+    try {
+        selector = host.workspacesOnlyOnPrimary();
+    } catch (error) {
+        void error;
+        selector = null;
+    }
+    try {
+        primary = host.primaryOutputId();
+    } catch (error) {
+        void error;
+        primary = null;
+    }
+    if (selector !== true || primary === null || primary === "" || click.out === primary) {
+        return false;
+    }
+    let rows = 0;
+    for (const row of reply.workspaces) {
+        if (row.out === click.out && row.exist) {
+            rows += 1;
+            if (rows > 1) {
+                return false;
+            }
+        }
+    }
+    return rows === 1;
+}
+
 // Shared live-view proof for one (output, native workspace) pair,
 // used by the afterShown scope/bracket checks and the follow lane.
 // The primary-labelled readLiveView can only name its own output, so
@@ -931,6 +969,12 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             const native = row?.bind ?? "";
             if (native !== "") {
                 targets.push({ out: pendingClick.out, ws: native });
+            } else if (row !== undefined && staticUnboundClickMatches(host, pendingClick, reply)) {
+                // An empty static secondary is born unbound, so it has
+                // no native cell to match a focused window against.
+                // Its scope is the output itself: a focused window
+                // homed anywhere else is outside the clicked scope.
+                targets.push({ out: pendingClick.out, ws: "" });
             }
         }
         if (targets.length > 0) {

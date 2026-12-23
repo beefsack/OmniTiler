@@ -10,7 +10,67 @@ import type { WorldReply } from "../../ts/world-client/src/index";
 export interface WorkspaceBindingsState {
     workspaceBindings: Map<string, string>;
     workspaceBoundIdentities: Set<string>;
+    // Every live (out, logical id) row from the last publish, bound
+    // or not. The static-secondary proof counts rows from this set;
+    // optional so synthetic test states stay valid (absent proves
+    // nothing).
+    workspaceRowIdentities?: Set<string>;
     workspaceBindingsGeneration: number;
+}
+
+// Live proof inputs for one unbound static-secondary row: the
+// selector read positively true, the proved primary output, and
+// whether the row's output is a proved non-primary output. Null or
+// throwing reads fail closed at the callers.
+export interface StaticSecondaryProof {
+    readonly primaryOnly: boolean | null;
+    readonly primaryOut: string | null;
+    readonly isProvedNonPrimaryOutput: (out: string) => boolean;
+}
+
+export function isProvedStaticSecondaryRow(
+    state: WorkspaceBindingsState,
+    out: string,
+    wsId: string,
+    proof: StaticSecondaryProof,
+): boolean {
+    if (state.workspaceBindingsGeneration < 0 || out === "" || wsId === "") {
+        return false;
+    }
+    const identities = state.workspaceRowIdentities;
+    if (identities === undefined) {
+        return false;
+    }
+    if (proof.primaryOnly !== true || proof.primaryOut === null || proof.primaryOut === "") {
+        return false;
+    }
+    if (out === proof.primaryOut) {
+        return false;
+    }
+    let provedNonPrimary = false;
+    try {
+        provedNonPrimary = proof.isProvedNonPrimaryOutput(out) === true;
+    } catch (error) {
+        void error;
+        return false;
+    }
+    if (!provedNonPrimary) {
+        return false;
+    }
+    const identity = `${out}\u0000${wsId}`;
+    if (!identities.has(identity)) {
+        return false;
+    }
+    let rowsOnOutput = 0;
+    for (const row of identities) {
+        if (row.startsWith(`${out}\u0000`)) {
+            rowsOnOutput += 1;
+            if (rowsOnOutput > 1) {
+                return false;
+            }
+        }
+    }
+    return rowsOnOutput === 1;
 }
 
 export function workspaceBindingKey(out: string, nativeBind: string): string {
@@ -83,6 +143,17 @@ export function publishWorkspaceBindings(
         boundIdentities.add(identity);
     }
     state.workspaceBoundIdentities = boundIdentities;
+    // Live row census for the static-secondary proof: every row
+    // with a proved output/identity and live existence, bound (`bind`
+    // present) or born unbound (empty static secondary). Exiting
+    // rows prove nothing and do not count.
+    const rowIdentities = new Set<string>();
+    for (const row of rows) {
+        if (row.out !== "" && row.id !== "" && row.exist) {
+            rowIdentities.add(`${row.out}\u0000${row.id}`);
+        }
+    }
+    state.workspaceRowIdentities = rowIdentities;
     state.workspaceBindingsGeneration = generation;
 }
 
