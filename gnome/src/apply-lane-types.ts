@@ -41,6 +41,15 @@ export interface ApplyHost {
     // focusless reply can still leave nothing focused while no
     // unrelated apply can ever spend the click. Optional.
     readonly takePendingPagerClickScope?: () => { out: string; ws: string } | null;
+    // Consume-once sole-close clear scope for THIS apply only: the
+    // capture loop arms it synchronously before applying a committed
+    // reply to a cut whose focused window closed leaving no survivor
+    // on its monitor's current workspace while the host fallback
+    // landed on another monitor (no focus request rides that reply),
+    // and clears it after, so the focusless reply can unfocus the
+    // foreign pick while no unrelated apply can ever spend it.
+    // Optional.
+    readonly takePendingSoleCloseScope?: () => { readonly out: string; readonly ws: string; readonly focusedWin: string } | null;
     readonly isStillListed: (win: WindowLike) => boolean;
     readonly overviewVisible: () => boolean | null;
     readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;

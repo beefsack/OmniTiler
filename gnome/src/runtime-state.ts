@@ -224,6 +224,21 @@ export interface RuntimeState {
     // ApplyHost.takePendingPagerClickScope). Null at every other
     // time, so an unrelated apply can never spend a click.
     activePagerClickScope: { readonly out: string; readonly ws: string } | null;
+    // Host-local sole-close clear scope armed only for the synchronous
+    // apply of the sole-close cut's own committed reply (capture-loop
+    // arms it from the exact sent cut; see soleCloseScopeForReply) and
+    // consumed once by that apply pass. Null at every other time.
+    activeSoleCloseScope: { readonly out: string; readonly ws: string; readonly focusedWin: string } | null;
+    // Focused window of the last accepted publication (win, output,
+    // native workspace), retained so the next cut can prove its sole
+    // close positively. Null before the first publication and after
+    // authority loss.
+    lastAcceptedFocus: { readonly win: string; readonly out: string | null; readonly ws: string | null } | null;
+    // Cursor facts of the last accepted publication (position and
+    // hit window), retained so the next cut can tell a resting cursor
+    // from one that moved onto the fallback. Null facts mean the cut
+    // carried no cursor evidence.
+    lastAcceptedCursor: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
     client: GnomeWorldClient | null;
     transport: GnomeDbusTransport | null;
     log: OmnitilerLogger;
@@ -488,6 +503,9 @@ export function createState(): RuntimeState {
         client: null,
         transport: null,
         activePagerClickScope: null,
+        activeSoleCloseScope: null,
+        lastAcceptedFocus: null,
+        lastAcceptedCursor: null,
         log: silentLogger,
         debugSettings: null,
         debugLoggingEnabled: false,
@@ -585,6 +603,9 @@ export function clearRetained(state: RuntimeState): void {
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];
     state.activePagerClickScope = null;
+    state.activeSoleCloseScope = null;
+    state.lastAcceptedFocus = null;
+    state.lastAcceptedCursor = null;
     // A retained command cut belongs to the dead generation too.
     state.commandCut = null;
     // Authority loss is an origin reset: presses stamped before

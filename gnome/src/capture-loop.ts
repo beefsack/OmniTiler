@@ -11,12 +11,13 @@
 import GLib from "gi://GLib";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
+import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
 import { resolveSettingsAppInfo } from "../settings-launcher.js";
 import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
-import { stableSequenceId, windowLivenessOk, windowMatchesScope, type ObserveSnapshot } from "./observe";
-import { applyWorldReply, type DeferredCreationAttempt } from "./apply";
+import { stableSequenceId, windowLivenessOk, windowMatchesScope, type ObservedWindowFact, type ObserveSnapshot } from "./observe";
+import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
 import { applyHost, liveStaticProof, shellHost } from "./shell-host";
 import { logInlineCommandFailures } from "./log";
 import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
@@ -241,6 +242,134 @@ export function pagerClickScopeForReply(
         return null;
     }
     return send[clickIndex]?.pagerScope ?? null;
+}
+
+export interface SoleCloseCutFacts {
+    readonly windows: ReadonlyArray<ObservedWindowFact>;
+    readonly focusedGlobal: string;
+    readonly foregroundKnown: boolean;
+    readonly complete: boolean;
+}
+
+// Only a proved-unlocked session may arm the sole-close clear:
+// locked, unknown, and unreadable reads all fail closed.
+export function soleArmLocked(isLocked: unknown): boolean {
+    return isLocked !== false;
+}
+
+// The sole-close clear scope this committed reply may spend, judged
+// from the exact cut that was sent beside it: the window focused in
+// the last accepted publication closed positively in this cut, no
+// other non-minimized window survives on its monitor's current
+// workspace (floats and stickies count as survivors), and the host
+// fallback landed on a non-fullscreen window of another monitor
+// with a known foreground while unlocked. A same-capture click is
+// indistinguishable here, so the arm errs toward clearing; the apply
+// fence rechecks that live focus is still the cut's fallback.
+export function soleCloseScopeForReply(args: {
+    readonly priorFocused: RuntimeState["lastAcceptedFocus"];
+    readonly cut: SoleCloseCutFacts;
+    readonly closed: readonly string[];
+    readonly reply: WorldReply;
+    readonly locked: boolean;
+    readonly priorCursor?: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
+    readonly cutCursor?: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
+}): { readonly out: string; readonly ws: string; readonly focusedWin: string } | null {
+    const { priorFocused, cut, closed, reply, locked, priorCursor, cutCursor } = args;
+    if (priorFocused === null || priorFocused.win === "" || priorFocused.out === null || priorFocused.ws === null) {
+        return null;
+    }
+    if (locked || !cut.foregroundKnown || !cut.complete) {
+        return null;
+    }
+    if (reply.focusRequest !== null && reply.focusRequest !== undefined) {
+        return null;
+    }
+    if (!closed.includes(priorFocused.win)) {
+        return null;
+    }
+    const focusedWin = cut.focusedGlobal;
+    if (focusedWin === "" || focusedWin === priorFocused.win) {
+        return null;
+    }
+    const focusedRow = cut.windows.find((w) => w.win === focusedWin);
+    if (focusedRow === undefined || focusedRow.out === priorFocused.out || focusedRow.fullScreen === true) {
+        return null;
+    }
+    // A window whose workspace or stickiness could not be read could
+    // still be sitting on the source monitor's current workspace:
+    // count it as a survivor, never as empty evidence.
+    const survivor = cut.windows.some((w) => w.win !== priorFocused.win
+        && w.minimized !== true
+        && w.out === priorFocused.out
+        && (w.nativeWs === priorFocused.ws || w.nativeWs === null
+            || w.alwaysOnAllWorkspaces === true || w.alwaysOnAllWorkspaces === null));
+    if (survivor) {
+        return null;
+    }
+    // Cursor evidence mirrors the core fence: when both cuts carry
+    // cursor facts and the cursor moved onto the fallback window
+    // itself, the user clicked there in this capture.
+    if (priorCursor !== null && priorCursor !== undefined
+        && cutCursor !== null && cutCursor !== undefined
+        && priorCursor.cursor !== null && cutCursor.cursor !== null
+        && (priorCursor.cursor.x !== cutCursor.cursor.x || priorCursor.cursor.y !== cutCursor.cursor.y)
+        && cutCursor.hit === focusedWin) {
+        return null;
+    }
+    return { out: priorFocused.out, ws: priorFocused.ws, focusedWin };
+}
+
+// After an apply, refresh the retained focused window to the live
+// focused window when the retained one is still live: our own focus
+// moves (a spent request landing elsewhere) must not leave the
+// retention pointing at a window that merely looks closed next round.
+// A retained window that is already gone is never overwritten: its
+// close evidence belongs to the next cut's sole-close judgement.
+export function refreshAcceptedFocusAfterApply(state: RuntimeState, host: ApplyHost = applyHost(state)): void {
+    const retained = state.lastAcceptedFocus;
+    if (retained === null || retained.win === "") {
+        return;
+    }
+    const retainedWin = state.liveIndex.get(retained.win) ?? null;
+    if (retainedWin === null || !windowLivenessOk(retainedWin)) {
+        return;
+    }
+    let listed = false;
+    try {
+        listed = host.isStillListed(retainedWin);
+    } catch (error) {
+        void error;
+        return;
+    }
+    if (!listed) {
+        return;
+    }
+    let liveId: string | null = null;
+    try {
+        liveId = host.focusedWinId();
+    } catch (error) {
+        void error;
+        return;
+    }
+    if (liveId === null || liveId === "" || liveId === retained.win) {
+        return;
+    }
+    const liveWin = state.liveIndex.get(liveId) ?? null;
+    if (liveWin === null) {
+        return;
+    }
+    let home: { out: string; ws: string } | null = null;
+    try {
+        home = host.readLiveMembership(liveWin);
+    } catch (error) {
+        void error;
+        return;
+    }
+    if (home === null) {
+        return;
+    }
+    state.lastAcceptedFocus = { win: liveId, out: home.out, ws: home.ws };
 }
 
 // Effective binder pause: broker-proved lease pause OR the
@@ -1753,12 +1882,46 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // apply, and only when this committed reply is the
                 // click's own (exact cut + positional outcomes).
                 state.activePagerClickScope = pagerClickScopeForReply(job.send, value.reply);
+                // Arm the sole-close clear scope from the same exact
+                // cut, judged against the prior accepted publication's
+                // focused window; then advance that retention to this
+                // cut for the next round.
+                // Fail closed: only a proved-unlocked session arms.
+                let sessionLocked = true;
+                try {
+                    sessionLocked = soleArmLocked(Main.sessionMode?.isLocked);
+                } catch (error) {
+                    void error;
+                    sessionLocked = true;
+                }
+                state.activeSoleCloseScope = soleCloseScopeForReply({
+                    priorFocused: state.lastAcceptedFocus,
+                    cut: snapshot,
+                    closed,
+                    reply: value.reply,
+                    locked: sessionLocked,
+                    priorCursor: state.lastAcceptedCursor,
+                    cutCursor: gestureExtras === undefined
+                        ? null
+                        : { cursor: gestureExtras.cursor ?? null, hit: gestureExtras.cursorHit ?? null },
+                });
+                const acceptedFocusRow = snapshot.windows.find((w) => w.win === snapshot.focusedGlobal);
+                state.lastAcceptedFocus = {
+                    win: snapshot.focusedGlobal,
+                    out: acceptedFocusRow?.out ?? null,
+                    ws: acceptedFocusRow?.nativeWs ?? null,
+                };
+                state.lastAcceptedCursor = gestureExtras === undefined
+                    ? { cursor: null, hit: null }
+                    : { cursor: gestureExtras.cursor ?? null, hit: gestureExtras.cursorHit ?? null };
                 let followup: "apply" | "member-only" | null;
                 try {
                     followup = applyOutcome(state, value.reply, snapshot);
                 } finally {
                     state.activePagerClickScope = null;
+                    state.activeSoleCloseScope = null;
                 }
+                refreshAcceptedFocusAfterApply(state);
                 state.presentation?.acceptReply(value.reply);
                 if (followup === "apply") {
                     return "continue";
@@ -1840,7 +2003,7 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         state.ownFocusExpectation = reply.focusRequest?.cause === "explicit-command"
             ? reply.focusRequest.target
             : null;
-        const outcome = applyWorldReply(applyHost(state), reply, observedByWin, state.scope.length > 0);
+        const outcome = applyWorldReply(applyHost(state), reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal);
         state.ownFocusExpectation = null;
         if (outcome.deferredOverview) {
             // Nothing actuated: no continuation is licensed.

@@ -13,7 +13,7 @@ import Gio from "gi://Gio";
 import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
-import { nextEmittedTracking, pagerClickScopeForReply, submitInlineCommand, submitPagerWorkspaceSelection } from "../src/capture-loop";
+import { nextEmittedTracking, pagerClickScopeForReply, refreshAcceptedFocusAfterApply, soleArmLocked, soleCloseScopeForReply, submitInlineCommand, submitPagerWorkspaceSelection } from "../src/capture-loop";
 import { boundLogicalWorkspaceId, publishWorkspaceBindings } from "../src/workspace-bindings";
 import { compatUnmaximize, listWorkspaces, readMaximized, readMaximizedFlags } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
@@ -738,6 +738,221 @@ describe("apply fences", () => {
         applyWorldReply(host, reply, observed, false);
         assert.equal(unsetCalls, 1, "static click clears focus outside the clicked scope");
         assert.equal(pending, null, "pending click scope consumed once");
+    });
+
+    it("sole-close arm clears the foreign fallback exactly once", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const foreign = new FakeWindow(82, "App", { x: 900, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["82", foreign]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        let unsetCalls = 0;
+        let pending: { readonly out: string; readonly ws: string; readonly focusedWin: string } | null = { out: "o0", ws: "w0", focusedWin: "82" };
+        const host = {
+            ...applyHost({
+                windows, focused: "82", scope: [],
+                workspaceIds,
+                liveView: { out: "o0", ws: "w0" },
+                liveMembership: () => ({ out: "o1", ws: "w0" }),
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+            takePendingSoleCloseScope: (): typeof pending => {
+                const scope = pending;
+                pending = null;
+                return scope;
+            },
+        };
+        const reply = replyShell([]);
+        applyWorldReply(host, reply, new Map(), false);
+        assert.equal(unsetCalls, 1, "sole close unfocuses the foreign fallback");
+        assert.equal(pending, null, "sole arm consumed once");
+        applyWorldReply(host, reply, new Map(), false);
+        assert.equal(unsetCalls, 1, "a later unrelated apply never re-clears");
+    });
+
+    it("sole-close arm yields to a later click", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const clicked = new FakeWindow(83, "App", { x: 900, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["83", clicked]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        let unsetCalls = 0;
+        let pending: { readonly out: string; readonly ws: string; readonly focusedWin: string } | null = { out: "o0", ws: "w0", focusedWin: "82" };
+        const host = {
+            ...applyHost({
+                windows, focused: "83", scope: [],
+                workspaceIds,
+                liveView: { out: "o0", ws: "w0" },
+                liveMembership: () => ({ out: "o1", ws: "w0" }),
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+            takePendingSoleCloseScope: (): typeof pending => {
+                const scope = pending;
+                pending = null;
+                return scope;
+            },
+        };
+        applyWorldReply(host, replyShell([]), new Map(), false);
+        assert.equal(unsetCalls, 0, "live focus moved after the cut: no clear");
+        assert.equal(pending, null, "sole arm still consumed once");
+    });
+
+    it("sole-close arm judges the exact cut", () => {
+        const priorFocused = { win: "81", out: "o0", ws: "w0" };
+        const foreign = { ...observedFact("82", { x: 900, y: 0, w: 100, h: 100 }), out: "o1" };
+        const cut = { windows: [foreign], focusedGlobal: "82", foregroundKnown: true, complete: true };
+        const reply = replyShell([]);
+        assert.deepEqual(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false }),
+            { out: "o0", ws: "w0", focusedWin: "82" },
+            "sole close with foreign fallback arms",
+        );
+        const survivor = observedFact("83", { x: 0, y: 0, w: 100, h: 100 });
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, survivor] }, closed: ["81"], reply, locked: false }),
+            null, "a survivor on the source workspace blocks",
+        );
+        const minimizedSurvivor = { ...survivor, minimized: true };
+        assert.notEqual(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, minimizedSurvivor] }, closed: ["81"], reply, locked: false }),
+            null, "a minimized window is no survivor",
+        );
+        const withRequest = replyShell([], {
+            focusRequest: { id: "focus-3", target: "83", rev: "3", cause: "positive-close", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
+        });
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply: withRequest, locked: false }),
+            null, "a focus request on the reply blocks",
+        );
+        const fullscreen = { ...foreign, fullScreen: true };
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [fullscreen] }, closed: ["81"], reply, locked: false }),
+            null, "a fullscreen fallback blocks",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, foregroundKnown: false }, closed: ["81"], reply, locked: false }),
+            null, "unknown foreground blocks",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: true }),
+            null, "locked blocks",
+        );
+        const sameOutput = { ...observedFact("82", { x: 900, y: 0, w: 100, h: 100 }), out: "o0" };
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [sameOutput] }, closed: ["81"], reply, locked: false }),
+            null, "a same-monitor fallback blocks",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut, closed: [], reply, locked: false }),
+            null, "prior focus not closed blocks",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, complete: false }, closed: ["81"], reply, locked: false }),
+            null, "incomplete inventory blocks",
+        );
+        const unknownSticky = { ...observedFact("83", { x: 0, y: 0, w: 100, h: 100 }), nativeWs: "w1", alwaysOnAllWorkspaces: null };
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, unknownSticky] }, closed: ["81"], reply, locked: false }),
+            null, "unknown-sticky window on the monitor counts as survivor",
+        );
+        const nullWs = { ...observedFact("83", { x: 0, y: 0, w: 100, h: 100 }), nativeWs: null };
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, nullWs] }, closed: ["81"], reply, locked: false }),
+            null, "null-workspace window on the monitor counts as survivor",
+        );
+        const priorCursor = { cursor: { x: 850, y: 10 }, hit: "82" };
+        const movedCursor = { cursor: { x: 900, y: 10 }, hit: "82" };
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false, priorCursor, cutCursor: movedCursor }),
+            null, "cursor moved onto the fallback blocks",
+        );
+        assert.notEqual(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false, priorCursor, cutCursor: { cursor: { x: 850, y: 10 }, hit: "82" } }),
+            null, "resting cursor still arms",
+        );
+        assert.notEqual(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false, priorCursor: { cursor: null, hit: null }, cutCursor: movedCursor }),
+            null, "no prior cursor facts still arms",
+        );
+        assert.equal(soleArmLocked(false), false, "proved unlocked arms");
+        assert.equal(soleArmLocked(true), true, "locked blocks");
+        assert.equal(soleArmLocked(null), true, "unknown lock state fails closed");
+        assert.equal(soleArmLocked(undefined), true, "unreadable lock state fails closed");
+    });
+
+    it("post-apply refresh follows our own focus moves but never a gone window", () => {
+        const manager = new FakeManager(1);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const retainedWin = new FakeWindow(81, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const liveWin = new FakeWindow(82, "App", { x: 900, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["81", retainedWin], ["82", liveWin]]);
+        const host = {
+            ...applyHost({
+                windows, focused: "82", scope: [],
+                liveMembership: (win: WindowLike) => win === liveWin ? { out: "o1", ws: "w0" } : { out: "o0", ws: "w0" },
+            }),
+        };
+        const state = createState();
+        state.liveIndex = new Map(windows);
+        state.lastAcceptedFocus = { win: "81", out: "o0", ws: "w0" };
+        refreshAcceptedFocusAfterApply(state, host);
+        assert.deepEqual(state.lastAcceptedFocus, { win: "82", out: "o1", ws: "w0" }, "retention follows the live focus");
+        // Retained window already gone: never overwrite.
+        state.liveIndex = new Map([["82", liveWin]]);
+        state.lastAcceptedFocus = { win: "81", out: "o0", ws: "w0" };
+        refreshAcceptedFocusAfterApply(state, host);
+        assert.deepEqual(state.lastAcceptedFocus, { win: "81", out: "o0", ws: "w0" }, "a gone retained window keeps its close evidence");
+    });
+
+    it("positive-close spend yields when live focus moved after the cut", () => {
+        const manager = new FakeManager(1);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const target = new FakeWindow(84, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const wanderer = new FakeWindow(85, "App", { x: 100, y: 0, width: 100, height: 100 }, ws0);
+        const cutFallback = new FakeWindow(86, "App", { x: 900, y: 0, width: 100, height: 100 }, ws0);
+        const windows = new Map<string, WindowLike>([["84", target], ["85", wanderer], ["86", cutFallback]]);
+        const row = (win: string) => ({
+            win, out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("84"), row("85"), row("86")], {
+            rev: "3",
+            focusRequest: { id: "focus-3", target: "84", rev: "3", cause: "positive-close", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
+        });
+        const observed = new Map([
+            ["84", observedFact("84", { x: 0, y: 0, w: 100, h: 100 })],
+            ["85", observedFact("85", { x: 100, y: 0, w: 100, h: 100 })],
+            ["86", observedFact("86", { x: 900, y: 0, w: 100, h: 100 })],
+        ]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        const hostMoved = {
+            ...applyHost({
+                windows, focused: "85", scope: [], workspaceIds, liveView: { out: "o0", ws: "w0" },
+                liveMembership: (win: WindowLike) => win === wanderer ? { out: "o1", ws: "w0" } : { out: "o0", ws: "w0" },
+            }),
+        };
+        const moved = applyWorldReply(hostMoved, reply, observed, false, "86");
+        assert.equal(target.activated, false, "focus moved after the cut is never stolen back");
+        assert.deepEqual(moved.focusFeedback?.disposition, { kind: "not-called", reason: "focus-superseded" });
+        // Same-monitor live focus is not the guard's business: the
+        // spend proceeds exactly as before.
+        target.activated = false;
+        const hostSameMonitor = {
+            ...applyHost({ windows, focused: "85", scope: [], workspaceIds, liveView: { out: "o0", ws: "w0" } }),
+        };
+        applyWorldReply(hostSameMonitor, reply, observed, false, "86");
+        assert.equal(target.activated, true, "same-monitor move does not trigger the guard");
+        target.activated = false;
+        const hostCut = {
+            ...applyHost({ windows, focused: "86", scope: [], workspaceIds, liveView: { out: "o0", ws: "w0" } }),
+        };
+        applyWorldReply(hostCut, reply, observed, false, "86");
+        assert.equal(target.activated, true, "live focus still the cut fallback: correction spends");
     });
 
     it("a focusless follow-send dispatch never clears focus outside its scope", () => {

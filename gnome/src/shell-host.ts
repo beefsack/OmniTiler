@@ -213,6 +213,11 @@ export function applyHost(state: RuntimeState): ApplyHost {
             state.activePagerClickScope = null;
             return scope;
         },
+        takePendingSoleCloseScope: (): { readonly out: string; readonly ws: string; readonly focusedWin: string } | null => {
+            const scope = state.activeSoleCloseScope ?? null;
+            state.activeSoleCloseScope = null;
+            return scope;
+        },
         displayLastUserTime: (): number => {
             try {
                 return global.display.get_current_time();

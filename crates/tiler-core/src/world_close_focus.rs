@@ -41,6 +41,12 @@ pub(crate) struct PendingFocus {
     pub(crate) after_shown: Option<AfterShown>,
     /// First exact-tuple correlated feedback row, if any.
     pub(crate) feedback: Option<FocusFeedback>,
+    /// Exact cross-display fallback that authorized a positive-close
+    /// mint at freeze time; `None` for every other mint (including
+    /// same-output positive-close mints). Publish validation exempts
+    /// only this exact focused window from the float/sticky ownership
+    /// fence.
+    pub(crate) cross_output_fallback: Option<WindowId>,
 }
 
 impl PendingFocus {
@@ -534,17 +540,37 @@ impl WorldTransaction<'_> {
             }
             return;
         }
-        // A non-target same-report fallback authorizes the correction only
-        // when it is itself an eligible same-domain tiled survivor: same
-        // retained home, tiled-linked (never float/sticky exception),
-        // readable, and free of minimize/hide/fullscreen/exclusion vetoes.
-        // Foreign, other-output, float, hidden, or otherwise ineligible
-        // fallbacks authorize nothing. A stale fallback still naming the
-        // closed cohort carries no new information and does not block.
+        // A non-target same-report fallback authorizes the correction when
+        // it is an eligible same-domain tiled survivor (same retained
+        // home, tiled-linked, readable, free of vetoes), or when it is
+        // provably on another output than the close source: a host that
+        // jumps displays on close never satisfies the same-display
+        // correction, which mints regardless of the fallback's kind
+        // (tiled, float, or otherwise) unless the fallback carries
+        // same-report user-intent evidence or the fullscreen fence
+        // applies. Same-output float/hidden/ineligible fallbacks still
+        // authorize nothing, and an other-output fallback whose output
+        // cannot be determined keeps today's veto. A stale fallback
+        // still naming the closed cohort carries no new information and
+        // does not block.
+        let fallback = WindowId(report.focused_global.clone());
+        let fallback_eligible = self.close_fallback_eligible(&report.focused_global, &source);
+        let via_other_output = !report.focused_global.is_empty()
+            && report.focused_global != survivor.0
+            && !cohort.contains(&fallback)
+            && !fallback_eligible
+            && self.other_output_fallback_corrects(
+                report,
+                &fallback,
+                &source,
+                &cohort,
+                predecessor,
+            );
         if !report.focused_global.is_empty()
             && report.focused_global != survivor.0
-            && !cohort.contains(&WindowId(report.focused_global.clone()))
-            && !self.close_fallback_eligible(&report.focused_global, &source)
+            && !cohort.contains(&fallback)
+            && !fallback_eligible
+            && !via_other_output
         {
             return;
         }
@@ -578,10 +604,78 @@ impl WorldTransaction<'_> {
             cmd_seq: None,
             after_shown: None,
             feedback: None,
+            cross_output_fallback: via_other_output.then_some(fallback),
         });
         // The accepted close choice advances the execution-time cursor
         // immediately, like every other accepted focus choice.
         self.world.focus.logical_focus_cursor = Some(survivor);
+    }
+
+    /// Whether a same-report fallback provably on another output than the
+    /// close source still yields to the same-display survivor correction.
+    /// The output comes from retained homing, else the freshly classified
+    /// fact; undeterminable output keeps the veto. Two same-report
+    /// user-intent evidences yield instead: the cursor moved onto the
+    /// fallback this report (a resting cursor does not count), or a
+    /// complete focus-change interval activated the fallback after a
+    /// different live non-cohort window. A fullscreen fallback keeps the
+    /// gaming fence. Later-report intent is handled downstream by the
+    /// retire pass, not here.
+    fn other_output_fallback_corrects(
+        &self,
+        report: &WorldReportV4,
+        fallback: &WindowId,
+        source: &DomainKey,
+        cohort: &std::collections::BTreeSet<WindowId>,
+        predecessor: Option<u64>,
+    ) -> bool {
+        let fact = self.world.staged.facts.get(fallback);
+        // Floats carry no tiled homing and may be absent from staged
+        // facts; the report row is the remaining window fact source.
+        let report_fact = report.windows.iter().find(|row| &row.window == fallback);
+        let on_other_output = match self.core_homing(fallback) {
+            Some(home) => home.output != source.output,
+            None => fact
+                .and_then(|fact| fact.output.as_ref())
+                .or_else(|| report_fact.and_then(|row| row.output.as_ref()))
+                .is_some_and(|out| out != &source.output),
+        };
+        if !on_other_output {
+            return false;
+        }
+        if fact.is_some_and(|fact| fact.fullscreen == Some(true))
+            || report_fact.is_some_and(|row| row.fullscreen == Some(true))
+        {
+            return false;
+        }
+        let cursor_moved_onto = report.cursor.is_some()
+            && report.cursor != self.world.focus.prev_cursor
+            && report.cursor_hit.as_ref() == Some(fallback);
+        if cursor_moved_onto {
+            return false;
+        }
+        if let Some(changes) = report.focus_changes.as_ref()
+            && changes.after == predecessor
+            && let Some(events) = changes.events.as_ref()
+        {
+            let mut seen_other_live = false;
+            for event in events {
+                match event {
+                    FocusChange::Foreground { win: Some(win) } if win == fallback => {
+                        if seen_other_live {
+                            return false;
+                        }
+                    }
+                    FocusChange::Foreground { win: Some(win) }
+                        if !cohort.contains(win) && self.world.staged.facts.contains_key(win) =>
+                    {
+                        seen_other_live = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 
     /// Whether the same-report non-target fallback is an eligible
@@ -932,6 +1026,7 @@ impl WorldTransaction<'_> {
                 binding.after_shown_projection(&self.world.settlement.selection_scopes),
             ),
             feedback: None,
+            cross_output_fallback: None,
         };
         matches!(
             self.adjudicate_focus_changes(report, &pending, predecessor, reborrow_sink(&mut sink)),
@@ -1042,6 +1137,7 @@ impl WorldTransaction<'_> {
             cmd_seq,
             after_shown: None,
             feedback: None,
+            cross_output_fallback: None,
         });
     }
 
@@ -1326,13 +1422,22 @@ impl WorldTransaction<'_> {
         // decisions keep their exemption above; positive-close winners
         // can only reach here past the same-report fallback fence and
         // hover winners past the producer gate, so this retained
-        // revalidation never authorizes a second mechanism.
+        // revalidation never authorizes a second mechanism. The one
+        // exception is a positive-close correction whose focused
+        // float/sticky IS the exact cross-output fallback recorded at
+        // freeze time: the freeze minted it precisely because the host
+        // jumped displays to that window, and the gaming fence
+        // (fullscreen) was already applied there. Any other focused
+        // float/sticky, including one arriving in a later report,
+        // keeps the fence.
         if !self.world.staged.observation.focused_global.is_empty()
             && self.world.staged.observation.focused_global != pending.target.0
         {
             let focused = WindowId(self.world.staged.observation.focused_global.clone());
             let shape = self.derived_for(&focused);
-            if shape.floating || shape.sticky {
+            let focused_is_recorded_fallback =
+                pending.cross_output_fallback.as_ref() == Some(&focused);
+            if (shape.floating || shape.sticky) && !focused_is_recorded_fallback {
                 self.world.focus.pending_focus = None;
                 self.world.focus.logical_focus_cursor = self.observed_focus_subject();
                 return;

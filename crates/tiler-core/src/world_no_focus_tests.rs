@@ -437,6 +437,7 @@ fn authoritative_windowless_resolution_flips_each_guard_term() {
                         cmd_seq: Some(1),
                         after_shown: None,
                         feedback: None,
+                        cross_output_fallback: None,
                     });
                 });
             },

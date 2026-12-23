@@ -1992,6 +1992,50 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("sole close through runCapture unfocuses the foreign fallback exactly once", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const sole = new FakeWindow(71, "Sole", { x: 20, y: 30, width: 200, height: 150 }, workspace);
+        const foreign = new FakeWindow(72, "Foreign", { x: 1960, y: 30, width: 200, height: 150 }, workspace);
+        foreign.monitor = 1;
+        const display = new FakeDisplay(manager, [sole, foreign], sole);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        let unsetCalls = 0;
+        Object.assign(display, { unset_input_focus: (): void => { unsetCalls += 1; } });
+        const ext = new OmnitilerExtension();
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await acceptPlannerBind();
+            await acceptCapture();
+            assert.equal(unsetCalls, 0, "first publication clears nothing");
+            sole.fire("unmanaging", sole as never);
+            display.windows = display.windows.filter((win) => win !== sole);
+            display.focus = foreign;
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const sentReport = pendingPlannerBody("DescribeWorld").report as { closed?: string[]; focused?: string };
+            assert.deepEqual(sentReport.closed, ["71"], "the sole close rides positive evidence");
+            assert.equal(sentReport.focused, "72");
+            await acceptCapture();
+            assert.equal(unsetCalls, 1, "sole-close arm unfocuses the foreign fallback");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     async function checkPreviewTerminal(terminal: "Escape" | "mover close"): Promise<void> {
         gjsFake.reset();
         __resetMain();

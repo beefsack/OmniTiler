@@ -27,6 +27,10 @@ export interface SelectionLaneContext {
     readonly observedByWin: ReadonlyMap<string, ObservedWindowFact>;
     readonly resolveLive: (winId: string) => WindowLike | null;
     readonly setterOf: (ok: boolean, threw: boolean) => FrameSetter;
+    // Focused window of the exact cut sent beside this reply ("" for
+    // known no-client). Undefined or null when unavailable: the
+    // positive-close spend guard then stays out of the way.
+    readonly cutFocusedWin?: string | null | undefined;
 }
 
 
@@ -518,6 +522,27 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
         let setter: FrameSetter = "refused";
         let post: string | null = null;
         let arrival: WorldArrivalBracket[] = provenArrival;
+        // Cross-monitor move proof for the positive-close guard below:
+        // the live focused window's output, live first, else its cut
+        // fact. Null whenever either read is unavailable, and the
+        // guard then stays out of the way (same-display behaviour).
+        let preOut: string | null = null;
+        if (focusRequest.cause === "positive-close"
+            && typeof ctx.cutFocusedWin === "string"
+            && pre !== null && pre !== ctx.cutFocusedWin) {
+            const preWin = ctx.resolveLive(pre);
+            if (preWin !== null) {
+                try {
+                    preOut = host.readLiveMembership(preWin)?.out ?? null;
+                } catch (error) {
+                    void error;
+                    preOut = null;
+                }
+            }
+            if (preOut === null) {
+                preOut = ctx.observedByWin.get(pre)?.out ?? null;
+            }
+        }
         if (win === null) {
             noCallReason = "focus-identity-stale";
         } else if (observedByWin.get(targetId) === undefined || observedRow === undefined) {
@@ -526,6 +551,17 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             noCallReason = "focus-identity-stale";
         } else if (pre !== null && pre === targetId) {
             noCallReason = "focus-no-reason";
+        } else if (focusRequest.cause === "positive-close"
+            && typeof ctx.cutFocusedWin === "string"
+            && pre !== null
+            && pre !== ctx.cutFocusedWin
+            && preOut !== null && preOut !== focusRequest.out) {
+            // Live focus moved after this cut was sent to a window on
+            // another monitor than the target (it is neither the
+            // target nor the cut's own fallback): the user acted
+            // meanwhile, so never steal focus back for the close
+            // correction. Same-monitor moves keep the ordinary spend.
+            noCallReason = "focus-superseded";
         } else {
             let fullscreen: boolean | null = null;
             let minimized: boolean | null = null;
@@ -961,8 +997,21 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             && t.out === clickScope.out && t.ws === clickScope.ws)) {
         pendingClick = null;
     }
+    // Sole-close arm (see soleCloseScopeForReply): this reply answers
+    // a cut whose previously focused window closed leaving no
+    // survivor on its monitor's current workspace, with the host
+    // fallback on another monitor. The source scope joins the target
+    // scopes, and the clear additionally requires live focus to still
+    // be that cut's fallback, so a later click wins.
+    let soleClose: { readonly out: string; readonly ws: string; readonly focusedWin: string } | null = null;
+    try {
+        soleClose = host.takePendingSoleCloseScope?.() ?? null;
+    } catch (error) {
+        void error;
+        soleClose = null;
+    }
     if ((reply.focusRequest === null || reply.focusRequest === undefined)
-        && (selectionViews.length > 0 || pendingClick !== null)) {
+        && (selectionViews.length > 0 || pendingClick !== null || soleClose !== null)) {
         const targets = [...selectionViews];
         if (pendingClick !== null) {
             const row = reply.workspaces.find((w) => w.id === pendingClick.ws && w.out === pendingClick.out);
@@ -976,6 +1025,9 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
                 // homed anywhere else is outside the clicked scope.
                 targets.push({ out: pendingClick.out, ws: "" });
             }
+        }
+        if (soleClose !== null) {
+            targets.push({ out: soleClose.out, ws: soleClose.ws });
         }
         if (targets.length > 0) {
             let focusedId: string | null = null;
@@ -995,7 +1047,8 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
                     home = null;
                 }
                 if (home !== null
-                    && !targets.some((t) => t.out === home.out && t.ws === home.ws)) {
+                    && !targets.some((t) => t.out === home.out && t.ws === home.ws)
+                    && (soleClose === null || focusedId === soleClose.focusedWin)) {
                     try {
                         host.unsetInputFocus?.();
                     } catch (error) {

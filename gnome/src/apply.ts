@@ -56,6 +56,7 @@ export function applyWorldReply(
     reply: WorldReply,
     observedByWin: ReadonlyMap<string, ObservedWindowFact>,
     scopeActive: boolean,
+    cutFocusedWin?: string | null,
 ): ApplyOutcome {
     const log: OmnitilerLogger = host.log ?? silentLogger;
     const out: ApplyOutcome = { deferredOverview: false, stopped: false, focusFeedback: null, frames: [], members: [], views: [], states: [], creations: [], deferredCreations: [] };
@@ -133,7 +134,7 @@ export function applyWorldReply(
         return listed ? win : null;
     };
 
-    const laneCtx: SelectionLaneContext = { host, reply, observedByWin, resolveLive, setterOf };
+    const laneCtx: SelectionLaneContext = { host, reply, observedByWin, resolveLive, setterOf, cutFocusedWin };
     spendFocusRequest(laneCtx, out);
 
 

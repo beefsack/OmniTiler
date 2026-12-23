@@ -234,8 +234,33 @@ is the observation-driven proposal, never the native verb.
 - Then (multi-output leg) paneru: TBD (multi-output sole-close
   focus/output unestablished at pin; host remainder as in the
   single-output leg).
-- Then (multi-output leg) Ours KDE: TBD (no selection).
-- Then (multi-output leg) Ours Windows: TBD (no selection).
+- Then (multi-output leg) Ours KDE: (amended 2026-12-24, User-approved)
+  WS1 retained shown empty; focus should be none and never follow to R.
+  Gap: no clear-focus instruction, so KWin's fallback stands.
+- Then (multi-output leg) Ours Windows: (amended 2026-12-24,
+  User-approved) same target and same gap as Ours KDE.
+- Then (multi-output leg) Ours GNOME: (added 2026-12-24, User-approved)
+  WS1 retained shown empty; the adapter clears Mutter's fallback to R
+  unless the user has since focused something else; native journey TBD.
+- Then (multi-output leg) Ours macOS: (added 2026-12-24, User-approved)
+  same target and same gap as Ours KDE.
+- Given (multi-output survivors leg, added 2026-12-24, reuses
+  R-CLOSE-01): outputs L/R, focused A on L with other tiles on L, tiles
+  on R; close A.
+- Then (survivors leg) COSMIC: MRU survivor in L's active workspace
+  stack; R is not consulted. The output is the keyboard-focused one,
+  else the cursor's
+  ([source](https://github.com/pop-os/cosmic-comp/blob/3d55cba06c9cf6f27609cdefb520f7857dba20af/src/shell/focus/mod.rs#L739-L790));
+  the case with the cursor on R is unverified.
+- Then (survivors leg) i3: next in the closed container's parent focus
+  stack, on L; no output switch
+  ([source](https://github.com/i3/i3/blob/903bcd518df32b0e055b17f5da3f988a0187fd3d/src/con.c#L1651-L1685)).
+- Then (survivors leg) sway: MRU view under the nearest ancestor, at
+  most L's workspace; never R
+  ([source](https://github.com/swaywm/sway/blob/1652c54b73f67df17b7b4ab0b0f7048204aa8104/sway/input/seat.c#L234-L325)).
+- Then (survivors leg) Ours (all four): MRU tiled survivor on L even
+  when the host focused R; a later user focus change wins; native
+  journey TBD.
 - Variant hook: provisional/TBD (sole-close retention hook, to discuss).
 
 ### R-CLOSE-04: close a focused ordinary float over tiles

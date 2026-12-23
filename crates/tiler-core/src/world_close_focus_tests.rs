@@ -1077,7 +1077,9 @@ fn ineligible_same_domain_float_fallback_mints_no_request() {
 }
 
 #[test]
-fn other_output_fallback_mints_no_request() {
+fn other_output_cross_display_fallback_mints_same_display_survivor() {
+    // Deliberately reversed: the host fallback crossed displays, and the
+    // approved behaviour corrects back to the same-display MRU survivor.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let windows = vec![
         fact("win-a", "out-a", 0),
@@ -1085,8 +1087,6 @@ fn other_output_fallback_mints_no_request() {
         fact("win-x", "out-b", 800),
     ];
     focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
-    // The fallback names another output's window: foreign to the source
-    // domain, so no correction is authorized.
     let closed = accepted(
         &mut engine,
         &report(
@@ -1099,7 +1099,537 @@ fn other_output_fallback_mints_no_request() {
             None,
         ),
     );
+    let request = closed.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    assert_eq!(request.output.0, "out-a");
+}
+
+#[test]
+fn other_output_fallback_reverse_direction_mints() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+        fact("win-a", "out-a", 0),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-y", "win-x"]);
+    // Focused close on out-b, host fallback crossed to out-a: the
+    // correction targets the out-b MRU survivor.
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-y", "out-b", 900), fact("win-a", "out-a", 0)],
+            vec!["win-x"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-y");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    assert_eq!(request.output.0, "out-b");
+}
+
+#[test]
+fn other_output_fallback_picks_mru_of_several_survivors() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-b", "win-c"]);
+    // Layout order would pick win-a; MRU after the close is win-b.
+    let closed = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-a", 100),
+                fact("win-x", "out-b", 800),
+            ],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed.focus_request.expect("MRU survivor request");
+    assert_eq!(request.target.0, "win-b");
+}
+
+#[test]
+fn other_output_float_fallback_still_mints() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut windows = vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)];
+    windows.push(float_fact("win-f", "out-b", 900));
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    // A float fallback on the other output is "otherwise" only for the
+    // other-output branch: the same-display correction still mints.
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), float_fact("win-f", "out-b", 900)],
+            vec!["win-c"],
+            "win-f",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
+fn other_output_cursor_moved_onto_fallback_yields_to_user() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((850, 10));
+    accepted(&mut engine, &first);
+    let mut second = report(2, windows.clone(), vec![], "win-c", true, None, None);
+    second.cursor = Some((850, 10));
+    accepted(&mut engine, &second);
+    // The cursor moved onto the other-display fallback in the close
+    // report itself: a same-capture click, so the user wins.
+    let mut closed = report(
+        3,
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            fact("win-x", "out-b", 800),
+        ],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((900, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    assert!(
+        reply
+            .focus_request
+            .as_ref()
+            .is_none_or(|req| req.cause != FocusRequestCause::PositiveClose),
+        "moved cursor yields: {reply:?}"
+    );
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-x".to_owned())),
+        "the logical cursor ends on the user's window"
+    );
+}
+
+#[test]
+fn other_output_resting_cursor_over_fallback_still_mints() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((900, 10));
+    accepted(&mut engine, &first);
+    let mut second = report(2, windows.clone(), vec![], "win-c", true, None, None);
+    second.cursor = Some((900, 10));
+    accepted(&mut engine, &second);
+    // Cursor already resting over win-x before the close: no motion in
+    // the close report, so the host's cross-display jump is corrected.
+    let mut closed = report(
+        3,
+        vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((900, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    let request = reply.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
+fn other_output_focus_events_yield_to_user() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    // A complete interval activated win-x after a different live window
+    // in this same report: the click wins, no correction mints.
+    let mut closed = report(
+        3,
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            fact("win-x", "out-b", 800),
+        ],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-a".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-x".to_owned())),
+            },
+        ]),
+    });
+    let reply = accepted(&mut engine, &closed);
+    assert!(
+        reply
+            .focus_request
+            .as_ref()
+            .is_none_or(|req| req.cause != FocusRequestCause::PositiveClose),
+        "event-evidenced click yields: {reply:?}"
+    );
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-x".to_owned())),
+        "the logical cursor ends on the user's window"
+    );
+}
+
+#[test]
+fn other_output_fullscreen_fallback_keeps_fence() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let mut fullscreen = fact("win-x", "out-b", 800);
+    fullscreen.fullscreen = Some(true);
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), fullscreen],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(closed.focus_request, None, "fullscreen fence holds");
+}
+
+#[test]
+fn other_output_later_click_supersedes_minted_request() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-b"]);
+    let survivors = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    let minted = accepted(
+        &mut engine,
+        &report(
+            3,
+            survivors.clone(),
+            vec!["win-b"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = minted.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-a");
+    // A real user focus change in a later report supersedes the mint.
+    let clicked = accepted(
+        &mut engine,
+        &report(4, survivors, vec![], "win-y", true, None, None),
+    );
+    assert_eq!(clicked.focus_request, None);
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-y".to_owned()))
+    );
+}
+
+#[test]
+fn non_focused_close_with_other_output_fallback_changes_nothing() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-b", "win-a"]);
+    // win-b was not focused when it closed: no close lane originates.
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)],
+            vec!["win-b"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
     assert_eq!(closed.focus_request, None);
+}
+
+#[test]
+fn other_output_fallback_unknown_output_keeps_veto() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    // No retained home and no fact output: the fallback output cannot be
+    // determined, so today's veto stands.
+    let mut unplaced = fact("win-z", "out-b", 800);
+    unplaced.output = None;
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), unplaced],
+            vec!["win-c"],
+            "win-z",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(closed.focus_request, None);
+}
+
+fn host_owned_fact(window: &str, output: &str, x: i32, native: &str) -> WindowFact {
+    let mut row = fact(window, output, x);
+    row.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+    row
+}
+
+fn host_owned_windows() -> Vec<(WindowFact, &'static str)> {
+    let mut float_row = host_owned_fact("win-f", "out-b", 900, "m1");
+    float_row.transient = Some(true);
+    let mut sticky_row = host_owned_fact("win-s", "out-b", 1000, "m0");
+    sticky_row.sticky = Some(true);
+    vec![
+        (host_owned_fact("win-a", "out-a", 0, "n0"), "n0"),
+        (host_owned_fact("win-b", "out-a", 100, "n0"), "n0"),
+        (host_owned_fact("win-c", "out-a", 200, "n0"), "n0"),
+        (host_owned_fact("win-x", "out-b", 800, "m0"), "m0"),
+        (float_row, "m1"),
+        (sticky_row, "m0"),
+    ]
+}
+
+fn host_owned_report(
+    seq: u64,
+    windows: Vec<(WindowFact, &'static str)>,
+    closed: Vec<&str>,
+    focused: &str,
+    current_a: &str,
+    current_b: &str,
+) -> WorldReportV4 {
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let rows: Vec<WindowFact> = windows
+        .into_iter()
+        .map(|(mut row, native)| {
+            let current = if row.output.as_ref().is_some_and(|out| out.0 == "out-b") {
+                current_b
+            } else {
+                current_a
+            };
+            row.visibility.visible = Some(native == current);
+            row
+        })
+        .collect();
+    let mut capture = report(seq, rows, closed, focused, true, None, None);
+    let native_row = |output: &str, natives: &[&str], current: &str| NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: natives.iter().map(|n| n.to_string()).collect(),
+        current_native: Some(current.to_owned()),
+        occupancy: natives
+            .iter()
+            .map(|n| NativeOccupancy {
+                native: n.to_string(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    };
+    capture.native = vec![
+        native_row("out-a", &["n0", "n1"], current_a),
+        native_row("out-b", &["m0", "m1"], current_b),
+    ];
+    capture
+}
+
+fn host_owned_survivors() -> Vec<(WindowFact, &'static str)> {
+    host_owned_windows()
+        .into_iter()
+        .filter(|(row, _)| row.window.0 != "win-c")
+        .collect()
+}
+
+fn host_owned_cross_output_mint() -> WorldEngine {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let windows = host_owned_windows();
+    // Focus the float once (on its own shown workspace) so its later
+    // click cannot supersede through first-focus admission.
+    accepted(
+        &mut engine,
+        &host_owned_report(1, windows.clone(), vec![], "win-f", "n0", "m1"),
+    );
+    accepted(
+        &mut engine,
+        &host_owned_report(2, windows.clone(), vec![], "win-a", "n0", "m0"),
+    );
+    accepted(
+        &mut engine,
+        &host_owned_report(3, windows.clone(), vec![], "win-c", "n0", "m0"),
+    );
+    let survivors: Vec<_> = windows
+        .into_iter()
+        .filter(|(row, _)| row.window.0 != "win-c")
+        .collect();
+    let minted = accepted(
+        &mut engine,
+        &host_owned_report(4, survivors, vec!["win-c"], "win-x", "n0", "m0"),
+    );
+    let request = minted.focus_request.expect("cross-output mint");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    engine
+}
+
+#[test]
+fn cross_output_mint_retires_on_later_float_click_noncurrent_workspace() {
+    let mut engine = host_owned_cross_output_mint();
+    let windows = host_owned_survivors();
+    // The recorded cross-output fallback is still focused: retained.
+    let kept = accepted(
+        &mut engine,
+        &host_owned_report(5, windows.clone(), vec![], "win-x", "n0", "m0"),
+    );
+    assert!(kept.focus_request.is_some(), "recorded fallback retained");
+    // A later click on a float over on the other display's non-current
+    // workspace supersedes: the exemption covers only the recorded id.
+    // Force out-b's selected view elsewhere so the retire pass cannot
+    // supersede on activation grounds; only publish validation can.
+    engine
+        .world
+        .workspace
+        .views
+        .insert("out-b".to_owned(), "ws-elsewhere".to_owned());
+    let clicked = accepted(
+        &mut engine,
+        &host_owned_report(6, windows, vec![], "win-f", "n0", "m0"),
+    );
+    assert_eq!(clicked.focus_request, None, "later float click supersedes");
+}
+
+#[test]
+fn cross_output_mint_retires_on_later_sticky_click() {
+    let mut engine = host_owned_cross_output_mint();
+    let clicked = accepted(
+        &mut engine,
+        &host_owned_report(5, host_owned_survivors(), vec![], "win-s", "n0", "m0"),
+    );
+    assert_eq!(clicked.focus_request, None, "later sticky click supersedes");
+}
+
+#[test]
+fn cross_output_mint_retires_on_later_fullscreen_click() {
+    let mut engine = host_owned_cross_output_mint();
+    let mut windows = host_owned_survivors();
+    let mut fullscreen = host_owned_fact("win-y", "out-b", 1100, "m0");
+    fullscreen.fullscreen = Some(true);
+    windows.push((fullscreen, "m0"));
+    let clicked = accepted(
+        &mut engine,
+        &host_owned_report(5, windows, vec![], "win-y", "n0", "m0"),
+    );
+    assert_eq!(
+        clicked.focus_request, None,
+        "later fullscreen click supersedes"
+    );
+}
+
+#[test]
+fn same_output_mint_never_exempts_later_float_click() {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let windows = host_owned_windows();
+    accepted(
+        &mut engine,
+        &host_owned_report(1, windows.clone(), vec![], "win-a", "n0", "m0"),
+    );
+    accepted(
+        &mut engine,
+        &host_owned_report(2, windows.clone(), vec![], "win-b", "n0", "m0"),
+    );
+    accepted(
+        &mut engine,
+        &host_owned_report(3, windows.clone(), vec![], "win-c", "n0", "m0"),
+    );
+    // Eligible same-domain fallback win-a: the mint records no
+    // cross-output fallback, so publish validation never exempts it.
+    let survivors: Vec<_> = windows
+        .clone()
+        .into_iter()
+        .filter(|(row, _)| row.window.0 != "win-c")
+        .collect();
+    let minted = accepted(
+        &mut engine,
+        &host_owned_report(4, survivors, vec!["win-c"], "win-a", "n0", "m0"),
+    );
+    let request = minted.focus_request.expect("same-output mint");
+    assert_eq!(request.target.0, "win-b");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    let clicked = accepted(
+        &mut engine,
+        &host_owned_report(5, host_owned_survivors(), vec![], "win-f", "n0", "m0"),
+    );
+    assert_eq!(
+        clicked.focus_request, None,
+        "same-output mint has no exemption for a later float click"
+    );
 }
 
 #[test]
@@ -1154,14 +1684,16 @@ fn multi_output_sole_close_preserves_output() {
         "out-a",
     );
     // Sole close on out-a while out-b keeps its window: no member request,
-    // no cross-output focus, and out-a stays shown and empty.
+    // no cross-output focus, and out-a stays shown and empty. Deliberately
+    // focused win-x now: core still mints nothing for a sole close; the
+    // GNOME local clear arm owns unfocusing the foreign pick.
     let closed = accepted(
         &mut engine,
         &report(
             2,
             vec![fact("win-x", "out-b", 800)],
             vec!["win-a"],
-            "",
+            "win-x",
             true,
             None,
             None,
@@ -2371,6 +2903,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
             departing: Vec::new(),
         }),
         feedback: None,
+        cross_output_fallback: None,
     });
     let mut row = fact("win-a", "out-a", 8);
     row.rect = Some(frame);

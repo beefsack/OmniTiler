@@ -10,6 +10,15 @@
 - Status: active, 2026-10-30; generalized retained request implemented in core/protocol; coordinated adapter adoption and native acceptance incomplete
 - Evidence: [review R5, F10](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md); [design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md).
 
+### Close focus stays on the closing display
+- Decision (User 2026-12-23): when the focused window closes, focus goes to the most recently used surviving window on the same display and current workspace; if none survives, that workspace stays shown with nothing focused. A host fallback to another display is never followed, and a later user focus change still wins. This amends the positive-close rule above for a fallback on another output only: it no longer withholds the correction. Same-output fallbacks, fullscreen/game, lock, unknown-foreground and tiled-candidate rules are unchanged.
+- Same-report attribution: the fallback counts as user intent when the cursor moved onto it in that report, or a complete focus-change interval shows it after another live window. Otherwise the correction applies. A click with no such evidence (GNOME or macOS with focus-follows-cursor off, or a cursor already resting on the clicked window) is therefore overridden: that needs a click inside one capture window, while the host jump happens on every such close.
+- Empty display: GNOME clears focus locally from the exact sent capture, because the publication has no clear-focus instruction. KDE, Windows and macOS cannot yet.
+- Why: hosts pick fallback focus without regard to display.
+- Rejected: accepting the host fallback; a clear-focus wire instruction (contract change, not approved); treating any pointer activity as user intent (moving the mouse is not choosing a window).
+- Assumes / revisit if: a host supplies focus cause or per-window input time; live testing shows same-report clicks being lost.
+- Status: active, 2026-12-24; offline core and GNOME tests; no live verification.
+
 ### Foreground fallback during an own view switch
 - Decision (User 2026-11-20): a foreground change caused by a retained focus request's own view switch does not cancel the request.
 - Attribution boundary (active, User 2026-12-05): require the matching scoped view call and native readback of the fallback on that output and destination. Unknown causality does not qualify; newer independent eligible foreground intent still supersedes. The request keeps its identity and existing spend-once and readiness rules.
