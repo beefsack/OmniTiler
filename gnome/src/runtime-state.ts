@@ -468,6 +468,15 @@ export interface RuntimeState {
     // wake cancel owns the removal; the callback re-checks the
     // generation before it may park again).
     waitRearmId: number | null;
+    // The single bounded post-hold wake for held Wayland resize
+    // entries (capture-loop armWaylandWake): GLib source id of
+    // the one pending timeout, or null while none is armed. The
+    // owed flag keeps a wake whose dispatch met an in-flight
+    // capture instead of losing it. Both are cancelled/cleared on
+    // disposal, sleep, session loss, and generation change; the
+    // callback re-checks the settings generation before firing.
+    waylandWakeId: number | null;
+    waylandWakeOwed: boolean;
     disposed: boolean;
     lastObserved: ObserveSnapshot | null;
     // Granted native roster tokens of the in-flight GN5 resume
@@ -569,6 +578,8 @@ export function createState(): RuntimeState {
         captureInFlight: false,
         waitParked: false,
         waitRearmId: null,
+        waylandWakeId: null,
+        waylandWakeOwed: false,
         commandCut: null,
         bindInFlight: false,
         bindQueued: false,
@@ -599,6 +610,7 @@ export function clearRetained(state: RuntimeState): void {
     state.viewDispatched.clear();
     state.pendingCreations = [];
     state.pendingWaylandResizes.clear();
+    state.waylandWakeOwed = false;
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];

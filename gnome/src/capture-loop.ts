@@ -115,6 +115,49 @@ export function cancelCaptureWake(state: RuntimeState): void {
     const rearmId = state.waitRearmId;
     state.waitRearmId = null;
     removeGlueSource(rearmId);
+    // The held-resize wake is a same-generation chain too: disposal,
+    // sleep, and every authority retirement drop it before it can
+    // fire into a dead generation. The owed flag is cleared by
+    // clearRetained (and here, so a bare cancel never strands it).
+    const heldWakeId = state.waylandWakeId;
+    state.waylandWakeId = null;
+    state.waylandWakeOwed = false;
+    removeGlueSource(heldWakeId);
+}
+
+// True while any live window is fullscreen, read fresh from the
+// live index (KDE anyFullscreenLive precedent): no wake is armed
+// or dispatched while fullscreen play owns the desktop. An
+// unreadable read never proves fullscreen, so it cannot suppress
+// the wake forever; the frame fence in apply still vetoes writes.
+function anyWindowFullscreen(state: RuntimeState): boolean {
+    try {
+        for (const win of state.liveIndex.values()) {
+            let live: boolean | null = null;
+            try {
+                const value: unknown = win.is_fullscreen();
+                live = value === true ? true : value === false ? false : null;
+            } catch (error) {
+                void error;
+                live = null;
+            }
+            if (live === true) {
+                return true;
+            }
+        }
+    } catch (error) {
+        void error;
+    }
+    return false;
+}
+
+function hasUnspentHeldEntry(state: RuntimeState): boolean {
+    for (const entry of state.pendingWaylandResizes.values()) {
+        if (entry.wakeSpent !== true) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // One delayed rearm after a failed WaitWorldWake on the same bound
@@ -153,6 +196,99 @@ function scheduleWaitRearm(state: RuntimeState): void {
         });
         if (typeof id === "number" && Number.isSafeInteger(id)) {
             state.waitRearmId = id;
+        }
+    } catch (error) {
+        void error;
+    }
+}
+
+// One bounded wake after the 500 ms unchanged-size hold (KDE
+// armFenceRetry precedent, 620 ms): Mutter emits no signal when a
+// Wayland client keeps its old size - "size-changed" fires only on
+// an actual geometry change (META_MOVE_RESIZE_RESULT_RESIZED in
+// meta_window_move_resize_internal) - so on an idle desktop nothing
+// would ever re-drive the held entry and the refusal is never
+// learned. At most one wake fires per held entry (wakeSpent), an
+// idle desktop with no held entry arms and dispatches nothing, and
+// no wake is armed or dispatched while any window is fullscreen.
+// A wake whose dispatch meets an in-flight capture is owed and
+// re-driven post-apply, never lost. Settled entries retire the
+// wake: the callback re-checks the map before dispatching.
+const WAYLAND_WAKE_DELAY_MS = 620;
+
+export function armWaylandWake(state: RuntimeState): void {
+    if (state.pendingWaylandResizes.size === 0) {
+        state.waylandWakeOwed = false;
+        return;
+    }
+    if (state.waylandWakeOwed && !anyWindowFullscreen(state)) {
+        state.waylandWakeOwed = false;
+        // The in-flight flight has committed by the time apply or
+        // the runCapture finally lane re-enters here, so the idle
+        // wake starts a fresh run. While fullscreen live the owed
+        // flag is kept, never dispatched.
+        scheduleCaptureWake(state);
+        return;
+    }
+    if (state.waylandWakeId !== null || !hasUnspentHeldEntry(state) || anyWindowFullscreen(state)
+        || state.disposed || state.sleeping || recoveryDisplayBlocked(state)) {
+        return;
+    }
+    const generation = state.settingsGeneration;
+    // The shared timer spends only the entry objects present when
+    // it was armed. An entry added later (younger, still inside
+    // its 500 ms grace when this timer fires) keeps its own wake:
+    // the callback re-arms for it instead of spending it early.
+    // Keyed by identity, not window id: a same-window replacement
+    // entry (republished at a new target, the old pruned) is a
+    // different object still inside its own grace.
+    const armedEntries = new Set<object>();
+    for (const entry of state.pendingWaylandResizes.values()) {
+        if (entry.wakeSpent !== true) {
+            armedEntries.add(entry);
+        }
+    }
+    try {
+        const priority = constNumber(GLib.PRIORITY_DEFAULT, 0);
+        const id = GLib.timeout_add(priority, WAYLAND_WAKE_DELAY_MS, (): boolean => {
+            if (state.waylandWakeId !== null) {
+                state.waylandWakeId = null;
+            }
+            if (state.disposed || state.sleeping || recoveryDisplayBlocked(state)
+                || generation !== state.settingsGeneration
+                || state.pendingWaylandResizes.size === 0 || anyWindowFullscreen(state)
+                || !hasUnspentHeldEntry(state)) {
+                // Dropped unspent: a later apply re-arms once no
+                // fullscreen window is live.
+                return false;
+            }
+            // Spend only the entries this timer was armed for. A
+            // younger entry added after arming stays unspent and
+            // gets its own wake below - spending it here would
+            // use up its one wake while it is still held, so it
+            // would never be learned.
+            let spentAny = false;
+            for (const entry of state.pendingWaylandResizes.values()) {
+                if (entry.wakeSpent !== true && armedEntries.has(entry)) {
+                    entry.wakeSpent = true;
+                    spentAny = true;
+                }
+            }
+            if (!spentAny) {
+                // Every unspent entry is still inside its grace:
+                // re-arm for the youngest instead of losing it.
+                armWaylandWake(state);
+                return false;
+            }
+            if (state.captureInFlight) {
+                state.waylandWakeOwed = true;
+                return false;
+            }
+            scheduleCaptureWake(state);
+            return false;
+        });
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+            state.waylandWakeId = id;
         }
     } catch (error) {
         void error;
@@ -435,6 +571,9 @@ export function fenceLocalAuthority(state: RuntimeState): void {
     const rearmId = state.waitRearmId;
     state.waitRearmId = null;
     removeGlueSource(rearmId);
+    const heldWakeId = state.waylandWakeId;
+    state.waylandWakeId = null;
+    removeGlueSource(heldWakeId);
     // A lost bound owner invalidates the granted resume roster
     // with everything else lifetime-bound.
     state.resumeRoster = null;
@@ -1927,6 +2066,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     state.activeSoleCloseScope = null;
                 }
                 refreshAcceptedFocusAfterApply(state);
+                armWaylandWake(state);
                 state.presentation?.acceptReply(value.reply);
                 if (followup === "apply") {
                     return "continue";
@@ -1991,6 +2131,22 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             && state.settingsAcceptedGeneration === state.settingsGeneration && state.pendingShowSettleCancel === null) {
             state.capturePending = false;
             void runCapture(state);
+        } else if ((state.waylandWakeOwed || hasUnspentHeldEntry(state)) && !state.disposed && !state.sleeping && !recoveryDisplayBlocked(state)
+            && state.client !== null && state.client.bound
+            && state.settingsAcceptedGeneration === state.settingsGeneration) {
+            // The owed wake survives every exit - capture/transport
+            // failure, stale or rejected reply, no-apply, or a
+            // throwing apply - not only the committed-apply path.
+            // While fullscreen live armWaylandWake keeps the flag
+            // and dispatches nothing; the next noteInvalid
+            // re-drives it once fullscreen clears. An unspent
+            // younger entry is likewise re-armed here when the
+            // wake capture exited before a committed apply (its
+            // own apply never ran to arm it): still bounded, as
+            // armWaylandWake only arms for entries whose single
+            // wake has not fired - a spent entry whose capture
+            // failed gets no second retry.
+            armWaylandWake(state);
         }
     }
 }
@@ -2133,5 +2289,6 @@ export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: 
         return;
     }
     void runCapture(state);
+    armWaylandWake(state);
     void parkWaitWake(state);
 }

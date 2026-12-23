@@ -22,6 +22,7 @@ import { GnomePagerStrip } from "../src/pager-strip";
 import { GnomePresentationAdapter, type PresentationAdapterPort } from "../src/presentation";
 import { FALLBACK_APPEARANCE } from "../src/appearance";
 import { silentLogger } from "../src/log";
+import type { RuntimeState } from "../src/runtime-state";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, replyShell } from "./support/shell-fakes";
 import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
 
@@ -3707,6 +3708,680 @@ describe("deferred-commit Wayland resize through the real broker", () => {
             }
         });
     }
+
+    async function flushWakeTimer(transport: BrokerEvalTransport, replies: BrokerReplyRecord[]): Promise<void> {
+        __flushGlue();
+        await drainPlannerToBroker(transport, replies);
+        __flushGlue();
+        await drainPlannerToBroker(transport, replies);
+    }
+
+    async function flushWakeOnce(transport: BrokerEvalTransport, replies: BrokerReplyRecord[]): Promise<void> {
+        __flushGlue();
+        await drainPlannerToBroker(transport, replies);
+    }
+
+    it("idle desktop: a held resize refusal learns its minimum on the bounded wake with no native event", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const win = new FakeWindow(966, "Held", { x: 0, y: 0, width: 960, height: 1040 }, ws);
+        const peer = new FakeWindow(967, "Peer", { x: 960, y: 0, width: 960, height: 1040 }, ws);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            await bootBroker(ext, transport, replies);
+            await drainPlannerToBroker(transport, replies);
+            const pre = { ...win.rect };
+            win.clientType = WAYLAND;
+            win.deferred = true;
+            const start = gjsFake.plannerCalls.length;
+            display.windows.push(peer);
+            display.fire("window-created", display as never, peer as never);
+            await drainPlannerToBroker(transport, replies);
+            const [first] = attemptsSince(start, win);
+            assert.ok(first !== undefined && first.target[2] < pre.width);
+            assert.equal(first.readback, null);
+            const state = ext["_state"];
+            assert.ok(state !== null);
+            assert.equal(state.pendingWaylandResizes.has(String(win.get_stable_sequence())), true);
+            assert.equal(state.waylandWakeId !== null, true, "a held entry must arm its bounded wake");
+            assert.equal(gjsFake.glueQueue.some((e) => e.kind === "timeout" && e.interval === 620), true);
+            win.refusePending();
+            const callsBeforeWake = gjsFake.plannerCalls.length;
+            await delay(620);
+            await flushWakeTimer(transport, replies);
+            const [, second] = attemptsSince(start, win);
+            assert.ok(second !== undefined, "wake dispatch must re-drive the held entry on an idle desktop");
+            assert.deepEqual(second.target, first.target);
+            assert.deepEqual(second.readback, [pre.x, pre.y, pre.width, pre.height]);
+            assert.ok(second.attemptMs !== null && first.attemptMs !== null);
+            assert.ok(BigInt(second.attemptMs) - BigInt(first.attemptMs) >= 500n);
+            const row = replyFrames(lastCaptureReply(replies), String(win.get_stable_sequence()))[0];
+            assert.deepEqual(row?.["frame"], first.target);
+            assert.equal(row?.["frame_hold"], "constraint-clamp");
+            assert.ok(gjsFake.plannerCalls.length > callsBeforeWake);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("idle desktop: a late slow commit learns no false minimum from the wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const win = new FakeWindow(968, "Slow", { x: 0, y: 0, width: 960, height: 1040 }, ws);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            await bootBroker(ext, transport, replies);
+            await drainPlannerToBroker(transport, replies);
+            const peer = new FakeWindow(969, "Peer", { x: 960, y: 0, width: 960, height: 1040 }, ws);
+            const pre = { ...win.rect };
+            win.clientType = WAYLAND;
+            win.deferred = true;
+            const start = gjsFake.plannerCalls.length;
+            display.windows.push(peer);
+            display.fire("window-created", display as never, peer as never);
+            await drainPlannerToBroker(transport, replies);
+            const [first] = attemptsSince(start, win);
+            assert.ok(first !== undefined && first.target[2] < pre.width);
+            assert.equal(first.readback, null);
+            win.commitPending();
+            await flushWakeTimer(transport, replies);
+            await delay(620);
+            await flushWakeTimer(transport, replies);
+            const rows = attemptsSince(start, win);
+            for (const row of rows) {
+                if (row.readback !== null) {
+                    assert.deepEqual(row.readback, first.target, "no attempt may report the pre-commit size as a refusal");
+                }
+            }
+            const settled = replyFrames(lastCaptureReply(replies), String(win.get_stable_sequence()))[0];
+            assert.equal(settled?.["frame_hold"], "", "late commit must clear the hold, not pin a false minimum");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("idle desktop: a commit landing between the 500 ms grace and the 620 ms wake learns no minimum", async () => {
+        const h = await heldSetup(1002);
+        try {
+            // Land the deferred configure at +550 ms: after the
+            // 500 ms grace, before the 620 ms wake fires.
+            await delay(550);
+            h.win.commitPending();
+            await flushMicrotasks();
+            await drainPlannerToBroker(h.transport, h.replies);
+            const beforeWake = replyFrames(lastCaptureReply(h.replies), String(h.win.get_stable_sequence()))[0];
+            assert.equal(beforeWake?.["frame_hold"], "", "the late commit itself settles the hold before the wake");
+            assert.deepEqual(beforeWake?.["frame"], h.first.target);
+            for (const row of attemptsSince(h.start, h.win)) {
+                if (row.readback !== null) {
+                    assert.deepEqual(row.readback, h.first.target, "no attempt may report the pre-commit size as a refusal");
+                }
+            }
+            // The wake timer now fires into an entry already
+            // settled by the commit: nothing is learned from it.
+            await delay(150);
+            await flushWakeTimer(h.transport, h.replies);
+            const afterWake = replyFrames(lastCaptureReply(h.replies), String(h.win.get_stable_sequence()))[0];
+            assert.equal(afterWake?.["frame_hold"], "", "the wake must not pin a false minimum after a late commit");
+            for (const row of attemptsSince(h.start, h.win)) {
+                if (row.readback !== null) {
+                    assert.deepEqual(row.readback, h.first.target, "the wake learns no minimum from a committed size");
+                }
+            }
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    async function heldSetup(seq: number): Promise<{
+        ext: OmnitilerExtension; transport: BrokerEvalTransport; replies: BrokerReplyRecord[];
+        win: FakeWindow; peer: FakeWindow; display: FakeDisplay; scope: Record<string, unknown>;
+        first: WorldFrameAttempt; start: number; pre: { x: number; y: number; width: number; height: number }; state: RuntimeState;
+    }> {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const win = new FakeWindow(seq, "Held", { x: 0, y: 0, width: 960, height: 1040 }, ws);
+        const peer = new FakeWindow(seq + 1, "Peer", { x: 960, y: 0, width: 960, height: 1040 }, ws);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        await bootBroker(ext, transport, replies);
+        await drainPlannerToBroker(transport, replies);
+        const pre = { ...win.rect };
+        win.clientType = WAYLAND;
+        win.deferred = true;
+        const start = gjsFake.plannerCalls.length;
+        display.windows.push(peer);
+        display.fire("window-created", display as never, peer as never);
+        await drainPlannerToBroker(transport, replies);
+        const [first] = attemptsSince(start, win);
+        assert.ok(first !== undefined && first.target[2] < pre.width);
+        assert.equal(first.readback, null);
+        const state = ext["_state"];
+        assert.ok(state !== null);
+        assert.equal(state.pendingWaylandResizes.has(String(win.get_stable_sequence())), true);
+        return { ext, transport, replies, win, peer, display, scope, first, start, pre, state };
+    }
+
+    it("idle desktop: a persistently held entry gets at most one wake over long virtual time and none with no held entry", async () => {
+        const h = await heldSetup(970);
+        try {
+            h.win.refusePending();
+            await delay(620);
+            await flushWakeTimer(h.transport, h.replies);
+            const rowsAfterWake = attemptsSince(h.start, h.win);
+            assert.equal(rowsAfterWake.length, 2, "exactly one wake attempt");
+            for (let i = 0; i < 100; i += 1) {
+                __flushGlue();
+                await drainPlannerToBroker(h.transport, h.replies);
+            }
+            assert.equal(attemptsSince(h.start, h.win).length, 2, "no repeat loop over 60+ s of virtual time");
+            const state = h.ext["_state"];
+            assert.ok(state !== null);
+            assert.equal(gjsFake.glueQueue.some((e) => e.kind === "timeout" && e.interval === 620), false);
+            const callsBeforeIdle = gjsFake.plannerCalls.length;
+            for (let i = 0; i < 5; i += 1) {
+                __flushGlue();
+                await drainPlannerToBroker(h.transport, h.replies);
+            }
+            assert.equal(gjsFake.plannerCalls.length, callsBeforeIdle, "an idle desktop with a spent entry dispatches nothing");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    it("no wake is armed or dispatched while any window is fullscreen", async () => {
+        const h = await heldSetup(972);
+        try {
+            h.peer.fullscreen = true;
+            h.win.refusePending();
+            await delay(620);
+            await flushWakeTimer(h.transport, h.replies);
+            assert.equal(attemptsSince(h.start, h.win).length, 1, "fullscreen must suppress the wake dispatch");
+            h.peer.fullscreen = false;
+            h.peer.fire("notify::fullscreen");
+            await flushMicrotasks();
+            await drainPlannerToBroker(h.transport, h.replies);
+            assert.equal(attemptsSince(h.start, h.win).length >= 2, true, "leaving fullscreen re-arms the owed wake once");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    for (const point of ["disable", "suspend", "planner loss", "generation change"] as const) {
+        it(`held wake timer is cleared at ${point}`, async () => {
+            const h = await heldSetup(974 + ["disable", "suspend", "planner loss", "generation change"].indexOf(point) * 2);
+            try {
+                const state = h.ext["_state"];
+                assert.ok(state !== null);
+                assert.equal(state.waylandWakeId !== null, true, "precondition: wake armed");
+                assert.equal(gjsFake.glueQueue.some((e) => e.kind === "timeout" && e.interval === 620), true);
+                if (point === "disable") {
+                    h.ext.disable();
+                } else if (point === "suspend") {
+                    __firePrepareForSleep(true);
+                } else if (point === "planner loss") {
+                    __vanishPlanner();
+                } else {
+                    fireMonitorsChanged();
+                }
+                assert.equal(state.waylandWakeId, null, `${point} must clear the wake timer`);
+                assert.equal(gjsFake.glueQueue.some((e) => e.kind === "timeout" && e.interval === 620), false, `${point} must remove the queued wake`);
+                h.win.refusePending();
+                await flushWakeTimer(h.transport, h.replies);
+                assert.equal(attemptsSince(h.start, h.win).length, 1, `${point}: no stale wake dispatch`);
+            } finally {
+                h.ext.disable();
+                cleanGlobal(h.scope);
+                await h.transport.close();
+            }
+        });
+    }
+
+    it("wake meeting an in-flight capture is kept, not lost", async () => {
+        const h = await heldSetup(982);
+        try {
+            const state = h.ext["_state"];
+            assert.ok(state !== null);
+            assert.equal(state.waylandWakeId !== null, true, "precondition: wake armed");
+            h.win.refusePending();
+            await delay(620);
+            const capturesBefore = gjsFake.plannerCalls.slice(h.start).filter((c) => c.method === "DescribeWorld").length;
+            h.win.fire("position-changed");
+            await flushMicrotasks();
+            assert.equal(state.captureInFlight, true, "precondition: a capture is in flight when the wake fires");
+            __flushGlue();
+            assert.equal(state.waylandWakeOwed, true, "the wake meeting the in-flight capture must be kept as owed");
+            await flushWakeTimer(h.transport, h.replies);
+            assert.equal(state.waylandWakeOwed, false);
+            const capturesAfter = gjsFake.plannerCalls.slice(h.start).filter((c) => c.method === "DescribeWorld").length;
+            assert.equal(capturesAfter - capturesBefore >= 2, true, "the owed wake must drive a fresh capture after the in-flight one");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    async function drainBrokerOnce(transport: BrokerEvalTransport, replies: BrokerReplyRecord[]): Promise<void> {
+        const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method !== "WaitWorldWake");
+        if (call === undefined) {
+            return;
+        }
+        const replyText = await transport.call(call.method, call.body);
+        try {
+            replies.push({ method: call.method, reply: JSON.parse(replyText) as Record<string, unknown> });
+        } catch (error) {
+            void error;
+        }
+        assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+        await flushMicrotasks();
+    }
+
+    it("a younger held entry is not spent by an older entry's wake and gets its own wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const elder = new FakeWindow(984, "Elder", { x: 0, y: 0, width: 1200, height: 1040 }, ws);
+        const younger = new FakeWindow(985, "Younger", { x: 968, y: 8, width: 948, height: 1024 }, ws);
+        elder.clientType = Meta.WindowClientType.WAYLAND;
+        younger.clientType = Meta.WindowClientType.WAYLAND;
+        const display = new FakeDisplay(manager, [elder], elder);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            await bootBroker(ext, transport, replies);
+            await drainPlannerToBroker(transport, replies);
+            const preElder = { ...elder.rect };
+            const preYounger = { ...younger.rect };
+            elder.deferred = true;
+            younger.deferred = true;
+            const start = gjsFake.plannerCalls.length;
+            // First shrink (the heldSetup shape): a peer window
+            // joining forces the first window's layout write to
+            // fence a held entry and arm the shared timer.
+            display.windows.push(younger);
+            display.fire("window-created", display as never, younger as never);
+            await drainPlannerToBroker(transport, replies);
+            const state = ext["_state"];
+            assert.ok(state !== null);
+            const youngerId = String(younger.get_stable_sequence());
+            const elderId = String(elder.get_stable_sequence());
+            assert.equal(attemptsSince(start, elder).length > 0, true, "first shrink attempted");
+            assert.equal(state.pendingWaylandResizes.has(elderId), true, "first held entry");
+            assert.equal(state.waylandWakeId !== null, true, "timer armed for the first entry");
+            // Second shrink after the timer is armed: the younger
+            // window joins off-target at its own rect, so its
+            // layout write fences a fresh entry the armed timer
+            // must not spend.
+            younger.rect = { x: 960, y: 0, width: 1200, height: 1040 };
+            younger.fire("position-changed");
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            while (!state.pendingWaylandResizes.has(youngerId)) {
+                younger.rect = { x: 960, y: 0, width: 1200, height: 1040 };
+                display.fire("window-created", display as never, younger as never);
+                await flushMicrotasks();
+                await drainPlannerToBroker(transport, replies);
+            }
+            const elderEntry = state.pendingWaylandResizes.get(elderId);
+            assert.ok(elderEntry !== undefined, "first entry must be held");
+            assert.equal(elderEntry.wakeSpent ?? false, false);
+            const youngerEntry = state.pendingWaylandResizes.get(youngerId);
+            assert.ok(youngerEntry !== undefined, "younger entry must be held");
+            assert.equal(youngerEntry.wakeSpent ?? false, false);
+            elder.refusePending();
+            younger.refusePending();
+            await delay(620);
+            await flushWakeOnce(transport, replies);
+            // First wake matures only the entry the timer was
+            // armed for; the later entry stays unspent.
+            assert.equal(state.pendingWaylandResizes.get(elderId)?.wakeSpent, true, "armed entry spent at its wake");
+            assert.equal(state.pendingWaylandResizes.get(youngerId)?.wakeSpent ?? false, false, "later entry must remain unspent after the first wake");
+            await delay(620);
+            await flushWakeTimer(transport, replies);
+            assert.equal(state.pendingWaylandResizes.get(youngerId)?.wakeSpent, true, "later entry gets its own wake");
+            // The younger entry is actually LEARNED at its own
+            // wake, not merely flagged spent.
+            const youngerRows = attemptsSince(start, younger);
+            assert.equal(youngerRows.length >= 2, true, "younger entry attempted again at its own wake");
+            const lastYounger = youngerRows[youngerRows.length - 1];
+            assert.ok(lastYounger !== undefined);
+            assert.deepEqual(lastYounger.readback, [960, 0, 1200, 1040], "younger refusal learned at its own wake");
+            const firstYounger = youngerRows[0];
+            assert.ok(firstYounger !== undefined && lastYounger.attemptMs !== null && firstYounger.attemptMs !== null);
+            assert.ok(BigInt(lastYounger.attemptMs) - BigInt(firstYounger.attemptMs) >= 500n, "younger learned only after its grace");
+            const youngerRow = replyFrames(lastCaptureReply(replies), youngerId)[0];
+            assert.equal(youngerRow?.["frame_hold"], "constraint-clamp", "younger hold is a learned clamp");
+            void preElder;
+            void preYounger;
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("a same-window replacement entry is not spent by the replaced entry's timer", async () => {
+        const h = await heldSetup(1004);
+        try {
+            const state = h.state;
+            const winId = String(h.win.get_stable_sequence());
+            const entryA = state.pendingWaylandResizes.get(winId);
+            assert.ok(entryA !== undefined, "precondition: entry A held");
+            assert.equal(state.waylandWakeId !== null, true, "precondition: timer armed for A");
+            // At +400 ms the peer leaves: the core republishes
+            // this window at a different (full-width) target,
+            // apply prunes A and writes a fresh entry B for the
+            // same window id.
+            await delay(400);
+            h.win.rect = { x: 0, y: 0, width: 1200, height: 1040 };
+            h.display.windows = [h.win];
+            h.peer.fire("unmanaged");
+            await flushMicrotasks();
+            await drainPlannerToBroker(h.transport, h.replies);
+            const entryB = state.pendingWaylandResizes.get(winId);
+            assert.ok(entryB !== undefined, "replacement entry B held");
+            assert.equal(entryB === entryA, false, "B is a fresh entry object");
+            assert.notEqual(entryB.targetW, entryA.targetW, "B carries the republished target");
+            assert.equal(entryB.wakeSpent ?? false, false, "B starts unspent");
+            h.win.refusePending();
+            // A's timer fires at +620 ms, when B is 220 ms old and
+            // still inside its grace: it must not spend B.
+            await delay(220);
+            await flushWakeOnce(h.transport, h.replies);
+            assert.equal(state.pendingWaylandResizes.get(winId) === entryB, true, "B survives A's wake");
+            assert.equal(entryB.wakeSpent ?? false, false, "A's timer must not spend replacement B");
+            // B gets its own wake and is learned there.
+            await delay(620);
+            await flushWakeTimer(h.transport, h.replies);
+            assert.equal(entryB.wakeSpent, true, "B spent at its own wake");
+            const rows = attemptsSince(h.start, h.win);
+            const last = rows[rows.length - 1];
+            assert.ok(last !== undefined);
+            assert.deepEqual(last.readback, [0, 0, 1200, 1040], "B refusal learned at its own wake");
+            const row = replyFrames(lastCaptureReply(h.replies), winId)[0];
+            assert.equal(row?.["frame_hold"], "constraint-clamp", "B hold is a learned clamp");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    it("an unspent younger entry is re-armed from the finally lane when the wake capture fails", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const elder = new FakeWindow(1020, "Elder", { x: 0, y: 0, width: 1200, height: 1040 }, ws);
+        const younger = new FakeWindow(1022, "Younger", { x: 968, y: 8, width: 948, height: 1024 }, ws);
+        elder.clientType = Meta.WindowClientType.WAYLAND;
+        younger.clientType = Meta.WindowClientType.WAYLAND;
+        const display = new FakeDisplay(manager, [elder], elder);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            await bootBroker(ext, transport, replies);
+            await drainPlannerToBroker(transport, replies);
+            elder.deferred = true;
+            younger.deferred = true;
+            const start = gjsFake.plannerCalls.length;
+            display.windows.push(younger);
+            display.fire("window-created", display as never, younger as never);
+            await drainPlannerToBroker(transport, replies);
+            const state = ext["_state"];
+            assert.ok(state !== null);
+            const youngerId = String(younger.get_stable_sequence());
+            const elderId = String(elder.get_stable_sequence());
+            assert.equal(state.pendingWaylandResizes.has(elderId), true, "precondition: elder held, timer armed");
+            assert.equal(state.waylandWakeId !== null, true, "precondition: timer armed for elder");
+            younger.rect = { x: 960, y: 0, width: 1200, height: 1040 };
+            younger.fire("position-changed");
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            while (!state.pendingWaylandResizes.has(youngerId)) {
+                younger.rect = { x: 960, y: 0, width: 1200, height: 1040 };
+                display.fire("window-created", display as never, younger as never);
+                await flushMicrotasks();
+                await drainPlannerToBroker(transport, replies);
+            }
+            elder.refusePending();
+            younger.refusePending();
+            await delay(620);
+            __flushGlue();
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(state.pendingWaylandResizes.get(elderId)?.wakeSpent, true, "precondition: elder spent at the wake");
+            assert.equal(state.pendingWaylandResizes.get(youngerId)?.wakeSpent ?? false, false, "precondition: younger unspent at the wake");
+            const pending = gjsFake.plannerCalls.find((c) => !c.completed && c.method === "DescribeWorld");
+            assert.ok(pending !== undefined, "precondition: the wake dispatched a capture");
+            // The wake's capture fails before any committed apply:
+            // the finally lane must re-arm for the unspent younger.
+            assert.equal(__completeNextPlannerCall(new Error("planner gone"), "DescribeWorld"), true);
+            await flushMicrotasks();
+            assert.equal(state.waylandWakeId !== null, true, "finally lane re-arms a wake for the unspent younger entry");
+            assert.equal(gjsFake.glueQueue.some((e) => e.kind === "timeout" && e.interval === 620), true, "re-armed wake queued");
+            await delay(620);
+            await flushWakeTimer(transport, replies);
+            assert.equal(state.pendingWaylandResizes.get(youngerId)?.wakeSpent, true, "younger spent at its re-armed wake");
+            const rows = attemptsSince(start, younger);
+            const last = rows[rows.length - 1];
+            assert.ok(last !== undefined);
+            assert.deepEqual(last.readback, [960, 0, 1200, 1040], "younger refusal learned after the failed wake capture");
+            const row = replyFrames(lastCaptureReply(replies), youngerId)[0];
+            assert.equal(row?.["frame_hold"], "constraint-clamp", "younger hold is a learned clamp");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("permanently failing captures over long virtual time make no wake loop", async () => {
+        const h = await heldSetup(1012);
+        try {
+            h.win.refusePending();
+            const capturesAtStart = gjsFake.plannerCalls.slice(h.start).filter((c) => c.method === "DescribeWorld").length;
+            // 100 virtual wake cycles (each >> 620 ms of glue time)
+            // with every capture failing: a re-arming loop would
+            // mint a capture per cycle here.
+            for (let i = 0; i < 100; i += 1) {
+                __flushGlue();
+                await flushMicrotasks();
+                __flushGlue();
+                await flushMicrotasks();
+                const pending = gjsFake.plannerCalls.find((c) => !c.completed && c.method === "DescribeWorld");
+                if (pending !== undefined) {
+                    assert.equal(__completeNextPlannerCall(new Error("planner gone"), "DescribeWorld"), true);
+                    await flushMicrotasks();
+                }
+            }
+            const captures = gjsFake.plannerCalls.slice(h.start).filter((c) => c.method === "DescribeWorld").length;
+            assert.equal(captures - capturesAtStart <= 2, true, "one spent wake, bounded failed retries, no loop over 60+ s virtual time");
+            assert.equal(gjsFake.glueQueue.some((e) => e.kind === "timeout" && e.interval === 620), false, "no wake timer left queued");
+            assert.equal(h.state.waylandWakeId, null, "no wake left armed");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    it("owed wake survives a capture failure, a stale reply, and no-apply exits", async () => {
+        const h = await heldSetup(986);
+        try {
+            const state = h.ext["_state"];
+            assert.ok(state !== null);
+            h.win.refusePending();
+            await delay(620);
+            // In-flight capture plus wake owed (same shape as the kept-wake test).
+            h.win.fire("position-changed");
+            await flushMicrotasks();
+            assert.equal(state.captureInFlight, true, "precondition: in flight");
+            __flushGlue();
+            assert.equal(state.waylandWakeOwed, true, "precondition: owed");
+            // Fail the in-flight DescribeWorld: the flight breaks without
+            // apply, and the owed wake must still drive a fresh capture.
+            const pending = gjsFake.plannerCalls.find((c) => !c.completed && c.method === "DescribeWorld");
+            assert.ok(pending !== undefined);
+            const completions = gjsFake.plannerCalls.filter((c) => c.method === "DescribeWorld").length;
+            assert.equal(__completeNextPlannerCall(new Error("planner gone"), "DescribeWorld"), true);
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.filter((c) => c.method === "DescribeWorld").length > completions, true, "owed wake must re-drive after a failed flight");
+            await drainPlannerToBroker(h.transport, h.replies);
+            assert.equal(attemptsSince(h.start, h.win).length >= 2, true, "refusal learned after the owed re-drive");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    it("persistently held target republishing on native events gets no fresh wake per republish", async () => {
+        const h = await heldSetup(988);
+        try {
+            const state = h.ext["_state"];
+            assert.ok(state !== null);
+            h.win.refusePending();
+            await delay(620);
+            await flushWakeTimer(h.transport, h.replies);
+            const learned = attemptsSince(h.start, h.win).length;
+            assert.equal(learned >= 2, true, "first wake learned the refusal");
+            const entryId = String(h.win.get_stable_sequence());
+            assert.equal(state.pendingWaylandResizes.get(entryId)?.wakeSpent, true);
+            for (let i = 0; i < 40; i += 1) {
+                h.win.fire("position-changed");
+                await flushMicrotasks();
+                await drainPlannerToBroker(h.transport, h.replies);
+            }
+            assert.equal(state.pendingWaylandResizes.get(entryId)?.wakeSpent, true, "wakeSpent must survive same-target republish");
+            assert.equal(attemptsSince(h.start, h.win).length, learned, "no fresh wake per republish: attempt count frozen");
+            for (let i = 0; i < 100; i += 1) {
+                __flushGlue();
+            }
+            await drainPlannerToBroker(h.transport, h.replies);
+            assert.equal(attemptsSince(h.start, h.win).length, learned, "attempt count still frozen on idle virtual time");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    it("owed wake does not dispatch while fullscreen starts before the re-drive", async () => {
+        const h = await heldSetup(990);
+        try {
+            const state = h.ext["_state"];
+            assert.ok(state !== null);
+            h.win.refusePending();
+            await delay(620);
+            h.win.fire("position-changed");
+            await flushMicrotasks();
+            assert.equal(state.captureInFlight, true, "precondition: in flight");
+            __flushGlue();
+            assert.equal(state.waylandWakeOwed, true, "precondition: owed");
+            // Fullscreen starts before the in-flight flight commits:
+            // its post-apply owed re-drive must be suppressed, and
+            // the finally lane must keep the flag.
+            h.peer.fullscreen = true;
+            h.peer.fire("notify::fullscreen");
+            const pending = gjsFake.plannerCalls.find((c) => !c.completed && c.method === "DescribeWorld");
+            assert.ok(pending !== undefined);
+            const beforeFullscreenRedrive = attemptsSince(h.start, h.win).length;
+            await drainBrokerOnce(h.transport, h.replies);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(attemptsSince(h.start, h.win).length, beforeFullscreenRedrive, "no wake dispatch while fullscreen at re-drive");
+            assert.equal(state.waylandWakeOwed, true, "owed flag kept while fullscreen");
+            h.peer.fullscreen = false;
+            const beforeClear = attemptsSince(h.start, h.win).length;
+            h.peer.fire("notify::fullscreen");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            await drainPlannerToBroker(h.transport, h.replies);
+            assert.equal(attemptsSince(h.start, h.win).length > beforeClear, true, "owed wake re-drives once fullscreen clears");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
+
+    it("an owed wake does not survive a planner-appeared generation bump", async () => {
+        const h = await heldSetup(1024);
+        try {
+            const state = h.state;
+            h.win.refusePending();
+            await delay(620);
+            h.win.fire("position-changed");
+            await flushMicrotasks();
+            assert.equal(state.captureInFlight, true, "precondition: in flight");
+            __flushGlue();
+            assert.equal(state.waylandWakeOwed, true, "precondition: owed");
+            const generation = state.settingsGeneration;
+            // A different planner owner appears while bound: the
+            // client resets first (session-lost fence clears the
+            // owed flag and retained entries), then the appeared
+            // handler bumps the generation - the owed wake must
+            // not ride into the next generation.
+            __appearPlanner(":1.99");
+            await flushMicrotasks();
+            assert.equal(state.settingsGeneration > generation, true, "generation bumped by the appeared handler");
+            assert.equal(state.waylandWakeOwed, false, "owed flag cleared across the generation bump");
+            assert.equal(state.waylandWakeId, null, "no wake timer survives into the next generation");
+            assert.equal(state.pendingWaylandResizes.size, 0, "retained entries fenced with the old generation");
+        } finally {
+            h.ext.disable();
+            cleanGlobal(h.scope);
+            await h.transport.close();
+        }
+    });
 
     it("top-bar pager preferences apply live with no rebind/capture, re-show repaints retained state, and the app menu stays independent", async () => {
         gjsFake.reset();

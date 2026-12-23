@@ -27,6 +27,12 @@ export interface PendingWaylandResize {
     readonly preW: number;
     readonly preH: number;
     readonly firstAttemptMs: string;
+    // Set once this entry's one bounded post-hold wake has fired
+    // (KDE armFenceRetry precedent): a persistently held target
+    // the core keeps republishing must never loop captures on an
+    // idle desktop. A fresh entry from a later fenced write arms
+    // its own single wake.
+    wakeSpent?: boolean;
 }
 
 export interface ApplyHost {
