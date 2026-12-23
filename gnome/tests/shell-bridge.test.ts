@@ -17,7 +17,7 @@ import { nextEmittedTracking } from "../src/capture-loop";
 import { compatUnmaximize, listWorkspaces, readMaximized, readMaximizedFlags } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
 import { createOmnitilerLogger } from "../src/log";
-import { captureObservation, normalizeScopeClassList, outputIdForConnector } from "../src/observe";
+import { captureObservation, normalizeScopeClassList, outputIdForConnector, WorkspaceLifetimeIds } from "../src/observe";
 import { primaryOutputId } from "../src/report";
 import { gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
 import { applyHost as realApplyHost, shellHost as realShellHost } from "../src/shell-host";
@@ -507,6 +507,158 @@ describe("apply fences", () => {
         if (outcome.focusFeedback?.disposition.kind === "not-called") {
             assert.equal(outcome.focusFeedback.disposition.reason, "focus-no-reason");
         }
+    });
+
+    it("W11: an afterShown-less focus scoped to a still-pending bound View defers unspent until the view arrives, then spends", () => {
+        // Real core shape (world_admission_close_stay_tests, host-owned
+        // AllOutputs): SelectWorkspace published a bound View transfer
+        // and a selection-backed focus; the next report's explicit
+        // Focus for the same target re-mints the focus WITHOUT
+        // afterShown (binding cmdSeq differs) scoped to the selected
+        // workspace, while the View is still pending. Spending here
+        // would terminally show-block before the view lane switches,
+        // losing the focus the view arrival makes spendable.
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const survivor = new FakeWindow(51, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const target = new FakeWindow(52, "App", { x: 100, y: 0, width: 100, height: 100 }, ws1);
+        const windows = new Map<string, WindowLike>([["51", survivor], ["52", target]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o0", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("51", "ws-a"), row("52", "ws-b")], {
+            rev: "3",
+            focusRequest: { id: "focus-3", target: "52", rev: "3", cause: "explicit-command", out: "o0", ws: "ws-b", cmdSeq: "12", afterShown: null },
+            transfers: [{ op: "op-11", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: "11", parent: null }],
+        });
+        const observed = new Map([
+            ["51", observedFact("51", { x: 0, y: 0, w: 100, h: 100 })],
+            ["52", { ...observedFact("52", { x: 100, y: 0, w: 100, h: 100 }), nativeWs: "w1" }],
+        ]);
+        // Seed the encounter-ordered fake native ids so the target's
+        // workspace is w1 (bind) while w0 is the showing source view.
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        const hostPending = applyHost({
+            windows, focused: "51", scope: [],
+            workspaceIds,
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+        });
+        const pending = applyWorldReply(hostPending, reply, observed, false);
+        // Deferred unspent (no verdict row, no activation), while the
+        // matching View in the same reply still actuates and arrives.
+        assert.equal(target.activated, false);
+        assert.equal(pending.focusFeedback, null);
+        assert.equal(pending.views.length, 1);
+        assert.equal(pending.views[0]?.op, "op-11");
+        assert.equal(ws1.activatedAt, 42);
+        // Arrival exercised before spending: the retained request is
+        // re-judged on the next capture in its real retired-View shape
+        // (no transfers, outputs already desiring the target), now
+        // homed-and-showing at the frozen destination, and spends
+        // through the ordinary gates.
+        const hostArrived = applyHost({
+            windows, focused: "51", scope: [],
+            workspaceIds,
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w1" },
+        });
+        const arrivedReply = replyShell([row("51", "ws-a"), row("52", "ws-b")], {
+            rev: "5",
+            outputs: [{ out: "o0", view: "ws-b", mode: "tiled", hold: "" }],
+            focusRequest: { id: "focus-3", target: "52", rev: "3", cause: "explicit-command", out: "o0", ws: "ws-b", cmdSeq: "12", afterShown: null },
+        });
+        const arrived = applyWorldReply(hostArrived, arrivedReply, observed, false);
+        assert.equal(target.activated, true);
+        assert.equal(arrived.focusFeedback?.id, "focus-3");
+        assert.equal(arrived.focusFeedback?.disposition.kind, "called");
+    });
+
+    it("W11: a direct focus on another output sharing the pending View's native bind defers until the shared view arrives", () => {
+        // Real core shape (world_admission_close_stay_tests, host-owned
+        // shared roster + all-outputs): SelectWorkspace on o0 mints its
+        // View only for o0, but the desired views move on both outputs
+        // and o1's logical workspace shares the same native bind. The
+        // next report's explicit Focus for the o1 target is scoped to
+        // o1 with afterShown null beside that o0-only View transfer;
+        // the shared selector switch unhides it, so it must defer
+        // unspent exactly like the same-output case.
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const survivor = new FakeWindow(51, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const target = new FakeWindow(52, "App", { x: 100, y: 0, width: 100, height: 100 }, ws1);
+        const windows = new Map<string, WindowLike>([["51", survivor], ["52", target]]);
+        const row = (win: string, out: string, ws: string) => ({
+            win, out, ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const workspaces = [
+            { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output" as const, out: "o0" }, order: 0, mode: "tiled" as const, exist: true, hold: "" as const, trailing: false },
+            { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output" as const, out: "o0" }, order: 1, mode: "tiled" as const, exist: true, hold: "" as const, trailing: false },
+            { id: "ws-a", out: "o1", bind: "w0", scope: { kind: "output" as const, out: "o1" }, order: 0, mode: "tiled" as const, exist: true, hold: "" as const, trailing: false },
+            { id: "ws-b", out: "o1", bind: "w1", scope: { kind: "output" as const, out: "o1" }, order: 1, mode: "tiled" as const, exist: true, hold: "" as const, trailing: false },
+        ];
+        const reply = replyShell([row("51", "o0", "ws-a"), row("52", "o1", "ws-b")], {
+            rev: "3",
+            workspaces,
+            outputs: [
+                { out: "o0", view: "ws-b", mode: "tiled", hold: "" },
+                { out: "o1", view: "ws-b", mode: "tiled", hold: "" },
+            ],
+            focusRequest: { id: "focus-3", target: "52", rev: "3", cause: "explicit-command", out: "o1", ws: "ws-b", cmdSeq: "12", afterShown: null },
+            transfers: [{ op: "op-11", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: "11", parent: null }],
+        });
+        const observed = new Map([
+            ["51", observedFact("51", { x: 0, y: 0, w: 100, h: 100 })],
+            ["52", { ...observedFact("52", { x: 100, y: 0, w: 100, h: 100 }), nativeWs: "w1" }],
+        ]);
+        const liveMembership = (win: WindowLike): { out: string; ws: string } =>
+            (win.get_workspace() as unknown as FakeWorkspace | null)?.idx === 1
+                ? { out: "o1", ws: "w1" }
+                : { out: "o0", ws: "w0" };
+        const hostPending = applyHost({
+            windows, focused: "51", scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w0" },
+            liveMembership,
+        });
+        const pending = applyWorldReply(hostPending, reply, observed, false);
+        assert.equal(target.activated, false);
+        assert.equal(pending.focusFeedback, null);
+        assert.equal(pending.views.length, 1);
+        assert.equal(pending.views[0]?.op, "op-11");
+        assert.equal(ws1.activatedAt, 42);
+        // Retired-View arrival: transfers empty, desired views already
+        // on both outputs, shared live view now w1 - the retained
+        // cross-output request spends through the ordinary gates.
+        const hostArrived = applyHost({
+            windows, focused: "51", scope: [],
+            workspaceObjects: { w1: ws1 },
+            liveView: { out: "o0", ws: "w1" },
+            liveMembership,
+        });
+        const arrivedReply = replyShell([row("51", "o0", "ws-a"), row("52", "o1", "ws-b")], {
+            rev: "5",
+            workspaces,
+            outputs: [
+                { out: "o0", view: "ws-b", mode: "tiled", hold: "" },
+                { out: "o1", view: "ws-b", mode: "tiled", hold: "" },
+            ],
+            focusRequest: { id: "focus-3", target: "52", rev: "3", cause: "explicit-command", out: "o1", ws: "ws-b", cmdSeq: "12", afterShown: null },
+        });
+        const arrived = applyWorldReply(hostArrived, arrivedReply, observed, false);
+        assert.equal(target.activated, true);
+        assert.equal(arrived.focusFeedback?.id, "focus-3");
+        assert.equal(arrived.focusFeedback?.disposition.kind, "called");
     });
 
     it("hover focus is superseded without activate when the FFC lane is unproved, siblings still actuate", () => {
@@ -2101,20 +2253,127 @@ describe("follow send view actuation", () => {
         const live = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(rig.state.activateCalls, 1);
         assert.equal(live.views.length, 1);
-        // The live standalone flight keeps its retry semantics: a
-        // switch-back before retirement re-activates on the next turn.
+        // The live standalone flight is spend-once too: a switch-back
+        // before retirement does not re-activate on the next turn.
         rig.state.view = { out: "o-A", ws: "wa1" };
         const retried = applyWorldReply(rig.host, rig.reply, rig.observed, false);
-        assert.equal(rig.state.activateCalls, 2);
-        assert.equal(retried.views.length, 1);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(retried.views.length, 0);
         // The flight retires on observed arrival, the user switches
         // back to the departing workspace, and the frozen afterShown
         // still lingers: the retired selection must not re-activate.
         rig.state.view = { out: "o-A", ws: "wa1" };
         rig.reply.transfers = [];
         const retired = applyWorldReply(rig.host, rig.reply, rig.observed, false);
-        assert.equal(rig.state.activateCalls, 2);
+        assert.equal(rig.state.activateCalls, 1);
         assert.equal(retired.views.length, 0);
+    });
+
+    it("holds a held standalone view without spending it, then dispatches it once unheld", () => {
+        const rig = followRig({ transferRetired: true });
+        rig.reply.transfers = [{ op: "op-view-held", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: true, cmdSeq: null, parent: null }];
+        const held = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 0);
+        assert.equal(held.views.length, 0);
+        assert.equal(rig.state.dispatched.has("op-view-held"), false);
+        // The hold spent nothing: the same operation dispatches when
+        // core publishes it unheld, so the desire is not lost.
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.held = false;
+        const unheld = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(unheld.views.length, 1);
+        assert.equal(unheld.views[0]?.op, "op-view-held");
+        assert.deepEqual([...rig.state.dispatched], ["op-view-held"]);
+    });
+
+    it("never re-activates a dispatched standalone view on switch-back, but a fresh op for the same workspace can", () => {
+        const rig = followRig({ transferRetired: true });
+        rig.reply.transfers = [{ op: "op-view-1", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(first.views.length, 1);
+        // The user switches back while the same op is still
+        // published: the spent op must not fight the switch-back.
+        rig.state.view = { out: "o-A", ws: "wa1" };
+        const again = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(again.views.length, 0);
+        // The spend fence is per operation: a fresh op selecting the
+        // same workspace is a new desire and still actuates.
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.op = "op-view-2";
+        const fresh = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 2);
+        assert.equal(fresh.views.length, 1);
+        assert.equal(fresh.views[0]?.op, "op-view-2");
+    });
+
+    it("reports a throwing standalone activate once under its op and spends it, while a fresh op re-attempts", () => {
+        const rig = followRig({ transferRetired: true, activateThrows: true });
+        rig.reply.transfers = [{ op: "op-view-throw", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(first.views.length, 1);
+        assert.deepEqual(first.views[0]?.disposition, { kind: "called", setter: "threw" });
+        // The threw row rides the next report for core settlement;
+        // the same dispatched op never re-actuates.
+        const again = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(again.views.length, 0);
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.op = "op-view-throw-2";
+        const fresh = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 2);
+        assert.equal(fresh.views.length, 1);
+        assert.deepEqual(fresh.views[0]?.disposition, { kind: "called", setter: "threw" });
+    });
+
+    it("reports a refused standalone activate once under its op and spends it, while a fresh op re-attempts", () => {
+        const rig = followRig({ transferRetired: true });
+        // A workspace object with no activate setter is the definite
+        // refusal signal: compat refuses without a native write.
+        Object.assign(rig.wsA2, { activate: undefined });
+        rig.reply.transfers = [{ op: "op-view-refused", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(first.views.length, 1);
+        assert.deepEqual(first.views[0]?.disposition, { kind: "called", setter: "refused" });
+        const again = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(again.views.length, 0);
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.op = "op-view-refused-2";
+        const fresh = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(fresh.views.length, 1);
+        assert.deepEqual(fresh.views[0]?.disposition, { kind: "called", setter: "refused" });
+    });
+
+    it("does not retry an accepted standalone activate that has not landed yet", () => {
+        const rig = followRig({ transferRetired: true });
+        // Accepted but async: the setter returns normally yet the
+        // live view still names the old workspace on read-back. That
+        // is distinguishable from a failed activate (threw/refused)
+        // only by the accepted disposition, and is ambiguous with an
+        // instant switch-back, so the dispatched op spends anyway.
+        rig.wsA2.activate = (): void => { rig.state.activateCalls += 1; };
+        rig.reply.transfers = [{ op: "op-view-async", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(first.views.length, 1);
+        assert.deepEqual(first.views[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.deepEqual(first.views[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+        const again = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(again.views.length, 0);
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.op = "op-view-async-2";
+        const fresh = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 2);
+        assert.equal(fresh.views.length, 1);
     });
 
     it("holds a secondary-output view silently when the selector read is unreadable", () => {

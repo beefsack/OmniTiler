@@ -1133,6 +1133,388 @@ fn native_deletion_clears_retired_marker() {
     );
 }
 
+fn engine_shared_roster_host(equal_count: bool) -> WorldEngine {
+    // Real host capability shapes: both supported hosts advertise a
+    // shared native roster with an all-outputs selector (GNOME static:
+    // equal_count false; KWin all-outputs: equal_count true).
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            equal_count,
+            native_selector_scope: crate::connection::NativeSelectorScope::AllOutputs,
+            window_suppression: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String(mode_token(WorkspaceMode::Shared).to_owned()),
+        )],
+    )
+    .expect("generation")
+}
+
+fn held_sibling_scenario(equal_count: bool) {
+    // NF2: in shared mode the same native id rings on every output. When
+    // out-b's screen is held (a geometry gap that does not poison the
+    // inventory) while out-a completes and the shared native empties,
+    // core must not publish an unheld `existence:false` row for that bind
+    // beside out-b's held row: hosts treat the unheld row as the one
+    // removal decision for the bind and would delete the native backing
+    // out from under the held output. Once out-b reads complete again the
+    // removal eligibility returns on both rows.
+    let mut engine = engine_shared_roster_host(equal_count);
+    let boot = accepted(
+        &mut engine,
+        &report_host(
+            1,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                hfact("w-a", "out-a", "n0", 100, true),
+                hfact("w-b", "out-b", "n1", 900, true),
+            ],
+            vec![
+                obs(
+                    "out-a",
+                    vec!["n0", "n1", "n2"],
+                    "n0",
+                    vec![("n0", Some(1)), ("n1", Some(1)), ("n2", Some(0))],
+                ),
+                obs(
+                    "out-b",
+                    vec!["n0", "n1", "n2"],
+                    "n0",
+                    vec![("n0", Some(1)), ("n1", Some(1)), ("n2", Some(0))],
+                ),
+            ],
+        ),
+    );
+    assert!(
+        binding_for(&boot, "out-b", "n1").is_some(),
+        "boot binds n1 on out-b: {:?}",
+        boot.workspaces
+    );
+    let mut held = report_host(
+        2,
+        vec![screen("out-a", 0)],
+        vec![hfact("w-a", "out-a", "n0", 100, true)],
+        vec![
+            obs(
+                "out-a",
+                vec!["n0", "n1", "n2"],
+                "n0",
+                vec![("n0", Some(1)), ("n1", Some(0)), ("n2", Some(0))],
+            ),
+            obs(
+                "out-b",
+                vec!["n0", "n1", "n2"],
+                "n0",
+                vec![("n0", Some(1)), ("n1", Some(0)), ("n2", Some(0))],
+            ),
+        ],
+    );
+    held.held_screens = vec![crate::world_report::HeldScreenRow {
+        output: OutputId("out-b".to_owned()),
+        ordinal: 1,
+        diagnostic: crate::world_report::RowDiagnostic {
+            scope: crate::world_report::AuthorityScope::Output(OutputId("out-b".to_owned())),
+            row: crate::world_report::RowDiagnosticLane::Screen,
+            id: Some("out-b".to_owned()),
+            kind: crate::world_report::RowDiagnosticKind::Unreadable,
+        },
+    }];
+    let reply = accepted(&mut engine, &held);
+    let rows: Vec<_> = reply
+        .workspaces
+        .iter()
+        .filter(|row| row.native_binding.as_deref() == Some("n1"))
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.output.0 == "out-b" && row.hold.is_some()),
+        "held sibling row for n1 exists (non-vacuous): {rows:?}"
+    );
+    for row in &rows {
+        if row.existence || row.hold.is_some() {
+            continue;
+        }
+        assert!(
+            !rows.iter().any(|sibling| {
+                !(sibling.output == row.output && sibling.id == row.id)
+                    && (sibling.existence || sibling.hold.is_some())
+            }),
+            "unheld removal row must not share its bind with a live or held sibling row: {rows:?}"
+        );
+    }
+    // Both outputs complete again: removal eligibility returns unheld.
+    let complete = accepted(
+        &mut engine,
+        &report_host(
+            3,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![hfact("w-a", "out-a", "n0", 100, true)],
+            vec![
+                obs(
+                    "out-a",
+                    vec!["n0", "n1", "n2"],
+                    "n0",
+                    vec![("n0", Some(1)), ("n1", Some(0)), ("n2", Some(0))],
+                ),
+                obs(
+                    "out-b",
+                    vec!["n0", "n1", "n2"],
+                    "n0",
+                    vec![("n0", Some(1)), ("n1", Some(0)), ("n2", Some(0))],
+                ),
+            ],
+        ),
+    );
+    assert!(
+        complete.workspaces.iter().any(|row| {
+            row.native_binding.as_deref() == Some("n1") && !row.existence && row.hold.is_none()
+        }),
+        "complete readback restores unheld removal eligibility: {:?}",
+        complete.workspaces
+    );
+}
+
+#[test]
+fn held_sibling_output_never_authorizes_shared_native_removal() {
+    held_sibling_scenario(false);
+    held_sibling_scenario(true);
+}
+
+#[test]
+fn primary_only_static_secondary_bind_blocks_primary_native_retirement() {
+    // NF2 follow-up in the primary-only shape: host-owned, shared native
+    // roster, primary-only selector, equal_count false, both screens
+    // complete. out-b is the static secondary: it reports a complete
+    // singleton native (n1), adopted onto its one logical row, so n1 is
+    // bound on the primary out-a AND carried by the static out-b row.
+    // n2 is bound only on out-a. The second report empties both n1 (on
+    // out-a only) and n2 on the primary while the static window stays
+    // homed on n1/out-b.
+    //
+    // Expected: the n2 retirement publishes unheld (positive control in
+    // the same shape), but the n1 retirement publishes only a held
+    // tombstone. The blocking site is the pre-existing bound-elsewhere
+    // fence on the tombstone row in `plan_workspaces`
+    // (`native_bound_elsewhere`: a `(out-b, n1)` pair still in the
+    // binding map on a staged screen), not the NF2 publication fence
+    // below it, which only touches rows that are still unheld. The
+    // static window keeps its home and no membership write moves it.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            equal_count: false,
+            native_selector_scope: crate::connection::NativeSelectorScope::PrimaryOnly,
+            window_suppression: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String(mode_token(WorkspaceMode::PerOutputLocal).to_owned()),
+        )],
+    )
+    .expect("generation");
+    let mut boot_report = report_host(
+        1,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            hfact("w-a0", "out-a", "n0", 100, true),
+            hfact("w-a1", "out-a", "n1", 200, true),
+            hfact("w-a2", "out-a", "n2", 300, true),
+            hfact("w-b", "out-b", "n1", 900, true),
+        ],
+        vec![
+            obs(
+                "out-a",
+                vec!["n0", "n1", "n2"],
+                "n0",
+                vec![("n0", Some(1)), ("n1", Some(1)), ("n2", Some(1))],
+            ),
+            obs("out-b", vec!["n1"], "n1", vec![("n1", Some(1))]),
+        ],
+    );
+    boot_report.primary_output = Some(OutputId("out-a".to_owned()));
+    boot_report.action_foreground = Some(OutputId("out-a".to_owned()));
+    boot_report.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    let boot = accepted(&mut engine, &boot_report);
+    let a_n1 = binding_for(&boot, "out-a", "n1")
+        .unwrap_or_else(|| panic!("boot binds n1 on out-a: {:?}", boot.workspaces));
+    let b_n1 = binding_for(&boot, "out-b", "n1").unwrap_or_else(|| {
+        panic!(
+            "boot binds n1 on the static out-b row: {:?}",
+            boot.workspaces
+        )
+    });
+    assert_ne!(
+        a_n1, b_n1,
+        "n1 binds per-output logicals on primary and static rows: {a_n1} vs {b_n1}"
+    );
+    assert!(
+        binding_for(&boot, "out-a", "n2").is_some(),
+        "boot binds n2 on out-a: {:?}",
+        boot.workspaces
+    );
+    assert!(
+        binding_for(&boot, "out-b", "n2").is_none(),
+        "n2 is observed only on the primary: {:?}",
+        boot.workspaces
+    );
+    let b_boot_row = boot
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.native_binding.as_deref() == Some("n1"))
+        .expect("static n1 row at boot");
+    assert!(
+        b_boot_row.existence && b_boot_row.hold.is_none(),
+        "static row is live and unheld at boot: {b_boot_row:?}"
+    );
+
+    // Step 2: the primary's n1 and n2 windows leave; counts read empty
+    // on out-a for both, while out-b still reads its singleton n1 with
+    // the static window homed on it. Both screens stay complete.
+    let mut step2 = report_host(
+        2,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            hfact("w-a0", "out-a", "n0", 100, true),
+            hfact("w-b", "out-b", "n1", 900, true),
+        ],
+        vec![
+            obs(
+                "out-a",
+                vec!["n0", "n1", "n2"],
+                "n0",
+                vec![("n0", Some(1)), ("n1", Some(0)), ("n2", Some(0))],
+            ),
+            obs("out-b", vec!["n1"], "n1", vec![("n1", Some(1))]),
+        ],
+    );
+    step2.primary_output = Some(OutputId("out-a".to_owned()));
+    step2.action_foreground = Some(OutputId("out-a".to_owned()));
+    step2.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    let reply = accepted(&mut engine, &step2);
+
+    // (a) The bind carried by the static row: a retirement row exists
+    // for the primary, but it is held (bound-elsewhere), never an
+    // unheld removal authorization for n1, beside the live static row.
+    let rows_n1: Vec<_> = reply
+        .workspaces
+        .iter()
+        .filter(|row| row.native_binding.as_deref() == Some("n1"))
+        .collect();
+    assert!(
+        rows_n1
+            .iter()
+            .any(|row| { row.output.0 == "out-b" && row.existence && row.hold.is_none() }),
+        "static out-b row still carries n1 live and unheld (non-vacuous): {rows_n1:?} all={:?}",
+        reply.workspaces
+    );
+    assert!(
+        rows_n1.iter().any(|row| {
+            row.output.0 == "out-a"
+                && !row.existence
+                && row.hold == Some(crate::world_report::HoldReason::Unreadable)
+        }),
+        "primary n1 retirement is a held tombstone, not an unheld removal: {rows_n1:?}"
+    );
+    assert!(
+        !rows_n1
+            .iter()
+            .any(|row| !row.existence && row.hold.is_none()),
+        "no unheld n1 removal row shares the static bind: {rows_n1:?}"
+    );
+    assert!(
+        tombstone_for(&reply, &engine, "out-a", "n1").is_some(),
+        "primary n1 row pruned to a tombstone: {:?}",
+        reply.workspaces
+    );
+    assert!(
+        engine.tx(|tx| tx.is_locally_retired("out-a", "n1")),
+        "primary pair (out-a, n1) is locally retired"
+    );
+    assert!(
+        !engine.tx(|tx| tx.is_locally_retired("out-b", "n1")),
+        "static pair (out-b, n1) is not retired"
+    );
+    assert_eq!(
+        binding_for(&reply, "out-b", "n1").as_deref(),
+        Some(b_n1.as_str()),
+        "static row keeps its logical and bind: {:?}",
+        reply.workspaces
+    );
+
+    // (b) Positive control: n2, bound only on the primary, retires
+    // unheld in the same complete reply.
+    let rows_n2: Vec<_> = reply
+        .workspaces
+        .iter()
+        .filter(|row| row.native_binding.as_deref() == Some("n2"))
+        .collect();
+    assert!(
+        rows_n2
+            .iter()
+            .any(|row| { row.output.0 == "out-a" && !row.existence && row.hold.is_none() }),
+        "n2 retires unheld on the primary: {rows_n2:?} all={:?}",
+        reply.workspaces
+    );
+    assert!(
+        tombstone_for(&reply, &engine, "out-a", "n2").is_some(),
+        "n2 publishes a tombstone row: {:?}",
+        reply.workspaces
+    );
+    assert!(
+        engine.tx(|tx| tx.is_locally_retired("out-a", "n2")),
+        "primary pair (out-a, n2) is locally retired"
+    );
+
+    // The held-sibling invariant holds for every bind in this reply.
+    for row in &reply.workspaces {
+        if row.existence || row.hold.is_some() || row.native_binding.is_none() {
+            continue;
+        }
+        assert!(
+            !reply.workspaces.iter().any(|sibling| {
+                sibling.native_binding == row.native_binding
+                    && !(sibling.output == row.output && sibling.id == row.id)
+                    && (sibling.existence || sibling.hold.is_some())
+            }),
+            "unheld removal row must not share its bind with a live or held sibling row: {row:?} in {:?}",
+            reply.workspaces
+        );
+    }
+
+    // The static window is untouched: still homed on out-b's n1 logical,
+    // with no membership write for it in this reply.
+    let wb = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w-b")
+        .expect("static window row");
+    assert_eq!(
+        (wb.output.0.as_str(), wb.workspace.as_str()),
+        ("out-b", b_n1.as_str()),
+        "static window keeps its membership home"
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|target| { !matches!(&target.kind, TransferKind::Window(id) if id.0 == "w-b") }),
+        "no membership write moves the static window: {:?}",
+        reply.transfers
+    );
+}
+
 #[test]
 fn shared_mode_unified_retire_and_reselect() {
     // Shared ring, shared native ids: pruning the unified middle retires

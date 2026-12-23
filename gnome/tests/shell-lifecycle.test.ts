@@ -884,7 +884,7 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("implicit move queued before the select send rides the same cut and is refused by core (characterization)", async () => {
+    it("implicit move queued before the select send moves the selected focus in the same cut", async () => {
         gjsFake.reset();
         __resetMain();
         __setPagerSurfacePresent(true);
@@ -892,28 +892,22 @@ describe("extension enable/disable sequencing", () => {
         gjsFake.settings = shortcutSettings();
         const manager = new FakeManager(2);
         const winA = new FakeWindow(91, "App", { x: 100, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
-        // Landing window B (93) tiles leftmost on the target
-        // workspace with C (92) as its right-hand neighbour, so a
-        // B-stamped move-right has a valid target in this same
-        // fixture (the post-settle control below proves it): the
-        // pre-queued refusal cannot be blamed on topology.
+        // Core selects C (92), the right-hand tile. Model the native
+        // workspace landing on that same window, which can move left.
         const winB = new FakeWindow(93, "Other", { x: 300, y: 100, width: 80, height: 60 }, manager.workspaces[1] as WorkspaceLike);
         const winC = new FakeWindow(92, "Third", { x: 500, y: 100, width: 80, height: 60 }, manager.workspaces[1] as WorkspaceLike);
         const display = new FakeDisplay(manager, [winA, winB, winC], winA);
-        // Same modelled Mutter landing as the mid-flight case
-        // above: flip plus active-workspace signal first, then
-        // focus lands on the target window with its notify.
-        const landOnB = (): void => {
+        const landOnC = (): void => {
             if (manager.activeIndex !== 1) {
                 manager.modelActivate(1);
             }
-            if (display.focus !== winB) {
-                display.focus = winB;
+            if (display.focus !== winC) {
+                display.focus = winC;
                 display.fire("notify::focus-window");
             }
         };
-        (manager.workspaces[1] as FakeWorkspace).activate = landOnB;
-        winB.activate = landOnB;
+        (manager.workspaces[1] as FakeWorkspace).activate = landOnC;
+        winC.activate = landOnC;
         const scope = installFakeGlobal(display, manager);
         const ext = new OmnitilerExtension();
         const transport = BrokerEvalTransport.start();
@@ -961,12 +955,10 @@ describe("extension enable/disable sequencing", () => {
             const rectA0 = { ...winA.rect };
             const rectB0 = { ...winB.rect };
             const rectC0 = { ...winC.rect };
-            // Queue the select, then press the implicit move
-            // BEFORE any glue flush: both entries sit in the FIFO
-            // (move stamped on A) when the capture round selects
-            // its cut, unlike the mid-flight case above.
+            // Both entries ride the same cut while native focus is
+            // still A; core must resolve the move after the select.
             item.__fireActivate?.();
-            assert.equal(__pressWmAction("move-right"), true);
+            assert.equal(__pressWmAction("move-left"), true);
             __flushGlue();
             await flushMicrotasks();
             const call = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
@@ -985,57 +977,28 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(__completeNextPlannerCall(replyText, call.method), true);
             await flushMicrotasks();
             await flushMicrotasks();
-            // Core outcome (characterization of current
-            // behaviour): the select executes ready; the move
-            // is refused as operation-refused - admitted to
-            // the cut, not platform-refused, and not executed
-            // on either window. The post-settle control below
-            // (same action, same topology, B-stamped) succeeds
-            // and swaps B/C rects, so this refusal is the
-            // pre-select A subject/queue semantics, not a
-            // missing right-hand neighbour.
             const results = parsed["inlineResults"] as Array<Record<string, unknown>> | undefined;
             assert.equal(results?.length, 2, JSON.stringify(results));
             assert.equal(results?.[0]?.["outcome"], "ready", JSON.stringify(results));
-            assert.equal(results?.[1]?.["outcome"], "failed", JSON.stringify(results));
-            assert.equal(results?.[1]?.["kind"], "operation-refused", JSON.stringify(results));
+            assert.equal(results?.[1]?.["outcome"], "ready", JSON.stringify(results));
+            const selectFocus = parsed["focusRequest"] as Record<string, unknown> | null;
+            assert.deepEqual(
+                { cause: selectFocus?.["cause"], target: selectFocus?.["target"] },
+                { cause: "explicit-command", target: "92" },
+                `select reply focus request: ${JSON.stringify(selectFocus)}`,
+            );
             const outputs = parsed["outputs"] as Array<{ out: string; view: string }>;
             assert.equal(outputs.find((row) => row.out === target.out)?.view, target.id, JSON.stringify(outputs));
             assert.equal(manager.activeIndex, 1);
-            assert.equal(display.focus, winB);
+            assert.equal(display.focus, winC);
             display.modelShowPass();
             await flushMicrotasks();
             await drainPlannerToBroker(transport, replies);
             assert.equal(lastCaptureReply(replies)["gen"], gen1, "the pre-queued cut must not rebind the generation");
-            assert.deepEqual(winA.rect, rectA0, "refused move must not frame the departure window");
-            assert.deepEqual(winB.rect, rectB0, "refused move must not frame the arrival window");
-            assert.deepEqual(winC.rect, rectC0, "refused move must not frame the right-hand neighbour");
-            const settledB = { ...winB.rect };
-            const settledC = { ...winC.rect };
-            // Discriminating control: the same move-right action,
-            // B-stamped after settling on the target workspace,
-            // is admitted ready and swaps B with its right-hand
-            // neighbour C - proving the topology above can
-            // execute this exact action.
-            const repliesBeforeControl = replies.length;
-            assert.equal(__pressWmAction("move-right"), true);
-            __flushGlue();
-            await flushMicrotasks();
-            const controlCall = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
-            assert.ok(controlCall !== undefined, "control press queued no capture");
-            const controlBody = JSON.parse(controlCall.body) as Record<string, unknown>;
-            const controlInline = controlBody["inlineCommands"] as Array<Record<string, unknown>> | undefined;
-            assert.deepEqual(controlInline?.map((cmd) => cmd["op"]), ["move-directional"], JSON.stringify(controlInline));
-            await drainPlannerToBroker(transport, replies);
-            const controlReply = replies.slice(repliesBeforeControl).find((record) =>
-                record.method === "DescribeWorld" && Array.isArray(record.reply["inlineResults"]));
-            assert.ok(controlReply !== undefined, "control move carried no inlineResults");
-            const controlResults = controlReply.reply["inlineResults"] as Array<Record<string, unknown>>;
-            assert.equal(controlResults[0]?.["outcome"], "ready", `control move must execute: ${JSON.stringify(controlResults)}`);
-            assert.deepEqual(winB.rect, settledC, "control move-right must swap B into the right-hand slot");
-            assert.deepEqual(winC.rect, settledB, "control move-right must swap C into the left-hand slot");
-            assert.equal(display.focus, winB);
-            assert.equal(lastCaptureReply(replies)["gen"], gen1, "the control move must not rebind the generation");
+            assert.deepEqual(winA.rect, rectA0, "the move must not frame the departure window");
+            assert.deepEqual(winC.rect, rectB0, "the selected window must move into the left-hand slot");
+            assert.deepEqual(winB.rect, rectC0, "the neighbour must move into the right-hand slot");
+            assert.equal(display.focus, winC);
         } finally {
             ext.disable();
             __setPagerSurfacePresent(false);

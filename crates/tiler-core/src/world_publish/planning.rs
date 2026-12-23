@@ -328,6 +328,42 @@ impl WorldTransaction<'_> {
                 });
             }
         }
+        // Publication fence (shared native roster only): one unheld
+        // removal row must never share its native bind with a live
+        // (`existence:true`) or held sibling row. Hosts make one removal
+        // decision per bind, so the unheld row alone would delete the
+        // native under a sibling that still rings it or whose scope is
+        // held (held screen, incomplete inventory, static projection).
+        // Fence such rows `Unreadable`, matching the tombstone
+        // bound-elsewhere fence above; a bind whose rows are all unheld
+        // `existence:false` publishes untouched. Skipped entirely unless
+        // the connection advertises a shared native roster and this
+        // publication carries an unheld bound removal row.
+        let has_unheld_removal = rows
+            .iter()
+            .any(|row| !row.existence && row.hold.is_none() && row.native_binding.is_some());
+        if self.connection.shared_native_roster() && has_unheld_removal {
+            let mut fenced_binds: BTreeSet<String> = BTreeSet::new();
+            for row in &rows {
+                if (row.existence || row.hold.is_some())
+                    && let Some(bind) = &row.native_binding
+                {
+                    fenced_binds.insert(bind.clone());
+                }
+            }
+            if !fenced_binds.is_empty() {
+                for row in &mut rows {
+                    if row.existence || row.hold.is_some() {
+                        continue;
+                    }
+                    if let Some(bind) = &row.native_binding
+                        && fenced_binds.contains(bind)
+                    {
+                        row.hold = Some(HoldReason::Unreadable);
+                    }
+                }
+            }
+        }
         rows
     }
 

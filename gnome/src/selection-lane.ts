@@ -363,6 +363,75 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             focusDeferred = true;
         }
     }
+    // Shared with the spend block below when the matching-View check
+    // resolves the target: one live resolution and one home read serve
+    // both, instead of repeating them on the proved path.
+    let focusWin: WindowLike | null | undefined;
+    let focusHome: { out: string; ws: string } | null | undefined;
+    if (focusRequest !== null && !focusDeferred && focusRequest.afterShown === null) {
+        // A direct focus scoped to a bound View still pending in this
+        // reply (select, then explicit Focus on the selected workspace
+        // before the switch lands): the frozen destination is proven
+        // only by one live home read naming the bound native scope
+        // AND that scope showing. Anything else - unbound scope,
+        // unreadable home, view not yet switched - defers unspent
+        // like a not-ready afterShown, so the retained id is rejudged
+        // after arrival instead of terminally show-blocking here.
+        // Sticky targets show on the showing workspace regardless of
+        // home and keep the ordinary gates below. Under a positively
+        // read all-outputs selector the command output's View switches
+        // the one shared native workspace, so a View on another output
+        // naming the exact same native bind matches too; primary-only
+        // and unreadable selectors keep the exact out/ws match only.
+        if (reply.transfers.some((t) => t.kind === "view")) {
+            const scopeRow = reply.workspaces.find((w) => w.id === focusRequest.ws && w.out === focusRequest.out);
+            const scopeNative = scopeRow?.bind ?? "";
+            let matchingView = reply.transfers.some((t) => t.kind === "view"
+                && t.out === focusRequest.out && t.ws === focusRequest.ws);
+            if (!matchingView && scopeNative !== "") {
+                let selector: boolean | null = null;
+                try {
+                    selector = host.workspacesOnlyOnPrimary();
+                } catch (error) {
+                    void error;
+                }
+                if (selector === false) {
+                    matchingView = reply.transfers.some((t) => {
+                        if (t.kind !== "view") {
+                            return false;
+                        }
+                        const row = reply.workspaces.find((w) => w.id === t.ws && w.out === t.out);
+                        return (row?.bind ?? "") === scopeNative;
+                    });
+                }
+            }
+            if (matchingView) {
+                focusWin = ctx.resolveLive(focusRequest.target);
+                if (focusWin !== null) {
+                    try {
+                        focusHome = host.readLiveMembership(focusWin);
+                    } catch (error) {
+                        void error;
+                        focusHome = null;
+                    }
+                    const proved = scopeNative !== "" && focusHome !== null
+                        && focusHome.out === focusRequest.out && focusHome.ws === scopeNative
+                        && liveScopeShows(host, focusHome.out, focusHome.ws);
+                    if (!proved) {
+                        let sticky: boolean | null = null;
+                        try {
+                            sticky = host.readLiveSticky(focusWin);
+                        } catch (error) {
+                            void error;
+                        }
+                        if (sticky !== true) {
+                            focusDeferred = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (focusRequest !== null && !focusDeferred) {
         const targetId = focusRequest.target;
         let pre: string | null = null;
@@ -372,7 +441,7 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             void error;
             pre = null;
         }
-        const win = ctx.resolveLive(targetId);
+        const win = focusWin === undefined ? ctx.resolveLive(targetId) : focusWin;
         const observedRow = reply.windows.find((w) => w.win === targetId);
         let noCallReason: FocusNoCallReason | null = null;
         let called = false;
@@ -452,12 +521,14 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
                 if (minimized !== false || readRawHidden(win) !== false) {
                     noCallReason = "focus-show-blocked";
                 } else {
-                    let home: { out: string; ws: string } | null = null;
-                    try {
-                        home = host.readLiveMembership(win);
-                    } catch (error) {
-                        void error;
-                        home = null;
+                    let home = focusHome;
+                    if (home === undefined) {
+                        try {
+                            home = host.readLiveMembership(win);
+                        } catch (error) {
+                            void error;
+                            home = null;
+                        }
                     }
                     if (home === null || !liveScopeShows(host, home.out, home.ws)) {
                         noCallReason = "focus-show-blocked";
@@ -521,18 +592,16 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
     // One shared dispatch for every view activation (follow,
     // post-retirement follow, standalone): sample the selector and
     // the proved primary live at this dispatch point, apply the
-    // proved-primary gate, arm the spend-once guard where the lane
-    // carries one, activate, and read back once. The selector
-    // sampled here labels both pre and post refs, so a mid-turn
-    // selector flip cannot split the pair. Callers own target
-    // resolution and fences; this helper owns only the native
-    // write and its row.
+    // proved-primary gate, arm the spend-once guard, activate, and
+    // read back once. The selector sampled here labels both pre and
+    // post refs, so a mid-turn selector flip cannot split the pair.
+    // Callers own target resolution and fences; this helper owns
+    // only the native write and its row.
     const dispatchView = (req: {
         op: string;
         out: string;
         ws: string;
         targetNative: string;
-        spendOnce: boolean;
     }): boolean => {
         let selector: boolean | null = null;
         let primaryOut: string | null = null;
@@ -568,27 +637,19 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             void error;
             view = null;
         }
-        // Spend-once (bounded retry): an op already dispatched this
-        // generation never re-activates, so a refused/threw/async
-        // landing cannot fight a user switch-back turn after turn.
-        // An unreadable dispatch read holds silently, never writes.
-        // Marking is unconditional: a standalone dispatch records its
-        // op so a lingering afterShown cannot re-activate it once the
-        // flight retires and the user switches back, while the
-        // spend-once pre-check alone gates live-flight retries. A
-        // throwing mark fails closed like a throwing dispatch read:
-        // the guard did not record, so the write must not happen.
-        if (req.spendOnce) {
-            let alreadyDispatched = false;
-            try {
-                alreadyDispatched = host.viewDispatched?.(req.op) === true;
-            } catch (error) {
-                void error;
-                return false;
-            }
-            if (alreadyDispatched) {
-                return false;
-            }
+        // Spend before activating: even an accepted call may land after
+        // readback or after a user switch-back. Report setter outcomes for
+        // core settlement rather than retrying this operation. A throwing
+        // dispatch guard must not allow an untracked native write.
+        let alreadyDispatched = false;
+        try {
+            alreadyDispatched = host.viewDispatched?.(req.op) === true;
+        } catch (error) {
+            void error;
+            return false;
+        }
+        if (alreadyDispatched) {
+            return false;
         }
         try {
             host.markViewDispatched?.(req.op);
@@ -675,7 +736,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         if (liveScopeShows(host, transfer.out, targetNative)) {
             continue;
         }
-        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative, spendOnce: true });
+        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative });
     }
 
     // Post-retirement follow: core may retire the Window transfer on
@@ -716,7 +777,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         const targetRow = reply.workspaces.find((w) => w.id === retired.ws && w.out === retired.out);
         const targetNative = targetRow?.bind ?? "";
         if (targetNative !== "" && !liveScopeShows(host, retired.out, targetNative)) {
-            dispatchView({ op: retired.op, out: retired.out, ws: retired.ws, targetNative, spendOnce: true });
+            dispatchView({ op: retired.op, out: retired.out, ws: retired.ws, targetNative });
         }
     }
 
@@ -727,7 +788,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
     // switches the view. Overview visibility already deferred the
     // whole apply above.
     for (const transfer of reply.transfers) {
-        if (transfer.kind !== "view") {
+        if (transfer.kind !== "view" || transfer.held === true) {
             continue;
         }
         const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
@@ -735,6 +796,6 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         if (targetNative === "") {
             continue;
         }
-        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative, spendOnce: false });
+        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative });
     }
 }

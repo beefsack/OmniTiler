@@ -3335,3 +3335,507 @@ fn same_report_inactive_and_active_new_births_keep_active_focus_eligible() {
         "spent inactive birth win-d never replays on switch: {switch_reply:?}"
     );
 }
+
+#[test]
+fn host_owned_focus_on_pending_stay_mover_keeps_observed_source_scope() {
+    // W11 under the caps GNOME actually declares (host-owned, shared
+    // all-outputs selector, static native roster): a non-follow send
+    // of the focused mover is still in flight when a later explicit
+    // Focus names the same window. The destination workspace is bound
+    // (ws-2 <-> n2) and the reply's logical row for the mover already
+    // sits at the destination, but its observed native home is still
+    // the source (n1), and the afterShown-less focus grant names the
+    // SOURCE scope (ws-1) in both the unfocused and already-focused
+    // variants. A host spending that grant at the source home is
+    // therefore contract-consistent; the destination-scoped grant
+    // shape only arises on the logical-first (host_owned: false)
+    // route, whose hosts order focus after membership.
+    use crate::connection::{HostCapabilities, NativeSelectorScope};
+    use crate::world_report::{
+        FocusRequestCause, NativeObservation, NativeOccupancy, NativeWorkspaceFact, TransferKind,
+    };
+
+    fn host_fact(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+        let mut f = fact(window, output, x);
+        f.sticky = Some(false);
+        f.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+        f
+    }
+    fn native_obs(output: &str, order: &[&str], current: &str) -> NativeObservation {
+        NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+            current_native: Some(current.to_owned()),
+            occupancy: order
+                .iter()
+                .map(|id| NativeOccupancy {
+                    native: (*id).to_owned(),
+                    count: None,
+                })
+                .collect(),
+            current_known: true,
+            detached_current: None,
+        }
+    }
+    // Both windows are fed at n1 in every report: the source stays
+    // observed for the whole flight (no arrival receipt is ever fed).
+    fn rig_report(
+        seq: u64,
+        focused: &str,
+        command_seq: Option<u64>,
+        command: Option<WorldCommand>,
+    ) -> WorldReportV4 {
+        let mut r = report(
+            seq,
+            vec![
+                host_fact("win-a", "out-a", "n1", 0),
+                host_fact("win-b", "out-a", "n1", 100),
+            ],
+            vec![],
+            vec![],
+            focused,
+            command_seq,
+            command,
+        );
+        r.screens = vec![screen("out-a", 0)];
+        r.native = vec![native_obs("out-a", &["n1", "n2"], "n1")];
+        r
+    }
+    fn host_owned_engine() -> WorldEngine {
+        let caps = HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            native_selector_scope: NativeSelectorScope::AllOutputs,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        };
+        WorldEngine::new_test_bound_with_capabilities("gen-1", "adapter-1", caps)
+            .expect("generation")
+    }
+    fn bound_ws(reply: &crate::world_report::WorldReplyV4, native: &str) -> String {
+        reply
+            .workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("logical workspace bound to {native}"))
+            .id
+            .clone()
+    }
+    fn send_b(ws2: &str) -> Option<WorldCommand> {
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(ws2.to_owned()),
+            follow: false,
+        })
+    }
+    fn focus_b() -> Option<WorldCommand> {
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+        })
+    }
+
+    // Unfocused at focus time: the survivor was clicked after the send.
+    let mut engine = host_owned_engine();
+    let boot = accepted(&mut engine, &rig_report(1, "win-a", None, None));
+    let source = bound_ws(&boot, "n1");
+    let destination = bound_ws(&boot, "n2");
+    assert_ne!(source, destination);
+    let sent = accepted(
+        &mut engine,
+        &rig_report(2, "win-b", Some(11), send_b(&destination)),
+    );
+    let transfer = sent
+        .transfers
+        .iter()
+        .find(|t| matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-b"))
+        .expect("stay transfer");
+    assert_eq!(transfer.operation_id, "op-11");
+    assert!(!transfer.follow, "stay send");
+    assert_eq!(transfer.target_workspace, destination);
+    // Destination native binding is real in the same reply, and the
+    // mover's logical row already sits at the destination while the
+    // fed fact still observes it at the source native n1.
+    assert_eq!(bound_ws(&sent, "n2"), destination);
+    let mover_row = sent
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("mover row");
+    assert_eq!(mover_row.workspace, destination);
+    // Clicking the survivor does not settle the flight.
+    let clicked = accepted(&mut engine, &rig_report(3, "win-a", None, None));
+    assert!(clicked.focus_request.is_none());
+    assert!(clicked.transfers.iter().any(|t| t.operation_id == "op-11"));
+    let focused = accepted(&mut engine, &rig_report(4, "win-a", Some(12), focus_b()));
+    let request = focused.focus_request.as_ref().expect("explicit focus");
+    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(request.output, OutputId("out-a".to_owned()));
+    assert_eq!(
+        request.workspace, source,
+        "host-owned grant names the observed source scope, not the destination"
+    );
+    assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_eq!(request.after_shown, None);
+    assert_eq!(request.id, format!("focus-{}", focused.state_revision));
+    let pending = focused
+        .transfers
+        .iter()
+        .find(|t| t.operation_id == "op-11")
+        .expect("transfer still pending beside the focus");
+    assert_eq!(pending.target_workspace, destination);
+    assert!(!pending.follow);
+    assert_eq!(bound_ws(&focused, "n2"), destination);
+    // No feedback reported: the same id and frozen source scope are
+    // retained and re-published beside the still-pending transfer.
+    let retained = accepted(&mut engine, &rig_report(5, "win-a", None, None));
+    let retained_request = retained.focus_request.as_ref().expect("retained focus");
+    assert_eq!(retained_request.id, request.id);
+    assert_eq!(retained_request.workspace, source);
+    assert_eq!(retained_request.after_shown, None);
+    assert!(retained.transfers.iter().any(|t| t.operation_id == "op-11"));
+
+    // Already-focused at focus time publishes the identical
+    // source-scoped shape; only the host equality lane differs.
+    let mut engine = host_owned_engine();
+    let boot = accepted(&mut engine, &rig_report(1, "win-a", None, None));
+    let source = bound_ws(&boot, "n1");
+    let destination = bound_ws(&boot, "n2");
+    accepted(
+        &mut engine,
+        &rig_report(2, "win-b", Some(11), send_b(&destination)),
+    );
+    let focused_home = accepted(&mut engine, &rig_report(3, "win-b", Some(12), focus_b()));
+    let request = focused_home.focus_request.as_ref().expect("explicit focus");
+    assert_eq!(request.workspace, source);
+    assert_eq!(request.after_shown, None);
+    assert_eq!(request.cmd_seq, Some(12));
+    assert!(
+        focused_home
+            .transfers
+            .iter()
+            .any(|t| t.operation_id == "op-11" && !t.follow)
+    );
+}
+
+#[test]
+fn host_owned_select_then_direct_focus_retains_view_scoped_focus_without_after_shown() {
+    // W11 second arm under the caps GNOME actually declares
+    // (host-owned, shared native roster, all-outputs selector):
+    // SelectWorkspace publishes a bound View plus a selection-backed
+    // focus with afterShown. The next report's explicit Focus for a
+    // target on the selected workspace - fed while the capture still
+    // shows the source view, the window's fact reading
+    // host_hidden=false off-workspace as GNOME normalizes it -
+    // re-mints the focus WITHOUT afterShown (the retained binding's
+    // command_seq differs), scoped to the selected workspace, beside
+    // the still-pending bound View. Core retains that same request
+    // until feedback, including after the view arrival is fed, so a
+    // host that defers unspent spends it truthfully on arrival.
+    use crate::connection::{HostCapabilities, NativeSelectorScope};
+    use crate::world_report::{
+        FocusRequestCause, NativeObservation, NativeOccupancy, NativeWorkspaceFact, TransferKind,
+    };
+
+    fn host_fact(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+        let mut f = fact(window, output, x);
+        f.sticky = Some(false);
+        f.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+        f
+    }
+    fn native_obs(output: &str, order: &[&str], current: &str) -> NativeObservation {
+        NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: order.iter().map(|id| (*id).to_owned()).collect(),
+            current_native: Some(current.to_owned()),
+            occupancy: order
+                .iter()
+                .map(|id| NativeOccupancy {
+                    native: (*id).to_owned(),
+                    count: None,
+                })
+                .collect(),
+            current_known: true,
+            detached_current: None,
+        }
+    }
+    fn rig(
+        seq: u64,
+        b_native: &str,
+        current: &str,
+        focused: &str,
+        command_seq: Option<u64>,
+        command: Option<WorldCommand>,
+    ) -> WorldReportV4 {
+        let mut r = report(
+            seq,
+            vec![
+                host_fact("win-a", "out-a", "n1", 0),
+                host_fact("win-b", "out-a", b_native, 100),
+            ],
+            vec![],
+            vec![],
+            focused,
+            command_seq,
+            command,
+        );
+        r.screens = vec![screen("out-a", 0)];
+        r.native = vec![native_obs("out-a", &["n1", "n2"], current)];
+        r
+    }
+    fn bound_ws(reply: &crate::world_report::WorldReplyV4, native: &str) -> String {
+        reply
+            .workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native))
+            .unwrap_or_else(|| panic!("logical workspace bound to {native}"))
+            .id
+            .clone()
+    }
+    fn pending_view(reply: &crate::world_report::WorldReplyV4, ws: &str) {
+        let view = reply
+            .transfers
+            .iter()
+            .find(|t| t.kind == TransferKind::View)
+            .expect("pending bound View");
+        assert_eq!(view.operation_id, "op-11");
+        assert_eq!(view.target_output, OutputId("out-a".to_owned()));
+        assert_eq!(view.target_workspace, ws);
+        assert!(!view.held);
+        assert_eq!(bound_ws(reply, "n2"), ws);
+    }
+
+    let caps = HostCapabilities {
+        host_owned: true,
+        shared_native_roster: true,
+        native_selector_scope: NativeSelectorScope::AllOutputs,
+        native_sticky: true,
+        maximize: true,
+        ..HostCapabilities::default()
+    };
+    let mut engine =
+        WorldEngine::new_test_bound_with_capabilities("gen-1", "adapter-1", caps.clone())
+            .expect("generation");
+    let boot = accepted(&mut engine, &rig(1, "n2", "n1", "win-a", None, None));
+    let selected = bound_ws(&boot, "n2");
+    // Select: selection-backed focus carries afterShown beside the View.
+    let selected_reply = accepted(
+        &mut engine,
+        &rig(
+            2,
+            "n2",
+            "n1",
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(selected.clone()),
+            }),
+        ),
+    );
+    pending_view(&selected_reply, &selected);
+    let selection_focus = selected_reply
+        .focus_request
+        .as_ref()
+        .expect("selection focus");
+    assert_eq!(selection_focus.target, WindowId("win-b".to_owned()));
+    assert_eq!(selection_focus.workspace, selected);
+    assert_eq!(selection_focus.cmd_seq, Some(11));
+    assert!(
+        selection_focus.after_shown.is_some(),
+        "selection-backed focus freezes afterShown"
+    );
+    // Next report, view still pending (capture still shows n1):
+    // explicit Focus on the selected-workspace target re-mints
+    // without afterShown, scoped to the selected workspace.
+    let focused = accepted(
+        &mut engine,
+        &rig(
+            3,
+            "n2",
+            "n1",
+            "win-a",
+            Some(12),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+            }),
+        ),
+    );
+    pending_view(&focused, &selected);
+    let request = focused.focus_request.as_ref().expect("explicit focus");
+    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(request.output, OutputId("out-a".to_owned()));
+    assert_eq!(request.workspace, selected);
+    assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_eq!(request.after_shown, None);
+    assert_eq!(request.id, format!("focus-{}", focused.state_revision));
+    // Retained beside the still-pending View while no feedback lands.
+    let retained = accepted(&mut engine, &rig(4, "n2", "n1", "win-a", None, None));
+    pending_view(&retained, &selected);
+    let retained_request = retained.focus_request.as_ref().expect("retained focus");
+    assert_eq!(retained_request.id, request.id);
+    assert_eq!(retained_request.workspace, selected);
+    assert_eq!(retained_request.after_shown, None);
+    // Arrival fed (current n2): the View settles and the same retained
+    // request is still published for the host to spend on arrival.
+    let arrived = accepted(&mut engine, &rig(5, "n2", "n2", "win-a", None, None));
+    assert!(
+        arrived.transfers.is_empty(),
+        "view arrival settles the transfer: {:?}",
+        arrived.transfers
+    );
+    let arrived_request = arrived.focus_request.as_ref().expect("retained focus");
+    assert_eq!(arrived_request.id, request.id);
+    assert_eq!(arrived_request.workspace, selected);
+    assert_eq!(arrived_request.after_shown, None);
+
+    // Cross-output arm: the shared roster binds the same native n2 to
+    // a logical workspace on each output. Selecting on out-a mints
+    // its View only for out-a (desired views move on both), and the
+    // next report's direct Focus for the out-b target is scoped to
+    // out-b beside that out-a-only View - the shared selector switch
+    // is what unhides it.
+    fn bound_ws_on(
+        reply: &crate::world_report::WorldReplyV4,
+        native: &str,
+        output: &str,
+    ) -> String {
+        reply
+            .workspaces
+            .iter()
+            .find(|row| row.native_binding.as_deref() == Some(native) && row.output.0 == output)
+            .unwrap_or_else(|| panic!("logical workspace bound to {native} on {output}"))
+            .id
+            .clone()
+    }
+    fn rig_cross(
+        seq: u64,
+        current: &str,
+        focused: &str,
+        command_seq: Option<u64>,
+        command: Option<WorldCommand>,
+    ) -> WorldReportV4 {
+        let mut r = report(
+            seq,
+            vec![
+                host_fact("win-a", "out-a", "n1", 0),
+                host_fact("win-b", "out-b", "n2", 800),
+            ],
+            vec![],
+            vec![],
+            focused,
+            command_seq,
+            command,
+        );
+        r.native = vec![
+            native_obs("out-a", &["n1", "n2"], current),
+            native_obs("out-b", &["n1", "n2"], current),
+        ];
+        r
+    }
+    let mut engine =
+        WorldEngine::new_test_bound_with_capabilities("gen-1", "adapter-1", caps.clone())
+            .expect("generation");
+    let boot = accepted(&mut engine, &rig_cross(1, "n1", "win-a", None, None));
+    let sel_a = bound_ws_on(&boot, "n2", "out-a");
+    let sel_b = bound_ws_on(&boot, "n2", "out-b");
+    assert_eq!(
+        sel_a, sel_b,
+        "shared roster: one logical id per output bind"
+    );
+    let selected_cross = accepted(
+        &mut engine,
+        &rig_cross(
+            2,
+            "n1",
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(sel_a.clone()),
+            }),
+        ),
+    );
+    let views: Vec<_> = selected_cross
+        .transfers
+        .iter()
+        .filter(|t| t.kind == TransferKind::View)
+        .collect();
+    assert_eq!(
+        views.len(),
+        1,
+        "shared selector mints only the command-output View"
+    );
+    assert_eq!(views[0].operation_id, "op-11");
+    assert_eq!(views[0].target_output, OutputId("out-a".to_owned()));
+    assert_eq!(views[0].target_workspace, sel_a);
+    for out in ["out-a", "out-b"] {
+        let desired = selected_cross
+            .outputs
+            .iter()
+            .find(|row| row.output.0 == out)
+            .expect("output row")
+            .logical_view
+            .as_deref();
+        assert_eq!(desired, Some(sel_a.as_str()), "desired view moves on {out}");
+    }
+    let focused_cross = accepted(
+        &mut engine,
+        &rig_cross(
+            3,
+            "n1",
+            "win-a",
+            Some(12),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+            }),
+        ),
+    );
+    let request = focused_cross
+        .focus_request
+        .as_ref()
+        .expect("explicit focus");
+    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(request.output, OutputId("out-b".to_owned()));
+    assert_eq!(request.workspace, sel_b);
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_eq!(request.after_shown, None);
+    let cross_view = focused_cross
+        .transfers
+        .iter()
+        .find(|t| t.kind == TransferKind::View)
+        .expect("pending command-output View");
+    assert_eq!(cross_view.operation_id, "op-11");
+    assert_eq!(cross_view.target_output, OutputId("out-a".to_owned()));
+    assert_eq!(cross_view.target_workspace, sel_a);
+    assert_eq!(bound_ws_on(&focused_cross, "n2", "out-a"), sel_a);
+    assert_eq!(bound_ws_on(&focused_cross, "n2", "out-b"), sel_b);
+    // Retained beside the pending View, then still published after
+    // the fed arrival (current n2) settles the transfer.
+    let retained_cross = accepted(&mut engine, &rig_cross(4, "n1", "win-a", None, None));
+    let retained_request = retained_cross
+        .focus_request
+        .as_ref()
+        .expect("retained focus");
+    assert_eq!(retained_request.id, request.id);
+    assert_eq!(retained_request.after_shown, None);
+    assert!(
+        retained_cross
+            .transfers
+            .iter()
+            .any(|t| t.operation_id == "op-11" && t.kind == TransferKind::View)
+    );
+    let arrived_cross = accepted(&mut engine, &rig_cross(5, "n2", "win-a", None, None));
+    assert!(arrived_cross.transfers.is_empty());
+    let arrived_request = arrived_cross
+        .focus_request
+        .as_ref()
+        .expect("retained focus");
+    assert_eq!(arrived_request.id, request.id);
+    assert_eq!(arrived_request.output, OutputId("out-b".to_owned()));
+    assert_eq!(arrived_request.workspace, sel_b);
+    assert_eq!(arrived_request.after_shown, None);
+}
