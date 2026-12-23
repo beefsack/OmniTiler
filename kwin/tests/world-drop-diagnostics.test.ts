@@ -533,7 +533,11 @@ describe("terminal drop diagnostics", () => {
             });
             assert.equal(dropSettled(h.logs).length, 1, JSON.stringify(h.logs));
             // Pending-report evidence of the async mismatch: the setter
-            // was accepted yet the immediate readback never moved.
+            // was accepted yet the immediate readback never moved. An
+            // unchanged immediate size on an accepted size-changing
+            // write is pre-commit evidence, so the deferred-commit
+            // fence reports no readback yet (see the fence legs in
+            // world-apply-deferred-resize.test.ts).
             const attempts = dropAttempt(h.logs);
             assert.equal(attempts.length, 1, JSON.stringify(h.logs));
             const attempt = dropJson(attempts[0] as string, "omnitiler:world:drop-attempt");
@@ -543,7 +547,7 @@ describe("terminal drop diagnostics", () => {
             assert.equal(frames.length, 1);
             assert.deepEqual(frames[0]?.["target"], [8, 52, 1012, 1092]);
             assert.deepEqual(frames[0]?.["disposition"], { kind: "called", setter: "accepted" });
-            assert.deepEqual(frames[0]?.["readback"], [11, 21, 300, 380]);
+            assert.deepEqual(frames[0]?.["readback"], null);
             assert.ok((attempts[0] as string).indexOf("commit") === -1, attempts[0] as string);
             // First follow-up still shows the pre-write frame: the later
             // native read has not landed yet.
@@ -565,7 +569,7 @@ describe("terminal drop diagnostics", () => {
             assert.equal(attempt2["evidence"], "pending-report");
             const frames2 = attempt2["frames"] as Array<Record<string, unknown>>;
             assert.deepEqual(frames2[0]?.["target"], [8, 52, 1012, 1092]);
-            assert.deepEqual(frames2[0]?.["readback"], [11, 21, 300, 380]);
+            assert.deepEqual(frames2[0]?.["readback"], null);
             // A later native read shows height 1036 while the reply carries
             // production-shaped hold authority (frame_auth hold with the
             // constraint-clamp reason). The harness mocks the reply, so

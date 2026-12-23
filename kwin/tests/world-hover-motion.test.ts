@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { startWorldAdapterEntry, WORLD_DEBOUNCE_MS } from "../src/world-entry";
-import { discover, makeHarness, winById, type FakeSignal, type Harness } from "./world-producer-harness";
+import { awaitDescribeFrom, discover, lastDescribeReply, makeHarness, replyFrames, winById, type FakeSignal, type Harness } from "./world-producer-harness";
 
 function installHitTest(h: Harness, pos: { x: number; y: number }): void {
     (h.workspace as Record<string, unknown>)["cursorPos"] = pos;
@@ -172,6 +172,120 @@ describe("world entry enabled hover motion capture", () => {
             await h.settle();
             assert.equal(h.focused.length, focusedBefore, "static cursor repeated signal must not steal focus");
             assert.equal(h.activeRef?.internalId, "win-b");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("does not reclaim focus on same-window motion after native activation moves focus elsewhere, but re-enters honestly", async () => {
+        const h = await makeHarness("win-b", ["win-a", "win-b"], {
+            scopeClass: "OmniTilerTestWindow",
+            devSettingsJson: JSON.stringify({ focusFollowsCursor: true }),
+        });
+        try {
+            await discover(h);
+            await h.settle();
+
+            const moveTo = async (pos: { x: number; y: number }): Promise<void> => {
+                installHitTest(h, pos);
+                h.fire("cursorPosChanged");
+                h.runTimers(WORLD_DEBOUNCE_MS);
+                await h.settle();
+            };
+            const centerA = centerOf(h, "win-a");
+
+            // Pointer enters win-a: focus follows the cursor there.
+            await moveTo(centerA);
+            assert.equal(h.activeRef?.internalId, "win-a", "entering win-a focuses it");
+
+            // Pointer moves within win-a: focus stays (already there).
+            await moveTo({ x: centerA.x - 40, y: centerA.y - 30 });
+            assert.equal(h.activeRef?.internalId, "win-a");
+
+            // Native keyboard activation (Alt-Tab) focuses win-b while
+            // the pointer stays over win-a.
+            h.activeRef = winById(h, "win-b");
+            h.fire("windowActivated");
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            await h.settle();
+            assert.equal(h.activeRef?.internalId, "win-b", "native activation focuses win-b");
+
+            // A later capture with the pointer still static over win-a
+            // must not steal focus back.
+            h.fire("windowActivated");
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            await h.settle();
+            assert.equal(h.activeRef?.internalId, "win-b", "static later capture keeps win-b focused");
+
+            // Further motion inside win-a must not reclaim focus: only
+            // a real entering crossing re-authorises hover focus.
+            const focusedBefore = h.focused.length;
+            await moveTo({ x: centerA.x + 40, y: centerA.y + 30 });
+            assert.equal(h.activeRef?.internalId, "win-b", "same-window motion after keyboard focus keeps win-b focused");
+            assert.ok(!h.focused.slice(focusedBefore).includes("win-a"), "no reclaim activation of win-a");
+            const describes = h.calls.filter((c) => c.method === "DescribeWorld");
+            const lastReport = (JSON.parse(describes[describes.length - 1]!.payload) as { report: Record<string, unknown> }).report;
+            assert.notEqual(lastReport["cursorWindow"], "win-a", "spent hover hit does not ride the same-window motion report");
+
+            // Leaving every window, then re-entering win-a, is a fresh
+            // crossing: ordinary focus-follows-cursor works again.
+            await moveTo({ x: 1000, y: 100 });
+            assert.equal(h.activeRef?.internalId, "win-b", "leaving all windows keeps win-b focused");
+            await moveTo(centerA);
+            assert.equal(h.activeRef?.internalId, "win-a", "re-entering win-a focuses it again");
+
+            // Crossing directly into win-b focuses win-b.
+            await moveTo(centerOf(h, "win-b"));
+            assert.equal(h.activeRef?.internalId, "win-b", "entering win-b focuses it");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("does not reclaim focus on same-window motion after an OmniTiler focus shortcut moves focus elsewhere", async () => {
+        const h = await makeHarness("win-b", ["win-a", "win-b"], {
+            scopeClass: "OmniTilerTestWindow",
+            devSettingsJson: JSON.stringify({ focusFollowsCursor: true }),
+        });
+        try {
+            await discover(h);
+            await h.settle();
+
+            const moveTo = async (pos: { x: number; y: number }): Promise<void> => {
+                installHitTest(h, pos);
+                h.fire("cursorPosChanged");
+                h.runTimers(WORLD_DEBOUNCE_MS);
+                await h.settle();
+            };
+            const centerA = centerOf(h, "win-a");
+
+            await moveTo(centerA);
+            assert.equal(h.activeRef?.internalId, "win-a", "entering win-a focuses it");
+            await moveTo({ x: centerA.x - 40, y: centerA.y - 30 });
+            assert.equal(h.activeRef?.internalId, "win-a");
+
+            // OmniTiler keyboard shortcut focuses win-b under a still
+            // pointer over win-a. Direction follows the settled Engine
+            // frames, never the seed order.
+            const frames = replyFrames(lastDescribeReply(h));
+            const towardB = (frames.get("win-b")?.x ?? 0) > (frames.get("win-a")?.x ?? 0) ? "Meta+L" : "Meta+H";
+            const focusShortcut = h.shortcuts.get(towardB);
+            assert.ok(focusShortcut !== undefined, "directional focus shortcut registered");
+            const pressFrom = h.calls.length;
+            focusShortcut();
+            const pressIndex = await awaitDescribeFrom(h, pressFrom);
+            const pressBody = JSON.parse((h.calls[pressIndex] as { payload: string }).payload) as { inlineCommands?: Array<Record<string, unknown>> };
+            assert.equal(pressBody.inlineCommands?.[0]?.["op"], "focus-directional", "shortcut press rides its inline command");
+            await h.flushAt(pressIndex);
+            await h.settle();
+            assert.equal(h.activeRef?.internalId, "win-b", "focus shortcut focuses win-b");
+
+            await moveTo({ x: centerA.x + 40, y: centerA.y + 30 });
+            assert.equal(h.activeRef?.internalId, "win-b", "same-window motion after shortcut focus keeps win-b focused");
+
+            await moveTo({ x: 1000, y: 100 });
+            await moveTo(centerA);
+            assert.equal(h.activeRef?.internalId, "win-a", "re-entering win-a focuses it again");
         } finally {
             await h.stop();
         }

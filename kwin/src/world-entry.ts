@@ -433,6 +433,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // ms timer, and the epoch below retires its callback (cancel is
     // best-effort) so the stale fire never dispatches a trailing capture.
     let debounceEpoch = 0;
+    // Deferred-commit fence retry (see armFenceRetry): one delayed wake
+    // while a fenced pre-commit resize entry is armed, so a silent
+    // refusal is retried after the grace window without waiting for
+    // the next native event. Epoch-retired alongside the debounce.
+    let fenceRetryCancel: (() => void) | null = null;
+    let fenceRetryEpoch = 0;
     // A successful native send without exact arrival can arm a scheduling
     // hint by native lifetime id, not by the transient scripting wrapper.
     type CrossingArrival = AwaitingCrossingArrival & { readyRef: object | null };
@@ -1111,6 +1117,103 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         });
     };
 
+    // One-shot retry wake for fenced deferred commits: armed after an
+    // apply leaves fence entries behind (attempt readback withheld as
+    // pre-commit). The delay covers the 500 ms grace (measured on the
+    // broker clock from the first write) plus debounce headroom; the
+    // dispatch debounce adds its own 120 ms before the retry capture,
+    // so the retry attempt stamps well past the grace.
+    //
+    // Why a timer at all: at the pinned KWin (8438567a) no
+    // script-reachable signal fires when a Wayland client acks the
+    // shrink configure and commits at its unchanged size (or never
+    // commits). WaylandWindow::updateGeometry (waylandwindow.cpp:212)
+    // emits buffer/client/frameGeometryChanged only when the rect
+    // actually changes and returns early otherwise (:235-249);
+    // setMoveResizeGeometry (window.cpp:3353) emits nothing;
+    // moveResizedChanged is interactive-move only (window.cpp:71).
+    // Without the wake a silent refusal would only be retried on the
+    // next unrelated native event.
+    //
+    // Bound: each entry gets at most one self-driven wake (marked
+    // spent only when the wake actually dispatches), so a held
+    // target core keeps republishing unchanged (clamp pin with
+    // nothing learnable, floor that cannot fit) cannot loop captures
+    // on an idle shell; a fresh entry from a later fenced write arms
+    // its own single wake. No wake is armed or dispatched while any
+    // window is live-fullscreen (KWin has no global game pause; this
+    // keeps the wake costless during fullscreen play). A wake whose
+    // dispatch is eaten by dispatch()'s in-flight fence is owed and
+    // re-driven post-apply. Inert once entries retire (commit,
+    // learned refusal, target change, generation rotation).
+    const FENCE_RETRY_DELAY_MS = 620;
+    let fenceWakeOwed = false;
+    const anyFullscreenLive = (): boolean => {
+        try {
+            const fn = readProp(surface, "windowList");
+            if (typeof fn !== "function") {
+                return false;
+            }
+            const list = decodeList(Reflect.apply(fn as (...a: ReadonlyArray<never>) => unknown, surface, []), 10000);
+            if (list === null) {
+                return false;
+            }
+            for (const item of list) {
+                if (typeof item === "object" && item !== null
+                    && applyHostBase.readLiveSafety(item as object)?.fullscreen === true) {
+                    return true;
+                }
+            }
+        } catch (error) {
+            void error;
+        }
+        return false;
+    };
+    const armFenceRetry = (): void => {
+        if (stopped) {
+            return;
+        }
+        if (fenceWakeOwed && state.pendingWaylandResizes.size > 0 && !anyFullscreenLive()) {
+            fenceWakeOwed = false;
+            scheduleDispatch();
+            return;
+        }
+        if (fenceRetryCancel !== null) {
+            return;
+        }
+        let fresh = false;
+        for (const entry of state.pendingWaylandResizes.values()) {
+            if (!entry.wakeSpent) {
+                fresh = true;
+                break;
+            }
+        }
+        if (!fresh || anyFullscreenLive()) {
+            return;
+        }
+        const epoch = (fenceRetryEpoch += 1);
+        fenceRetryCancel = scheduleOnce(FENCE_RETRY_DELAY_MS, () => {
+            if (epoch !== fenceRetryEpoch) {
+                return;
+            }
+            fenceRetryCancel = null;
+            if (stopped || state.pendingWaylandResizes.size === 0 || anyFullscreenLive()) {
+                // Dropped unspent: a later apply re-arms once no
+                // fullscreen window is live.
+                return;
+            }
+            // Even if a flight owns the wire right now (dispatch()
+            // fences on inFlight), spend + owe: the post-apply
+            // armFenceRetry re-drives the owed dispatch once that
+            // flight completes, so the wake is never lost.
+            for (const entry of state.pendingWaylandResizes.values()) {
+                entry.wakeSpent = true;
+            }
+            fenceWakeOwed = true;
+            scheduleDispatch();
+        });
+    };
+
     // A filed command or proven scoped refresh can preempt the native
     // debounce. Epoch-retire the timer even if cancellation fails.
     const cancelScheduledDispatch = (): void => {
@@ -1177,7 +1280,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         state.invalidate();
         scheduleDispatch();
     };
-    const { isHoverEnabledInValues, setHoverMotionEnabled, syncCursorMotionSubscription, isHoverMotionEnabled } = createWorldHoverLane({
+    const { isHoverEnabledInValues, setHoverMotionEnabled, syncCursorMotionSubscription, isHoverMotionEnabled, gateCursorHitForReport } = createWorldHoverLane({
         surface, readProp, onNativeInvalidation, isStopped: () => stopped,
     });
 
@@ -4929,6 +5032,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     } else if (state.dirty) {
                         scheduleDispatch();
                     }
+                    armFenceRetry();
                     wakeFollowup();
                     };
                     // Accepted retained intent desire (opaque, never policy):
@@ -5046,6 +5150,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             states: state.statesForReport(),
             focus: state.focusFeedbacksForReport(),
         };
+        // Crossing gate at the one freeze funnel: only a genuine
+        // pointer crossing publishes its cursor hit to the core, so
+        // same-window motion after a keyboard focus change cannot
+        // reclaim focus (see world-hover gateCursorHitForReport).
+        observation.cursorWindow = gateCursorHitForReport(
+            observation.cursorWindow ?? null, observation.cursor, state.boundGen);
         const report = freezeWorldReportV4InnerJson({
             observation,
             creationAttempts: state.creationAttemptsForReport(),
@@ -7227,6 +7337,16 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     void error;
                 }
                 dispatchTimerCancel = null;
+            }
+            fenceRetryEpoch += 1;
+            fenceWakeOwed = false;
+            if (fenceRetryCancel !== null) {
+                try {
+                    fenceRetryCancel();
+                } catch (error) {
+                    void error;
+                }
+                fenceRetryCancel = null;
             }
             try {
                 native.cancelPendingUnfloat();

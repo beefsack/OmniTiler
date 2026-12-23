@@ -226,6 +226,19 @@ function sameRect(a: { x: number; y: number; w: number; h: number }, b: [number,
     return a.x === b[0] && a.y === b[1] && a.w === b[2] && a.h === b[3];
 }
 
+// An immediate readback can predate the client's configure commit.
+// Match core's transient backoff before accepting an unchanged size as proof.
+const WAYLAND_RESIZE_GRACE_MS = 500n;
+
+function waylandGraceElapsed(firstAttemptMs: string, nowMs: string | null): boolean {
+    // Without a clock, do not hold an unchanged readback past the first attempt.
+    if (firstAttemptMs === "0" || nowMs === null || nowMs === "0") {
+        return true;
+    }
+    return isCanonicalU64(firstAttemptMs) && isCanonicalU64(nowMs)
+        && BigInt(nowMs) - BigInt(firstAttemptMs) >= WAYLAND_RESIZE_GRACE_MS;
+}
+
 // Reply freshness at setter time: the bound generation still matches, the
 // bound rev still names this reply, and the local native-invalidation
 // watermark has not advanced since the dispatch fence was sampled.
@@ -791,7 +804,18 @@ function applyTiledFrame(
         return true;
     }
     if (sameRect(live, target)) {
+        // Committed at the target: any held fence entry is spent.
+        env.state.pendingWaylandResizes.delete(observed.win);
         return true;
+    }
+    // A pre-write dimension or target-size change retires any held
+    // deferred-commit entry: the client committed at a different size
+    // between attempts, or this write pursues a new target.
+    let prior = env.state.pendingWaylandResizes.get(observed.win);
+    if (prior !== undefined && (prior.preW !== live.w || prior.preH !== live.h
+        || prior.targetW !== target[2] || prior.targetH !== target[3])) {
+        env.state.pendingWaylandResizes.delete(observed.win);
+        prior = undefined;
     }
     if (!preSetterOk(env, env.reply, entryObs, observed, true, expectLive)) {
         return false;
@@ -805,12 +829,41 @@ function applyTiledFrame(
         setter = "threw";
     }
     const readback = readFrame(env, observed.ref);
+    let reportReadback: [number, number, number, number] | null
+        = readback === null ? null : [readback.x, readback.y, readback.w, readback.h];
+    if (setter === "accepted" && readback !== null) {
+        if (readback.w !== live.w || readback.h !== live.h) {
+            env.state.pendingWaylandResizes.delete(observed.win);
+        } else if (target[2] !== live.w || target[3] !== live.h) {
+            // False-clamp fence: an accepted size-changing write whose
+            // immediate readback still shows the pre-write size is
+            // pre-commit, not a refusal. On KDE an XDG Wayland resize
+            // cannot land synchronously (pinned moveResizeInternal only
+            // schedules the configure; the frame changes on the client
+            // commit), while X11 writes land at the target and never
+            // match this shape. Report no readback on the first such
+            // attempt and until a retry at least the grace window later
+            // finds the size still unchanged, so a client that really
+            // refuses to shrink is still reported and learned.
+            if (prior === undefined) {
+                env.state.pendingWaylandResizes.set(observed.win, {
+                    targetW: target[2], targetH: target[3],
+                    preW: live.w, preH: live.h,
+                    firstAttemptMs: frameStamp ?? "0",
+                    wakeSpent: false,
+                });
+                reportReadback = null;
+            } else if (!waylandGraceElapsed(prior.firstAttemptMs, frameStamp)) {
+                reportReadback = null;
+            }
+        }
+    }
     // Core owns clamp/suppression from this mechanical attempt plus the
     // next observed facts. A setter boolean is not proof of convergence.
     env.state.recordFrameAttempt({
         win: observed.win, target: [target[0], target[1], target[2], target[3]],
         disposition: { kind: "called", setter },
-        readback: readback === null ? null : [readback.x, readback.y, readback.w, readback.h],
+        readback: reportReadback,
         dpiBefore: null, dpiAfter: null, attemptMs: frameStamp, purpose: { kind: "layout" },
     });
     if (setter === "accepted") {
@@ -831,6 +884,24 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
     // this dispatch fence, never against the dirty flag (self-sent dirty
     // must not stop multi-window geometry/membership).
     const entryObs = env.dispatchWatermark;
+    // False-clamp fence pruning: a held deferred-commit entry lasts only
+    // while its window keeps a layout row (frame_op "") at the same
+    // target size. Held tiles still publish one; floating, float-placement,
+    // and absent rows do not, so those retire the entry (GNOME mirror).
+    if (state.pendingWaylandResizes.size > 0) {
+        const layoutFrames = new Map<string, NonNullable<WorldReplyWindow["frame"]>>();
+        for (const row of reply.windows) {
+            if (row.frame !== null && row.frame_op === "") {
+                layoutFrames.set(row.win, row.frame);
+            }
+        }
+        for (const [win, held] of state.pendingWaylandResizes) {
+            const frame = layoutFrames.get(win);
+            if (frame === undefined || frame[2] !== held.targetW || frame[3] !== held.targetH) {
+                state.pendingWaylandResizes.delete(win);
+            }
+        }
+    }
     const rosterMembers = reply.rosterPlan === undefined
         ? null : new Set(reply.rosterPlan.members.map((member) => member.win));
     const byWin = new Map<string, ObservedWindow>();

@@ -71,6 +71,29 @@ export interface PendingCreationReceipt {
     attemptMs: string;
 }
 
+// First accepted layout size write for one window lifetime whose
+// immediate readback still showed the pre-write dimensions (see the
+// false-clamp fence in world-apply): the requested size, the
+// pre-write dimensions, and the broker clock at the first write
+// ("0" when unreported). Retained only while later replies keep a
+// layout row at the same target size and later writes keep the same
+// pre-write dimensions; any dimension change, target change,
+// generation reset, or window exit retires it. At most one entry per
+// live window.
+export interface PendingWaylandResize {
+    readonly targetW: number;
+    readonly targetH: number;
+    readonly preW: number;
+    readonly preH: number;
+    readonly firstAttemptMs: string;
+    // Set when the entry's single self-driven retry wake has been
+    // armed by the entry (armFenceRetry); never reset for this
+    // entry's lifetime, so a held target that never changes cannot
+    // loop wakes forever. A deleted-and-recreated entry (a new
+    // fenced write after retirement) starts unspent.
+    wakeSpent: boolean;
+}
+
 // One active capture correlation. clientCmd is the first positional
 // inline intent this capture carries (null for commandless drains and
 // observation-only captures); outcomes settle in the same reply.
@@ -198,6 +221,11 @@ export class WorldAdapterState {
     // evidence with nullable DPI; clears carry the pre/post maximized states.
     frameAttempts = new Map<string, WorldFrameAttempt>();
     lastFrameAttemptId = "0";
+    // Deferred-commit fence entries keyed by stable window id (see
+    // PendingWaylandResize). Cleared with every generation rotation
+    // (onDiscovery) and pruned by the apply lane on target, dimension,
+    // or layout-row changes.
+    pendingWaylandResizes = new Map<string, PendingWaylandResize>();
     memberAttempts = new Map<string, WorldMemberAttempt>();
     viewAttempts = new Map<string, WorldViewAttempt>();
     // Raw native-state write/readback facts (latest-wins per window
@@ -1026,6 +1054,7 @@ export class WorldAdapterState {
         this.creationPending.clear();
         this.frameAttempts.clear();
         this.lastFrameAttemptId = "0";
+        this.pendingWaylandResizes.clear();
         this.memberAttempts.clear();
         this.viewAttempts.clear();
         this.stateAttempts.clear();

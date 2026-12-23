@@ -19,6 +19,20 @@ export interface WorldHoverLane {
     readonly setHoverMotionEnabled: (enabled: boolean) => void;
     readonly syncCursorMotionSubscription: () => void;
     readonly isHoverMotionEnabled: () => boolean;
+    // Crossing gate for the cursor hit riding a report being frozen
+    // for the wire. Returns the hit only on a genuine crossing: the
+    // hit token changed since the last published hit AND the pointer
+    // moved since the previous frozen report. Same-token motion and
+    // rearrangement under a static pointer publish nothing, so a
+    // keyboard focus change away from the hovered window cannot be
+    // reclaimed by moving inside that window; leaving and re-entering
+    // re-authorises. While hover is disabled the hit passes through
+    // (the core ignores it) but the pointer point still tracks.
+    readonly gateCursorHitForReport: (
+        hit: string | null,
+        point: { readonly x: number; readonly y: number } | null,
+        gen: string | null,
+    ) => string | null;
 }
 
 export function createWorldHoverLane(deps: WorldHoverLaneDeps): WorldHoverLane {
@@ -36,6 +50,26 @@ export function createWorldHoverLane(deps: WorldHoverLaneDeps): WorldHoverLane {
     let hoverMotionEnabled = false;
     let hoverForeground: object | null = null;
     let hoverFullscreenDetach: (() => void) | null = null;
+    let gateGen: string | null = null;
+    let publishedHit: string | null = null;
+    let previousPoint: { readonly x: number; readonly y: number } | null = null;
+    const gateCursorHitForReport: WorldHoverLane["gateCursorHitForReport"] = (hit, point, gen) => {
+        if (gen !== gateGen) {
+            gateGen = gen;
+            publishedHit = null;
+            previousPoint = null;
+        }
+        const moved = point?.x !== previousPoint?.x || point?.y !== previousPoint?.y;
+        previousPoint = point === null ? null : { x: point.x, y: point.y };
+        if (!hoverMotionEnabled) {
+            return hit;
+        }
+        if (hit === publishedHit || !moved) {
+            return null;
+        }
+        publishedHit = hit;
+        return hit;
+    };
     const detachCursorMotion = (): void => {
         const detach = cursorMotionDetach;
         cursorMotionDetach = null;
@@ -104,6 +138,9 @@ export function createWorldHoverLane(deps: WorldHoverLaneDeps): WorldHoverLane {
         }
     };
     const setHoverMotionEnabled = (enabled: boolean): void => {
+        if (hoverMotionEnabled && !enabled) {
+            publishedHit = null;
+        }
         hoverMotionEnabled = enabled;
         syncCursorMotionSubscription();
     };
@@ -113,5 +150,6 @@ export function createWorldHoverLane(deps: WorldHoverLaneDeps): WorldHoverLane {
         setHoverMotionEnabled,
         syncCursorMotionSubscription,
         isHoverMotionEnabled: () => hoverMotionEnabled,
+        gateCursorHitForReport,
     };
 }
